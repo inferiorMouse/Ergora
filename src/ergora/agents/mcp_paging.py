@@ -9,6 +9,7 @@ from typing import Any, TypedDict
 
 from ergora.agents import git_blobs
 from ergora.configuration import validation as contracts
+from ergora.storage.assets import decode_utf8_prefix
 
 _MAX_UNREAD_RANGES = 16
 
@@ -159,18 +160,6 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
     return payload
 
 
-def _decode_utf8_prefix(window: bytes, *, allow_tail_trim: bool) -> str | None:
-    try:
-        return window.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        if not allow_tail_trim or exc.reason != "unexpected end of data" or exc.end != len(window) or exc.start == 0:
-            return None
-        try:
-            return window[:exc.start].decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-
-
 def _is_incomplete_utf8_start(window: bytes, lookahead: bytes = b"") -> bool:
     try:
         window.decode("utf-8")
@@ -245,14 +234,14 @@ def _fit_snapped_utf8(ctx: _ReadContext, text: str, *, bounded: bool) -> dict:
 
 
 def _fit_unsnapped_utf8(ctx: _ReadContext, *, bounded: bool, allow_trim: bool) -> dict | None:
-    exact_text = _decode_utf8_prefix(ctx.window, allow_tail_trim=False)
+    exact_text = decode_utf8_prefix(ctx.window, allow_tail_trim=False)
     if exact_text is not None:
         payload = _read_payload(ctx, ctx.window)
         if not bounded or _serialized_response_bytes(payload) <= ctx.limit:
             return payload
         return _fit_utf8_chars(ctx, exact_text, line_truncated=False)
     if bounded and _serialized_response_bytes(_read_payload(ctx, ctx.window, binary=True)) > ctx.limit:
-        trimmed_text = _decode_utf8_prefix(ctx.window, allow_tail_trim=allow_trim)
+        trimmed_text = decode_utf8_prefix(ctx.window, allow_tail_trim=allow_trim)
         if trimmed_text is not None:
             return _fit_utf8_chars(ctx, trimmed_text, line_truncated=False)
     return None
@@ -281,7 +270,7 @@ def _fit_read_payload(ctx: _ReadContext) -> dict:
         return payload
     allow_trim = ctx.window_truncated and (ctx.offset + len(ctx.window) < ctx.size)
     if ctx.snap_lines:
-        text = _decode_utf8_prefix(ctx.window, allow_tail_trim=allow_trim)
+        text = decode_utf8_prefix(ctx.window, allow_tail_trim=allow_trim)
         if text is not None:
             return _fit_snapped_utf8(ctx, text, bounded=bounded)
     elif (fitted := _fit_unsnapped_utf8(ctx, bounded=bounded, allow_trim=allow_trim)) is not None:

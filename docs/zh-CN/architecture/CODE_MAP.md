@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`294` 个文件（`102,541` 行）
+- **追踪 Python 模块**：`294` 个文件（`102,730` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -16,7 +16,7 @@
 - **`src/ergora/identity.py`**（19 行）
   - 公开符号：`canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents`（57 个文件，19,512 行）
+## `agents`（57 个文件，19,501 行）
 
 - **`src/ergora/agents/__init__.py`**（0 行）
 - **`src/ergora/agents/active_fixed_check.py`**（436 行）
@@ -85,8 +85,8 @@
   - 公开符号：`launch()` (L22), `serve()` (L335), `probe()` (L413)
 - **`src/ergora/agents/mcp_audit.py`**（400 行）
   - 公开符号：`read_audit()` (L16), `verify_native()` (L32), `same_receipt()` (L43), `verify_preflight()` (L51), `native_receipt()` (L66), `validated_read_range()` (L101)，…（另 3 项）
-- **`src/ergora/agents/mcp_paging.py`**（350 行）
-  - 公开符号：`class ReadOptions` (L16), `merge_byte_spans()` (L27)
+- **`src/ergora/agents/mcp_paging.py`**（339 行）
+  - 公开符号：`class ReadOptions` (L17), `merge_byte_spans()` (L28)
 - **`src/ergora/agents/mcp_resources.py`**（269 行）
   - 公开符号：`is_inlined_in_prompt()` (L17), `is_optional_reference()` (L23), `is_required_attachment()` (L38), `repo_resource()` (L124), `remaining_external_slots()` (L157), `context_preview()` (L247)
 - **`src/ergora/agents/mcp_scope.py`**（249 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（75 个文件，32,803 行）
+## `autopilot`（75 个文件，32,984 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（316 行）
@@ -163,8 +163,8 @@
 - **`src/ergora/autopilot/_handoff_files.py`**（227 行）
 - **`src/ergora/autopilot/_handoff_payloads.py`**（234 行）
 - **`src/ergora/autopilot/_handoff_receipts.py`**（300 行）
-- **`src/ergora/autopilot/_incident_projection.py`**（223 行）
-  - 公开符号：`class IncidentProjection` (L16), `project_non_completed_incident()` (L137), `read()` (L146), `extract_workspace_diagnostic_signals()` (L209)
+- **`src/ergora/autopilot/_incident_projection.py`**（392 行）
+  - 公开符号：`class IncidentProjection` (L32), `failure_observation()` (L112), `project_indexed_skills()` (L165), `project_non_completed_incident()` (L264), `read()` (L273), `extract_workspace_diagnostic_signals()` (L320)，…（另 3 项）
 - **`src/ergora/autopilot/_invocation.py`**（522 行）
   - 公开符号：`execute_dispatch_unlocked()` (L474)
 - **`src/ergora/autopilot/_outcomes.py`**（373 行）
@@ -226,8 +226,8 @@
 - **`src/ergora/autopilot/gpu_job_owner.py`**（61 行）
 - **`src/ergora/autopilot/handoff.py`**（500 行）
   - 公开符号：`class EvidenceSubmission` (L38), `export_execution_handoff()` (L83), `inspect_handoff()` (L240), `list_handoffs()` (L264), `attach_execution_evidence()` (L301), `verify_evidence_packet()` (L392)，…（另 1 项）
-- **`src/ergora/autopilot/observer_input.py`**（886 行）
-  - 公开符号：`read()` (L225), `read_incident_projection()` (L231), `lesson_evidence()` (L844)
+- **`src/ergora/autopilot/observer_input.py`**（898 行）
+  - 公开符号：`read()` (L228), `read_incident_projection()` (L237), `lesson_evidence()` (L856)
 - **`src/ergora/autopilot/profiles.py`**（1219 行）
   - 公开符号：`ensure_safe_dir()` (L175), `validate_profile_name()` (L192), `validate_checkpoint_target()` (L201), `looks_like_credential_key()` (L212), `declared_budget()` (L311), `timeout_ceiling()` (L322)，…（另 22 项）
 - **`src/ergora/autopilot/slice_metrics.py`**（197 行）
@@ -507,14 +507,14 @@
 - **`src/ergora/issues/writebacks.py`**（448 行）
   - 公开符号：`prepare()` (L260), `prepare_label()` (L264), `status()` (L328), `send()` (L346), `observe()` (L402), `validate_storage()` (L434)
 
-## `operations`（6 个文件，2,311 行）
+## `operations`（6 个文件，2,335 行）
 
 - **`src/ergora/operations/__init__.py`**（0 行）
 - **`src/ergora/operations/backups.py`**（842 行）
   - 公开符号：`info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
 - **`src/ergora/operations/evidence.py`**（293 行）
   - 公开符号：`aggregate_evidence()` (L277)
-- **`src/ergora/operations/experience.py`**（499 行）
+- **`src/ergora/operations/experience.py`**（523 行）
   - 公开符号：`class Inventory` (L34), `list_runs()` (L57), `cluster_failures()` (L154), `dismiss_advisory()` (L173), `advisory_hint()` (L189), `class Selection` (L211)，…（另 9 项）
 - **`src/ergora/operations/services.py`**（377 行）
   - 公开符号：`status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
@@ -577,15 +577,15 @@
 - **`src/ergora/runtime/windows_job.py`**（277 行）
   - 公开符号：`class Job` (L38), `spawn_in_process_job()` (L219), `class SyncIoCanceller` (L247)
 
-## `storage`（11 个文件，4,334 行）
+## `storage`（11 个文件，4,329 行）
 
 - **`src/ergora/storage/__init__.py`**（0 行）
 - **`src/ergora/storage/artifact_query.py`**（281 行）
   - 公开符号：`bounded_integer()` (L37), `select_query_target()` (L226)
 - **`src/ergora/storage/artifacts.py`**（360 行）
   - 公开符号：`class EdgeIndexerSpec` (L36), `class ArtifactStore` (L52), `class VerifiedBlockFile` (L138), `handle_digest()` (L160), `validated_handles()` (L164), `class LocalReadOnlyArtifactStore` (L285)
-- **`src/ergora/storage/assets.py`**（1149 行）
-  - 公开符号：`class WindowsReparsePointError` (L26), `check_document_tree()` (L30), `parse_json()` (L44), `observation_bytes()` (L67), `relative_path()` (L92), `relative_input_path()` (L102)，…（另 26 项）
+- **`src/ergora/storage/assets.py`**（1144 行）
+  - 公开符号：`class WindowsReparsePointError` (L26), `check_document_tree()` (L30), `parse_json()` (L44), `observation_bytes()` (L67), `relative_path()` (L92), `relative_input_path()` (L102)，…（另 27 项）
 - **`src/ergora/storage/blobs.py`**（89 行）
   - 公开符号：`put_blob()` (L39), `get_blob()` (L69), `verify_blob()` (L79), `verify_blobs()` (L87)
 - **`src/ergora/storage/candidate_exports.py`**（258 行）

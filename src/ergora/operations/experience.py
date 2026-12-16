@@ -283,7 +283,9 @@ def _view(state, rid, options):
     refs = []
     incidents = _incidents(_events(state, snap), options, attempts, refs, projected["completeness"] == "verified")
     selected = [a for a in attempts.values() if _matches(a, options)]
-    refs.extend(incident_clusters.evidence_reference(rid, "result", a["attempt"], a["result_sha256"]) for a in selected if a.get("result_sha256"))
+    for kind, field in (("result", "result_sha256"), ("timing", "stage_timing_sha256"), ("prompt", "prompt_sha256")):
+        refs.extend(incident_clusters.evidence_reference(rid, kind, a["attempt"], a[field])
+                    for a in selected if a.get("verified") and a.get(field))
     captures = [c for c in projected["captures"] if _matches(c, options)]
     refs.extend(incident_clusters.evidence_reference(rid, "workspace", c["attempt"], c["sha256"]) for c in captures if c.get("sha256"))
     rounds = {item["round"] for item in selected}
@@ -321,7 +323,12 @@ def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
         doc = _view(state, rid, {"project": options.get("project"), "round_number": number, "leaf": leaf})
         views.append(doc)
         skills = {k: v for k, v in doc.get("skill_digests", {}).items() if leaf is None or k == leaf}
-        return {"run_id": rid, "workflow_digest": doc.get("workflow_digest") or doc["manifest_digest"],
+        outcome = doc.get("outcome", {})
+        return {"run_id": rid, "workflow_digest": doc.get("workflow_digest"), "manifest_digest": doc["manifest_digest"],
+                "status": doc["status"], "agent_digests": {k: v for k, v in doc.get("agent_digests", {}).items() if leaf is None or k == leaf},
+                **{key: outcome.get(key) for key in ("loop_stop_reason", "workflow_id", "rounds_used", "max_rounds",
+                    "elapsed_seconds", "all_reviews_approved", "verdicts", "open_blockers", "finding_counts",
+                    "acceptance_command_passed", "quality_feedback")},
                 "skill_digests": skills, "attempt_count": len(doc["attempts"]),
                 "prompt_bytes": sum(a.get("prompt_bytes") or 0 for a in doc["attempts"]),
                 "warnings": doc.get("warnings", []), "integrity_errors": doc.get("integrity_errors", []),
@@ -342,6 +349,21 @@ class Slice(TypedDict, total=False):
     grep_pattern: str | None
 
 
+def _artifact_path(root, doc, ref):
+    key, kind = ref["key"], ref["kind"]
+    if kind == "workspace":
+        return root / "autopilot/runs" / doc["run_id"] / "artifacts/workspace" / f"ws-{key}.md"
+    if kind == "prompt":
+        return root / "runs" / (key + ".protocol") / "prompt.txt"
+    if kind == "timing":
+        return root / "runs" / key / "stage-timing.json"
+    attempt = next(a for a in doc["attempts"] if a["attempt"] == key)
+    name = attempt.get("result_name", "result.json")
+    if kind != "result" or name not in ("result.json", "result.txt"):
+        raise ValueError("Invalid evidence name")
+    return root / "runs" / key / name
+
+
 @assets.without_publication_recovery()
 def _read(state, doc, ref):
     key, rid = ref["key"], doc["run_id"]
@@ -353,9 +375,7 @@ def _read(state, doc, ref):
     else:
         if not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,63}", key):
             raise ValueError("Invalid result identity")
-        path = state.root / "runs" / key / "result.json"
-        if ref["kind"] == "workspace":
-            path = state.root / "autopilot/runs" / rid / "artifacts/workspace" / f"ws-{key}.md"
+        path = _artifact_path(state.root, doc, ref)
         raw = assets.read_regular_bytes(path, max_bytes=8_388_608, reject_symlink_ancestors=True)
     if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
         raise ValueError("Evidence reference changed")
@@ -382,15 +402,18 @@ for line in sys.stdin.buffer:
     return proc.stdout
 
 
-def _slice(data):
+def _slice(data, allow_trim):
     while True:
-        try:
-            fields = {"content": data.decode()}
-        except UnicodeDecodeError:
+        content = assets.decode_utf8_prefix(data, allow_tail_trim=allow_trim)
+        if content is None:
             fields = {"content": base64.b64encode(data).decode(), "encoding": "base64"}
+        else:
+            data = content.encode()
+            fields = {"content": content}
         if len(canonical_json_bytes(fields)) <= MAX_OUTPUT_BYTES - 512:
             return data, fields
         data = data[:len(data) * 3 // 4]
+        allow_trim = True
 
 
 def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
@@ -410,9 +433,10 @@ def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
     data = raw[offset:offset + length]
     if pattern := options.get("grep_pattern"):
         data = _grep(data, pattern)
-    selected, fields = _slice(data)
+    selected, fields = _slice(data, offset + length < len(raw))
+    truncated = offset + length < len(raw) or len(selected) < len(data)
     return {"ref_id": ref_id, "offset": offset, "size": len(selected), "total_bytes": len(raw),
-            "truncated": offset + length < len(raw) or len(selected) < len(data),
+            "truncated": truncated, "next_offset": offset + len(selected) if truncated else None,
             "slice_sha256": hashlib.sha256(selected).hexdigest(), **fields}
 
 

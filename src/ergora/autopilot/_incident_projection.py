@@ -1,11 +1,27 @@
 """Read immutable round and attempt evidence without advancing an Autopilot run."""
 
+from collections import Counter
 from pathlib import Path
 from typing import TypedDict
 
-from ergora.autopilot import _admission, _agent_receipts, _receipts, _rounds, _scheduler, _store
+from ergora.agents import run_delivery
+from ergora.autopilot import (
+    _acceptance,
+    _admission,
+    _agent_receipts,
+    _completion,
+    _owner_receipts,
+    _provenance,
+    _receipts,
+    _records,
+    _rounds,
+    _scheduler,
+    _store,
+)
 from ergora.autopilot.workspace import identity, seal
 from ergora.definitions import graph_contracts, workflows
+from ergora.development.review import ledger
+from ergora.identity import sha256_bytes
 from ergora.improvement import lessons
 from ergora.storage import assets
 from ergora.storage.state import State
@@ -23,7 +39,12 @@ class IncidentProjection(TypedDict):
     captures: list[dict]
     completeness: str
     workflow_digest: str | None
-    skill_digests: dict
+    workflow_digests: dict[str, str]
+    agent_digests: dict[str, str]
+    dispatched_leaves: list[str]
+    skill_digests: dict[str, dict[str, str]]
+    indexed_skills_unread: dict[str, dict[str, str]]
+    outcome: dict
     execution_authorized: bool
 
 
@@ -88,49 +109,155 @@ def _settlements(run, receipts):
                                             "review_sha256", "verdict", "evidence_incomplete") if key in record}
 
 
-def _verify_attempts(state, run, leaves, result, completed):
-    if completed is None:
+def failure_observation(state, observed, dispatch, tokens, diagnostic):
+    original = observed["run"]
+    kind, error = diagnostic
+    row = {"node": dispatch["node"], "round": dispatch["round"], "input_digest": dispatch["input_digest"],
+           "status": original["status"], "provider_status": observed["stage_timing"]["status"],
+           "failure_kind": original.get("failure_kind") or kind, "tokens": tokens,
+           "failure_diagnostic": error.encode()[:2048].decode(errors="ignore"),
+           "prompt_sha256": observed["prompt"]["sha256"], "stage_timing_sha256": original["stage_timing_sha256"]}
+    if digest := original.get("result_sha256"):
+        name = Path(original["result"]).name
+        if name not in ("result.json", "result.txt"):
+            raise ValueError("Invalid failed result name")
+        raw = assets.read_regular_bytes(state.root / "runs" / original["id"] / name,
+                                        max_bytes=8_388_608, reject_symlink_ancestors=True)
+        if sha256_bytes(raw) != digest:
+            raise ValueError("Failed result digest mismatch")
+        row.update(result_name=name, result_sha256=digest)
+    return row
+
+
+def _artifacts(result, checked):
+    root = checked["manifest"]["root"]
+    result["workflow_digest"] = root["digest"]
+    result["outcome"]["workflow_id"] = root["id"]
+    for instance in checked["composition"]["instances"]:
+        path = instance["path"]
+        if instance["kind"] == "workflow":
+            result["workflow_digests"][path] = instance["ref"]["digest"]
+        if instance["kind"] == "agent":
+            result["agent_digests"][path] = instance["ref"]["digest"]
+            resources = {r["skill"]["name"]: r["content_digest"] for r in instance["resources"] if r["kind"] == "skill"}
+            if resources:
+                result["skill_digests"][path] = resources
+
+
+def _optional_reads(state, run, receipts, path):
+    for receipt in receipts.values():
+        if receipt.get("node") != path or not receipt.get("scope_sha256"):
+            continue
+        attempt = receipt["agent_run_id"]
+        view = next(v for v in (*run.get("round_history", []), run)
+                    if v["node_states"][path]["last_run_id"] == attempt)
+        delivery = run_delivery.verify_task_mcp_receipt(
+            state, run["project"], attempt, input_digest=receipt["input_digest"], instance=path,
+            parent_run_id=run["run_id"], dispatch_round=view["node_states"][path].get("completed_round") or view["round"],
+            grant_sha256=receipt["grant_sha256"])
+        if delivery["scope_sha256"] != receipt["scope_sha256"]:
+            raise ValueError("Indexed skill scope changed")
+        for uri, read in delivery["coverage"].get("optional_references_read", {}).items():
+            if read["read_bytes"] > 0:
+                yield uri
+
+
+def project_indexed_skills(result, index, reads):
+    for path, entries in index.items():
+        delivered = set(reads(path))
+        for entry in entries:
+            prefix = entry["uri_prefix"].rstrip("/")
+            body = prefix if prefix.endswith("/SKILL.md") else prefix + "/SKILL.md"
+            name = entry["name"]
+            if body in delivered:
+                result["skill_digests"].setdefault(path, {})[name] = entry["digest"]
+            else:
+                result["skill_digests"].get(path, {}).pop(name, None)
+                result["indexed_skills_unread"].setdefault(path, {})[name] = entry["digest"]
+
+
+def _outcome(directory, run, leaves, receipts, result):
+    outcome = result["outcome"]
+    outcome.update(loop_stop_reason=run.get("loop_stop_reason"), rounds_used=run["round"],
+                   max_rounds=run["config"]["budget"]["max_rounds"], elapsed_seconds=run["execution_elapsed_seconds"])
+    final = [receipts[aid] for leaf in leaves if (aid := run["node_states"][leaf["path"]]["last_run_id"]) in receipts]
+    verdicts = {r["node"]: r["verdict"] for r in final if r.get("role") == "reviewer"}
+    report = run.get("acceptance_report")
+    if report is None:
+        if run["status"] == "awaiting_acceptance":
+            raise ValueError("Missing acceptance report")
+        outcome.update(verdicts=verdicts or None)
+        return
+    if run["status"] != "completed":
+        specs = {leaf["path"]: leaf for leaf in leaves}
+        _completion.verify_report_reviewer_verdicts(run["run_id"], report, specs, final)
+        _provenance.verify_report_review_provenance(directory, run, report, final)
+        _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
+    outcome.update(all_reviews_approved=report["all_reviews_approved"] if verdicts else None,
+                   verdicts=verdicts or None, has_revision_producer=_acceptance._has_revision_producer(run, leaves, report),
+                   acceptance_command_passed=(report.get("acceptance_command") or {}).get("passed"))
+    if history := report.get("review_ledger"):
+        items = ledger.latest(history["rounds"]).values()
+        outcome["open_blockers"] = sum(i["severity"] in ("P0", "P1") and i["state"] != "verified" for i in items)
+        outcome["finding_counts"] = dict(Counter(i["severity"] for i in items))
+
+
+def _attempts(result, receipts, failures):
+    attempts = {a["attempt"]: a for a in result["attempts"]}
+    for aid, failed in failures.items():
+        item = attempts.setdefault(aid, {"attempt": aid})
+        item.update({k: v for k, v in failed.items() if k != "usage"}, verified=True)
+    for aid, receipt in receipts.items():
+        item = attempts[aid]
+        item["verified"] = True
+        if receipt.get("result_relpath"):
+            item.update(result_sha256=receipt["result_sha256"], result_name="result.json")
+    result["attempts"] = list(attempts.values())
+    result["dispatched_leaves"] = sorted({a["node"] for a in attempts.values() if a.get("verified")})
+
+
+def _verify_attempts(state, directory, run, result, readers):
+    checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=True)
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
+    _scheduler.verify_dispatch_leaves(checked, run, leaves)
+    _artifacts(result, checked)
+    if any(item["status"] != "verified" for item in result["captures"]):
+        return
+    failures = {}
+    if run["status"] == "completed":
+        completed = readers[0](state, directory, run, checked)
+        receipts = {key: item["receipt"] for key, item in completed["attempts"].items()}
+        failures = completed.get("failed_attempts", {})
+    else:
         receipts = {attempt: _receipts.verify_leaf(state, view, leaf).receipt
                     for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(run, leaves)
                     if node["status"] == "completed"}
-    else:
-        receipts = {key: item["receipt"] for key, item in completed["attempts"].items()}
-        for aid, failed in completed.get("failed_attempts", {}).items():
-            result["attempts"].append({"attempt": aid, "node": failed["node"], "verified": True, "status": failed["status"]})
+        if readers and any(a["status"] == "failed" for a in result["attempts"]):
+            readers[1](state, directory, run, checked, failures)
     result["settlements"] = list(_settlements(run, receipts))
-    for item in result["attempts"]:
-        if receipt := receipts.get(item["attempt"]):
-            item["verified"] = True
-            if receipt.get("result_relpath"):
-                item["result_sha256"] = receipt["result_sha256"]
-    if receipts and all(item.get("verified") for item in result["attempts"]):
+    _attempts(result, receipts, failures)
+    index = run.get("admission", {}).get("project_skill_index", {})
+    project_indexed_skills(result, index, lambda path: _optional_reads(state, run, receipts, path))
+    if result["attempts"] and all(item.get("verified") for item in result["attempts"]):
+        _outcome(directory, run, leaves, receipts, result)
         result["completeness"] = "verified"
 
 
-def _project(state, directory, run, completed=None):
+def _project(state, directory, run, readers=None):
     result: IncidentProjection = {
         "run_id": run["run_id"], "status": run["status"], "project": run["project"],
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
         "attempts": [], "settlements": [], "captures": [], "completeness": "incomplete",
-        "workflow_digest": None, "skill_digests": {},
+        "workflow_digest": None, "workflow_digests": {}, "agent_digests": {}, "skill_digests": {},
+        "dispatched_leaves": [], "indexed_skills_unread": {}, "outcome": {},
     }
     _inventory(directory, run, result)
     try:
-        checked = workflows.inspect_manifest(directory / "manifest", material=True)
-        leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
-        _scheduler.verify_dispatch_leaves(checked, run, leaves)
-        result["workflow_digest"] = checked["manifest"]["root"]["digest"]
-        result["skill_digests"] = {
-            path: {item["skill_id"]: item["tree_digest"] for item in items}
-            for path, items in checked["composition"].get("leaf_skills", {}).items()
-        }
-        if any(item["status"] != "verified" for item in result["captures"]):
-            return result
-        _verify_attempts(state, run, leaves, result, completed)
+        _verify_attempts(state, directory, run, result, readers)
     except _INVALID:
-        if completed is not None:
+        if run["status"] == "completed":
             raise
-        result["workflow_digest"] = None
+        result["outcome"] = {}
     return result
 
 
@@ -148,23 +275,7 @@ def read(state, run_id, project, verify_completed, verify_failure) -> IncidentPr
     directory, run = _store.load_run_state(local, run_id)
     if project is not None and project != run["project"]:
         raise ValueError("Project differs from original run")
-    if run["status"] == "completed":
-        root = workflows.inspect_manifest(directory / "manifest")["manifest"]["root"]
-        completed = verify_completed(local, directory, run, run["project"], root["digest"])
-        result = _project(local, directory, run, completed)
-    else:
-        result = project_non_completed_incident(local, directory, run)
-        if run["status"] == "failed" and all(c["status"] == "verified" for c in result["captures"]):
-            try:
-                _, signals = verify_failure(local, directory, run)
-                if result["workflow_digest"]:
-                    verified = {signal["attempt"] for signal in signals}
-                    for item in result["attempts"]:
-                        if item["attempt"] in verified:
-                            item["verified"] = True
-                    result["completeness"] = "verified"
-            except _INVALID:
-                result["completeness"] = "incomplete"
+    result = _project(local, directory, run, (verify_completed, verify_failure))
     if _store.load_run_projection(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
         raise ValueError("Run changed during incident inspection")
     return result
@@ -221,3 +332,61 @@ def extract_workspace_diagnostic_signals(directory, run, completed):
             if signals := _diagnostics(entry, pair, attempts, settlements):
                 return signals
     return []
+
+
+def verify_completion_events(events, attempts, retried):
+    dispatch_seq = {e["details"].get("agent_run_id"): e["seq"] for e in events if e["event"] == "leaf_dispatched"}
+    if any(e["seq"] <= dispatch_seq.get(e["details"].get("agent_run_id"), e["seq"])
+           for e in events if e["event"] == "leaf_completed"):
+        raise ValueError("Leaf completion precedes its original dispatch")
+    for name in ("leaf_dispatched", "leaf_completed"):
+        selected = [e["details"] for e in events if e["event"] == name and e["details"]["agent_run_id"] not in retried]
+        if not attempts or len(selected) != len(attempts) or {d.get("agent_run_id") for d in selected} != attempts.keys():
+            raise ValueError(f"Missing or unmatched {name} event or original receipt")
+        for details in selected:
+            original = attempts[details["agent_run_id"]]
+            keys = ("node", "round", "input_digest")
+            if any(details.get(k) != original[k] for k in keys):
+                raise ValueError(f"{name} event differs from original receipt")
+            if name == "leaf_completed" and (details.get("output_sha256") != original["output_sha256"]
+                    or details.get("elapsed_seconds") != original["elapsed_seconds"]
+                    or details.get("resource_meter", {}).get("prompt_bytes") != original["prompt_bytes"]):
+                raise ValueError("Completion event differs from original result or resource measurements")
+
+
+def verify_failure_reservations(directory, run, events):
+    if "owner_clock" not in run:
+        return
+    history = _owner_receipts.history(_records.projection(_records.database(directory), run["run_id"]))
+    reserved = set()
+    for step in history:
+        if step["change"] != "reservation":
+            continue
+        for item in step["original"]["attempts"]:
+            attempt = item["agent_run_id"]
+            dispatch = events[attempt][0][1]
+            if (attempt in reserved or item["used_custom_runner"] is not False
+                    or any(item[k] != dispatch[k] for k in ("round", "input_digest", "node"))):
+                raise ValueError("Owner reservation differs from original dispatch")
+            reserved.add(attempt)
+    if reserved != events.keys():
+        raise ValueError("Failed run has dispatches outside its original owner reservations")
+
+
+
+def failure_events(events, run):
+    if (not events or events[0]["event"] != "run_started"
+            or events[0]["details"].get("manifest_digest") != run["manifest_digest"]
+            or events[0]["details"].get("project") != run["project"]
+            or [e["details"].get("round") for e in events if e["event"] == "round_started"] != list(range(1, run["round"] + 1))
+            or any(e["event"] in {"run_completed", "run_stopped"} for e in events)):
+        raise ValueError("Missing original failed run events")
+    attempts = {}
+    for event in events:
+        name = event["event"]
+        if name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "external_wait_recorded"}:
+            aid = event["details"].get("agent_run_id")
+            if name == "leaf_failed" and aid is None:
+                continue
+            attempts.setdefault(aid, []).append((name, event["details"]))
+    return attempts

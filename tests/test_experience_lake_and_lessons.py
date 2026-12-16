@@ -86,7 +86,7 @@ def test_inventory_forward_clusters_and_run_filters(lake, capsys):
     diff = experience.diff_runs(lake, _HOST, _HEALTHY, leaf=_NODE)
     assert diff == _cli(lake, capsys, "diff", _HOST, _HEALTHY, "--leaf", _NODE)
     assert diff["a"]["prompt_bytes"] == 55 and diff["a"]["attempt_count"] == 1
-    assert {"workflow_digest", "failures", "prompt_bytes"} <= set(diff["changed"])
+    assert {"manifest_digest", "failures", "prompt_bytes"} <= set(diff["changed"])
     assert _files(lake.root) == before
 
 
@@ -645,3 +645,16 @@ def test_verified_budget_checkpoint_observes_operator_tightening(tmp_path, monke
     group, = packet["incidents"]
     assert group["distinct_runs"] == 2 and group["decision"] == "observing"
     assert not experience.advisory_hint(state, _FIRST)
+
+
+def test_evidence_utf8_page_boundary(lake):
+    rid = "9" * 16
+    _seed(lake, rid, "failed", [("leaf_failed", {"error": "问题 🔎"})])
+    ref = experience.show_run(lake, rid)["evidence_refs"][0]["ref_id"]
+    raw = experience.read_ref(lake, rid, ref)["content"].encode()
+    split = raw.index("🔎".encode())
+    first = experience.read_ref(lake, rid, ref, length=split + 3)
+    assert first["next_offset"] == split and first["slice_sha256"] == hashlib.sha256(raw[:split]).hexdigest()
+    rest = experience.read_ref(lake, rid, ref, offset=first["next_offset"])
+    assert rest["next_offset"] is None and (first["content"] + rest["content"]).encode() == raw
+    assert experience.read_ref(lake, rid, ref, offset=split + 1)["encoding"] == "base64"

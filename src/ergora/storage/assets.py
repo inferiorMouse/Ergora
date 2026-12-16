@@ -877,24 +877,19 @@ def _read_regular_descriptor(
     return raw, details
 
 
-def decode_record(raw: bytes) -> dict:
-    def pairs(items):
-        value = {}
-        for key, item in items:
-            if key in value:
-                raise ValueError('Duplicate execution record key: ' + key)
-            value[key] = item
-        return value
-
-    def number(text):
-        value = float(text)
-        if not math.isfinite(value):
-            raise ValueError('Execution records require finite JSON numbers')
-        return value
-
+def decode_utf8_prefix(window: bytes, *, allow_tail_trim: bool) -> str | None:
+    """Decode a complete prefix, trimming only a split final code point."""
     try:
-        value = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs,
-                           parse_constant=number, parse_float=number)
+        return window.decode()
+    except UnicodeDecodeError as exc:
+        if allow_tail_trim and exc.reason == "unexpected end of data" and exc.end == len(window) and exc.start:
+            return window[:exc.start].decode()
+        return None
+
+
+def decode_record(raw: bytes) -> dict:
+    try:
+        value = parse_json(raw.decode(), "execution record", finite=True)
     except (UnicodeError, RecursionError) as error:
         raise ValueError('Execution record is not complete UTF-8 JSON') from error
     if not isinstance(value, dict):
