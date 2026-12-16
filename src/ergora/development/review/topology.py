@@ -131,7 +131,10 @@ class _Guards:
                       if k not in local and outer.last_binding.get(k, 0) <= node.lineno}
             return _Guards(stable, local)
         if isinstance(node, module_shape.Comprehension):
-            return self.branch()
+            inner = self.branch()
+            for target in module_shape.escaping_targets(node):
+                self.bind(target)
+            return inner
         return self
 
     def _imports(self, node: ast.Import | ast.ImportFrom) -> None:
@@ -158,12 +161,14 @@ def _runtime_prefix(test: ast.expr, guards: _Guards) -> list[ast.expr] | None:
 
 
 _Visit = tuple[ast.AST, str, _Guards]
+_TypeOnly = dict[ast.If, list[ast.expr]]
 
 
-def _conditional(node: ast.If, scope: str, guards: _Guards, imports_only: bool) -> Iterator[_Visit]:
+def _conditional(node: ast.If, scope: str, guards: _Guards, type_only: _TypeOnly | None) -> Iterator[_Visit]:
     prefix = _runtime_prefix(node.test, guards)
     if prefix is not None:
-        if imports_only:
+        if type_only is not None:
+            type_only[node] = prefix
             typed = guards.branch()
             for child in node.body:
                 yield child, "type_checking", typed
@@ -181,8 +186,23 @@ def _conditional(node: ast.If, scope: str, guards: _Guards, imports_only: bool) 
     guards.intersect(right)
 
 
-def _optional_blocks(node: ast.AST, scope: str, guards: _Guards) -> Iterator[_Visit]:
-    # Loops may be empty, and exceptions can bypass imports in the try body.
+def _loop(node: ast.For | ast.AsyncFor | ast.While, scope: str, guards: _Guards) -> Iterator[_Visit]:
+    if isinstance(node, ast.For | ast.AsyncFor):
+        yield node.iter, scope, guards
+    before = guards.branch()
+    # The next iteration (including a while test) may see any write from the body.
+    for name in module_shape.scope_bindings(node):
+        guards.names.pop(name, None)
+    yield node.test if isinstance(node, ast.While) else node.target, scope, guards
+    for child in node.body:
+        yield child, scope, guards
+    guards.intersect(before)  # The loop may be empty.
+    for child in node.orelse:
+        yield child, scope, guards
+    guards.intersect(before)
+
+
+def _optional_blocks(node: ast.Try | ast.TryStar | ast.Match, scope: str, guards: _Guards) -> Iterator[_Visit]:
     before = guards.branch()
     for field_name, value in ast.iter_fields(node):
         if field_name in {"handlers", "orelse", "finalbody"}:
@@ -192,15 +212,18 @@ def _optional_blocks(node: ast.AST, scope: str, guards: _Guards) -> Iterator[_Vi
                 yield child, scope, guards
             if isinstance(child, ast.ExceptHandler | ast.match_case):
                 guards.intersect(before)
-    if isinstance(node, ast.Match | ast.For | ast.AsyncFor | ast.While):
+    if isinstance(node, ast.Match):
         guards.intersect(before)
 
 
-def _children(node: ast.AST, scope: str, guards: _Guards, imports_only: bool) -> Iterator[_Visit]:
+def _children(node: ast.AST, scope: str, guards: _Guards, type_only: _TypeOnly | None) -> Iterator[_Visit]:
     if isinstance(node, ast.If):
-        yield from _conditional(node, scope, guards, imports_only)
+        yield from _conditional(node, scope, guards, type_only)
         return
-    if isinstance(node, ast.For | ast.AsyncFor | ast.While | ast.Try | ast.TryStar | ast.Match):
+    if isinstance(node, ast.For | ast.AsyncFor | ast.While):
+        yield from _loop(node, scope, guards)
+        return
+    if isinstance(node, ast.Try | ast.TryStar | ast.Match):
         yield from _optional_blocks(node, scope, guards)
         return
     inner = guards.bind(node)
@@ -210,7 +233,7 @@ def _children(node: ast.AST, scope: str, guards: _Guards, imports_only: bool) ->
         yield child, scope, inner
 
 
-def _scoped_nodes(tree: ast.AST, *, imports_only: bool) -> Iterator[tuple[ast.AST, str]]:
+def _scoped_nodes(tree: ast.AST, *, type_only: _TypeOnly | None) -> Iterator[tuple[ast.AST, str]]:
     last = module_shape.scope_bindings(tree) if isinstance(tree, ast.Module) else {}
     guards = _Guards({"TYPE_CHECKING": "TYPE_CHECKING", "typing": "typing.TYPE_CHECKING"}, last)
     # Suspend each parent's iterator until its child has applied all of its bindings.
@@ -222,11 +245,11 @@ def _scoped_nodes(tree: ast.AST, *, imports_only: bool) -> Iterator[tuple[ast.AS
             continue
         node, scope, current = visit
         yield node, scope
-        stack.append(_children(node, scope, current, imports_only))
+        stack.append(_children(node, scope, current, type_only))
 
 
 def runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
-    for node, scope in _scoped_nodes(tree, imports_only=False):
+    for node, scope in _scoped_nodes(tree, type_only=None):
         yield node, scope == "lazy"
 
 
@@ -238,9 +261,9 @@ class Import(NamedTuple):
     alias: str | None
 
 
-def _import_nodes(tree: ast.Module, path: str) -> Iterator[tuple[ast.AST, Import]]:
+def _import_nodes(tree: ast.Module, path: str, type_only: _TypeOnly) -> Iterator[tuple[ast.AST, Import]]:
     package = module_name(path) if path.endswith("/__init__.py") else module_name(path).rpartition(".")[0]
-    for node, scope in _scoped_nodes(tree, imports_only=True):
+    for node, scope in _scoped_nodes(tree, type_only=type_only):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node, Import(alias.name, "", scope, node.lineno, alias.asname)
@@ -256,23 +279,23 @@ def _import_nodes(tree: ast.Module, path: str) -> Iterator[tuple[ast.AST, Import
 
 
 def extract_imports(tree: ast.Module, path: str) -> Iterator[Import]:
-    for _, item in _import_nodes(tree, path):
+    for _, item in _import_nodes(tree, path, {}):
         yield item
 
 
-def _module_imports(tree: ast.Module, path: str) -> tuple[list[Import], dict[ast.AST, dict[str, str]]]:
+def _module_imports(tree: ast.Module, path: str) -> tuple[list[Import], module_shape.Bindings]:
     imports = []
-    bindings: dict[ast.AST, dict[str, str]] = defaultdict(dict)
-    for node, item in _import_nodes(tree, path):
+    bindings = module_shape.Bindings()
+    for node, item in _import_nodes(tree, path, bindings.type_only):
         imports.append(item)
         if item.scope == "type_checking":
             continue
         module = item.module.removeprefix("src.")
         if item.member:
-            bindings[node][item.alias or item.member] = f"{module}.{item.member}"
+            bindings.imports[node][item.alias or item.member] = f"{module}.{item.member}"
         else:
             root = item.module.partition(".")[0]
-            bindings[node][item.alias or root] = module if item.alias else root
+            bindings.imports[node][item.alias or root] = module if item.alias else root
     return imports, bindings
 
 

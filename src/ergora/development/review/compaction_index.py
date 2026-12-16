@@ -203,12 +203,18 @@ def _bases(node: ast.ClassDef) -> list[str]:
     return [hygiene.dotted(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
 
 
-def _override(node: _Function) -> bool:
+@dataclass
+class _ModuleFacts:
+    refs: dict[str, list[int]]
+    exports: set[str]
+    super_calls: set[ast.Attribute]
+
+
+def _override(node: _Function, calls: set[ast.Attribute]) -> bool:
     if node.name in _HOOKS or node.name.startswith(("visit_", "pytest_")):
         return True
-    return any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-               and child.func.attr == node.name and isinstance(child.func.value, ast.Call)
-               and hygiene.dotted(child.func.value.func) == "super" for child, _ in topology.runtime_nodes(node))
+    return any(isinstance(child, ast.Attribute) and child.attr == node.name and child in calls
+               for child in ast.walk(node))
 
 
 def _bindings(node: ast.AST, lookups: ChainMap[str, list[str]]) -> None:
@@ -316,10 +322,11 @@ class _Index:
             if path in self.owners or name in self.callers:
                 self.callers[name].add(path)
         if _package(path) in self.packages:
-            self._record(path, tree, text, (refs, exports))
+            calls = {n.func for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                     and isinstance(n.func.value, ast.Call) and hygiene.dotted(n.func.value.func) == "super"}
+            self._record(path, tree, text, _ModuleFacts(refs, exports, calls))
 
-    def _record(self, path: str, tree: ast.Module, text: str, facts: tuple[dict, set[str]]) -> None:
-        refs, exports = facts
+    def _record(self, path: str, tree: ast.Module, text: str, facts: _ModuleFacts) -> None:
         owner = self.owners.get(path)
         lines = text.split("\n")
         definitions = []
@@ -341,20 +348,19 @@ class _Index:
             location["diff_provenance"] = ("unknown_base" if path in self.before.unknown else
                                            "added_in_diff" if prior is None else
                                            "preexisting_base" if prior == _span(lines, node) else "modified_in_diff")
-            self._symbol(node, location, bases.get(qualname.rpartition(".")[0], []), (refs, exports))
+            self._symbol(node, location, bases.get(qualname.rpartition(".")[0], []), facts)
         if owner:
             self.near.add(path, owner, text, definitions)
 
-    def _symbol(self, node: _Definition, location: dict, bases: list[str], facts: tuple[dict, set[str]]) -> None:
-        refs, exports = facts
+    def _symbol(self, node: _Definition, location: dict, bases: list[str], facts: _ModuleFacts) -> None:
         target = module_shape.wrapper(node) if isinstance(node, _Function) else None
         candidate = location["path"] not in self.tests and "<locals>" not in location["qualname"]
         if candidate or target:
             self.callers.setdefault(node.name, set())
-            reasons = _reasons(node, exports)
-            if bases and isinstance(node, _Function) and _override(node):
+            reasons = _reasons(node, facts.exports)
+            if bases and isinstance(node, _Function) and _override(node, facts.super_calls):
                 reasons.add("override")
-            local = _outside(refs[node.name], node)
+            local = _outside(facts.refs[node.name], node)
             self.symbols.append(_Symbol(location, node.name, local, reasons, target, candidate, bases))
 
     def _inherited(self, symbol: _Symbol) -> bool:

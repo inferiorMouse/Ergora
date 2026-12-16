@@ -173,17 +173,30 @@ def bound_names(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
-def scope_bindings(owner: ast.Module | _Function | ast.Lambda) -> dict[str, int]:
+def escaping_targets(expr: Comprehension) -> Iterator[ast.expr]:
+    """Only assignment expressions bind outside the comprehension, even when nested."""
+    stack: list[ast.AST] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.NamedExpr):
+            yield node.target
+        if not isinstance(node, _Function | ast.ClassDef | ast.Lambda):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def scope_bindings(owner: ast.Module | _Function | ast.Lambda | ast.For | ast.AsyncFor | ast.While) -> dict[str, int]:
     """Collect locals and their last possible binding line, without entering child scopes."""
     names: dict[str, int] = {}
-    if not isinstance(owner, ast.Module):
+    if isinstance(owner, _Function | ast.Lambda):
         names.update((arg.arg, arg.lineno) for arg in ast.iter_child_nodes(owner.args) if isinstance(arg, ast.arg))
     stack: list[ast.AST] = [owner.body] if isinstance(owner, ast.Lambda) else list(owner.body)
     while stack:
         node = stack.pop()
         for name in bound_names(node):
             names[name] = max(names.get(name, 0), getattr(node, "lineno", 0))
-        if not isinstance(node, _Function | ast.ClassDef | ast.Lambda | Comprehension):
+        if isinstance(node, Comprehension):
+            stack.extend(escaping_targets(node))
+        elif not isinstance(node, _Function | ast.ClassDef | ast.Lambda):
             stack.extend(ast.iter_child_nodes(node))
     return names
 
@@ -204,27 +217,55 @@ def ordered_children(node: ast.AST) -> list[ast.AST]:
     return children
 
 
-def _scope_nodes(body: Iterable[ast.AST], aliases: ChainMap[str, str]) -> Iterator[tuple[ast.AST, ChainMap[str, str]]]:
-    stack = [(child, aliases) for child in reversed(list(body))]
-    while stack:
-        node, current = stack.pop()
-        if isinstance(node, _Function | ast.ClassDef):
-            # Decorators, defaults, annotations and bases are evaluated in the defining scope.
-            yield from _scope_nodes(node.decorator_list, current)
-            decorators = set(node.decorator_list)
-            header = (child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt) and child not in decorators)
-            yield from _scope_nodes(header, current)
-            yield node, current
-            continue
-        if isinstance(node, ast.Lambda):
-            stack.append((node.body, current.new_child(dict.fromkeys(scope_bindings(node), ""))))
-            stack.append((node.args, current))
-            continue
-        if isinstance(node, Comprehension):
-            current = current.new_child()
-        if not isinstance(node, ast.arg):
-            yield node, current
-        stack.extend((child, current) for child in reversed(ordered_children(node)))
+_Aliases = ChainMap[str, str]
+_Observation = tuple[ast.AST, _Aliases]
+
+
+@dataclass
+class Bindings:
+    imports: dict[ast.AST, dict[str, str]] = field(default_factory=lambda: defaultdict(dict))
+    type_only: dict[ast.If, list[ast.expr]] = field(default_factory=dict)
+
+    def _branches(self, node: ast.If, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
+        if node in self.type_only:
+            yield from self.scope_nodes([*self.type_only[node], *node.orelse], aliases, closure)
+            return
+        yield from self.scope_nodes([node.test], aliases, closure)
+        left, right = aliases.new_child(), aliases.new_child()
+        yield from self.scope_nodes(node.body, left, closure)
+        yield from self.scope_nodes(node.orelse, right, closure)
+        for name in left.maps[0].keys() | right.maps[0].keys():
+            target = left.get(name, name)
+            aliases[name] = target if target == right.get(name, name) else ""
+
+    def scope_nodes(self, body: Iterable[ast.AST], aliases: _Aliases, class_closure: _Aliases | None) -> Iterator[_Observation]:
+        stack = [(child, aliases) for child in reversed(list(body))]
+        while stack:
+            node, current = stack.pop()
+            if isinstance(node, ast.If):
+                yield from self._branches(node, current, class_closure)
+                continue
+            if isinstance(node, _Function | ast.ClassDef):
+                # Decorators, defaults, annotations and bases are evaluated in the defining scope.
+                yield from self.scope_nodes(node.decorator_list, current, class_closure)
+                decorators = set(node.decorator_list)
+                header = (child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt) and child not in decorators)
+                yield from self.scope_nodes(header, current, class_closure)
+                yield node, current
+                continue
+            if isinstance(node, ast.Lambda):
+                yield from self.scope_nodes([node.args], current, class_closure)
+                outer = class_closure if class_closure is not None else current
+                local = outer.new_child(dict.fromkeys(scope_bindings(node), ""))
+                yield from self.scope_nodes([node.body], local, None)
+                continue
+            if isinstance(node, Comprehension):
+                # Apply escaping stores after evaluating the expression in its own namespace.
+                stack.extend((target, current) for target in escaping_targets(node))
+                current = current.new_child()
+            if not isinstance(node, ast.arg):
+                yield node, current
+            stack.extend((child, current) for child in reversed(ordered_children(node)))
 
 
 @dataclass
@@ -235,7 +276,7 @@ class _Scope:
     snapshot: dict[str, str] | None = None
     enclosing_class: str = ""
 
-    def observe(self, shape: Shape, bindings: dict[ast.AST, dict[str, str]], module: str) -> Iterator["_Scope"]:
+    def observe(self, shape: Shape, bindings: Bindings, module: str) -> Iterator["_Scope"]:
         # Classes execute immediately. Their methods close over the live, non-class namespace.
         base = ChainMap(self.snapshot) if self.snapshot is not None else self.parent
         aliases = base.new_child()
@@ -243,7 +284,7 @@ class _Scope:
             aliases.update(dict.fromkeys(scope_bindings(self.owner), ""))
         closure = self.parent if self.snapshot is not None else aliases
         cls = ".".join((module, *self.path)) if self.snapshot is not None else ""
-        for node, current in _scope_nodes(self.owner.body, aliases):
+        for node, current in bindings.scope_nodes(self.owner.body, aliases, closure if cls else None):
             if isinstance(node, _Function | ast.ClassDef):
                 path = (*self.path, node.name)
                 if isinstance(node, ast.ClassDef):
@@ -254,7 +295,7 @@ class _Scope:
                     yield _Scope(node, path, closure, enclosing_class=cls)
                 current[node.name] = ".".join((module, *path))
             elif isinstance(node, ast.Import | ast.ImportFrom):
-                current.update(bindings.get(node, {}))
+                current.update(bindings.imports.get(node, {}))
             elif isinstance(node, ast.Call | ast.Constant | ast.List | ast.Tuple):
                 shape.observe(node, current, self.enclosing_class)
             else:
@@ -262,7 +303,7 @@ class _Scope:
                     current[name] = ""
 
 
-def measure(tree: ast.Module, text: str, bindings: dict[ast.AST, dict[str, str]], *, module: str, churn: bool) -> Shape:
+def measure(tree: ast.Module, text: str, bindings: Bindings, *, module: str, churn: bool) -> Shape:
     sloc = _sloc(text)
     shape = Shape(sloc, _forwarding(tree))
     named = {cls.name for cls in tree.body if isinstance(cls, ast.ClassDef)

@@ -70,16 +70,22 @@ def test_aliased_typing_guards_exclude_runtime_cycles_in_audit_and_plan(tmp_path
     assert len(plan["slices"]) == 3 and all(not s["cycle_edges"] for s in plan["slices"])
 
 
-def test_shadowed_guard_keeps_runtime_cycle_and_production_caller(tmp_path):
+@pytest.mark.parametrize(("start", "end", "scope"), [
+    ("def run(check=True):", "run()", "lazy"),
+    ("def run():\n    [(check := True) for _ in (0,)]", "run()", "lazy"),
+    ("for _ in range(2):", "    check = True", "top_level"),
+    ("i = 0\nwhile i < 2:", "    i += 1\n    check = True", "top_level"),
+], ids=["parameter", "walrus", "for", "while"])
+def test_shadowed_guard_keeps_runtime_cycle_and_production_caller(tmp_path, start, end, scope):
     repo = tmp_path / "repo"
     base = init_git_repo(repo)
     head = commit_files(repo, "runtime", {
-        "p/a.py": """from typing import TYPE_CHECKING as check
-def run(check=True):
+        "p/a.py": f"""from typing import TYPE_CHECKING as check
+{start}
     if check:
         from q.b import serve
         serve()
-run()
+{end}
 """,
         "q/b.py": "import p.a\ndef serve(): pass\n",
     })
@@ -90,7 +96,7 @@ run()
     index = build_compaction_index(repo, base, head, limits={"max_files": 1})
     part, = index["slices"]
     assert part["oversize_indivisible"] and part["paths"] == ["p/a.py", "q/b.py"]
-    assert {"from": "p/a.py", "to": "q/b.py", "kind": "lazy"} in part["cycle_edges"]
+    assert {"from": "p/a.py", "to": "q/b.py", "kind": scope} in part["cycle_edges"]
     serve, = (s for s in index["symbols"] if s["qualname"] == "serve")
     assert serve["classification"] == "live_internal" and serve["callers"] == ["p/a.py"]
 
@@ -176,6 +182,44 @@ run()
     assert scopes["typed"] == "type_checking"
     assert scopes["after_loop"] == scopes["fallback"] == scopes["after_import"] == "top_level"
     assert scopes["late"] == "lazy"
+
+
+def test_back_edges_respect_reimports_and_nested_scopes():
+    tree = hygiene.parse_python("""async def run(items):
+    from typing import TYPE_CHECKING as check
+    async for item in items:
+        if check: import reachable
+        [(check := True) for _ in (0,)]
+    for item in items:
+        from typing import TYPE_CHECKING as check
+        if check: import typed
+        check = True
+    from typing import TYPE_CHECKING as check
+    while items:
+        if check: import isolated
+        def nested(): check = True
+        [(lambda: (check := True)) for check in items]
+""", "loops.py")
+    scopes = {item.module: item.scope for item in topology.extract_imports(tree, "loops.py")}
+    assert scopes["reachable"] == "lazy"
+    assert scopes["typed"] == scopes["isolated"] == "type_checking"
+
+
+@pytest.mark.parametrize("expr", [
+    "[(check := True) for _ in (0,)]", "{(check := True) for _ in (0,)}",
+    "{k: (check := True) for k in (0,)}", "any((check := True) for _ in (0,))",
+    "[[(check := True) for _ in (0,)] for _ in (0,)]",
+])
+def test_comprehension_rebinds_module_guard_and_delayed_lookup(expr):
+    tree = hygiene.parse_python(f"""from typing import TYPE_CHECKING as check
+def run():
+    if check: import delayed
+{expr}
+if check: import immediate
+run()
+""", "example.py")
+    scopes = {item.module: item.scope for item in topology.extract_imports(tree, "example.py")}
+    assert (scopes["delayed"], scopes["immediate"]) == ("lazy", "top_level")
 
 
 def test_directory_projection_crosses_unchanged_modules_without_module_cycle(tmp_path):
@@ -281,6 +325,82 @@ def nested():
     report = topology.repo_health(repo)
     assert report["primitive_scatter"]["ast_parse"]["occurrences"] == 0
     assert report["parameter_bundles"][0]["caller_pack"] is None
+
+
+def test_comprehension_masks_enclosing_call_aliases(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {
+        "api.py": "def unpack(row):\n    a, b, c = row\n",
+        "use.py": """from ast import parse as read
+from api import unpack as send
+[(lambda: (read := int)) for read in (int,)]
+read('42')
+[((read := int), (send := tuple)) for _ in (0,)]
+read('42')
+send((1, 2, 3))
+""",
+    })
+    report = topology.repo_health(repo)
+    assert report["primitive_scatter"]["ast_parse"]["occurrences"] == 1
+    assert report["parameter_bundles"][0]["caller_pack"] is None
+
+
+def test_call_aliases_are_isolated_between_branches_and_join_by_agreement(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {
+        "api.py": "def unpack(row):\n    a, b, c = row\n",
+        "use.py": """def load(flag, read, send):
+    if flag:
+        from ast import parse as read, parse as shared
+        from api import unpack as send
+    else:
+        read('42')
+        send((1, 2, 3))
+        from ast import parse as shared
+    read('42')
+    send((1, 2, 3))
+    shared('42')
+""",
+    })
+    report = topology.repo_health(repo)
+    assert report["primitive_scatter"]["ast_parse"] == dict(
+        distinct_files=1, occurrences=1, sites=["use.py:11"], truncated=False)
+    assert report["parameter_bundles"][0]["caller_pack"] is None
+
+
+def test_class_lambda_defaults_use_class_and_body_uses_method_closure(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": """from ast import parse as read
+class Loader:
+    from json import loads as read
+    run = staticmethod(lambda x=read('1'):
+                       read('2'))
+    def method(self): return read('3')
+"""})
+    scatter = topology.repo_health(repo)["primitive_scatter"]
+    assert scatter["ast_parse"] == dict(distinct_files=1, occurrences=2, sites=["use.py:5"], truncated=False)
+
+
+def test_type_only_writes_do_not_mask_runtime_calls(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {
+        "api.py": "def unpack(row):\n    a, b, c = row\n",
+        "use.py": """from ast import parse as read
+from api import unpack as send
+from typing import TYPE_CHECKING, TYPE_CHECKING as check
+if TYPE_CHECKING:
+    read = int
+if check:
+    def send(row): pass
+    read = str
+else:
+    send((1, 2, 3))
+read('42')
+""",
+    })
+    report = topology.repo_health(repo)
+    assert report["primitive_scatter"]["ast_parse"]["sites"] == ["use.py:11"]
+    assert report["parameter_bundles"][0]["caller_pack"] == "use.py:10"
 
 
 def test_class_body_snapshots_aliases_while_methods_use_runtime_globals(tmp_path):

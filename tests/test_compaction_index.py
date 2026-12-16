@@ -299,6 +299,26 @@ def test_clone_scopes_include_unchanged_test_peers_once(tmp_path):
     assert [item["path"] for item in result["dead_candidates"]] == ["pkg/new.py"]
 
 
+def test_override_uses_module_runtime_guards(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    head = commit_files(repo, "methods", {"app.py": """from typing import TYPE_CHECKING, TYPE_CHECKING as tc
+class Worker(External):
+    def finish(self):
+        if tc: super().finish()
+    def literal(self):
+        if TYPE_CHECKING: super().literal()
+    def local(self):
+        import typing as t
+        if t.TYPE_CHECKING: super().local()
+    def active(self):
+        super().active()
+"""})
+    symbols = build_compaction_index(repo, base, head)["symbols"]
+    assert {s["name"]: s["override_candidate"] for s in symbols if s["qualname"].startswith("Worker.")} == {
+        "finish": False, "literal": False, "local": False, "active": True}
+
+
 def test_runtime_reachability_provenance_and_overrides(tmp_path):
     repo = tmp_path / "repo"
     baseline = """def stable(): pass
