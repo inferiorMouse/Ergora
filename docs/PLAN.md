@@ -12,7 +12,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 [Experiment evidence](delivery/graph-execution.md#experiment-evidence) supports read-only inspection, zero-token hints and workspace lessons with fixed expiry. Local native receipts covered admission and assessment. Integration still needs Git checks and live receipts.
 
-[Incident replay](delivery/graph-execution.md#incident-replay-and-progress) covers frozen Skills, capture checks, event paging and retry identity. All seven local replays pass. [Incident decisions](delivery/graph-execution.md#incident-decisions) support signed replay receipts, recovery, human approval, recurrence checks and rollback by active record ID. Triage commits the decision and packet together. Verification checks cost ledgers before replay. The latest Linux source checks passed 940 cases and skipped 4 Windows-only tests.
+[Incident replay](delivery/graph-execution.md#incident-replay-and-progress) covers frozen Skills, capture checks, event paging and retry identity. All seven local replays pass. [Incident decisions](delivery/graph-execution.md#incident-decisions) support signed replay receipts, recovery, human approval, recurrence checks and rollback by active record ID. Triage commits the decision and packet together. Verification checks cost ledgers before replay. The latest Linux source checks passed 944 cases and skipped 4 Windows-only tests.
 
 [Workflow role bindings](delivery/graph-execution.md#workflow-role-bindings) now follow transitive dependencies. The source checks passed 469 cases. Another 460 require Git. File and directory publication passed on NFS with native no-replace rename unavailable.
 

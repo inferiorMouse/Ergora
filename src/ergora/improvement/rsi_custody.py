@@ -25,6 +25,8 @@ from ergora.storage.assets import check_document_tree, fixed_directory, is_link,
 from ergora.storage.cleanup import remove_tree_at
 from ergora.storage.state import State, now
 
+# Leave space for verifier ownership, sealed digests, selection history and the inventory envelope.
+MAX_PROPOSAL_BYTES = MAX_OUTPUT_BYTES - 4096
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
                                "insufficient_budget", "no_material_benefit", "outside_authority", "inconclusive"})
 INTERVENTION_LAYERS = frozenset({"L1", "L2", "L3", "L4"})
@@ -108,8 +110,11 @@ def _load(db, oid, revision=...):
 
 def _save(db, doc, status, **fields):
     result = {**doc, **fields, "status": status, "revision": doc["revision"] + 1}
+    encoded = _encode(result)
+    if status == "proposed" and len(encoded) > MAX_PROPOSAL_BYTES:
+        raise ValueError(f"RSI proposal exceeds {MAX_PROPOSAL_BYTES} bytes")
     changed = db.execute("""UPDATE optimizations SET document=? WHERE id=? AND project=?
-        AND json_extract(document,'$.revision')=?""", (_encode(result).decode(), doc["id"], doc["project"], doc["revision"]))
+        AND json_extract(document,'$.revision')=?""", (encoded.decode(), doc["id"], doc["project"], doc["revision"]))
     if changed.rowcount != 1:
         raise ValueError("Stale optimization revision")
     return result
@@ -201,14 +206,21 @@ def _reserve(state, project, packet, policy, *, triage):
         return result
 
 
+def _lease_expiry(started, timeout):
+    try:
+        return started + timedelta(seconds=3 * timeout + 60)
+    except OverflowError as error:
+        raise ValueError("Replay timeout exceeds the supported lease") from error
+
+
 def _lease(timeout):
-    started = datetime.now(UTC)
     pid = os.getpid()
     owner = {"pid": pid, "host": socket.gethostname(), "nonce": secrets.token_hex(16)}
     if sys.platform == "linux":
         owner.update(process_identity.identity(pid))
+    started = datetime.now(UTC)
     return {"verification_owner": owner, "verification_started_at": started.isoformat(),
-            "verification_lease_expires_at": (started + timedelta(seconds=3 * timeout + 60)).isoformat()}
+            "verification_lease_expires_at": _lease_expiry(started, timeout).isoformat()}
 
 
 def _local_linux_owner(owner):
@@ -454,14 +466,12 @@ def _preflight(replay, timeout):
             raise ValueError("Ledger exceeds the signed receipt size limit")
         if not _valid_ledger(replay.ledger):
             raise ValueError("Expected a ledger with finite incremental_cost and non-empty avoided_failure")
-    try:
-        return _lease(timeout)
-    except OverflowError as error:
-        raise ValueError("Replay timeout exceeds the supported lease") from error
+    # Check both timedelta and datetime overflow without starting the lease.
+    _lease_expiry(datetime.now(UTC), timeout)
 
 
 def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision, replay: CandidateReplay, timeout: float = 30):
-    lease = _preflight(replay, timeout)
+    _preflight(replay, timeout)
     before, after, verifier = map(_artifact, (replay.before, replay.after, replay.verifier))
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
@@ -471,6 +481,7 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
     selected, verifier_digest = blobs.put_blob(state, after), blobs.put_blob(state, verifier)
     with state.transaction() as db:
         building = _save(db, doc, "building")
+        lease = _lease(timeout)
         verifying = _save(db, building, "verifying", candidate_digest=selected, verifier_digest=verifier_digest, **lease)
     try:
         return _verify(state, verifying, replay, (before, after, verifier), timeout)

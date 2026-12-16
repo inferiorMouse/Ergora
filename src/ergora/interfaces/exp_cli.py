@@ -189,8 +189,7 @@ def _render(result, home):
     return _decision(result)
 
 
-def _write_receipt(path, result):
-    encoded = canonical_json_bytes(result)
+def _write_receipt(path, encoded):
     with assets.fixed_directory(path.parent, "Receipt output", create=True) as fd:
         try:
             if fd is None:
@@ -202,6 +201,15 @@ def _write_receipt(path, result):
                 raise ValueError("Receipt output already exists with different content") from None
 
 
+def _emit_json(encoded):
+    if write_utf8 := getattr(sys.stdout, "write_utf8", None):
+        write_utf8(encoded + b"\n")
+    elif buffer := getattr(sys.stdout, "buffer", None):
+        buffer.write(encoded + b"\n")
+    else:
+        print(encoded.decode("utf-8"))
+
+
 def handle_exp(args):
     state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage"}, existing_only=True)
     try:
@@ -210,13 +218,14 @@ def handle_exp(args):
         raise ValueError(f"Invalid experiment document: {error}") from error
     except sqlite3.Error as error:
         raise ValueError(f"Cannot access experiment evidence: {error}") from error
-    if args.operation in _RECEIPTS and args.out is not None:
-        _write_receipt(args.out, result)
     output = "" if args.json or args.operation in _RECEIPTS else yaml.safe_dump(result, allow_unicode=True, sort_keys=False)
     if output and len(output.encode()) <= MAX_OUTPUT_BYTES:
         print(output, end="")
     else:
-        print(canonical_json_bytes(result).decode())
+        encoded = canonical_json_bytes(result)
+        if args.operation in _RECEIPTS and args.out is not None:
+            _write_receipt(args.out, encoded)
+        _emit_json(encoded)
     if args.operation == "show" and not args.json:
         maybe_emit_advisory(state, result)
     return int(args.operation == "adopt" and args.strict and result["status"] in {"rejected", "inconclusive"})

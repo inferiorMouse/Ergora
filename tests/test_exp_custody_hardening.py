@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -107,6 +108,18 @@ def test_invalid_policy_does_not_reserve(incident, capsys, policy, message):
     assert custody.list_optimizations(state)["decisions"] == []
 
 
+def test_cli_budget_ratio_must_match_policy(incident, tmp_path, capsys):
+    state, _, decision = incident
+    policy = tmp_path / "policy.json"
+    policy.write_bytes(canonical_json_bytes({"budget_ratio": 0.03, "decision": decision}))
+    args = ["triage", "--packet", tmp_path / "incident-packet.json", "--policy", policy, "--json", "--budget-ratio"]
+    assert "Conflicting observer budget ratios" in _cli(state, capsys, *args, "0.05", code=2)
+    with state.connect() as db:
+        assert not db.execute("SELECT 1 FROM optimizations").fetchone()
+        assert not db.execute("SELECT 1 FROM artifact_blobs").fetchone()
+    assert _cli(state, capsys, *args, "0.03")["budget"]["budget_ratio"] == 0.03
+
+
 def test_invalid_proposals_and_conflicting_replays(incident, capsys):
     state, _, decision = incident
     budget = {"campaign_budget": {"tokens": 1000, "wall_seconds": 100}, "budget_ratio": 0.03}
@@ -147,6 +160,10 @@ def test_oversized_expanded_proposal_leaves_no_packet(incident):
 
 @pytest.fixture
 def staged(incident, tmp_path):
+    return _stage(incident, tmp_path)
+
+
+def _stage(incident, tmp_path):
     state, packet, decision = incident
     doc = custody.triage_packet(state, packet=packet, policy={"decision": decision})
     before, after, verifier = (tmp_path / name for name in ("old", "new", "probe.py"))
@@ -156,6 +173,75 @@ def staged(incident, tmp_path):
     args = ["verify", "--id", doc["id"], "--expected-revision", str(doc["revision"]),
             "--before", str(before), "--after", str(after), "--verifier", str(verifier)]
     return state, doc, args
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_path, capsys, complete):
+    state, packet, decision = incident
+    # Measure the normalized record on a separate copy so rejected admissions start with empty tables.
+    sample = State(tmp_path / "sample")
+    with state.connect() as source, sample.connect() as target:
+        source.backup(target)
+    baseline = custody.triage_packet(sample, packet=packet, policy={"decision": decision})
+    sweep = decision["proposal"]["sibling_sweep"]
+    overhead = len(canonical_json_bytes(baseline)) - len(sweep.encode())
+    limit = MAX_OUTPUT_BYTES - 4096
+    for size in (64_883, limit + 1):
+        decision["proposal"]["sibling_sweep"] = "x" * (size - overhead)
+        with pytest.raises(ValueError, match="proposal exceeds"):
+            custody.triage_packet(state, packet=packet, policy={"decision": decision})
+        with state.connect() as db:
+            assert not db.execute("SELECT 1 FROM optimizations").fetchone()
+            assert not db.execute("SELECT 1 FROM artifact_blobs").fetchone()
+    decision["proposal"]["sibling_sweep"] = "x" * (limit - overhead)
+    _, doc, args = _stage(incident, tmp_path)
+    assert len(canonical_json_bytes(doc)) == limit
+    path = tmp_path / "signed"
+    if complete:
+        args.append("--reported-cost-complete")
+    signed = _cli(state, capsys, *args, "--delta-cost=0", "--out", path)
+    sealed, = custody.list_optimizations(state)["decisions"]
+    assert sealed["status"] == "verifying" and sealed["verification_blob"] == canonical_sha256(signed)
+    adopt = ["adopt", "--id", doc["id"], "--verification", path, "--selected-digest", signed["selected_digest"],
+             "--strict", "--json", "--expected-revision"]
+    verdict = _cli(state, capsys, *adopt, signed["revision"], code=int(not complete))
+    assert verdict["status"] == ("eligible" if complete else "inconclusive")
+    if complete:
+        adopted = _cli(state, capsys, *adopt, verdict["revision"], "--approve")
+        assert adopted["status"] == "adopted"
+        verdict = _cli(state, capsys, "revert", "--id", doc["id"], "--expected-revision", adopted["revision"],
+                       "--reason", "recurrence", "--json")
+        assert verdict["status"] == "reverted"
+    assert _cli(state, capsys, "decisions", "--json") == {"decisions": [verdict], "truncated": False}
+
+
+def test_verification_lease_starts_after_artifact_preparation(staged, capsys, monkeypatch):
+    state, doc, args = staged
+    start = datetime(2030, 1, 1, tzinfo=UTC)
+    prepared = start + timedelta(minutes=10)
+    clock = start
+    read = custody.read_regular_bytes
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    def delayed_read(path, **kwargs):
+        nonlocal clock
+        if path == Path(args[-1]):
+            clock = prepared
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(custody, "datetime", Clock)
+    monkeypatch.setattr(custody, "read_regular_bytes", delayed_read)
+    for timeout in ("1e11", "1e300"):
+        assert "lease" in _cli(state, capsys, *args, "--delta-cost=0", "--timeout", timeout, code=2)
+        assert clock == start and custody.list_optimizations(state)["decisions"] == [doc]
+    _cli(state, capsys, *args, "--delta-cost=0", "--timeout", "10")
+    sealed, = custody.list_optimizations(state)["decisions"]
+    assert datetime.fromisoformat(sealed["verification_started_at"]) == prepared
+    assert datetime.fromisoformat(sealed["verification_lease_expires_at"]) == prepared + timedelta(seconds=90)
 
 
 @pytest.mark.parametrize("number", ["nan", "inf", "-inf"])
@@ -264,17 +350,26 @@ def test_receipt_authentication_rejects_rebound_blobs(staged, capsys, tmp_path, 
 
 
 @pytest.mark.parametrize("unbuffered", [False, True])
-def test_strict_adoption_preserves_failure_on_closed_stdout(staged, capsys, tmp_path, unbuffered):
+def test_strict_adoption_preserves_failure_on_closed_stdout(staged, tmp_path, unbuffered):
     state, doc, args = staged
+    env = {**os.environ, "PYTHONIOENCODING": "latin-1"}
+    cli_args = [sys.executable, *(["-u"] if unbuffered else []), "-m", "ergora", "--home", str(state.root), "exp"]
+    ledger = tmp_path / "ledger.json"
+    ledger.write_bytes(canonical_json_bytes({"incremental_cost": 1, "avoided_failure": "café"}))
+    verify = [*cli_args, *args, "--delta-cost=1", "--reported-cost-complete", "--ledger", str(ledger)]
+    raw = subprocess.check_output(verify, env=env, timeout=20)
+    signed = json.loads(raw.decode("utf-8"))
+    assert signed["ledger"]["avoided_failure"] == "café" and raw == canonical_json_bytes(signed) + b"\n"
+    binding = ["--id", doc["id"], "--expected-revision", str(signed["revision"])]
+    assert subprocess.check_output([*cli_args, "receipt", *binding], env=env, timeout=20) == raw
     path = tmp_path / "signed"
-    signed = _cli(state, capsys, *args, "--delta-cost=1", "--reported-cost-complete", "--out", path)
-    command = [sys.executable, *(["-u"] if unbuffered else []), "-m", "ergora", "--home", str(state.root),
-               "exp", "adopt", "--id", doc["id"], "--expected-revision", str(signed["revision"]),
-               "--verification", str(path), "--selected-digest", signed["selected_digest"], "--strict", "--json"]
+    path.write_bytes(raw)
+    command = [*cli_args, "adopt", *binding, "--verification", str(path),
+               "--selected-digest", signed["selected_digest"], "--strict", "--json"]
     reader, writer = os.pipe()
     os.close(reader)
     with os.fdopen(writer, "wb") as stream:
-        result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=20, check=False)
+        result = subprocess.run(command, env=env, stdout=stream, stderr=subprocess.PIPE, timeout=20, check=False)
     assert (result.returncode, result.stderr) == (1, b"")
     current, = custody.list_optimizations(state)["decisions"]
     assert current["status"] == "rejected" and current["revision"] == signed["revision"] + 1

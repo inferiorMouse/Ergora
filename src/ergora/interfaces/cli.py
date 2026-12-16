@@ -1667,6 +1667,19 @@ class _GuardedStdout:
             self._handle_error(error)
             return len(data)
 
+    def write_utf8(self, data: bytes) -> None:
+        """Keep canonical JSON independent of the process text encoding."""
+        if self._broken:
+            return
+        buffer = getattr(self._stream, "buffer", None)
+        if buffer is None:
+            self.write(data.decode("utf-8"))
+            return
+        try:
+            buffer.write(data)
+        except OSError as error:
+            self._handle_error(error)
+
     def writelines(self, lines: Any) -> None:
         if self._broken:
             return
