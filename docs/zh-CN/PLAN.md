@@ -6,11 +6,9 @@
 
 ## 当前交付
 
-[计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档。超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。提交前 Autopilot 与交接全量 515 项、归档测试 69 项均通过。合并前需核对提交对应的验证记录。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。
+[计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档，超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。[Linux 测试分组](delivery/site-and-wheel.md#linux-测试分组)覆盖 89 个模块、4,830 个测试 ID，缩短 HTTP 服务器清理等待后总耗时从 81.58 秒降至 27.41 秒（121 项通过）。
 
-第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
-
-第二阶段 B 待办：依据 W0 测量分 W1–W4 批次整改，重新平衡 CI `linux-groups.json`，清理 `serve_forever(poll_interval=0.01)` 相关的退出等待。
+第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。第二阶段 B 待办：依据 W0 测量分 W1–W4 批次整改。
 
 [逐条裁决与大型审查](delivery/graph-execution.md#逐条裁决与大型审查)在复核前核对原始回执和审批日志。[后续审查与工作区经验](delivery/graph-execution.md#后续审查与工作区经验)保留默认模型轮换，排除不完整的修复证据。
 

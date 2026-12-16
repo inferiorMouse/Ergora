@@ -2,6 +2,14 @@
 
 English · [简体中文](../zh-CN/delivery/site-and-wheel.md)
 
+## Linux test groups
+
+The HTTP test servers now poll every 0.01 seconds. The same 121 review association, issue writeback and research tests passed with 0 skips on both `0f2e0d36` and `ccc8519b`. The local pytest phase timer recorded session wall time of 81.578664 and 27.411543 seconds, respectively. Total teardown time fell from 53.880599 to 0.711427 seconds.
+
+To rebalance `scripts/ci/linux-groups.json`, we sorted 89 modules by local runtime, longest first, and assigned each to the group with the lowest total time so far. Each module and each of the 4,830 collected test IDs appears once across the 6 groups. Hosted CI wall times are pending.
+
+Ruff passed locally. All 191 governance, architecture and CI tests passed, along with all 515 tests in 10 HTTP and issue-server suites, including `tests/test_candidate_observations.py`.
+
 ## Integrated guides and installed wheel
 
 The operator guides now cover specialist proposal handoff, explicitly granted benchmark Jobs and candidate checks. The site contains 80 English and Chinese page pairs. The local qualification bundle identifies the committed source and exact reproducible wheel used by every Linux test group.

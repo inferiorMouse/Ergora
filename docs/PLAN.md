@@ -6,11 +6,9 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. Pre-commit tests passed all 515 Autopilot and handoff cases and 69 archive cases. Check the commit’s own receipts before merge. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline.
+[Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover 89 modules and 4,830 test IDs across 6 groups with faster HTTP server teardown (`0f2e0d36` to `ccc8519b`, 81.58s to 27.41s, 121 passed).
 
-Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`.
-
-Phase 2B pending. Use W0 measurements for remediation waves W1–W4, rebalance CI `linux-groups.json` and clean up teardown with `serve_forever(poll_interval=0.01)`.
+Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`. Phase 2B pending: use W0 measurements for remediation waves W1–W4.
 
 [Audited decisions](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) verify receipts and approval events before follow-up. [Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) retain default rotation and exclude incomplete repair evidence.
 
