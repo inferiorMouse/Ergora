@@ -28,15 +28,17 @@
 Round 1 审查（2+2 四轴） -> 外部执行器修复全部 P0/P1 -> Round 2 审查（跨轴互换模型） -> 修复 -> ... -> 0 P0/P1 放行
 ```
 
-第二轮针对更新后的材料包启动新的 `engineering-review` 运行。在 `ergora workflow autopilot start` 命令中添加 `--swap-review-models`，或在配置中设置 `routing.swap_review_models: true`，默认值为 `false`。
+每次更新材料包后，启动新的 `engineering-review` 运行。指定 `--prior-review` 后，系统逐路径比较审查者声明的模型家族与上一轮已核验的实际模型家族。仅当所有路径都相同时，系统才交换两组绑定，否则保留原路由。使用内置预设的默认配置时，第二轮和第四轮交换，第三轮恢复首轮分配。
 
-该选项要求所有可执行叶节点都是审查者，且整个图恰好声明两组提供方、模型和推理强度组合。每个叶节点切换到另一组，保留原模式和超时。可按预设名或已安装的工作流 ID 启动。用 `--no-advance` 核对冻结路由，并查看 `routing.backend_reason`。每轮都要针对本轮候选核验前序修复和回归。
+自动轮换要求所有可执行叶节点都是审查者，且恰好声明两组提供方、模型和推理强度组合，分别属于两个可识别的模型家族（`gemini`、`gpt` 或 `claude`），各自满足对端叶节点的 `invocation_minimum` 且不含自定义 `executable` 等额外 `backend_request` 字段。只要有一条路径缺失、模型家族未知、启用了 `use_project_bindings`，或在全局、角色或叶节点上显式指定了后端、模型或推理强度，整张图就跳过自动交换。
+
+用 `--no-swap-review-models` 或 `routing.swap_review_models: false` 关闭轮换。用 `--swap-review-models` 或 `routing.swap_review_models: true` 强制从声明的分配开始交换，首轮也可使用。强制交换要求所有可执行叶节点都是审查者，且恰好声明两组不同的绑定。模式和超时保持不变。用 `--no-advance` 核对冻结路由和 `routing.backend_reason`。
 
 ### 复核既有异议
 
 ```sh
 ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
-  --prior-review PREVIOUS_RUN_ID --swap-review-models
+  --prior-review PREVIOUS_RUN_ID
 ```
 
 在同一项目选择新候选，保持原始需求、比较基线和验证范围不变。提供上轮自动驾驶运行 ID。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。

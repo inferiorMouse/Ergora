@@ -192,7 +192,7 @@ def save(state: State, project_id: str, text: str, source: dict, *revision,
     return document
 
 
-LESSON_CATEGORIES = ("falsified_constraints", "verified_win", "failure_signature")
+LESSON_CATEGORIES = ("falsified_constraints", "verified_win", "failure_signature", "verified_resolution")
 
 
 def _line(value, limit: int) -> bool:

@@ -25,6 +25,7 @@ from ergora.autopilot import (
     _provenance,
     _receipts,
     _records,
+    _resolution_signals,
     _rounds,
     _scheduler,
     _sources,
@@ -238,12 +239,12 @@ def _completed(state, directory, run, project, snapshot, *, verified_excerpts=Fa
             or run.get("pending_decision") or run.get("reconciliation") or _store.active_in_flight_list(run)):
         raise ValueError("Observation requires a settled completed run of the selected project")
     _owner_receipts.confirm_acceptance(directory, run)
-    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
-    _completion.load_admitted_acceptance_command(directory, run)
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
-    checked = workflows.inspect_manifest(directory / "manifest", material=selected_benchmark, include_inventory=selected_benchmark)
+    checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=selected_benchmark)
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
+    _scheduler.verify_dispatch_leaves(checked, run, leaves, observation=True)
+    _completion.load_admitted_acceptance_command(directory, run)
     if selected_benchmark:
-        _scheduler.verify_dispatch_leaves(checked, run, run["leaves"])
         _progression.verify_benchmark_history(state, directory, run)
     root = checked["manifest"]["root"]
     if root["digest"] != snapshot or checked.get("owner_run_id") != (run_id if "owner_clock" in run else None):
@@ -863,7 +864,8 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         if run["status"] == "completed":
             completed = _completed(local, directory, run, project, snapshot, verified_excerpts=True)
             tokens = completed.get("agent_tokens", completed["tokens"])
-            signals = _benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
+            signals = (_benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
+                       or _resolution_signals.extract(run, completed, scope))
         else:
             tokens, signals = _failed_lesson(local, directory, run)
             backend, facts = signals[0]["backend"], scope["applicability"]

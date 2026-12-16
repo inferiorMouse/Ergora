@@ -1167,3 +1167,158 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
     assert engine.distill_terminal_lessons(
         state, run["run_id"], synthesis=engine.DistillSynthesisOptions(backend="codex", model="gpt-6.2-sol")
     ) == {"status": "no-new-lesson"}
+
+
+def _workspace_provider(monkeypatch, respond):
+    from ergora.agents import mcp, mcp_audit, mcp_scope, mcp_view
+    from ergora.agents.backend_adapters.codex import CodexBackend
+    from ergora.evidence import mcp_cleanup
+
+    def write_audit(server, *, review=False):
+        path, digest, audit = mcp_cleanup.launch_scope(server)
+        scope = mcp_cleanup.read_scope(path, digest)
+        process = {"pid": 2147483647, "start_ticks": "1", "boot_id": "00000000-0000-4000-8000-000000000000"}
+        events = [{"event": "started", "identity": process, "environment_keys": []},
+                  {"method": "initialize", "success": True, "protocol_version": "2025-11-25"},
+                  {"method": "tools/list", "success": True, "tools": scope["tools"], "protocol_version": "2025-11-25"}]
+
+        def call(tool, arguments, result):
+            payload = {"content": [{"type": "text", "text": json.dumps(result)}]}
+            fields = mcp._audit_call(view, tool, True, payload, arguments)
+            events.append({"method": "tools/call", "success": True, "protocol_version": "2025-11-25", **fields})
+
+        with mcp_view.ResourceView(scope, scope=path) as view:
+            call("list", {}, view.list())
+            if review:
+                assert view.external
+                for uri in view.external:
+                    call("read", {"path": uri}, view.read(uri))
+        events.append({"event": "closed"})
+        raw = b"".join(json.dumps({"pid": process["pid"], "scope_sha256": digest, **e}).encode() + b"\n" for e in events)
+        audit.write_bytes(raw)
+        return raw, audit, digest, scope["tools"]
+
+    async def probe(server, stderr, **kwargs):
+        raw, audit, digest, tools = write_audit(server)
+        return {"initialized": True, "tools": tools, "read_only_probe": "succeeded",
+                "receipt": mcp_audit.native_receipt(raw, audit, digest, expected_tools=tools),
+                "cleanup": mcp_cleanup.verify_cleanup(raw, digest)}
+
+    def command(self, request):
+        write_audit(request.task_mcp, review="Target Leaf: root/review" in request.prompt)
+        doc = respond(request)
+        program = ("import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read()); "
+                   """print('{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}')""")
+        return [sys.executable, "-c", program, str(request.protocol / "result.json")], json.dumps(doc)
+
+    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
+    monkeypatch.setattr(mcp, "probe", probe)
+    monkeypatch.setattr(CodexBackend, "command", command)
+
+
+def _workspace_run(base, monkeypatch, workflow, *, incomplete=False):
+    from fixtures.git_support import commit_files, init_git_repo
+
+    from ergora.autopilot import engine
+    from ergora.autopilot.workspace import identity
+    from ergora.configuration import projects
+    from ergora.definitions import workflows
+
+    state, _, workspace = base
+    repo = workspace / "project"
+    base_head = init_git_repo(repo)
+    monkeypatch.setattr(identity, "_host_workspace_lock_path", lambda _: workspace / "writer.lock")
+    projects.create(state, "demo", repo)
+    workflows.install_preset(state, workflow)
+    trial = workflow == "training-optimization-loop"
+    candidate = None
+
+    def respond(request):
+        nonlocal candidate
+        if "Target Leaf: root/plan" in request.prompt or "Target Leaf: root/diagnose" in request.prompt:
+            return {"summary": "Diagnosed collective barrier deadlock", "artifacts": {"response": "root cause"}}
+        if "Target Leaf: root/execute" in request.prompt or "Target Leaf: root/develop" in request.prompt:
+            assert request.cwd == repo
+            candidate = commit_files(repo, "Fix abort path", {"model.py": "VALUE = 2\n"})
+            return {"summary": "Patched epoch abort path", "artifacts": {"response": "fixed"}}
+        assert "Target Leaf: root/review" in request.prompt and candidate
+        response = json.dumps({"evidence_incomplete": True}) if incomplete else "ok"
+        if trial:
+            payload = persistence.trial_review(candidate, base_head)["artifacts"]["response"]
+            response = json.dumps({**json.loads(payload), "evidence_incomplete": True})
+        return {"summary": "Verified non-collective abort on real callers", "decision": "approve",
+                "artifacts": {"response": response}}
+
+    _workspace_provider(monkeypatch, respond)
+    config = {
+        "project": "demo",
+        "workflow": workflow,
+        "mode": "task-mcp",
+        "goal": "Fix collective barrier deadlock",
+        "workspace_dir": str(repo),
+        "auto_accept": True,
+        "distill_lessons": not trial,
+        "routing": {
+            "backend": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "max",
+            "allow_provider_switch": True,
+            "backend_reason": "Offline workspace-loop distillation fixture",
+        },
+    }
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "completed", run.get("stop_reason")
+    return state, run, base_head, candidate
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.parametrize(("workflow", "diagnosis"), [
+    ("troubleshoot-loop", "Diagnosed collective barrier deadlock"),
+    ("dev-loop", "Patched epoch abort path"),
+    ("dev-loop", None),
+    ("training-optimization-loop", None),
+])
+def test_distill_workspace_resolution_from_original_review(base, monkeypatch, workflow, diagnosis):
+    import hashlib
+
+    from ergora.autopilot import engine, observer_input
+    from ergora.improvement import lessons, memory
+
+    state, run, baseline, head = _workspace_run(base, monkeypatch, workflow, incomplete=diagnosis is None)
+    run_id = run["run_id"]
+    directory = state.root / "autopilot" / "runs" / run_id
+    snapshot = run["admission"]["coverage"]["root_digest"]
+
+    def read():
+        return observer_input.lesson_evidence(state, "demo", run_id, snapshot)
+
+    evidence = read()
+    assert evidence["verified"] and head != baseline
+    stored = persistence.document(directory)
+    if diagnosis is None:
+        assert not evidence["signals"] and not memory.records(state, "demo")
+        if "settlement" in stored:
+            assert stored["settlement"].pop("evidence_incomplete") is True
+            persistence.replace_document(directory, stored)
+            assert not read()["verified"]
+        return
+
+    attempt = run["node_states"]["root/review"]["last_run_id"]
+    uri = f"runs/{attempt}/result.json"
+    result = state.root / uri
+    card, = memory.records(state, "demo")
+    assert card["source"] == {"uri": uri, "revision": hashlib.sha256(result.read_bytes()).hexdigest()}
+    assert f"Verified resolution {head[:12]} (base {baseline[:12]}, review {attempt})" in card["text"]
+    assert f"{diagnosis} -> Verified non-collective abort on real callers" in card["text"]
+    recalled = lessons.recall_lessons(state, "demo", repo_scope=run["initial_context"]["repo_scope"])
+    assert [h["category"] for h in recalled["handles"]] == ["verified_resolution"]
+    assert engine.distill_terminal_lessons(state, run_id) == {"status": "no-new-lesson"}
+
+    stored["leaves"].reverse()
+    persistence.replace_document(directory, stored)
+    assert not read()["verified"]
+    stored["leaves"].reverse()
+    persistence.replace_document(directory, stored)
+    assert read()["verified"]
+    result.write_bytes(result.read_bytes() + b" ")
+    assert not read()["verified"]

@@ -4,6 +4,16 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Follow-up reviews and workspace lessons
+
+Follow-up review compares each declared model family with the last verified effective family before selecting routes. Explicit routes and an explicit opt-out survive profile export. Autopilot checks the new candidate against the prior ledger after freezing the review packet.
+
+Workspace resolution uses the frozen graph, sealed workspace capture and original review result. Benchmark and diagnostic evidence retain priority. A trial must advance the incumbent with complete evidence. A benchmark seed alone cannot produce a repair card.
+
+Local Linux source checks passed all 15 selected Autopilot cases and 120 governance and architecture cases. Memory, policy, experience and timing passed 404 cases with two timing failures. After review, all four workspace cases passed, including an added rejection of incomplete evidence in an approved development run. The checks used real Git commits with substitute providers. Both code maps, preset synchronization, Ruff, Pyright and public hygiene passed.
+
+On NFS, preparation left less than 0.8 seconds of the one-second silence test and cancellation arrived before launch in the output flood test. Both failures reproduced on the unchanged baseline. Seven additional regressions passed. A separate review ledger check exceeded its 15-second leaf timeout on both revisions and also passed once on the baseline. Local-disk timing, live providers and external confidentiality rules remain unverified.
+
 ## Live reads and event replay
 
 Read-only queries now wait 10, 25 and 50 ms for a missing WAL index before raising `WalWithoutShmError`. Project lookup and blob verification leave the original index absent. Local recall checks the database and WAL again after reading a private copy. A concurrent write forced two reads of the same exposure and the metrics counted it once.
@@ -42,7 +52,7 @@ Use `ergora exp list` to locate a run, `show` to inspect a snapshot, `read` with
 
 `ergora exp failures` groups failures from the first event forward. Human summaries suggest inspection for a deterministic host defect or a recurring behavioral or agent-caused failure. `ergora exp inspect` verifies receipts and optionally publishes a sealed packet. `ergora exp dismiss` records a project, cluster and version decision in the existing optimization table. Use the resulting packet for [incident decisions](#incident-decisions).
 
-Workspace lessons require a structured hypothesis and contradiction under `falsified_constraints`. The required independent reviewer must confirm the producer’s observation and identify the captured artifact by digest, or supply the original verified trial constraint. The captured end commit scopes the lesson. Cross-commit recall requires matching environment facts and an independent target witness matching the stored witness. A correction cannot extend recall beyond 30 days from the recorded terminal time.
+Diagnostic workspace lessons require a structured hypothesis and contradiction under `falsified_constraints`. The required independent reviewer must confirm the producer’s observation and identify the captured artifact by digest, or supply the original verified trial constraint. The captured end commit scopes the lesson. Cross-commit recall requires matching environment facts and an independent target witness matching the stored witness. A correction cannot extend recall beyond 30 days from the recorded terminal time.
 
 Source checks exercised missing sidecars, early failures, dismissal, snapshot drift, evidence integrity and blind recall isolation. A local synthetic replay of 13,800 events across 30 runs took 12 ms for one hint, 274 ms for clustering and 395 ms for inspection. These measurements exclude live receipt verification and provider calls. Git-dependent checks and production measurements remain open.
 

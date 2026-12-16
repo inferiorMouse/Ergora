@@ -72,7 +72,6 @@ from ergora.autopilot._types import (
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import recovery as ws_recovery
 from ergora.autopilot.workspace import rollback as ws_rollback
-from ergora.configuration import catalog
 from ergora.definitions import graph_contracts
 from ergora.development.review import findings, ledger, preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
@@ -190,11 +189,12 @@ def _apply_budget_start_overrides(merged: dict[str, Any], options: StartOptions)
 
 def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
     merged = _copy_config_for_overrides(config, options)
-    if options.swap_review_models:
-        routing = merged.get("routing", {})
+    if options.swap_review_models is not None:
+        raw = merged.get("routing")
+        routing = {} if raw is None else raw
         if not isinstance(routing, dict):
             raise ValueError("Autopilot routing must be a mapping")
-        merged["routing"] = {**routing, "swap_review_models": True}
+        merged["routing"] = {**routing, "swap_review_models": options.swap_review_models}
     if options.goal is not None:
         merged["goal"] = options.goal
     if options.workspace_dir is not None:
@@ -487,28 +487,29 @@ def _admit_topology(stub_run, previewed, bundled):
     return slots, kind
 
 
-def _swap_review_models(config: dict, previewed: dict) -> None:
+def _swap_review_models(config: dict, previewed: dict, prior_rounds: list[dict] | None = None) -> None:
     routing = config["routing"]
-    if not routing.get("swap_review_models"):
+    swap = routing.get("swap_review_models")
+    if swap is False:
         return
-    requests = {}
-    for node in previewed["instances"]:
-        if node["kind"] not in ("agent", "tool"):
-            continue
-        if node.get("role") != "reviewer" or node["kind"] != "agent":
-            raise ValueError("Model rotation requires reviewer-only leaves")
-        request = node["backend_request"]
-        spec = catalog.tool_effort_spec(request["tool"])
-        if not spec or not request.get("model") or not request.get(spec[0]):
-            raise ValueError("Model rotation requires declared model and effort bindings")
-        requests[node["path"]] = (request["tool"], request["model"], request[spec[0]])
-    families = set(requests.values())
-    if len(families) != 2:
-        raise ValueError("Model rotation requires exactly two distinct reviewer backend requests")
+    if swap is True:
+        requests = _provenance.reviewer_requests(previewed)
+        reason = "Explicit routing.swap_review_models"
+    else:
+        if not prior_rounds:
+            return
+        try:
+            requests = _provenance.reviewer_requests(previewed)
+        except ValueError:
+            return
+        if not _provenance.needs_rotation(requests, routing, prior_rounds[-1]) or not _provenance.rotation_compatible(previewed, requests):
+            return
+        reason = "Automatic follow-up review model rotation"
+    bindings = set(requests.values())
     for path, current in requests.items():
-        (backend, model, effort), = families - {current}
+        (backend, model, effort), = bindings - {current}
         routing.setdefault("node_overrides", {}).setdefault(path, {}).update(backend=backend, model=model, effort=effort)
-    routing.update(allow_provider_switch=True, backend_reason="Explicit routing.swap_review_models")
+    routing.update(allow_provider_switch=True, backend_reason=reason)
 
 
 def _round_options(previewed, config, leaves, opts, timeouts):
@@ -840,14 +841,13 @@ def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
 
 
-def _admit_review_context(state: State, run_id: str | None, config: dict, context: dict, graph: dict) -> None:
-    if findings.engineering(graph) and "review_packet" in context:
-        ledger.candidate({**context, "repo_view": config["inputs"].get("repo_view", {})})
+def _admit_review_context(state: State, opts: StartOptions, config: dict, graph: dict) -> dict:
+    run_id = opts.prior_review
     if run_id is None:
-        return
+        return {}
     directory, prior = _store.load_run_state(state, run_id)
     if (not findings.engineering(graph) or not findings.engineering(prior["workflow"])
-            or prior["project"] != config["project"] or "review_packet" not in context
+            or prior["project"] != config["project"] or opts.review_packet is None
             or prior["status"] not in ("awaiting_acceptance", "completed", "aborted")):
         raise ValueError("Select a settled engineering review of the same project and a new packet")
     report = prior.get("acceptance_report") or {}
@@ -866,11 +866,18 @@ def _admit_review_context(state: State, run_id: str | None, config: dict, contex
     owners = {node["path"] for node in graph["instances"] if node.get("role") == "reviewer" and node["kind"] == "agent"}
     if missing := ledger.blocker_owners(rounds) - owners:
         raise ValueError(f"Re-review would orphan open blockers owned by {sorted(missing)}")
-    current = ledger.candidate(context)
+    return {"prior_review": rounds}
+
+
+def _validate_review_candidate(config: dict, graph: dict, context: dict) -> None:
+    if not findings.engineering(graph) or "review_packet" not in context:
+        return
+    current = ledger.candidate({**context, "repo_view": config["inputs"].get("repo_view", {})})
+    if not (rounds := context.get("prior_review")):
+        return
     if (current["baseline"] != rounds[0]["baseline"]
             or any(record["candidate_head"] == current["candidate_head"] for record in rounds)):
         raise ValueError("Re-review requires an unchanged baseline and requirements with a new candidate")
-    context["prior_review"] = rounds
 
 
 def _prepare_start_admission(
@@ -892,10 +899,7 @@ def _prepare_start_admission(
     stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
     slots, kind = _admit_topology(stub_run, previewed, bundled)
     profiles.bind_workflow_budget(config, kind)
-    definitions_root = state.root
     benchmark_grant = config.get("loop", {}).get("benchmark")
-    _swap_review_models(config, previewed)
-    _validate_override_paths(config, effective_leaves)
     base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
     effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
@@ -906,14 +910,19 @@ def _prepare_start_admission(
         config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
     _projections.validate_run_projections(stub_run)
     _check_review_inputs(stub_run, opts)
+    # Resolve verified history before routes, and freeze evidence only after modes are known.
+    initial_context = _admit_review_context(state, opts, config, previewed)
+    _swap_review_models(config, previewed, initial_context.get("prior_review"))
+    _validate_override_paths(config, effective_leaves)
     project_skills = _resolve_project_skills(state, stub_run)
     timeouts = profiles.resolve_timeouts(config, effective_leaves, previewed["instances"], preset_map, kind)
     options = _round_options(previewed, config, effective_leaves, opts, timeouts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
-    initial_context, repo_paths = _freeze_start_context(
+    snapshot, repo_paths = _freeze_start_context(
         config, project, (effective_leaves, admission_meta), opts, artifacts,
     )
-    _admit_review_context(state, opts.prior_review, config, initial_context, previewed)
+    initial_context.update(snapshot)
+    _validate_review_candidate(config, previewed, initial_context)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     leaf_modes = {leaf["path"]: _agent_receipts.effective_leaf_mode(config, leaf["path"], run=stub_run)
@@ -948,7 +957,7 @@ def _prepare_start_admission(
         for leaf in effective_leaves if leaf["readonly_safe"] and leaf_modes[leaf["path"]] == "text-only"
         for path in leaf["permissions"]["read"]
     )
-    skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(definitions_root, previewed, routes)
+    skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(state.root, previewed, routes)
     all_diagnostics: list[dict[str, Any]] = [
         *mode_diags,
         *flow_map_diags,
@@ -988,11 +997,9 @@ def _prepare_start_admission(
         "repo_paths": repo_paths,
         "owner_clock": owner_clock,
         "leaf_bindings": bound.leaf_bindings,
-        "definitions_root": definitions_root,
+        "definitions_root": state.root,
         "project_skills": project_skills,
-        "root_id": root_id,
-        "root_version": root_version,
-        "preset_id": preset_id,
+        "root_id": root_id, "root_version": root_version, "preset_id": preset_id,
         "grant": grant,
         "previewed": previewed,
         "leaves": effective_leaves,

@@ -1098,3 +1098,40 @@ def test_lesson_insert_rechecks_run_after_waiting_for_a_writer(memories):
             assert observed.wait(timeout=5)
         assert pending.result(timeout=5)["status"] == "no-new-lesson"
     assert not memory.list_active_local(memories, "alpha")
+
+
+def test_verified_resolution_preserves_review_source_in_shared_recall(memories, tmp_path):
+    import hashlib
+
+    from ergora.improvement import lessons, shared_cases
+
+    scope = {**_lesson_scope(), "commit": "1" * 64}
+    signal = {"category": "verified_resolution", "base_commit": scope["commit"], "head_commit": "2" * 64,
+              "review_attempt": "review", "diagnosis": "Workers hung at a barrier", "resolution": "Abort verified",
+              "source": {"uri": "runs/review/result.json", "revision": "c" * 64}}
+    evidence = _lesson_observation(memories, terminal_status="completed", repo_scope=scope, signals=[signal])
+    with memories.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET status='completed' WHERE run_id='original'")
+    card = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence)["card"]
+    draft = tmp_path / "resolution.md"
+    draft.write_text(shared_cases.lesson_draft(card), encoding="utf-8")
+    library = tmp_path / "library"
+    library.mkdir()
+    digest = hashlib.sha256(draft.read_bytes()).hexdigest()
+    record = shared_cases.publish(library, draft, expected_revision=0, sha256=digest)["record"]
+    assert record["sources"] == [signal["source"]]
+    memory.delete(memories, "alpha", card["id"], card["revision"])
+    recalled = lessons.recall_lessons(memories, "alpha", repo_scope={**scope, "shared_library": str(library)})
+    handle, = recalled["handles"]
+    assert handle["uri"] == f"shared-case://{card['id']}/1" and handle["category"] == "verified_resolution"
+
+
+@pytest.mark.parametrize(("status", "head"), [("failed", "2" * 40), ("completed", "1" * 40), ("completed", "2" * 7)])
+def test_resolution_requires_completed_change(memories, status, head):
+    from ergora.improvement import lessons
+
+    signal = {"category": "verified_resolution", "base_commit": _lesson_scope()["commit"], "head_commit": head,
+              "review_attempt": "review", "diagnosis": "Hang", "resolution": "Abort verified",
+              "source": {"uri": "runs/review/result.json", "revision": "c" * 64}}
+    evidence = _lesson_observation(memories, terminal_status=status, signals=[signal])
+    assert lessons.select_lesson_signal(evidence) == {"status": "no-new-lesson"}

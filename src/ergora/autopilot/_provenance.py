@@ -501,15 +501,75 @@ def validate_fallback_binding(
     return candidate
 
 
+def model_family(model: object) -> str | None:
+    if not isinstance(model, str):
+        return None
+    return next((name for name in ("gpt", "gemini", "claude") if model.startswith(name + "-")), None)
+
+
+def reviewer_requests(previewed: dict) -> dict[str, tuple[str, str, str]]:
+    requests = {}
+    for node in previewed["instances"]:
+        if node["kind"] not in ("agent", "tool"):
+            continue
+        if node.get("role") != "reviewer" or node["kind"] != "agent":
+            raise ValueError("Model rotation requires reviewer-only leaves")
+        request = node.get("backend_request") or {}
+        spec = catalog.tool_effort_spec(request.get("tool", ""))
+        if not spec or not request.get("model") or not request.get(spec[0]):
+            raise ValueError("Model rotation requires declared model and effort bindings")
+        requests[node["path"]] = (request["tool"], request["model"], request[spec[0]])
+    if len(set(requests.values())) != 2:
+        raise ValueError("Model rotation requires exactly two distinct reviewer backend requests")
+    return requests
+
+
+def needs_rotation(requests: dict[str, tuple[str, str, str]], routing: dict, previous: dict) -> bool:
+    """Swap only when every untouched default repeats the last observed family."""
+    if routing.get("use_project_bindings") or any(
+        routing.get(key) is not None
+        for key in ("backend", "model", "effort", "review_backend", "review_model", "review_effort")
+    ):
+        return False
+    overrides = routing.get("node_overrides", {})
+    if any({"backend", "model", "effort"}.intersection(overrides.get(path, {})) for path in requests):
+        return False
+    defaults = {path: model_family(model) for path, (_, model, _) in requests.items()}
+    families = set(defaults.values())
+    if None in families or len(families) != 2:
+        return False
+    observed = {row["reviewer_instance"]: model_family(row.get("provenance", {}).get("effective_model"))
+                for row in previous["reviews"]}
+    return all(observed.get(path) == family for path, family in defaults.items())
+
+
+def rotation_compatible(previewed: dict, requests: dict[str, tuple[str, str, str]]) -> bool:
+    """Confirm every swapped reviewer binding can be represented without losing fields or floor."""
+    bindings = set(requests.values())
+    instances = {node["path"]: node for node in previewed["instances"] if node["kind"] == "agent"}
+    for path, current in requests.items():
+        declared = instances[path].get("backend_request") or {}
+        declared_spec = catalog.tool_effort_spec(declared.get("tool", ""))
+        if not declared_spec or set(declared) - {"tool", "model", declared_spec[0]}:
+            return False
+        (backend, model, effort), = bindings - {current}
+        spec = catalog.tool_effort_spec(backend)
+        if not spec:
+            return False
+        candidate = {"tool": backend, "model": model, spec[0]: effort}
+        try:
+            catalog.validate_agent_minimum(
+                candidate, instances[path].get("invocation_minimum"), allow_provider_switch=True,
+            )
+        except ValueError:
+            return False
+    return True
+
+
 def achieved_rotation(previous: dict, current: dict) -> bool:
     """Count only observed transitions between known model families."""
-    def family(entry: dict) -> str | None:
-        model = entry.get("effective_model")
-        if not isinstance(model, str):
-            return None
-        return next((name for name in ("gpt", "gemini", "claude") if model.startswith(name + "-")), None)
-
-    original, actual = family(previous), family(current)
+    original = model_family(previous.get("effective_model"))
+    actual = model_family(current.get("effective_model"))
     return bool(original and actual and original != actual)
 
 

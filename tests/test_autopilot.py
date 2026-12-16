@@ -8843,6 +8843,169 @@ def test_swap_review_models_freezes_opposite_family_with_reason(tmp_path, capsys
     assert "swap_review_models" not in profiles.load_profile(state, "review")["config"]["routing"]
 
 
+@pytest.fixture
+def review_candidates(tmp_path, monkeypatch):
+    from fixtures.autopilot_support import workspace_reply
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.development.review import packets
+
+    if sys.platform != "linux":
+        pytest.skip("Native reviewer receipt replay requires Linux")
+    repo, _, options = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo-proj", repo)
+    reply = {"summary": "Reviewed", "decision": "approve", "artifacts": CLEAN_REVIEW}
+    monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, reply))
+    write_stub_cli(tmp_path, "codex", f"""import json, pathlib, sys
+sys.stdin.read()
+pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(json.dumps({reply!r}))
+print(json.dumps({{"type": "turn.completed"}}))
+""")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    def packet(index):
+        directory = tmp_path / f"packet-{index}"
+        (repo / "src/train.py").write_text(f"VALUE = {index + 2}\n")
+        packet_git(repo, "add", ".")
+        options["head"] = packet_commit(repo, f"Review candidate {index}")
+        packets.prepare(repo, destination=directory, **options)
+        return directory
+
+    config = {**_REVIEW_CONFIG, "mode": "text-only"}
+    first = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=packet(1)))
+    assert first["status"] == "completed", first["stop_reason"]
+    return state, config, first, packet
+
+
+def test_prior_review_alternates_observed_families_on_all_four_paths(review_candidates):
+    state, config, run, packet = review_candidates
+    paths = ["root/architecture", "root/correctness", "root/code-quality", "root/test-quality"]
+    for index in range(1, 5):
+        if index > 1:
+            opts = engine.StartOptions(review_packet=packet(index), prior_review=run["run_id"])
+            run = engine.start_run(state, raw_config=config, options=opts)
+            assert run["status"] == "completed", run["stop_reason"]
+        history = run["acceptance_report"]["review_ledger"]["rounds"]
+        assert len(history) == index
+        observed = {row["reviewer_instance"]: row["provenance"] for row in history[-1]["reviews"]}
+        expected = ["gemini", "gpt"] if index % 2 else ["gpt", "gemini"]
+        assert [observed[path]["effective_model"].split("-")[0] for path in paths] == expected * 2
+        assert all(observed[path]["rotation_achieved"] is (index > 1) for path in paths)
+        routing = run["config"]["routing"]
+        if index % 2:
+            assert not routing["node_overrides"] and not routing["allow_provider_switch"]
+        else:
+            assert routing["allow_provider_switch"] and routing["backend_reason"] == "Automatic follow-up review model rotation"
+
+
+def test_prior_review_opt_out_survives_cli_profile_and_yaml(review_candidates, tmp_path, capsys):
+    state, config, first, packet = review_candidates
+    profiles.save_profile(state, "fixed", {**config, "routing": {"swap_review_models": False}})
+    saved = profiles.load_profile(state, "fixed")
+    exported = tmp_path / "profile.yaml"
+    exported.write_text(profiles.export_profile_yaml(saved))
+    raw = tmp_path / "review.json"
+    raw.write_text(json.dumps({**config, "routing": None}))
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance",
+               "--prior-review", first["run_id"], "--review-packet", str(packet(2))]
+    for args in (["--profile", "fixed"], [str(exported)], [str(raw), "--no-swap-review-models"]):
+        assert cli.main([*command, *args]) == 0
+        run = json.loads(capsys.readouterr().out)
+        assert run["config"]["routing"]["swap_review_models"] is False
+        assert run["admission"]["routes"] == first["admission"]["routes"]
+    # Positive CLI control: omitting both swap flags activates automatic rotation on --prior-review.
+    assert cli.main([*command, str(raw)]) == 0
+    auto = json.loads(capsys.readouterr().out)
+    assert "swap_review_models" not in auto["config"]["routing"]
+    assert auto["config"]["routing"]["backend_reason"] == "Automatic follow-up review model rotation"
+    assert len(auto["initial_context"]["prior_review"]) == 1
+    first_routes = {r["path"]: (r["tool"], r["model"]) for r in first["admission"]["routes"]}
+    auto_routes = {r["path"]: (r["tool"], r["model"]) for r in auto["admission"]["routes"]}
+    assert all({first_routes[p], auto_routes[p]} == set(first_routes.values()) for p in first_routes)
+
+
+def test_prior_review_respects_explicit_model_delegation_and_leaf_routes(review_candidates, tmp_path, capsys):
+    state, config, first, packet = review_candidates
+    codex = tmp_path / "custom.toml"
+    codex.write_text('model = "gpt-custom-reviewer"\n')
+    candidate = packet(2)
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance",
+               "--review-packet", str(candidate), "--profile", "review", "--codex-config", str(codex)]
+    for routing in (
+        {"review_backend": "codex", "review_effort": "xhigh"},
+        {"backend": "codex", "effort": "xhigh", "allow_provider_switch": True, "backend_reason": "Codex only"},
+        {"node_overrides": {"root/architecture": {"backend": "codex", "model": "gpt-custom-reviewer", "effort": "xhigh"}}},
+    ):
+        profiles.save_profile(state, "review", {**config, "routing": routing})
+        assert cli.main(command) == 0
+        baseline = json.loads(capsys.readouterr().out)
+        assert cli.main([*command, "--prior-review", first["run_id"]]) == 0
+        followup = json.loads(capsys.readouterr().out)
+        assert followup["config"]["routing"] == baseline["config"]["routing"]
+        routes = followup["admission"]["routes"]
+        assert routes == baseline["admission"]["routes"]
+        assert next(row for row in routes if row["path"] == "root/architecture")["model"] == "gpt-custom-reviewer"
+    # Unauthorized top-level provider switch and use_project_bindings must not be bypassed by automatic rotation.
+    for blocked in ({"backend": "codex", "effort": "xhigh"}, {"use_project_bindings": True}):
+        with pytest.raises(ValueError, match="Agent invocation minimum"):
+            engine.start_run(
+                state,
+                raw_config={**config, "routing": blocked},
+                options=engine.StartOptions(
+                    auto_advance=False, prior_review=first["run_id"], review_packet=candidate, codex_config=str(codex),
+                ),
+            )
+    # Non-model node overrides (mode + timeout) preserve fields across automatic rotation.
+    preserved = engine.start_run(
+        state,
+        raw_config={**config, "routing": {"node_overrides": {"root/architecture": {"mode": "text-only", "leaf_timeout_seconds": 600}}}},
+        options=engine.StartOptions(auto_advance=False, prior_review=first["run_id"], review_packet=candidate),
+    )
+    arch = preserved["config"]["routing"]["node_overrides"]["root/architecture"]
+    assert arch["backend"] == "codex" and arch["mode"] == "text-only" and arch["leaf_timeout_seconds"] == 600
+    assert preserved["config"]["routing"]["backend_reason"] == "Automatic follow-up review model rotation"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["same-family", "renamed", "unknown", "declared-unknown", "partial", "incompatible-minimum", "custom-executable", "fallback-shifted"],
+)
+def test_automatic_swap_requires_two_families_and_complete_matching_history(case):
+    codex = {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high" if case == "incompatible-minimum" else "xhigh"}
+    other = (dict(codex, reasoning_effort="high") if case == "same-family" else
+             {"tool": "codex", "model": "custom-reviewer", "reasoning_effort": "xhigh"} if case == "declared-unknown" else
+             {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+              **({"executable": "custom/agy"} if case == "custom-executable" else {})})
+    minimum_a = {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"} if case == "incompatible-minimum" else None
+    minimum_b = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"} if case == "incompatible-minimum" else None
+    graph = {"instances": [
+        {"kind": "agent", "role": "reviewer", "path": "root/a", "backend_request": codex, "invocation_minimum": minimum_a},
+        {"kind": "agent", "role": "reviewer", "path": "root/b", "backend_request": other, "invocation_minimum": minimum_b},
+    ]}
+    prior = {"unknown": "unrecognized", "partial": "claude-sonnet", "fallback-shifted": codex["model"]}.get(case, other["model"])
+    reviews = [
+        {"reviewer_instance": "root/a", "provenance": {"declared_model": codex["model"], "effective_model": codex["model"]}},
+        {"reviewer_instance": "root/old" if case == "renamed" else "root/b",
+         "provenance": {"declared_model": other["model"], "effective_model": prior}},
+    ]
+    config = {"routing": {}}
+    engine._swap_review_models(config, graph, [{"reviews": reviews}])
+    assert config == {"routing": {}}
+    # Paired positive control: swapped declared_model with matching effective_model DOES rotate.
+    if case == "fallback-shifted":
+        matched = [
+            {"reviewer_instance": "root/a", "provenance": {"declared_model": other["model"], "effective_model": codex["model"]}},
+            {"reviewer_instance": "root/b", "provenance": {"declared_model": codex["model"], "effective_model": other["model"]}},
+        ]
+        rotated = {"routing": {}}
+        engine._swap_review_models(rotated, graph, [{"reviews": matched}])
+        assert rotated["routing"]["backend_reason"] == "Automatic follow-up review model rotation"
+        assert rotated["routing"]["node_overrides"]["root/a"]["backend"] == "antigravity-cli"
+        assert rotated["routing"]["node_overrides"]["root/b"]["backend"] == "codex"
+
+
 @pytest.mark.parametrize("workflow", ["ergora-orthogonal-review", "fork-review"])
 def test_swap_resolves_installed_reviewer_graph(tmp_path, workflow):
     from fixtures.review_support import install_review_fork
@@ -8892,15 +9055,16 @@ def test_swap_review_models_rejects_wrong_workflow_and_nonboolean(tmp_path):
     base = {"project": "demo", "workflow": "engineering-review", "routing": {"swap_review_models": True}}
     assert profiles.normalize_config(base)["routing"]["swap_review_models"] is True
     disabled = profiles.normalize_config({**base, "routing": {"swap_review_models": False}})
-    assert disabled == profiles.normalize_config({**base, "routing": {}})
+    assert disabled["routing"]["swap_review_models"] is False
     state, _ = _make_project(tmp_path)
     single = install_review_fork(state, tmp_path / "fork", single=True)
     for workflow, message in [("dev-loop", "reviewer-only"), (single, "exactly two")]:
         with pytest.raises(ValueError, match=message):
             engine.start_run(state, raw_config={**_REVIEW_CONFIG, "workflow": workflow},
                              options=engine.StartOptions(auto_advance=False, swap_review_models=True))
-    with pytest.raises(ValueError, match="swap_review_models"):
-        profiles.normalize_config({**base, "routing": {"swap_review_models": "true"}})
+    for value in ("true", None, 0):
+        with pytest.raises(ValueError, match="swap_review_models"):
+            profiles.normalize_config({**base, "routing": {"swap_review_models": value}})
 
 @pytest.mark.parametrize("severity", ["P0", "P1", "P2"])
 @pytest.mark.parametrize("trigger", [None, "  ", "Load an empty batch"])

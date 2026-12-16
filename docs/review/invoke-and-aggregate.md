@@ -28,15 +28,17 @@ When `engineering-review` cooperates with an external coding executor, treat rev
 Round 1 review (2+2 axes) -> external executor fixes all P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
 ```
 
-For the second pass, start a new `engineering-review` run against the updated packet. Add `--swap-review-models` to `ergora workflow autopilot start` or set `routing.swap_review_models: true` in the config. The default is `false`.
+Start a new `engineering-review` run for each updated packet. With `--prior-review`, Autopilot compares each reviewer’s declared model family with the effective family recorded for that path in the last verified round. If every path matches, it swaps the two declared bindings. Otherwise it leaves the routes unchanged. With the bundled defaults, rounds two and four swap and round three returns to the original assignments.
 
-Every executable leaf must be a reviewer. The graph must declare exactly two distinct combinations of provider, model and effort. Each leaf switches to the other combination and keeps its mode and timeouts. You can use a preset name or an installed workflow ID. Inspect the frozen routes with `--no-advance` and check `routing.backend_reason`. Each pass must verify previous fixes and regressions against its own candidate.
+Automatic rotation requires reviewer-only leaves and exactly two provider, model and effort combinations from two recognized families (`gemini`, `gpt`, or `claude`), each compatible with the opposite leaves’ `invocation_minimum` and free of extra `backend_request` fields such as custom `executable` paths. A missing path, unknown family, `use_project_bindings`, or explicit backend, model or effort override at global, role or leaf level skips the swap for the entire graph.
+
+Use `--no-swap-review-models` or `routing.swap_review_models: false` to opt out. Use `--swap-review-models` or `routing.swap_review_models: true` to force the swap from the declared assignments, even on the first run. Forced swaps require reviewer-only leaves and exactly two distinct bindings. Modes and timeouts stay in place. Use `--no-advance` to inspect frozen routes and `routing.backend_reason`.
 
 ### Recheck earlier objections
 
 ```sh
 ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
-  --prior-review PREVIOUS_RUN_ID --swap-review-models
+  --prior-review PREVIOUS_RUN_ID
 ```
 
 Use a new candidate in the same project with unchanged requirements, comparison baseline and review scope. Supply the previous Autopilot run ID. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.

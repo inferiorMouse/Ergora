@@ -139,15 +139,16 @@ def _verify_frozen_leaf_dependencies(
 
 
 def verify_dispatch_leaves(
-    manifest: dict[str, Any], run: dict[str, Any], selected: list[dict[str, Any]],
+    manifest: dict[str, Any], run: dict[str, Any], selected: list[dict[str, Any]], *, observation: bool = False,
 ) -> list[dict[str, Any]]:
-    """Verify frozen membership and leaf dependencies against the frozen manifest."""
+    """Check the complete frozen graph before dispatch or observation."""
     resolved = _verify_frozen_leaf_dependencies(manifest, run, complete=True)
+    if (observation or "owner_clock" in run) and [leaf["path"] for leaf in run["leaves"]] != [leaf["path"] for leaf in resolved]:
+        raise ValueError("Autopilot leaf order differs from its frozen graph")
+    if observation and any(saved.get("readonly_safe") != frozen["readonly_safe"] for saved, frozen in zip(run["leaves"], resolved, strict=True)):
+        raise ValueError("Autopilot leaf readonly_safe differs from its frozen graph")
     if "owner_clock" not in run:
         return selected
-    paths = [leaf["path"] for leaf in run["leaves"]]
-    if paths != [leaf["path"] for leaf in resolved]:
-        raise ValueError("Owner-backed Autopilot leaf order differs from its frozen graph")
     by_path = {leaf["path"]: leaf for leaf in resolved}
     return [by_path[leaf["path"]] for leaf in selected]
 

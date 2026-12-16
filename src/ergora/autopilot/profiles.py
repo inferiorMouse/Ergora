@@ -634,20 +634,18 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         "backend": backend,
         "model": model,
         "effort": effort,
-        "use_project_bindings": _require_bool(
-            raw.get("use_project_bindings", False),
-            "routing.use_project_bindings",
-        ),
+        "use_project_bindings": _require_bool(raw.get("use_project_bindings", False), "routing.use_project_bindings"),
         "codex_config": codex_config,
         "review_backend": review_backend,
         "review_model": review_model,
         "review_effort": review_effort,
-        **({"swap_review_models": True} if _require_bool(raw.get("swap_review_models", False), "routing.swap_review_models") else {}),
         "allow_provider_switch": allow_switch,
         "backend_reason": backend_reason,
         **({"backend_configs": backend_configs} if backend_configs else {}),
         **({"node_overrides": node_overrides} if node_overrides else {}),
     }
+    if "swap_review_models" in raw:
+        normalized["swap_review_models"] = _require_bool(raw["swap_review_models"], "routing.swap_review_models")
     # Leaf routing overrides can change the backend/model/effort pair checked at admission.
     if not any(
         key in override for override in node_overrides.values() for key in ("backend", "model", "effort")
@@ -1209,7 +1207,8 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
     clean["budget"] = declared_budget(normalized["budget"])
     if "loop" in normalized:
         clean["loop"] = normalized["loop"]
-    routing = {k: v for k, v in normalized["routing"].items() if v not in (None, False)}
+    routing = {k: v for k, v in normalized["routing"].items()
+               if v is not None and (v is not False or k == "swap_review_models")}
     if routing:
         clean["routing"] = routing
     clean["checkpoints"] = normalized["checkpoints"]

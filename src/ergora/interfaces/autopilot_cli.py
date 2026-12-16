@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -809,7 +810,7 @@ def _add_run_output_arguments(parser: Any) -> None:
     parser.add_argument("--compact", action="store_true", help="Omit large inline text from JSON run output")
 
 
-def _register_run_parsers(ops: Any) -> None:
+def _register_start_parser(ops: Any) -> None:
     start_cmd = ops.add_parser("start", help="Launch an Autopilot run from a config file or saved profile")
     start_cmd.add_argument("config", nargs="?", type=Path, help="Optional YAML/TOML/JSON config file")
     start_cmd.add_argument("--profile", help="Saved Autopilot profile name")
@@ -822,19 +823,15 @@ def _register_run_parsers(ops: Any) -> None:
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
     start_cmd.add_argument("--prior-review", help="For a follow-up structured engineering-review run, supply a settled prior run ID and a new --review-packet")
     start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
-    start_cmd.add_argument("--swap-review-models", action="store_true",
-                            help="Swap two declared backend, model and effort combinations across reviewer-only leaves")
+    start_cmd.add_argument("--swap-review-models", action=argparse.BooleanOptionalAction, default=None,
+                           help="Force or disable swapping the two declared reviewer bindings (automatic with --prior-review)")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
     start_cmd.add_argument("--context-file", action="append", metavar="PATH",
                            help="Add a repository-relative UTF-8 context file (repeatable, up to 8 MiB each)")
-    start_cmd.add_argument(
-        "--evidence-file", type=Path, action="append", metavar="PATH",
-        help="Freeze a local UTF-8 evidence file for this run (repeatable)",
-    )
-    start_cmd.add_argument(
-        "--review-packet", type=Path, metavar="DIR",
-        help="Verify and freeze a local review packet directory (created by ergora run review prepare/collect)",
-    )
+    start_cmd.add_argument("--evidence-file", type=Path, action="append", metavar="PATH",
+                           help="Freeze a local UTF-8 evidence file for this run (repeatable)")
+    start_cmd.add_argument("--review-packet", type=Path, metavar="DIR",
+                           help="Verify and freeze a local review packet directory (created by ergora run review prepare/collect)")
     start_cmd.add_argument("--repo-view", nargs="?", const="packet-head", metavar="COMMIT",
                            help="Freeze a repository view at a full commit OID (defaults to the review packet head)")
     start_cmd.add_argument(
@@ -890,6 +887,9 @@ def _register_run_parsers(ops: Any) -> None:
     _add_run_output_arguments(start_cmd)
     _add_stream_arguments(start_cmd)
 
+
+def _register_run_parsers(ops: Any) -> None:
+    _register_start_parser(ops)
     distill_cmd = ops.add_parser("distill", help="Inspect verified terminal evidence for one local lesson")
     distill_cmd.add_argument("run_id", help="Autopilot run ID")
     distill_cmd.add_argument("--backend", help="Opt-in backend for synthesizing an ambiguous terminal signal")

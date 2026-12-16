@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) now rotate eligible defaults with `--prior-review` and distill independently approved repairs from completed runs. The source checks include timing failures reproduced on the baseline.
+
 [Live reads and event replay](delivery/graph-execution.md#live-reads-and-event-replay) now retry invalidated SQLite queries and stream events through a fixed sequence. The selected Linux source runs passed 640 cases with 183 skips. Git-dependent integration and external confidentiality checks remain open.
 
 [Graph execution and recovery](delivery/graph-execution.md#troubleshooting-controls) now preserve admitted roles, deliver current Job measurements through indirect dependencies and verify diagnostic stops before cancelling siblings. Local source checks cover compact retries, staged pauses and publication recovery. Git-dependent integration remains open.
@@ -62,7 +64,7 @@ Operators can summarize local archives with `ergora ops aggregate-evidence`. Rev
 
 Admission shows each backend sandbox and rejects incomplete provider routing. Observer readback verifies repository delivery and normalizes cache accounting.
 
-Engineering review can rotate its four model assignments. Optimization reviews now accept [longer feedback and sampled evidence](delivery/graph-execution.md#review-evidence-recovery).
+Optimization reviews now accept [longer feedback and sampled evidence](delivery/graph-execution.md#review-evidence-recovery).
 
 Autopilot [verifies host rejections](delivery/graph-execution.md#review-evidence-recovery) before retrying a reviewer and accounts for interrupted attempts.
 

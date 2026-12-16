@@ -153,20 +153,36 @@ def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settle
     return []
 
 
+def _resolution(signal: dict) -> str | None:
+    base, head = signal["base_commit"], signal["head_commit"]
+    if (not memory.valid_commit(base) or not memory.valid_commit(head) or base == head
+            or not _text(signal["review_attempt"], 64)
+            or not _text(signal["diagnosis"]) or not _text(signal["resolution"])):
+        return None
+    return (f"Verified resolution {head[:12]} (base {base[:12]}, review {signal['review_attempt']}): "
+            f"{signal['diagnosis']} -> {signal['resolution']}")
+
+
 def _claim(signal: dict, status: str) -> str | None:
     if (signal["category"] == "failure_signature" and status == "failed" and _digest(signal["error_sha256"])
             and _text(signal["attempt"], 64) and _text(signal["signature"]) and _text(signal["conditions"])):
         return f"{signal['signature']} occurred under {signal['conditions']}."
+    if status == "completed" and signal["category"] == "verified_resolution":
+        return _resolution(signal)
     if status == "completed" and signal["category"] == "verified_win":
         return _win(signal)
     if status == "completed" and signal["category"] == "falsified_constraints" and _contradiction(signal):
-        if signal["source"]["uri"].startswith("workspace/"):
-            if (not _digest(signal.get("review_sha256")) or signal.get("applicability_class") != "revision_bound"
-                    or not memory.valid_commit(signal.get("commit"))):
-                return None
-            return f"The probe contradicted the hypothesis “{signal['assumption']}”. Observed {signal['observation']}."
-        return f"The trial falsified {signal['assumption']}. Observed {signal['observation']}."
+        return _constraint_claim(signal)
     return None
+
+
+def _constraint_claim(signal: dict) -> str | None:
+    if signal["source"]["uri"].startswith("workspace/"):
+        if (not _digest(signal.get("review_sha256")) or signal.get("applicability_class") != "revision_bound"
+                or not memory.valid_commit(signal.get("commit"))):
+            return None
+        return f"The probe contradicted the hypothesis “{signal['assumption']}”. Observed {signal['observation']}."
+    return f"The trial falsified {signal['assumption']}. Observed {signal['observation']}."
 
 
 def select_lesson_signal(evidence: dict) -> dict:
@@ -201,7 +217,8 @@ def _request(evidence, selected):
     signal = selected["signal"]
     fields = {"failure_signature": ("attempt", "error_sha256", "signature", "conditions"),
               "verified_win": ("comparator", "candidate", "effect", "ci", "parity", "threshold"),
-              "falsified_constraints": ("assumption", "observation")}
+              "falsified_constraints": ("assumption", "observation"),
+              "verified_resolution": ("base_commit", "head_commit", "review_attempt", "diagnosis", "resolution")}
     return {"operation": "distill-lesson", "mode": "read-only", "snapshot": evidence["snapshot"],
             "run_id": evidence["run_id"], "evidence_sha256": evidence["evidence_sha256"],
             "signal": {k: signal[k] for k in ("source", "category", *fields[signal["category"]])},
