@@ -11,7 +11,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Unpack
 
 import ergora.agents.invocation as agent_invocation
 import ergora.configuration.routing as configuration_routing
@@ -119,6 +119,7 @@ __all__ = [
     "list_runs",
     "read_recent_run_events",
     "read_run_events",
+    "read_run_events_range",
     "resolve_checkpoint_target",
     "set_checkpoint",
     "start_run",
@@ -1825,3 +1826,10 @@ def list_runs(state: State, *, project_id: str | None = None) -> list[dict[str, 
             "updated_at": run["updated_at"],
         })
     return rows
+
+
+def read_run_events_range(
+    state: State, run_id: str, **bounds: Unpack[_events.EventRangeBounds],
+) -> dict[str, Any]:
+    """Read forward through one pinned run event snapshot."""
+    return _events.read_run_events_range(_store.run_dir(state, run_id), **bounds)

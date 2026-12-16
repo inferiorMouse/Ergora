@@ -14,7 +14,14 @@ from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import report as ws_report
 from ergora.definitions import workflows as workflow_definitions
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-from ergora.storage.assets import canonical_json_bytes, fixed_file, parse_json, pinned_directory, write_atomic_bytes
+from ergora.storage.assets import (
+    canonical_json_bytes,
+    fixed_file,
+    parse_json,
+    pinned_directory,
+    without_publication_recovery,
+    write_atomic_bytes,
+)
 
 
 def _is_unobserved_sandbox_unavailable_receipt(receipt: dict[str, Any]) -> bool:
@@ -348,6 +355,43 @@ def _verify_report(root: Path, handle: dict, receipt: dict) -> None:
         raise ValueError("Workspace capture sidecar disagrees with the sealed artifact receipt")
 
 
+def _capture_sidecar(run_dir: Path, agent_run_id: str) -> Path:
+    if not isinstance(agent_run_id, str) or ws_identity._RUN_ID_RE.fullmatch(agent_run_id) is None:
+        raise ValueError(f"Invalid agent run ID for workspace capture: {agent_run_id!r}")
+    return run_dir / "artifacts/workspace" / f"ws-{agent_run_id}.receipt.json"
+
+
+def recover_and_load_round_capture(
+    run_dir: Path, *, instance: str, agent_run_id: str, members: dict | None = None,
+    **expected: Unpack[CaptureExpectations],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resume interrupted publication only during active attempt recovery."""
+    if not os.path.lexists(_capture_sidecar(run_dir, agent_run_id)):
+        _resume_capture(run_dir, agent_run_id)
+    return load_verified_round_capture(run_dir, instance=instance, agent_run_id=agent_run_id, members=members, **expected)
+
+
+def inspect_round_capture_readonly(
+    run_dir: Path, *, instance: str, agent_run_id: str, members: dict | None = None,
+    **expected: Unpack[CaptureExpectations],
+) -> dict[str, Any]:
+    """Describe available evidence without replaying the acceptance journal."""
+    result: dict[str, Any] = {"status": "unavailable", "receipt": None, "artifact": None,
+                              "reason": None, "has_outcome_journal": False}
+    try:
+        sidecar = _capture_sidecar(run_dir, agent_run_id)
+        result["has_outcome_journal"] = os.path.lexists(ws_acceptance._acceptance_outcome_path(run_dir, agent_run_id))
+        if not os.path.lexists(sidecar):
+            return {**result, "status": "missing_receipt", "reason": "Workspace capture receipt is missing"}
+        receipt, artifact = load_verified_round_capture(
+            run_dir, instance=instance, agent_run_id=agent_run_id, members=members, **expected,
+        )
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        return {**result, "reason": str(error)}
+    return {**result, "status": "verified", "receipt": receipt, "artifact": artifact}
+
+
+@without_publication_recovery()
 def load_verified_round_capture(
     run_dir: Path,
     *,
@@ -361,12 +405,10 @@ def load_verified_round_capture(
     expected_workspace_dir = expected.get("expected_workspace_dir")
     expected_start_head = expected.get("expected_start_head", ws_identity._UNSET)
     expected_artifact_sha256 = expected.get("expected_artifact_sha256")
-    if ws_identity._RUN_ID_RE.fullmatch(agent_run_id) is None:
-        raise ValueError(f"Invalid agent run ID for workspace capture: {agent_run_id!r}")
-    staging = run_dir / "artifacts"
-    root = staging / "workspace"
-    if not os.path.lexists(root / f"ws-{agent_run_id}.receipt.json"):
-        _resume_capture(run_dir, agent_run_id)
+    sidecar = _capture_sidecar(run_dir, agent_run_id)
+    if not os.path.lexists(sidecar):
+        raise FileNotFoundError(sidecar)
+    root = sidecar.parent
     receipt, artifact = _read_capture_sidecar(root, agent_run_id)
     uri, size, handle = workflow_definitions.validate_workspace_artifact_entry(artifact)
     checks = (

@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -277,12 +278,8 @@ def make_publish_temp_name(destination_name: str) -> str:
 
 def _is_valid_publish_temp_name(destination_name: str, temp_name: Any) -> bool:
     prefix = f'.pending-{_destination_tag(destination_name)}-'
-    return (
-        isinstance(temp_name, str)
-        and Path(temp_name).name == temp_name
-        and temp_name.startswith(prefix)
-        and len(temp_name) > len(prefix)
-    )
+    return (isinstance(temp_name, str) and Path(temp_name).name == temp_name
+            and temp_name.startswith(prefix) and len(temp_name) > len(prefix))
 
 
 def _find_matching_journal_jtmp(
@@ -323,14 +320,10 @@ def _parse_publish_journal_doc(raw: bytes, destination_name: str) -> dict | None
         doc = json.loads(raw.decode('utf-8'))
     except (UnicodeDecodeError, ValueError):
         return None
-    if (
-        not isinstance(doc, dict)
-        or doc.get('schema_version') != 1
-        or doc.get('destination_name') != destination_name
-        or not _is_valid_publish_temp_name(destination_name, doc.get('temp_name'))
-        or type(doc.get('st_dev')) is not int
-        or type(doc.get('st_ino')) is not int
-    ):
+    if (not isinstance(doc, dict) or doc.get('schema_version') != 1
+            or doc.get('destination_name') != destination_name
+            or not _is_valid_publish_temp_name(destination_name, doc.get('temp_name'))
+            or type(doc.get('st_dev')) is not int or type(doc.get('st_ino')) is not int):
         return None
     return doc
 
@@ -717,6 +710,19 @@ def _directory_fd(absolute: Path, *, create: bool = False) -> int:
         raise
 
 
+_RECOVER_PENDING_LINKS = ContextVar("recover_pending_links", default=True)
+
+
+@contextmanager
+def without_publication_recovery():
+    """Reject pending links throughout a read-only verification, including nested artifact reads."""
+    token = _RECOVER_PENDING_LINKS.set(False)
+    try:
+        yield
+    finally:
+        _RECOVER_PENDING_LINKS.reset(token)
+
+
 @contextmanager
 def fixed_file(root: Path, name: str, label: str):
     """Open a regular file beneath the pinned root without blocking on special files."""
@@ -734,12 +740,9 @@ def fixed_file(root: Path, name: str, label: str):
         try:
             details = os.fstat(fd)
             if expected is None:
-                if (
-                    stat.S_ISREG(details.st_mode)
-                    and details.st_nlink == 2
-                    and directory is not None
-                    and _recover_publisher_pending_link(directory, relative.name, fd, details)
-                ):
+                if (stat.S_ISREG(details.st_mode) and details.st_nlink == 2 and directory is not None
+                        and _RECOVER_PENDING_LINKS.get()
+                        and _recover_publisher_pending_link(directory, relative.name, fd, details)):
                     details = os.fstat(fd)
                 if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
                     raise ValueError(f"{label} resources must be ordinary files without hard links")

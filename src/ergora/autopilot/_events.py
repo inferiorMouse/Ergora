@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from ergora.autopilot import _records
 from ergora.autopilot._types import (
@@ -189,6 +189,47 @@ def read_run_events(
             "last_seq": last, "latest_seq": latest, "total_events": latest,
             "truncated": not after_seq and latest > limit, "has_more": bool(after_seq and last < latest),
             "events": events}
+
+
+class EventRangeBounds(TypedDict, total=False):
+    after_seq: int
+    before_seq: int | None
+    snapshot_seq: int | None
+    limit: int
+
+
+def _validate_range_bounds(after_seq: int, before_seq: int | None, snapshot_seq: int | None, limit: int) -> None:
+    _validate_read_bounds(after_seq, limit)
+    if before_seq is not None and (type(before_seq) is not int or before_seq <= after_seq):
+        raise ValueError("before_seq must be an integer greater than after_seq")
+    if snapshot_seq is not None and (type(snapshot_seq) is not int or snapshot_seq < after_seq):
+        raise ValueError("snapshot_seq must be an integer at least as large as after_seq")
+
+
+def read_run_events_range(
+    run_dir: Path, *, after_seq: int = 0, before_seq: int | None = None,
+    snapshot_seq: int | None = None, limit: int = DEFAULT_EVENT_READ_LIMIT,
+) -> dict[str, Any]:
+    """Read in ascending order between exclusive cursors, through the inclusive snapshot."""
+    _validate_range_bounds(after_seq, before_seq, snapshot_seq, limit)
+    with _records.database(run_dir).connect() as db:
+        db.execute("BEGIN")
+        latest = _latest(db, run_dir.name)
+        if not latest and not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=?", (run_dir.name,)).fetchone():
+            raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_dir.name}")
+        if snapshot_seq is None:
+            snapshot_seq = latest
+        if snapshot_seq > latest or after_seq > snapshot_seq:
+            raise ValueError("Event range exceeds the latest sequence")
+        end = snapshot_seq if before_seq is None else min(snapshot_seq, before_seq - 1)
+        rows = db.execute(
+            "SELECT document FROM autopilot_events WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq ASC LIMIT ?",
+            (run_dir.name, after_seq, end, limit + 1),
+        ).fetchall()
+    events = [json.loads(row[0]) for row in rows[:limit]]
+    return {"schema_version": 1, "run_id": run_dir.name, "after_seq": after_seq, "before_seq": before_seq,
+            "snapshot_seq": snapshot_seq, "latest_seq": latest, "limit": limit, "has_more": len(rows) > limit,
+            "last_seq": events[-1]["seq"] if events else after_seq, "events": events}
 
 
 def read_recent_events(run_dir: Path, limit: int) -> list[dict[str, Any]]:

@@ -99,11 +99,7 @@ def test_backups_and_handoff_open_with_o_binary_flag_when_available(
     assert seen_flags and (seen_flags[-1] & synthetic_binary_flag) == synthetic_binary_flag
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX exclusive publication semantics")
-def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """POSIX exclusive publishes use single-link renameat2 on Linux and fsync-after-unlink on portable fallback."""
+def _check_linux_exclusive_publish(tmp_path: Path) -> None:
     # 1a. Linux native renameat2(RENAME_NOREPLACE) path: zero hard-link window, st_nlink==1.
     if sys.platform == "linux":
         dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
@@ -121,6 +117,13 @@ def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
             finally:
                 os.close(dir_fd2)
 
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX exclusive publication semantics")
+def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX exclusive publishes use single-link renameat2 on Linux and fsync-after-unlink on portable fallback."""
+    _check_linux_exclusive_publish(tmp_path)
     # 1b. Portable POSIX fallback (renameat2 unavailable): link -> fsync_dir -> unlink -> fsync_dir.
     events: list[str] = []
     real_link, real_unlink, real_fsync = os.link, os.unlink, os.fsync
@@ -158,7 +161,12 @@ def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
     assert sealed.stat().st_nlink == 1
     assert sealed.read_bytes() == b'{"a":1}\n'
 
-    # 2. write_atomic_bytes(..., exclusive=True) portable fallback order (publishes via pinned dir_fd).
+    _check_atomic_publish_order(tmp_path, monkeypatch)
+
+
+def _check_atomic_publish_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # write_atomic_bytes(..., exclusive=True) portable fallback order (publishes via pinned dir_fd).
+    real_link, real_unlink, real_fsync = os.link, os.unlink, os.fsync
     atomic_events: list[str] = []
     real_open = os.open
     tracked_dir_fds: set[int] = set()
@@ -2145,10 +2153,10 @@ def _acceptance_spec(*, expose=False):
     return {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": expose}
 
 
-def _persist_outcome(run_dir, workspace, attempt, *, elapsed, stdout, expose):
+def _persist_outcome(run_dir, workspace, attempt, *, stdout, expose):
     repo, head = workspace
     result = ws_sandbox._AcceptanceExecResult(
-        0, False, False, elapsed, stdout, False, b"", False, None, True, True, True,
+        0, False, False, 0.25, stdout, False, b"", False, None, True, True, True,
     )
     return ws_acceptance._persist_acceptance_outcome(
         run_dir, result, head,
@@ -2160,14 +2168,21 @@ def _persist_outcome(run_dir, workspace, attempt, *, elapsed, stdout, expose):
     )
 
 
-def test_interrupted_recovery_reuses_published_report(tmp_path, utf8_repo, monkeypatch):
+def test_interrupted_recovery_reuses_published_report(tmp_path, monkeypatch):
     out_run = tmp_path / "outcome-run"
-    outcome_path = _persist_outcome(out_run, utf8_repo, "aidrec01", elapsed=0.25, stdout=b"ok\n", expose=False)
+    # A durable outcome must suffice even when the original checkout is no longer present.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outcome_path = _persist_outcome(out_run, (workspace, "a" * 40), "aidrec01", stdout=b"ok\n", expose=False)
+    workspace.rmdir()
     ws_art_dir = out_run / "artifacts" / "workspace"
     raw_journal = outcome_path.read_bytes()
+    with pytest.raises(FileNotFoundError):
+        ws_seal.load_verified_round_capture(out_run, instance="root/develop", agent_run_id="aidrec01")
+    assert outcome_path.read_bytes() == raw_journal
     outcome_path.write_bytes(assets.canonical_json_bytes({**assets.decode_record(raw_journal), "schema_version": 1}))
     with pytest.raises(ValueError, match="Unsupported acceptance outcome journal"):
-        ws_seal.load_verified_round_capture(out_run, instance="root/develop", agent_run_id="aidrec01")
+        ws_seal.recover_and_load_round_capture(out_run, instance="root/develop", agent_run_id="aidrec01")
     assert not (ws_art_dir / "ws-aidrec01.md").exists()
     outcome_path.write_bytes(raw_journal)
     # Save the on-disk state of a second interruption after the report link but before the receipt.
@@ -2181,10 +2196,10 @@ def test_interrupted_recovery_reuses_published_report(tmp_path, utf8_repo, monke
 
     with monkeypatch.context() as cut:
         cut.setattr(ws_evidence, "_link_exclusive_sealed", snapshot_before_receipt)
-        rec_receipt, rec_art = ws_seal.load_verified_round_capture(
+        rec_receipt, rec_art = ws_seal.recover_and_load_round_capture(
             out_run, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
         )
-    assert ws_seal.load_verified_round_capture(
+    assert ws_seal.recover_and_load_round_capture(
         interrupted, instance="root/develop", agent_run_id="aidrec01", expected_round=1,
     ) == (rec_receipt, rec_art)
     assert rec_receipt["acceptance_check"]["reason"] == "recovered_before_post_tree_check"
@@ -2195,7 +2210,7 @@ def test_interrupted_recovery_reuses_published_report(tmp_path, utf8_repo, monke
 
 def test_large_escaped_stdout_survives_journal_readback(tmp_path, utf8_repo):
     journal = _persist_outcome(
-        tmp_path, utf8_repo, "aidbig01", elapsed=0.1, stdout=b"\x01" * 50_000, expose=True,
+        tmp_path, utf8_repo, "aidbig01", stdout=b"\x01" * 50_000, expose=True,
     )
     assert journal.stat().st_size > 256 * 1024
     loaded = ws_seal._load_validated_outcome_journal(journal.parent, "aidbig01")
@@ -2262,11 +2277,13 @@ def test_exclusive_publish_with_220_byte_filename(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="Hard-linked publication journal")
 @pytest.mark.parametrize(("name", "payload", "linked_journal"), [
-    ("sealed-recover.json", b'{"recovered":true}\n', False),
+    ("ws-recover.receipt.json", b'{"recovered":true}\n', False),
     ("jcrash.json", b'{"j":1}\n', True),
 ])
 def test_fixed_file_recovers_pending_publication(tmp_path, name, payload, linked_journal):
-    target = tmp_path / name
+    root = tmp_path / "artifacts/workspace"
+    root.mkdir(parents=True)
+    target = root / name
     pending, journal, original = _publish_siblings(target)
     pending.write_bytes(payload)
     os.link(pending, target)
@@ -2279,7 +2296,11 @@ def test_fixed_file_recovers_pending_publication(tmp_path, name, payload, linked
         os.link(original, journal)
     assert journal.stat().st_nlink == (2 if linked_journal else 1)
     assert target.stat().st_nlink == 2
-    with assets.fixed_file(tmp_path, name, "recovered sidecar") as (stream, _):
+    if name == "ws-recover.receipt.json":
+        with pytest.raises(ValueError, match="without hard links"):
+            ws_seal.load_verified_round_capture(tmp_path, instance="root/develop", agent_run_id="recover")
+        assert target.stat().st_nlink == 2 and pending.exists() and journal.exists()
+    with assets.fixed_file(root, name, "recovered sidecar") as (stream, _):
         assert stream.read() == payload
     assert target.stat().st_nlink == 1
     assert not any(path.exists() for path in (pending, journal, original))

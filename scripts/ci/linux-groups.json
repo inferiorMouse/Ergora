@@ -64,6 +64,7 @@
       "tests/test_landlock.py",
       "tests/test_processes.py",
       "tests/test_stage_timing.py",
+      "tests/test_rsi_incident_replay.py",
       "tests/test_project_configuration.py",
       "tests/test_review_hotspots.py",
       "tests/test_review_packets.py",

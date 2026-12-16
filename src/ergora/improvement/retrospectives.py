@@ -764,8 +764,8 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
         raise ValueError("Observer response must contain one atomic patch")
     (bundle / "workflow.json").write_bytes(_encoded(definition) + b"\n")
     library.import_bundle(bundle)
-    return workflow_definitions.prepare_manifest(scratch, root["id"], definition["version"], checked["manifest"]["grant"],
-                                                scratch.parent / "candidate-manifest")
+    skill_root = scratch / "leaf-skills" if checked["composition"].get("leaf_skills") else None
+    return workflow_definitions.prepare_manifest(scratch, root["id"], definition["version"], checked["manifest"]["grant"], scratch.parent / "candidate-manifest", leaf_skill_root=skill_root)
 
 
 def observer_source(state, project, run, snapshot, spec, read):  # noqa: PLR0913, RUF100 - public call signature

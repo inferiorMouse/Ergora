@@ -9,8 +9,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fixtures import autopilot_support as support
 
 import ergora.agents.backends as agent_backends
 import ergora.agents.invocation as agents
@@ -19,6 +21,8 @@ import ergora.configuration.projects as projects
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import run_inspection
+from ergora.autopilot import _invocation, _store
+from ergora.autopilot._types import DispatchTicket, ExecContext
 from ergora.runtime import process_streams, processes
 from ergora.storage.state import State
 
@@ -115,14 +119,15 @@ def _make_fake_codex(tmp_path: Path, script_body: str, *, name: str = "fake-code
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
 @pytest.mark.parametrize("entry", ["cli", "web"])
-@pytest.mark.parametrize(("limits", "quiet", "status", "reason"), [
+@pytest.mark.parametrize("case", [
     ({}, False, "succeeded", None),
     ({"inactivity_timeout": 1}, False, "succeeded", None),
     ({"inactivity_timeout": 1}, True, "timed_out", "inactivity"),
     ({"timeout": 1}, False, "timed_out", None),
     ({"inactivity_timeout": 2, "timeout": 1}, False, "timed_out", None),
 ])
-def test_independent_leaf_timeout_controls(tmp_path, monkeypatch, capsys, entry, limits, quiet, status, reason):
+def test_independent_leaf_timeout_controls(tmp_path, monkeypatch, capsys, entry, case):
+    limits, quiet, status, reason = case
     state, _, source = _prepare_readonly_leaf(tmp_path)
     fake = _make_fake_codex(tmp_path, f"""
 import json, sys, time
@@ -1175,3 +1180,82 @@ sys.stdout.flush()
     finalized = non_proto.finalize({"status": "succeeded", "returncode": 0})
     assert finalized["stages"]["last_output"]["event_type"] is None
     assert finalized["stages"]["first_model_event"] is None
+
+
+def _tool_update(index, tool, state, **info):
+    step = {"step_type": "tool", "step_index": index, "state": state, "tool_name": tool, "tool_info": info}
+    return (json.dumps({"event": "step_update", "step_update": step}) + "\n").encode()
+
+
+@pytest.mark.parametrize(("states", "error", "expected"), [
+    (["RUNNING", "DONE"], None, 1),
+    (["DONE"], "tool failed", 0),
+    (["ERROR"], None, 0),
+    (["RUNNING"], None, 0),
+    (["DONE", "DONE"], None, 1),
+    (["ERROR", "DONE"], None, 0),
+])
+def test_antigravity_terminal_list_accounting(states, error, expected):
+    tracker = agents._StageTimingTracker("antigravity-cli", "native")
+    tracker.on_launch(tracker.mono_start)
+    for state in states:
+        tracker.on_output("stdout", _tool_update(1, "mcp_ergora_task_list", state, error=error), time.monotonic())
+    tracker.on_output("stdout", _tool_update(2, "mcp_ergora_task_list_extra", "DONE"), time.monotonic())
+    tracker.on_output("stdout", _tool_update(3, "mcp_ergora_task_list", "DONE"), time.monotonic())
+    for index, name in enumerate(("read", "grep", "outline", "read_symbol"), start=4):
+        tracker.on_output("stdout", _tool_update(index, "mcp_ergora_task_" + name, "DONE"), time.monotonic())
+    tracker.on_exit(time.monotonic())
+    events = tracker.finalize({"status": "succeeded", "returncode": 0})["events"]
+    assert events["successful_lists"] == expected + 1
+    assert events["successful_reads"] == 4 and events["failed_reads"] == events["in_progress_reads"] == 0
+
+
+@pytest.mark.parametrize(("interval", "expected_ticks"), [(None, [1, 4, 5, 8]), (0.01, list(range(1, 9)))])
+def test_leaf_heartbeat_coalesces_progress_and_backs_off_idle(tmp_path, monkeypatch, interval, expected_ticks):
+    state = State(tmp_path / "home")
+    directory = _store.run_dir(state, "b" * 16, create=True)
+    support.seed_run(directory)
+    tick = 0
+    ctx = ExecContext(state, directory, clock=lambda: float(tick), heartbeat_interval_seconds=interval)
+    ticket = DispatchTicket(
+        {"path": "root/review", "short_path": "review", "role": "reviewer"}, "a" * 32, directory, "d" * 64,
+        "Review", 60, 60, 30, "text-only",
+        {"binding_override": {"tool": "antigravity-cli"}, "backend_reason": "test", "codex_config": None,
+         "allow_provider_switch": False}, 1, "demo", directory.name,
+    )
+    monitor = _invocation._AttemptMonitor(lambda: False)
+
+    def native(*args, on_progress, **kwargs):
+        backend = agent_backends.for_binding({"tool": "antigravity-cli"})
+        progress = agents._LiveProgress(tmp_path / ticket.agent_run_id, backend, on_progress)
+        tracker = agents._StageTimingTracker("antigravity-cli", "native", progress)
+        for i, (tool, status) in enumerate((("list", "DONE"), ("read", "DONE"), ("read", "ERROR"))):
+            data = _tool_update(i, "mcp_ergora_task_" + tool, status, filename="private.txt", contents="private-output")
+            tracker.on_output("stdout", data, time.monotonic())
+        return {"status": "failed", "error": "end of simulated stream"}
+
+    def wait(timeout):
+        nonlocal tick
+        tick += 1
+        if tick == 5:
+            monitor.observe({"kind": "stdout", "attempt_id": ticket.agent_run_id,
+                             "monotonic_seconds": time.monotonic(), "source": "antigravity-cli"})
+        return tick > 8
+
+    monkeypatch.setattr(agent_runs, "run_input", native)
+    _invocation._invoke_agent_backend(ctx, ticket, monitor)
+    assert not support.events(directory)
+    threading = SimpleNamespace(Thread=_invocation.threading.Thread, Event=lambda: SimpleNamespace(wait=wait))
+    monkeypatch.setattr(_invocation, "threading", threading)
+    _, worker = _invocation._start_heartbeat_worker(ctx, ticket, 0, monitor)
+    assert worker is not None
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    events = support.events(directory)
+    assert all(event["event"] == "leaf_heartbeat" for event in events) and "private" not in json.dumps(events)
+    details = [event["details"] for event in events]
+    assert [row["elapsed_seconds"] for row in details] == expected_ticks
+    for row in details:
+        assert row["progress_events"] == (6 if row["elapsed_seconds"] < 5 else 7)
+        assert row["successful_lists"] == row["successful_reads"] == row["failed_reads"] == 1
+        assert row["seconds_since_progress"] >= 0

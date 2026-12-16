@@ -47,27 +47,11 @@ STAGE_TIMING_KIND = "agent-stage-timing"
 STAGE_TIMING_KEYS = frozenset(
     {"startup", "first_model_event", "last_successful_read", "last_output", "structured_result"}
 )
-_STAGE_TIMING_TOP_KEYS = frozenset(
-    {
-        "schema_version",
-        "kind",
-        "timing_source",
-        "stage_durations_available",
-        "backend",
-        "mode",
-        "status",
-        "returncode",
-        "started_at",
-        "finished_at",
-        "duration_seconds",
-        "silent_tail_seconds",
-        "terminal_stage",
-        "terminal_error",
-        "error_reference",
-        "stages",
-        "events",
-    }
-)
+_STAGE_TIMING_TOP_KEYS = frozenset({
+    "schema_version", "kind", "timing_source", "stage_durations_available", "backend", "mode",
+    "status", "returncode", "started_at", "finished_at", "duration_seconds", "silent_tail_seconds",
+    "terminal_stage", "terminal_error", "error_reference", "stages", "events",
+})
 _STAGE_TIMING_SOURCES = frozenset({"live_stream", "post_run_fallback", "pre_launch"})
 _PROTOCOL_BACKENDS = frozenset({"codex", "claude-code", "antigravity-cli", "deepseek-cli"})
 _MAX_EVENT_LINE_BYTES = 1_048_576
@@ -76,7 +60,10 @@ _MAX_TRACKED_READS = 1024
 _CODEX_READ_TOOLS = frozenset({"read", "read_mcp_resource", "read_file"})
 _CODEX_ROUTING_FAILURE = "workspace routing discovery failed"
 _CLAUDE_READ_TOOLS = frozenset({"mcp__ergora_task__read", "Read"})
-_ANTIGRAVITY_READ_TOOLS = frozenset({"read_file", "view_file", "mcp_ergora_task_read"})
+_ANTIGRAVITY_READ_TOOLS = frozenset({
+    "read_file", "view_file", "mcp_ergora_task_read", "mcp_ergora_task_grep",
+    "mcp_ergora_task_outline", "mcp_ergora_task_read_symbol",
+})
 _Stamp = tuple[str | None, float | None]
 
 
@@ -229,14 +216,9 @@ def build_pre_launch_stage_timing(
             "structured_result": None,
         },
         "events": {
-            "stdout_lines": 0,
-            "json_events": 0,
-            "non_error_model_items": 0,
-            "successful_reads": 0,
-            "successful_lists": 0,
-            "failed_reads": 0,
-            "in_progress_reads": 0,
-            "terminal_event": None,
+            "stdout_lines": 0, "json_events": 0, "non_error_model_items": 0,
+            "successful_reads": 0, "successful_lists": 0, "failed_reads": 0,
+            "in_progress_reads": 0, "terminal_event": None,
         },
     }
 
@@ -279,6 +261,7 @@ class _LiveProgress:
         self.attempt_id = output.name
         self.backend = backend
         self.on_progress = on_progress
+        self.counts = (0, 0, 0)
         self.reader = backend.progress_reader(output.with_name(output.name + ".protocol"))
 
     def emit(self, kind: ProgressKind, timestamp: float) -> None:
@@ -286,13 +269,16 @@ class _LiveProgress:
             # A diagnostic subscriber must not disable the stream policy audit.
             with suppress(Exception):
                 self.on_progress({"attempt_id": self.attempt_id, "monotonic_seconds": timestamp,
-                                  "source": self.backend.binding["tool"], "kind": kind})
+                                  "source": self.backend.binding["tool"], "kind": kind,
+                                  "successful_reads": self.counts[0], "successful_lists": self.counts[1],
+                                  "failed_reads": self.counts[2]})
 
-    def provider_event(self, event: dict, timestamp: float) -> None:
+    def provider_event(self, event: dict, counts: tuple[int, int, int]) -> None:
         if self.on_progress is not None:
             kind = self.backend.progress_kind(event)
-            if kind is not None:
-                self.emit(kind, timestamp)
+            if kind is not None or counts != self.counts:
+                self.counts = counts
+                self.emit(kind or "provider_progress", time.monotonic())
 
     def poll(self) -> float | None:
         kind = self.reader() if self.reader else None
@@ -323,16 +309,12 @@ class _StageTimingTracker:
         self._last_stream_stamp: dict[str, _Stamp | None] = {"stdout": None, "stderr": None}
         self.launched_offset: float | None = None
         self.exited_offset: float | None = None
-        self.stdout_bytes = 0
-        self.stderr_bytes = 0
-        self.stdout_lines = 0
-        self.json_events = 0
-        self.event_sequence = 0
-        self.non_error_model_items = 0
-        self.successful_reads = 0
-        self.successful_lists = 0
-        self.failed_reads = 0
+        self.stdout_bytes = self.stderr_bytes = self.stdout_lines = 0
+        self.json_events = self.event_sequence = self.non_error_model_items = 0
+        self.successful_reads = self.successful_lists = self.failed_reads = 0
         self._in_progress_reads: set[str] = set()
+        self._terminal_lists: set[int] = set()
+        self._list_floor = -1
         self._pending_claude_tools: dict[str, str] = {}
         self._buffers: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
         self._oversized: dict[str, bool] = {"stdout": False, "stderr": False}
@@ -513,7 +495,7 @@ class _StageTimingTracker:
         elif self.backend == "deepseek-cli":
             self._observe_deepseek_event(event, stamp)
         if self.progress and stamp[1] is not None:
-            self.progress.provider_event(event, time.monotonic())
+            self.progress.provider_event(event, (self.successful_reads, self.successful_lists, self.failed_reads))
 
     def _record_first_model_event(
         self,
@@ -729,21 +711,35 @@ class _StageTimingTracker:
             self._track_antigravity_read(step, state, stamp)
 
     def _track_antigravity_read(self, step: dict[str, Any], state: str | None, stamp: _Stamp) -> None:
-        tool_name = _safe_token(step.get("tool_name"))
-        if tool_name is None or tool_name not in _ANTIGRAVITY_READ_TOOLS:
+        tool_name, index = step.get("tool_name"), step.get("step_index")
+        info = step.get("tool_info")
+        failed = state == "ERROR" or (isinstance(info, dict) and info.get("error") is not None)
+        if tool_name == "mcp_ergora_task_list":
+            if step.get("state") in ("DONE", "ERROR") and self._first_terminal_list(index) and not failed:
+                self.successful_lists += 1
             return
-        raw_index = step.get("step_index")
-        step_key = f"step_{raw_index}" if type(raw_index) is int else None
+        if not isinstance(tool_name, str) or tool_name not in _ANTIGRAVITY_READ_TOOLS:
+            return
+        step_key = f"step_{index}" if type(index) is int else None
         if state in ("DONE", "ERROR"):
             if step_key is not None:
                 self._in_progress_reads.discard(step_key)
-            info = step.get("tool_info")
-            if state == "ERROR" or (isinstance(info, dict) and info.get("error") is not None):
+            if failed:
                 self.failed_reads += 1
             else:
                 self._record_read_completion({"server": "antigravity-cli", "tool": tool_name, "item_id": step_key}, stamp)
         elif step_key is not None and len(self._in_progress_reads) < _MAX_TRACKED_READS:
             self._in_progress_reads.add(step_key)
+
+    def _first_terminal_list(self, index: Any) -> bool:
+        if type(index) is not int or index <= self._list_floor or index in self._terminal_lists:
+            return False
+        # Retire old indices without allowing delayed duplicate notifications to regain credit.
+        self._terminal_lists.add(index)
+        if len(self._terminal_lists) > _MAX_TRACKED_READS:
+            self._list_floor = min(self._terminal_lists)
+            self._terminal_lists.remove(self._list_floor)
+        return True
 
     def _observe_deepseek_event(self, event: dict[str, Any], stamp: _Stamp) -> None:
         kind = _safe_token(event.get("type"))

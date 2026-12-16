@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
@@ -25,6 +25,9 @@ class ProgressEvent(TypedDict):
     monotonic_seconds: float
     source: str
     kind: ProgressKind
+    successful_reads: NotRequired[int]
+    successful_lists: NotRequired[int]
+    failed_reads: NotRequired[int]
 
 
 @dataclass(frozen=True)

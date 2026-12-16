@@ -17,6 +17,7 @@ from typing import Any
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import graph_bindings, run_delivery
+from ergora.agents.backend_adapters.base import ProgressEvent
 from ergora.autopilot import _agent_receipts, _events, _external_wait, _outcomes, _owner_receipts, _store, tool_nodes
 from ergora.autopilot._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -38,11 +39,35 @@ def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
     _owner_receipts.require_clock(run.get("owner_clock"))
 
 
+class _AttemptMonitor:
+    """Share only cumulative counters and a local timestamp with the heartbeat thread."""
+
+    def __init__(self, stop_requested: Callable[[], bool]):
+        self.stop_requested = stop_requested
+        self._lock = threading.Lock()
+        self._last: float | None = None
+        self._counts = {"progress_events": 0, "successful_reads": 0, "successful_lists": 0, "failed_reads": 0}
+
+    def observe(self, event: ProgressEvent) -> None:
+        with self._lock:
+            self._last = time.monotonic()
+            self._counts["progress_events"] += 1
+            for key in ("successful_reads", "successful_lists", "failed_reads"):
+                value = event.get(key)
+                if type(value) is int:
+                    self._counts[key] = max(self._counts[key], value)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            age = None if self._last is None else round(time.monotonic() - self._last, 2)
+            return {**self._counts, "seconds_since_progress": age}
+
+
 def _start_heartbeat_worker(
     ctx: ExecContext,
     ticket: DispatchTicket,
     started: float,
-    stop_fn: Callable[[], bool],
+    monitor: _AttemptMonitor,
 ) -> tuple[threading.Event, threading.Thread | None]:
     done = threading.Event()
     interval = (
@@ -54,9 +79,17 @@ def _start_heartbeat_worker(
         return done, None
 
     def _beat() -> None:
+        previous = -1
+        idle_ticks = 0
         while not done.wait(timeout=interval):
-            if stop_fn():
+            if monitor.stop_requested():
                 return
+            progress = monitor.snapshot()
+            idle_ticks += 1
+            if ctx.heartbeat_interval_seconds is None and progress["progress_events"] == previous and idle_ticks < 3:
+                continue
+            previous = progress["progress_events"]
+            idle_ticks = 0
             elapsed = round(max(0.0, measure_tick(ctx.clock) - started), 2)
             _events.append_event(
                 ctx.run_dir,
@@ -67,6 +100,7 @@ def _start_heartbeat_worker(
                     "round": ticket.round_num,
                     "agent_run_id": ticket.agent_run_id,
                     "elapsed_seconds": elapsed,
+                    **progress,
                     "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
                     "hard_timeout_seconds": round(ticket.hard_timeout_seconds, 2),
                 },
@@ -170,7 +204,7 @@ def _native_codex_config(ticket):
 def _invoke_agent_backend(
     ctx: ExecContext,
     ticket: DispatchTicket,
-    stop_fn: Callable[[], bool],
+    monitor: _AttemptMonitor,
 ) -> LeafOutcome:
     selectors = ("backend", "model", "effort", "use_project_bindings")
     extra_kwargs = ({"binding_override": ticket.routing["binding_override"]} if "binding_override" in ticket.routing else
@@ -236,7 +270,8 @@ def _invoke_agent_backend(
                 workspace_identity=ticket.workspace_identity,
                 workspace_lock_fd=ticket.workspace_lock_fd,
                 env=run_env,
-                stop_requested=stop_fn,
+                stop_requested=monitor.stop_requested,
+                on_progress=monitor.observe,
                 deadline=deadline,
                 post_validate=post_validate,
                 **extra_kwargs,
@@ -393,8 +428,9 @@ def _dispatch_leaf_body(
     ctx: ExecContext,
     current_ticket: DispatchTicket,
     started: float,
-    stop_fn: Callable[[], bool],
+    monitor: _AttemptMonitor,
 ) -> LeafOutcome:
+    stop_fn = monitor.stop_requested
     if current_ticket.workspace_dir is not None:
         check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
             current_ticket.workspace_dir, current_ticket.acceptance_command,
@@ -422,7 +458,7 @@ def _dispatch_leaf_body(
         tool_nodes.execute(ctx, current_ticket, stop_fn) if "capability" in current_ticket.leaf else
         _invoke_custom_runner(ctx, current_ticket, stop_fn)
         if ctx.leaf_runner is not None
-        else _invoke_agent_backend(ctx, current_ticket, stop_fn)
+        else _invoke_agent_backend(ctx, current_ticket, monitor)
     )
     if outcome.external_wait_handoff is not None and capture_ticket.workspace_dir is not None:
         return _external_wait.suspend_live(
@@ -470,9 +506,10 @@ def execute_dispatch_unlocked(
         error = f"Autopilot {ticket.hard_timeout_source} exhausted before leaf launch"
         return LeafOutcome(status="timed_out", summary=error, verdict=None, output_sha256=None,
                            response_excerpt=None, error=error, timeout_reason=reason, launched=False), 0.0
-    hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, stop_fn)
+    monitor = _AttemptMonitor(stop_fn)
+    hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, monitor)
     try:
-        outcome = _dispatch_leaf_body(ctx, current_ticket, started, stop_fn)
+        outcome = _dispatch_leaf_body(ctx, current_ticket, started, monitor)
     finally:
         hb_done.set()
         if hb_worker is not None:

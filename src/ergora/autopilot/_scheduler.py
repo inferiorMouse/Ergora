@@ -327,7 +327,7 @@ def _load_or_match_capture(
         if err is not None or loaded is None:
             raise ValueError(err or "verified host capture unavailable")
         return loaded
-    return ws_seal.load_verified_round_capture(
+    return ws_seal.recover_and_load_round_capture(
         ctx.run_dir,
         instance=leaf["path"],
         agent_run_id=agent_run_id,

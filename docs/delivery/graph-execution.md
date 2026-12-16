@@ -4,6 +4,16 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Incident replay and progress
+
+Observer candidates retain the original project Skill bindings. Capture inspection leaves interrupted publication and acceptance journals intact. Only active dispatch recovery may resume an unpublished capture. Forward event readers start at the oldest event and pass the returned snapshot sequence to later pages. The lower and upper cursors are exclusive. The snapshot sequence itself is inclusive.
+
+Leaf heartbeats summarize native notifications and cumulative tool counts. The default idle cadence is one event every three intervals after the first heartbeat. Antigravity counts successful indexed Task MCP list completions separately from reads. These observations provide diagnostics only. Delivery still requires the original receipts.
+
+Six local replays passed without a GPU. A strict expected failure reproduces identical reviewer input digests after a retry with eight prompt bytes to spare. Retaining the diagnostic under that limit remains open. The source checks covered synthetic streams and local storage. Live providers and deployment remain unverified.
+
+The eight selected suites passed 192 cases. The local check blocked Git calls before execution and skipped 333 cases. A separate set of 16 progress and adapter checks passed. Both source maps, standard Ruff and targeted Pyright passed. Extended complexity checking still reports four existing findings in the invocation module, which remains on the repository exemption list. Integration needs the Git-dependent tests and a decision on the existing complexity debt.
+
 ## Workflow role bindings
 
 Trial and benchmark workflows can bind roles at the root. Compilation checks capabilities, dependency order and independent review. Admission freezes the bindings and checks blind projections. Replay accepts earlier manifests without declarations. Only the bound planner receives the trial ledger. Other readers before the writer can use the verified incumbent. Readers after the writer use recorded producer evidence. Explicit Agent stages control handoff grouping without changing the source receipts.
