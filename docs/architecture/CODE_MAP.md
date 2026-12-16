@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `288` files (`102,150` lines)
+- **Tracked Python modules**: `290` files (`102,732` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -315,34 +315,38 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/definitions/workflows.py`** (2436 lines) — Static, bounded composition; no model calls, scheduler, or execution authorization.
   - Public: `bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L305), `preset_leaf_projections_for_root()` (L365), ... (+50 more)
 
-## `development` (14 files, 3,708 lines)
+## `development` (16 files, 4,274 lines)
 
 - **`src/ergora/development/__init__.py`** (0 lines)
 - **`src/ergora/development/dags.py`** (200 lines) — Review dependencies and input port projections for a frozen workflow graph.
   - Public: `require_root_task()` (L9), `class ReviewDAG` (L25)
 - **`src/ergora/development/review/__init__.py`** (0 lines)
-- **`src/ergora/development/review/compaction_index.py`** (568 lines) — Advisory, whole-head Python reachability and structural clones for a frozen review plan.
-  - Public: `build_compaction_index()` (L550)
+- **`src/ergora/development/review/compaction_index.py`** (505 lines) — Advisory, whole-head Python reachability and structural clones for a frozen review plan.
+  - Public: `build_compaction_index()` (L487)
 - **`src/ergora/development/review/compaction_signals.py`** (253 lines) — Bounded source-only change signals for the compaction index.
   - Public: `class NearClones` (L45), `scope()` (L107), `edits()` (L112), `class TestFakes` (L132), `fields()` (L158), `class ConfigFlags` (L203)
 - **`src/ergora/development/review/findings.py`** (98 lines) — Interpret engineering review responses without losing dissent or usable siblings.
   - Public: `engineering()` (L15), `response_binding()` (L19), `valid_file()` (L23), `displayable()` (L35), `interpret()` (L45), `contract_fields()` (L79), ... (+2 more)
 - **`src/ergora/development/review/hotspot_tool.py`** (186 lines) — Run and read the bounded hotspot report against one original local review packet.
   - Public: `render()` (L37), `main()` (L46), `packet_selection()` (L70), `request_from_packet()` (L74), `prepare()` (L87), `run()` (L105), ... (+2 more)
-- **`src/ergora/development/review/hotspots.py`** (499 lines) — Offline pure-stdlib Python diff-hunk AST branch-hotspot analysis for review packets.
-  - Public: `format_hotspots_json()` (L344), `analyze_review_packet()` (L467)
-- **`src/ergora/development/review/hygiene.py`** (695 lines) — Bounded, source-only Python change analysis and advisory test hygiene.
-  - Public: `sanitize_path()` (L39), `parse_python()` (L157), `class Signals` (L187), `test_signals()` (L497), `analyze_file()` (L522), `compact()` (L549), ... (+6 more)
+- **`src/ergora/development/review/hotspots.py`** (501 lines) — Offline pure-stdlib Python diff-hunk AST branch-hotspot analysis for review packets.
+  - Public: `score_function_iterative()` (L151), `format_hotspots_json()` (L344), `analyze_review_packet()` (L470)
+- **`src/ergora/development/review/hygiene.py`** (709 lines) — Bounded, source-only Python change analysis and advisory test hygiene.
+  - Public: `sanitize_path()` (L39), `parse_python()` (L157), `parse_error()` (L165), `class Signals` (L188), `bounded_tree()` (L199), `scopes_in()` (L215), ... (+11 more)
 - **`src/ergora/development/review/ledger.py`** (192 lines) — Immutable engineering review observations and explicit cross-candidate dispositions.
   - Public: `location_fingerprint()` (L65), `latest()` (L74), `blocker_owners()` (L91), `settled()` (L96), `assigned()` (L108), `validate_followup()` (L129), ... (+4 more)
+- **`src/ergora/development/review/module_shape.py`** (192 lines) — Structural Python observations shared with the diff-scoped compaction index.
+  - Public: `wrapper()` (L32), `class Shape` (L119), `measure()` (L143), `parameter_bundles()` (L164), `primitive_scatter()` (L185)
 - **`src/ergora/development/review/packets.py`** (320 lines) — State-free local source review material; never formal candidate approval.
   - Public: `resolve_commits()` (L203), `class Material` (L218), `check_material()` (L226), `prepare()` (L268), `read()` (L300), `verify()` (L318)
-- **`src/ergora/development/review/partitions.py`** (435 lines) — Plan advisory review slices from immutable local Git objects.
-  - Public: `class ReviewRange` (L32), `runtime_nodes()` (L137), `plan()` (L400)
+- **`src/ergora/development/review/partitions.py`** (345 lines) — Plan advisory review slices from immutable local Git objects.
+  - Public: `class ReviewRange` (L30), `plan()` (L310)
 - **`src/ergora/development/review/preflight.py`** (163 lines) — Offline normalization of operator-supplied review evidence.
   - Public: `security_surface_touched()` (L23), `binding()` (L32), `summarize()` (L91), `verify()` (L102), `read()` (L113), `import_preflight()` (L133)
 - **`src/ergora/development/review/sources.py`** (99 lines) — Read-only native review observations linked to the original local source packet.
   - Public: `collect()` (L51), `read()` (L80)
+- **`src/ergora/development/review/topology.py`** (511 lines) — Immutable whole-revision inventory, Python dependency projections and advisory health metrics.
+  - Public: `sources()` (L27), `strongly_connected_components()` (L69), `module_name()` (L93), `runtime_nodes()` (L124), `class Import` (L129), `extract_imports()` (L137), ... (+4 more)
 
 ## `evidence` (6 files, 1,981 lines)
 
@@ -439,7 +443,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (14 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (21 files, 8,004 lines)
+## `interfaces` (21 files, 8,020 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
 - **`src/ergora/interfaces/autopilot_cli.py`** (1342 lines) — CLI subcommands for config-driven Autopilot runs, saved profiles, and Supervisor chat.
@@ -466,8 +470,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class HandoffEvidencePayload` (L21), `class RetrospectivePreparePayload` (L27), `class SkillRetrospectivePreparePayload` (L41), `class MemoryRetrospectivePreparePayload` (L47), `class WorkflowRetrospectivePreparePayload` (L52), `class RetrospectiveInputPayload` (L63), ... (+13 more)
 - **`src/ergora/interfaces/keybindings.py`** (217 lines) — Configurable keybindings for the Ergora inline TUI and Obsidian Web console.
   - Public: `keybindings_path()` (L117), `validate_overrides()` (L122), `load_keybindings()` (L161), `save_keybindings()` (L176), `reset_keybindings()` (L191), `keybindings_payload()` (L202), ... (+1 more)
-- **`src/ergora/interfaces/review_cli.py`** (204 lines) — Offline review preparation and reporting commands.
-  - Public: `register_review_parser()` (L61), `handle_review()` (L177)
+- **`src/ergora/interfaces/review_cli.py`** (220 lines) — Offline review preparation and reporting commands.
+  - Public: `register_review_parser()` (L61), `handle_review()` (L193)
 - **`src/ergora/interfaces/routing_cli.py`** (56 lines) — Project role selection for validated bundled workflows and formal templates.
   - Public: `add_filter()` (L10), `add_binding_options()` (L16), `role_matrix()` (L22), `bind_roles()` (L30)
 - **`src/ergora/interfaces/routing_http.py`** (84 lines) — HTTP routes for multi-agent role routing matrix, previews, and atomic switching.

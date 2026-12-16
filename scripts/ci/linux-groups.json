@@ -72,6 +72,7 @@
       "tests/test_review_hotspots.py",
       "tests/test_review_packets.py",
       "tests/test_review_partitions.py",
+      "tests/test_repo_topology.py",
       "tests/test_compaction_index.py",
       "tests/test_artifact_query.py",
       "tests/test_large_artifacts.py",

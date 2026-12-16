@@ -9,13 +9,11 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from graphlib import TopologicalSorter
-from importlib.util import resolve_name
 from pathlib import Path, PurePosixPath
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration.validation import validate
-from ergora.development.review import hygiene
+from ergora.development.review import hygiene, topology
 from ergora.development.review.packets import resolve_commits
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage.assets import publish_directory
@@ -120,52 +118,6 @@ def _python_blobs(reader: GitMaterials, changes: dict, limitations: list[str]) -
         yield path, blobs[oid]
 
 
-def _module(path: str) -> str:
-    parts = PurePosixPath(path).with_suffix("").parts
-    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-
-
-def _runtime_prefix(test: ast.expr) -> list[ast.expr] | None:
-    terms = test.values if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
-    for index, term in enumerate(terms):
-        match term:
-            case ast.Name(id="TYPE_CHECKING") | ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING"):
-                return terms[:index]
-    return None
-
-
-def runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
-    """Share runtime reachability and function nesting across import and caller scans."""
-    stack = [(tree, False)]
-    while stack:
-        node, lazy = stack.pop()
-        yield node, lazy
-        if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test)) is not None:
-            children = iter([*prefix, *node.orelse])
-        else:
-            children = ast.iter_child_nodes(node)
-        nested = lazy or isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        stack.extend((child, nested) for child in children)
-
-
-def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str, str]]:
-    package = _module(path) if path.endswith("/__init__.py") else _module(path).rpartition(".")[0]
-    for node, lazy in runtime_nodes(tree):
-        scope = "lazy" if lazy else "top_level"
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                yield alias.name, "", scope
-        elif isinstance(node, ast.ImportFrom):
-            source = "." * node.level + (node.module or "")
-            try:
-                module = resolve_name(source, package)
-            except ImportError:
-                yield source, "", scope
-                continue
-            for alias in node.names:
-                yield module, alias.name, scope
-
-
 def _declarations(tree: ast.Module, path: str) -> Iterator[dict]:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -207,14 +159,11 @@ class _Dependencies:
 
 def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -> _Dependencies:
     deps = {path: set() for path in changes}
-    names = defaultdict(set)
+    names = topology.module_index(path for path in changes if path.endswith(".py") and changes[path]["new_path"])
     modules, declarations, unresolved, edges = [], [], [], []
     for path in sorted(changes):
         if path.endswith(".py") and changes[path]["new_path"]:
-            name = _module(path)
-            names[name].add(path)
-            names[name.removeprefix("src.")].add(path)
-            modules.append(dict(path=path, name=name))
+            modules.append(dict(path=path, name=topology.module_name(path)))
         for target in _shared_config(path, changes):
             deps[path].add(target)
             edges.append(dict(source=path, target=target, kind="shared_config"))
@@ -226,8 +175,8 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
             limitations.append(f"{path}: unsupported Python syntax or encoding")
             continue
         imports: set[tuple[str, str]] = set()
-        for name, member, scope in sorted(set(_imports(tree, path))):
-            targets = names.get(f"{name}.{member}") or names.get(name)
+        for name, member, scope in sorted({(i.module, i.member, i.scope) for i in topology.extract_imports(tree, path) if i.scope != "type_checking"}):
+            targets = topology.import_targets(names, name, member)
             if not targets or len(targets) != 1:
                 unresolved.append(dict(source=path, module=name, member=member,
                                        reason="ambiguous" if targets else "outside changed modules"))
@@ -239,45 +188,6 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
             deps[path].add(target)
             edges.append(dict(source=path, target=target, kind="import", scope=scope))
     return _Dependencies(deps, edges, unresolved, modules, declarations)
-
-
-def _finish_order(deps: dict[str, set[str]]) -> Iterator[str]:
-    seen, order = set(), []
-    for root in sorted(deps):
-        stack = [(root, False)]
-        while stack:
-            node, done = stack.pop()
-            if done:
-                order.append(node)
-            elif node not in seen:
-                seen.add(node)
-                stack.append((node, True))
-                stack.extend((child, False) for child in sorted(deps[node]))
-    return reversed(order)
-
-
-def _components(deps: dict[str, set[str]]) -> tuple[dict[str, list[str]], TopologicalSorter[str]]:
-    """Iterative Kosaraju passes so long dependency chains need no recursion."""
-    reverse = {path: set() for path in deps}
-    for path, targets in deps.items():
-        for target in targets:
-            reverse[target].add(path)
-    owners, groups = {}, {}
-    for root in _finish_order(deps):
-        if root in owners:
-            continue
-        group, pending = set(), [root]
-        while pending:
-            node = pending.pop()
-            if node not in owners and node not in group:
-                group.add(node)
-                pending.extend(reverse[node])
-        key = min(group)
-        groups[key] = sorted(group)
-        owners.update(dict.fromkeys(group, key))
-    graph = {key: {owners[t] for p in group for t in deps[p] if owners[t] != key}
-             for key, group in groups.items()}
-    return groups, TopologicalSorter(graph)
 
 
 def _totals(items: Iterable[dict]) -> Counter[str]:
@@ -309,7 +219,7 @@ def _affinity(file: PurePosixPath) -> tuple[str, str, bool]:
 
 
 def _pack(changes: dict, deps: dict[str, set[str]], limits: dict[str, int]) -> Iterator[list[str]]:
-    groups, sorter = _components(deps)
+    groups, sorter = topology.strongly_connected_components(deps)
     sorter.prepare()
     queues, done = defaultdict(list), set()
     current, dirs, pairs, totals = [], set(), set(), Counter()

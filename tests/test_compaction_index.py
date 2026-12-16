@@ -11,7 +11,7 @@ from textwrap import indent
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import compaction_index
+from ergora.development.review import compaction_index, topology
 from ergora.development.review.compaction_index import build_compaction_index
 from ergora.interfaces import cli
 from ergora.storage.assets import canonical_json_bytes
@@ -211,7 +211,7 @@ def test_incomplete_python_coverage_is_bounded_and_preserves_valid_peers(tmp_pat
     symbols = {item["name"]: item for item in result["symbols"]}
     assert symbols["live"]["callers"] == ["client.py"]
     assert symbols["fixed"]["diff_provenance"] == "unknown_base"
-    assert result["test_hygiene"]["status"] == "unavailable"
+    assert result["test_hygiene"]["status"] == "error"
 
 
 def test_non_python_diff_skips_repository_scan(tmp_path):
@@ -271,7 +271,7 @@ class _BatchReader(GitMaterials):
 def test_duplicate_blobs_keep_path_ownership_across_batches():
     reader = _BatchReader()
     files = {f"src/{i:02}.py": str(i % 3) * 40 for i in range(17)}
-    sources = list(compaction_index._sources(reader, files, {"src/16.py": "target"}))
+    sources = list(topology.sources(reader, files, {"src/16.py": "target"}))
     assert [path for path, _ in sources] == ["src/16.py", *sorted(files)[:-1]]
     assert [len(batch) for batch in reader.batches] == [3, 3, 1]
     assert all(blob is reader.blob for _, blob in sources)
@@ -280,7 +280,7 @@ def test_duplicate_blobs_keep_path_ownership_across_batches():
 def test_aggregate_limit_counts_duplicate_blob_per_python_path():
     reader = _BatchReader()
     files = {f"{i:03}.py": "a" * 40 for i in range(129)}
-    sources = list(compaction_index._sources(reader, files, {}))
+    sources = list(topology.sources(reader, files, {}))
     assert sources[-1] == ("128.py", "128 MiB total limit")
     assert len(reader.batches) == 16
 

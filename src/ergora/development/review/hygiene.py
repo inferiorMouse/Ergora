@@ -162,16 +162,17 @@ def parse_python(source_text: str, path: str) -> ast.Module:
         return ast.parse(source_text.removeprefix("\ufeff"), filename=path)
 
 
+def parse_error(error: BaseException) -> str:
+    return next((label for kind, label in _PARSE_ERROR_REASONS if isinstance(error, kind)), "invalid-source")
+
+
 def _parse_python_module(source_text: str, path: str) -> tuple[ast.Module | None, str | None]:
     if "\x00" in source_text:
         return None, "nul-byte"
     try:
         return parse_python(source_text, path), None
     except (SyntaxError, RecursionError, ValueError, OverflowError, MemoryError) as error:
-        reason = next(
-            (label for exc_type, label in _PARSE_ERROR_REASONS if isinstance(error, exc_type)), "invalid-source"
-        )
-        return None, reason
+        return None, parse_error(error)
 
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -195,7 +196,7 @@ class Signals:
             pointers.append(line)
 
 
-def _bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, str | None]:
+def bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, str | None]:
     tree, error = _parse_python_module(text, path)
     if tree is None:
         return None, error
@@ -211,7 +212,7 @@ def _bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, 
     return tree, None
 
 
-def _scopes(tree: ast.Module) -> Iterator[_ScopeInfo]:
+def scopes_in(tree: ast.Module) -> Iterator[_ScopeInfo]:
     """Visit each node in just one lexical scope, including helpers beneath control flow."""
     pending: list[tuple[_Scope, tuple[str, ...]]] = [(tree, ())]
     while pending:
@@ -228,7 +229,7 @@ def _scopes(tree: ast.Module) -> Iterator[_ScopeInfo]:
         yield owner, prefix, nodes
 
 
-def _dotted(expr: ast.expr) -> str:
+def dotted(expr: ast.expr) -> str:
     parts = []
     while isinstance(expr, ast.Attribute):
         parts.append(expr.attr)
@@ -296,7 +297,7 @@ def _patch(call: ast.Call, name: str, bindings: Mapping[str, str], aliases: set[
         return _production(_literal(first))
     if not setter and name not in {"patch.object", "mock.patch.object", "unittest.mock.patch.object"}:
         return False
-    target = _dotted(first) if first else ""
+    target = dotted(first) if first else ""
     root = target.partition(".")[0]
     if not root or root in {"self", "cls"} or bindings.get(root) == "":
         return False
@@ -317,7 +318,7 @@ def _captures(nodes: list[ast.AST]) -> tuple[set[str], set[ast.expr]]:
         if not isinstance(item, ast.withitem) or not isinstance(item.optional_vars, ast.Name):
             continue
         call, var = item.context_expr, item.optional_vars.id
-        if isinstance(call, ast.Call) and _dotted(call.func) == "monkeypatch.context":
+        if isinstance(call, ast.Call) and dotted(call.func) == "monkeypatch.context":
             aliases.add(var)
         refs = uses[var]
         idx = bisect.bisect_right(refs, (item.optional_vars.lineno, False))
@@ -336,7 +337,7 @@ def _bare(call: ast.Call, captured: set[ast.expr]) -> bool:
     if arg is None:
         return False
     classes = arg.elts if isinstance(arg, ast.Tuple) else [arg]
-    return any(_dotted(cls).removeprefix("builtins.") in _BROAD for cls in classes)
+    return any(dotted(cls).removeprefix("builtins.") in _BROAD for cls in classes)
 
 
 def _touches(lines: list[int], node: ast.expr | ast.stmt) -> bool:
@@ -347,12 +348,12 @@ def _hazards(node: ast.AST, bindings: Mapping[str, str], lines: list[int], signa
     if isinstance(node, ast.With) and len(node.body) >= 3 and _touches(lines, node):
         for item in node.items:
             if isinstance(item.context_expr, ast.Call):
-                name = _dotted(item.context_expr.func)
+                name = dotted(item.context_expr.func)
                 if (_resolve(name, bindings) or name) == "pytest.raises":
                     signals.hit("multi_statement_raises", node.lineno)
                     break
     if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
-            and isinstance(node.operand, ast.Call) and _dotted(node.operand.func) in {"hasattr", "builtins.hasattr"}
+            and isinstance(node.operand, ast.Call) and dotted(node.operand.func) in {"hasattr", "builtins.hasattr"}
             and _touches(lines, node)):
         signals.hit("not_hasattr", node.lineno)
 
@@ -363,7 +364,7 @@ def _sites(nodes: list[ast.AST], bindings: Mapping[str, str], lines: list[int], 
         _hazards(node, bindings, lines, signals)
         if not isinstance(node, ast.Call) or not _touches(lines, node):
             continue
-        name = _dotted(node.func)
+        name = dotted(node.func)
         resolved = _resolve(name, bindings)
         if _patch(node, resolved or name, bindings, aliases):
             signals.hit("literal_private_patches", node.lineno)
@@ -390,7 +391,7 @@ def _single_use(scopes: list[_ScopeInfo], old: set[tuple[str, ...]]) -> dict[str
 
 def _fixture_name(fn: _Function, bindings: Mapping[str, str]) -> str | None:
     for dec in fn.decorator_list:
-        name = _dotted(dec.func if isinstance(dec, ast.Call) else dec)
+        name = dotted(dec.func if isinstance(dec, ast.Call) else dec)
         if (_resolve(name, bindings) or name) == "pytest.fixture":
             if isinstance(dec, ast.Call):
                 return _literal(_argument(dec, 0, "name")) or fn.name
@@ -434,7 +435,7 @@ def _assertion_helpers(scopes: list[_ScopeInfo]) -> _Checks:
         if not isinstance(fn, _Function):
             continue
         if any(isinstance(n, ast.Assert) or (isinstance(n, ast.Call)
-               and (_resolve(_dotted(n.func), module) or _dotted(n.func)) in {"pytest.raises", "pytest.fail"})
+               and (_resolve(dotted(n.func), module) or dotted(n.func)) in {"pytest.raises", "pytest.fail"})
                for n in nodes):
             checks.direct.add(fn)
         scope = key[:-1]
@@ -458,7 +459,7 @@ def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], ver
         if isinstance(node, ast.Assert):
             visible = True
         elif isinstance(node, ast.Call):
-            name = _dotted(node.func)
+            name = dotted(node.func)
             span += helpers.get(name, 0)
             last = getattr(node.func, "attr", name)
             visible |= name in verified or last.startswith("assert") or last in {"raises", "fail"}
@@ -470,7 +471,7 @@ def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], ver
 
 def _params(fn: _Function, changed: list[int], signals: Signals) -> None:
     for dec in fn.decorator_list:
-        if not isinstance(dec, ast.Call) or not _dotted(dec.func).endswith(".parametrize"):
+        if not isinstance(dec, ast.Call) or not dotted(dec.func).endswith(".parametrize"):
             continue
         rows = _argument(dec, 1, "argvalues")
         if isinstance(rows, ast.List | ast.Tuple):
@@ -496,7 +497,7 @@ def _scan_sites(scopes: list[_ScopeInfo], lines: list[int], signals: Signals) ->
 
 def test_signals(tree: ast.Module, old: set[tuple[str, ...]], changed: set[int], removed: set[int]) -> Signals:
     signals = Signals()
-    scopes = list(_scopes(tree))
+    scopes = list(scopes_in(tree))
     helpers = _single_use(scopes, old)
     checks = _assertion_helpers(scopes)
     lines, touched = sorted(changed), sorted(changed | removed)
@@ -527,17 +528,17 @@ def analyze_file(before: str | None, after: str, *, path: str, is_test: bool) ->
         return None, error
     if not changed and not (is_test and removed):
         return None, None
-    tree, error = _bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES, path)
+    tree, error = bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES, path)
     if tree is None:
         return None, error
     if not is_test:
         return (tree, changed, Signals()), None
     old = set()
     if before:
-        base, error = _bounded_tree(before, MAX_TEST_NODES, path)
+        base, error = bounded_tree(before, MAX_TEST_NODES, path)
         if base is None:
             return None, error
-        old = {key for fn, key, _ in _scopes(base) if isinstance(fn, _Function)}
+        old = {key for fn, key, _ in scopes_in(base) if isinstance(fn, _Function)}
     return (tree, changed, test_signals(tree, old, changed, removed)), None
 
 
@@ -557,7 +558,7 @@ def compact(report: dict, limit: int) -> dict:
         if _size(result) > limit:
             result.pop("analyzed_paths")
             result.pop("omitted_paths")
-        for key in ("omitted_paths", "analyzed_paths", "language_scope", "skipped_non_python_test_paths", "limitations", *_FIELDS):
+        for key in ("omitted_paths", "analyzed_paths", "language_scope", "non_python_code_paths", "eligible_paths", "skipped_non_python_test_paths", "limitations", *_FIELDS):
             if report.get(key) and _size({**result, key: report[key]}) <= limit:
                 result[key] = report[key]
         return result
@@ -570,6 +571,14 @@ def compact(report: dict, limit: int) -> dict:
                 if _size({**result, "pointers": trial}) <= limit:
                     selected = trial
     return {**result, "pointers": selected} if selected else result
+
+
+def coverage_status(analyzed: int, omitted: bool, invalid: bool) -> str:
+    if analyzed:
+        return "partial" if omitted else "ok"
+    if invalid:
+        return "error"
+    return "unavailable" if omitted else "not-applicable"
 
 
 class Change(NamedTuple):
@@ -585,15 +594,20 @@ class Summary:
     analyzed: int = 0
     omitted: int = 0
     non_python: int = 0
+    non_python_code: int = 0
     limitations: set[str] = field(default_factory=set)
     counts: Counter[str] = field(default_factory=Counter)
     pointers: dict[str, list[str]] = field(default_factory=dict)
 
     def note_non_python(self, paths: Iterable[str]) -> None:
         for path in paths:
+            if path.endswith(".py"):
+                continue
             name = path.rsplit("/", 1)[-1].lower().rsplit(".", 1)[0]
-            if not path.endswith(".py") and (classify_change_path(path) == "test"
-                                             or name == "tests" or name.endswith("_tests")):
+            category = classify_change_path(path)
+            if category in ("prod_code", "test"):
+                self.non_python_code += 1
+            if category == "test" or name == "tests" or name.endswith("_tests"):
                 self.non_python += 1
                 self.skip("non-python-test-files")
 
@@ -620,14 +634,14 @@ class Summary:
         self.record(change.path, analysis[2] if analysis else Signals(), error)
 
     def totals(self) -> dict[str, Any]:
-        status = "ok"
-        if self.limitations:
-            status = "partial" if self.analyzed else "unavailable"
+        invalid = bool(self.limitations.intersection({"syntax-error", "invalid-source", "nul-byte"}))
+        status = coverage_status(self.analyzed, bool(self.limitations), invalid)
         data = dict(authority_effect="none", status=status, analyzed_paths=self.analyzed,
                     language_scope="python-only", skipped_non_python_test_paths=self.non_python,
+                    eligible_paths=self.analyzed + self.omitted, non_python_code_paths=self.non_python_code,
                     omitted_paths=self.omitted, limitations=sorted(self.limitations),
-                    truncated=bool(self.omitted), pointers=self.pointers)
-        if status != "unavailable":
+                    truncated=False, pointers=self.pointers)
+        if self.analyzed:
             data.update({key: self.counts[key] for key in _FIELDS})
         return data
 

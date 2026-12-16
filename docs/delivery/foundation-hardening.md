@@ -18,6 +18,12 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 ## Offline review plans
 
+The [whole-revision audit](../review/materials.md#audit-one-revision) shares runtime imports and iterative component analysis with the diff planner. Three offline source runs covered 825, 9,359 and 10,776 tracked paths. The first found three directory cycles and 58 direct Python modules in the dispatch package. The second disclosed 456 skipped Python files. All summaries fit 64 KiB and emitted no diagnostics.
+
+The 90-day audit of `c5f43058` took 3.39 and 3.16 seconds. Both 64,413-byte summaries and their details matched byte for byte. A 4,102-commit fixture stopped scoring at 4,096 and reported partial history. Replaying the diff from `4ce8d49b` to `c5f43058` reproduced all six planner artifacts byte for byte.
+
+Initial checks exposed a displaced skip reason, two incorrect fixture expectations and a nested condition in the query detector. Independent review prompted fixes for query scan cost, invalid input at either endpoint, bound method calls and path escaping. After corrections, 329 tests across seven review, governance and architecture suites passed. Another 50 slice and recovery tests passed. Source typing, lint, complexity and both code maps passed. These checks cover local source only.
+
 Five read-only comparisons across two mixed-language repositories exercised the [bounded Python index](../review/materials.md#plan-a-large-review). Both previously failing heads disclosed 456 skipped files each. A ten-file change with no Python sources skipped the repository scan in under one second. Two larger indexes shrank from 9,094,154 and 51,489,372 bytes to 431,480 and 1,869,067 bytes. All 2,896 symbol classifications and caller counts matched the complete baseline lists. A packet over the byte ceiling still failed with a 301-byte diagnostic and split instructions.
 
 Eight regression checks initially reproduced failures. An intermediate governance run found stale generated maps. Two web cases needed optional dependencies. After refreshing the maps and providing those dependencies separately, all 345 cases across seven source suites passed. Independent review identified setup assertions masking an empty fixture callback and missed same-class assertion calls. Both cases passed after correction. Static typing and complexity checks passed. Confidentiality checks used public rules. Hosted CI and installed behavior remain unverified.

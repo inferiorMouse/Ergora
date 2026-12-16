@@ -42,6 +42,20 @@ ergora run review prepare /path/to/project \
 
 标准输出为回执，材料目录中仅包含 `packet.json`。`packet_sha256` 是该文件的**字节摘要**；共享材料时请通过另一条可信通道提供该摘要。目标目录必须是全新目录；即使已存在空目录也不会被覆盖。新的 head、选择项或需求应放入新材料包，旧材料包保持不变。
 
+## 审查单个提交
+
+```bash
+ergora run review repo-health --repo PROJECT_DIR --rev HEAD --out audit --json
+```
+
+里程碑审查时，命令将本地引用或提交解析一次，默认使用 `HEAD`，离线读取已跟踪的 Git 对象。默认输出简报。`--json` 输出最多 64 KiB 的确定性摘要。可用 `--out` 原子发布到新目录。表格超过摘要预算时，按 `repo-health.json` 中的 SHA-256 核对 `details.json`，详情上限为 32 MiB。`truncated` 为真时仍可通过 `counts` 查看总量。将摘要附加到同一提交的审查中。全部提示的 `authority_effect` 均为 `none`。
+
+清单覆盖所有已跟踪路径。Python 分析包含测试，读取普通 `.py` 文件，单文件上限为 1 MiB，合计 128 MiB。每棵语法树上限为 250,000 个节点，深度上限为 256。路径会转义反斜杠和无效的 UTF-8 字节。通过 `coverage` 查看遗漏。运行时强连通分量包含延迟导入，排除正向 `TYPE_CHECKING` 分支。边表保留这两类导入。目录投影单独处理 `__main__.py` 入口。扇入和扇出统计去重的运行时邻居，目录源码行数仅统计直接模块。静态分析可能遗漏动态导入和名称歧义。
+
+检查少于 35 行或超过 600 行的模块、至少三个元素的定长元组形参，以及前五条语句中对形参的直接解包。调用处匹配到元组字面量会提高解包项排名。提出修改前，人工核对具名元组、透传函数和共用操作的调用点。
+
+加上 `--churn-days 90` 可按目标提交的提交时间向前统计历史。一次遍历最多计入 4,096 个提交，输出上限为 16 MiB，超时为 60 秒。通过 `coverage.churn` 和 `coverage.limitations` 查看历史缺口。同一提交对当前路径最多计一次，不追踪重命名。Python 优先级为触及次数乘以文件内最大函数分支数加一后的值，规模单列。其他路径仅列触及次数和字节数。
+
 ## 拆分大型审查
 
 完整材料包超出限制时，指定本地提交范围和新目录。`plan` 支持用 `--output-dir` 作为 `--directory` 的别名。
@@ -67,7 +81,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 材料包摘要和 `hotspots` 共用测试选择规则，按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。
 
-测试提示的 `language_scope` 为 `python-only`。`skipped_non_python_test_paths` 统计按路径识别、计入遗漏的非 Python 测试。存在遗漏时，有分析结果则标记为 `partial`，否则为 `unavailable`。同一文件中带断言的辅助函数，以及由 fixture 返回的内部检查函数，都需要在测试中调用才能算作可见检查。
+测试提示的 `language_scope` 为 `python-only`。`ok` 表示存在适用输入且分析完成。`not-applicable` 表示没有匹配的测试路径，可查看 `non_python_code_paths` 判断是否可能包含内联测试。按路径识别的非 Python 测试计入 `skipped_non_python_test_paths` 和 `omitted_paths`。部分路径完成而其余遗漏时标记为 `partial`。没有成功分析的路径时，能力或预算限制标记为 `unavailable`，无效材料标记为 `error`。展示截断独立记录。同一文件中带断言的辅助函数，以及由 fixture 返回的内部检查函数，都需要在测试中调用才能算作可见检查。
 
 `ergora run review compaction-index` 按 `changed_python_files` 和 `non_python_changed_files` 分列变更数。重命名任一端为 Python 文件时计入前者。没有 Python 变更时跳过仓库扫描。否则按 `language_scope: python-only` 分析候选提交，分别限制基线和候选源码总量为 128 MiB，单文件上限为 1 MiB。查看 `limitations` 中按原因汇总的跳过数量和路径样例，以及 `stats.skipped_python_files` 中的总数。基线无法分析时标为 `unknown_base`。遗漏的文件可能含有调用者，删除候选符号前需单独核对。
 

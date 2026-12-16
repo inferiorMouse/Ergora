@@ -148,7 +148,7 @@ def _child_nesting_depth(parent: ast.AST, child: ast.AST, depth: int, next_depth
     return depth if is_elif else next_depth
 
 
-def _score_function_iterative(func: ast.FunctionDef | ast.AsyncFunctionDef, changed_lines: set[int]) -> _Metrics:
+def score_function_iterative(func: ast.FunctionDef | ast.AsyncFunctionDef, changed_lines: set[int]) -> _Metrics:
     """Measure decision points and nesting depth iteratively without descending into nested defs."""
     branch_count = 0
     delta_branch_count = 0
@@ -235,7 +235,7 @@ def _score_python_content(before_text: str | None, after_text: str, is_test: boo
         delta_loc = _count_delta_loc(sorted_changed, start, end, anchor.excluded_spans)
         if delta_loc < MIN_DELTA_LOC:
             continue
-        metrics = _score_function_iterative(anchor.node, changed_lines)
+        metrics = score_function_iterative(anchor.node, changed_lines)
         total_score = metrics.branch_count + metrics.max_nesting
         delta_score = metrics.delta_branch_count + metrics.delta_max_nesting
         risk = delta_score + (total_score // 2)
@@ -375,6 +375,9 @@ def _enforce_byte_budget(report: dict[str, Any], max_output_bytes: int) -> dict[
     report["truncated"] = True
     if hints := report.get("test_hygiene"):
         empty = {**report, "hotspots": [], "skipped_python_files": [], "test_hygiene": {}}
+        sample = {**empty, "hotspots": report["hotspots"][:1], "skipped_python_files": report["skipped_python_files"][:1]}
+        if _encoded_size(sample) + 256 <= limit:
+            empty = sample
         room = limit - _encoded_size(empty) + 2
         report["test_hygiene"] = hygiene.compact(hints, room)
         if _encoded_size(report["test_hygiene"]) > room:
@@ -494,6 +497,5 @@ def analyze_review_packet(
         "truncated": trimmed or len(candidates) > len(selected) or len(skipped_python) > MAX_SKIPPED_LIST,
         "hotspots": ranked,
     }
-    if summary.analyzed or summary.omitted:
-        report["test_hygiene"] = summary.report()
+    report["test_hygiene"] = summary.report()
     return _enforce_byte_budget(report, max_output_bytes)

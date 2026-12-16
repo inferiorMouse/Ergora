@@ -42,6 +42,20 @@ By default, the unique merge-base is computed and saved as `diff_base`; `base` r
 
 stdout is a receipt, and the material directory contains only `packet.json`. `packet_sha256` is this file's **byte digest**; provide it through another trusted channel when sharing. The directory must be new; even an existing empty directory is not overwritten. New heads / selections / requirements belong in a new packet; old packets remain unchanged.
 
+## Audit one revision
+
+```bash
+ergora run review repo-health --repo PROJECT_DIR --rev HEAD --out audit --json
+```
+
+For a milestone review, resolve a local ref or commit once (default `HEAD`). The command reads tracked Git objects offline. It prints a short report by default. Use `--json` for the deterministic summary, at most 64 KiB. Optional `--out` publishes a new directory atomically. If tables exceed the summary budget, verify `details.json` against the SHA-256 in `repo-health.json`. Details are limited to 32 MiB. Check `counts` for totals even when `truncated` is true. Attach the summary to a review of the same revision. All observations have `authority_effect` set to `none`.
+
+The inventory covers every tracked path. Python analysis includes tests and reads regular `.py` files up to 1 MiB each and 128 MiB total. Each syntax tree is limited to 250,000 nodes and depth 256. Paths escape literal backslashes and invalid UTF-8 bytes. Inspect `coverage` for skipped files. Runtime components include lazy imports and exclude positive `TYPE_CHECKING` branches. Edges preserve both kinds. Directory projections separate `__main__.py` launchers. Fan counts use distinct runtime neighbors. Directory SLOC counts direct modules. Static resolution can miss dynamic imports and ambiguous names.
+
+Inspect modules below 35 or above 600 source lines, fixed tuple parameters of at least three elements and direct unpacks in the first five statements. A matching tuple literal at a call site ranks an unpack higher. Check named tuples, forwarding functions and operational call sites manually before suggesting changes.
+
+Add `--churn-days 90` to include history. The window ends at the revision's commit timestamp. One traversal scores up to 4,096 commits with 16 MiB output and a 60-second timeout. Check `coverage.churn` and `coverage.limitations` for incomplete history. Each commit counts once per current path, without following renames. Python priority multiplies touches by one plus the maximum function branch count. Size is separate. Other paths report touches and bytes only.
+
 ## Plan a large review
 
 When a complete packet exceeds its limits, choose a local commit range and a new directory. The `plan` command accepts `--output-dir` as an alias for `--directory`.
@@ -67,7 +81,7 @@ Pass a packet directory or its `packet.json` to `ergora run review hotspots`. Th
 
 Packet summaries and `hotspots` select the same tests, up to 20 changed Python test paths in path order, charging both endpoints against 2 MiB. Each file is limited to 512 KiB and 80,000 AST nodes for tests or 50,000 for production. Check `status`, `omitted_paths`, `limitations` and `truncated` before interpreting a count. Unavailable analysis cannot establish zero findings. The compact advisory fits in 2,048 bytes and can omit details at smaller limits.
 
-Test hints declare `language_scope` as `python-only`. The omitted count includes `skipped_non_python_test_paths`, identified by test path conventions. Omissions yield `partial` with analyzed paths and `unavailable` without them. Calls to same-file helpers with assertions count as visible checks, including calls through fixture parameters that receive inner assertion functions.
+Test hints declare `language_scope` as `python-only`. `ok` requires completed analysis on applicable inputs. `not-applicable` means no matching test paths. Inspect `non_python_code_paths` for possible inline tests. Recognized non-Python tests count toward `skipped_non_python_test_paths` and `omitted_paths`. `partial` means some paths were analyzed and others omitted. With no successful analysis, unsupported inputs or limits give `unavailable` and invalid material gives `error`. Display truncation is independent. Calls to same-file helpers with assertions count as visible checks, including calls through fixture parameters that receive inner assertion functions.
 
 `ergora run review compaction-index` reports `changed_python_files` and `non_python_changed_files`. A rename counts once as Python if either endpoint is Python. With no Python changes, it skips the repository scan. Otherwise the `python-only` scan covers the head and changed base sources, up to 1 MiB per file and 128 MiB per side. Check `limitations` for skip counts and sample paths by reason and `stats.skipped_python_files` for the total. Unreadable base definitions have `unknown_base` provenance. Skipped files may contain callers, so verify candidates before removal.
 

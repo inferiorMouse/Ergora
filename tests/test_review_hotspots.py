@@ -1069,7 +1069,7 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     packet = _make_packet([(f"tests/{i}.py", "M", before, after) for i in (3, 2, 1)])
     hints = hygiene.analyze_packet(packet)
     assert (hints["analyzed_paths"], hints["omitted_paths"], hints["new_defs"]) == (2, 1, 2)
-    assert hints["truncated"] and hints["limitations"] == ["total-byte-limit"]
+    assert not hints["truncated"] and hints["limitations"] == ["total-byte-limit"]
     assert hotspots.analyze_review_packet(packet)["test_hygiene"] == hints
     assert hints["pointers"]["new_defs"] == ["tests/1.py:1", "tests/2.py:1"]
     tiny = hygiene.analyze_packet(packet, max_output_bytes=256)
@@ -1084,7 +1084,7 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     projected = hygiene.analyze_packet(_make_packet(wide))
     assert projected["bare_raises"] == 3 and len(json.dumps(projected, ensure_ascii=False).encode()) <= 2048
     unavailable = hygiene.analyze_packet(_make_packet([("test_bad.py", "A", None, "def (:")]))
-    assert unavailable["status"] == "unavailable" and unavailable["limitations"] == ["syntax-error"]
+    assert unavailable["status"] == "error" and unavailable["limitations"] == ["syntax-error"]
     assert "bare_raises" not in unavailable
 
 

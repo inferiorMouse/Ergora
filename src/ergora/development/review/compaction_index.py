@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.development.review import compaction_signals as signals
-from ergora.development.review import hygiene, partitions
+from ergora.development.review import hygiene, module_shape, partitions, topology
 from ergora.storage.assets import canonical_json_bytes, publish_directory
 from ergora.storage.git import GitMaterials, classify_change_path
 
@@ -32,34 +32,6 @@ def _python_files(reader: GitMaterials, head: str) -> dict[str, str]:
             if kind == "blob" and mode in {"100644", "100755"}:
                 files[name.decode("utf-8")] = oid
     return files
-
-
-def _sources(reader: GitMaterials, files: dict[str, str], owners: dict) -> Iterator[tuple[str, bytes | str]]:
-    """Yield source bytes or a budget reason for each path, charging even duplicate blobs."""
-    if not files:
-        return
-    # Register every target before filtering references in the untouched part of the tree.
-    paths = sorted(files, key=lambda path: (path not in owners, path))
-    query = "".join(files[p] + "\n" for p in paths).encode("ascii")
-    sizes = reader.read("cat-file", "--batch-check=%(objectsize)", input_data=query).splitlines()
-    remaining = 128 * _MIB
-    batch: dict[str, int] = {}
-    pending: list[str] = []
-    total = 0
-    for path, raw in zip(paths, sizes, strict=True):
-        size = int(raw)
-        if size > min(_MIB, remaining):
-            yield path, "1 MiB file limit" if size > _MIB else "128 MiB total limit"
-        else:
-            batch[files[path]] = size
-            pending.append(path)
-            total += size
-            remaining -= size
-        if pending and (total >= 8 * _MIB or path == paths[-1]):
-            blobs = reader.read_blobs(batch)
-            for item in pending:
-                yield item, blobs[files[item]]
-            batch, pending, total = {}, [], 0
 
 
 def _package(path: str) -> str:
@@ -98,46 +70,9 @@ def _clone(node: _Function) -> tuple[str, int] | None:
     return hashlib.sha256(canonical_json_bytes(_normalized(node))).hexdigest(), statements
 
 
-def _dotted(expr: ast.expr) -> str:
-    parts = []
-    while isinstance(expr, ast.Attribute):
-        parts.append(expr.attr)
-        expr = expr.value
-    return ".".join([expr.id, *reversed(parts)]) if isinstance(expr, ast.Name) else ""
-
-
-def _forwards(args: ast.arguments, call: ast.Call) -> bool:
-    positional = [a.arg for a in (*args.posonlyargs, *args.args)]
-    if positional[:1] in (["self"], ["cls"]):
-        positional.pop(0)
-    values = list(call.args)
-    if args.vararg:
-        if not values or not isinstance(values[-1], ast.Starred) or _dotted(values[-1].value) != args.vararg.arg:
-            return False
-        values.pop()
-    if [_dotted(value) for value in values] != positional[:len(values)]:
-        return False
-    remaining = positional[len(values):] + [a.arg for a in args.kwonlyargs]
-    expected: dict[str | None, str] = {name: name for name in remaining}
-    if args.kwarg:
-        expected[None] = args.kwarg.arg
-    return len(call.keywords) == len(expected) and all(
-        expected.get(kw.arg) == _dotted(kw.value) for kw in call.keywords)
-
-
-def _wrapper(node: _Function) -> str | None:
-    body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
-    if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call):
-        call = body[0].value
-        target = _dotted(call.func)
-        if target and target not in {node.name, f"self.{node.name}", f"cls.{node.name}"} and _forwards(node.args, call):
-            return target
-    return None
-
-
 def _exports(node: ast.AST) -> Iterator[str]:
     match node:
-        case ast.Assign(targets=targets, value=value) if any(_dotted(t) == "__all__" for t in targets):
+        case ast.Assign(targets=targets, value=value) if any(hygiene.dotted(t) == "__all__" for t in targets):
             pass
         case ast.AnnAssign(target=ast.Name(id="__all__"), value=value) | ast.AugAssign(target=ast.Name(id="__all__"), value=value):
             pass
@@ -188,12 +123,12 @@ def _targets(value: ast.expr, lookups: ChainMap[str, list[str]]) -> list[str]:
         value = value.value
     elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "get":
         value = value.func.value
-    key = _dotted(value)
+    key = hygiene.dotted(value)
     return lookups.get(key, []) if key else _literals(value)[:128]
 
 
 def _dynamic(call: ast.Call, lookups: ChainMap[str, list[str]]) -> Iterator[tuple[str, str]]:
-    name = _dotted(call.func).removeprefix("builtins.")
+    name = hygiene.dotted(call.func).removeprefix("builtins.")
     if name in {"getattr", "hasattr", "setattr", "delattr"}:
         for value in call.args[1:2]:
             for target in _targets(value, lookups):
@@ -227,7 +162,7 @@ def _outside(lines: list[int], node: _Definition) -> bool:
 
 class _Before:
     def __init__(self) -> None:
-        self.unknown: set[str] = set()
+        self.unknown: dict[str, str] = {}
         self.spans: dict[tuple[str, str], bytes] = {}
         self.fields: dict[tuple[str, str], set[str]] = {}
         self.functions: dict[str, set[tuple[str, ...]]] = defaultdict(set)
@@ -238,7 +173,7 @@ class _Before:
         lines = text.split("\n")
         refs: dict[str, list[int]] = defaultdict(list)
         if classify_change_path(old_path) != "test":
-            for child, _ in partitions.runtime_nodes(tree):
+            for child, _ in topology.runtime_nodes(tree):
                 for name, line in _references(child):
                     refs[name].append(line)
         for qualname, node in _definitions(tree):
@@ -264,7 +199,7 @@ class _Symbol:
 
 
 def _bases(node: ast.ClassDef) -> list[str]:
-    return [_dotted(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
+    return [hygiene.dotted(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
 
 
 def _override(node: _Function) -> bool:
@@ -272,19 +207,19 @@ def _override(node: _Function) -> bool:
         return True
     return any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
                and child.func.attr == node.name and isinstance(child.func.value, ast.Call)
-               and _dotted(child.func.value.func) == "super" for child, _ in partitions.runtime_nodes(node))
+               and hygiene.dotted(child.func.value.func) == "super" for child, _ in topology.runtime_nodes(node))
 
 
 def _bindings(node: ast.AST, lookups: ChainMap[str, list[str]]) -> None:
     if isinstance(node, ast.Assign) and len(node.targets) == 1:
-        lookups[_dotted(node.targets[0])] = _targets(node.value, lookups)
+        lookups[hygiene.dotted(node.targets[0])] = _targets(node.value, lookups)
     elif isinstance(node, ast.AnnAssign) and node.value:
-        lookups[_dotted(node.target)] = _targets(node.value, lookups)
+        lookups[hygiene.dotted(node.target)] = _targets(node.value, lookups)
     elif isinstance(node, ast.For):
-        lookups[_dotted(node.target)] = _targets(node.iter, lookups)
+        lookups[hygiene.dotted(node.target)] = _targets(node.iter, lookups)
     elif isinstance(node, _Comprehension):
         for gen in node.generators:
-            lookups[_dotted(gen.target)] = _targets(gen.iter, lookups)
+            lookups[hygiene.dotted(gen.target)] = _targets(gen.iter, lookups)
     elif isinstance(node, _Function):
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             lookups[arg.arg] = []
@@ -338,7 +273,7 @@ class _Index:
         changed, removed = signals.edits(self.patches.get(path, b""))
         self.fakes.add(path, self.owners[path], tree)
         if path in self.before.unknown:
-            self.hints.skip("unknown-base")
+            self.hints.skip(self.before.unknown[path])
             return
         hints = hygiene.test_signals(tree, self.before.functions[path], changed, removed)
         self.hints.record(path, hints, None)
@@ -352,7 +287,7 @@ class _Index:
             self.tests.add(path)
             if path in self.owners:
                 self._test(path, tree)
-        nodes = [n for n, _ in partitions.runtime_nodes(tree)]
+        nodes = [n for n, _ in topology.runtime_nodes(tree)]
         refs: dict[str, list[int]] = defaultdict(list)
         self.flags.observe(path, test, nodes)
         exports = _scan_dynamic(nodes, self.dynamic)
@@ -398,7 +333,7 @@ class _Index:
 
     def _symbol(self, node: _Definition, location: dict, bases: list[str], facts: tuple[dict, set[str]]) -> None:
         refs, exports = facts
-        target = _wrapper(node) if isinstance(node, _Function) else None
+        target = module_shape.wrapper(node) if isinstance(node, _Function) else None
         candidate = location["path"] not in self.tests and "<locals>" not in location["qualname"]
         if candidate or target:
             self.callers.setdefault(node.name, set())
@@ -501,7 +436,7 @@ def _slices(plan: dict, dead: list, clusters: list, wrappers: list) -> list[dict
 
 
 def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *, base: dict | None = None) -> None:
-    for path, blob in _sources(reader, files, index.owners):
+    for path, blob in topology.sources(reader, files, index.owners):
         if isinstance(blob, bytes):
             try:
                 text = blob.decode("utf-8-sig")
@@ -512,12 +447,14 @@ def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *,
                 continue
             except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as error:
                 reason = type(error).__name__
+                omission = hygiene.parse_error(error)
         else:
             reason = blob
+            omission = "unknown-base" if base is not None else "unavailable-source"
         if base is not None:
-            index.before.unknown.add(base[path]["new_path"] or path)
+            index.before.unknown[base[path]["new_path"] or path] = omission
         elif path in index.owners and classify_change_path(path) == "test":
-            index.hints.skip("unavailable-source")
+            index.hints.skip(omission)
         label = ("base" if base is not None else "head") + " " + reason
         index.skipped[label] += 1
         if len(index.examples[label]) < 3:
