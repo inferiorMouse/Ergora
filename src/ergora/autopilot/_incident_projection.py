@@ -44,6 +44,7 @@ class IncidentProjection(TypedDict):
     dispatched_leaves: list[str]
     skill_digests: dict[str, dict[str, str]]
     indexed_skills_unread: dict[str, dict[str, str]]
+    artifact_ids: dict[str, str]
     outcome: dict
     execution_authorized: bool
 
@@ -135,6 +136,8 @@ def _artifacts(result, checked):
     result["outcome"]["workflow_id"] = root["id"]
     for instance in checked["composition"]["instances"]:
         path = instance["path"]
+        if instance["kind"] in ("agent", "workflow"):
+            result["artifact_ids"][instance["ref"]["digest"]] = instance["ref"]["id"]
         if instance["kind"] == "workflow":
             result["workflow_digests"][path] = instance["ref"]["digest"]
         if instance["kind"] == "agent":
@@ -238,6 +241,8 @@ def _verify_attempts(state, directory, run, result, readers):
     _attempts(result, receipts, failures)
     index = run.get("admission", {}).get("project_skill_index", {})
     project_indexed_skills(result, index, lambda path: _optional_reads(state, run, receipts, path))
+    for row in result["skill_digests"].values():
+        result["artifact_ids"].update({digest: name for name, digest in row.items()})
     if result["attempts"] and all(item.get("verified") for item in result["attempts"]):
         _outcome(directory, run, leaves, receipts, result)
         result["completeness"] = "verified"
@@ -249,7 +254,7 @@ def _project(state, directory, run, readers=None):
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
         "attempts": [], "settlements": [], "captures": [], "completeness": "incomplete",
         "workflow_digest": None, "workflow_digests": {}, "agent_digests": {}, "skill_digests": {},
-        "dispatched_leaves": [], "indexed_skills_unread": {}, "outcome": {},
+        "dispatched_leaves": [], "indexed_skills_unread": {}, "outcome": {}, "artifact_ids": {},
     }
     _inventory(directory, run, result)
     try:

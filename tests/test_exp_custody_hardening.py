@@ -223,13 +223,12 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     root = state.root / "tmp"
     other = root / "rsi-unrelated"
     other.mkdir(parents=True)
-    marker = state.root.parent / "ready"
-    Path(args[-1]).write_text(f"import time\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\ntime.sleep(30)\n")
+    Path(args[-1]).write_text("import time\nfrom pathlib import Path\nPath('ready').touch()\ntime.sleep(30)\n")
     command = [sys.executable, "-m", "ergora", "--home", str(state.root), "exp", *args, "--delta-cost=0"]
     with subprocess.Popen(command) as child:
         try:
             deadline = time.monotonic() + 15
-            while not marker.exists():
+            while not list(root.glob("rsi-*/before/output/ready")):
                 assert child.poll() is None and time.monotonic() < deadline
                 time.sleep(0.02)
             active, = custody.list_optimizations(state)["decisions"]
@@ -238,7 +237,7 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
                          "--resolution", resolution, "--json"]
             assert "interrupted" in _cli(state, capsys, *reconcile, code=2)
             scratch, = set(root.iterdir()) - {other}
-            assert (scratch / "before" / "candidate.py").read_bytes() == b"old"
+            assert (scratch / "before" / "candidate").read_bytes() == b"old"
             (scratch / "external").symlink_to(other, target_is_directory=True)
         finally:
             child.kill()

@@ -475,7 +475,7 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     refs = [{"run_id": rid, **ref} for rid, doc in views.items() for ref in doc["evidence_refs"]]
     for doc in views.values():
         _recheck(state, doc)
-    snapshots = [{k: doc[k] for k in ("run_id", "fencing_epoch", "latest_seq", "completeness")}
+    snapshots = [{k: doc.get(k) for k in ("run_id", "fencing_epoch", "latest_seq", "completeness", *incident_clusters.INVENTORY)}
                  for doc in views.values()]
     for snapshot in snapshots:
         if errors := views[snapshot["run_id"]].get("integrity_errors"):
@@ -507,6 +507,8 @@ def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None
     if fresh != packet:
         raise ValueError("Incident packet differs from verified source evidence")
     if budget_ratio is not None:
+        if policy and "budget_ratio" in policy and policy["budget_ratio"] != budget_ratio:
+            raise ValueError("Conflicting observer budget ratios")
         policy = {**(policy or {}), "budget_ratio": budget_ratio}
     return rsi_custody.triage_packet(state, project=project, packet=packet, policy=policy,
                                      read_projection=observer_input.read_incident_projection)

@@ -11,13 +11,15 @@ from threading import Event
 import pytest
 from fixtures import workflow_support
 
-from ergora.autopilot import _sources, engine, observer_input
+from ergora.autopilot import engine, observer_input
 from ergora.configuration.catalog import DEFAULT_BINDINGS
+from ergora.definitions import workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import incident_clusters
 from ergora.improvement import rsi_custody as rsi
 from ergora.interfaces import cli
 from ergora.operations import experience
+from ergora.runtime import processes
 from ergora.storage.blobs import get_blob, put_blob, verify_blob
 from ergora.storage.state import SCHEMA_VERSION, State, now
 
@@ -34,10 +36,12 @@ def _cli(state, capsys, *args):
     return json.loads(result.out)
 
 
-def _seed(state, rid, *, digest=None, failure=None, workflow="review", retry=True):
+def _seed(state, rid, *, code=None, failure=None, workflow="review", retry=True):
     status = "failed" if failure else "completed"
+    if code is not None:
+        (state.root / rid).write_bytes(code)
     stamp = now()
-    run = {"run_id": rid, "project": "demo", "workflow": {"id": workflow}, "selected_digest": digest,
+    run = {"run_id": rid, "project": "demo", "workflow": {"id": workflow},
            "created_at": stamp, "status": status}
     with state.transaction() as db:
         db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
@@ -65,7 +69,12 @@ def state(tmp_path, monkeypatch):
             rows = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND event='leaf_failed'", (rid,))
             attempts = [{"attempt": json.loads(row[0])["details"]["agent_run_id"], "round": 1, "node": _NODE,
                          "verified": True, "status": "failed"} for row in rows]
-        return {"attempts": attempts, "captures": [], "settlements": [], "completeness": "verified"}
+        host = state.root / rid
+        return {"attempts": attempts, "captures": [], "settlements": [], "completeness": "verified",
+                "dispatched_leaves": [_NODE], "witnessed_code_digests": [sha256_bytes(host.read_bytes())] if host.exists() else [],
+                "workflow_digest": sha256_bytes(b"workflow"), "workflow_digests": {"root": sha256_bytes(b"workflow")},
+                "skill_digests": {_NODE: {"guide": sha256_bytes(b"skill")}},
+                "artifact_ids": {sha256_bytes(b"workflow"): "review", sha256_bytes(b"skill"): "guide"}}
 
     monkeypatch.setattr(observer_input, "read_incident_projection", synthetic_receipts)
     return state
@@ -201,16 +210,16 @@ def test_cbug5_zero_gpu_pilot(state, tmp_path, capsys, replay):
                    "--verification", path, "--selected-digest", selected, "--approve")
     assert adopted["status"] == "adopted" and json.loads(get_blob(state, adopted["verification_blob"])) == receipt
     assert _cli(state, capsys, "decisions", "--project", "demo")["decisions"] == [adopted]
-    _seed(state, "b"*16, digest=selected, workflow="other", failure=_TARGET)
-    _seed(state, "c"*16, digest="a"*64, failure=_TARGET)
+    _seed(state, "b"*16, code=replay.after.read_bytes(), workflow="other", failure=_TARGET)
+    _seed(state, "c"*16, code=b"unrelated", failure=_TARGET)
     assess = ("assess", "--id", oid)
     empty = _cli(state, capsys, *assess)
     assert empty["status"] == "adopted" and empty["assessment"] == "insufficient_exposure"
     assert empty["eligible_exposures"] == 0 and empty["target_failure_rate"] is None
-    _seed(state, "d"*16, digest=selected)
+    _seed(state, "d"*16, code=replay.after.read_bytes())
     clean = _cli(state, capsys, *assess)
     assert clean["status"] == "observed" and clean["verified_completion_rate"] == 1
-    _seed(state, "e"*16, digest=selected, failure=_TARGET)
+    _seed(state, "e"*16, code=replay.after.read_bytes(), failure=_TARGET)
     recurrence = _cli(state, capsys, *assess)
     assert recurrence["eligible_exposures"] == 2 and recurrence["target_failure_rate"] == 0.5
     assert recurrence["status"] == "demotion_recommended" and recurrence["selected_digest"] == selected
@@ -250,7 +259,7 @@ def test_no_implicit_adoption_or_modified_receipts(state, packet, replay):
 
 
 def test_modified_verifier_and_negative_history(state, packet, replay):
-    replay.verifier.write_text("from pathlib import Path\nPath(__file__).write_text('changed')\n" + replay.verifier.read_text())
+    replay.verifier.write_text("from pathlib import Path\nPath(__file__).chmod(0o600)\n" + replay.verifier.read_text())
     staged = _stage(state, packet, replay)
     receipt = _verify(state, staged, replay)
     assert not receipt["verifier_immutable"] and _submit(state, receipt)["status"] == "rejected"
@@ -291,7 +300,9 @@ def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
 ])
 def test_builder_selection(state, packet, replay, case):
     layer, kind, builder = case
-    assert _stage(state, packet, replay, layer=layer, intervention_class=kind)["builder"]["builder_kind"] == builder
+    artifact = {"skill": b"skill", "tool": b"old"}.get(kind, b"workflow")
+    staged = _stage(state, packet, replay, layer=layer, intervention_class=kind, incumbent_digest=sha256_bytes(artifact))
+    assert staged["builder"]["builder_kind"] == builder
 
 
 def test_no_change_single_layer_and_key_stability(state, packet, replay):
@@ -394,14 +405,14 @@ def test_sealed_packet_cannot_upgrade_unverified_incident(state, packet, replay,
 def test_live_reservation_cannot_interrupt_verification(state, packet, replay, monkeypatch):
     staged = _stage(state, packet, replay)
     entered, release = Event(), Event()
-    original = rsi.processes.run
+    original = processes.run
 
     def wait(*args, **kwargs):
         entered.set()
         assert release.wait(30)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(rsi.processes, "run", wait)
+    monkeypatch.setattr(processes, "run", wait)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(_verify, state, staged, replay)
         try:
@@ -452,7 +463,6 @@ def _native_project(base, monkeypatch):
     with state.transaction() as db:
         db.execute("INSERT INTO projects VALUES (?,?)", ("demo", json.dumps(project)))
     workflow_support.imported(base, workflow_support.definition("review", [workflow_support.leaf("audit", reviewer)]))
-    monkeypatch.setattr(_sources, "admission_repo_scope", lambda *args: {})
     monkeypatch.setenv("PATH", str(workspace) + os.pathsep + os.environ["PATH"])
     program = workspace / "codex"
     program.write_text(f"""#!{sys.executable}
@@ -468,15 +478,15 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(jso
     return state
 
 
-def _native_run(state, digest=None):
-    config = {"project": "demo", "workflow": "review", "mode": "text-only", "goal": "Review" if digest else "Break review",
+def _native_run(state, version="1.0.0", *, success=False):
+    config = {"project": "demo", "workflow": "review", "mode": "text-only", "goal": "Review" if success else "Break review",
               "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"},
-              "inputs": {"extra": {"selected_digest": digest}} if digest else {}}
+              "workflow_version": version}
     run = engine.start_run(state, raw_config=config)
-    if digest:
+    if success:
         opts = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
         run = engine.decide_run(state, run["run_id"], "approve", opts)
-    assert run["status"] == ("completed" if digest else "failed"), run.get("stop_reason")
+    assert run["status"] == ("completed" if success else "failed"), run.get("stop_reason")
     return run
 
 
@@ -511,18 +521,30 @@ def test_native_receipts_bind_incidents_and_downstream_completion(base, monkeypa
     packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="native")
     group = next((g for g in packet["incidents"] if g["decision"] == "admitted"), None)
     assert group, packet["incidents"]
-    proposal = {**_proposal(packet, replay), "causal_signature": group["signature"],
+    before = base[2] / "review-1.0.0"
+    updated = workflows.inspect_bundle(before)["definition"]
+    updated["version"] = "2.0.0"
+    after = workflow_support.write_bundle(base[2] / "updated", updated, "Require a structured review.")
+    replay = replace(replay, before=before, after=after)
+    replay.verifier.write_text("import sys, pathlib\nsys.exit(int(not (pathlib.Path(sys.argv[1]) / 'instructions.md').exists()))")
+    proposal = {**_proposal(packet, replace(replay, before=before / "workflow.json")), "causal_signature": group["signature"],
+                "layer": "L1", "incumbent_digest": packet["runs"][0]["workflow_digest"],
                 "target_identity": "review output", "canonical_intervention": "require a structured review"}
     staged = experience.triage_packet(state, packet=packet, policy={"decision": {"decision_kind": "RsiProposal",
                                                                                  "proposal": proposal}})
     adopted = _submit(state, _verify(state, staged, replay))
-    completed = _native_run(state, adopted["selected_digest"])
-    assert completed["config"]["inputs"]["extra"]["selected_digest"] == adopted["selected_digest"]
+    assert not adopted["activation_performed"] and not adopted["activation"]["installed"]
+    assert workflows.import_bundle(state, after)["digest"] == adopted["selected_digest"]
+    completed = _native_run(state, "2.0.0", success=True)
+    assert experience.show_run(state, completed["run_id"])["workflow_digest"] == adopted["selected_digest"]
     assert experience.assess_adoption(state, optimization_id=adopted["id"])["verified_completion_rate"] == 1
     for run in (completed, *failed):
         path = state.root / "runs" / run["node_states"][_NODE]["last_run_id"] / "stage-timing.json"
         path.chmod(0o600)
         path.write_bytes(b"{}")
+    damaged_metrics = experience.assess_adoption(state, optimization_id=adopted["id"])
+    assert not damaged_metrics["eligible_exposures"] and damaged_metrics["verified_completion_rate"] is None
+    _native_run(state, "2.0.0")
     assert experience.assess_adoption(state, optimization_id=adopted["id"])["verified_completion_rate"] == 0
     with pytest.raises(ValueError, match="verified source"):
         experience.triage_packet(state, packet=packet)
@@ -625,11 +647,11 @@ def test_read_only_verification_and_decision_inventory(state, packet):
 
 
 def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(state, packet):
-    digest = "e" * 64
-    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+    digest = sha256_bytes(b"measured")
+    doc = {"project": "demo", "adopted_at": now(), "artifact_kind": "file", "selected_digest": digest, "applicability_scope": {},
            "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
     for letter, error in zip("bcd", ("guard rejected", "gateway 503", "budget exhausted"), strict=True):
-        _seed(state, letter * 16, digest=digest, failure=error)
+        _seed(state, letter * 16, code=b"measured", failure=error)
     metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
     assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["budget_exhausted"]
     record = rsi.reserve_triage(state, project="demo", packet=packet)
@@ -638,10 +660,10 @@ def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(
 
 
 def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, packet):
-    rid, digest = "c" * 16, "f" * 64
-    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+    rid, digest = "c" * 16, sha256_bytes(b"measured")
+    doc = {"project": "demo", "adopted_at": now(), "artifact_kind": "file", "selected_digest": digest, "applicability_scope": {},
            "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
-    _seed(state, rid, digest=digest)
+    _seed(state, rid, code=b"measured")
     with state.transaction() as db:
         db.execute("DELETE FROM autopilot_events WHERE run_id=? AND seq=2", (rid,))
         for seq, kind in enumerate(("leaf_failed", "transport_retry", "leaf_dispatched", "leaf_completed"), 2):

@@ -88,12 +88,17 @@ def register_exp_parser(commands):
 
     triage = action("triage", "Reserve a sealed incident and record a read-only triage decision")
     triage.add_argument("--packet", type=Path, required=True)
-    triage.add_argument("--policy", type=Path, help="JSON observer budget and structured decision")
+    triage.add_argument("--policy", type=Path, help=(
+        "JSON object with optional budget_ratio (<=0.05), campaign_budget {tokens,wall_seconds}, "
+        "decision {decision_kind: NoChange, reason} or {decision_kind: RsiProposal, proposal}. "
+        "Proposal fields include cluster_key, layer, causal_signature, target {kind,id} "
+        "(file|workflow|agent|skill), intervention_class, canonical_intervention, "
+        "applicability_scope {project,workflow,node}, incumbent_digest and sibling_sweep."))
     triage.add_argument("--budget-ratio", type=float)
     action("decisions", "List staged and historical optimization decisions")
     verify = action("verify", "Run a trusted verifier and emit a signed replay receipt")
     verify.description = (
-        "Run verifier.py candidate.py <mode> on frozen copies. In replay mode the incumbent must exit 1 "
+        "Run verifier.py candidate-path <mode> on frozen copies. In replay mode the incumbent must exit 1 "
         "with empty stderr and the candidate must exit 0. In control mode the candidate must exit 0. "
         "The signed JSON on stdout includes the verdict. Save it with --out for exp adopt --verification. "
         "Recover a lost handoff with exp receipt using the current revision from exp decisions."
@@ -103,6 +108,7 @@ def register_exp_parser(commands):
         parser.add_argument("--out", type=Path, help="Atomically save the signed JSON receipt without replacing a different file")
     for name in ("before", "after", "verifier"):
         verify.add_argument("--" + name, required=True, type=Path)
+    verify.add_argument("--dep", dest="deps", action="append", type=Path, default=[], help="Pinned dependency bundle directory (repeatable)")
     verify.add_argument("--timeout", default=30, type=float, help="Seconds per replay phase")
     verify.add_argument("--reported-cost-complete", action="store_true", help="Confirm complete accounting or the verdict is inconclusive")
     verify.add_argument("--delta-cost", required=True, type=float,
@@ -141,7 +147,7 @@ def _options(args):
         if args.out is not None and (args.out.exists() or args.out.is_symlink()):
             raise ValueError("Receipt output already exists. Choose a new file")
         options["replay"] = rsi_custody.CandidateReplay(**{k: options.pop(k) for k in
-            ("before", "after", "verifier", "reported_cost_complete", "delta_cost", "path_b_authorized", "ledger")})
+            ("before", "after", "verifier", "reported_cost_complete", "delta_cost", "path_b_authorized", "ledger", "deps")})
     if args.operation == "adopt":
         options["promotion"] = rsi_custody.Promotion(options.pop("verification_receipt"), options.pop("selected_digest"),
                                                      options.pop("operator_approved"))

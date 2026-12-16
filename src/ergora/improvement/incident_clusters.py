@@ -199,6 +199,9 @@ def _read_failure(db, packet, group, run, deadline):
     return expected["ref_id"]
 
 
+INVENTORY = ("workflow_digest", "workflow_digests", "agent_digests", "skill_digests", "dispatched_leaves", "artifact_ids")
+
+
 def _verified_runs(state, packet, ids, deadline, *, read_projection):
     snapshots = {item["run_id"]: item for item in packet["runs"]}
     for rid in ids:
@@ -206,7 +209,8 @@ def _verified_runs(state, packet, ids, deadline, *, read_projection):
             raise TimeoutError("Advisory budget exhausted")
         snapshot = snapshots[rid]
         projection = read_projection(state, rid, project=packet["project"])
-        if projection["completeness"] != "verified":
+        if (projection["completeness"] != "verified"
+                or any(snapshot.get(k) != projection.get(k) for k in INVENTORY)):
             raise ValueError("Incident snapshot changed")
         attempts = {a["attempt"]: a for a in projection["attempts"]}
         yield {**snapshot, "attempts": attempts}
@@ -251,17 +255,29 @@ def _in_scope(db, rid, run, scope):
             (rid, scope["node"])).fetchone() is not None
 
 
-def _active_digest(run):
-    extra = run.get("config", {}).get("inputs", {}).get("extra") or {}
-    return run.get("selected_digest") or extra.get("selected_digest")
+def witnessed(projection, kind, digest, node):
+    leaves = set(projection.get("dispatched_leaves") or [])
+    if node:
+        leaves &= {node}
+    if not leaves:
+        return False
+    if kind == "workflow":
+        return (projection.get("workflow_digest") == digest or
+                any(value == digest and any(leaf.startswith(path + "/") for leaf in leaves)
+                    for path, value in (projection.get("workflow_digests") or {}).items()))
+    if kind == "agent":
+        return any((projection.get("agent_digests") or {}).get(path) == digest for path in leaves)
+    if kind == "skill":
+        return any(digest in (projection.get("skill_digests") or {}).get(path, {}).values() for path in leaves)
+    if kind == "file":
+        codes = projection.get("witnessed_code_digests", {})
+        return digest in (codes.values() if isinstance(codes, dict) else codes)
+    raise ValueError("Unknown artifact kind")
 
 
-def _exposed(run, doc, projection):
-    active = _active_digest(run)
-    if active is not None:
-        return active == doc["selected_digest"]
-    skills = (v for row in projection.get("skill_digests", {}).values() for v in row.values())
-    return doc["selected_digest"] in (projection.get("workflow_digest"), run.get("manifest_digest"), *skills)
+def _exposed(doc, projection):
+    return projection["completeness"] == "verified" and witnessed(
+        projection, doc["artifact_kind"], doc["selected_digest"], doc["applicability_scope"].get("node"))
 
 
 def _outcome(db, rid, doc, deadline):
@@ -271,8 +287,6 @@ def _outcome(db, rid, doc, deadline):
 
 
 def _projection(state, rid, run, doc, read_projection):
-    if _active_digest(run) not in (None, doc["selected_digest"]):
-        return None
     if not state.read_query(lambda db: _in_scope(db, rid, run, doc["applicability_scope"])):
         return None
     try:
@@ -317,7 +331,7 @@ def adoption_metrics(state, doc, after_runs, read_projection):
             if not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=? AND updated_at=? AND fencing_epoch=?",
                               (rid, stamp, epoch)).fetchone():
                 raise ValueError("Run changed during exposure inspection")
-            return _outcome(db, rid, doc, deadline) if _exposed(run, doc, projection) else None
+            return _outcome(db, rid, doc, deadline) if _exposed(doc, projection) else None
 
         outcome = local.read_query(query)
         if outcome is not None:
@@ -327,5 +341,5 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     count = len(outcomes)
     hits = sum(g["distinct_runs"] for g in groups if g["cluster_key"] == doc["cluster_key"])
     new = {g["taxonomy"] for g in groups} - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
-    return {"eligible_exposures": count, "target_failure_rate": hits / count if count else None,
+    return {"exposure_unverifiable": doc["artifact_kind"] == "file" and not count, "eligible_exposures": count, "target_failure_rate": hits / count if count else None,
             "verified_completion_rate": completed / count if count else None, "new_failure_classes": sorted(new)}
