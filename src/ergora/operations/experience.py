@@ -4,7 +4,6 @@ import base64
 import hashlib
 import json
 import re
-import shlex
 import sqlite3
 import subprocess
 import sys
@@ -30,25 +29,6 @@ def _limit(value):
     if type(value) is not int or not 1 <= value <= MAX_ROWS:
         raise ValueError("Expected 1 to 1000 rows")
     return value
-
-
-def _bounded(doc, max_bytes=MAX_OUTPUT_BYTES):
-    """Keep complete rows. Mark omitted evidence explicitly, including oversized nested records."""
-    lists = {k: v for k, v in doc.items() if isinstance(v, list)}
-    result = {**doc, **{k: [] for k in lists}}
-    budget, count = max_bytes - 256 - len(canonical_json_bytes(result)), 0
-    for key, rows in lists.items():
-        for row in rows:
-            size = len(canonical_json_bytes(row)) + 1
-            if count >= MAX_ROWS or size > budget:
-                result["truncated"] = True
-                break
-            result[key].append(row)
-            budget -= size
-            count += 1
-    if len(canonical_json_bytes(result)) >= max_bytes:
-        raise ValueError("Evidence exceeds 64 KiB. Narrow the selection.")
-    return result
 
 
 class Inventory(TypedDict, total=False):
@@ -80,7 +60,7 @@ def list_runs(state, **options: Unpack[Inventory]) -> dict:
             ORDER BY updated_at DESC, run_id DESC LIMIT :n""",
             {"project": options.get("project"), "status": options.get("status"), "workflow": options.get("workflow"),
              "since": since, "before": before, "last": last, "n": limit + 1}).fetchall()
-    result = _bounded({"runs": [dict(row) for row in rows[:limit]], "next_cursor": None})
+    result = incident_clusters.bounded_lists({"runs": [dict(row) for row in rows[:limit]], "next_cursor": None})
     if len(result["runs"]) < len(rows):
         if not result["runs"]:
             raise ValueError("Run inventory entry exceeds the output limit")
@@ -91,19 +71,25 @@ def list_runs(state, **options: Unpack[Inventory]) -> dict:
     return result
 
 
-def _snapshot(state, rid, project):
+def _run_fence(state, rid, project):
     with state.connect() as db:
-        db.execute("BEGIN")
         row = db.execute("""SELECT project, status, fencing_epoch, updated_at, json_extract(document,'$.manifest_digest') AS manifest_digest,
             coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?),0) AS latest_seq
             FROM autopilot_runs WHERE run_id=?""", (rid, rid)).fetchone()
-        if not row or (project is not None and row["project"] != project):
-            raise ValueError("Unknown run in selected project")
+    if not row or (project is not None and row["project"] != project):
+        raise ValueError("Unknown run in selected project")
+    return {**dict(row), "run_id": rid}
+
+
+def _display(state, doc):
+    with state.connect() as db:
+        db.execute("BEGIN")
         ops = db.execute("SELECT op_id,leaf_path,attempt_id,provider,state,fencing_epoch,updated_at FROM external_operations "
-                         "WHERE run_id=? ORDER BY op_id LIMIT 1001", (rid,))
-        prior = db.execute("SELECT document FROM optimizations WHERE project=? AND id GLOB 'rsi:*' ORDER BY id LIMIT 1001", (row["project"],))
-        return {**dict(row), "run_id": rid, "external_operations": [dict(op) for op in ops],
-                "decisions": [json.loads(value) for value, in prior]}
+                         "WHERE run_id=? ORDER BY op_id LIMIT ?", (doc["run_id"], MAX_ROWS + 1))
+        prior = db.execute("SELECT document FROM optimizations WHERE project=? AND id GLOB 'rsi:*' ORDER BY id LIMIT ?",
+                           (doc["project"], MAX_ROWS + 1))
+        return incident_clusters.bounded_lists({**doc, "external_operations": (dict(op) for op in ops),
+                                                "decisions": (json.loads(value) for value, in prior)})
 
 
 def _events(state, snap):
@@ -123,10 +109,9 @@ def _events(state, snap):
 
 def _streams(state, ids, project):
     for rid in ids:
-        snap = _snapshot(state, rid, project)
+        snap = _run_fence(state, rid, project)
         yield rid, incident_clusters.failures(_events(state, snap))
-        if snap != _snapshot(state, rid, project):
-            raise ValueError("Run changed during inspection")
+        _recheck(state, snap)
 
 
 def _window(state, project, limit):
@@ -139,36 +124,21 @@ def _window(state, project, limit):
 def cluster_failures(state, *, project=None, window_runs=30, group_by="signature") -> dict:
     state = _reader(state)
     ids = _window(state, project, window_runs)
-    return _bounded({"clusters": incident_clusters.clusters(_streams(state, ids, project), group_by), "execution_authorized": False})
-
-
-def _dismiss_id(project, key):
-    return "rsi:dismiss:v1:" + canonical_sha256([project, key, __version__])
+    return incident_clusters.bounded_lists({"clusters": incident_clusters.clusters(_streams(state, ids, project), group_by), "execution_authorized": False})
 
 
 def dismiss_advisory(state, *, project, cluster_key, reason=None) -> dict:
-    if (not re.fullmatch("[a-f0-9]{64}", cluster_key) or not project or len(project.encode()) > 128
-            or len((reason or "").encode()) > 2048):
-        raise ValueError("Invalid project, cluster or dismissal reason")
-    row = {"id": _dismiss_id(project, cluster_key), "project": project, "cluster_key": cluster_key,
-           "ergora_version": __version__, "decision": "dismissed", "reason": reason}
-    with state.transaction() as db:
-        db.execute("INSERT INTO optimizations VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document",
-                   (row["id"], project, canonical_json_bytes(row).decode()))
-    return row
+    return rsi_custody.dismiss_advisory(state, project=project, cluster_key=cluster_key, reason=reason)
 
 
 def _hint(group, project, rid):
     key, tag, count = group["cluster_key"], group["taxonomy"], group["distinct_runs"]
     if not project.isprintable() or len(project) > 128:
         return None
-    flags = ["--project", project]
-    runs = [arg for run in group["run_ids"][:2] for arg in ("--run", run)]
     return {"cluster_key": key, "taxonomy": tag, "distinct_runs": count, "ergora_version": __version__,
             "summary": f"{tag} in {count} run(s)",
-            "inspect_command": shlex.join(["ergora", "exp", "inspect", *flags, *runs, "--milestone", rid, "--out", "incident"]),
-            "triage_command": shlex.join(["ergora", "exp", "triage", "--packet", "incident/incident-packet.json", *flags]),
-            "dismiss_command": shlex.join(["ergora", "exp", "dismiss", *flags, "--cluster", key])}
+            "actions": {"inspect": {"project": project, "run_ids": group["run_ids"][:2], "milestone": rid},
+                        "triage": {"project": project}, "dismiss": {"project": project, "cluster_key": key}}}
 
 
 @inspection_reads()
@@ -186,9 +156,9 @@ def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None
             ids = [run_id, *(r[0] for r in db.execute("SELECT run_id FROM autopilot_runs WHERE project=? AND run_id!=? "
                     "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, run_id, _limit(window_runs) - 1)))]
             for group in incident_clusters.clusters(incident_clusters.indexed(db, ids, deadline), "signature"):
-                if group["actionable"] and run_id in group["run_ids"] and not db.execute(
-                        "SELECT 1 FROM optimizations WHERE id=? AND project=?", (_dismiss_id(project, group["cluster_key"]), project)).fetchone():
-                    return _hint(group, project, run_id)
+                if (group["actionable"] and run_id in group["run_ids"]
+                        and not rsi_custody.is_advisory_dismissed(db, project, group["cluster_key"])):
+                    return _hint(group, project, run_id) if monotonic() < deadline else None
     except (TimeoutError, sqlite3.OperationalError):
         return None
     return None
@@ -211,7 +181,7 @@ def _reference(rid, kind, key, digest):
 
 
 def _recheck(state, doc):
-    fresh = _snapshot(state, doc["run_id"], doc["project"])
+    fresh = _run_fence(state, doc["run_id"], doc["project"])
     if any(doc[k] != v for k, v in fresh.items()):
         raise ValueError("Run changed during inspection")
 
@@ -232,7 +202,7 @@ def _track_attempt(attempts, event):
 
 
 def _view(state, rid, options):
-    snap = _snapshot(state, rid, options.get("project"))
+    snap = _run_fence(state, rid, options.get("project"))
     try:
         projected: dict = dict(observer_input.read_incident_projection(state, rid, project=snap["project"]))
     except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
@@ -254,7 +224,6 @@ def _view(state, rid, options):
     refs.extend(_reference(rid, "workspace", c["attempt"], c["sha256"]) for c in captures if c.get("sha256"))
     rounds = {item["round"] for item in selected}
     settlements = [s for s in projected["settlements"] if s["round"] in rounds]
-    _recheck(state, snap)
     return {"evidence_refs": refs, **snap, **projected, "execution_authorized": False, "attempts": selected,
             "settlements": settlements, "captures": captures, "incidents": incidents}
 
@@ -264,8 +233,9 @@ def show_run(state, run_id, **options: Unpack[Selection]) -> dict:
     state = _reader(state)
     doc = _view(state, run_id, options)
     doc["rsi_advisory"] = advisory_hint(state, run_id, project=doc["project"])
+    result = _display(state, doc)
     _recheck(state, doc)
-    return _bounded(doc)
+    return result
 
 
 class Comparison(TypedDict, total=False):
@@ -290,9 +260,10 @@ def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
                 "prompt_bytes": sum(a.get("prompt_bytes") or 0 for a in doc["attempts"]),
                 "failures": doc["incidents"], "settlements": doc["settlements"], "completeness": doc["completeness"]}
     a, b = side(run_a, options.get("round_a")), side(run_b, options.get("round_b"))
-    _recheck(state, views[0])
+    for view in views:
+        _recheck(state, view)
     changed = [k for k in a if k != "run_id" and a[k] != b[k]]
-    return _bounded({"a": _bounded(a, 31000), "b": _bounded(b, 31000), "changed": changed, "execution_authorized": False})
+    return incident_clusters.bounded_lists({"a": incident_clusters.bounded_lists(a, 31000), "b": incident_clusters.bounded_lists(b, 31000), "changed": changed, "execution_authorized": False})
 
 
 class Slice(TypedDict, total=False):
@@ -410,7 +381,7 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     snapshots = [{k: doc[k] for k in ("run_id", "fencing_epoch", "latest_seq", "completeness")} for doc in views.values()]
     body = {"project": project, "milestone": milestone, "runs": snapshots, "incidents": clusters,
             "evidence_refs": refs, "execution_authorized": False}
-    packet = _bounded({**body, "incident_id": canonical_sha256(body)}, MAX_OUTPUT_BYTES - 100)
+    packet = incident_clusters.bounded_lists({**body, "incident_id": canonical_sha256(body)}, MAX_OUTPUT_BYTES - 100)
     packet["packet_sha256"] = canonical_sha256(packet)
     if out_dir is not None:
         directory = Path(out_dir).resolve()

@@ -5,7 +5,7 @@ import math
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ergora.improvement import memory, rsi_policy, shared_cases
@@ -41,7 +41,7 @@ def _expiry(evidence: dict) -> datetime:
     terminal = memory.parse_expiry(evidence["terminal_at"])
     if terminal is None or terminal > datetime.now(UTC):
         raise ValueError("Missing or future terminal time")
-    maximum = terminal + timedelta(days=30)
+    maximum = memory.lesson_deadline(evidence)
     return min(memory.parse_expiry(evidence.get("expires_at")) or maximum, maximum)
 
 
@@ -108,24 +108,30 @@ def _constraints(payload):
     return [row for row in rows if isinstance(row, dict)]
 
 
+def _excluded(row):
+    return (any(row.get(key) for key in ("incomplete", "evidence_incomplete", "confounded"))
+            or row.get("evidence_complete") is False or row.get("evidence_status") in ("incomplete", "confounded", "unverified"))
+
+
 def _contradiction(row):
     hypothesis = row.get("hypothesis", row.get("assumption"))
     observation = row.get("observed_contradiction", row.get("observation"))
     if (_text(hypothesis) and _text(observation) and hypothesis.strip().casefold() != observation.strip().casefold()
-            and not any(row.get(key) for key in ("incomplete", "evidence_incomplete", "confounded"))
-            and row.get("evidence_complete") is not False and row.get("evidence_status") not in ("incomplete", "confounded", "unverified")):
+            and not _excluded(row)):
         return hypothesis, observation
     return None
 
 
 def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settlement):
     """Accept structured contradictions only from authenticated, independent leaf results."""
+    if _excluded(producer) or _excluded(reviewer):
+        return []
     receipt, artifact = node["workspace_receipt"], node["workspace_artifact"]
     uri, digest = artifact["uri"], artifact["sha256"]
     commit = receipt.get("round_end_head")
     if (not _digest(review_sha256) or not _digest(digest) or not _text(uri, 2048)
             or receipt.get("artifact_uri") != uri or receipt.get("artifact_sha256") != digest
-            or not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", commit)
+            or not memory.valid_commit(commit)
             or receipt.get("truncated_evidence_files") or receipt.get("diff_truncated")):
         return []
     if settlement and (settlement["artifact_sha256"] != digest or settlement["review_sha256"] != review_sha256
@@ -156,7 +162,7 @@ def _claim(signal: dict, status: str) -> str | None:
     if status == "completed" and signal["category"] == "falsified_constraints" and _contradiction(signal):
         if signal["source"]["uri"].startswith("workspace/"):
             if (not _digest(signal.get("review_sha256")) or signal.get("applicability_class") != "revision_bound"
-                    or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", signal.get("commit", ""))):
+                    or not memory.valid_commit(signal.get("commit"))):
                 return None
             return f"The probe contradicted the hypothesis “{signal['assumption']}”. Observed {signal['observation']}."
         return f"The trial falsified {signal['assumption']}. Observed {signal['observation']}."
@@ -302,7 +308,7 @@ def distill_lessons(state: State, evidence: dict, *, send: Callable[[dict], dict
 
 def _within_lifetime(card, instant):
     terminal = memory.parse_expiry(card["terminal_at"])
-    return terminal is not None and timedelta(0) <= instant - terminal < timedelta(days=30)
+    return terminal is not None and terminal <= instant < memory.lesson_deadline(card)
 
 
 def _local_candidates(state, project, scope, instant, backends) -> Iterator[tuple]:

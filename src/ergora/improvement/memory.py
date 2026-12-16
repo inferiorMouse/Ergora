@@ -14,7 +14,7 @@ from ipaddress import IPv6Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import EllipsisType
-from typing import Self
+from typing import NamedTuple, Self
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -154,9 +154,29 @@ def validate_source(source: dict) -> None:
         raise ValueError("Source must contain nonempty uri and revision strings")
 
 
-def save(state: State, project_id: str, text: str, source: dict, memory_id: str | None = None,
-         expected_revision: int = 0, *, expires_at: str | None | EllipsisType = ...) -> dict:
-    """Omitted expiry preserves the latest revision's limit; explicit null clears it."""
+class _Revision(NamedTuple):
+    memory_id: str | None = None
+    expected_revision: int = 0
+
+
+def _correction_expiry(db, document, expires_at):
+    project, key = document["project"], document["id"]
+    original, = db.execute("SELECT document FROM memories WHERE project=? AND id=? AND revision=1", (project, key)).fetchone()
+    first = json.loads(original)
+    card = lesson_from_markdown(first["text"], first["source"])
+    if not card or lesson_id(project, card) != key:
+        return expires_at
+    corrected = lesson_from_markdown(document["text"], document["source"])
+    if corrected and lesson_id(project, corrected) != key:
+        raise ValueError("Lesson correction cannot change original identity or terminal time")
+    bound = lesson_deadline(card)
+    return min(parse_expiry(expires_at) or bound, bound).isoformat()
+
+
+def save(state: State, project_id: str, text: str, source: dict, *revision,
+         expires_at: str | None | EllipsisType = ..., **identity) -> dict:
+    """Omitted expiry preserves the latest limit. Lesson corrections retain the original deadline."""
+    memory_id, expected_revision = _Revision(*revision, **identity)
     state.project(project_id)
     if not isinstance(text, str) or not text.strip() or len(text) > 100_000:
         raise ValueError("Memory requires 1–100000 characters")
@@ -178,6 +198,8 @@ def save(state: State, project_id: str, text: str, source: dict, memory_id: str 
             expires_at = json.loads(previous[0]).get("expires_at") if previous else None
         document = {"project": project_id, "id": memory_id, "revision": expected_revision + 1,
                     "text": text, "source": source, "observed": now(), "status": "active"}
+        if is_correction:
+            expires_at = _correction_expiry(db, document, expires_at)
         if expires_at is not None:
             document["expires_at"] = expires_at
         db.execute("INSERT INTO memories VALUES (?, ?, ?, ?)",
@@ -192,11 +214,15 @@ def _line(value, limit: int) -> bool:
     return isinstance(value, str) and bool(value.strip()) and value.isprintable() and len(value.encode()) <= limit
 
 
+def valid_commit(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value) is not None
+
+
 def valid_lesson_scope(scope) -> bool:
     if not isinstance(scope, dict) or not _line(scope.get("project"), 128) or not _line(scope.get("repo_identity"), 128):
         return False
     facts = scope.get("applicability")
-    return (isinstance(scope.get("commit"), str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", scope["commit"]) is not None
+    return (valid_commit(scope.get("commit"))
             and isinstance(facts, dict) and _line(facts.get("workflow"), 128)
             and facts.keys() <= {"workflow", "platform", "backend", "workload", "oracle"}
             and all(_line(v, 128) for v in facts.values())
@@ -246,7 +272,14 @@ def lesson_applies(scope: dict, target: dict, *, backends: frozenset[str] = froz
 
 
 def lesson_id(project: str, card: dict) -> str:
-    return canonical_sha256([project, card["run_id"], card["category"], card["evidence_sha256"]])
+    return canonical_sha256([project, card["run_id"], card["category"], card["evidence_sha256"], card["terminal_at"]])
+
+
+def lesson_deadline(card: dict) -> datetime:
+    terminal = parse_expiry(card["terminal_at"])
+    if terminal is None:
+        raise ValueError("Missing lesson terminal time")
+    return terminal + timedelta(days=30)
 
 
 def lesson_recorded(state: State, project: str, card: dict) -> bool:

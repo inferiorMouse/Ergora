@@ -2,11 +2,12 @@
 
 import json
 import re
+from collections.abc import Iterator
 from datetime import datetime
 from time import monotonic
 
-from ergora.identity import canonical_sha256
-from ergora.storage.artifact_query import MAX_ROWS, MAX_SECONDS
+from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.state import State, inspection_reads
 
 _FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired")
@@ -15,8 +16,27 @@ _RULES = (
     ("infra_external", r"infra external|gateway|(?:http|remote)\D*5\d\d|\bdns\b|network (?:outage|unreachable)|connection reset|quota exhausted"),
     ("infra_host_defect", r"infra host defect|sqlite|traceback|runtimeerror|typeerror|keyerror|(?:host|runtime|storage|receipt).*(?:error|exception|defect|mismatch|corrupt|failed)|identical input|native process cleanup"),
     ("infra_agent_caused", r"infra agent caused|agent caused|invalid (?:trial feedback|external wait|tool)|malformed (?:call|tool)|without a verified.*read receipt|incomplete.*(?:read|resource).*coverage|missing.*read receipt"),
-    ("behavioral", r"behavioral|invalid (?:response|output|json|review)|review.*reject|request changes|stagnat|format violation|schema violation|malformed (?:response|json)"),
+    ("behavioral", r"behavioral|invalid (?:response|output|json|review|structured agent result)|review.*reject|request changes|stagnat|format violation|schema violation|malformed (?:response|json)"),
 )
+
+
+def bounded_lists(doc, max_bytes=MAX_OUTPUT_BYTES):
+    """Keep complete rows. Mark omitted evidence explicitly, including oversized nested records."""
+    lists = {k: v for k, v in doc.items() if isinstance(v, list | Iterator)}
+    result = {**doc, **{k: [] for k in lists}}
+    budget, count = max_bytes - 256 - len(canonical_json_bytes(result)), 0
+    for key, rows in lists.items():
+        for row in rows:
+            size = len(canonical_json_bytes(row)) + 1
+            if count >= MAX_ROWS or size > budget:
+                result["truncated"] = True
+                break
+            result[key].append(row)
+            budget -= size
+            count += 1
+    if len(canonical_json_bytes(result)) >= max_bytes:
+        raise ValueError("Evidence exceeds 64 KiB. Narrow the selection.")
+    return result
 
 
 def failure(event, seen, inputs):
@@ -146,19 +166,17 @@ def _projection(state, rid, run, doc, read_projection):
     with state.connect() as db:
         if not _in_scope(db, rid, run, doc["applicability_scope"]):
             return None
-    if read_projection is not None:
-        try:
-            return read_projection(state, rid, project=doc["project"])
-        except (ValueError, OSError, KeyError, TypeError, IndexError):
-            return {"completeness": "incomplete"}
-    return {}
+    try:
+        return read_projection(state, rid, project=doc["project"])
+    except (ValueError, OSError, KeyError, TypeError, IndexError):
+        return {"completeness": "incomplete"}
 
 
 def _inventory(state, doc, after_runs):
     with state.connect() as db:
         rows = db.execute("""SELECT run_id, status, document, updated_at, fencing_epoch FROM autopilot_runs
             WHERE project=? AND status IN ('completed','failed') AND updated_at>?
-            ORDER BY updated_at, run_id LIMIT 1001""", (doc["project"], doc["adopted_at"])).fetchall()
+            ORDER BY updated_at, run_id LIMIT ?""", (doc["project"], doc["adopted_at"], MAX_ROWS + 1)).fetchall()
     if len(rows) > MAX_ROWS:
         raise ValueError("Exposure window exceeds 1000 runs")
     for rid, status, data, stamp, epoch in rows:

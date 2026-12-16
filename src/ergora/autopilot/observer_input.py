@@ -49,9 +49,7 @@ def _is_valid_plan_entry(item: object) -> bool:
     if not isinstance(item, dict):
         return False
     name = item.get("event")
-    if not isinstance(name, str) or not name.strip():
-        return False
-    return name == "decision_recorded" or isinstance(item.get("details"), dict)
+    return isinstance(name, str) and bool(name.strip()) and (name == "decision_recorded" or isinstance(item.get("details"), dict))
 
 
 def _validate_decision_plan(decision: dict[str, Any]) -> list[dict[str, Any]]:
@@ -223,6 +221,8 @@ def _job_receipt(state, attempt, node):
     return {"handle": handle, "terminal": terminal}
 
 
+@assets.without_publication_recovery()
+@inspection_reads()
 def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     local = State(state.root, read_only=True)
     directory, run = _store.load_run_state(local, run_id)

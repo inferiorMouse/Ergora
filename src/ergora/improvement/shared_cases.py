@@ -120,7 +120,12 @@ def _parse(raw: bytes, sha256: str) -> _Case:
     _validate_sources(record["sources"])
     if record["status"] not in ("verified", "unresolved", "withdrawn"):
         raise ValueError("Shared case status requires verified, unresolved or withdrawn")
-    return _Case(record, markdown, body, sha256, parse_expiry(record["expires_at"]))
+    expiry = parse_expiry(record["expires_at"])
+    card = memory.lesson_from_markdown(body, record["sources"][0])
+    if card and (record["id"] != memory.lesson_id(card["repo_scope"]["project"], card)
+                 or expiry is None or expiry > memory.lesson_deadline(card)):
+        raise ValueError("Shared lesson identity or expiry differs from its original terminal time")
+    return _Case(record, markdown, body, sha256, expiry)
 
 
 def _directory(path: Path) -> bool:

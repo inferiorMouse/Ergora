@@ -27,12 +27,12 @@ class IncidentProjection(TypedDict):
     execution_authorized: bool
 
 
-def _capture(directory, run, path, node):
+def _capture(directory, run, path, node, round_number):
     artifact = node.get("workspace_artifact")
     receipt = node.get("workspace_receipt")
     result = seal.inspect_round_capture_readonly(
         directory, instance=path, agent_run_id=node["last_run_id"],
-        expected_round=node.get("completed_round"), expected_workspace_dir=run.get("config", {}).get("workspace_dir"),
+        expected_round=round_number, expected_workspace_dir=run.get("config", {}).get("workspace_dir"),
         expected_artifact_sha256=(artifact or {}).get("sha256"),
     )
     if result["status"] == "verified" and (result["artifact"] != artifact or result["receipt"] != receipt):
@@ -41,19 +41,21 @@ def _capture(directory, run, path, node):
 
 
 def _inventory(directory, run, projection):
+    seen = set()
     leaves = {leaf["path"]: leaf for leaf in run.get("leaves", [])}
     for entry in (*run.get("round_history", []), run):
         for path, node in entry.get("node_states", {}).items():
-            if not (attempt := node.get("last_run_id")):
+            if not (attempt := node.get("last_run_id")) or attempt in seen:
                 continue
-            item = {"node": path, "round": node.get("completed_round") or entry.get("round"), "attempt": attempt,
+            seen.add(attempt)
+            number = node.get("completed_round") if node.get("status") == "completed" else None
+            item = {"node": path, "round": number or entry.get("round"), "attempt": attempt,
                     "status": node.get("status"), "prompt_bytes": node.get("prompt_bytes"),
                     "input_digest": node.get("last_input_digest"), "output_sha256": node.get("output_sha256")}
-            if item not in projection["attempts"]:
-                projection["attempts"].append(item)
+            projection["attempts"].append(item)
             if (node.get("workspace_receipt") or node.get("workspace_artifact")
                     or (path in leaves and identity.workspace_authorized(run.get("config", {}), leaves[path]))):
-                status = _capture(directory, run, path, node)
+                status = _capture(directory, run, path, node, item["round"])
                 capture = {"node": path, "attempt": attempt, "round": item["round"], "status": status}
                 if status == "verified":
                     capture["sha256"] = node["workspace_artifact"]["sha256"]
@@ -61,10 +63,10 @@ def _inventory(directory, run, projection):
 
 
 def _settlements(run, receipts):
+    slots = _rounds.trial_slots(run)
     for entry in (*run.get("round_history", []), run):
         if not (record := entry.get("settlement")):
             continue
-        slots = _rounds.trial_slots(run)
         if not slots:
             raise ValueError("Settlement without frozen trial roles")
         nodes = entry["node_states"]
@@ -132,14 +134,12 @@ def _project(state, directory, run, completed=None):
     return result
 
 
-@assets.without_publication_recovery()
-@inspection_reads()
 def project_non_completed_incident(state: State, run_dir: Path, run: dict) -> IncidentProjection:
     if run["status"] == "completed":
         raise ValueError("Completed runs require full observer verification")
-    if run_dir != _store.run_dir(state, run["run_id"]):
+    if not state.read_only or run_dir != _store.run_dir(state, run["run_id"]):
         raise ValueError("Incident directory differs from original run")
-    return _project(State(state.root, read_only=True), run_dir, run)
+    return _project(state, run_dir, run)
 
 
 @assets.without_publication_recovery()
@@ -204,8 +204,6 @@ def _diagnostics(entry, pair, attempts, settlements):
         return []
     producer = _agent_receipts.trial_payload(writer["result"])
     reviewer_payload = _agent_receipts.trial_payload(review["result"])
-    if _agent_receipts._evidence_exclusion(producer) or _agent_receipts._evidence_exclusion(reviewer_payload):
-        return []
     return lessons.workspace_diagnostic_signals(node, producer, reviewer_payload, review["output_sha256"], trial)
 
 

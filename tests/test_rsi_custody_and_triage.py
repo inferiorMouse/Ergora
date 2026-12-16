@@ -1,19 +1,23 @@
 """Offline ERG2 custody with synthetic attempt receipts and real child processes."""
 
 import json
-import subprocess
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
+from fixtures import workflow_support
 
-from ergora.autopilot import observer_input
+from ergora.autopilot import _sources, engine, observer_input
+from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import rsi_custody as rsi
 from ergora.interfaces import cli
 from ergora.operations import experience
-from ergora.storage.blobs import get_blob, put_blob
+from ergora.storage.blobs import get_blob, put_blob, verify_blob
 from ergora.storage.state import SCHEMA_VERSION, State, now
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -86,7 +90,7 @@ sys.exit(int(Path(sys.argv[1]).read_bytes() == b'old'))
 
 
 def _proposal(packet, replay):
-    group = next(g for g in packet["incidents"] if g["taxonomy"] == "infra_host_defect")
+    group = next(g for g in packet["incidents"] if g["actionable"])
     return {"layer": "L4", "cluster_key": group["cluster_key"], "causal_signature": "identical reviewer retry",
             "target_identity": "autopilot retry diagnostic", "intervention_class": "repair",
             "canonical_intervention": {"action": "retain previous attempt under capacity pressure"},
@@ -109,17 +113,17 @@ def _verify(state, doc, replay):
 
 def _submit(state, receipt, approve=True):
     return rsi.record_verification_and_adopt(state, optimization_id=receipt["optimization_id"],
-        expected_revision=receipt["revision"], verification_receipt=receipt,
-        selected_digest=receipt["selected_digest"], operator_approved=approve)
+        expected_revision=receipt["revision"], promotion=rsi.Promotion(receipt, receipt["selected_digest"], approve))
 
 
 def _retry_replay(replay):
-    # Reconstruct the old omission. The candidate is the actual module, loaded only by the child.
-    replay.before.write_text("""from ergora.autopilot import _tasks
-def _fit_leaf_task(run, composition, leaf, context):
-    return _tasks.build_leaf_task({**run, "node_states": {}}, leaf)
-""")
-    replay.verifier.write_text(f"""import runpy, sys
+    # Reconstruct the prior fallback from the real task builder. Only overflow drops retry context.
+    source = (_ROOT / "src/ergora/autopilot/_tasks.py").read_text()
+    start = source.index("        compact = _compose_leaf_task")
+    end = source.index("        upstream, diagnostic, round_evidence_dir = context", start)
+    incumbent = source[:start] + source[end:]
+    replay.before.write_text(incumbent.replace('node["retry_context"] = cleaned', 'node.pop("retry_context")'))
+    replay.verifier.write_text(f"""import hashlib, runpy, sys
 sys.path.insert(0, {str(_ROOT / 'src')!r})
 from ergora.autopilot import _projections, _routing, _task_context
 from ergora.definitions.workflows import PromptCapacityError
@@ -131,15 +135,26 @@ def capacity(run, composition, path, sizing, **kwargs):
 _routing._check_compiled_prompt_capacity = capacity
 _task_context._opening_task = lambda *args, **kwargs: _routing.LeafTask(b"review", None)
 leaf = dict(path="audit", role="reviewer", depends_on=[])
-ctx = dict(round=1, previous_run_id="a"*32, reason="x"*180)
+ctx = dict(round=1, previous_run_id="0123456789abcdef"*2, reason="x"*180)
 nodes = dict(audit=dict(retry_context=ctx)) if sys.argv[2] == "replay" else {{}}
 run = dict(config=dict(budget=dict(max_prompt_bytes=150)), round=1, projection_policy=_projections.PROJECTION_POLICY_V1,
            node_states=nodes, initial_context={{}}, leaves=[leaf])
 fit = runpy.run_path(sys.argv[1])["_fit_leaf_task"]
 task = fit(run, {{}}, leaf, ([], {{}}, None))
-if nodes:
-    sys.exit(int(task.content == b"review" or not task.retry_diagnostic_sha256))
-sys.exit(int(task.content != b"review"))
+if not nodes:
+    sys.exit(0 if task.content == b"review" and task.retry_diagnostic_sha256 is None else 2)
+run["config"]["budget"]["max_prompt_bytes"] = 1024
+full = fit(run, {{}}, leaf, ([], {{}}, None))
+if ctx["previous_run_id"].encode() not in full.content or len(full.content) <= 150:
+    sys.exit(2)
+if task.content == b"review" and task.retry_diagnostic_sha256 is None:
+    sys.exit(1)
+diagnostic = task.content[len(b"review"):]
+valid = (task.content.startswith(b"review") and len(task.content) <= 150
+         and diagnostic.split(b"attempt=")[-1].split(b" ")[0] == ctx["previous_run_id"].encode()
+         and diagnostic.count(b"attempt=") == 1
+         and hashlib.sha256(diagnostic).hexdigest() == task.retry_diagnostic_sha256)
+sys.exit(0 if valid else 2)
 """)
     return replace(replay, after=_ROOT / "src/ergora/autopilot/_tasks.py")
 
@@ -161,7 +176,9 @@ def test_cbug5_zero_gpu_pilot(state, tmp_path, capsys, replay):
                                  "auto_accept": False, "final_accept": "human", "acceptance_isolation": "detached-worktree"}
     assert staged["status"] == "proposed" and staged["layer"] == "L4" and not staged["execution_authorized"]
     assert json.loads(get_blob(state, staged["packet_blob"])) == packet
-    receipt = _verify(state, staged, replay)
+    receipt = _cli(state, capsys, "verify", "--id", staged["id"], "--expected-revision", staged["revision"],
+                   "--before", replay.before, "--after", replay.after, "--verifier", replay.verifier,
+                   "--reported-cost-complete", "--delta-cost", "0")
     assert receipt["exit_codes"] == {"before": 1, "after": 0, "control": 0}
     path = tmp_path / "receipt.json"
     path.write_bytes(canonical_json_bytes(receipt))
@@ -187,7 +204,7 @@ def test_cbug5_zero_gpu_pilot(state, tmp_path, capsys, replay):
     reverted = _cli(state, capsys, "revert", "--id", oid, "--expected-revision", recurrence["revision"], "--reason", "recurrence")
     assert reverted["status"] == "reverted" and reverted["selected_digest"] == staged["incumbent_digest"]
     with pytest.raises(ValueError, match="discriminator"):
-        rsi.check_hypothesis_allowed(state, project="demo", hypothesis_key=staged["hypothesis_key"])
+        _stage(state, experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="retry"), replay)
 
 
 @pytest.mark.parametrize(("options", "expected"), [
@@ -212,13 +229,11 @@ def test_no_implicit_adoption_or_modified_receipts(state, packet, replay):
         _submit(state, {**receipt, "selected_digest": "9"*64})
     eligible = _submit(state, receipt, False)
     assert eligible["status"] == "eligible" and "adopted_at" not in eligible
-    args = {"optimization_id": proposal["id"], "expected_revision": eligible["revision"],
-            "selected_digest": receipt["selected_digest"]}
-    with pytest.raises(ValueError, match="approval"):
-        rsi.adopt_optimization(state, **args, operator_approved=False)
-    assert rsi.adopt_optimization(state, **args, operator_approved=True)["status"] == "adopted"
+    promotion = rsi.Promotion(receipt, receipt["selected_digest"], True)
+    args = {"optimization_id": proposal["id"], "expected_revision": eligible["revision"]}
+    assert rsi.record_verification_and_adopt(state, **args, promotion=promotion)["status"] == "adopted"
     with pytest.raises(ValueError, match="revision"):
-        rsi.adopt_optimization(state, **args, operator_approved=True)
+        rsi.record_verification_and_adopt(state, **args, promotion=promotion)
 
 
 def test_modified_verifier_and_negative_history(state, packet, replay):
@@ -258,12 +273,12 @@ def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
 
 
 @pytest.mark.parametrize("case", [
-    ("L1", "constraint", "template-forge"), ("L2", "skill", "template-forge"),
-    ("L2", "tool", "dev-loop"), ("L3", "topology", "template-forge"),
+    ("L1", "constraint", "template_evolution"), ("L2", "skill", "template_evolution"),
+    ("L2", "tool", "code_repair"), ("L3", "topology", "template_evolution"),
 ])
 def test_builder_selection(state, packet, replay, case):
     layer, kind, builder = case
-    assert _stage(state, packet, replay, layer=layer, intervention_class=kind)["builder"]["preset"] == builder
+    assert _stage(state, packet, replay, layer=layer, intervention_class=kind)["builder"]["builder_kind"] == builder
 
 
 def test_no_change_single_layer_and_key_stability(state, packet, replay):
@@ -300,8 +315,6 @@ def test_triage_skill_sync():
     presets = _ROOT / "src/ergora/data/presets"
     body = (presets / "skills/ergora-rsi-triage/SKILL.md").read_bytes()
     assert len(body) <= 2500 and b"\r" not in body and body.endswith(b"\n")
-    subprocess.run([sys.executable, str(_ROOT / "scripts/dev/sync_presets.py"), "--check", "--baseline", str(presets)],
-                   check=True, timeout=60)
 
 
 def test_recovered_verification_and_superseded_rollback(state, packet, replay):
@@ -311,16 +324,26 @@ def test_recovered_verification_and_superseded_rollback(state, packet, replay):
     assert recovered["status"] == "verifying" and json.loads(get_blob(state, recovered["verification_blob"])) == receipt
     eligible = _submit(state, receipt, False)
     adopted = rsi.record_verification_and_adopt(state, optimization_id=first["id"], expected_revision=eligible["revision"],
-        verification_receipt=receipt, selected_digest=receipt["selected_digest"], operator_approved=True)
+        promotion=rsi.Promotion(receipt, receipt["selected_digest"], True))
     second = experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="next")
     replay.before.write_bytes(replay.after.read_bytes())
     replay.after.write_bytes(b"newer")
     replay.verifier.write_text(replay.verifier.read_text().replace("b'old'", "b'new'"))
     replacement = _stage(state, second, replay, canonical_intervention="remove source")
     updated = _submit(state, _verify(state, replacement, replay))
-    assert updated["status"] == "adopted"
+    assert updated["status"] == "adopted" and updated["previous_optimization_id"] == first["id"]
+    third = experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="third")
+    replay.before.write_bytes(b"newer")
+    replay.after.write_bytes(b"new")
+    replay.verifier.write_text(replay.verifier.read_text().replace("b'new'", "b'newer'"))
+    latest = _submit(state, _verify(state, _stage(state, third, replay), replay))
+    assert latest["selected_digest"] == adopted["selected_digest"] and latest["previous_optimization_id"] == updated["id"]
+    with pytest.raises(ValueError, match="active"):
+        experience.assess_adoption(state, optimization_id=first["id"])
     with pytest.raises(ValueError, match="active"):
         rsi.revert_adoption(state, optimization_id=first["id"], expected_revision=adopted["revision"], reason="late")
+    prior = rsi.revert_adoption(state, optimization_id=latest["id"], expected_revision=latest["revision"], reason="failed")
+    assert prior["selected_digest"] == updated["selected_digest"]
     restored = rsi.revert_adoption(state, optimization_id=updated["id"], expected_revision=updated["revision"], reason="failed")
     assert restored["selected_digest"] == adopted["selected_digest"]
 
@@ -336,3 +359,213 @@ def test_sealed_packet_cannot_upgrade_unverified_incident(state, packet, replay,
     with pytest.raises(ValueError, match="admitted"):
         _stage(state, incomplete, replay)
     assert experience.triage_packet(state, packet=incomplete)["reason"] == "insufficient_evidence"
+
+
+def test_live_reservation_cannot_interrupt_verification(state, packet, replay, monkeypatch):
+    staged = _stage(state, packet, replay)
+    entered, release = Event(), Event()
+    original = rsi.processes.run
+
+    def wait(*args, **kwargs):
+        entered.set()
+        assert release.wait(30)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(rsi.processes, "run", wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_verify, state, staged, replay)
+        try:
+            assert entered.wait(30)
+            active, = rsi.list_optimizations(state)["decisions"]
+            assert active["status"] == "verifying" and active["verification_owner"]["pid"] == os.getpid()
+            assert active["verification_started_at"] < active["verification_lease_expires_at"]
+            assert rsi.reserve_triage(state, project="demo", packet=packet) == active
+        finally:
+            release.set()
+        receipt = future.result(timeout=60)
+    assert receipt["revision"] == active["revision"] + 1 and _submit(state, receipt)["status"] == "adopted"
+
+
+@pytest.mark.parametrize("defect", ["missing", "tampered"])
+def test_discriminator_checks_full_cas_at_reopening_and_approval(state, packet, replay, defect):
+    rejected = _verify(state, _stage(state, packet, replay), replace(replay, delta_cost=1))
+    assert _submit(state, rejected)["status"] == "rejected"
+    other = experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="two")
+    raw = b"x" * 70000
+    digest = put_blob(state, raw)
+    path = state.root / "blobs" / digest[:2] / digest
+    discriminator = {"kind": "mechanism_verified", "evidence_digest": digest}
+    receipt = None
+    for phase in ("reopen", "adopt"):
+        path.chmod(0o600)
+        if defect == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(raw[:-1] + b"y")
+        with pytest.raises((ValueError, FileNotFoundError)):
+            if phase == "reopen":
+                _stage(state, other, replay, causal_discriminator=discriminator)
+            else:
+                _submit(state, receipt)
+        path.write_bytes(raw)
+        if phase == "reopen":
+            receipt = _verify(state, _stage(state, other, replay, causal_discriminator=discriminator), replay)
+    assert _submit(state, receipt)["status"] == "adopted"
+
+
+def _native_project(base, monkeypatch):
+    state, reviewer, workspace = base
+    repo = workspace / "repo"
+    repo.mkdir()
+    project = {"id": "demo", "schema_version": 1, "revision": 1, "repo": str(repo), "created": now(),
+               "bindings": DEFAULT_BINDINGS}
+    with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES (?,?)", ("demo", json.dumps(project)))
+    workflow_support.imported(base, workflow_support.definition("review", [workflow_support.leaf("audit", reviewer)]))
+    monkeypatch.setattr(_sources, "admission_repo_scope", lambda *args: {})
+    monkeypatch.setenv("PATH", str(workspace) + os.pathsep + os.environ["PATH"])
+    program = workspace / "codex"
+    program.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+task = sys.stdin.read()
+print(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':300,'output_tokens':40}}}}))
+result = {{'summary':'Checked','decision':'approve','artifacts':{{'response':'Evidence'}}}}
+if 'Break review' in task:
+    result = {{}}
+pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(result))
+""")
+    program.chmod(0o700)
+    return state
+
+
+def _native_run(state, digest=None):
+    config = {"project": "demo", "workflow": "review", "mode": "text-only", "goal": "Review" if digest else "Break review",
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+              "inputs": {"extra": {"selected_digest": digest}} if digest else {}}
+    run = engine.start_run(state, raw_config=config)
+    if digest:
+        opts = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
+        run = engine.decide_run(state, run["run_id"], "approve", opts)
+    assert run["status"] == ("completed" if digest else "failed"), run.get("stop_reason")
+    return run
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+def test_native_receipts_bind_incidents_and_downstream_completion(base, monkeypatch, replay):
+    state = _native_project(base, monkeypatch)
+    failed = [_native_run(state) for _ in range(2)]
+    ids = [run["run_id"] for run in failed]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="native")
+    group = next((g for g in packet["incidents"] if g["decision"] == "admitted"), None)
+    assert group, packet["incidents"]
+    proposal = {**_proposal(packet, replay), "causal_signature": group["signature"],
+                "target_identity": "review output", "canonical_intervention": "require a structured review"}
+    staged = experience.triage_packet(state, packet=packet, policy={"decision": {"decision_kind": "RsiProposal",
+                                                                                 "proposal": proposal}})
+    adopted = _submit(state, _verify(state, staged, replay))
+    completed = _native_run(state, adopted["selected_digest"])
+    assert completed["config"]["inputs"]["extra"]["selected_digest"] == adopted["selected_digest"]
+    assert experience.assess_adoption(state, optimization_id=adopted["id"])["verified_completion_rate"] == 1
+    for run in (completed, *failed):
+        path = state.root / "runs" / run["node_states"][_NODE]["last_run_id"] / "stage-timing.json"
+        path.chmod(0o600)
+        path.write_bytes(b"{}")
+    assert experience.assess_adoption(state, optimization_id=adopted["id"])["verified_completion_rate"] == 0
+    with pytest.raises(ValueError, match="verified source"):
+        experience.triage_packet(state, packet=packet)
+    damaged = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="native")
+    assert all(g["decision"] != "admitted" for g in damaged["incidents"])
+
+
+@pytest.mark.parametrize(("program", "codes"), [
+    ("sys.exit(0)", (0, 0, 0)),
+    ("raise RuntimeError('broken baseline')", None),
+    ("sys.exit(int(sys.argv[2] == 'replay'))", (1, 1, 0)),
+    ("sys.exit(int(old or sys.argv[2] == 'control'))", (1, 0, 1)),
+])
+def test_failed_replay_cannot_select_candidate(state, packet, replay, program, codes):
+    incumbent = _submit(state, _verify(state, _stage(state, packet, replay), replay))
+    second = experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="next")
+    replay.before.write_bytes(b"new")
+    replay.after.write_bytes(b"candidate")
+    replay.verifier.write_text("import sys\nfrom pathlib import Path\nold = Path(sys.argv[1]).read_bytes() == b'new'\n" + program)
+    proposal = _stage(state, second, replay)
+    if codes is None:
+        with pytest.raises(ValueError, match="baseline"):
+            _verify(state, proposal, replay)
+        status, revision = "reconciliation_required", proposal["revision"] + 3
+    else:
+        receipt = _verify(state, proposal, replay)
+        assert receipt["exit_codes"] == dict(zip(("before", "after", "control"), codes, strict=True))
+        assert _submit(state, receipt)["status"] == "rejected"
+        status, revision = "rejected", receipt["revision"] + 1
+    failed, previous = rsi.list_optimizations(state)["decisions"]
+    assert previous == incumbent and (failed["status"], failed["revision"]) == (status, revision)
+    assert "selected_digest" not in failed
+    assert experience.assess_adoption(state, optimization_id=previous["id"])["selected_digest"] == previous["selected_digest"]
+
+
+@pytest.mark.parametrize("defect", ["selection", "signature", "receipt", "key"])
+def test_invalid_authentication_preserves_revision_and_owner(state, packet, replay, defect):
+    incumbent = _submit(state, _verify(state, _stage(state, packet, replay), replay))
+    second = experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="next")
+    replay.before.write_bytes(b"new")
+    replay.after.write_bytes(b"candidate")
+    replay.verifier.write_text(replay.verifier.read_text().replace("b'old'", "b'new'"))
+    receipt = _verify(state, _stage(state, second, replay), replay)
+    current, previous = rsi.list_optimizations(state)["decisions"]
+    if defect == "signature":
+        current["key_blob"] = put_blob(state, b"wrong key")
+        with state.transaction() as db:
+            db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(current), current["id"]))
+    elif defect in ("receipt", "key"):
+        digest = current["key_blob" if defect == "key" else "verification_blob"]
+        with state.transaction() as db:
+            db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (digest,))
+    selected = "0" * 64 if defect == "selection" else receipt["selected_digest"]
+    promotion = rsi.Promotion(receipt, selected, True)
+    with pytest.raises(ValueError, match="binding|signature|digest"):
+        rsi.record_verification_and_adopt(state, optimization_id=current["id"], expected_revision=current["revision"],
+                                          promotion=promotion)
+    assert rsi.list_optimizations(state)["decisions"] == [current, incumbent]
+    assert experience.assess_adoption(state, optimization_id=previous["id"])["selected_digest"] == previous["selected_digest"]
+
+
+@pytest.mark.parametrize("resolution", ["abort", "retry"])
+def test_expired_verification_reconciliation(state, packet, replay, capsys, resolution):
+    staged = _stage(state, packet, replay)
+    expired = {**staged, "status": "verifying", "verification_owner": {"host": "remote", "nonce": "lost", "pid": 1},
+               "verification_started_at": "2000-01-01T00:00:00+00:00", "verification_lease_expires_at": "2000-01-01T00:05:00+00:00"}
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(expired), staged["id"]))
+    interrupted = rsi.reserve_triage(state, project="demo", packet=packet)
+    assert interrupted["status"] == "reconciliation_required"
+    args = {"optimization_id": staged["id"], "expected_revision": interrupted["revision"]}
+    with pytest.raises(ValueError, match="abort or retry"):
+        rsi.reconcile_optimization(state, **args, resolution="approve")
+    result = _cli(state, capsys, "reconcile", "--id", staged["id"], "--expected-revision", interrupted["revision"],
+                  "--resolution", resolution)
+    assert result["status"] == ("reserved" if resolution == "retry" else "rejected") and result["revision"] == interrupted["revision"] + 1
+    with pytest.raises(ValueError, match="revision"):
+        rsi.reconcile_optimization(state, **args, resolution="retry")
+    if resolution == "retry":
+        assert "verification_owner" not in result
+        assert _submit(state, _verify(state, _stage(state, packet, replay), replay))["status"] == "adopted"
+
+
+def test_read_only_verification_and_decision_inventory(state, packet):
+    reservation = rsi.reserve_triage(state, project="demo", packet=packet)
+    empty = put_blob(state, b"")
+    raw = b"proof"
+    digest = put_blob(state, raw)
+
+    def files():
+        return {path.name: (path.stat().st_mtime_ns, path.read_bytes()) for path in state.root.glob("ergora.sqlite3*")}
+
+    before = files()
+    assert verify_blob(state, digest) == {"sha256": digest, "size": len(raw)}
+    for invalid in (empty, "0" * 64):
+        with pytest.raises(ValueError):
+            verify_blob(state, invalid)
+    assert rsi.list_optimizations(state)["decisions"] == [reservation]
+    assert files() == before

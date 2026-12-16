@@ -3,21 +3,25 @@
 import hmac
 import json
 import math
+import os
 import re
 import secrets
+import socket
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TypedDict, Unpack
 
+from ergora import __version__
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import incident_clusters
 from ergora.improvement.rsi_policy import ObserverBudget
-from ergora.runtime import processes
+from ergora.runtime import process_identity, processes
+from ergora.storage import blobs
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import read_regular_bytes
-from ergora.storage.blobs import get_blob, put_blob
-from ergora.storage.state import now
+from ergora.storage.state import State, inspection_reads, now
 
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
                                "insufficient_budget", "no_material_benefit", "outside_authority", "inconclusive"})
@@ -26,6 +30,31 @@ _DISCRIMINATORS = {"implementation_changed", "mechanism_verified", "capability_a
 _ACTIVE = {"adopted", "observed", "demotion_recommended"}
 _NOISE = {"timestamp", "created_at", "updated_at", "run_id", "run_ids", "agent_run_id", "summary",
           "description", "wording", "commit", "commit_sha", "head", "rationale"}
+
+
+def _dismiss_id(project, key):
+    return "rsi:dismiss:v1:" + canonical_sha256([project, key, __version__])
+
+
+def dismiss_advisory(state, *, project, cluster_key, reason=None) -> dict:
+    if (not re.fullmatch("[a-f0-9]{64}", cluster_key) or not project or len(project.encode()) > 128
+            or len((reason or "").encode()) > 2048):
+        raise ValueError("Invalid project, cluster or dismissal reason")
+    state.project(project)
+    row = {"id": _dismiss_id(project, cluster_key), "project": project, "cluster_key": cluster_key,
+           "ergora_version": __version__, "decision": "dismissed", "reason": reason}
+    with state.transaction() as db:
+        db.execute("INSERT INTO optimizations VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document",
+                   (row["id"], project, canonical_json_bytes(row).decode()))
+    return row
+
+
+def is_advisory_dismissed(db_or_state, project, cluster_key):
+    if isinstance(db_or_state, State):
+        with inspection_reads(), State(db_or_state.root, read_only=True).connect() as db:
+            return is_advisory_dismissed(db, project, cluster_key)
+    return db_or_state.execute("SELECT 1 FROM optimizations WHERE id=? AND project=?",
+                               (_dismiss_id(project, cluster_key), project)).fetchone() is not None
 
 
 def optimization_id(project, milestone_id, incident_id, policy_digest):
@@ -51,15 +80,15 @@ def _text(value):
     return value.strip()
 
 
-def _digest(value):
-    if not re.fullmatch("[0-9a-f]{64}", _text(value)):
+def _digest(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
         raise ValueError("Invalid SHA-256 digest")
     return value
 
 
 def _encode(value):
     data = canonical_json_bytes(value)
-    if len(data) > 65536:
+    if len(data) > MAX_OUTPUT_BYTES:
         raise ValueError("RSI record exceeds 64 KiB")
     return data
 
@@ -123,23 +152,63 @@ def reserve_triage(state, *, project, packet, policy=None):
     budget = _budget(policy)
     policy_digest = canonical_sha256(policy)
     oid = optimization_id(project, milestone, packet["incident_id"], policy_digest)
-    blob = put_blob(state, _encode(packet), "application/json")
+    blob = blobs.put_blob(state, _encode(packet), "application/json")
     doc = {"id": oid, "project": project, "incident_id": packet["incident_id"], "milestone_id": milestone,
            "policy_digest": policy_digest, "packet_blob": blob, "budget": budget, "revision": 1,
            "status": "reserved", "execution_authorized": False,
-           "triage": {"mode": "task-mcp", "skill": "ergora-rsi-triage", "write": [], "shell": False, "network": []}}
+           "triage": {"mode": "task-mcp", "triage_skill_role": "rsi_triage", "write": [], "shell": False, "network": []}}
     with state.transaction() as db:
         inserted = db.execute("INSERT INTO optimizations VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
                               (oid, project, _encode(doc).decode())).rowcount
         if inserted:
             return doc
         prior = _load(db, oid)
-        if prior["status"] in {"diagnosing", "building", "verifying"} and "verification_blob" not in prior:
+        if _interrupted(prior):
             return _save(db, prior, "reconciliation_required", interrupted=prior["status"])
         return prior
 
 
-def _allowed(db, project, key, discriminator):
+def _lease(timeout):
+    started = datetime.now(UTC)
+    pid = os.getpid()
+    owner = {"pid": pid, "host": socket.gethostname(), "nonce": secrets.token_hex(16)}
+    if sys.platform == "linux":
+        owner.update(process_identity.identity(pid))
+    return {"verification_owner": owner, "verification_started_at": started.isoformat(),
+            "verification_lease_expires_at": (started + timedelta(seconds=3 * timeout + 60)).isoformat()}
+
+
+def _interrupted(doc):
+    if doc["status"] not in {"building", "verifying"} or "verification_blob" in doc:
+        return False
+    owner = doc.get("verification_owner")
+    if not owner or datetime.fromisoformat(doc["verification_lease_expires_at"]) <= datetime.now(UTC):
+        return True
+    if owner["host"] != socket.gethostname() or sys.platform != "linux":
+        return False
+    try:
+        return not process_identity.identity(owner["pid"]).items() <= owner.items()
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        return True
+    except OSError:
+        return False
+
+
+def reconcile_optimization(state, *, optimization_id, expected_revision, resolution):
+    if resolution not in ("abort", "retry"):
+        raise ValueError("Expected abort or retry")
+    with state.transaction() as db:
+        doc = _load(db, optimization_id, expected_revision)
+        if doc["status"] != "reconciliation_required":
+            raise ValueError("Expected interrupted optimization")
+        if resolution == "abort":
+            return _save(db, doc, "rejected", resolution=resolution)
+        reservation = {key: doc[key] for key in ("id", "project", "incident_id", "milestone_id", "policy_digest",
+                       "packet_blob", "budget", "revision", "execution_authorized", "triage")}
+        return _save(db, reservation, "reserved", resolution=resolution)
+
+
+def _allowed(state, db, project, key, discriminator):
     prior = db.execute("""SELECT 1 FROM optimizations WHERE project=? AND id GLOB 'rsi:v1:*'
         AND json_extract(document,'$.hypothesis_key')=?
         AND json_extract(document,'$.status') IN ('rejected','reverted') LIMIT 1""", (project, _digest(key))).fetchone()
@@ -147,14 +216,7 @@ def _allowed(db, project, key, discriminator):
         if not isinstance(discriminator, dict) or discriminator.get("kind") not in _DISCRIMINATORS:
             raise ValueError("Reopening a negative hypothesis requires a causal discriminator")
         digest = _digest(discriminator.get("evidence_digest"))
-        if not db.execute("SELECT 1 FROM artifact_blobs WHERE sha256=? AND size>0", (digest,)).fetchone():
-            raise ValueError("Missing causal discriminator evidence")
-    return True
-
-
-def check_hypothesis_allowed(state, *, project, hypothesis_key, causal_discriminator=None):
-    with state.connect() as db:
-        return _allowed(db, project, hypothesis_key, causal_discriminator)
+        blobs.verify_blob(state, digest)
 
 
 def _proposal(packet, proposal):
@@ -174,9 +236,9 @@ def _proposal(packet, proposal):
     if proposal.get("hypothesis_key", key) != key:
         raise ValueError("Hypothesis identity mismatch")
     tool = fields["intervention_class"] == "tool"
-    preset = "dev-loop" if layer == "L4" or (layer == "L2" and tool) else "template-forge"
-    builder = {"preset": preset, "args": ["--no-advance", "--acceptance-isolation", "detached-worktree"],
-               "auto_accept": False, "final_accept": "human", "acceptance_isolation": "detached-worktree"}
+    kind = "code_repair" if layer == "L4" or (layer == "L2" and tool) else "template_evolution"
+    builder = {"builder_kind": kind, "execution_mode": "staged_no_advance", "isolation": "detached-worktree",
+               "auto_accept": False, "final_accept": "human"}
     return {**fields, "layer": layer, "canonical_intervention": change, "applicability_scope": scope,
             "cluster_key": _digest(proposal.get("cluster_key")), "incumbent_digest": _digest(proposal.get("incumbent_digest")),
             "hypothesis_key": key, "sibling_sweep": _text(proposal.get("sibling_sweep")), "builder": builder,
@@ -191,7 +253,7 @@ def record_triage_decision(state, *, optimization_id, expected_revision, decisio
         raise ValueError("Expected NoChange with a valid reason or one RsiProposal")
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
-    packet = json.loads(get_blob(state, doc["packet_blob"]))
+    packet = json.loads(blobs.get_blob(state, doc["packet_blob"]))
     fields = _proposal(packet, decision["proposal"])
     fields["evidence_refs"] = incident_clusters.verify_triage_evidence(state, packet, fields["cluster_key"])
     fields["failure_classes"] = sorted({item["taxonomy"] for item in packet["incidents"]})
@@ -199,7 +261,7 @@ def record_triage_decision(state, *, optimization_id, expected_revision, decisio
         current = _load(db, optimization_id, expected_revision)
         if current["status"] not in {"reserved", "diagnosing"}:
             raise ValueError("Decision already recorded")
-        _allowed(db, doc["project"], fields["hypothesis_key"], fields["causal_discriminator"])
+        _allowed(state, db, doc["project"], fields["hypothesis_key"], fields["causal_discriminator"])
         if current["status"] == "reserved":
             current = _save(db, current, "diagnosing")
         return _save(db, current, "proposed", decision_kind=decision_kind, **fields)
@@ -224,19 +286,12 @@ def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None
     return record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"], **decision)
 
 
+@inspection_reads()
 def list_optimizations(state, *, project=None):
-    with state.connect() as db:
+    with State(state.root, read_only=True).connect() as db:
         rows = db.execute("""SELECT document FROM optimizations WHERE id GLOB 'rsi:v1:*'
-            AND (? IS NULL OR project=?) ORDER BY rowid DESC LIMIT 1001""", (project, project))
-        result = {"decisions": [], "truncated": False}
-        size = 64
-        for row, in rows:
-            size += len(row.encode()) + 1
-            if size > 65536 or len(result["decisions"]) >= 1000:
-                result["truncated"] = True
-                break
-            result["decisions"].append(json.loads(row))
-        return result
+            AND (? IS NULL OR project=?) ORDER BY rowid DESC LIMIT ?""", (project, project, MAX_ROWS + 1))
+        return incident_clusters.bounded_lists({"decisions": (json.loads(row) for row, in rows), "truncated": False})
 
 
 @dataclass(frozen=True)
@@ -283,15 +338,28 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Invalid replay timeout")
     before, after, verifier = map(_artifact, (replay.before, replay.after, replay.verifier))
-    with state.transaction() as db:
+    with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
-        if doc["status"] != "proposed" or sha256_bytes(before) != doc["incumbent_digest"] or before == after:
-            raise ValueError("Invalid proposal or incumbent binding")
+    if doc["status"] != "proposed" or sha256_bytes(before) != doc["incumbent_digest"] or before == after:
+        raise ValueError("Invalid proposal or incumbent binding")
+    blobs.put_blob(state, before)
+    selected, verifier_digest = blobs.put_blob(state, after), blobs.put_blob(state, verifier)
+    with state.transaction() as db:
         building = _save(db, doc, "building")
-    put_blob(state, before)
-    selected = put_blob(state, after)
-    verifying = _transition(state, optimization_id, building["revision"], {"building"}, "verifying",
-                            candidate_digest=selected, verifier_digest=put_blob(state, verifier))
+        verifying = _save(db, building, "verifying", candidate_digest=selected, verifier_digest=verifier_digest, **_lease(timeout))
+    try:
+        return _verify(state, verifying, replay, (before, after, verifier), timeout)
+    except BaseException:
+        with state.transaction() as db:
+            current = _load(db, optimization_id)
+            if current["revision"] == verifying["revision"] and current["verification_owner"] == verifying["verification_owner"]:
+                _save(db, current, "reconciliation_required", interrupted="verifying")
+        raise
+
+
+def _verify(state, verifying, replay, artifacts, timeout):
+    before, after, verifier = artifacts
+    optimization_id, selected = verifying["id"], verifying["candidate_digest"]
     codes = {}
     immutable = True
     with tempfile.TemporaryDirectory() as scratch:
@@ -299,15 +367,20 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
             codes[phase], unchanged = _run_replay(Path(scratch), phase, payload, verifier, timeout)
             immutable &= unchanged and _artifact(replay.verifier) == verifier
     receipt = {"optimization_id": optimization_id, "revision": verifying["revision"] + 1, "selected_digest": selected,
-               "incumbent_digest": doc["incumbent_digest"], "verifier_digest": verifying["verifier_digest"],
+               "incumbent_digest": verifying["incumbent_digest"], "verifier_digest": verifying["verifier_digest"],
                "exit_codes": codes, "child_process_isolated": True, "verifier_immutable": immutable,
                "reported_cost_complete": replay.reported_cost_complete, "delta_cost": replay.delta_cost,
                "path_b_authorized": replay.path_b_authorized, "ledger": replay.ledger}
     # Seal after child cleanup. A lost response can recover this exact receipt without rerunning.
     key = secrets.token_bytes(32)
     signed = {**receipt, "signature": _sign(key, receipt)}
-    _transition(state, optimization_id, verifying["revision"], {"verifying"}, "verifying",
-                verification_blob=put_blob(state, _encode(signed), "application/json"), key_blob=put_blob(state, key))
+    receipt_digest = blobs.put_blob(state, _encode(signed), "application/json")
+    key_digest = blobs.put_blob(state, key)
+    with state.transaction() as db:
+        current = _load(db, optimization_id, verifying["revision"])
+        if current["status"] != "verifying" or current["verification_owner"] != verifying["verification_owner"]:
+            raise ValueError("Verification ownership changed")
+        _save(db, current, "verifying", verification_blob=receipt_digest, key_blob=key_digest)
     return signed
 
 
@@ -334,66 +407,73 @@ def _verdict(receipt):
 def _authenticate(state, doc, verification, selected):
     if doc["status"] not in {"verifying", "eligible"} or canonical_sha256(verification) != doc.get("verification_blob"):
         raise ValueError("Invalid verification receipt or state")
-    receipt = json.loads(get_blob(state, doc["verification_blob"]))
+    receipt = json.loads(blobs.get_blob(state, doc["verification_blob"]))
     signature = _digest(receipt.pop("signature", None))
-    if not hmac.compare_digest(_sign(get_blob(state, doc["key_blob"]), receipt), signature):
+    if not hmac.compare_digest(_sign(blobs.get_blob(state, doc["key_blob"]), receipt), signature):
         raise ValueError("Invalid verification signature")
     expected = {"optimization_id": doc["id"], "selected_digest": selected, "incumbent_digest": doc["incumbent_digest"],
                 "verifier_digest": doc["verifier_digest"], "revision": doc["revision"] - int(doc["status"] == "eligible")}
     if selected != doc["candidate_digest"] or any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("Verification receipt binding mismatch")
-    get_blob(state, selected)
+    blobs.get_blob(state, selected)
     return _verdict(receipt)
 
 
 def _head(db, doc):
+    # Active rows form a stack. A revert removes exactly one owner, even for a reused digest.
     row = db.execute("""SELECT document FROM optimizations WHERE project=? AND id GLOB 'rsi:v1:*'
         AND json_extract(document,'$.target_identity')=? AND json_extract(document,'$.adopted_at') IS NOT NULL
-        ORDER BY coalesce(json_extract(document,'$.reverted_at'), json_extract(document,'$.adopted_at')) DESC LIMIT 1""",
+        ORDER BY json_extract(document,'$.reverted_at') IS NULL DESC,
+                 json_extract(document,'$.reverted_at') DESC, json_extract(document,'$.selection_depth') DESC,
+                 json_extract(document,'$.adopted_at') DESC LIMIT 1""",
         (doc["project"], doc["target_identity"])).fetchone()
-    return json.loads(row[0])["selected_digest"] if row else None
+    return json.loads(row[0]) if row else None
 
 
-def _approve(db, doc):
-    if _head(db, doc) not in (None, doc["incumbent_digest"]):
+def _require_head(db, doc):
+    head = _head(db, doc)
+    if (doc["status"] not in _ACTIVE or not head
+            or any(head.get(k) != doc.get(k) for k in ("id", "revision", "selected_digest", "previous_optimization_id"))):
+        raise ValueError("Expected an active adoption, candidate may have been superseded")
+
+
+def _approve(state, db, doc):
+    head = _head(db, doc)
+    if head and head["selected_digest"] != doc["incumbent_digest"]:
         raise ValueError("Incumbent changed since proposal")
-    _allowed(db, doc["project"], doc["hypothesis_key"], doc["causal_discriminator"])
-    return _save(db, doc, "adopted", selected_digest=doc["candidate_digest"], operator_approved=True, adopted_at=now())
+    previous = head if head and head["status"] in _ACTIVE else None
+    _allowed(state, db, doc["project"], doc["hypothesis_key"], doc["causal_discriminator"])
+    return _save(db, doc, "adopted", selected_digest=doc["candidate_digest"], operator_approved=True, adopted_at=now(),
+                 previous_optimization_id=previous["id"] if previous else None,
+                 selection_depth=previous.get("selection_depth", 0) + 1 if previous else 1)
 
 
-def adopt_optimization(state, *, optimization_id, expected_revision, selected_digest, operator_approved):
-    with state.connect() as db:
-        doc = _load(db, optimization_id, expected_revision)
-    if operator_approved is not True or doc["status"] != "eligible":
-        raise ValueError("Adoption requires an eligible candidate and explicit operator approval")
-    return record_verification_and_adopt(state, optimization_id=optimization_id, expected_revision=expected_revision,
-        selected_digest=selected_digest, operator_approved=True, verification_receipt=json.loads(get_blob(state, doc["verification_blob"])))
-
-
-class Promotion(TypedDict):
+@dataclass(frozen=True)
+class Promotion:
     verification_receipt: dict
     selected_digest: str
     operator_approved: bool
 
 
-def record_verification_and_adopt(state, *, optimization_id, expected_revision, **options: Unpack[Promotion]):
+def record_verification_and_adopt(state, *, optimization_id, expected_revision, promotion: Promotion):
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
-    status = _authenticate(state, doc, options["verification_receipt"], _digest(options["selected_digest"]))
+    status = _authenticate(state, doc, promotion.verification_receipt, _digest(promotion.selected_digest))
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] == "verifying":
             current = _save(db, current, status)
-        if status == "eligible" and options["operator_approved"] is True:
-            return _approve(db, current)
+        if status == "eligible" and promotion.operator_approved is True:
+            return _approve(state, db, current)
         return current
 
 
-def assess_adoption(state, *, optimization_id, after_runs=None, read_projection=None):
+def assess_adoption(state, *, optimization_id, read_projection, after_runs=None):
+    if not callable(read_projection):
+        raise TypeError("Expected an incident projection reader")
     with state.connect() as db:
         doc = _load(db, optimization_id)
-    if doc["status"] not in _ACTIVE:
-        raise ValueError("Expected an active adoption")
+        _require_head(db, doc)
     metrics = incident_clusters.adoption_metrics(state, doc, after_runs, read_projection)
     status = doc["status"]
     assessment = "insufficient_exposure"
@@ -403,15 +483,18 @@ def assess_adoption(state, *, optimization_id, after_runs=None, read_projection=
             status = "demotion_recommended" if assessment == "recurrence" else "observed"
     with state.transaction() as db:
         current = _load(db, optimization_id, doc["revision"])
-        if _head(db, current) != doc["selected_digest"]:
-            raise ValueError("Candidate has been superseded")
+        _require_head(db, current)
         return _save(db, current, status, assessment=assessment, **metrics)
 
 
 def revert_adoption(state, *, optimization_id, expected_revision, reason):
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
-        if doc["status"] not in _ACTIVE or _head(db, doc) != doc["selected_digest"]:
-            raise ValueError("Expected an active adoption")
-        return _save(db, doc, "reverted", reason=_text(reason), reverted_at=now(),
-                     selected_digest=doc["incumbent_digest"])
+        _require_head(db, doc)
+        reverted = _save(db, doc, "reverted", reason=_text(reason), reverted_at=now(),
+                         selected_digest=doc["incumbent_digest"])
+        head = _head(db, doc)
+        if (not head or head["selected_digest"] != reverted["selected_digest"]
+                or (head["id"] if head["status"] in _ACTIVE else None) != doc.get("previous_optimization_id")):
+            raise ValueError("Selection predecessor mismatch")
+        return reverted

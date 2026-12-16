@@ -5,8 +5,14 @@ import re
 import sqlite3
 from pathlib import Path
 
-from ergora.storage.assets import fsync_directory, is_link, read_regular_bytes, write_atomic_bytes
-from ergora.storage.state import State, now
+from ergora.storage.assets import (
+    fsync_directory,
+    is_link,
+    read_regular_bytes,
+    without_publication_recovery,
+    write_atomic_bytes,
+)
+from ergora.storage.state import State, inspection_reads, now
 
 _INLINE_LIMIT = 65_536
 
@@ -66,6 +72,16 @@ def get_blob(state: State, digest: str) -> bytes:
     if row is None:
         raise ValueError("Unknown artifact digest")
     return _read(state.root, row)
+
+
+@without_publication_recovery()
+@inspection_reads()
+def verify_blob(state: State, sha256: str) -> dict:
+    """Authenticate the whole nonempty artifact without publishing or recovering data."""
+    payload = get_blob(State(state.root, read_only=True), sha256)
+    if not payload:
+        raise ValueError("Empty artifact evidence")
+    return {"sha256": sha256, "size": len(payload)}
 
 
 def verify_blobs(db: sqlite3.Connection, root: Path) -> None:

@@ -3,18 +3,19 @@
 import hashlib
 import io
 import json
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
-from time import perf_counter
 
 import pytest
 
-from ergora.autopilot import _incident_projection, _projections, _task_context, engine, observer_input
+from ergora.autopilot import _incident_projection, _projections, _rounds, _task_context, engine, observer_input
+from ergora.autopilot.workspace import acceptance, identity, sandbox, seal
 from ergora.definitions import workflows
-from ergora.improvement import lessons, memory
+from ergora.improvement import incident_clusters, lessons, memory, rsi_custody, shared_cases
 from ergora.interfaces import cli, exp_cli
 from ergora.operations import experience
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
-from ergora.storage.state import SCHEMA_VERSION, State, now
+from ergora.storage.state import SCHEMA_VERSION, State, inspection_reads, now
 
 _HOST, _GUARD, _REMOTE, _FIRST, _SECOND, _HEALTHY = (letter * 16 for letter in "abcdef")
 _PROJECT = "lake"
@@ -96,7 +97,10 @@ def test_authorized_event_slices_and_packet(lake, capsys, tmp_path):
     data = experience.read_ref(lake, _HOST, ref, offset=2, length=12)
     assert data == _cli(lake, capsys, "read", _HOST, "--ref", ref, "--offset", "2", "--length", "12")
     assert data["truncated"] and data["size"] == 12
-    assert hashlib.sha256(data["content"].encode()).hexdigest() == data["slice_sha256"]
+    with inspection_reads(), State(lake.root, read_only=True).connect() as db:
+        raw = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=2", (_HOST,)).fetchone()[0]
+    expected = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()[2:14]
+    assert data["content"].encode() == expected and hashlib.sha256(expected).hexdigest() == data["slice_sha256"]
     assert experience.read_ref(lake, _HOST, ref, grep_pattern="no-such-text")["size"] == 0
     for bad in ("../../ergora.sqlite3", "0" * 64, experience.show_run(lake, _FIRST)["evidence_refs"][0]["ref_id"]):
         with pytest.raises(ValueError, match="reference"):
@@ -120,20 +124,27 @@ def test_authorized_event_slices_and_packet(lake, capsys, tmp_path):
 
 def test_advisory_budget_json_and_versioned_dismissal(lake, capsys, monkeypatch):
     before = _files(lake.root)
+    clock = [10.0]
+    monkeypatch.setattr(experience, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(incident_clusters, "monotonic", lambda: clock[0])
     for rid in (_HEALTHY, _REMOTE, _GUARD):
         assert experience.advisory_hint(lake, rid) is None
     assert experience.advisory_hint(lake, _FIRST, window_runs=1) is None
     for rid, count in ((_HOST, 1), (_SECOND, 2)):
-        started = perf_counter()
         hint = experience.advisory_hint(lake, rid)
-        assert perf_counter() - started < 0.1
         assert hint and hint["distinct_runs"] == count
         stream = io.StringIO()
         run = {"run_id": rid, "project": _PROJECT, "status": "failed"}
-        assert exp_cli.maybe_emit_advisory(lake, run, json_mode=True, stream=stream) == hint
-        assert not stream.getvalue()
-        assert exp_cli.maybe_emit_advisory(lake, run, stream=stream) == hint
-        assert all(hint[key] in stream.getvalue() for key in ("inspect_command", "triage_command", "dismiss_command"))
+        assert set(hint["actions"]) == {"inspect", "triage", "dismiss"}
+        rendered = exp_cli.maybe_emit_advisory(lake, run, stream=stream)
+        assert rendered and rendered == _cli(lake, capsys, "show", rid)["rsi_advisory"]
+        assert all(rendered[key] in stream.getvalue() for key in ("inspect_command", "triage_command", "dismiss_command"))
+    with monkeypatch.context() as expired:
+        expired.setattr(incident_clusters, "monotonic", lambda: clock[0] + 0.1)
+        assert experience.advisory_hint(lake, _HOST) is None
+    assert cli.main(["--home", str(lake.root), "exp", "show", _HOST]) == 0
+    human = capsys.readouterr()
+    assert human.err.count("RSI Advisory Hint") == 1 and "run_id: " + _HOST in human.out
     assert before == _files(lake.root)
     host = experience.advisory_hint(lake, _HOST)
     assert host
@@ -143,7 +154,10 @@ def test_advisory_budget_json_and_versioned_dismissal(lake, capsys, monkeypatch)
     assert row["id"].startswith("rsi:dismiss:v1:") and SCHEMA_VERSION == 2
     assert experience.advisory_hint(lake, _HOST) is None
     assert row in experience.show_run(lake, _HOST)["decisions"]
-    monkeypatch.setattr(experience, "__version__", "next")
+    assert rsi_custody.is_advisory_dismissed(lake, _PROJECT, key)
+    with pytest.raises(ValueError, match="project"):
+        rsi_custody.dismiss_advisory(lake, project="absent", cluster_key=key)
+    monkeypatch.setattr(rsi_custody, "__version__", "next")
     assert experience.advisory_hint(lake, _HOST)
 
 
@@ -253,14 +267,17 @@ def test_unverified_diagnostic_produces_no_lesson(tmp_path, defect):
     run, verified = _workspace()
     if defect == "digest":
         run["node_states"][_NODE]["workspace_artifact"]["sha256"] = "f"*64
+    elif defect == "approval":
+        verified["attempts"]["r"]["receipt"]["verdict"] = "request-changes"
     elif defect == "optional":
         run["leaves"][1]["review_requirement"] = "advisory"
     elif defect == "same-agent":
         run["leaves"][1]["ref"] = run["leaves"][0]["ref"]
     else:
-        for aid in {"approval": ["w", "r"], "author": ["w"], "reviewer": ["r"]}[defect]:
-            verified["attempts"][aid]["result"] = {"summary": "Everything passed"}
+        aid = "w" if defect == "author" else "r"
+        verified["attempts"][aid]["result"] = {"summary": "Everything passed"}
     signals = _incident_projection.extract_workspace_diagnostic_signals(tmp_path / _HOST, run, verified)
+    assert not signals
     assert lessons.select_lesson_signal(_evidence(signals)) == {"status": "no-new-lesson"}
 
 
@@ -317,26 +334,33 @@ def test_identical_retry_and_agent_clusters(tmp_path):
                for group in result["clusters"])
 
 
-def test_verified_admission_and_ref_integrity(lake, monkeypatch, tmp_path):
+@pytest.mark.parametrize("kind", ["result", "workspace"])
+def test_verified_admission_and_ref_integrity(lake, monkeypatch, tmp_path, kind):
     result = b'{"summary":"diagnostic"}'
     path = lake.root / "runs" / (_HOST * 2) / "result.json"
+    if kind == "workspace":
+        path = lake.root / "autopilot/runs" / _HOST / "artifacts/workspace" / f"ws-{_HOST * 2}.md"
     path.parent.mkdir(parents=True)
     path.write_bytes(result)
+    digest = hashlib.sha256(result).hexdigest()
 
     def verified(state, rid, *, project):
-        return {"attempts": [{"attempt": rid*2, "round": 1, "node": _NODE, "verified": True, "status": "failed",
-                              "result_sha256": hashlib.sha256(result).hexdigest()}],
-                "captures": [], "settlements": [], "completeness": "verified"}
+        item = {"attempt": rid*2, "round": 1, "node": _NODE}
+        return {"attempts": [{**item, "verified": True, "status": "failed", "result_sha256": digest}],
+                "captures": [{**item, "sha256": digest, "status": "verified"}], "settlements": [], "completeness": "verified"}
 
     monkeypatch.setattr(observer_input, "read_incident_projection", verified)
     view = experience.show_run(lake, _HOST)
-    ref = next(r["ref_id"] for r in view["evidence_refs"] if r["kind"] == "result")
-    assert experience.read_ref(lake, _HOST, ref)["content"] == result.decode()
+    ref = next(r["ref_id"] for r in view["evidence_refs"] if r["kind"] == kind)
+    data = experience.read_ref(lake, _HOST, ref, offset=3, length=9)
+    assert data["content"].encode() == result[3:12] and data["slice_sha256"] == hashlib.sha256(result[3:12]).hexdigest()
     path.write_bytes(b"changed")
     with pytest.raises(ValueError, match="changed"):
         experience.read_ref(lake, _HOST, ref)
     path.unlink()
-    path.symlink_to(tmp_path / "unrelated")
+    target = tmp_path / "unrelated"
+    target.write_bytes(result)
+    path.symlink_to(target)
     with pytest.raises((ValueError, OSError)):
         experience.read_ref(lake, _HOST, ref)
     for ids, expected in (([_FIRST], "observing"), ([_FIRST, _SECOND], "admitted")):
@@ -389,3 +413,82 @@ def test_filtered_reference_survives_display_limit(tmp_path):
     ref = filtered["evidence_refs"][0]["ref_id"]
     assert all(r["ref_id"] != ref for r in doc["evidence_refs"])
     assert "error 549" in experience.read_ref(state, _HOST, ref)["content"]
+
+
+def test_interrupted_writer_capture_uses_original_round_once(tmp_path):
+    state = State(tmp_path / "home")
+    attempt = _FIRST * 2
+    head = "a" * 40
+    directory = _seed(state, _HOST, "failed", [], config={"workspace_dir": str(tmp_path)})
+    result = sandbox._AcceptanceExecResult(0, False, False, 0.25, b"ok", False, b"", False, None, True, True, True)
+    acceptance._persist_acceptance_outcome(directory, result, head, capture_context={
+        "round": 1, "instance": _NODE, "agent_run_id": attempt, "workspace_dir": str(tmp_path),
+        "workspace_identity": identity.workspace_identity(tmp_path), "baseline_head": head, "round_start_head": head,
+        "acceptance_spec": {"argv": ["true"], "isolation": "detached-worktree", "timeout_seconds": 30, "expose_output": False},
+    })
+    receipt, artifact = seal.recover_and_load_round_capture(directory, instance=_NODE, agent_run_id=attempt, expected_round=1)
+    nodes = {_NODE: {"last_run_id": attempt, "status": "failed", "completed_round": 0,
+                     "workspace_receipt": receipt, "workspace_artifact": artifact}}
+    with state.transaction() as db:
+        doc = json.loads(db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (_HOST,)).fetchone()[0])
+        doc.update(round=2, node_states=nodes, round_history=[{"round": 1, "node_states": nodes, "partial": True}])
+        doc = _rounds.compact_round_history(directory, doc)
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), _HOST))
+    before = _files(state.root)
+    projection = observer_input.read_incident_projection(state, _HOST)
+    item, = projection["attempts"]
+    capture, = projection["captures"]
+    assert item["round"] == capture["round"] == 1 and capture["status"] == "verified"
+    assert capture["sha256"] == artifact["sha256"] and before == _files(state.root)
+
+
+def _lesson(lake, scope):
+    source = {"uri": "runs/probe", "revision": canonical_sha256("probe")}
+    card = {"category": "failure_signature", "run_id": _HOST, "repo_scope": scope, "statement": "Probe failed",
+            "terminal_at": now(), "evidence_sha256": source["revision"]}
+    doc = memory.record_lesson_card(lake, _PROJECT, card, source)
+    assert doc
+    return card, doc
+
+
+@pytest.mark.parametrize("defect", ["valid", "digest", "environment"])
+def test_matching_witnesses_must_independently_validate(lake, defect):
+    witness = {"kind": "independent-review", "workflow_family": "probe", "platform": "linux",
+               "causal_dimensions": {"backend": "local"}, "witness_digest": canonical_sha256("review")}
+    if defect == "digest":
+        witness["witness_digest"] = "x" * 64
+    if defect == "environment":
+        witness["platform"] = "other"
+    source = {**_scope(), "applicability_class": "environment_bound", "applicability_witness": witness}
+    target = {**_scope(), "commit": "b"*40, "applicability_witness": deepcopy(witness)}
+    _lesson(lake, source)
+    assert memory.lesson_applies(source, target) == (defect == "valid")
+    assert bool(lessons.recall_lessons(lake, _PROJECT, repo_scope=target)["handles"]) == (defect == "valid")
+
+
+def test_terminal_identity_survives_correction_and_shared_publication(lake, tmp_path):
+    card, doc = _lesson(lake, _scope())
+    terminal = datetime.fromisoformat(card["terminal_at"])
+    later = (terminal + timedelta(days=10)).isoformat()
+    extended = (terminal + timedelta(days=40)).isoformat()
+    draft = tmp_path / "lesson.md"
+    original = shared_cases.lesson_draft(doc)
+    draft.write_text(original)
+    shared_cases.publish(lake.root, draft, 0, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
+    correction = doc["text"].replace(card["terminal_at"], later)
+    with pytest.raises(ValueError, match="original"):
+        memory.save(lake, _PROJECT, correction, doc["source"], doc["id"], 1, expires_at=extended)
+    corrected = memory.save(lake, _PROJECT, doc["text"], doc["source"], doc["id"], 1, expires_at=extended)
+    assert corrected["expires_at"] == doc["expires_at"]
+    with pytest.raises(ValueError, match="original"):
+        shared_cases.lesson_draft({**corrected, "text": correction}, revision=2)
+    revision = shared_cases.lesson_draft(doc, revision=2)
+    for changed in (revision.replace(card["terminal_at"], later), revision.replace(doc["expires_at"], extended)):
+        draft.write_text(changed)
+        with pytest.raises(ValueError, match="terminal"):
+            shared_cases.publish(lake.root, draft, 1, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
+    assert not lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=32))["handles"]
+    memory.delete(lake, _PROJECT, doc["id"], 2)
+    handles = lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=12))["handles"]
+    assert len(handles) == 1 and handles[0]["uri"].startswith("shared-case://")
+    assert not lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=32))["handles"]
