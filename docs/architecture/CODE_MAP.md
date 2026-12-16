@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `287` files (`101,661` lines)
+- **Tracked Python modules**: `287` files (`101,756` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -126,7 +126,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/workflow_tools.py`** (120 lines) — Installed tool operations shared by standalone graph execution and its catalog.
   - Public: `operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot` (76 files, 33,191 lines)
+## `autopilot` (76 files, 33,286 lines)
 
 - **`src/ergora/autopilot/__init__.py`** (1 lines)
 - **`src/ergora/autopilot/_acceptance.py`** (299 lines) — Aggregate verified leaf receipts, review provenance and acceptance checks.
@@ -203,8 +203,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/autopilot/_sources.py`** (464 lines) — Freeze source excerpts and probe repository case sensitivity for projection rules.
   - Public: `read_repo_text()` (L139), `record_repo_view_ci_dirs()` (L391), `lesson_scope()` (L410), `admission_repo_scope()` (L416), `freeze_repo_view()` (L435)
 - **`src/ergora/autopilot/_staging.py`** (208 lines) — Compile and stage complete input sets within the remaining wall budget.
-- **`src/ergora/autopilot/_store.py`** (522 lines) — SQLite run transactions, fencing, stop controls and run directory allocation.
-  - Public: `remember_runner_outcome()` (L70), `live_runner_outcome()` (L78), `validate_run_id()` (L92), `runs_dir()` (L98), `run_dir()` (L103), `state_lock()` (L113), ... (+20 more)
+- **`src/ergora/autopilot/_store.py`** (617 lines) — SQLite run transactions, fencing, stop controls and run directory allocation.
+  - Public: `remember_runner_outcome()` (L81), `live_runner_outcome()` (L89), `validate_run_id()` (L103), `runs_dir()` (L109), `run_dir()` (L114), `state_lock()` (L124), ... (+20 more)
 - **`src/ergora/autopilot/_task_context.py`** (496 lines) — Bind the shared task opening to projected context, host checks and workspace evidence.
   - Public: `verify_settled_workspace_captures_for_leaf()` (L201), `shared_task_prefix()` (L414)
 - **`src/ergora/autopilot/_tasks.py`** (515 lines) — Compose leaf tasks and validate projected sections during reservation recovery.

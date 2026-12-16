@@ -6,6 +6,7 @@ import copy
 import errno
 import hashlib
 import json
+import logging
 import os
 import shutil
 import stat
@@ -3061,7 +3062,7 @@ def review_ledger_candidates(tmp_path, monkeypatch):
 
     disputed = {**row, "trigger": "Entry receives negative size", "summary": "Reject negative size", "fix": "Check sign"}
 
-    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer_cli=None):
+    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer_cli=None, owner=False):
         directory = tmp_path / f"packet-{index}"
         if index > 1:
             (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
@@ -3099,9 +3100,55 @@ result = dict(decision=decision, summary="Reviewed candidate", artifacts=dict(re
 print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
 """)
         return engine.start_run(state, raw_config=config,
-            options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance))
+            options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance, owner_receipts=owner))
 
     return state, config, options, start
+
+
+def _json_values(item):
+    if isinstance(item, dict):
+        return 1 + len(item) + sum(map(_json_values, item.values()))
+    if isinstance(item, list):
+        return 1 + sum(map(_json_values, item))
+    return 1
+
+
+def _settle_projected_review(state, run_id):
+    directory = _store.run_dir(state, run_id)
+    opening = persistence.document(directory)
+    del opening["fencing_epoch"]
+    projected, budget = _store._check_settled_review_budget(directory, opening)
+    engine.advance_run(state, run_id)
+    with State(state.root, read_only=True).connect() as db:
+        raw, = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+    actual = json.loads(raw)
+    values, size = _json_values(actual), len(raw.encode("utf-8"))
+    limit = _json_values(projected)
+    logging.getLogger(__name__).info("owner=%s values=%d/%d bytes=%d/%d", "owner_clock" in actual, values, limit, size, budget)
+    assert values <= limit and size <= budget
+    assert actual.keys() == projected.keys()
+    assert actual["status"] == projected["status"] == "awaiting_acceptance"
+    assert actual["pending_decision"]["options"] == projected["pending_decision"]["options"]
+    assert actual["resource_meter"]["completed_leaves"] == 4
+    for path, node in actual["node_states"].items():
+        assert node.keys() == projected["node_states"][path].keys()
+        assert node["timeout_sources"] == projected["node_states"][path]["timeout_sources"]
+        assert node["dispatch_budget"] == projected["node_states"][path]["dispatch_budget"]
+    return values, limit
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_engineering_review_ledger_owner_settlement_budget(review_ledger_candidates, concurrency):
+    state, config, _, start = review_ledger_candidates
+    config["auto_accept"] = False
+    config["budget"].update(max_rounds=1, max_concurrency=concurrency, leaf_timeout_seconds=360)
+    first = start(1, None, "open")
+    opening = start(2, first["run_id"], "verified", advance=False, owner=True)
+    assert "owner_clock" in opening
+    actual, projected = _settle_projected_review(state, opening["run_id"])
+    if concurrency == 1:
+        assert actual == projected
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
@@ -3114,10 +3161,13 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
     (0, 23, 200, None),
 ])
 def test_engineering_review_ledger_followup_storage_budget(
-    review_ledger_candidates, tmp_path, evidence_bytes, citations, blockers, error,
+    review_ledger_candidates, tmp_path, capsys, evidence_bytes, citations, blockers, error,
 ):
     state, config, _, start = review_ledger_candidates
     config["budget"]["max_prompt_bytes"] = 196_608
+    if blockers:
+        config["auto_accept"] = False
+        config["budget"]["max_rounds"] = 1
     calls = tmp_path / "reviewers"
     reviewer = f"""import json, sys
 prompt = sys.stdin.read()
@@ -3135,7 +3185,10 @@ else:
     row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
     if {blockers}:
         decision = 'request-changes'
-        response['findings'] = [dict(row, severity='P1', trigger='Negative size', line=i, evidence_refs=['a'] * {citations})
+        offset = ['architecture', 'correctness', 'code-quality', 'test-quality'].index(axis) * {blockers}
+        def refs(i):
+            return ['a'] * ({citations} + (offset+i <= extra) + (offset+i+800 <= extra))
+        response['findings'] = [dict(row, severity='P1', trigger='Negative size', line=i, evidence_refs=refs(i))
                                 for i in range(1, {blockers} + 1)]
     elif {evidence_bytes}:
         decision = 'request-changes'
@@ -3145,7 +3198,7 @@ else:
 result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
 print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
 """
-    first = start(1, None, "open", reviewer_cli=reviewer)
+    first = start(1, None, "open", reviewer_cli="extra = 0\n" + reviewer)
     run_id = first["run_id"]
     history = first["acceptance_report"]["review_ledger"]
     if evidence_bytes:
@@ -3164,14 +3217,44 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
             start(2, run_id, "verified", reviewer_cli=reviewer)
         assert calls.read_text().splitlines() == initial_calls
         assert [run["run_id"] for run in engine.list_runs(state)] == [run_id]
-    else:
-        second = start(2, run_id, "verified", reviewer_cli=reviewer)
-        reopened = engine.inspect_run(State(state.root), second["run_id"])
-        assert reopened["status"] == "completed"
-        settled = reopened["acceptance_report"]["review_ledger"]
-        assert settled["rounds"][:-1] == history["rounds"]
-        assert settled["states"] == dict.fromkeys(history["states"], "verified" if blockers else "dismissed")
-        assert len(calls.read_text().splitlines()) == 8
+        return
+    second = start(2, run_id, "verified", reviewer_cli=reviewer, advance=not blockers)
+    if blockers:
+        baseline, projected = _settle_projected_review(state, second["run_id"])
+        assert baseline == projected
+    reopened = engine.inspect_run(State(state.root), second["run_id"])
+    assert reopened["status"] == ("awaiting_acceptance" if blockers else "completed")
+    settled = reopened["acceptance_report"]["review_ledger"]
+    assert settled["rounds"][:-1] == history["rounds"]
+    assert settled["states"] == dict.fromkeys(history["states"], "verified" if blockers else "dismissed")
+    assert len(calls.read_text().splitlines()) == 8
+    if not blockers:
+        return
+
+    # Each extra citation survives in two independent copies of the prior history.
+    extra = (100_000 - baseline) // 2
+    assert 0 < extra < 1600
+    for index, count in ((3, extra), (5, extra + 1)):
+        prior = start(index, None, "open", reviewer_cli=f"extra = {count}\n" + reviewer)
+        previous = prior["acceptance_report"]["review_ledger"]["rounds"]
+        assert _json_values(previous) == _json_values(history["rounds"]) + count
+        before = calls.read_text().splitlines()
+        if count == extra:
+            control = start(index + 1, prior["run_id"], "verified", reviewer_cli=reviewer, advance=False)
+            actual, projected = _settle_projected_review(state, control["run_id"])
+            assert actual == projected == baseline + 2 * count and actual in (99_999, 100_000)
+            assert sorted(calls.read_text().splitlines()[len(before):]) == sorted(initial_calls)
+            capsys.readouterr()
+            assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", control["run_id"]]) == 0
+            assert "awaiting_acceptance" in capsys.readouterr().out
+        else:
+            assert baseline + 2 * count in (100_001, 100_002)
+            with pytest.raises(ValueError, match="Projected settled Autopilot run state exceeds .*100000 values"):
+                start(index + 1, prior["run_id"], "verified", reviewer_cli=reviewer)
+            assert calls.read_text().splitlines() == before
+            with state.connect() as db:
+                assert db.execute("SELECT count(*) FROM autopilot_runs").fetchone()[0] == index
+            logging.getLogger(__name__).info("rejected values=%d launches=0 inserts=0", baseline + 2 * count)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
@@ -3317,6 +3400,19 @@ def test_engineering_review_ledger_rejects_malformed_plans(review_ledger_candida
         assert "Reject empty batch" in summary
         with pytest.raises(ValueError, match="Invalid decision planned_events"):
             engine.decide_run(state, run_id, "approve", engine.DecisionOptions(expected_decision_id=decision))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.parametrize("field", ["last_run_id", "output_sha256", "last_input_digest"])
+def test_engineering_review_ledger_status_missing_binding(review_ledger_candidates, capsys, field):
+    state, _, _, start = review_ledger_candidates
+    run_id = start(1, None, "open")["run_id"]
+    mutate_run(state, run_id, lambda doc: doc["node_states"]["root/correctness"].pop(field))
+    capsys.readouterr()
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id, "--format", "human"]) == 0
+    summary = capsys.readouterr().out
+    assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
+    assert "Reject empty batch" in summary
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")

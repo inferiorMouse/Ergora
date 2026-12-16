@@ -1757,6 +1757,23 @@ def _unresolved(key, origin):
     return followup
 
 
+def test_minimum_followup_ledger_preserves_immutable_states_and_assigns_only_active_blockers():
+    rounds = [_observed_round("a"), _unresolved("b", "a"), _observed_round("c"), _observed_round("d", "P0")]
+    items = ledger.validate_adjudications(rounds, [], [
+        {**_ADJ, "finding_id": "c" * 64},
+        {**_ADJ, "finding_id": "d" * 64, "disposition": "accepted-risk"},
+    ])
+    history = ledger.minimum_followup_ledger(_brief_context(rounds, items), [_OWNER, "root/architecture"])
+    assert history["states"] == {
+        "a" * 64: "superseded", "b" * 64: "open", "c" * 64: "dismissed", "d" * 64: "accepted-risk",
+    }
+    reviews = history["rounds"][-1]["reviews"]
+    assert all("axis" not in review for review in reviews)
+    assert {row["reviewer_instance"]: row["dispositions"] for row in reviews} == {
+        _OWNER: [{"finding_id": "b" * 64, "state": "open", "evidence_refs": ["x"]}], "root/architecture": [],
+    }
+
+
 def test_unresolved_chain_has_one_active_successor_and_one_adjudication():
     first, second, third = "a" * 64, "b" * 64, "c" * 64
     rounds = [_observed_round("a"), _unresolved("b", "a")]

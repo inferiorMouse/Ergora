@@ -16,9 +16,20 @@ from types import MethodType
 from typing import Any
 from weakref import WeakKeyDictionary, WeakMethod, WeakValueDictionary, ref
 
-from ergora.autopilot import _events, _evidence, _owner_receipts, _projections, _records, _rounds, profiles
+from ergora.autopilot import (
+    _agent_receipts,
+    _events,
+    _evidence,
+    _owner_receipts,
+    _projections,
+    _records,
+    _rounds,
+    profiles,
+)
 from ergora.autopilot._types import (
+    MAX_RESPONSE_EXCERPT_CHARS,
     MAX_RUN_STATE_BYTES,
+    MAX_SUMMARY_CHARS,
     RUN_ID_RE,
     SAFE_SLUG_RE,
     TERMINAL_STATUSES,
@@ -304,42 +315,126 @@ class _SaveRunOptions:
     write_db: Callable[[sqlite3.Connection], Any] | None = None
 
 
-def _encode_run_state(projection: dict, label: str) -> bytes:
+def _encode_run_state(projection: dict, label: str, *, reserve: int = 0) -> bytes:
     encoded = canonical_json_bytes(projection)
-    if len(encoded) > MAX_RUN_STATE_BYTES:
+    if len(encoded) + reserve > MAX_RUN_STATE_BYTES:
         raise ValueError(f"{label} exceeds {MAX_RUN_STATE_BYTES} byte limit")
     return encoded
 
 
-def _check_settled_review_budget(projection: dict) -> None:
-    """Reserve the inherited ledger in both locations before publishing a follow-up."""
+def _project_review_attempt(directory: Path, run: dict, leaf: dict, review: dict) -> dict:
+    """Model one successful native reservation and completion without allocating inputs."""
+    path, number = leaf["path"], run["round"]
+    budget = run["config"]["budget"]
+    policy = run["admission"]["resolved_timeouts"][path]
+    cap = policy.get("leaf_timeout_seconds")
+    capped = bool(cap and cap["value"] < budget["wall_seconds"])
+    source = cap["source"] if capped else "budget.wall_seconds"
+    sources = {"inactivity": policy["inactivity_timeout_seconds"]["source"],
+               "leaf_timeout" if capped else "wall_timeout": source}
+    digest = "0" * 64
+    node = {
+        **run["node_states"][path], "status": "completed", "attempts": 1, "completed_round": number,
+        "last_input_dir": str(directory / "inputs" / f"s0001-r{number:02d}-00000000-{leaf['short_path']}"),
+        "last_input_digest": digest, "last_task_sha256": digest, "last_run_id": review["run_id"],
+        "output_sha256": review["result_sha256"], "verdict": review["verdict"], "elapsed_seconds": 0.0,
+        "summary": "x", "response_excerpt": "x", "prompt_bytes": 0, "used_custom_runner": False,
+        "dispatch_budget": {key: budget[key] for key in ("wall_seconds", "max_rounds", "defaulted_fields")},
+        "timeout_sources": sources,
+    }
+    if _agent_receipts.requires_mcp_receipt(run, leaf):
+        node["grant_sha256"] = digest
+    if "owner_clock" in run:
+        attempt = {
+            "node": path, "short_node": leaf["short_path"], "role": leaf["role"], "round": number,
+            "agent_run_id": review["run_id"], "input_digest": digest, "input_dir": node["last_input_dir"],
+            "task_sha256": digest, "owner_clock": run["owner_clock"], "dispatched_at": run["updated_at"],
+            "remaining_seconds": 0.0, "window_deadline": 0.0, "booked_monotonic": 0.0, "charged_seconds": 0.0,
+            "hard_timeout_seconds": 0.0, "has_leaf_timeout_cap": capped,
+            **{key: node[key] for key in ("prompt_bytes", "used_custom_runner", "timeout_sources", "grant_sha256") if key in node},
+        }
+        # Serial dispatch maximizes receipts: prepare, reserve, complete and close each window.
+        progress = {"change": "progress", "round": number, "original": {}}
+        reservation = {"change": "reservation", "round": number, "original": {"attempts": [attempt]}}
+        run["owner_history"].extend([progress, reservation, progress, progress])
+    else:
+        node["timeout_grant"] = {
+            "round": number, "booked_monotonic": 0.0, "booked_epoch": 0.0, "deadline": 0.0,
+            "deadline_epoch": 0.0, "has_leaf_timeout_cap": capped, "source": source,
+        }
+    return node
+
+
+def _project_final_checkpoint(run: dict) -> None:
+    gate = profiles.FINAL_ACCEPT_GATE
+    if run["checkpoints"].get(gate, {}).get("mode", "human") != "human":
+        run.update(status="completed", pending_decision=None, finished_at=run["updated_at"])
+        return
+    budget = run["config"]["budget"]
+    options = ["approve", "abort"]
+    if run["round"] < budget["max_rounds"]:
+        options.insert(1, "revise")
+    elif "owner_clock" not in run and budget["max_rounds"] < profiles.MAX_ROUNDS:
+        options.insert(1, "extend")
+    ttl = budget.get("checkpoint_ttl_seconds")
+    run["status"] = "awaiting_acceptance"
+    run["pending_decision"] = {
+        "decision_id": "0" * 16, "kind": "final_acceptance", "node": gate, "short_node": gate,
+        "phase": "after", "round": run["round"], "role": "operator", "options": options,
+        "all_reviews_approved": True, "summary": "All workflow nodes completed; ready for final human acceptance.",
+        "expires_at": run["updated_at"] if ttl else None, "expires_at_epoch": 0.0 if ttl else None,
+    }
+
+
+def _check_settled_review_budget(directory: Path, projection: dict) -> tuple[dict, int] | None:
+    """Check the first successful follow-up settlement, including the native dispatch receipts."""
     context = projection.get("initial_context", {})
     if not context.get("prior_review") or projection.get("acceptance_report"):
-        return
+        return None
     leaves = [leaf for leaf in projection["leaves"] if leaf["role"] == "reviewer"]
-    reviewers = [(leaf["path"], leaf["path"].rsplit("/", 1)[-1]) for leaf in leaves]
-    history = ledger.minimum_followup_ledger(context, reviewers)
+    history = ledger.minimum_followup_ledger(context, [leaf["path"] for leaf in leaves])
+    projected = {**projection, "node_states": dict(projection["node_states"]), "cursor": len(leaves),
+                 "input_seq": len(leaves), "execution_elapsed_seconds": 0.0}
+    if "owner_clock" in projected:
+        projected["owner_history"] = list(projection["owner_history"])
     results, verdicts, provenance = [], [], []
+    attempts = {}
     for leaf, review in zip(leaves, history["rounds"][-1]["reviews"], strict=True):
+        node = _project_review_attempt(directory, projected, leaf, review)
+        projected["node_states"][leaf["path"]] = node
+        if _projections.effective_run_projection(projected, leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL:
+            attempts[review["run_id"]] = "0" * 64
         row = {
             "node": leaf["path"], "short_node": leaf["short_path"], "role": leaf["role"], "status": "completed",
-            "agent_run_id": review["run_id"], "input_digest": "0" * 64, "output_sha256": review["result_sha256"],
-            "summary": "x", "verdict": review["verdict"],
+            "agent_run_id": review["run_id"], "input_digest": node["last_input_digest"], "output_sha256": node["output_sha256"],
+            "summary": node["summary"], "verdict": node["verdict"],
         }
         results.append(row)
         verdicts.append(findings.review_row(row, leaf))
         provenance.append({k: v for k, v in review["provenance"].items() if k != "rotation_achieved"})
+    if attempts:
+        projected.update(dispatched_factual_tails_by_attempt=attempts, dispatched_host_checks_by_attempt=attempts,
+                         host_check_snapshots={canonical_sha256([]): []})
+    if "owner_clock" in projected:
+        projected["owner_history"].append({"change": "progress", "round": projected["round"], "original": {}})
+    projected["resource_meter"] = resource_summary(projected, directory)
+    _project_final_checkpoint(projected)
     budget = projection["config"]["budget"]
-    report = {
+    projected["acceptance_report"] = {
         **{key: projection[key] for key in ("run_id", "project", "workflow", "round", "manifest_digest")},
         "schema_version": 1, "goal": context["goal"], "max_rounds": budget["max_rounds"],
         "execution_elapsed_seconds": 0.0, "budget_wall_seconds": budget["wall_seconds"],
         "all_reviews_approved": True, "leaf_results": results, "review_verdicts": verdicts,
         "review_provenance": provenance, "review_ledger": history,
     }
-    projected = {**projection, "acceptance_report": report}
+    # Allow for JSON escaping in a full ASCII excerpt and the summary in both the node and report.
+    # New findings and arbitrary response text still require the actual save-time checks.
+    reserve = len(leaves) * (2 * MAX_RESPONSE_EXCERPT_CHARS + 2 * MAX_SUMMARY_CHARS)
     label = "Projected settled Autopilot run state"
-    check_document_tree(json.loads(_encode_run_state(projected, label)), label)
+    encoded = _encode_run_state(projected, label, reserve=reserve)
+    decoded = json.loads(encoded)
+    check_document_tree(decoded, label)
+    return decoded, len(encoded) + reserve
 
 
 def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOptions) -> dict[str, Any]:
@@ -360,7 +455,7 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
         projection["owner_history"] = _owner_receipts.extend(directory, projection, epoch)
         encoded = canonical_json_bytes(projection)
     if options.opening:
-        _check_settled_review_budget(projection)
+        _check_settled_review_budget(directory, projection)
     # The reader bounds the whole JSON tree, including separately budgeted owner receipts.
     check_document_tree(json.loads(encoded), "Autopilot run state")
     params = (run["status"], json.dumps(owner_epoch()), encoded.decode(), body["updated_at"], run["run_id"], run["project"])

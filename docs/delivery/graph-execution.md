@@ -6,28 +6,28 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Plan A round 4 remediation
 
-### Round 7 fixes and verification
+### Round 8 fixes and verification
 
-Before opening a follow-up, admission budgets for both copies of the prior rounds and adjudications, the candidate, inherited finding states and each reviewer's ledger, result, verdict and provenance entries. Each uncleared P0/P1 needs a disposition with at least one citation from its assigned reviewer. The projection includes the opening owner receipt when present. The byte and JSON tree checks run again at save time because new responses can add more data.
+Follow-up admission now budgets for one successful attempt per reviewer. The projection includes both history copies, mandatory dispositions, completed nodes, timeout sources and grants, per-attempt digests, resource totals and final acceptance. For owner receipts it allows for serial dispatch, including preparation, reservation, completion, window closure and final settlement. Each reviewer has a further 32,768 bytes for JSON escaping in the response excerpt and two copies of the summary. New findings and response text can still increase the size, so each save checks the bytes and JSON tree again.
 
-Four reviewers reported 200 open P1s each. With 25 citations per finding, the 800 mandatory dispositions add at least 6,400 values, taking the projection over 100,000. Admission launched no reviewers and saved no follow-up. With 23 citations per finding, all four reviewers returned 200 verified dispositions each. The completed run reopened with all 800 states verified. Two copies of 1,080,000 bytes of dismissed evidence exceed the 2,097,152-byte limit. The 960,000-byte control still passes.
+Four reviewers each reported 200 P1s with 23 citations per finding. After 800 verified dispositions, the SQLite document and projection both contained 99,806 values. Distributing another 97 one-character citations added 194 values across the two history copies. All four reviewers finished and `status` reopened exactly 100,000 values at `awaiting_acceptance`. One more citation required 100,002 values. Admission rejected that follow-up before launching a reviewer or inserting a row. The owner cases measured 2,599 values in serial and 2,530 with four concurrent reviewers against a projection of 2,599. All measured byte counts fit the projected budgets.
 
-Both history verification and observation reject an injected `leaf_depends_on=[]` on a stored independent reviewer. The operator adjudication API no longer accepts a provenance switch. Only carried history can supply provenance.
+The ledger projection preserves `dismissed`, `accepted-risk` and `superseded`, requires dispositions only for active blockers and omits `axis` on review records. When an attempt ID, output digest or input digest is missing, human status warns the operator, displays available excerpts and omits unverified finding IDs.
 
 The table records Linux source checks on this commit. A dash marks a filtered parallel run where pytest did not report deselections. Presets and both code maps matched. Ruff and extended complexity checks passed. Pyright reported zero errors and warnings. Both locales built in strict mode. The tests used local Git, substitute providers and test sandbox policies. Live providers, production isolation, installation, hosted CI and the next four-axis review remain unverified.
 
 | Pytest selection in command order | Passed | Skipped | Deselected |
 |---|---:|---:|---:|
-| Governance, presets, packets, metrics, experience and shared cases | 468 | 0 | 0 |
+| Governance, presets, packets, metrics, experience and shared cases | 469 | 0 | 0 |
 | RSI policy and memory | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| Handoff | 29 | 0 | 137 |
+| Handoff | 34 | 0 | 137 |
 | Storage and sandbox | 18 | 0 | 35 |
 | Checkpoint rollback with FastAPI and MCP | 28 | 0 | 0 |
 | System Python rollback without FastAPI (two HTTP cases) or MCP (one handoff) | 25 | 3 | 0 |
 | Quota and provenance | 60 | 0 | 0 |
 | Workspace trials, timeouts, artifacts and repository views | 22 | 0 | — |
-| Full Autopilot and handoff suites, including both filtered selections above | 497 | 0 | 0 |
+| Full Autopilot and handoff suites, including both filtered selections above | 502 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
@@ -77,9 +77,11 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** compared opening, ordinary and transactional saves. Only opening needs the projection. Blocker ownership, briefs, response validation, settlement and budgeting share `_required`. All 13 calls to `bind_frozen_review_requirements` across seven modules now reject the alternate dependency field. Only the handoff manifest writes it. No callers passed the removed option to `normalize_adjudications`.
+**Sibling Sweep** compared opening, ordinary and transactional saves. Only opening invokes the follow-up estimate. We compared native reservation and completion, both timeout sources, manual and automatic acceptance, owner and non-owner receipts, and ledger observations and projections. Human status has one fallback reader. Compact JSON already checks the excerpt type. No other caller needed a fix.
 
 ```bash
+git grep -nE 'minimum_followup_ledger|_check_settled_review_budget|_persist_run_state\(' -- src/ergora tests
+git grep -nE '_review_response\(|node\["(last_run_id|output_sha256|last_input_digest|response_excerpt)"\]' -- src/ergora/interfaces/
 git grep -nE 'leaf_depends_on|ancestors_map\(' -- src/ergora
 git grep -nE '"prior_review"|MAX_RUN_STATE_BYTES|_persist_run_state\(|_verify_recorded_decisions|verify_decision_(events|history)\(|rounds\[:-1\]' -- src/ergora/autopilot src/ergora/development/review
 ```

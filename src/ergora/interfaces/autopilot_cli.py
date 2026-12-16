@@ -443,21 +443,21 @@ def _display_clusters(rows: list[dict]) -> list[list[dict]]:
 
 @without_publication_recovery()
 def _review_response(run: dict, node: dict, state: State | None) -> str:
-    excerpt = node.get("response_excerpt")
-    if not isinstance(excerpt, str):
+    if not isinstance(excerpt := node.get("response_excerpt"), str):
         return ""
     truncated = excerpt.startswith("{") and "\n[Response excerpt. Original length " in excerpt
+    run_id, output_sha, input_digest = node.get("last_run_id", ""), node.get("output_sha256"), node.get("last_input_digest")
     if state is None or not (truncated or (run.get("acceptance_report") or {}).get("review_ledger")):
+        return excerpt
+    if not all(isinstance(value, str) and value for value in (run_id, output_sha, input_digest)):
         return excerpt
     from ergora.agents import run_inspection
 
     try:
-        observed = run_inspection.inspect_run(state, run["project"], node["last_run_id"])
+        observed = run_inspection.inspect_run(state, run["project"], run_id)
     except (OSError, ValueError):
         return excerpt
-    result = observed["result"]
-    if (result.get("available") and result["sha256"] == node["output_sha256"]
-            and observed["run"]["input_digest"] == node["last_input_digest"]):
+    if (result := observed["result"]).get("available") and result["sha256"] == output_sha and observed["run"]["input_digest"] == input_digest:
         return result["document"]["artifacts"]["response"]
     return excerpt
 

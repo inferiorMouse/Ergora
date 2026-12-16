@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-[计划 A 第四轮整改](delivery/graph-execution.md#计划-a-第四轮整改)核验裁决轮次和事件计划，确保审查状态查询只读，并限制持久化审查历史的规模。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。本地源码与双语文档检查通过，四轴复核待执行。
+[计划 A 第八轮修复](delivery/graph-execution.md#第八轮修复与验证)在启动复审前检查完整的结算记录。实测 100,000 个值可结算并重开，100,002 个值在调用前被拒绝。人工状态在绑定缺失时仍能显示摘录。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。十组本地测试已运行，Autopilot 与交接全量通过 502 项。四轴轮换复核待执行。
 
 第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
 
