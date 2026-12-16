@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `278` files (`98,237` lines)
+- **Tracked Python modules**: `279` files (`98,582` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -311,12 +311,14 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/definitions/workflows.py`** (2412 lines) — Static, bounded composition; no model calls, scheduler, or execution authorization.
   - Public: `bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L305), `preset_leaf_projections_for_root()` (L365), ... (+49 more)
 
-## `development` (11 files, 2,257 lines)
+## `development` (12 files, 2,582 lines)
 
 - **`src/ergora/development/__init__.py`** (0 lines)
 - **`src/ergora/development/dags.py`** (200 lines) — Review dependencies and input port projections for a frozen workflow graph.
   - Public: `require_root_task()` (L9), `class ReviewDAG` (L25)
 - **`src/ergora/development/review/__init__.py`** (0 lines)
+- **`src/ergora/development/review/compaction_index.py`** (325 lines) — Advisory, whole-head Python reachability and structural clones for a frozen review plan.
+  - Public: `build_compaction_index()` (L308)
 - **`src/ergora/development/review/findings.py`** (98 lines) — Interpret engineering review responses without losing dissent or usable siblings.
   - Public: `engineering()` (L15), `response_binding()` (L19), `valid_file()` (L23), `displayable()` (L35), `interpret()` (L45), `contract_fields()` (L79), ... (+2 more)
 - **`src/ergora/development/review/hotspot_tool.py`** (186 lines) — Run and read the bounded hotspot report against one original local review packet.
@@ -425,7 +427,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (14 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (19 files, 7,739 lines)
+## `interfaces` (19 files, 7,759 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
 - **`src/ergora/interfaces/autopilot_cli.py`** (1343 lines) — CLI subcommands for config-driven Autopilot runs, saved profiles, and Supervisor chat.
@@ -450,8 +452,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class HandoffEvidencePayload` (L21), `class RetrospectivePreparePayload` (L27), `class SkillRetrospectivePreparePayload` (L41), `class MemoryRetrospectivePreparePayload` (L47), `class WorkflowRetrospectivePreparePayload` (L52), `class RetrospectiveInputPayload` (L63), ... (+13 more)
 - **`src/ergora/interfaces/keybindings.py`** (217 lines) — Configurable keybindings for the Ergora inline TUI and Obsidian Web console.
   - Public: `keybindings_path()` (L117), `validate_overrides()` (L122), `load_keybindings()` (L161), `save_keybindings()` (L176), `reset_keybindings()` (L191), `keybindings_payload()` (L202), ... (+1 more)
-- **`src/ergora/interfaces/review_cli.py`** (165 lines) — Offline review preparation and reporting commands.
-  - Public: `register_review_parser()` (L59), `handle_review()` (L135)
+- **`src/ergora/interfaces/review_cli.py`** (185 lines) — Offline review preparation and reporting commands.
+  - Public: `register_review_parser()` (L59), `handle_review()` (L158)
 - **`src/ergora/interfaces/routing_http.py`** (70 lines) — HTTP routes for multi-agent role routing matrix, previews, and atomic switching.
   - Public: `class RoleBindingsPreviewPayload` (L16), `class RoleBindingsApplyPayload` (L24), `enriched_model_catalog()` (L30), `build_routing_router()` (L37)
 - **`src/ergora/interfaces/sessions_http.py`** (130 lines) — Agent runs, sessions, composition inputs, and kernel HTTP routes.

@@ -70,6 +70,10 @@ def register_review_parser(commands) -> None:
     importer.add_argument("--review-scope", choices=("static-only", "verified-ci"), default="static-only")
     preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
     planning = operations.add_parser("plan", help="Partition a local Git diff into proposed review slices")
+    indexing = operations.add_parser("compaction-index", help="Index Python callers, clones and wrappers across review slices")
+    indexing.add_argument("--repo", type=Path, required=True)
+    indexing.add_argument("--out", type=Path, help="New directory for the index, review plan and exact slices")
+    indexing.add_argument("--json", action="store_true", help="Print the complete index as JSON")
     collecting = operations.add_parser("collect", help="Read one pull or merge request and its local objects using provider GET only")
     for operation in (preparing, collecting, planning):
         operation.add_argument("repository", type=Path)
@@ -77,9 +81,10 @@ def register_review_parser(commands) -> None:
         operation.add_argument("--directory", *aliases, type=Path, required=True, help="New directory, never overwritten")
     for operation in (preparing, planning):
         operation.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
+        operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
+    for operation in (preparing, planning, indexing):
         operation.add_argument("--base", required=True, help="Target commit ID or unique abbreviation")
         operation.add_argument("--head", required=True, help="Candidate commit ID or unique abbreviation")
-        operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
     for operation in (preparing, collecting):
         operation.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
         operation.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
@@ -87,8 +92,9 @@ def register_review_parser(commands) -> None:
         operation.add_argument("--max-source-bytes", type=int, default=packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES, help="Full Git material limit (default 5000000, up to 10000000); no truncation")
     collecting.add_argument("--binding", type=Path, required=True, help="GitHub/GitLab binding JSON; credentials only through token_env")
     collecting.add_argument("--number", required=True, help="Pull request number or project merge request iid")
-    for key, default in partitions.DEFAULT_LIMITS.items():
-        planning.add_argument("--" + key.replace("_", "-"), type=int, default=default)
+    for operation in (planning, indexing):
+        for key, default in partitions.DEFAULT_LIMITS.items():
+            operation.add_argument("--" + key.replace("_", "-"), type=int, default=default)
     planning.add_argument("--emit-slices", action="store_true")
     source_read = operations.add_parser("read-source", help="Read and verify a complete saved review source offline")
     source_read.add_argument("directory", type=Path)
@@ -132,19 +138,33 @@ def _handle_review_request(args) -> dict | str:
     return output
 
 
+def _review_plan(args) -> dict | str:
+    from ergora.development.review import partitions
+    from ergora.development.review.compaction_index import build_compaction_index
+
+    limits = {key: getattr(args, key) for key in partitions.DEFAULT_LIMITS}
+    if args.operation == "plan":
+        selection = partitions.ReviewRange(args.repository_id, args.base, args.head, args.comparison)
+        return partitions.plan(args.repository, selection, destination=args.directory,
+                               emit_slices=args.emit_slices, **limits)
+    index = build_compaction_index(args.repo, args.base, args.head, out_dir=args.out, limits=limits)
+    if args.json:
+        return index
+    return (f"{index['slice_count']} slices, {index['stats']['python_files']} Python files, "
+            f"{len(index['dead_candidates'])} dead candidates, {len(index['clone_clusters'])} clone clusters, "
+            f"{len(index['shallow_wrappers'])} shallow wrappers\n")
+
+
 def handle_review(args) -> dict | str:
-    from ergora.development.review import packets, partitions, sources
+    from ergora.development.review import packets, sources
 
     if args.operation == "import-preflight":
         from ergora.development.review import preflight
 
         return preflight.import_preflight(args.packet, args.output, sarif=args.sarif, checks=args.checks,
                                           selection=(args.subject, args.review_scope))
-    if args.operation == "plan":
-        selection = partitions.ReviewRange(args.repository_id, args.base, args.head, args.comparison)
-        limits = {key: getattr(args, key) for key in partitions.DEFAULT_LIMITS}
-        return partitions.plan(args.repository, selection, destination=args.directory,
-                               emit_slices=args.emit_slices, **limits)
+    if args.operation in ("plan", "compaction-index"):
+        return _review_plan(args)
     if args.operation == "hotspots":
         from ergora.development.review.hotspot_tool import render
 

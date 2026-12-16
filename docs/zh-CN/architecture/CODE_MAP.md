@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`278` 个文件（`98,237` 行）
+- **追踪 Python 模块**：`279` 个文件（`98,582` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -311,12 +311,14 @@
 - **`src/ergora/definitions/workflows.py`**（2412 行）
   - 公开符号：`bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L305), `preset_leaf_projections_for_root()` (L365)，…（另 49 项）
 
-## `development`（11 个文件，2,257 行）
+## `development`（12 个文件，2,582 行）
 
 - **`src/ergora/development/__init__.py`**（0 行）
 - **`src/ergora/development/dags.py`**（200 行）
   - 公开符号：`require_root_task()` (L9), `class ReviewDAG` (L25)
 - **`src/ergora/development/review/__init__.py`**（0 行）
+- **`src/ergora/development/review/compaction_index.py`**（325 行）
+  - 公开符号：`build_compaction_index()` (L308)
 - **`src/ergora/development/review/findings.py`**（98 行）
   - 公开符号：`engineering()` (L15), `response_binding()` (L19), `valid_file()` (L23), `displayable()` (L35), `interpret()` (L45), `contract_fields()` (L79)，…（另 2 项）
 - **`src/ergora/development/review/hotspot_tool.py`**（186 行）
@@ -425,7 +427,7 @@
 - **`src/ergora/improvement/skill_adoption.py`**（14 行）
   - 公开符号：`adopt()` (L8)
 
-## `interfaces`（19 个文件，7,739 行）
+## `interfaces`（19 个文件，7,759 行）
 
 - **`src/ergora/interfaces/__init__.py`**（0 行）
 - **`src/ergora/interfaces/autopilot_cli.py`**（1343 行）
@@ -450,8 +452,8 @@
   - 公开符号：`class HandoffEvidencePayload` (L21), `class RetrospectivePreparePayload` (L27), `class SkillRetrospectivePreparePayload` (L41), `class MemoryRetrospectivePreparePayload` (L47), `class WorkflowRetrospectivePreparePayload` (L52), `class RetrospectiveInputPayload` (L63)，…（另 13 项）
 - **`src/ergora/interfaces/keybindings.py`**（217 行）
   - 公开符号：`keybindings_path()` (L117), `validate_overrides()` (L122), `load_keybindings()` (L161), `save_keybindings()` (L176), `reset_keybindings()` (L191), `keybindings_payload()` (L202)，…（另 1 项）
-- **`src/ergora/interfaces/review_cli.py`**（165 行）
-  - 公开符号：`register_review_parser()` (L59), `handle_review()` (L135)
+- **`src/ergora/interfaces/review_cli.py`**（185 行）
+  - 公开符号：`register_review_parser()` (L59), `handle_review()` (L158)
 - **`src/ergora/interfaces/routing_http.py`**（70 行）
   - 公开符号：`class RoleBindingsPreviewPayload` (L16), `class RoleBindingsApplyPayload` (L24), `enriched_model_catalog()` (L30), `build_routing_router()` (L37)
 - **`src/ergora/interfaces/sessions_http.py`**（130 行）
