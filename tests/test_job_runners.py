@@ -18,7 +18,7 @@ from fixtures import autopilot_support as persistence
 from fixtures.gpu_support import _setup, fake_pool
 
 from ergora.runtime import process_identity
-from ergora.runtime.jobs import JobHandle, JobRunner, JobSpec, get_job_runner
+from ergora.runtime.jobs import JobHandle, JobRunner, JobSpec, get_job_runner, local_worker
 from ergora.runtime.jobs.k8s import KubernetesJobRunner, render_manifest
 from ergora.runtime.jobs.local import GpuLease, LocalJobRunner
 
@@ -652,7 +652,6 @@ def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatc
     from types import SimpleNamespace
 
     from ergora.runtime import isolation
-    from ergora.runtime.jobs import local_worker
 
     spec = JobSpec("run", "job", (sys.executable, "-c", "pass"), 10, kind="blackbox_node/v1",
                    executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
@@ -667,14 +666,15 @@ def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatc
         calls.clear()
         folder = tmp_path / str(mode)
         folder.mkdir()
-        args = replace(spec, isolation=mode, trusted_host_command=mode == "isolated_env"), folder, tmp_path, (), time.monotonic() + 10, None
+        selected = replace(spec, isolation=mode, trusted_host_command=mode == "isolated_env")
+        launch = local_worker.BlackboxCommandSpec(folder, tmp_path, (), time.monotonic() + 10)
         if mode == "isolated_env":
-            local_worker.blackbox_command(*args)
+            local_worker.blackbox_command(selected, launch)
             controls = json.loads((folder / "isolation.json").read_bytes())
             assert controls["effective_isolation"] == mode and controls["confinement_enforced"] is False
         else:
             with pytest.raises(ValueError, match="confinement"):
-                local_worker.blackbox_command(*args)
+                local_worker.blackbox_command(selected, launch)
             assert not (folder / "isolation.json").exists()
         assert len(calls) == int(mode in (None, "auto_bwrap_or_fallback"))
 
@@ -684,7 +684,6 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     from types import SimpleNamespace
 
     from ergora.runtime import isolation
-    from ergora.runtime.jobs import local_worker
 
     digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
     spec = JobSpec("run", "job", (sys.executable, "-I", "-c", "pass"), 10, kind="blackbox_node/v1",
@@ -703,7 +702,8 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     monkeypatch.setattr(isolation, "_profile_runs", fake_probe)
     folder = tmp_path / "fallback"
     folder.mkdir()
-    command, _, _ = local_worker.blackbox_command(spec, folder, tmp_path, (), time.monotonic() + 10, None)
+    launch = local_worker.BlackboxCommandSpec(folder, tmp_path, (), time.monotonic() + 10)
+    command, _, _ = local_worker.blackbox_command(spec, launch)
     controls = json.loads((folder / "isolation.json").read_bytes())
     assert controls["effective_isolation"] == "landlock" and controls["confinement_enforced"] is True
     assert len(probes) == 2 and probes[0][0] == "/usr/bin/bwrap" and probes[1][0] == sys.executable

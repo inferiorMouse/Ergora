@@ -9,7 +9,7 @@ import ergora.issues.backends as issue_backends
 import ergora.issues.snapshots as issue_snapshots
 from ergora.configuration import validation as contracts
 from ergora.issues import identity as issue_sources
-from ergora.issues.candidates import exported_source_candidate
+from ergora.issues.candidates import ExportCandidate, exported_source_candidate
 from ergora.storage.assets import canonical_sha256 as identity
 from ergora.storage.state import State, now
 
@@ -273,7 +273,7 @@ def _prepare(state: State, project_id: str, task_id: str, expected_revision: int
     _revision(project, expected_revision)
     configuration = projects.effective_configuration(project)
     binding = configuration['layers']['tracker']['binding']
-    saved, task = exported_source_candidate(state, project, binding, task_id, run_id, candidate_sha)
+    saved, task = exported_source_candidate(state, project, binding, ExportCandidate(task_id, run_id, candidate_sha))
     intent = {'schema_version': 1, 'kind': action.kind, 'template_version': 1,
         'project': project_id, 'project_revision': expected_revision, 'configuration_sha256': configuration['sha256'],
         'tracker_binding': binding,
@@ -356,7 +356,7 @@ def send(state: State, project_id: str, digest: str, expected_revision: int, *, 
     binding = projects.effective_configuration(project)['layers']['tracker']['binding']
     if binding != intent['tracker_binding']:
         raise ValueError('Prepared issue writeback tracker binding changed; it cannot be retargeted')
-    saved, task = exported_source_candidate(state, project, binding, intent['task']['id'], intent['task']['run_id'], intent['task']['candidate_sha'])
+    saved, task = exported_source_candidate(state, project, binding, ExportCandidate(intent['task']['id'], intent['task']['run_id'], intent['task']['candidate_sha']))
     if task != intent['task'] or _source(saved) != intent['source']:
         raise ValueError('Original task source or candidate export differs from the prepared writeback')
     backend = issue_backends.for_binding(intent['tracker_binding'])

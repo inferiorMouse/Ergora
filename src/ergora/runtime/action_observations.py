@@ -52,7 +52,8 @@ def observe(action: FixedCheckStatus, project: dict, home: Path, **controls: Unp
     reader retains its existing admission, clock and cleanup, and no operation
     renews execution authority.
     """
-    if not controls.keys() <= ObservationControls.__optional_keys__:
+    allowed = ObservationControls.__required_keys__ | ObservationControls.__optional_keys__
+    if not ObservationControls.__required_keys__ <= controls.keys() <= allowed:
         raise TypeError("Unknown original action observation control")
     reader = _OBSERVERS.get(type(action))
     if reader is None:

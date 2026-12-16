@@ -175,10 +175,9 @@ def _launcher_probe(isolation: str | None, digest: str, host_python: bool) -> tu
 
 def blackbox_command(
     spec: JobSpec,
-    *launch_args: *tuple[Path, Path, tuple[str, ...], float, Callable[[], bool] | None],
+    launch: BlackboxCommandSpec,
 ) -> tuple[tuple[str, ...], Path, dict]:
     """Prepare the same private payload and filesystem profile for CPU and leased launches."""
-    launch = BlackboxCommandSpec(*launch_args)
     launch.check()
     output = launch.root / "declared-outputs"
     output.mkdir(mode=0o700)

@@ -57,7 +57,8 @@ class _MaterialOptions(TypedDict, total=False):
 def collect(binding: dict, number: str, repository: Path, *, requirements: Path, destination: Path,
             **material: Unpack[_MaterialOptions]) -> dict:
     """Collect two native GET observations and local objects, never remote diffs or execution."""
-    if material.keys() - _MaterialOptions.__annotations__.keys():
+    allowed = _MaterialOptions.__required_keys__ | _MaterialOptions.__optional_keys__
+    if not _MaterialOptions.__required_keys__ <= material.keys() <= allowed:
         raise TypeError("Unsupported review material options")
     backend = issue_backends.for_binding(binding)
     native_repository = backend.repository()

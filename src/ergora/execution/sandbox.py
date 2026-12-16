@@ -93,7 +93,8 @@ class Sandbox:
         **options: Unpack[_ProcessOptions],
     ) -> dict:
         """Construct the original complete frame for capacity admission and execution."""
-        if options.keys() - _ProcessOptions.__annotations__.keys():
+        allowed = _ProcessOptions.__required_keys__ | _ProcessOptions.__optional_keys__
+        if not _ProcessOptions.__required_keys__ <= options.keys() <= allowed:
             raise TypeError('Unsupported process options')
         fence = options.get('fence')
         timeout = options.get('timeout', 1800)

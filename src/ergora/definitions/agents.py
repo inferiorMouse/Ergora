@@ -73,7 +73,8 @@ class _FileWindow(TypedDict, total=False):
 
 def revise(state: State, identity: str, version: str, base_digest: str, definition: dict,
            **options: Unpack[_RevisionOptions]) -> dict:
-    if options.keys() - _RevisionOptions.__annotations__.keys():
+    allowed = _RevisionOptions.__required_keys__ | _RevisionOptions.__optional_keys__
+    if not _RevisionOptions.__required_keys__ <= options.keys() <= allowed:
         raise TypeError("Unsupported agent revision options")
     return library(state.root).revise(identity, version, base_digest, definition, **options)
 

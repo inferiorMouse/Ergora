@@ -11,15 +11,16 @@ from ergora.runtime._cluster_contract import (
     ClusterAllocator,
     CommandRunner,
     JobReleaseObservation,
+    ObservationTarget,
     QuotaSnapshot,
     ReleaseVerdict,
-    _default_run_command,
-    _run_safely,
-    _sha256_bytes,
-    _unknown_observation,
-    _utc_now,
-    _validate_identifier,
-    _validate_timeout,
+    default_run_command,
+    run_safely,
+    sha256_bytes,
+    unknown_observation,
+    utc_now,
+    validate_identifier,
+    validate_timeout,
 )
 
 _K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
@@ -129,9 +130,9 @@ class KubernetesAllocator(ClusterAllocator):
         self,
         *,
         context: str | None = None,
-        runner: CommandRunner = _default_run_command,
+        runner: CommandRunner = default_run_command,
     ) -> None:
-        self._context = _validate_identifier(context, _K8S_CONTEXT_RE, "kubectl context") if context else None
+        self._context = validate_identifier(context, _K8S_CONTEXT_RE, "kubectl context") if context else None
         self._runner = runner
 
     def _base_argv(self, namespace: str) -> list[str]:
@@ -154,39 +155,27 @@ class KubernetesAllocator(ClusterAllocator):
         self,
         argv: list[str],
         limit: float,
-        target: tuple[str, str, str | None],
+        target: ObservationTarget,
         unavailable_state: str,
-    ) -> tuple[dict[str, Any] | None, bytes, JobReleaseObservation | None]:
-        proc, err = _run_safely(self._runner, argv, limit)
+    ) -> tuple[dict[str, Any], bytes] | JobReleaseObservation:
+        proc, err = run_safely(self._runner, argv, limit)
         if err is not None or proc is None:
-            return None, b"", _unknown_observation(target, unavailable_state, err or "kubectl unavailable")
+            return unknown_observation(target, unavailable_state, err or "kubectl unavailable")
         if proc.returncode != 0:
-            return (
-                None,
+            return unknown_observation(
+                target,
+                unavailable_state,
+                f"kubectl failed with exit code {proc.returncode}",
                 proc.stderr or proc.stdout,
-                _unknown_observation(
-                    target,
-                    unavailable_state,
-                    f"kubectl failed with exit code {proc.returncode}",
-                    proc.stderr or proc.stdout,
-                    {"returncode": proc.returncode},
-                ),
+                {"returncode": proc.returncode},
             )
         try:
             doc = json.loads(proc.stdout.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            return (
-                None,
-                proc.stdout,
-                _unknown_observation(target, "MALFORMED", f"Malformed JSON from kubectl: {error}", proc.stdout),
-            )
+            return unknown_observation(target, "MALFORMED", f"Malformed JSON from kubectl: {error}", proc.stdout)
         if not isinstance(doc, dict):
-            return (
-                None,
-                proc.stdout,
-                _unknown_observation(target, "MALFORMED", "kubectl output must be a JSON object", proc.stdout),
-            )
-        return doc, proc.stdout, None
+            return unknown_observation(target, "MALFORMED", "kubectl output must be a JSON object", proc.stdout)
+        return doc, proc.stdout
 
     def observe_job_release(
         self,
@@ -195,28 +184,30 @@ class KubernetesAllocator(ClusterAllocator):
         scope: str | None = None,
         timeout: float = 30.0,
     ) -> JobReleaseObservation:
-        valid_job = _validate_identifier(job_id, _K8S_NAME_RE, "Kubernetes Job name")
-        namespace = _validate_identifier(scope or "default", _K8S_NAME_RE, "Kubernetes namespace")
-        limit = _validate_timeout(timeout)
-        target = (self.name, valid_job, namespace)
+        valid_job = validate_identifier(job_id, _K8S_NAME_RE, "Kubernetes Job name")
+        namespace = validate_identifier(scope or "default", _K8S_NAME_RE, "Kubernetes namespace")
+        limit = validate_timeout(timeout)
+        target = ObservationTarget(self.name, valid_job, namespace)
 
-        job_doc, job_raw, job_failure = self._fetch_k8s_object(
+        job = self._fetch_k8s_object(
             [*self._base_argv(namespace), "get", "job", valid_job, "-o", "json"],
             limit,
             target,
             "UNAVAILABLE",
         )
-        if job_failure is not None or job_doc is None:
-            return job_failure or _unknown_observation(target, "UNAVAILABLE", "kubectl job fetch failed")
+        if isinstance(job, JobReleaseObservation):
+            return job
+        job_doc, job_raw = job
 
-        pods_doc, pods_raw, pods_failure = self._fetch_k8s_object(
+        pods = self._fetch_k8s_object(
             [*self._base_argv(namespace), "get", "pods", "-l", f"job-name={valid_job}", "-o", "json"],
             limit,
             target,
             "PODS_UNAVAILABLE",
         )
-        if pods_failure is not None or pods_doc is None:
-            return pods_failure or _unknown_observation(target, "PODS_UNAVAILABLE", "kubectl pods fetch failed")
+        if isinstance(pods, JobReleaseObservation):
+            return pods
+        pods_doc, pods_raw = pods
 
         job_state, verdict, reason, details = _classify_k8s_release(job_doc, pods_doc)
         return JobReleaseObservation(
@@ -226,8 +217,8 @@ class KubernetesAllocator(ClusterAllocator):
             job_state=job_state,
             release_verdict=verdict,
             safe_to_reuse_conflicting_allocation=verdict in ("released", "not_allocated"),
-            observed_at=_utc_now(),
-            raw_sha256=_sha256_bytes(job_raw + b"\n" + pods_raw),
+            observed_at=utc_now(),
+            raw_sha256=sha256_bytes(job_raw + b"\n" + pods_raw),
             reason=reason,
             details=details,
         )
@@ -238,9 +229,9 @@ class KubernetesAllocator(ClusterAllocator):
         scope: str | None = None,
         timeout: float = 30.0,
     ) -> QuotaSnapshot:
-        namespace = _validate_identifier(scope or "default", _K8S_NAME_RE, "Kubernetes namespace")
-        limit = _validate_timeout(timeout)
-        proc, err = _run_safely(
+        namespace = validate_identifier(scope or "default", _K8S_NAME_RE, "Kubernetes namespace")
+        limit = validate_timeout(timeout)
+        proc, err = run_safely(
             self._runner, [*self._base_argv(namespace), "get", "resourcequota", "-o", "json"], limit
         )
         if err is not None or proc is None:
@@ -265,8 +256,8 @@ class KubernetesAllocator(ClusterAllocator):
         return QuotaSnapshot(
             allocator=self.name,
             scope=namespace,
-            observed_at=_utc_now(),
-            raw_sha256=_sha256_bytes(proc.stdout),
+            observed_at=utc_now(),
+            raw_sha256=sha256_bytes(proc.stdout),
             resources={"resource_quotas": quotas},
             note="Namespace-level ResourceQuota from kubectl; does not attest lease-specific release.",
         )
