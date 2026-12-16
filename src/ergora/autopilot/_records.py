@@ -75,6 +75,13 @@ def projection(state: State, run_id: str) -> dict:
     return decode(row)
 
 
+def run_round(run: dict) -> int:
+    number = run.get("round")
+    if type(number) is not int or number < 1:
+        raise ValueError("Invalid autopilot run round")
+    return number
+
+
 def decode(row: sqlite3.Row) -> dict:
     run_id = row["run_id"]
     try:
@@ -85,6 +92,7 @@ def decode(row: sqlite3.Row) -> dict:
             or record.get("run_id") != run_id or record.get("project") != row["project"]
             or record.get("status") != row["status"] or row["fencing_epoch"] < 1):
         raise ValueError(f"Corrupted Autopilot run state: {run_id}")
+    run_round(record)
     record["fencing_epoch"] = row["fencing_epoch"]
     return record
 

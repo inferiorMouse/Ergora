@@ -236,13 +236,33 @@ def verify_report_reviewer_verdicts(
     return expected_reviews, expected_all_approved
 
 
+def review_report(run: dict) -> dict:
+    report = run.get("acceptance_report")
+    if not isinstance(report, dict) or not report.get("review_ledger"):
+        raise ValueError("Prior review lacks a complete original ledger")
+    if type(report.get("round")) is not int or report["round"] != _records.run_round(run):
+        raise ValueError("Review report does not match final approval round")
+    return report
+
+
 def _final_approvals(run: dict) -> list[dict]:
-    run_round, decisions = run.get("round"), run.get("decision_history")
-    if type(run_round) is not int or run_round < 1 or not isinstance(decisions, list):
-        return []
-    return [item for item in decisions if isinstance(item, dict) and item.get("action") == "approve"
-            and item.get("node") == profiles.FINAL_ACCEPT_GATE and item.get("phase") == "after"
-            and type(item.get("round")) is int and item["round"] == run_round]
+    number = _records.run_round(run)
+    decisions = run.get("decision_history")
+    if not isinstance(decisions, list):
+        raise ValueError("Missing or invalid committed decision history")
+    approvals = []
+    for item in decisions:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid committed decision")
+        final = (item.get("action") == "approve" and item.get("node") == profiles.FINAL_ACCEPT_GATE
+                 and item.get("phase") == "after")
+        if final:
+            if type(item.get("round")) is not int or item["round"] != number:
+                raise ValueError("Invalid final approval round")
+            approvals.append(item)
+        elif item.get("finding_adjudications"):
+            raise ValueError("Finding adjudications require final approval")
+    return approvals
 
 
 def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = False) -> bool:
@@ -272,9 +292,9 @@ def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> l
         if prior["status"] != "completed" or not entry.get("decision_id") or not entry.get("recorded_at"):
             raise ValueError("Missing completed approval for finding adjudications")
         approval_for_run(prior, directory.name)
-        if [plan.get("event") for plan in entry.get("planned_events", ())] != ["run_completed", "decision_recorded"]:
+        names = _provenance.verify_decision_events(directory, prior, entry)
+        if names != ["run_completed", "decision_recorded"]:
             raise ValueError("Missing final approval audit events")
-        _provenance.verify_decision_events(directory, prior, entry)
         if not (items := entry.get("finding_adjudications")):
             continue
         validated = ledger.validate_adjudications(rounds, combined, items)

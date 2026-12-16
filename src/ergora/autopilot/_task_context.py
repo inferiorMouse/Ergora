@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
-from ergora.autopilot import _agent_receipts, _grants, _projections, _routing, _views, benchmark
+from ergora.autopilot import _agent_receipts, _grants, _projections, _records, _routing, _views, benchmark
 from ergora.autopilot._rounds import trial_slots
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import seal as ws_seal
@@ -66,12 +66,15 @@ def _render_source_excerpt_lines(excerpts: list[dict[str, Any]]) -> list[str]:
 
 
 def _round_snapshot(run: dict[str, Any], dispatch_round: int | None) -> dict[str, Any]:
-    if dispatch_round is None or dispatch_round == run.get("round"):
+    if dispatch_round is None:
+        return run
+    if type(dispatch_round) is not int or dispatch_round < 1:
+        raise ValueError("Invalid dispatch round")
+    if dispatch_round == _records.run_round(run):
         return run
     for snapshot in run.get("round_history") or ():
-        if isinstance(snapshot, dict) and snapshot.get("round") == dispatch_round and isinstance(
-            snapshot.get("node_states"), dict
-        ):
+        if (isinstance(snapshot, dict) and type(snapshot.get("round")) is int
+                and snapshot["round"] == dispatch_round and isinstance(snapshot.get("node_states"), dict)):
             return snapshot
     raise ValueError(f"Missing round_history snapshot for historical round {dispatch_round}")
 

@@ -4,6 +4,78 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Plan A round 4 remediation
+
+A follow-up verifies a positive integer run round against the acceptance report and final approval. Invalid plans fail before replay. Human status warns about unverified findings, omits their IDs and leaves linked evidence untouched. The journal test independently hashes the entire adjudication list and changes each of the target, disposition and reason separately.
+
+Each reviewer response allows up to 512 evidence items, 256 findings, 256 dispositions, 128 limitations and 128 references per finding or disposition. Before SQLite commit, the writer checks the complete compacted document, including owner history, against the reader's limits of 64 levels and 100,000 values. Rejection preserves the previous state, fencing epoch and journal.
+
+A dash marks a filtered parallel run where pytest did not report deselections. Linux source checks on this commit used the project test environment and the documentation environment's `mkdocs`. Presets and both code maps matched. Ruff and extended complexity checks passed. Pyright reported zero errors and warnings. Both locales built in strict mode. The tests used local Git, substitute providers and test sandbox policies. Live providers, production isolation, installation, hosted CI and the next four-axis review remain unverified.
+
+| Pytest selection in command order | Passed | Skipped | Deselected |
+|---|---:|---:|---:|
+| Governance, presets, packets, metrics, experience and shared cases | 463 | 0 | 0 |
+| RSI policy and memory | 367 | 0 | 0 |
+| Autopilot | 90 | 0 | — |
+| Handoff | 20 | 0 | 137 |
+| Storage and sandbox | 18 | 0 | 35 |
+| Checkpoint rollback with FastAPI and MCP | 28 | 0 | 0 |
+| System Python rollback without FastAPI (two HTTP cases) or MCP (one handoff) | 25 | 3 | 0 |
+| Quota and provenance | 60 | 0 | 0 |
+| Workspace trials, timeouts, artifacts and repository views | 22 | 0 | — |
+
+```bash
+PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
+python3 scripts/dev/gen_code_map.py --check
+ruff check src/ tests/
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,interfaces/autopilot_cli}.py
+pyright src/ergora
+PYTHONPATH=src python3 - <<'PY'
+import json
+from pathlib import Path
+from runpy import run_path
+sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
+caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
+names = "engine observer_input _agent_receipts _completion _provenance _records _store _task_context"
+paths = [f"autopilot/{name}.py" for name in names.split()]
+for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py"]:
+    size = sloc((Path("src/ergora") / path).read_text())
+    print(path, size, caps.get(path, 600))
+    assert size <= caps.get(path, 600)
+    if path == "autopilot/engine.py":
+        assert size == 1684
+assert Path("docs/PLAN.md").stat().st_size <= 16000
+PY
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_rsi_policy.py tests/test_memory.py
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_autopilot.py -k 'adjudicat or review or distill or decision or automatic_swap or compaction_advisory or fenced_run_writes'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_handoff.py -k 'engineering_review_ledger or adjudicat or rotat or swap or non_owner or decision_replay or owner_decision_journal or committed_revision'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_storage_reliability.py -k 'acceptance or sandbox or landlock'
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src /usr/bin/python3 -m pytest -q -rs -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.py
+PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_stage2_workspace_loop.py -k 'trial_review or invalid_trial or timeout or artifact or repo_view'
+python3 - <<'PY'
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+with TemporaryDirectory(dir=".pytest_cache") as site:
+    subprocess.run(["mkdocs", "build", "--strict", "--site-dir", site], check=True)
+    for page in ("index.html", "zh-CN/index.html"):
+        assert (Path(site) / page).is_file()
+assert not Path(site).exists()
+PY
+```
+
+**Sibling Sweep** compared run decoding, dispatch receipts and current and archived task snapshots. Both receipt and snapshot comparisons now reject boolean rounds. Review history, fallback response inspection and benchmark status disable publication recovery, matching observer, incident and handoff reads. Completion, fallback and replay validate event plans before accessing entries. The observer also checks required events. Live state now enforces the same tree bound as round archives. The digest assertion reads the committed event directly.
+
+```bash
+git grep -nE 'without_publication_recovery\(|verified_review_history\(|def inspect_run\(|check_document_tree\(|MAX_RUN_STATE_BYTES' -- src/ergora
+git grep -nE 'planned_events|type\(.*round.*\) is (not )?int|run_round\(|_final_approvals\(|finding_adjudications_sha256' -- src/ergora/autopilot tests/test_autopilot_handoff.py
+```
+
+Sections below retain the results of their original revisions. Round 3 covers `02f0163d`. The pre-R2 hardening record covers `3f8be17f`.
+
 ## Plan A round 3 remediation
 
 Every engineering review binds prior reviews and adjudications at admission, defaulting to two empty lists. Dispatch, settlement and follow-up reject missing or mismatched digests. When verification fails, human status warns the operator and shows readable findings from the original response without IDs.
@@ -45,8 +117,6 @@ PY
 git grep -nE 'context_sha256|review_carry_sha256|read_admitted_leaf_bindings|bind_frozen_review_requirements|verified_review_history|interpret_leaf\(' -- src/ergora/{autopilot,interfaces}
 git grep -nE 'planned_events|publish_decision_events|_commit_pending_decision|decision_events\(|decision_recorded|change_metrics|diff_paths|commits_since_baseline|producer_acceptance_passed|preflight_compaction_advisory|status_advisory\(' -- src/ergora/autopilot
 ```
-
-Sections below retain the results of their original revisions. The pre-R2 hardening record covers `3f8be17f`.
 
 ## Plan A pre-R2 hardening
 

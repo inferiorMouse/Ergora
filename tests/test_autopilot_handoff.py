@@ -25,6 +25,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import invocation
 from ergora.autopilot import (
     _admission,
+    _completion,
     _dispatch,
     _events,
     _evidence,
@@ -3166,7 +3167,12 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
     assert observation["run"] == run_id
     assert observer_input.read_incident_projection(state, run_id)["completeness"] == "verified"
     entry = accepted["decision_history"][-1]
-    assert entry["finding_adjudications"] == [{**item, "actor": "operator"}]
+    adjudications = [{**item, "actor": "operator"}]
+    assert entry["finding_adjudications"] == adjudications
+    recorded, = (event for event in persistence.events(_store.run_dir(state, run_id))
+                 if event["event"] == "decision_recorded" and event["decision_id"] == decision)
+    raw = json.dumps(adjudications, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert recorded["details"]["finding_adjudications_sha256"] == hashlib.sha256(raw).hexdigest()
     path = tmp_path / "decisions.json"
     path.write_text(json.dumps([{**item, "reason": " Caller checks sign "}]))
     assert cli.main([*command, "--adjudicate-file", str(path)]) == 0
@@ -3184,13 +3190,99 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
     third = start(3, second["run_id"], "verified", advance=False)
     assert third["initial_context"]["prior_adjudications"] == carried
     assert engine.inspect_run(state, run_id)["acceptance_report"]["review_ledger"] == original
-    changed = copy.deepcopy(entry)
-    changed["finding_adjudications"][0]["reason"] = "Changed"
+    mutations = [{"reason": "Changed"}, {"finding_id": real}, {"disposition": "accepted-risk"}]
+    changes = [[{**entry, "finding_adjudications": [{**adjudications[0], **change}]}] for change in mutations]
     stripped = {key: value for key, value in entry.items() if key != "finding_adjudications"}
-    for index, history in enumerate(([changed], [stripped], [{**entry, "finding_adjudications": []}], []), 4):
+    for index, history in enumerate((*changes, [stripped], [{**entry, "finding_adjudications": []}], []), 4):
         mutate_run(state, run_id, lambda doc, rows=history: doc.update(decision_history=rows))
         with pytest.raises(ValueError, match="contradicts the event log"):
             start(index, run_id, "verified", advance=False)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.parametrize("number", [True, 1.0, 2])
+def test_engineering_review_ledger_rejects_changed_run_round(review_ledger_candidates, number):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open", dispute=True)
+    run_id = first["run_id"]
+    fid = next(iter(first["acceptance_report"]["review_ledger"]["states"]))
+    item = {"finding_id": fid, "disposition": "dismissed", "reason": "Checked sign", "evidence_ref": "caller.py:1"}
+    accepted = engine.decide_run(state, run_id, "approve", engine.DecisionOptions(finding_adjudications=[item]))
+    rounds, carried = engine.verified_review_history(state, accepted)
+    assert carried[0]["finding_id"] == fid
+    changed = mutate_run(state, run_id, lambda doc: doc.update(round=number))
+    error = "Invalid autopilot run round" if type(number) is not int else "final approval round"
+    with pytest.raises(ValueError, match=error):
+        _completion.carried_adjudications(_store.run_dir(state, run_id), changed, rounds)
+    with pytest.raises(ValueError, match=error):
+        start(2, run_id, "verified", advance=False)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_rejects_malformed_plans(review_ledger_candidates, capsys):
+    state, _, _, start = review_ledger_candidates
+    run_id = start(1, None, "open")["run_id"]
+    accepted = engine.decide_run(state, run_id, "approve")
+    decision = accepted["decision_history"][-1]["decision_id"]
+    for plan in ([None], {"event": "decision_recorded"}, [{}], [{"event": 1}]):
+        mutate_run(state, run_id, lambda doc, value=plan: doc["decision_history"][-1].update(planned_events=value))
+        capsys.readouterr()
+        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id, "--format", "human"]) == 0
+        summary = capsys.readouterr().out
+        assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
+        assert "Reject empty batch" in summary
+        with pytest.raises(ValueError, match="Invalid decision planned_events"):
+            engine.decide_run(state, run_id, "approve", engine.DecisionOptions(expected_decision_id=decision))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")
+def test_engineering_review_ledger_status_preserves_linked_scope(
+    review_ledger_candidates, source_task_mcp, capsys, tmp_path, monkeypatch,
+):
+    pytest.importorskip("mcp")
+    state, config, _, start = review_ledger_candidates
+    config["mode"] = "task-mcp"
+    opening = start(1, None, "open", advance=False)
+    run = _advance_reading_task_mcp(state, opening["run_id"], tmp_path, monkeypatch)
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    run_id = run["run_id"]
+    accepted = engine.decide_run(state, run_id, "approve")
+    assert engine.verified_review_history(state, accepted)[0]
+    attempt = accepted["node_states"]["root/correctness"]["last_run_id"]
+    scope = state.root / "runs" / f"{attempt}.scope.json"
+    lock = scope.parent / ".publish.lock"
+    lock.unlink(missing_ok=True)
+    other = scope.with_suffix(".second")
+    other.hardlink_to(scope)
+    before = set(scope.parent.iterdir())
+    capsys.readouterr()
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id, "--format", "human"]) == 0
+    summary = capsys.readouterr().out
+    assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
+    assert "Reject empty batch" in summary
+    assert not lock.exists() and set(scope.parent.iterdir()) == before
+    assert scope.samefile(other) and scope.stat().st_nlink == 2
+    with pytest.raises(ValueError, match="hard links|receipt|scope"):
+        engine.verified_review_history(state, accepted)
+    assert not lock.exists() and scope.samefile(other) and scope.stat().st_nlink == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_rejects_unreadable_projection_before_commit(review_ledger_candidates):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open")
+    second = start(2, first["run_id"], "disputed")
+    directory, run = _store.load_run_state(state, second["run_id"])
+    original = persistence.document(directory)
+    events = persistence.events(directory)
+    for rounds in (run["initial_context"]["prior_review"], run["acceptance_report"]["review_ledger"]["rounds"]):
+        review, = (row for row in rounds[0]["reviews"] if row["findings"])
+        review["evidence"] = ["a:1"] * 50_001
+    assert len(canonical_json_bytes(run)) < engine.MAX_RUN_STATE_BYTES
+    with _store.state_lock(directory), pytest.raises(ValueError, match="Autopilot run state exceeds 64 levels / 100000 values"):
+        _store.save_run_state(directory, run, changes=[("run_completed", {})])
+    assert persistence.document(directory) == original and persistence.events(directory) == events
+    assert engine.inspect_run(State(state.root), directory.name)["acceptance_report"] == second["acceptance_report"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")

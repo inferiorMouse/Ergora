@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import ergora.agents.backends as agent_backends
 import ergora.configuration.catalog as catalog
@@ -102,16 +102,16 @@ def _is_matching_fallback_plan_event(
     )
 
 
+def _valid_event_plan(planned: object) -> TypeGuard[list[dict]]:
+    return isinstance(planned, list) and bool(planned) and all(
+        isinstance(plan, dict) and isinstance(plan.get("event"), str) and plan["event"].strip()
+        for plan in planned
+    )
+
+
 def _has_valid_fallback_event_plan(entry: dict[str, Any], path: str, binding: dict[str, Any]) -> bool:
     planned = entry.get("planned_events")
-    if (
-        not isinstance(planned, list)
-        or not planned
-        or any(
-            not isinstance(plan, dict) or not isinstance(plan.get("event"), str) or not plan["event"].strip()
-            for plan in planned
-        )
-    ):
+    if not _valid_event_plan(planned):
         return False
     has_recorded = any(plan["event"] == "decision_recorded" for plan in planned)
     has_fallback = any(_is_matching_fallback_plan_event(plan, entry, path, binding) for plan in planned)
@@ -165,12 +165,13 @@ def decision_record_details(entry: dict) -> dict:
 
 def decision_events(entry: dict[str, Any]) -> list[tuple[str, int, str, dict[str, Any]]]:
     decision_id = entry["decision_id"]
-    if not entry.get("planned_events"):
-        raise ValueError("Committed decision is missing required planned_events")
+    planned = entry.get("planned_events")
+    if not _valid_event_plan(planned):
+        raise ValueError("Invalid decision planned_events")
     recorded_details = decision_record_details(entry)
     expected: list[tuple[str, int, str, dict[str, Any]]] = []
-    for slot, plan in enumerate(entry["planned_events"]):
-        name = str(plan["event"])
+    for slot, plan in enumerate(planned):
+        name = plan["event"]
         if name == "decision_recorded":
             details = recorded_details
         else:
@@ -236,7 +237,7 @@ def _latest_fallback_event_decision_id(
     return latest_id
 
 
-def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> None:
+def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> list[str]:
     run_id = run.get("run_id")
     decision_id = str(entry["decision_id"])
     expected = decision_events(entry)
@@ -256,6 +257,7 @@ def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, 
         raise ValueError(
             f"Committed decision {decision_id!r} is absent from or contradicts the event log"
         )
+    return [name for _, _, name, _ in expected]
 
 
 def _verify_fallback_events_in_log(run_dir: Path, run: dict, entry: dict) -> None:

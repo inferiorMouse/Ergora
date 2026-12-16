@@ -1814,6 +1814,14 @@ def test_review_ledger_identity_spans_collisions_and_followup_evidence():
     assert not gap([{**row, **evidence, "basis": "regression"}], [resolution])
 
 
+def test_ledger_rejects_oversized_evidence_before_carry_forward():
+    row = {"file": "a", "line": 1, "axis": "correctness", "severity": "P1",
+           "summary": "Invalid input", "trigger": "Empty batch", "fix": "Check size"}
+    document = {"findings": [row], "evidence": ["a:1"] * 50_001, "limitations": []}
+    with pytest.raises(ValueError, match="Engineering review at /evidence"):
+        ledger.observation(json.dumps(document), {}, "request-changes")
+
+
 def test_ledger_keeps_shared_evidence_once_for_large_reviews():
     row = {"file": "module.py", "axis": "architecture", "severity": "P2", "summary": "Unclear owner", "fix": "Name owner"}
     document = {"findings": [{**row, "line": n} for n in range(120)], "evidence": ["x" * 18_000], "limitations": []}

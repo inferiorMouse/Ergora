@@ -3,7 +3,7 @@
   "type": "object", "additionalProperties": false,
   "required": ["findings", "evidence", "limitations"],
   "properties": {
-    "findings": {"type": "array", "items": {
+    "findings": {"type": "array", "maxItems": 256, "items": {
       "type": "object", "additionalProperties": false,
       "required": ["axis", "severity", "file", "line", "summary", "fix"],
       "dependentRequired": {"anchor": ["anchor_kind"], "anchor_kind": ["anchor"]},
@@ -15,7 +15,7 @@
         "justification": {"type": "string", "pattern": "\\S"},
         "contract_violation": {"type": "string", "pattern": "\\S"},
         "material_consequence": {"type": "string", "pattern": "\\S"},
-        "evidence_refs": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "\\S"}},
+        "evidence_refs": {"type": "array", "maxItems": 128, "minItems": 1, "items": {"type": "string", "pattern": "\\S"}},
         "axis": {"type": "string", "minLength": 1},
         "severity": {"enum": ["P0", "P1", "P2"]},
         "file": {"type": "string"},
@@ -27,15 +27,15 @@
       "if": {"properties": {"severity": {"enum": ["P0", "P1"]}}},
       "then": {"required": ["trigger"]}
     }},
-    "evidence": {"type": "array", "items": {"type": "string"}},
-    "dispositions": {"type": "array", "items": {
+    "evidence": {"type": "array", "maxItems": 512, "items": {"type": "string"}},
+    "dispositions": {"type": "array", "maxItems": 256, "items": {
       "type": "object", "additionalProperties": false, "required": ["finding_id", "state", "evidence_refs"],
       "properties": {
         "finding_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "state": {"enum": ["open", "fixed", "verified", "disputed", "deferred"]},
-        "evidence_refs": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "\\S"}}
+        "evidence_refs": {"type": "array", "maxItems": 128, "minItems": 1, "items": {"type": "string", "pattern": "\\S"}}
       }
     }},
-    "limitations": {"type": "array", "items": {"type": "string"}}
+    "limitations": {"type": "array", "maxItems": 128, "items": {"type": "string"}}
   }
 }

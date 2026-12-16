@@ -83,6 +83,7 @@ from ergora.storage.assets import (
     canonical_sha256,
     fsync_directory,
     read_regular_bytes,
+    without_publication_recovery,
     write_immutable_record,
 )
 from ergora.storage.state import State, now
@@ -848,12 +849,11 @@ def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
 
 
+@without_publication_recovery()
 def verified_review_history(state: State, prior: dict) -> tuple[list[dict], list[dict]]:
     """Rebuild observations from original Agent results and verify the full ledger before use."""
     directory = _store.run_dir(state, prior["run_id"])
-    report = prior.get("acceptance_report") or {}
-    if not report.get("review_ledger"):
-        raise ValueError("Prior review lacks a complete original ledger")
+    report = _completion.review_report(prior)
     leaves = _admission.bind_frozen_review_requirements(directory, prior, complete=True)
     receipts = []
     for leaf in leaves:
@@ -1796,11 +1796,11 @@ def decide_run(
     return _after_transition(state, run)
 
 
+@without_publication_recovery()
 def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> dict[str, Any]:
     """Read the verified run and flag an overdue decision against its stored deadline."""
     directory, run = _store.load_run_state(state, run_id)
-    committed = _progression.verify_benchmark_history(state, directory, run)
-    if committed is not None:
+    if (committed := _progression.verify_benchmark_history(state, directory, run)) is not None:
         run["committed_loop_round"] = committed
     if advisory := slice_metrics.status_advisory(run):
         run["compaction_advisory"] = advisory

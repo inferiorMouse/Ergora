@@ -30,7 +30,7 @@ from ergora.autopilot._types import (
     LeafRunner,
 )
 from ergora.definitions import workflows as workflow_definitions
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, check_document_tree
 from ergora.storage.state import State, file_lock, is_transient_sqlite_error, now, owner_epoch
 
 _COORDINATORS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
@@ -313,6 +313,7 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
     body = {**run, "resource_meter": resource_summary(run, directory), "updated_at": now()}
     projection = dict(_evidence.compact(_rounds.compact_round_history(directory, body)))
     projection.pop("fencing_epoch", None)
+    _records.run_round(projection)
     encoded = canonical_json_bytes(projection)
     if len(encoded) > MAX_RUN_STATE_BYTES:
         raise ValueError(f"Autopilot run state exceeds {MAX_RUN_STATE_BYTES} byte limit")
@@ -321,6 +322,8 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
     if "owner_clock" in run:
         projection["owner_history"] = _owner_receipts.extend(directory, projection, epoch)
         encoded = canonical_json_bytes(projection)
+    # The reader bounds the whole JSON tree, including separately budgeted owner receipts.
+    check_document_tree(json.loads(encoded), "Autopilot run state")
     params = (run["status"], json.dumps(owner_epoch()), encoded.decode(), body["updated_at"], run["run_id"], run["project"])
     frozen = tuple(canonical_json_bytes(item).decode() for item in options.opening) if options.opening else ()
     events = []

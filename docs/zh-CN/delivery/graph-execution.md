@@ -4,6 +4,78 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
+## 计划 A 第四轮整改
+
+复核要求运行轮次是正整数，并与验收报告和最终批准记录一致。重放前会拒绝无效的事件计划。人类可读状态会提示问题未经核验，隐藏其标识，并保留硬链接证据。日志测试独立计算完整裁决列表的摘要，分别修改问题标识、处置结果和理由。
+
+每份审查响应最多包含 512 条证据、256 个问题、256 条处置记录和 128 项限制。每个问题或处置记录最多引用 128 条证据。SQLite 提交前会检查压缩后的完整文档，包括所有者历史。读取和写入均限制为 64 层、100,000 个值。拒绝写入时，原有状态、写入代次和事件日志保持不变。
+
+表中横线表示并行筛选时 pytest 未报告未选中数。本提交的 Linux 源码检查使用项目测试环境和文档环境的 `mkdocs`。预设和双语代码地图一致。Ruff 与扩展复杂度检查通过，Pyright 零错误、零警告。两种语言的文档均通过严格构建。测试使用本地 Git、模拟提供方和测试用沙箱策略。真实提供方、生产隔离、安装、托管 CI 和下一轮四轴复核尚未验证。
+
+| 按命令顺序列出的 pytest 选集 | 通过 | 跳过 | 未选中 |
+|---|---:|---:|---:|
+| 治理、预设、材料包、指标、经验与共享用例 | 463 | 0 | 0 |
+| RSI 策略与记忆 | 367 | 0 | 0 |
+| Autopilot | 90 | 0 | — |
+| 交接 | 20 | 0 | 137 |
+| 存储与沙箱 | 18 | 0 | 35 |
+| 安装 FastAPI 与 MCP 的检查点回滚 | 28 | 0 | 0 |
+| 系统 Python 回滚，缺少 FastAPI（两项 HTTP 测试）和 MCP（一项交接测试） | 25 | 3 | 0 |
+| 配额与来源核验 | 60 | 0 | 0 |
+| 工作区试验、超时、产物和仓库视图 | 22 | 0 | — |
+
+```bash
+PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
+python3 scripts/dev/gen_code_map.py --check
+ruff check src/ tests/
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,interfaces/autopilot_cli}.py
+pyright src/ergora
+PYTHONPATH=src python3 - <<'PY'
+import json
+from pathlib import Path
+from runpy import run_path
+sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
+caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
+names = "engine observer_input _agent_receipts _completion _provenance _records _store _task_context"
+paths = [f"autopilot/{name}.py" for name in names.split()]
+for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py"]:
+    size = sloc((Path("src/ergora") / path).read_text())
+    print(path, size, caps.get(path, 600))
+    assert size <= caps.get(path, 600)
+    if path == "autopilot/engine.py":
+        assert size == 1684
+assert Path("docs/PLAN.md").stat().st_size <= 16000
+PY
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_rsi_policy.py tests/test_memory.py
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_autopilot.py -k 'adjudicat or review or distill or decision or automatic_swap or compaction_advisory or fenced_run_writes'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_handoff.py -k 'engineering_review_ledger or adjudicat or rotat or swap or non_owner or decision_replay or owner_decision_journal or committed_revision'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_storage_reliability.py -k 'acceptance or sandbox or landlock'
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src /usr/bin/python3 -m pytest -q -rs -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.py
+PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_stage2_workspace_loop.py -k 'trial_review or invalid_trial or timeout or artifact or repo_view'
+python3 - <<'PY'
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+with TemporaryDirectory(dir=".pytest_cache") as site:
+    subprocess.run(["mkdocs", "build", "--strict", "--site-dir", site], check=True)
+    for page in ("index.html", "zh-CN/index.html"):
+        assert (Path(site) / page).is_file()
+assert not Path(site).exists()
+PY
+```
+
+**Sibling Sweep** 对照运行解码、派发回执、当前与归档任务快照。回执和快照比较均拒绝布尔轮次。审查历史、降级读取和基准状态查询与观察器、事件调查和交接读取一致，均禁用发布恢复。完成核验、提供方切换和重放均在读取条目前验证事件计划。观察器还会检查必需事件。当前状态与归档轮次共用文档树限制。摘要断言直接读取已提交的事件。
+
+```bash
+git grep -nE 'without_publication_recovery\(|verified_review_history\(|def inspect_run\(|check_document_tree\(|MAX_RUN_STATE_BYTES' -- src/ergora
+git grep -nE 'planned_events|type\(.*round.*\) is (not )?int|run_round\(|_final_approvals\(|finding_adjudications_sha256' -- src/ergora/autopilot tests/test_autopilot_handoff.py
+```
+
+以下章节仅记录此前各自版本的结果。第三轮对应 `02f0163d`。第二轮前加固记录对应 `3f8be17f`。
+
 ## 计划 A 第三轮整改
 
 每次工程审查在准入时固定前序审查和裁决的摘要，缺省值为两个空列表。派发、结算和后续复核拒绝摘要缺失或不符的记录。人类可读状态在账本核验失败时仍展示可读的原始问题，提示风险并隐藏标识。
@@ -45,8 +117,6 @@ PY
 git grep -nE 'context_sha256|review_carry_sha256|read_admitted_leaf_bindings|bind_frozen_review_requirements|verified_review_history|interpret_leaf\(' -- src/ergora/{autopilot,interfaces}
 git grep -nE 'planned_events|publish_decision_events|_commit_pending_decision|decision_events\(|decision_recorded|change_metrics|diff_paths|commits_since_baseline|producer_acceptance_passed|preflight_compaction_advisory|status_advisory\(' -- src/ergora/autopilot
 ```
-
-以下章节仅记录此前各自版本的结果。第二轮前加固记录对应 `3f8be17f`。
 
 ## 计划 A 第二轮前加固
 

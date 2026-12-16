@@ -16,7 +16,7 @@ from ergora.definitions.workflows import presets_by_id
 from ergora.development.review import findings as review_findings
 from ergora.development.review import ledger
 from ergora.interfaces.exp_cli import maybe_emit_advisory
-from ergora.storage.assets import parse_json, read_raw, write_atomic_text
+from ergora.storage.assets import parse_json, read_raw, without_publication_recovery, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -441,6 +441,7 @@ def _display_clusters(rows: list[dict]) -> list[list[dict]]:
     return clusters
 
 
+@without_publication_recovery()
 def _review_response(run: dict, node: dict, state: State | None) -> str:
     excerpt = node.get("response_excerpt")
     if not isinstance(excerpt, str):
