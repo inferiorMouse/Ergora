@@ -1,6 +1,7 @@
 """Bounded source-only change signals for the compaction index."""
 
 import ast
+import hashlib
 import keyword
 import re
 import tokenize
@@ -8,6 +9,8 @@ from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
+
+from ergora.development.review import hygiene
 
 _WINDOW = 80
 _MAX_TOKENS = 2_000_000
@@ -122,7 +125,7 @@ def edits(patch: bytes) -> tuple[set[int], set[int]]:
         elif line is not None:
             if raw.startswith(b"-"):
                 removed.add(line - 1)
-            elif raw.startswith((b"+", b" ")):
+            elif not raw or raw.startswith((b"+", b" ")):
                 if raw.startswith(b"+") and raw[1:].strip() and not raw[1:].lstrip().startswith(b"#"):
                     changed.add(line)
                 line += 1
@@ -166,23 +169,24 @@ def fields(cls: ast.ClassDef) -> Iterator[tuple[str, ast.stmt, ast.expr | None]]
                     yield target.id, node, node.value
 
 
+def _constant(value: object) -> str:
+    if hygiene.large_integer(value):
+        digest = hashlib.sha256(hex(value).encode("ascii")).hexdigest()
+        return f"int<{value.bit_length()}b>:{digest}"
+    return repr(value)
+
+
 def _default(value: ast.expr | None) -> str | None:
     if value is None:
         return None
     if isinstance(value, ast.Call) and _name(value) == "field":
         value = next((kw.value for kw in value.keywords if kw.arg == "default"), value)
     if isinstance(value, ast.Constant):
-        return repr(value.value)[:120]
+        return _constant(value.value)
     if (isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub | ast.UAdd)
             and isinstance(value.operand, ast.Constant)):
-        return ("-" if isinstance(value.op, ast.USub) else "") + repr(value.operand.value)[:119]
-    parts = []
-    while isinstance(value, ast.Attribute):
-        parts.append(value.attr)
-        value = value.value
-    if isinstance(value, ast.Name):
-        return ".".join([value.id, *reversed(parts)])[:120]
-    return "<expression>"
+        return ("-" if isinstance(value.op, ast.USub) else "") + _constant(value.operand.value)
+    return hygiene.dotted_name(value) or "<expression>"
 
 
 def _assignments(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
@@ -249,8 +253,10 @@ class ConfigFlags:
         for flag in self.flags:
             name = flag["field_name"]
             settings = self.settings[name]
-            inactive = not settings or (flag["default"] != "<expression>" and settings == {flag["default"]})
-            results.append(dict(**flag, src_refs=self.refs["src"][name], test_refs=self.refs["test"][name],
-                                config_refs=self.refs["config"][name], zero_config_activation=inactive))
+            default = flag["default"]
+            inactive = not settings or (default != "<expression>" and settings == {default})
+            results.append(flag | dict(default=default[:120] if default is not None else None,
+                                       src_refs=self.refs["src"][name], test_refs=self.refs["test"][name],
+                                       config_refs=self.refs["config"][name], zero_config_activation=inactive))
         results.sort(key=lambda item: (not item["zero_config_activation"], item["path"], item["line"]))
         return results[:1024]

@@ -884,7 +884,7 @@ def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(modul
             if node.module == "ergora.storage.git":
                 classifiers = ["classify_change_path", "is_non_python_test"] if module is hygiene else ["classify_change_path"]
                 assert [alias.name for alias in node.names] == classifiers
-            elif module is hotspots and node.module == "ergora.development.review":
+            elif module in (hotspots, compaction_signals) and node.module == "ergora.development.review":
                 assert [alias.name for alias in node.names] == ["hygiene"]
             elif node.module:
                 imported_roots.add(node.module.split(".")[0])
@@ -1109,6 +1109,33 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     unavailable = hygiene.analyze_packet(_make_packet([("test_bad.py", "A", None, "def (:")]))
     assert unavailable["status"] == "unavailable" and unavailable["limitations"] == ["syntax-error"]
     assert "bare_raises" not in unavailable
+
+
+def test_reviewer_tail_only_projects_hygiene_for_the_visible_clean_candidate():
+    from ergora.autopilot import _projections, _task_context
+
+    head = "a" * 40
+    hints = {"authority_effect": "none", "new_defs": 2}
+    packet = {"repository": {"head": head}, "test_hygiene": hints}
+    writer = {"path": "root/write", "role": "author"}
+    leaf = {"path": "root/review", "role": "reviewer", "depends_on": [writer["path"]]}
+    state = {"workspace_artifact": {"uri": "workspace.json", "sha256": "c" * 64}}
+    # Benchmark reviewers keep the default projection with an upstream workspace.
+    run = {"projection_policy": _projections.PROJECTION_POLICY_V1, "config": {"loop": {"benchmark": {}}},
+           "leaves": [writer, leaf],
+           "node_states": {writer["path"]: state}, "initial_context": {"review_packet": packet, "extra": {}}}
+    for commit, dirty in [("b" * 40, False), (head, True), (head, False)]:
+        state["workspace_receipt"] = {"round_end_head": commit, "git_status_ok": True,
+                                      "git_status_short": [" M app.py"] if dirty else []}
+        lines = _task_context._projected_tail_context_lines(run, leaf)
+        if commit == head and not dirty:
+            assert json.loads(lines[lines.index("test_hygiene") + 1]) == hints
+        else:
+            assert "test_hygiene" not in lines
+    run.pop("config")
+    run["node_states"] = {}
+    run["initial_context"]["extra"] = {"leaf_projections": {leaf["path"]: "blind_problem_brief"}}
+    assert "test_hygiene" not in _task_context._projected_tail_context_lines(run, leaf)
 
 
 def test_automatic_hints_reach_reviewers_and_round_only_without_changing_material(tmp_path):

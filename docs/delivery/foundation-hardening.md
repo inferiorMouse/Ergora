@@ -10,12 +10,14 @@ The [test advisory](../review/materials.md#plan-a-large-review) accompanies pack
 
 Packets retain `schema_version = 1`. Only committed, ordinary ancestor `AGENTS.md` files enter the instruction scope. Re-prepare every in-flight review packet prepared before the cutover. Verification accepts only the current scope rule.
 
-R2 local source verification covered all 11 test files below with 687 passed, 0 failed and 0 skipped. The full projection and handoff suites accounted for 248 passes. Ruff, extended complexity, Pyright and both code maps passed. Hosted CI and installation qualification remain separate.
+R3 fixes index crashes on large integers and mixed newlines. The index compares configuration values before truncating them for display. It preserves added test coordinates when Git suppresses blank context prefixes and counts symlinks and submodules at test paths as omissions. Reviewer context tests cover matching, stale, dirty and blind inputs.
+
+The local index, hotspot and partition suites passed 98 cases. R3 source verification requires all 693 cases in the 11 files below to pass, including 248 projection and handoff cases. The commit receipt records individual results, Ruff, extended complexity, Pyright and both code map checks. Four-axis review, hosted CI and installation qualification remain separate.
 
 |Test file|Passed|
 |---|---:|
-|`test_compaction_index.py`|23|
-|`test_review_hotspots.py`|41|
+|`test_compaction_index.py`|28|
+|`test_review_hotspots.py`|42|
 |`test_review_packets.py`|103|
 |`test_review_partitions.py`|28|
 |`test_review_associations.py`|64|
@@ -28,11 +30,11 @@ R2 local source verification covered all 11 test files below with 687 passed, 0 
 
 |Module|SLOC|Cap|
 |---|---:|---:|
-|`hygiene.py`|592|600|
+|`hygiene.py`|596|600|
 |`hotspots.py`|427|600|
-|`compaction_index.py`|520|600|
-|`compaction_signals.py`|219|600|
-|`partitions.py`|384|600|
+|`compaction_index.py`|519|600|
+|`compaction_signals.py`|222|600|
+|`partitions.py`|388|600|
 |`packets.py`|276|600|
 |`review_cli.py`|184|600|
 |`_snapshots.py`|582|600|
@@ -49,11 +51,11 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 ## Offline review plans
 
-Five read-only comparisons across two mixed-language repositories exercised the [bounded Python index](../review/materials.md#plan-a-large-review). Both previously failing heads disclosed 456 skipped files each. A ten-file change with no Python sources skipped the repository scan in under one second. Two larger indexes shrank from 9,094,154 and 51,489,372 bytes to 431,480 and 1,869,067 bytes. All 2,896 symbol classifications and caller counts matched the complete baseline lists. A packet over the byte ceiling still failed with a 301-byte diagnostic and split instructions.
+The [bounded Python index](../review/materials.md#plan-a-large-review) skips the repository scan when no Python files change. It reports skipped files and counts callers independently of the displayed path samples.
 
 The planner stages each file’s declarations before publishing them and reports an unresolved import only once per file even when both top-level and lazy imports reference it.
 
-The [compaction index](../review/materials.md#plan-a-large-review) now separates runtime references, overrides and dynamic test hooks. It compares definitions and production callers against changed base blobs. A read-only comparison over 353 changed Python files split a six-file cycle and left one oversized single file. The complete index took 42.20 seconds. Replaying the near-clone pass over 990,956 tokens took 2.01 seconds and reproduced all 224 groups.
+The [compaction index](../review/materials.md#plan-a-large-review) now separates runtime references, overrides and dynamic test hooks. It compares definitions and production callers against changed base blobs.
 
 The planner counts each change once and reports oversized files and dependency cycles. Applying the emitted patches to the base index reproduced the candidate trees for SHA-1 and SHA-256 repositories. A separate run split 510 changed files and 5,336,199 patch bytes into 37 slices under the default byte ceiling. These checks cover local material and advisory analysis. Every proposed intermediate revision still needs its own verification.
 

@@ -166,14 +166,20 @@ def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str, str]]:
                 yield module, alias.name, scope
 
 
+def _signature_part(node: ast.AST) -> str:
+    if any(isinstance(n, ast.Constant) and hygiene.large_integer(n.value) for n in ast.walk(node)):
+        return "<omitted: large integer>"
+    return ast.unparse(node)
+
+
 def _declarations(tree: ast.Module, path: str) -> Iterator[dict]:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            signature = f"{node.name}({ast.unparse(node.args)})"
+            signature = f"{node.name}({_signature_part(node.args)})"
             if node.returns:
-                signature += " -> " + ast.unparse(node.returns)
+                signature += " -> " + _signature_part(node.returns)
         elif isinstance(node, ast.ClassDef):
-            signature = f"{node.name}({', '.join(map(ast.unparse, node.bases))})"
+            signature = f"{node.name}({', '.join(map(_signature_part, node.bases))})"
         elif isinstance(node, ast.Assign | ast.AnnAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:

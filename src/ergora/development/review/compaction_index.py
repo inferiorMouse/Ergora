@@ -116,38 +116,30 @@ def _clone(node: _Function) -> tuple[str, int] | None:
     return hashlib.sha256(_normalized(node)).hexdigest(), statements
 
 
-def _dotted(expr: ast.expr) -> str:
-    parts = []
-    while isinstance(expr, ast.Attribute):
-        parts.append(expr.attr)
-        expr = expr.value
-    return ".".join([expr.id, *reversed(parts)]) if isinstance(expr, ast.Name) else ""
-
-
 def _forwards(args: ast.arguments, call: ast.Call) -> bool:
     positional = [a.arg for a in (*args.posonlyargs, *args.args)]
     if positional[:1] in (["self"], ["cls"]):
         positional.pop(0)
     values = list(call.args)
     if args.vararg:
-        if not values or not isinstance(values[-1], ast.Starred) or _dotted(values[-1].value) != args.vararg.arg:
+        if not values or not isinstance(values[-1], ast.Starred) or hygiene.dotted_name(values[-1].value) != args.vararg.arg:
             return False
         values.pop()
-    if [_dotted(value) for value in values] != positional[:len(values)]:
+    if [hygiene.dotted_name(value) for value in values] != positional[:len(values)]:
         return False
     remaining = positional[len(values):] + [a.arg for a in args.kwonlyargs]
     expected: dict[str | None, str] = {name: name for name in remaining}
     if args.kwarg:
         expected[None] = args.kwarg.arg
     return len(call.keywords) == len(expected) and all(
-        expected.get(kw.arg) == _dotted(kw.value) for kw in call.keywords)
+        expected.get(kw.arg) == hygiene.dotted_name(kw.value) for kw in call.keywords)
 
 
 def _wrapper(node: _Function) -> str | None:
     body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
     if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call):
         call = body[0].value
-        target = _dotted(call.func)
+        target = hygiene.dotted_name(call.func)
         if target and target not in {node.name, f"self.{node.name}", f"cls.{node.name}"} and _forwards(node.args, call):
             return target
     return None
@@ -155,7 +147,7 @@ def _wrapper(node: _Function) -> str | None:
 
 def _exports(node: ast.AST) -> Iterator[str]:
     match node:
-        case ast.Assign(targets=targets, value=value) if any(_dotted(t) == "__all__" for t in targets):
+        case ast.Assign(targets=targets, value=value) if any(hygiene.dotted_name(t) == "__all__" for t in targets):
             pass
         case ast.AnnAssign(target=ast.Name(id="__all__"), value=value) | ast.AugAssign(target=ast.Name(id="__all__"), value=value):
             pass
@@ -206,12 +198,12 @@ def _targets(value: ast.expr, lookups: ChainMap[str, list[str]]) -> list[str]:
         value = value.value
     elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "get":
         value = value.func.value
-    key = _dotted(value)
+    key = hygiene.dotted_name(value)
     return lookups.get(key, []) if key else _literals(value)[:128]
 
 
 def _dynamic(call: ast.Call, lookups: ChainMap[str, list[str]]) -> Iterator[tuple[str, str]]:
-    name = _dotted(call.func).removeprefix("builtins.")
+    name = hygiene.dotted_name(call.func).removeprefix("builtins.")
     if name in {"getattr", "hasattr", "setattr", "delattr"}:
         for value in call.args[1:2]:
             for target in _targets(value, lookups):
@@ -281,7 +273,7 @@ class _Symbol:
 
 
 def _bases(node: ast.ClassDef) -> list[str]:
-    return [_dotted(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
+    return [hygiene.dotted_name(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
 
 
 def _override(node: _Function, bases: list[str]) -> bool:
@@ -293,19 +285,19 @@ def _override(node: _Function, bases: list[str]) -> bool:
         return True
     return any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
                and child.func.attr == node.name and isinstance(child.func.value, ast.Call)
-               and _dotted(child.func.value.func) == "super" for child, _ in partitions.runtime_nodes(node))
+               and hygiene.dotted_name(child.func.value.func) == "super" for child, _ in partitions.runtime_nodes(node))
 
 
 def _bindings(node: ast.AST, lookups: ChainMap[str, list[str]]) -> None:
     if isinstance(node, ast.Assign) and len(node.targets) == 1:
-        lookups[_dotted(node.targets[0])] = _targets(node.value, lookups)
+        lookups[hygiene.dotted_name(node.targets[0])] = _targets(node.value, lookups)
     elif isinstance(node, ast.AnnAssign) and node.value:
-        lookups[_dotted(node.target)] = _targets(node.value, lookups)
+        lookups[hygiene.dotted_name(node.target)] = _targets(node.value, lookups)
     elif isinstance(node, ast.For):
-        lookups[_dotted(node.target)] = _targets(node.iter, lookups)
+        lookups[hygiene.dotted_name(node.target)] = _targets(node.iter, lookups)
     elif isinstance(node, _Comprehension):
         for gen in node.generators:
-            lookups[_dotted(gen.target)] = _targets(gen.iter, lookups)
+            lookups[hygiene.dotted_name(gen.target)] = _targets(gen.iter, lookups)
     elif isinstance(node, _Function):
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             lookups[arg.arg] = []
@@ -527,7 +519,7 @@ def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *,
     for path, blob in _sources(reader, files, index.owners):
         if isinstance(blob, bytes):
             try:
-                text = blob.decode("utf-8-sig")
+                text = hygiene.normalize_newlines(blob.decode("utf-8-sig"))
                 tree = hygiene.parse_python(text, path)
             except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as error:
                 reason = type(error).__name__
@@ -557,6 +549,11 @@ def _analyze(repo: Path, raw: bytes, patches: dict[str, bytes]) -> dict:
     changed = sum(any((c[key] or "").endswith(".py") for key in ("old_path", "new_path")) for c in changes)
     files = {}
     if changed:
+        for change in changes:
+            path = change["new_path"]
+            if (path and path.endswith(".py") and change["after_mode"] not in {"100644", "100755"}
+                    and classify_change_path(path) == "test"):
+                index.hints.skip("non-regular-test-file")
         reader = GitMaterials(repo, max_bytes=16 * _MIB)
         before = {c["old_path"]: c for c in changes if (c["old_path"] or "").endswith(".py")
                   and c["before_mode"] in {"100644", "100755"}}

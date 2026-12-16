@@ -10,7 +10,7 @@ import warnings
 from collections import ChainMap, Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 
 from ergora.storage.git import classify_change_path, is_non_python_test
 
@@ -48,12 +48,15 @@ def _is_code_line(line: str) -> bool:
     return bool(stripped) and not stripped.startswith("#")
 
 
+def normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _split_physical_lines(text: str) -> list[str]:
     """Split physical lines matching Python AST line numbering (never splitting on \\x0c/\\u2028)."""
     if not text:
         return []
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
+    lines = normalize_newlines(text).split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     return lines
@@ -228,7 +231,12 @@ def _scopes(tree: ast.Module) -> Iterator[_ScopeInfo]:
         yield owner, prefix, nodes
 
 
-def _dotted(expr: ast.expr) -> str:
+def large_integer(value: object) -> TypeGuard[int]:
+    # 2048 bits fit in 617 decimal digits, below Python's minimum configurable limit of 640.
+    return isinstance(value, int) and value.bit_length() > 2048
+
+
+def dotted_name(expr: ast.expr) -> str:
     parts = []
     while isinstance(expr, ast.Attribute):
         parts.append(expr.attr)
@@ -296,7 +304,7 @@ def _patch(call: ast.Call, name: str, bindings: Mapping[str, str], aliases: set[
         return _production(_literal(first))
     if not setter and name not in {"patch.object", "mock.patch.object", "unittest.mock.patch.object"}:
         return False
-    target = _dotted(first) if first else ""
+    target = dotted_name(first) if first else ""
     root = target.partition(".")[0]
     if not root or root in {"self", "cls"} or bindings.get(root) == "":
         return False
@@ -317,7 +325,7 @@ def _captures(nodes: list[ast.AST]) -> tuple[set[str], set[ast.expr]]:
         if not isinstance(item, ast.withitem) or not isinstance(item.optional_vars, ast.Name):
             continue
         call, var = item.context_expr, item.optional_vars.id
-        if isinstance(call, ast.Call) and _dotted(call.func) == "monkeypatch.context":
+        if isinstance(call, ast.Call) and dotted_name(call.func) == "monkeypatch.context":
             aliases.add(var)
         refs = uses[var]
         idx = bisect.bisect_right(refs, (item.optional_vars.lineno, False))
@@ -336,7 +344,7 @@ def _bare(call: ast.Call, captured: set[ast.expr]) -> bool:
     if arg is None:
         return False
     classes = arg.elts if isinstance(arg, ast.Tuple) else [arg]
-    return any(_dotted(cls).removeprefix("builtins.") in _BROAD for cls in classes)
+    return any(dotted_name(cls).removeprefix("builtins.") in _BROAD for cls in classes)
 
 
 def _touches(lines: list[int], node: ast.expr | ast.stmt) -> bool:
@@ -347,12 +355,12 @@ def _hazards(node: ast.AST, bindings: Mapping[str, str], lines: list[int], signa
     if isinstance(node, ast.With) and len(node.body) >= 3 and _touches(lines, node):
         for item in node.items:
             if isinstance(item.context_expr, ast.Call):
-                name = _dotted(item.context_expr.func)
+                name = dotted_name(item.context_expr.func)
                 if (_resolve(name, bindings) or name) == "pytest.raises":
                     signals.hit("multi_statement_raises", node.lineno)
                     break
     if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
-            and isinstance(node.operand, ast.Call) and _dotted(node.operand.func) in {"hasattr", "builtins.hasattr"}
+            and isinstance(node.operand, ast.Call) and dotted_name(node.operand.func) in {"hasattr", "builtins.hasattr"}
             and _touches(lines, node)):
         signals.hit("not_hasattr", node.lineno)
 
@@ -363,7 +371,7 @@ def _sites(nodes: list[ast.AST], bindings: Mapping[str, str], lines: list[int], 
         _hazards(node, bindings, lines, signals)
         if not isinstance(node, ast.Call) or not _touches(lines, node):
             continue
-        name = _dotted(node.func)
+        name = dotted_name(node.func)
         resolved = _resolve(name, bindings)
         if _patch(node, resolved or name, bindings, aliases):
             signals.hit("literal_private_patches", node.lineno)
@@ -390,7 +398,7 @@ def _single_use(scopes: list[_ScopeInfo], old: set[tuple[str, ...]]) -> dict[str
 
 def _fixture_name(fn: _Function, bindings: Mapping[str, str]) -> str | None:
     for dec in fn.decorator_list:
-        name = _dotted(dec.func if isinstance(dec, ast.Call) else dec)
+        name = dotted_name(dec.func if isinstance(dec, ast.Call) else dec)
         if (_resolve(name, bindings) or name) == "pytest.fixture":
             if isinstance(dec, ast.Call):
                 return _literal(_argument(dec, 0, "name")) or fn.name
@@ -409,8 +417,9 @@ class _Checks:
         params = {n.arg for n in nodes if isinstance(n, ast.arg)}
         nested = {n.name for n in nodes if isinstance(n, _Function) and n in self.direct}
         rebound = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-        module = self.helpers - _bindings(nodes).keys()
-        fixtures = (self.fixtures[()] | self.fixtures[scope]) & params
+        called = {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        module = (called & self.helpers) - _bindings(nodes).keys()
+        fixtures = (params & self.fixtures[()]) | (params & self.fixtures[scope])
         verified = module | ((fixtures | nested) - rebound)
         args = fn.args.posonlyargs + fn.args.args
         if scope and args and args[0].arg in {"self", "cls"} - rebound:
@@ -428,7 +437,7 @@ class _Checks:
 
 def _assertion(node: ast.AST, module: Mapping[str, str]) -> bool:
     if isinstance(node, ast.Call):
-        name = _dotted(node.func)
+        name = dotted_name(node.func)
         return (_resolve(name, module) or name) in {"pytest.raises", "pytest.fail"}
     return isinstance(node, ast.Assert)
 
@@ -463,7 +472,7 @@ def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], ver
         if isinstance(node, ast.Assert):
             visible = True
         elif isinstance(node, ast.Call):
-            name = _dotted(node.func)
+            name = dotted_name(node.func)
             span += helpers.get(name, 0)
             last = getattr(node.func, "attr", name)
             visible |= name in verified or last.startswith("assert") or last in {"raises", "fail"}
@@ -475,7 +484,7 @@ def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], ver
 
 def _params(fn: _Function, changed: list[int], signals: Signals) -> None:
     for dec in fn.decorator_list:
-        if not isinstance(dec, ast.Call) or not _dotted(dec.func).endswith(".parametrize"):
+        if not isinstance(dec, ast.Call) or not dotted_name(dec.func).endswith(".parametrize"):
             continue
         rows = _argument(dec, 1, "argvalues")
         if isinstance(rows, ast.List | ast.Tuple):

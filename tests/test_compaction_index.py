@@ -232,6 +232,39 @@ def test_deep_elif_is_indexed_once_and_retains_structural_clone(tmp_path):
     assert {item["path"] for item in cluster["occurrences"]} == {"tests/test_deep.py", "tests/test_peer.py"}
 
 
+def test_mixed_python_newlines_preserve_definition_spans(tmp_path):
+    repo = tmp_path / "repo"
+    source = "def first():\r    if True:\n        pass\n    return 1\rdef second():\r    return 2\r\n"
+    base = init_git_repo(repo, {"app.py": source})
+    head = commit_files(repo, "edit second", {"app.py": source.replace("return 2", "return 3")})
+    report = build_compaction_index(repo, base, head)
+    assert not report["limitations"]
+    assert [(s["name"], s["lineno"], s["diff_provenance"]) for s in report["symbols"]] == [
+        ("first", 1, "preexisting_base"), ("second", 5, "modified_in_diff")]
+
+
+def test_non_regular_test_paths_are_counted_without_reading_their_targets(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    target = subprocess.check_output(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=b"model.py")
+    for mode, oid, path in [("120000", target.decode().strip(), "tests/test_link.py"),
+                            ("160000", base, "tests/test_submodule.py")]:
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo", mode, oid, path], cwd=repo, check=True)
+    head = commit_files(repo, "links", {"app.py": "pass\n"})
+    hints = build_compaction_index(repo, base, head)["test_hygiene"]
+    assert (hints["status"], hints["analyzed_paths"], hints["omitted_paths"]) == ("unavailable", 0, 2)
+    assert hints["limitations"] == ["non-regular-test-file"]
+
+
+def test_blank_context_without_git_prefix_preserves_added_test_coordinates(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"test_api.py": "import pytest\n\ndef test_old(): pass\n"})
+    subprocess.run(["git", "config", "diff.suppressBlankEmpty", "true"], cwd=repo, check=True)
+    head = commit_files(repo, "insert", {"test_api.py": "import pytest\n\ndef test_new(): pass\ndef test_old(): pass\n"})
+    hints = build_compaction_index(repo, base, head)["test_hygiene"]
+    assert hints["pointers"]["missing_visible_assert"] == ["test_api.py:3"]
+
+
 def test_binary_test_discloses_missing_hunks_without_losing_text_peers(tmp_path):
     repo = tmp_path / "repo"
     base = init_git_repo(repo, {".gitattributes": "test_binary.py -diff\n"})
@@ -486,6 +519,31 @@ def test_near_clones_merge_overlapping_windows_and_exclude_unchanged_files(tmp_p
     assert longest["scope"] == scope and longest["token_count"] > 140
     assert [(o["symbol"], o["start_line"], o["end_line"]) for o in longest["occurrences"]] == [
         ("combine", 1, 20), ("scale", 1, 20)]
+
+
+def test_unchanged_config_with_large_integer_settings_is_indexed(tmp_path):
+    repo = tmp_path / "repo"
+    mask = "0x" + "f" * 4096
+    base = init_git_repo(repo, {"configs/masks.py": f"MASK = {mask}\nOFFSET = -{mask}\n"})
+    source = f"class Config:\n    MASK = +{mask}\n    OFFSET = -{mask[:-1]}0\ndef run(x={mask}): pass\n"
+    head = commit_files(repo, "defaults", {"app.py": source})
+    result = build_compaction_index(repo, base, head, out_dir=tmp_path / "out")
+    interface = json.loads((tmp_path / "out" / "interface_index.json").read_bytes())
+    assert {d["name"] for d in interface["declarations"]} == {"Config", "run"}
+    assert result["stats"]["python_files"] == 2 and not result["limitations"]
+    flags = result["new_config_flags"]
+    assert {f["field_name"]: f["zero_config_activation"] for f in flags} == {"MASK": True, "OFFSET": False}
+    assert all(0 < len(f["default"]) <= 120 for f in flags)
+
+
+def test_config_comparisons_use_the_entire_literal_before_display_truncation(tmp_path):
+    repo = tmp_path / "repo"
+    prefix = "a" * 130
+    base = init_git_repo(repo, {"recipes/run.py": f"Options(name='{prefix}2', label='{prefix}1')\n"})
+    head = commit_files(repo, "defaults", {"app.py": f'class Options:\n    name = "{prefix}1"\n    label = "{prefix}1"\n'})
+    flags = build_compaction_index(repo, base, head)["new_config_flags"]
+    assert {f["field_name"]: f["zero_config_activation"] for f in flags} == {"name": False, "label": True}
+    assert {f["default"] for f in flags} == {"'" + prefix[:119]}
 
 
 def test_config_fields_distinguish_refs_from_non_default_settings(tmp_path):
