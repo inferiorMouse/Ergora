@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`288` 个文件（`101,701` 行）
+- **追踪 Python 模块**：`288` 个文件（`101,734` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（76 个文件，33,254 行）
+## `autopilot`（76 个文件，33,287 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（299 行）
@@ -162,7 +162,7 @@
 - **`src/ergora/autopilot/_handoff_evidence.py`**（335 行）
 - **`src/ergora/autopilot/_handoff_files.py`**（227 行）
 - **`src/ergora/autopilot/_handoff_payloads.py`**（234 行）
-- **`src/ergora/autopilot/_handoff_receipts.py`**（300 行）
+- **`src/ergora/autopilot/_handoff_receipts.py`**（302 行）
 - **`src/ergora/autopilot/_incident_projection.py`**（227 行）
   - 公开符号：`class IncidentProjection` (L16), `project_non_completed_incident()` (L137), `read()` (L146), `extract_workspace_diagnostic_signals()` (L213)
 - **`src/ergora/autopilot/_invocation.py`**（522 行）
@@ -185,13 +185,13 @@
   - 公开符号：`control_bindings()` (L25), `bind_context()` (L39), `read_admitted_leaf_bindings()` (L47), `declared_leaf_binding()` (L74), `decision_record_details()` (L157), `decision_events()` (L167)，…（另 12 项）
 - **`src/ergora/autopilot/_receipts.py`**（27 行）
   - 公开符号：`verify_leaf()` (L9)
-- **`src/ergora/autopilot/_records.py`**（113 行）
+- **`src/ergora/autopilot/_records.py`**（114 行）
   - 公开符号：`class StaleEpochError` (L21), `retry_stale_epoch()` (L26), `check_stop()` (L38), `database()` (L53), `admission()` (L59), `projection()` (L67)，…（另 3 项）
 - **`src/ergora/autopilot/_resolution_signals.py`**（152 行）
   - 公开符号：`response_eligible()` (L14), `extract_with_reason()` (L137)
 - **`src/ergora/autopilot/_rollback.py`**（309 行）
-- **`src/ergora/autopilot/_rounds.py`**（391 行）
-  - 公开符号：`admission_coverage()` (L27), `blind_paths()` (L38), `trial_slots()` (L56), `incumbent_at()` (L68), `stagnation_advisory()` (L117), `experiment_ledger()` (L136)，…（另 5 项）
+- **`src/ergora/autopilot/_rounds.py`**（419 行）
+  - 公开符号：`admission_coverage()` (L30), `blind_paths()` (L41), `trial_slots()` (L59), `incumbent_at()` (L71), `stagnation_advisory()` (L120), `experiment_ledger()` (L139)，…（另 5 项）
 - **`src/ergora/autopilot/_routing.py`**（238 行）
   - 公开符号：`verify_run_binding()` (L24), `class LeafAdmissionRejectionError` (L32), `class LeafTask` (L73), `routing_for_leaf()` (L157), `validate_codex_routing()` (L226)
 - **`src/ergora/autopilot/_scheduler.py`**（2138 行）
@@ -226,8 +226,8 @@
 - **`src/ergora/autopilot/external_ops.py`**（479 行）
   - 公开符号：`class ExternalWaitStoppedError` (L37), `operation_for_attempt()` (L56), `class ExternalRequest` (L65), `begin_external_operation()` (L108), `job_handle()` (L137), `bind_external_handle()` (L156)，…（另 11 项）
 - **`src/ergora/autopilot/gpu_job_owner.py`**（61 行）
-- **`src/ergora/autopilot/handoff.py`**（500 行）
-  - 公开符号：`class EvidenceSubmission` (L38), `export_execution_handoff()` (L83), `inspect_handoff()` (L240), `list_handoffs()` (L264), `attach_execution_evidence()` (L301), `verify_evidence_packet()` (L392)，…（另 1 项）
+- **`src/ergora/autopilot/handoff.py`**（502 行）
+  - 公开符号：`class EvidenceSubmission` (L38), `export_execution_handoff()` (L83), `inspect_handoff()` (L241), `list_handoffs()` (L265), `attach_execution_evidence()` (L302), `verify_evidence_packet()` (L394)，…（另 1 项）
 - **`src/ergora/autopilot/observer_input.py`**（848 行）
   - 公开符号：`read()` (L189), `read_incident_projection()` (L195), `lesson_evidence()` (L803)
 - **`src/ergora/autopilot/profiles.py`**（1218 行）

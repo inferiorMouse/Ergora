@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from ergora.autopilot import _records
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete
@@ -189,44 +192,73 @@ def _blob_relpath(number: Any, digest: Any) -> str:
     return f"rounds/{_blob_name(number, digest)}"
 
 
-def _review_blob_relpath(number: int, digest: str) -> str:
-    return f"review-rounds/{_blob_name(number, digest)}"
+class _ReviewBlob(NamedTuple):
+    storage: str
+    prefix: str
+    identity: str
+    label: str
+
+    def reference(self, digest: str) -> dict:
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"Invalid {self.label} digest")
+        return {
+            "schema_version": 1, "storage": self.storage, "blob_sha256": digest,
+            "blob_relpath": f"review-rounds/{self.prefix}-{digest}.json",
+        }
+
+    def check(self, entry: dict) -> None:
+        if not isinstance(entry, dict) or "storage" in entry or not isinstance(entry.get(self.identity), str):
+            raise ValueError(f"Invalid {self.label} payload")
 
 
-def _review_reference(number: int, digest: str) -> dict:
-    return {
-        "schema_version": 1, "storage": "review_round_blob", "round": number,
-        "blob_relpath": _review_blob_relpath(number, digest), "blob_sha256": digest,
-    }
+_REVIEW = _ReviewBlob("review_entry_blob", "review", "reviewer_instance", "Autopilot review entry blob")
+_ADJUDICATION = _ReviewBlob("review_adjudication_blob", "adj", "finding_id", "Autopilot review adjudication blob")
 
 
-def _check_review_round(entry: dict) -> None:
-    if not isinstance(entry, dict) or "storage" in entry or not isinstance(entry.get("reviews"), list):
-        raise ValueError("Invalid Autopilot review round blob payload")
-
-
-def _review_lists(run: dict, *, loading: bool) -> tuple[list, list]:
+def _review_lists(run: dict) -> tuple[list, list, list, list]:
     def entries(container, key):
         if not isinstance(container, dict) or key not in container:
             return []
         value = container[key]
-        if loading and value is None:
-            return []
         if not isinstance(value, list):
-            raise ValueError(f"Invalid Autopilot review round list: {key}")
+            raise ValueError(f"Invalid Autopilot review list: {key}")
         return value
 
+    context = run.get("initial_context")
     report = run.get("acceptance_report")
     ledger = report.get("review_ledger") if isinstance(report, dict) else None
-    return entries(run.get("initial_context"), "prior_review"), entries(ledger, "rounds")
+    return (entries(context, "prior_review"), entries(context, "prior_adjudications"),
+            entries(ledger, "rounds"), entries(ledger, "adjudications"))
 
 
-def _with_reviews(run: dict, prior: list, settled: list) -> dict:
-    if prior:
-        run = {**run, "initial_context": {**run["initial_context"], "prior_review": prior}}
-    if settled:
+def _check_review_order(lists: tuple[list, list, list, list]) -> None:
+    # Compare compact headers and references, never a combined document of reviewer outputs.
+    prior, _, rounds, _ = lists
+    if prior and rounds and canonical_json_bytes(prior) != canonical_json_bytes(rounds[:-1]):
+        raise ValueError("Autopilot review rounds differ from the ordered prior history")
+
+
+def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Callable[[_ReviewBlob, dict], dict]) -> dict:
+    def review_round(header):
+        if not isinstance(header, dict) or "storage" in header or not isinstance(header.get("reviews"), list):
+            raise ValueError("Invalid Autopilot review round header")
+        return {**header, "reviews": [convert(_REVIEW, row) for row in header["reviews"]]}
+
+    prior, carried, rounds, adjudications = lists
+    if prior or carried:
+        context = dict(run["initial_context"])
+        if prior:
+            context["prior_review"] = [review_round(row) for row in prior]
+        if carried:
+            context["prior_adjudications"] = [convert(_ADJUDICATION, row) for row in carried]
+        run = {**run, "initial_context": context}
+    if rounds or adjudications:
         report = run["acceptance_report"]
-        ledger = {**report["review_ledger"], "rounds": settled}
+        ledger = dict(report["review_ledger"])
+        if rounds:
+            ledger["rounds"] = [review_round(row) for row in rounds]
+        if adjudications:
+            ledger["adjudications"] = [convert(_ADJUDICATION, row) for row in adjudications]
         run = {**run, "acceptance_report": {**report, "review_ledger": ledger}}
     return run
 
@@ -272,15 +304,15 @@ def _read_blob(directory: Path, relative: str, digest: str, label: str) -> dict:
     return snapshot
 
 
-def _load_review(directory: Path, number: int, entry: dict) -> dict:
-    if not isinstance(entry, dict) or entry.get("storage") != "review_round_blob":
-        raise ValueError("Invalid Autopilot review round blob discriminator")
+def _load_review(directory: Path, kind: _ReviewBlob, entry: dict) -> dict:
+    if not isinstance(entry, dict) or entry.get("storage") != kind.storage:
+        raise ValueError(f"Invalid {kind.label} discriminator")
     digest = entry.get("blob_sha256", "")
-    expected = _review_reference(number, digest)
+    expected = kind.reference(digest)
     if canonical_json_bytes(expected) != canonical_json_bytes(entry):
-        raise ValueError("Invalid Autopilot review round blob reference")
-    snapshot = _read_blob(directory, expected["blob_relpath"], digest, "Autopilot review round blob")
-    _check_review_round(snapshot)
+        raise ValueError(f"Invalid {kind.label} reference")
+    snapshot = _read_blob(directory, expected["blob_relpath"], digest, kind.label)
+    kind.check(snapshot)
     return snapshot
 
 
@@ -291,6 +323,7 @@ def resolve_round_history(directory: Path, run: dict) -> dict:
         raise RoundHistoryError("Invalid Autopilot round history")
     history = []
     try:
+        _records.run_round(run)
         for number, entry in enumerate(entries, 1):
             snapshot = load_round_history_entry(directory, entry)
             if snapshot["round"] != number:
@@ -298,11 +331,9 @@ def resolve_round_history(directory: Path, run: dict) -> dict:
             history.append(snapshot)
         if history:
             run = {**run, "round_history": history}
-        prior, settled = _review_lists(run, loading=True)
-        return _with_reviews(
-            run, [_load_review(directory, i, entry) for i, entry in enumerate(prior, 1)],
-            [_load_review(directory, i, entry) for i, entry in enumerate(settled, 1)],
-        )
+        lists = _review_lists(run)
+        _check_review_order(lists)
+        return _with_reviews(run, lists, partial(_load_review, directory))
     except (ValueError, RecursionError) as error:
         raise RoundHistoryError(str(error)) from error
 
@@ -340,15 +371,12 @@ def _store_entry(directory: Path, descriptor: int | None, number: int, entry: di
     return ref
 
 
-def _store_reviews(directory: Path, descriptor: int | None, entries: list) -> list:
-    references = []
-    for number, entry in enumerate(entries, 1):
-        _check_review_round(entry)
-        raw = _blob_bytes(entry, "Autopilot review round blob")
-        ref = _review_reference(number, hashlib.sha256(raw).hexdigest())
-        _publish_blob(directory / ref["blob_relpath"], raw, descriptor)
-        references.append(ref)
-    return references
+def _store_review(directory: Path, descriptor: int | None, kind: _ReviewBlob, entry: dict) -> dict:
+    kind.check(entry)
+    raw = _blob_bytes(entry, kind.label)
+    ref = kind.reference(hashlib.sha256(raw).hexdigest())
+    _publish_blob(directory / ref["blob_relpath"], raw, descriptor)
+    return ref
 
 
 @contextmanager
@@ -366,16 +394,16 @@ def _archive_directory(directory: Path, name: str):
 
 def compact_round_history(directory: Path, run: dict) -> dict:
     """Publish all archives before their ordered references can enter a recovery projection."""
-    prior, settled = _review_lists(run, loading=False)
+    lists = _review_lists(run)
     if run.get("round_history"):
         with _archive_directory(directory, "rounds") as descriptor:
             references = [_store_entry(directory, descriptor, number, entry)
                           for number, entry in enumerate(run["round_history"], 1)]
         run = {**run, "round_history": references}
-    if prior or settled:
+    if any(lists):
         with _archive_directory(directory, "review-rounds") as descriptor:
-            run = _with_reviews(run, _store_reviews(directory, descriptor, prior),
-                                _store_reviews(directory, descriptor, settled))
+            run = _with_reviews(run, lists, partial(_store_review, directory, descriptor))
+            _check_review_order(_review_lists(run))
     return run
 
 

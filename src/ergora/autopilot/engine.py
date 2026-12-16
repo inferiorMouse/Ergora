@@ -1542,7 +1542,7 @@ def stop_run(
     @_records.retry_stale_epoch
     def record():
         nonlocal request
-        _, run = _store.load_run_projection(state, run_id)
+        _, run = _store.load_run_projection(state, run_id, strict_round=False)
         if run["status"] in TERMINAL_STATUSES:
             if request is not None:
                 return run, run, None

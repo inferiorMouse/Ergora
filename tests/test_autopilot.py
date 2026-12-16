@@ -1978,6 +1978,55 @@ def release_native_stop(monkeypatch):
     release.set()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX live process cancellation")
+@pytest.mark.parametrize("number", [True, 1.0])
+def test_live_stop_with_corrupt_round(tmp_path, monkeypatch, release_native_stop, number):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ergora.autopilot import _rounds
+
+    state, _ = _make_project(tmp_path, "ap-proj")
+    started = tmp_path / "pid"
+    write_stub_cli(tmp_path, "codex", f"""import os, pathlib, sys, time
+sys.stdin.read()
+pathlib.Path({str(started)!r}).write_text(str(os.getpid()))
+time.sleep(60)
+""")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
+    config = {"project": "ap-proj", "workflow": "evidence-report", "goal": "Check live STOP", "mode": "text-only",
+              "budget": {"wall_seconds": 60, "inactivity_timeout_seconds": 30},
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "xhigh",
+                          "allow_provider_switch": True, "backend_reason": "test"}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    run_id = run["run_id"]
+    directory = _store.run_dir(state, run_id)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        driver = pool.submit(engine.advance_run, state, run_id)
+        try:
+            deadline = time.monotonic() + 15
+            while not (started.exists() and started.read_text()):
+                assert time.monotonic() < deadline and not driver.done()
+                time.sleep(0.025)
+            pid = int(started.read_text())
+            doc = persistence.mutate_run(state, run_id, lambda row: row.update(round=number))
+            assert doc["status"] == "running"
+            for operation in (_store.load_run_state, engine.advance_run):
+                with pytest.raises(ValueError, match="Invalid autopilot run round"):
+                    operation(state, run_id)
+            with pytest.raises(_rounds.RoundHistoryError, match="Invalid autopilot run round"):
+                engine.stop_run(state, run_id, reason="Cancel live reviewer")
+            assert persistence.events(directory)[-1]["event"] == "stop_requested"
+            os.kill(pid, 0)
+        finally:
+            release_native_stop.set()
+        with pytest.raises(ValueError, match="Invalid autopilot run round"):
+            driver.result(timeout=15)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert run_inspection.inspect_run(state, "ap-proj", doc["in_flight"]["agent_run_id"])["run"]["status"] == "cancelled"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX subprocess control & lost-parent recovery verification")
 def test_r4_live_stop_midflight_checkpoint_lost_parent_and_p2_guards(
     tmp_path: Path,
@@ -9026,7 +9075,7 @@ def test_swap_resolves_installed_reviewer_graph(tmp_path, workflow):
     from fixtures.review_support import install_review_fork
 
     state, _ = _make_project(tmp_path)
-    install_review_fork(state, tmp_path / "fork", rename=True)
+    install_review_fork(state, tmp_path / "fork", rename="spec")
     config = {**_REVIEW_CONFIG, "workflow": workflow, "mode": "text-only"}
 
     def routes(swap):

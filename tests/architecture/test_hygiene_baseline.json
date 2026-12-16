@@ -248,7 +248,6 @@
     "test_review_hotspots.py": 8,
     "test_review_packets.py": 6,
     "test_review_partitions.py": 1,
-    "test_round_offload.py": 1,
     "test_rsi_custody_and_triage.py": 5,
     "test_rsi_incident_replay.py": 2,
     "test_rsi_policy.py": 3,

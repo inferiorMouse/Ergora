@@ -151,7 +151,7 @@ def test_round_references_fail_closed(tmp_path, damage):
         ref["blob_relpath"] = f"rounds/round-0001-{ref['blob_sha256'][:12]}.json"
         (directory / ref["blob_relpath"]).write_bytes(raw)
     _write_state(directory, doc)
-    with pytest.raises(ValueError):
+    with pytest.raises(_rounds.RoundHistoryError):
         _store.load_run_state(state, directory.name)
     with pytest.raises(ValueError, match="round blob|symlink|reparse"):
         handoff.export_execution_handoff(state, directory.name, kind="development-work")
@@ -188,16 +188,25 @@ def test_failed_archive_sync_leaves_previous_state_and_retries_exclusively(tmp_p
 
 
 @pytest.mark.parametrize("active", [True, False])
-def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypatch, active):
+@pytest.mark.parametrize("damage", ["missing", "prior_review", "rounds", "prior_adjudications", "adjudications", True, 1.0])
+def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypatch, active, damage):
     state = State(tmp_path / "data")
     directory, run = _run(state)
     _progression.begin_next_round(run, source="operator-acceptance", note="Review")
     run.update(status="running", pending_decision=None, admission={"tool_bindings": {"root/measure": {}}},
                in_flight_leaves=[{"node": "root/measure", "agent_run_id": "original-attempt"}])
     _store.save_run_state(directory, run)
-    original = canonical_json_bytes(persistence.document(directory))
-    blob, = (directory / "rounds").iterdir()
-    blob.unlink()
+    doc = persistence.document(directory)
+    if damage == "missing":
+        blob, = (directory / "rounds").iterdir()
+        blob.unlink()
+    elif not isinstance(damage, str):
+        doc["round"] = damage
+    elif damage.startswith("prior_"):
+        doc["initial_context"] = {damage: None}
+    else:
+        doc["acceptance_report"] = {"review_ledger": {damage: None}}
+    _write_state(directory, doc)
     cancellations = []
 
     def cancel_attempt(_state, snapshot, *, cancel):
@@ -206,11 +215,12 @@ def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypa
         return {}
 
     monkeypatch.setattr(engine._scheduler, "refresh_tool_attempts", cancel_attempt)
-    with _store.advance_lock(directory) if active else nullcontext(), pytest.raises(ValueError, match="round blob"):
+    monkeypatch.setattr(engine._scheduler, "refresh_workspace_attempts", cancel_attempt)
+    with _store.advance_lock(directory) if active else nullcontext(), pytest.raises(_rounds.RoundHistoryError):
         engine.stop_run(state, directory.name, reason="Cancel the original attempt")
     assert _store.read_stop_reason(directory, {}) == "Cancel the original attempt"
-    assert cancellations == ([] if active else run["in_flight_leaves"])
-    assert canonical_json_bytes(persistence.document(directory)) == original
+    assert cancellations == ([] if active else run["in_flight_leaves"] * 2)
+    assert persistence.document(directory) == doc
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows pins the directory against rename")
@@ -264,14 +274,17 @@ def _start_review(base, monkeypatch, owner):
 @pytest.mark.parametrize("damage", [
     "missing", "tamper", "symlink", "linked_directory", "path", "extra", "inline", "order",
     "schema", "digest", "prior_type", "ledger_type", "noncanonical", "storage", "reviews", "invalid_json",
+    "prior_review", "prior_adjudications", "rounds", "adjudications", "inline_adj", "adj_tamper", "wrong_kind",
 ])
 def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, tmp_path, damage):
     state, run = _start_review(base, monkeypatch, owner=True)
     run_id = run["run_id"]
     directory = _store.run_dir(state, run_id)
-    prior = {"reviews": [{"verdict": "approve"}]}
-    run["initial_context"]["prior_review"] = [prior]
-    run["acceptance_report"]["review_ledger"] = {"rounds": [prior, {"reviews": []}]}
+    prior = {"reviews": [{"reviewer_instance": "root/a", "verdict": "approve"}]}
+    current = {"reviews": [{"reviewer_instance": "root/b", "verdict": "approve"}]}
+    decisions = [{"finding_id": "a" * 64, "disposition": "dismissed"}]
+    run["initial_context"].update(prior_review=[prior], prior_adjudications=decisions)
+    run["acceptance_report"]["review_ledger"] = {"rounds": [prior, current], "adjudications": decisions}
     original = copy.deepcopy(run)
     _store.save_run_state(directory, run)
     assert run["initial_context"] == original["initial_context"]
@@ -279,21 +292,29 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
     clean = persistence.document(directory)
     doc = copy.deepcopy(clean)
     ledger = doc["acceptance_report"]["review_ledger"]
-    ref = ledger["rounds"][1]
+    ref = ledger["adjudications"][0] if damage == "adj_tamper" else ledger["rounds"][1]["reviews"][0]
     path = directory / ref["blob_relpath"]
     raw = path.read_bytes()
-    if damage == "missing":
+    if damage in ("prior_review", "prior_adjudications", "rounds", "adjudications"):
+        (doc["initial_context"] if damage.startswith("prior_") else ledger)[damage] = None
+        doc["pending_decision"].update(expires_at_epoch=1, expires_at="1970-01-01T00:00:01Z")
+        assert _checkpoints.checkpoint_is_due(doc, None)
+    elif damage == "inline_adj":
+        ledger["adjudications"] = decisions
+    elif damage == "wrong_kind":
+        ledger["adjudications"] = [ref]
+    elif damage == "missing":
         path.unlink()
-    elif damage == "tamper":
+    elif damage in ("tamper", "adj_tamper"):
         path.write_bytes(raw + b" ")
     elif damage in ("symlink", "linked_directory"):
         _replace_with_link(path if damage == "symlink" else path.parent, tmp_path / "elsewhere")
     elif damage == "path":
-        ref["blob_relpath"] = ledger["rounds"][0]["blob_relpath"]
+        ref["blob_relpath"] = ledger["rounds"][0]["reviews"][0]["blob_relpath"]
     elif damage == "extra":
-        doc["initial_context"]["prior_review"][0]["extra"] = True
+        ref["extra"] = True
     elif damage == "inline":
-        doc["initial_context"]["prior_review"] = [prior]
+        ledger["rounds"][1] = current
     elif damage == "order":
         ledger["rounds"].reverse()
     elif damage == "schema":
@@ -305,10 +326,10 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
     elif damage == "ledger_type":
         ledger["rounds"] = ""
     else:
-        payload = {"noncanonical": raw + b" ", "storage": b'{"reviews":[],"storage":null}',
+        payload = {"noncanonical": raw + b" ", "storage": b'{"reviewer_instance":"root/b","storage":null}',
                    "reviews": b'{"reviews":{}}', "invalid_json": b"{"}[damage]
         digest = hashlib.sha256(payload).hexdigest()
-        ref.update(blob_sha256=digest, blob_relpath=f"review-rounds/round-0002-{digest[:12]}.json")
+        ref.update(blob_sha256=digest, blob_relpath=f"review-rounds/review-{digest}.json")
         (directory / ref["blob_relpath"]).write_bytes(payload)
     _write_state(directory, doc)
     for operation in (
@@ -327,27 +348,29 @@ def test_review_blob_damage_blocks_replay_but_preserves_stop(base, monkeypatch, 
         link = path if damage == "symlink" else path.parent
         link.unlink()
         (tmp_path / "elsewhere").rename(link)
-    elif damage in ("missing", "tamper"):
+    elif damage in ("missing", "tamper", "adj_tamper"):
         path.write_bytes(raw)
     _write_state(directory, clean)
     assert engine.stop_run(state, run_id, reason="Damaged review")["status"] == "stopped"
 
 
-@pytest.mark.parametrize("field", ["prior_review", "rounds"])
+@pytest.mark.parametrize("field", ["prior_review", "rounds", "prior_adjudications", "adjudications"])
 def test_invalid_review_blob_never_commits(tmp_path, field):
     directory, run = _run(State(tmp_path / "data"))
     original = persistence.document(directory)
     container = {}
-    if field == "prior_review":
+    if field.startswith("prior_"):
         run["initial_context"] = container
     else:
         run["acceptance_report"] = {"review_ledger": container}
     for value in (None, {}, [1], [{}], [{"reviews": 1}], [{"reviews": [], "storage": "review_round_blob"}]):
         container[field] = value
-        with pytest.raises(ValueError, match="Invalid Autopilot review round"):
+        with pytest.raises(ValueError, match="Invalid Autopilot review"):
             _store.save_run_state(directory, run)
-    container[field] = [{"reviews": ["x" * MAX_RUN_STATE_BYTES]}]
-    with pytest.raises(ValueError, match="review round blob exceeds the single-round state limit"):
+    payload = "x" * MAX_RUN_STATE_BYTES
+    container[field] = ([{"finding_id": "a" * 64, "reason": payload}] if field.endswith("adjudications")
+                        else [{"reviews": [{"reviewer_instance": "root/a", "summary": payload}]}])
+    with pytest.raises(ValueError, match="blob exceeds the single-round state limit"):
         _store.save_run_state(directory, run)
     assert persistence.document(directory) == original
 

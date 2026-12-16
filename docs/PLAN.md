@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Plan A round 9](delivery/graph-execution.md#review-round-storage) stores each review round once per run in `review-rounds/`. With 800 blockers and 25 citations each, the SQLite record held 3,236 values at settlement and 3,244 after approval. All 505 Autopilot and handoff cases and 42 archive cases passed locally. Rotated four-axis review remains pending. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline.
+[Plan A round 10](delivery/graph-execution.md#review-round-storage) archives each reviewer and carried adjudication separately. The 108,201-value round reopened after approval with 3,430 SQLite values. Handoffs omit repeated observations. STOP records cancellation despite damaged review lists or round numbers. Local tests passed all 510 Autopilot and handoff cases and 63 archive cases. The swapped four-axis verdict is pending. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline.
 
 Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`.
 

@@ -297,4 +297,6 @@ def _verify_live_run_for_handoff(
     )
     if (acceptance.acceptance_source == "auto_accept" or acceptance.evidence_trust is not None) and not acceptance.all_reviews_approved:
         raise ValueError(f"Autopilot run {run['run_id']} requires independent reviewer approval for execution handoff")
-    return acceptance, verified_receipts, canonical_sha256(verified_receipts)
+    # Full observations are required for decision replay. The verified report binds them for export.
+    receipts = [{k: v for k, v in row.items() if k != "review_observation"} for row in verified_receipts]
+    return acceptance, receipts, canonical_sha256(receipts)

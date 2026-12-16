@@ -3121,25 +3121,38 @@ def _check_review_storage(state, run, case):
     doc = json.loads(raw)
     values = _json_values(doc)
     logging.getLogger(__name__).info("%s %s values=%d bytes=%d", case, doc["status"], values, len(raw.encode()))
-    assert values < 10_000
-    refs = doc["acceptance_report"]["review_ledger"]["rounds"]
-    assert len(refs) == len(list((directory / "review-rounds").iterdir())) == 2
-    assert doc["initial_context"]["prior_review"] == refs[:1]
-    rounds = run["acceptance_report"]["review_ledger"]["rounds"]
-    assert loaded["status"] == run["status"] and loaded["initial_context"]["prior_review"] == rounds[:1]
+    assert values < 10_000 and len(raw.encode()) < 256 * 1024
+    stored = doc["acceptance_report"]["review_ledger"]
+    history = run["acceptance_report"]["review_ledger"]
+    rounds = history["rounds"]
+    assert doc["initial_context"]["prior_review"] == stored["rounds"][:-1]
+    assert loaded["status"] == run["status"] and loaded["initial_context"]["prior_review"] == rounds[:-1]
     assert loaded["acceptance_report"] == run["acceptance_report"]
-    for number, (ref, snapshot) in enumerate(zip(refs, rounds, strict=True), 1):
-        digest = canonical_sha256(snapshot)
-        assert ref == {"schema_version": 1, "storage": "review_round_blob", "round": number, "blob_sha256": digest,
-                       "blob_relpath": f"review-rounds/round-{number:04d}-{digest[:12]}.json"}
-        assert (directory / ref["blob_relpath"]).read_bytes() == canonical_json_bytes(snapshot)
-    assert engine.verified_review_history(state, loaded)[0] == rounds
+    files = set()
+
+    def check_entries(refs, entries, prefix, tag):
+        for ref, snapshot in zip(refs, entries, strict=True):
+            digest = canonical_sha256(snapshot)
+            assert ref == {"schema_version": 1, "storage": tag, "blob_sha256": digest,
+                           "blob_relpath": f"review-rounds/{prefix}-{digest}.json"}
+            path = directory / ref["blob_relpath"]
+            assert path.read_bytes() == canonical_json_bytes(snapshot)
+            files.add(path)
+
+    for header, snapshot in zip(stored["rounds"], rounds, strict=True):
+        assert {**header, "reviews": snapshot["reviews"]} == snapshot
+        check_entries(header["reviews"], snapshot["reviews"], "review", "review_entry_blob")
+    carried = history.get("adjudications", [])
+    assert stored.get("adjudications", []) == doc["initial_context"].get("prior_adjudications", [])
+    check_entries(stored.get("adjudications", []), carried, "adj", "review_adjudication_blob")
+    assert set((directory / "review-rounds").iterdir()) == files
+    assert engine.verified_review_history(state, loaded) == (rounds, carried)
     if "owner_clock" in run and run["status"] == "completed":
         assert _owner_receipts.confirm_acceptance(directory, loaded) == canonical_sha256(doc["owner_history"])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-@pytest.mark.parametrize("case", ["approve", "abort", "human", "measured-adoption", "dissent", "owner-1", "owner-4"])
+@pytest.mark.parametrize("case", ["approve", "abort", "human", "measured-adoption", "dissent", "owner-1", "owner-4", "max-refs", "owner-boundary-1"])
 def test_engineering_review_ledger_large_followup(review_ledger_candidates, case, tmp_path, capsys):
     state, config, _, start = review_ledger_candidates
     config["budget"].update(max_prompt_bytes=196_608, max_rounds=1)
@@ -3154,8 +3167,12 @@ decision = 'approve'
 if '"re_review":' in prompt:
     brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
     assert len(brief['required_dispositions']) == 200
-    response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'])
-                                for fid in brief['required_dispositions']]
+    def citations(i):
+        if {case == 'owner-boundary-1'}:
+            return 118 if i < 125 else 117
+        return {128 if case == 'max-refs' else 1}
+    response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'] * citations(i))
+                                for i, fid in enumerate(brief['required_dispositions'])]
     if {case == 'dissent'} and axis == 'correctness':
         decision = 'request-changes'
         response['dispositions'][0]['state'] = 'open'
@@ -3199,15 +3216,76 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
     if case == "measured-adoption":
         assert run["acceptance_report"]["measured_adoption_eligible"] is False
         assert "approve" not in run["pending_decision"]["options"]
+    if case in ("max-refs", "owner-boundary-1"):
+        size = _json_values(settled["rounds"][-1])
+        logging.getLogger(__name__).info("%s round values=%d", case, size)
+        assert size == (108_201 if case == "max-refs" else 99_901)
     _check_review_storage(state, run, case)
     action = "abort" if case in ("abort", "measured-adoption") else "approve"
     options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]) if owner else None
     terminal = engine.decide_run(state, run_id, action, options)
     assert terminal["status"] == ("aborted" if action == "abort" else "completed")
     _check_review_storage(state, terminal, case)
+    if case == "owner-boundary-1":
+        packet = handoff.export_execution_handoff(state, run_id, kind="development-work")
+        hid = packet["handoff_id"]
+        assert all("review_observation" not in row for row in packet["leaf_receipts"])
+        assert handoff.inspect_handoff(state, run_id, hid) == packet
+        assert [item["handoff_id"] for item in handoff.list_handoffs(state, run_id)] == [hid]
+        evidence = handoff.attach_execution_evidence(state, run_id, hid, handoff.EvidenceSubmission([calls], True))
+        assert handoff.verify_evidence_packet(Path(evidence["path"]))["verified"]
+        raw = Path(packet["path"]).read_bytes()
+        assert len(raw) < 128 * 1024
+        logging.getLogger(__name__).info("handoff values=%d bytes=%d", _json_values(json.loads(raw)), len(raw))
     capsys.readouterr()
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == terminal["status"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_large_followup_adjudications(review_ledger_candidates, tmp_path):
+    from fixtures.review_support import install_review_fork
+
+    state, config, _, start = review_ledger_candidates
+    config["auto_accept"] = False
+    reason = "🧪" * 2048
+    prior = None
+    for index, axis in enumerate(("correctness", "spec", "logic"), 1):
+        if index > 1:
+            config["workflow"] = install_review_fork(state, tmp_path / axis, name=f"review-{axis}", rename=axis)
+        reviewer = f"""import json, sys
+prompt = sys.stdin.read()
+response = dict(findings=[], evidence=[], limitations=[])
+decision = 'approve'
+if {index} < 3 and 'Target Leaf: root/{axis} ' in prompt:
+    decision = 'request-changes'
+    row = dict(axis='{axis}', file='src/train.py', summary='Check size', fix='Check sign',
+               severity='P1', trigger='Negative size')
+    if {index} == 2:
+        row.update(basis='regression', justification='Changed expression', evidence_refs=['src/train.py:1'],
+                   contract_violation='Size must be positive', material_consequence='Invalid allocation')
+    response['findings'] = [dict(row, line=i) for i in range(1, 65)]
+result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
+"""
+        run = start(index, prior, "open", reviewer_cli=reviewer)
+        assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+        prior = run["run_id"]
+        history = run["acceptance_report"]["review_ledger"]
+        if index < 3:
+            items = [{"finding_id": fid, "disposition": "dismissed", "reason": reason, "evidence_ref": "x"}
+                     for fid, status in history["states"].items() if status == "open"]
+            assert len(items) == 64
+            accepted = engine.decide_run(state, prior, "approve", engine.DecisionOptions(finding_adjudications=items))
+            assert accepted["status"] == "completed"
+    assert len(history["adjudications"]) == 128
+    assert sum(len(item["reason"].encode()) for item in history["adjudications"]) == 1_048_576
+    assert len(history["states"]) == 128 and set(history["states"].values()) == {"dismissed"}
+    assert len(list((_store.run_dir(state, prior) / "review-rounds").glob("adj-*.json"))) == 128
+    _check_review_storage(state, run, "adjudications")
+    accepted = engine.decide_run(state, prior, "approve")
+    assert accepted["status"] == "completed"
+    _check_review_storage(state, accepted, "adjudications")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
@@ -3276,7 +3354,7 @@ def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_
     # Even a unanimous report must settle every unverified historical blocker.
     unanimous = {"all_reviews_approved": True, "review_ledger": original}
     assert not _settlement._can_auto_accept(first, first["leaves"], unanimous, None)
-    config["workflow"] = install_review_fork(state, tmp_path / "renamed", name="renamed-review", rename=True)
+    config["workflow"] = install_review_fork(state, tmp_path / "renamed", name="renamed-review", rename="spec")
     with pytest.raises(ValueError, match="orphan.*root/correctness"):
         start(2, first["run_id"], "verified")
     config["workflow"] = install_review_fork(state, tmp_path / "fork")
@@ -3450,7 +3528,7 @@ def test_engineering_review_ledger_rejects_unreadable_projection_before_commit(r
     review, = (row for row in run["initial_context"]["prior_review"][0]["reviews"] if row["findings"])
     review["evidence"] = ["a:1"] * 100_001
     assert len(canonical_json_bytes(run)) < engine.MAX_RUN_STATE_BYTES
-    with _store.state_lock(directory), pytest.raises(ValueError, match="Autopilot review round blob exceeds 64 levels / 100000 values"):
+    with _store.state_lock(directory), pytest.raises(ValueError, match="Autopilot review entry blob exceeds 64 levels / 100000 values"):
         _store.save_run_state(directory, run, changes=[("run_completed", {})])
     assert persistence.document(directory) == original and persistence.events(directory) == events
     assert engine.inspect_run(State(state.root), directory.name)["acceptance_report"] == second["acceptance_report"]
@@ -3479,7 +3557,8 @@ def test_engineering_review_ledger_rejects_first_round_prior_adjudications(revie
     with pytest.raises(ValueError, match="Unknown review finding_id"):
         ledger.append([earlier], candidate, current["reviews"], adjudications=forged)
 
-    mutate_run(state, first["run_id"], mirror)
+    mirror(first)
+    _store.save_run_state(_store.run_dir(state, first["run_id"]), first)
     _, edited = _store.load_run_state(state, first["run_id"])
     assert not ledger.settled(edited["initial_context"], edited["acceptance_report"])
     with pytest.raises(ValueError, match="review history differs from the original admission"):
@@ -3596,7 +3675,8 @@ def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates
     mismatch = "review history differs from the original admission"
     directory = _store.run_dir(state, run_id)
     before = persistence.events(directory)
-    mutate_run(state, run_id, inject)
+    inject(second)
+    _store.save_run_state(directory, second)
     with pytest.raises(ValueError, match=mismatch):
         engine.advance_run(state, run_id)
     assert persistence.events(directory) == before
@@ -3613,7 +3693,8 @@ def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates
     mutate_run(state, run_id, lambda doc: doc["initial_context"].update(prior_review=references))
     pending = engine.advance_run(state, run_id)
     assert pending["status"] == "awaiting_acceptance"
-    mutate_run(state, run_id, inject)
+    inject(pending)
+    _store.save_run_state(directory, pending)
     with pytest.raises(ValueError, match=mismatch):
         engine.decide_run(state, run_id, "approve")
     with pytest.raises(ValueError, match=mismatch):

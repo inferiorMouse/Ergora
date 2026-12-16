@@ -4,39 +4,41 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
-## Plan A round 9
+## Plan A round 10
 
 ### Review round storage
 
-Autopilot writes canonical JSON to `review-rounds/round-NNNN-<digest-prefix>.json` under the run directory before committing SQLite. The number starts at one and the filename uses the first 12 lowercase hexadecimal digits of SHA-256. Both `initial_context.prior_review` and `acceptance_report.review_ledger.rounds` hold ordered references with schema version 1, storage tag `review_round_blob`, round number, relative path and full digest. Equal entries at the same position share one file. Finding states and adjudications stay in SQLite. Each save checks the actual record and each round separately. Each round allows 2 MiB, 64 levels and 100,000 JSON values. Admission no longer predicts future decisions or receipts.
+Autopilot keeps ordered round headers in SQLite. Each reviewer in `initial_context.prior_review` and `acceptance_report.review_ledger.rounds` references `review-rounds/review-<sha256>.json` with storage tag `review_entry_blob`. Each carried decision in `prior_adjudications` and `review_ledger.adjudications` references `review-rounds/adj-<sha256>.json` with tag `review_adjudication_blob`. Equal entries share one file per run. Each reference contains exactly the tag, schema version 1, relative path and full SHA-256. Writers sync the pinned archive before committing SQLite. Readers verify regular files, canonical bytes and digests. Each file has its own 2 MiB, 64-level and 100,000-value limit. Back up the run directory with the database. This format rejects inline entries and the previous whole-round references.
 
-Readers reject inline review rounds, altered references, symlinks, damaged bytes and noncanonical payloads. Preserve the entire run directory with the database. When history is damaged, STOP records the request and reports `RoundHistoryError`. The recovery test restores the original archive or reference and retries STOP to reach `stopped`. Workspace diagnostics, repair lessons and trial analysis use the same seven capture checks in `evidence.workspace.capture_complete`.
+All four optional lists reject explicit null on save and replay. For overdue checkpoints and inactive drivers, STOP records `stop_requested` before reporting `RoundHistoryError`. Only STOP defers round validation. With the stored integer changed to `true` or `1.0`, normal reads and advance failed immediately. Both live process tests verified the journal entry, a cancelled native attempt and process exit. Inactive-driver tests checked tool and workspace cancellation against the saved attempt.
 
-Four local reviewer processes each returned 200 P1 findings with 25 citations apiece. The follow-up verified 800 dispositions. SQLite held 3,236 values at `awaiting_acceptance`, 3,244 after approval and 3,242 after a separate abort. Both rounds reopened from exactly two files, including the shared first round. With four human leaf gates the approved row held 3,340 values. With owner receipts it held 3,647 in serial and 3,578 with four concurrent reviewers. An automatic gate paused with one open blocker at `max_rounds`. Operator-attested measured adoption still blocks approval and permits abort. The tests read the raw row, reopen status and verify original review receipts and the decision journal.
+Local reviewers verified 800 dispositions across four leaves. With 128 one-character citations per disposition, the round contained 108,201 values. SQLite held 3,422 at settlement and 3,430 after approval. In a three-candidate test, two approvals dismissed 64 findings apiece. The 128 reasons used 1,048,576 UTF-8 bytes. The third candidate reopened with 128 distinct decision files and 4,540 SQLite values after approval.
 
-Two initial journal replay tests passed raw references to ledger verification and failed before checking the journal. The corrected fixtures reopen the stored run before checking a malformed plan or reversed decisions. The table records the reruns. These Linux source checks use local Git, substitute providers and test sandbox policies. A dash means parallel pytest omitted the deselection count. The selections overlap. Live providers, production isolation, installation, hosted CI and the rotated four-axis verdict remain unverified.
+For each of four serial owner-backed reviewers, 125 dispositions had 118 citations each and 75 had 117 each. The 99,901-value round produced a 487-value handoff. Export, inspection and listing use the same receipt digest after full decision verification removes the need to repeat `review_observation`. Both handoff and evidence writers check the entire tree before publication. The test also attached evidence and verified the saved packet.
+
+The initial adjudication fixture used the old axis name after renaming a reviewer. Correcting the response restored ledger verification. Tightening an archive exception assertion also removed one stale hygiene allowance. The table records pre-commit Linux source tests with local Git, substitute providers and test sandbox policies. Selections overlap. A dash means parallel pytest omitted the deselection count. The separate measurement command reran ten cases. The committed candidate needs its own checks and swapped review. Installation, production isolation and hosted CI remain outside this evidence.
 
 | Pytest selection in command order | Passed | Skipped | Deselected |
 |---|---:|---:|---:|
 | Governance, presets, packets, metrics, experience and shared cases | 468 | 0 | 0 |
 | RSI policy and memory | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| Handoff | 37 | 0 | 137 |
+| Handoff | 40 | 0 | 137 |
 | Storage and sandbox | 18 | 0 | 35 |
 | Checkpoint rollback with FastAPI and MCP | 28 | 0 | 0 |
 | System Python rollback without FastAPI (two HTTP cases) or MCP (one handoff) | 25 | 3 | 0 |
 | Quota and provenance | 60 | 0 | 0 |
 | Workspace trials, timeouts, artifacts and repository views | 22 | 0 | — |
-| Full Autopilot and handoff suites, including both filtered selections above | 505 | 0 | 0 |
-| Round offload and recovery | 42 | 0 | 0 |
+| Full Autopilot and handoff suites, including both filtered selections above | 510 | 0 | 0 |
+| Round offload and recovery | 63 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
 PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
 python3 scripts/dev/gen_code_map.py --check
 ruff check src/ tests/
-ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
-ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,handoff,_handoff_receipts,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
 pyright src/ergora
 PYTHONPATH=src python3 - <<'PY'
 import json
@@ -44,7 +46,7 @@ from pathlib import Path
 from runpy import run_path
 sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
 caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
-names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _rounds _store _owner_receipts _task_context"
+names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _rounds _store handoff _handoff_receipts _owner_receipts _task_context"
 paths = [f"autopilot/{name}.py" for name in names.split()]
 for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py", "improvement/lessons.py", "evidence/workspace.py"]:
     size = sloc((Path("src/ergora") / path).read_text())
@@ -54,6 +56,8 @@ for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.p
         assert size == 1684
     if path == "interfaces/autopilot_cli.py":
         assert size == 1190
+    if path == "autopilot/_scheduler.py":
+        assert size == 1937
 print("docs/PLAN.md", Path("docs/PLAN.md").stat().st_size)
 assert Path("docs/PLAN.md").stat().st_size <= 16000
 PY
@@ -81,14 +85,16 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** compared opening, ordinary and transactional saves through `_persist_run_state`. Run, list and handoff readers share expansion. STOP and both owner checks resolve archives directly. Execution rounds and review rounds share pinned publication and bounded reads. The separate operator evidence file keeps its own format. No review size simulator or callers remain. Tests that pass edited records to ledger verification reload the expanded history. One predicate covers trial stagnation, resolution and diagnostic lessons. Workspace capture writes the flags and reporting explains them individually.
+**Sibling Sweep** found two publication sites with byte checks alone, export and evidence attachment. Both now match their bounded readers. No handoff consumer needs the inline observation. Opening, normal and transactional saves share one compactor. Run, list, handoff and both owner gates expand the same four lists. STOP is the only caller that defers validation. Delete, inspection, tool and GPU ownership checks stay strict.
 
 ```bash
-git grep -nE 'compact_round_history\(|resolve_round_history\(|_persist_run_state\(|minimum_followup_ledger|_check_settled_review_budget|_project_review_attempt|_project_final_checkpoint' -- src/ergora tests
-git grep -nE 'capture_complete|evidence_collection_limit_reached' -- src/ergora/'*.py'
-git grep -nE '(= mutate_run\(|verified_review_history\()' -- tests/test_autopilot*.py
-git grep -n 'verified_review_history(' -- src/ergora
+git grep -nE 'review_observation|receipts_sha256|check_document_tree|bounded=True' -- src/ergora/autopilot/{_acceptance,_agent_receipts,_provenance,_rounds,_store,_handoff*,handoff}.py
+git grep -nE 'load_run_projection\(|_records\.(projection|decode)\(|write_stop_flag\(|resolve_round_history\(|compact_round_history\(|prior_adjudications|prior_review"' -- src/ergora/autopilot
 ```
+
+### Round 9 results
+
+At `9801d155`, whole-round storage passed 505 full Autopilot and handoff cases and 42 archive cases. The one-citation follow-up held 3,236 SQLite values at settlement and 3,244 after approval. Rotated review verified all 11 round 8 findings and reported five distinct defects covered above.
 
 ### Round 8 fixes and verification
 

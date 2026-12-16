@@ -141,6 +141,7 @@ def export_execution_handoff(
         body["owner_head_sha256"] = acceptance.owner_head_sha256
     handoff_sha256 = canonical_sha256(body)
     record = {**body, "handoff_sha256": handoff_sha256}
+    assets.check_document_tree(record, "Autopilot handoff")
     encoded = canonical_json_bytes(record) + b"\n"
     if len(encoded) > _handoff_files.MAX_HANDOFF_BYTES:
         raise ValueError(f"Serialized Autopilot handoff exceeds {_handoff_files.MAX_HANDOFF_BYTES} byte limit")
@@ -373,6 +374,7 @@ def attach_execution_evidence(
     }
     packet_sha256 = canonical_sha256(packet_body)
     persisted = {**packet_body, "packet_sha256": packet_sha256}
+    assets.check_document_tree(persisted, "Autopilot evidence packet")
     encoded = canonical_json_bytes(persisted) + b"\n"
     if len(encoded) > _handoff_files.MAX_EVIDENCE_PACKET_BYTES:
         raise ValueError(f"Serialized evidence packet exceeds {_handoff_files.MAX_EVIDENCE_PACKET_BYTES} byte limit")

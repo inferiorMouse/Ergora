@@ -415,10 +415,10 @@ def delete_run(state: State, run_id: str, fencing_epoch: int) -> None:
                 directory.rename(Path(cleanup) / "retired")
 
 
-def load_run_projection(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
+def load_run_projection(state: State, run_id: str, *, strict_round: bool = True) -> tuple[Path, dict[str, Any]]:
     """STOP can fence active work even with a damaged archive."""
     directory = run_dir(state, run_id)
-    return directory, _checked_projection(directory, _records.projection(state, run_id))
+    return directory, _checked_projection(directory, _records.projection(state, run_id, strict_round=strict_round))
 
 
 def _checked_projection(directory: Path, record: dict) -> dict:

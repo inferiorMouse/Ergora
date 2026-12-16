@@ -64,7 +64,7 @@ def admission(directory: Path, *, timeout: bool = False) -> dict | None:
     return json.loads(row[0]) if row and row[0] else None
 
 
-def projection(state: State, run_id: str) -> dict:
+def projection(state: State, run_id: str, *, strict_round: bool = True) -> dict:
     row = state.read_query(
         lambda db: db.execute(
             "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs WHERE run_id=?", (run_id,)
@@ -72,7 +72,7 @@ def projection(state: State, run_id: str) -> dict:
     )
     if row is None:
         raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
-    return decode(row)
+    return decode(row, strict_round=strict_round)
 
 
 def run_round(run: dict) -> int:
@@ -82,7 +82,7 @@ def run_round(run: dict) -> int:
     return number
 
 
-def decode(row: sqlite3.Row) -> dict:
+def decode(row: sqlite3.Row, *, strict_round: bool = True) -> dict:
     run_id = row["run_id"]
     try:
         record = parse_json(row["document"], f"Autopilot run {run_id}", finite=True, bounded=True)
@@ -92,7 +92,8 @@ def decode(row: sqlite3.Row) -> dict:
             or record.get("run_id") != run_id or record.get("project") != row["project"]
             or record.get("status") != row["status"] or row["fencing_epoch"] < 1):
         raise ValueError(f"Corrupted Autopilot run state: {run_id}")
-    run_round(record)
+    if strict_round:
+        run_round(record)
     record["fencing_epoch"] = row["fencing_epoch"]
     return record
 

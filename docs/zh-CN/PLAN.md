@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-[计划 A 第九轮](delivery/graph-execution.md#审查轮次存储)在每次运行的 `review-rounds/` 中按轮归档，同一轮内容相同的记录只保存一份。800 个阻塞项各含 25 条引用时，SQLite 记录在结算时有 3,236 个值，批准后有 3,244 个值。Autopilot 与交接全量 505 项、归档测试 42 项均在本地通过。四轴轮换复核待执行。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。
+[计划 A 第十轮](delivery/graph-execution.md#审查轮次存储)按审查人及每条继承的裁决分别归档。含 108,201 个值的审查轮次获批后可重开，SQLite 记录仅含 3,430 个值。交接回执省去重复的审查内容。审查列表或轮次编号受损时，STOP 仍会记录取消请求。本地 Autopilot 与交接全量 510 项、归档测试 63 项均通过。四轴交换模型复核结论待出。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。
 
 第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
 
