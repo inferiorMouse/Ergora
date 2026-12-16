@@ -69,7 +69,8 @@ def validate_tracker_binding(binding: dict) -> None:
         loopback_http_only=True,
     )
     contracts.validate(binding, components.COMPONENTS[tool]["configuration"], "tracker binding")
-    allowed = {"tool", "project", "api_url", "token_env"} | ({"api_version"} if tool == "github" else set())
+    parse_proxy_policy(binding)
+    allowed = {"tool", "project", "api_url", "token_env", "no_proxy", "proxy_url", "proxy_mode"} | ({"api_version"} if tool == "github" else set())
     project = binding.get("project")
     if (
         set(binding) - allowed

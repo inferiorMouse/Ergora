@@ -45,12 +45,11 @@ from ergora.agents import (
     session_dispatch,
     session_records,
 )
-from ergora.autopilot import tool_nodes
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
 from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_argv
 from ergora.storage.state import State, resolve_home
-from ergora.storage.urls import redact_proxy_url
+from ergora.storage.urls import direct_https, parse_http_url, redact_proxy_url
 
 
 def _definition_edit_parsers(operations, *, workflow=False) -> None:
@@ -1015,7 +1014,7 @@ def _handle_retrospective_prepare(args, retrospectives) -> int:
 
 def _observer_request(endpoint: str, data: dict) -> dict:
     """Send one bounded JSON request to the operator's metered inference service."""
-    from http.client import HTTPException, HTTPSConnection
+    from http.client import HTTPException
     from socket import SHUT_RDWR
     from threading import Timer
     from time import monotonic
@@ -1029,7 +1028,7 @@ def _observer_request(endpoint: str, data: dict) -> dict:
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise ValueError("Inference deadline expired before connection")
-    connection = HTTPSConnection(url.hostname, url.port, timeout=remaining)
+    connection = direct_https(parse_http_url(endpoint), timeout=remaining)
     timer = None
     try:
         connection.connect()
@@ -1590,7 +1589,7 @@ def _handle_research(args) -> int:
         output = research.run(state, args.project, args.urls, args.max_bytes, args.timeout, args.allow_private, args.id)
         return _emit(output, 0 if output["status"] == "succeeded" else 1)
     operations = {
-        "query": lambda: tool_nodes.invoke_readonly(state, args.project, "research.readonly", {
+        "query": lambda: research.execute_readonly_research(state, args.project, {
             "queries": args.query or [], "urls": args.url or [], "max_bytes": args.max_bytes, "timeout": args.timeout,
         }),
         "list": lambda: research.listing(state, args.project),

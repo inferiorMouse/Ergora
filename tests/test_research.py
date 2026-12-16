@@ -12,6 +12,7 @@ import pytest
 
 import ergora.configuration.projects as projects
 import ergora.improvement.research as research
+from ergora.storage import urls
 from ergora.storage.state import State
 
 
@@ -144,8 +145,8 @@ def test_url_and_byte_boundaries_fail_visibly(source_project):
     assert research.listing(state, "demo")["proposals"] == []
     redirected = research.run(state, "demo", [base + "/redirect"], allow_private=True)
     assert redirected["status"] == "succeeded" and redirected["results"][0]["final_url"].endswith("/page")
-    invalid = research.run(state, "demo", ["file:///etc/passwd"])
-    assert invalid["status"] == "failed"
+    with pytest.raises(ValueError, match="HTTP"):
+        research.run(state, "demo", ["file:///etc/passwd"])
 
 
 def test_fetch_source_pins_validated_ip_without_second_dns_lookup(source_project, tmp_path, monkeypatch):
@@ -306,9 +307,9 @@ def test_snapshot_parent_sync_failure_keeps_the_previous_source_head(source_proj
 
 def test_pinned_https_handler_preserves_default_certificate_and_hostname_checks(monkeypatch):
     import ssl
-    from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request
+    from urllib.request import HTTPSHandler, Request
 
-    opener = research.pinned_opener([], HTTPRedirectHandler())
+    opener = urls.pinned_opener([])
     handler = next(item for item in vars(opener)["handlers"] if isinstance(item, HTTPSHandler))
     observed = []
 
@@ -326,7 +327,7 @@ def test_pinned_https_handler_preserves_default_certificate_and_hostname_checks(
 
 def test_pinned_opener_disables_environment_proxies_by_default(source_project, monkeypatch):
     import socket
-    from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
+    from urllib.request import HTTPSHandler, ProxyHandler, Request
 
     _, base, _, _, _ = source_project
     port = int(base.rsplit(":", 1)[1])
@@ -336,15 +337,15 @@ def test_pinned_opener_disables_environment_proxies_by_default(source_project, m
         monkeypatch.setenv(key, "")
 
     captured_proxies: list[ProxyHandler] = []
-    real_build_opener = research.build_opener
+    real_build_opener = urls.build_opener
 
     def spy_build_opener(*args):
         captured_proxies.extend(item for item in args if isinstance(item, ProxyHandler))
         return real_build_opener(*args)
 
-    monkeypatch.setattr(research, "build_opener", spy_build_opener)
+    monkeypatch.setattr(urls, "build_opener", spy_build_opener)
     addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
-    opener = research.pinned_opener(addresses, HTTPRedirectHandler())
+    opener = urls.pinned_opener(addresses)
     assert len(captured_proxies) == 1
     assert captured_proxies[0].proxies == {}  # pyright: ignore[reportAttributeAccessIssue]
     handlers = opener.handlers  # pyright: ignore[reportAttributeAccessIssue]
@@ -366,14 +367,6 @@ def test_pinned_opener_disables_environment_proxies_by_default(source_project, m
     monkeypatch.setattr(https_handler, "do_open", fake_do_open)
     opener.open(Request("https://example.test/resource"), timeout=5)
     assert seen_https == [("example.test", "https", "/resource")]
-
-    explicit_proxy = ProxyHandler({"http": "http://127.0.0.1:9"})
-    proxied = research.pinned_opener([], HTTPRedirectHandler(), proxy_handler=explicit_proxy)
-    proxied_handlers = [
-        item for item in proxied.handlers if isinstance(item, ProxyHandler)  # pyright: ignore[reportAttributeAccessIssue]
-    ]
-    assert proxied_handlers == [explicit_proxy]
-    assert explicit_proxy.proxies == {"http": "http://127.0.0.1:9"}  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_is_public_unicast_ip_and_resolve_target_reject_non_public_addresses(monkeypatch):
@@ -495,3 +488,21 @@ research.run(State(Path(sys.argv[1])),"demo",[sys.argv[2]],allow_private=True,ru
     resumed = research.run(state, "demo", [base + "/page"], allow_private=True, run_id="rename-crash")
     assert resumed["status"] == "succeeded"
     assert "Version one" in research.proposal(state, "demo", resumed["results"][0]["proposal"])["text"]
+
+
+def test_project_identifiers_block_before_observation_but_preserve_public_commit_urls(source_project):
+    from ergora.improvement import research_gate
+
+    state, _, _, _, _ = source_project
+    project = state.project("demo")
+    repo = project["repo"]
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/team/example-source.git"],
+                   capture_output=True, check=True)
+    (state.root.parent / "repo" / "local_module.py").touch()
+    policy = {"project_terms": research_gate.project_terms(project)}
+    for term in ("example_source", "local module", "re-po", "demo"):
+        with pytest.raises(ValueError, match="sensitive"):
+            research_gate.validate_research_request({"queries": [term]}, policy=policy)
+    target = "https://api.github.com/repos/pytorch/pytorch/commits/" + "abcdef1234" * 4
+    request = {"queries": ["github.com/pytorch/pytorch"], "urls": [target]}
+    assert research_gate.validate_research_request(request, policy=policy)["urls"] == [target]

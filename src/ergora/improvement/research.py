@@ -19,15 +19,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import (
-    HTTPHandler,
-    HTTPRedirectHandler,
-    HTTPSHandler,
-    ProxyHandler,
-    Request,
-    build_opener,
-    proxy_bypass,
-)
+from urllib.request import Request
 
 from ergora.configuration import catalog as components
 from ergora.configuration.bindings import validate_binding
@@ -39,27 +31,6 @@ from ergora.storage.urls import is_public_unicast_ip
 
 URL_CONTROL_OR_WHITESPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 _INVALID_SOURCE_URL_MSG = "Source requires an HTTP(S) URL without credentials, control characters or fragment"
-
-
-def _connect_pinned(addresses: list[tuple], timeout, source_address=None) -> socket.socket:
-    last_error = None
-    for family, socktype, proto, _, sockaddr in addresses:
-        sock = None
-        try:
-            sock = socket.socket(family, socktype, proto)
-            if timeout is not getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", None):
-                sock.settimeout(timeout)
-            if source_address:
-                sock.bind(source_address)
-            sock.connect(sockaddr)
-            return sock
-        except OSError as error:
-            last_error = error
-            if sock is not None:
-                sock.close()
-    if last_error is not None:
-        raise last_error
-    raise OSError("No validated address available for source connection")
 
 
 def _resolve_target(url: str, allow_private: bool = False) -> list[tuple]:
@@ -78,35 +49,6 @@ def _resolve_target(url: str, allow_private: bool = False) -> list[tuple]:
     return addresses
 
 
-def pinned_opener(addresses: list[tuple], no_redirect: HTTPRedirectHandler, *, proxy_handler: ProxyHandler | None = None):
-    """Connect to the caller's resolved addresses while retaining the request hostname for TLS."""
-    class PinnedHTTPConnection(http.client.HTTPConnection):
-        def connect(self):
-            self.sock = _connect_pinned(addresses, self.timeout, getattr(self, "source_address", None))
-
-    class PinnedHTTPSConnection(http.client.HTTPSConnection):
-        def connect(self):
-            sock = _connect_pinned(addresses, self.timeout, getattr(self, "source_address", None))
-            try:
-                tunnel_host = getattr(self, "_tunnel_host", None)
-                server_hostname = tunnel_host if tunnel_host else self.host
-                self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)  # pyright: ignore[reportAttributeAccessIssue]
-            except BaseException:
-                sock.close()
-                raise
-
-    class PinnedHTTPHandler(HTTPHandler):
-        def http_open(self, req):
-            return self.do_open(PinnedHTTPConnection, req)
-
-    class PinnedHTTPSHandler(HTTPSHandler):
-        def https_open(self, req):
-            return self.do_open(PinnedHTTPSConnection, req, context=getattr(self, "_context", None))
-
-    active_proxy = urls.build_proxy_handler(urls.ProxyPolicy()) if proxy_handler is None else proxy_handler
-    return build_opener(active_proxy, no_redirect, PinnedHTTPHandler(), PinnedHTTPSHandler())
-
-
 @dataclass(frozen=True)
 class _Transfer:
     url: str
@@ -114,11 +56,6 @@ class _Transfer:
     max_bytes: int
     deadline: float
     policy: dict
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 def _bind_lifetime(deadline, controller_pid, gate):
@@ -141,24 +78,19 @@ def _bind_lifetime(deadline, controller_pid, gate):
     signal.setitimer(signal.ITIMER_REAL, max(.001, deadline - time.monotonic()))
 
 
-def _opener(target, policy):
-    private = policy.get("allow_private", False)
-    if policy.get("readonly") or policy.get("deny_terms"):
-        endpoint = policy.get("endpoint")
-        if endpoint and urlsplit(target)[:2] != urlsplit(endpoint)[:2]:
-            raise ValueError("Search redirect outside configured provider")
-        research_gate.validate_target(target, policy, endpoint=target.partition("?")[0] == endpoint)
+def _source_request(target, policy):
+    endpoint = policy.get("endpoint")
+    proxied = research_gate.validate_target(target, policy, endpoint=bool(endpoint))
+    if endpoint and urlsplit(target)[:2] != urlsplit(endpoint)[:2]:
+        raise ValueError("Search redirect outside configured provider")
     proxy = urls.parse_proxy_policy(policy)
-    if proxy.via_proxy:
-        parsed = research_gate.source_url(target, allow_private=private)
-        handler = urls.build_proxy_handler(proxy)
-        # An unset environment proxy or NO_PROXY falls back to a pinned connection.
-        if parsed.scheme in vars(handler)["proxies"] and not proxy_bypass(urlsplit(target).netloc):
-            return build_opener(handler, _NoRedirect())
-    return pinned_opener(_resolve_target(target, private), _NoRedirect())
+    request = Request(target, headers={"User-Agent": "Ergora/0.1 source-observer", "Accept-Encoding": "identity"})
+    return request, proxy, proxied
 
 
 def _save_response(response, transfer):
+    if any(value.strip().lower() != "identity" for value in response.headers.get_all("Content-Encoding", [])):
+        raise ValueError("Unsupported source Content-Encoding")
     content_type = response.headers.get_content_type()
     if content_type not in ("text/html", "text/plain", "text/markdown", "application/json",
                             "application/xml", "text/xml", "application/rss+xml"):
@@ -183,10 +115,13 @@ def _save_response(response, transfer):
 
 def _fetch(transfer):
     target = transfer.url
+    proxied = False
     for _ in range(6):
-        opener = _opener(target, transfer.policy)
+        request, proxy, via_proxy = _source_request(target, transfer.policy)
+        proxied |= via_proxy
         try:
-            response = opener.open(Request(target, headers={"User-Agent": "Ergora/0.1 source-observer"}), timeout=15)
+            response = urls.open_http(request, timeout=15, policy=proxy,
+                                      resolve=lambda url=target: _resolve_target(url, transfer.policy.get("allow_private", False)))
         except HTTPError as error:
             error.close()
             if error.code not in (301, 302, 303, 307, 308):
@@ -194,14 +129,20 @@ def _fetch(transfer):
             location = error.headers.get("Location")
             if not location or URL_CONTROL_OR_WHITESPACE_RE.search(location):
                 raise ValueError("Invalid redirect Location") from None
-            target = urljoin(target, location)
+            try:
+                redirected = urljoin(target, location)
+            except ValueError:
+                raise ValueError("Invalid redirect Location") from None
+            if urlsplit(target).scheme == "https" and urlsplit(redirected).scheme != "https":
+                raise ValueError("Refused HTTPS downgrade") from None
+            target = redirected
             continue
         except TimeoutError:
             raise
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException):
             raise ValueError("Source connection failed") from None
         with response:
-            return _save_response(response, transfer)
+            return {**_save_response(response, transfer), "egress_via_proxy": proxied}
     raise ValueError("Too many source redirects")
 
 
@@ -271,37 +212,49 @@ def validate_request(urls: list[str], max_bytes: int, timeout: int):
         raise ValueError("Require 1–10 unique URLs, 1–10000000 total bytes and 1–300 seconds")
 
 
+_HIDDEN = {"script", "style", "noscript", "template", "svg", "math", "iframe"}
+_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_DIRECTIVE = re.compile(
+    r"(?im)^\s*(?:[$#>]\s+|\#!|diff\s|---\s|\+\+\+\s|@@|\*\*\* (?:begin|end) patch|"
+    r"(?:run\s+)?(?:sudo|bash|sh|zsh|powershell|curl|wget|git apply|patch|rm|chmod|exec|pip install)\b)|```"
+)
+
+
 class _Text(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.hidden = 0
+        self.hidden = []
         self.parts = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "noscript"):
-            self.hidden += 1
+        if not self.hidden and tag in ("p", "div", "li", "pre", "br", "code"):
+            self.parts.append("\n")
+        if tag in _HIDDEN:
+            self.hidden.append(tag)
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style", "noscript") and self.hidden:
-            self.hidden -= 1
+        if self.hidden and tag == self.hidden[-1]:
+            self.hidden.pop()
 
     def handle_data(self, data):
-        if not self.hidden and data.strip():
-            self.parts.append(data.strip())
+        if not self.hidden:
+            self.parts.append(data)
 
 
 def text_content(raw: bytes, content_type: str) -> str:
-    text = _visible(raw.decode("utf-8", errors="replace"))
-    if "html" in content_type:
-        parser = _Text()
-        parser.feed(text)
-        parser.close()
-        text = "\n".join(parser.parts)
-    return _visible(text)
+    """Treat markup and invisible controls identically regardless of the supplied MIME type."""
+    parser = _Text()
+    parser.feed(_visible(raw.decode("utf-8", errors="replace")))
+    parser.close()
+    text = _visible("".join(parser.parts))
+    return re.sub(r"<<<(?=BEGIN|END)", "&lt;&lt;&lt;", text, flags=re.I)
 
 
 def _visible(text):
-    return "".join(ch for ch in text if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cf", "Cc", "Cs"))
+    text = re.sub(r"[\U000e0000-\U000e007f]", "", text)
+    visible = "".join(ch for ch in text if ch in ("\n", "\t", "\x1b", "\x9b")
+                      or unicodedata.category(ch) not in ("Cf", "Cc", "Cs"))
+    return _CSI.sub("", visible).replace("\x1b", "").replace("\x9b", "")
 
 
 def get(state: State, project_id: str, run_id: str) -> dict:
@@ -466,7 +419,7 @@ class _Session:
         self.check()
         doc.pop("inflight")
         observation = {"url": url, "final_url": fetched["final_url"], "sha": sha, "content_type": fetched["content_type"],
-                       "observed": now(), "egress_via_proxy": self.request["egress_via_proxy"]}
+                       "observed": now(), "egress_via_proxy": fetched["egress_via_proxy"]}
         doc["results"].append(_record(self.state, doc["project"], self.run_id, observation))
         self.checkpoint()
 
@@ -524,12 +477,11 @@ def run(state: State, project_id: str, urls: list[str], *args, **kwargs) -> dict
     if binding["tool"] != "urls":
         raise ValueError("Research binding does not support URL observations")
     validate_request(urls, options.max_bytes, options.timeout)
-    policy = {**binding, "allow_private": options.allow_private}
-    if binding.get("deny_terms"):
-        for target in urls:
-            research_gate.validate_target(target, policy)
+    private = options.allow_private or binding.get("allow_private", False)
+    policy = {**binding, "allow_private": private}
+    routes = [research_gate.validate_observation(target, policy) for target in urls]
     request = {"urls": urls, "max_bytes": options.max_bytes, "timeout_seconds": options.timeout,
-               "allow_private": options.allow_private, **research_gate.policy_receipt(policy)}
+               "allow_private": private, **research_gate.policy_receipt(policy), "egress_via_proxy": any(routes)}
     return _execute(state, project_id, request, policy, options.run_id or uuid.uuid4().hex)
 
 
@@ -549,7 +501,7 @@ def _search_items(raw):
         fields = [result.get(key, "") for key in ("title", "snippet")]
         if not all(isinstance(field, str) for field in fields) or not any(fields):
             raise ValueError("Search results require a title or snippet")
-        items.append(text_content("\n".join(fields).encode("utf-8", "replace"), "text/html"))
+        items.append(text_content("\n".join(fields).encode("utf-8", "ignore"), "text/html"))
     return items
 
 
@@ -565,11 +517,11 @@ def _brief(state, project_id, observations, search):
     for snapshot in observations:
         sha = snapshot["sha"]
         raw = _verified_snapshot(state, project_id, sha, 1_000_000)
-        excerpts = _search_items(raw) if search else [text_content(raw, "text/html")]
+        excerpts = _search_items(raw) if search else [text_content(raw, snapshot["content_type"])]
         for text in excerpts:
-            if text.strip():
+            if text.strip() and not _DIRECTIVE.search(text):
                 items.append({"untrusted": True, "text": text.strip()[:1024],
-                              "citation": {"sha": sha, "url": snapshot["final_url"]}})
+                              "citation": {"sha256": sha, "final_url": snapshot["final_url"]}})
     return items[:10]
 
 
@@ -577,14 +529,15 @@ def execute_readonly_research(state: State, project_id: str, request: dict, *, a
     """Admit the complete batch before recording it or starting any network children."""
     binding = _binding(state, project_id)
     private = allow_private or binding.get("allow_private", False)
-    policy = {**binding, "readonly": True, "allow_private": private}
+    policy = {**binding, "allow_private": private,
+              "project_terms": research_gate.project_terms(state.project(project_id))}
     audit = research_gate.validate_research_request(request, policy=policy)
     targets = audit["urls"]
     search = binding["tool"] == "search-endpoint"
     if search:
         targets = [binding["endpoint"] + "?" + urlencode({"q": query}) for query in audit["queries"]]
-        for target in targets:
-            research_gate.validate_target(target, policy, endpoint=True)
+        routes = [research_gate.validate_target(target, policy, endpoint=True) for target in targets]
+        audit["egress_via_proxy"] = any(routes)
     run_id = uuid.uuid4().hex
     frozen = {"urls": targets, "timeout_seconds": audit["timeout"], "max_bytes": audit["max_bytes"],
               "allow_private": private, "egress_via_proxy": audit["egress_via_proxy"], "audit": audit}
@@ -593,6 +546,7 @@ def execute_readonly_research(state: State, project_id: str, request: dict, *, a
     document = _execute(state, project_id, frozen, policy, run_id)
     if document["status"] != "succeeded":
         raise ValueError(document.get("error", "Research cancelled"))
-    return {"execution_authorized": False, "egress_via_proxy": audit["egress_via_proxy"], "run_id": run_id,
+    return {"execution_authorized": False, "source_trust": "untrusted_external_evidence", "run_id": run_id,
+            "egress_via_proxy": any(item["egress_via_proxy"] for item in document["results"]),
             "audit": audit, "snapshots": document["results"],
             "brief_items": _brief(state, project_id, document["results"], search)}

@@ -8,11 +8,12 @@ from abc import ABC, abstractmethod
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.issues import identity as issue_sources
+from ergora.storage import urls
 from ergora.storage.state import now
 
 _RESPONSE_LIMIT = 1_048_576
@@ -23,11 +24,6 @@ class _HTTPStatusError(ValueError):
     def __init__(self, operation: str, status: int):
         self.status = status
         super().__init__(f'Tracker {operation} failed with HTTP {status}')
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 class IssueBackend(ABC):
@@ -87,7 +83,7 @@ class IssueBackend(ABC):
         expected = expected_status if expected_status is not None else 200 if method == 'GET' else 201
         try:
             # A write is exactly one HTTP attempt: no redirect or automatic retry.
-            with build_opener(_NoRedirect).open(request, timeout=20) as response:
+            with urls.open_http(request, timeout=20, policy=urls.parse_proxy_policy(self.binding)) as response:
                 if response.status != expected:
                     raise ValueError(f'Tracker {operation} expected HTTP {expected}, received {response.status}')
                 raw = response.read(_RESPONSE_LIMIT + 1)

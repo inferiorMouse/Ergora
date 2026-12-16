@@ -89,8 +89,8 @@ tools: ["finish"]
 _AGY_ISOLATED_EXEC_CODE = (
     "import os, shutil, subprocess, sys\n"
     "home, tmp, _mode = sys.argv[1:4]\n"
-    "network = {k: v for k, v in os.environ.items() if k.upper() in "
-    "('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')}\n"
+    "network = {k: v for k, v in os.environ.items() if k in ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', "
+    "'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')}\n"
     "os.environ.clear()\n"
     "os.environ.update(network, PATH=os.defpath, LANG='C.UTF-8', SHELL='/bin/sh', XDG_RUNTIME_DIR=tmp)\n"
     "os.environ['HOME'] = home\n"

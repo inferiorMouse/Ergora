@@ -13,17 +13,21 @@ COMPONENTS = _manifest["components"]
 # Support transports share the same policy fields across remote providers.
 _PROXY_FIELDS = {
     "proxy_mode": {"enum": ["direct", "env", "explicit"], "default": "direct"},
+    "no_proxy": {"type": "array", "items": {"type": "string", "minLength": 1}},
     "proxy_url": {"type": "string", "minLength": 1},
 }
-COMPONENTS["reme"]["configuration"]["properties"].update(deepcopy(_PROXY_FIELDS))
+for _tool in ("reme", "github", "gitlab"):
+    COMPONENTS[_tool]["configuration"]["properties"].update(deepcopy(_PROXY_FIELDS))
 COMPONENTS["urls"]["configuration"]["properties"].update(
-    **deepcopy(_PROXY_FIELDS), deny_terms={"type": "array", "items": {"type": "string", "minLength": 1}},
+    **deepcopy(_PROXY_FIELDS), trust_proxy_egress={"type": "boolean"},
+    allowed_hosts={"type": "array", "items": {"type": "string", "minLength": 1}},
+    allow_private={"type": "boolean"}, deny_terms={"type": "array", "items": {"type": "string", "minLength": 1}},
 )
 COMPONENTS["urls"]["operations"]["research"].append("research.readonly")
 _search = deepcopy(COMPONENTS["urls"])
 _search.update(implementation="search-endpoint", probe="remote", operations={"research": ["research.readonly"]})
 _search["configuration"]["properties"].update(
-    tool={"const": "search-endpoint"}, endpoint={"type": "string", "format": "uri"}, allow_private={"type": "boolean"},
+    tool={"const": "search-endpoint"}, endpoint={"type": "string", "format": "uri"},
 )
 _search["configuration"]["required"].append("endpoint")
 COMPONENTS["search-endpoint"] = _search

@@ -332,7 +332,7 @@ def test_triage_selects_only_the_escalating_retry(state):
     assert group["taxonomy"] == "infra_host_defect" and group["run_ids"] == ids
     refs = incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
     assert refs == [ref["ref_id"] for ref in packet["evidence_refs"] if ref["key"] == 4]
-    group.update(taxonomy="infra_agent_caused", cluster_key=canonical_sha256(["infra_agent_caused", "signature", "invalid tool"]))
+    group.update(taxonomy="infra_agent_caused", cluster_key=canonical_sha256(["infra_agent_caused", _NODE, "signature", "invalid tool"]))
     with pytest.raises(ValueError, match="Failure absent"):
         incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
 
@@ -595,3 +595,16 @@ def test_read_only_verification_and_decision_inventory(state, packet):
             verify_blob(state, invalid)
     assert rsi.list_optimizations(state)["decisions"] == [reservation]
     assert files() == before
+
+
+def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(state, packet):
+    digest = "e" * 64
+    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+    for letter, error in zip("bcd", ("guard rejected", "gateway 503", "budget exhausted"), strict=True):
+        _seed(state, letter * 16, digest=digest, failure=error)
+    metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
+    assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["budget_exhausted"]
+    record = rsi.reserve_triage(state, project="demo", packet=packet)
+    assert experience.show_run(state, _FIRST)["decisions"] == [record]
+    assert experience.show_run(state, "b" * 16)["decisions"] == []

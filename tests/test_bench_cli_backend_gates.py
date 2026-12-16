@@ -1378,3 +1378,17 @@ def test_antigravity_task_mcp_rejects_oversized_scope_response_limit(tmp_path, m
         adapter.command(req_ok)
     finally:
         adapter.cleanup_invocation(req_ok)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The isolated Antigravity launcher targets Linux")
+def test_antigravity_isolated_launcher_forwards_proxy_case_variants(tmp_path):
+    names = ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
+    proxies = {key: key for name in names for key in (name, name.upper())}
+    result = subprocess.run(
+        [sys.executable, "-c", antigravity._AGY_ISOLATED_EXEC_CODE, str(tmp_path / "home"), str(tmp_path / "tmp"),
+         "task-mcp", sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+        env={**os.environ, **proxies, "UNRELATED_TEST_VARIABLE": "omitted"},
+        check=True, capture_output=True, timeout=15,
+    )
+    observed = json.loads(result.stdout)
+    assert proxies.items() <= observed.items() and "UNRELATED_TEST_VARIABLE" not in observed

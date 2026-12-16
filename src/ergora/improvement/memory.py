@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from types import EllipsisType
 from typing import NamedTuple, Self
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
 from ergora.configuration import catalog as components
 from ergora.improvement.case_markdown import split_front_matter
@@ -368,11 +368,6 @@ def restore(state: State, project_id: str, memory_id: str, revision: int, expect
                 expires_at=selected.get("expires_at"))
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _job(binding: dict, operation: str, payload: dict) -> dict:
     from ergora.configuration.bindings import validate_binding
 
@@ -388,7 +383,7 @@ def _job(binding: dict, operation: str, payload: dict) -> dict:
                       data=json.dumps(payload).encode(), headers=headers)
     proxy = urls.parse_proxy_policy(binding)
     try:
-        with build_opener(urls.build_proxy_handler(proxy), _NoRedirectHandler()).open(request, timeout=15) as response:
+        with urls.open_http(request, timeout=15, policy=proxy) as response:
             data = response.read(2_000_001)
     except HTTPError as error:
         if 300 <= error.code < 400:
