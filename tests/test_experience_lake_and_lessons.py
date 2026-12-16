@@ -615,6 +615,15 @@ def test_exact_attemptless_witness_and_tampered_digest(tmp_path, monkeypatch):
     group["witnesses"][_HOST]["seq"] = 1
     with pytest.raises(ValueError, match="Failure absent"):
         incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+    witness.update(seq=3, ref_id=ref["ref_id"])
+    ref["sha256"] = canonical_sha256(json.loads(
+        state.read_query(lambda db: db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=3", (_HOST,)).fetchone()[0])
+    ))
+    with pytest.raises(ValueError, match="Incident snapshot changed"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"],
+            read_projection=lambda *a, **kw: {"attempts": [], "completeness": "incomplete"},
+        )
 
 
 def test_verified_budget_checkpoint_observes_operator_tightening(tmp_path, monkeypatch):

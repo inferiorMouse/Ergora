@@ -310,8 +310,8 @@ class _GraphRun:
                 return packaging.requester_task(task, self.packaging_selection)
             if node['path'] == self.packaging_selection['recipient']:
                 route = next(item for item in self.receipt['route_decisions'] if item['instance'] == self.pause_before_route)
-                self.packaging_request = packaging.request(self.receipt, route, self.checkpoint_sha, self.recovery, task,
-                                                           graph_inputs._recovery_run_id(self.receipt, node['path']))
+                handoff = packaging.PackagingHandoff(task, graph_inputs._recovery_run_id(self.receipt, node['path']))
+                self.packaging_request = packaging.request(self.receipt, route, self.checkpoint_sha, self.recovery, handoff)
                 return packaging.task(self.packaging_request)
         if 'required_flow_map' in node:
             return self.flow_map_task(node, task, self.frame.opened[node['parent']][node['required_flow_map']])

@@ -65,7 +65,7 @@ def requester_task(task, selected):
 
 
 @dataclass(frozen=True)
-class _Handoff:
+class PackagingHandoff:
     result: dict
     recipient_run_id: str
 
@@ -76,17 +76,16 @@ class _Handoff:
         return evidence
 
 
-def request(receipt, route, checkpoint_sha, recovery, *handoff: *tuple[dict, str], **fields):
+def request(receipt, route, checkpoint_sha, recovery, handoff: PackagingHandoff):
     """Bind the requester's result and the selected recipient run to their original route."""
-    transfer = _Handoff(*handoff, **fields)
     selected = receipt['packaging_consultation']
-    evidence = transfer.checked_evidence(receipt['inputs'])
+    evidence = handoff.checked_evidence(receipt['inputs'])
     if route['selected'] != selected['recipient'] or route['source']['instance'] != selected['requester']:
         raise ValueError('Packaging request differs from its original reviewer and recipient')
     authority = {'recovery_sha256': receipt['recovery_sha256'], 'checkpoint_sha256': checkpoint_sha,
                  'decision_sha256': route['operator_decision_sha256'], 'original_requester': route['source'],
                  'recipient': selected['recipient'], 'recipient_ref': selected['recipient_ref'],
-                 'recipient_run_id': transfer.recipient_run_id, 'deadline_monotonic_ns': recovery['deadline_monotonic_ns']}
+                 'recipient_run_id': handoff.recipient_run_id, 'deadline_monotonic_ns': recovery['deadline_monotonic_ns']}
     payload = {'action': selected['action'], 'question': _QUESTION, **evidence}
     return {'request_id': agent_sources.sha([authority, payload]), 'authority': authority, 'payload': payload}
 

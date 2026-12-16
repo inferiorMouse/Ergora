@@ -199,20 +199,39 @@ def _read_failure(db, packet, group, run, deadline):
     return expected["ref_id"]
 
 
-def _verified_runs(state, packet, ids, deadline):
-    from ergora.autopilot import observer_input
+def _verified_attempts(snapshot):
+    verified = snapshot.get("verified_attempts")
+    if not isinstance(verified, list):
+        raise ValueError("Incident snapshot changed")
+    attempts = {}
+    for entry in verified:
+        if not isinstance(entry, dict) or not isinstance(entry.get("attempt"), str) or not entry["attempt"]:
+            raise ValueError("Incident snapshot changed")
+        attempts[entry["attempt"]] = {
+            "verified": True,
+            "node": entry.get("node"),
+            "status": entry.get("status"),
+        }
+    return attempts
 
+
+def _verified_runs(state, packet, ids, deadline, read_projection=None):
     snapshots = {item["run_id"]: item for item in packet["runs"]}
     for rid in ids:
         if monotonic() >= deadline:
             raise TimeoutError("Advisory budget exhausted")
-        projection = observer_input.read_incident_projection(state, rid, project=packet["project"])
-        if projection["completeness"] != "verified":
-            raise ValueError("Incident snapshot changed")
-        yield {**snapshots[rid], "attempts": {a["attempt"]: a for a in projection["attempts"]}}
+        snapshot = snapshots[rid]
+        if read_projection is not None:
+            projection = read_projection(state, rid, project=packet["project"])
+            if projection["completeness"] != "verified":
+                raise ValueError("Incident snapshot changed")
+            attempts = {a["attempt"]: a for a in projection["attempts"]}
+        else:
+            attempts = _verified_attempts(snapshot)
+        yield {**snapshot, "attempts": attempts}
 
 
-def verify_triage_evidence(state, packet, cluster_key):
+def verify_triage_evidence(state, packet, cluster_key, *, read_projection=None):
     """Recheck admission and read raw evidence in one short, read-only snapshot."""
     group = next((g for g in packet["incidents"] if g["cluster_key"] == cluster_key), None)
     if not group or group["decision"] != "admitted" or not group["actionable"]:
@@ -224,7 +243,7 @@ def verify_triage_evidence(state, packet, cluster_key):
         raise ValueError("Invalid incident cluster")
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
-    runs = list(_verified_runs(local, packet, group["run_ids"], deadline))
+    runs = list(_verified_runs(local, packet, group["run_ids"], deadline, read_projection=read_projection))
 
     def query(db):
         db.execute("BEGIN")

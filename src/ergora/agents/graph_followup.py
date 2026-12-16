@@ -159,8 +159,8 @@ def _observe_packaging_consultation(state, project, directory, composition, rece
         limit = original['result_limit']
         caller = run_inspection.inspect_run(state, project, requester['run_id'], max_result_bytes=limit)
         result = graph_inputs._recover_agent_result(caller, nodes[binding['requester']], requester, receipt)
-        expected = packaging.request(receipt, route, checkpoint['sha256'], original, result['document'],
-                                     graph_inputs._recovery_run_id(receipt, binding['recipient']))
+        handoff = packaging.PackagingHandoff(result['document'], graph_inputs._recovery_run_id(receipt, binding['recipient']))
+        expected = packaging.request(receipt, route, checkpoint['sha256'], original, handoff)
         packaging.verify(directory, packaging.REQUEST, expected)
         issued = {'request_id': expected['request_id'], 'recipient': binding['recipient'],
                   'action': binding['action'], 'deadline_monotonic_ns': original['deadline_monotonic_ns']}

@@ -3,20 +3,24 @@
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import Any, Protocol
 
 from ergora.agents import graph_bindings, graph_inputs
 from ergora.definitions import agents
 from ergora.graph import kernel
 from ergora.storage.assets import canonical_sha256
 
-if TYPE_CHECKING:
-    from ergora.improvement.rsi_policy import ObserverBudget
+
+class ReplayBudget(Protocol):
+    tokens: int
+    deadline: float
+
+    def reserve(self, tokens: int) -> Any: ...
 
 
 @dataclass(frozen=True)
 class ReplayRequest:
-    budget: "ObserverBudget"
+    budget: ReplayBudget
     limits: dict
 
 
