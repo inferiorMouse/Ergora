@@ -293,23 +293,39 @@ def pinned_opener(addresses: list[tuple]):
     return build_opener(ProxyHandler({}), _NoRedirect(), PinnedHTTPHandler(), PinnedHTTPSHandler())
 
 
-def public_proxy_addresses(proxy: str) -> list[tuple]:
-    """Require every possible proxy dial to be public, including DNS answers."""
-    target = parse_http_url(proxy)
+def public_http_addresses(url: str, *, label: str) -> list[tuple]:
+    """Resolve the entire next-hop address set once, rejecting mixed DNS answers."""
+    target = parse_http_url(url)
     require_public_host(target.hostname)
+    port = target.port or (443 if target.scheme == "https" else 80)
     try:
-        addresses = socket.getaddrinfo(target.hostname, target.port or 80, type=socket.SOCK_STREAM)
+        addresses = socket.getaddrinfo(target.hostname, port, type=socket.SOCK_STREAM)
     except OSError:
-        raise ValueError("Cannot resolve public research proxy") from None
+        raise ValueError(f"Cannot resolve public {label}") from None
     if not addresses or not all(isinstance(row[4][0], str) and is_public_unicast_ip(row[4][0]) for row in addresses):
-        raise ValueError("Expected a public research proxy")
+        raise ValueError(f"Expected a public {label}")
     return addresses
 
 
-def open_http(request: Request, *, timeout: float, policy: ProxyPolicy, resolve=None, public_proxy=False):
+@dataclass(frozen=True)
+class HttpRoute:
+    target: ParsedHttpUrl
+    policy: ProxyPolicy
+    proxy: str | None = field(init=False, repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "proxy", proxy_for(self.target, self.policy))
+
+
+def open_http(request: Request, *, timeout: float, policy: ProxyPolicy | HttpRoute, resolve=None, public_proxy=False):
     """Make one request without ambient proxy discovery or automatic redirects."""
     target = parse_http_url(request.full_url, allow_trailing_dot=True, allow_query=True)
-    proxy = proxy_for(target, policy)
+    if isinstance(policy, HttpRoute):
+        if policy.target != target:
+            raise ValueError("HTTP route does not match request target")
+        proxy = policy.proxy
+    else:
+        proxy = proxy_for(target, policy)
     if proxy:
         if target.scheme == "http" and any(request.has_header(k) for k in ("Authorization", "Private-token")):
             raise ValueError("Cannot proxy authenticated plaintext HTTP")
@@ -318,8 +334,8 @@ def open_http(request: Request, *, timeout: float, policy: ProxyPolicy, resolve=
         request.add_unredirected_header("Host", request.host)
         parts = urlsplit(proxy)
         request.set_proxy(parts.netloc + ("" if parts.port else ":80"), "http")
-        if public_proxy and policy.proxy_mode == "explicit":
-            return pinned_opener(public_proxy_addresses(proxy)).open(request, timeout=timeout)
+        if public_proxy:
+            return pinned_opener(public_http_addresses(proxy, label="research proxy")).open(request, timeout=timeout)
     elif resolve:
         return pinned_opener(resolve()).open(request, timeout=timeout)
     return build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout)

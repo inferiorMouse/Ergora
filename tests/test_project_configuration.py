@@ -230,4 +230,41 @@ def test_proxy_inspection_parity_and_digest(legacy_project, capsys, proxy, expec
         assert updated.json()["bindings"]["research"]["proxy_url"] == expected
         settings = client.put("/api/projects/demo/correction-suggestions", json={"enabled": False, "revision": 2})
         assert settings.json()["bindings"]["research"]["proxy_url"] == expected
+        path = "/api/projects/demo/role-bindings"
+        payload = {"revision": 3, "bindings": {"reviewer": {"tool": "codex"}}}
+        preview = client.post(path + "/preview", json=payload)
+        assert preview.status_code == 200
+        applied = client.put(path, json={**payload, "preview_sha256": preview.json()["preview_sha256"]})
+        assert applied.status_code == 200
+        result = applied.json()
+        assert result["project"] == inspect("show", "demo")
+        assert result["configuration"] == inspect("config", "demo")
+        assert result["project"]["bindings"]["research"]["proxy_url"] == expected
+        assert result["configuration"]["layers"]["research"]["binding"]["proxy_url"] == expected
+        assert result["configuration"]["sha256"] == projects.effective_configuration(state.project("demo"))["sha256"]
     assert state.project("demo")["bindings"]["research"]["proxy_url"] == proxy
+
+
+def test_registration_preview_redacts_both_proxy_values():
+    change = {"path": "/bindings/research/proxy_url", "before": "http://user:fixture@proxy.example",
+              "after": "invalid proxy"}
+    assert projects.project_output(change) == {
+        "path": change["path"], "before": "http://proxy.example", "after": "<redacted invalid proxy_url>"}
+
+
+def test_terminal_project_results_redact_proxy_on_apply_and_noop(legacy_project):
+    from ergora.interfaces import tui
+
+    state, project = legacy_project
+    project["bindings"]["research"] = {"tool": "urls", "proxy_mode": "explicit",
+                                       "proxy_url": "http://user:fixture@proxy.example"}
+    with state.transaction() as db:
+        db.execute("UPDATE projects SET document=? WHERE id='demo'", (json.dumps(project),))
+    session = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo"), color=False)
+    listed, = session.handle_line("/dag").data["projects"]
+    assert listed["bindings"]["research"]["proxy_url"] == "http://proxy.example"
+    for changed in (True, False):
+        result = session.handle_line("/backend set reviewer=codex --apply")
+        assert result.status == "ok" and bool(result.data["updated_roles"]) is changed
+        assert result.data["project"]["bindings"]["research"]["proxy_url"] == "http://proxy.example"
+        assert "user:fixture" not in json.dumps(result.data)

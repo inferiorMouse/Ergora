@@ -20,6 +20,7 @@ _TAGS = "".join(chr(i) for i in range(0xE0000, 0xE0080))
 
 @pytest.mark.parametrize("query", [
     "/srv/module.py", "~/notes", "C:\\temp", "file://note", "10.1.2.3", "[::1]", "fd00::5",
+    "ip:fe80::1", "addr:fc00::1", "host:::1", "fe80::1:foo", "ip:::ffff:127.0.0.1",
     "localhost:8080", "a.local", "cache.internal", "Bearer token", "eyJabcd.efgh.ijkl", "ssh-ed25519 ABCD",
     "AKIA" + "X" * 16, "ghp_abc", "github_pat_abc", "glpat-abc", "api_key=short", "sk-abc",
     "abcdef0123456789abcdef01", "abcdXYZ01+defgHIK23/nopQ", "person@example.test", "PrOtEcTeD", "pro%74ected",
@@ -27,7 +28,7 @@ _TAGS = "".join(chr(i) for i in range(0xE0000, 0xE0080))
     "a = print(value)", "2026-01-01 12:00:00 INFO", "x" * 161,
 ])
 def test_sensitive_keywords_never_enter_audit(query):
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError, match=r"restricted or sensitive|compact technical keywords|Invalid research queries") as exc:
         research_gate.validate_research_request({"queries": [query]}, policy={"deny_terms": ["protected"]})
     assert query not in str(exc.value)
 
@@ -183,6 +184,10 @@ def test_proxy_handles_dns_and_revalidates_hops_without_persisting_credentials(b
     credentialed = proxy.replace("://", f"://operator:{_CREDENTIAL}@")
     assert urls.redact_proxy_url(credentialed) == base
     assert proxy not in repr(urls.parse_proxy_policy(policy))
+    with pytest.raises(ValueError, match="embedded credentials") as rejected:
+        urls.ProxyPolicy("explicit", credentialed)
+    assert _CREDENTIAL not in str(rejected.value)
+    assert _CREDENTIAL not in repr(urls.ProxyPolicy("explicit", f"http://{_CREDENTIAL}.example"))
     projects.bind(state, "demo", "research", {"tool": "urls", "deny_terms": ["protected"], "allowed_hosts": ["public.invalid"], **policy}, 1)
     target = "http://public.invalid"
     result = research.execute_readonly_research(state, "demo", {"urls": [target + "/page"]})
@@ -195,7 +200,7 @@ def test_proxy_handles_dns_and_revalidates_hops_without_persisting_credentials(b
         research.execute_readonly_research(state, "demo", {"urls": [target + "/other-host"]})
     assert calls == [target + path for path in ("/page", "/redirect", "/denied", "/other-host")]
     audit = json.dumps([result, research.listing(state, "demo")])
-    assert _CREDENTIAL not in audit and base not in audit
+    assert base not in audit
     assert memory._job({"tool": "reme", "endpoint": base, **policy}, "search", {})["success"]
     assert calls[-1] == "/search"
 
@@ -236,7 +241,8 @@ def test_https_uses_proxy_connect_and_redacts_failed_transport(bridge, capsys):
     with pytest.raises(ValueError, match="connection failed") as error:
         research.execute_readonly_research(state, "demo", {"queries": ["technical error"]})
     assert calls == [("CONNECT", "public.invalid:443")]
-    assert _CREDENTIAL not in str(error.value) + json.dumps(research.listing(state, "demo"))
+    combined = str(error.value) + json.dumps(research.listing(state, "demo"))
+    assert "fixture" not in combined and base not in combined
 
 
 @pytest.mark.parametrize("host", ["127.0.0.2", "127.255.255.255", "LOCALHOST.", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.2]"])
@@ -299,8 +305,8 @@ def test_env_proxy_requires_trust_and_refuses_credentialed_or_missing_route(monk
     monkeypatch.setenv("https_proxy", "http://proxy.invalid")
     with pytest.raises(ValueError, match="allowed_hosts"):
         research_gate.validate_target(target, policy)
-    assert research_gate.validate_target(target, {**policy, "trust_proxy_egress": True})
-    assert not research_gate.validate_target(target, {**policy, "no_proxy": ["public.invalid"]})
+    assert research_gate.validate_target(target, {**policy, "trust_proxy_egress": True}).proxy == "http://proxy.invalid"
+    assert research_gate.validate_target(target, {**policy, "no_proxy": ["public.invalid"]}).proxy is None
 
 
 def test_host_rejects_encoded_responses_and_quarantines_directives(bridge):
@@ -408,9 +414,93 @@ def test_authenticated_plaintext_cannot_reach_explicit_proxy(bridge):
     policy = urls.ProxyPolicy("explicit", base)
     for header in ("Authorization", "Private-Token"):
         request = Request("http://public.invalid/read", headers={header: f"Bearer {_CREDENTIAL}"})
-        with pytest.raises(ValueError, match="authenticated plaintext"):
+        with pytest.raises(ValueError, match="authenticated plaintext") as exc:
             urls.open_http(request, timeout=1, policy=policy)
+        assert _CREDENTIAL not in str(exc.value)
     assert not calls
     projects.bind(state, "demo", "research", {"tool": "urls", "proxy_mode": "explicit", "proxy_url": base}, 1)
     result = research.execute_readonly_research(state, "demo", {"urls": [base + "/page"]}, allow_private=True)
     assert calls == ["/page"] and not result["audit"]["egress_via_proxy"] and not result["egress_via_proxy"]
+
+
+@pytest.mark.parametrize("term", ["std::vector", "torch::Tensor", "std::abs", "foo::123", "2001:4860:4860::8888", "time 12:34:56"])
+def test_query_colons_preserve_public_technical_terms(term):
+    assert research_gate.validate_research_request({"queries": [term]})["queries"] == [term]
+
+
+def test_proxy_dns_set_is_checked_once_before_the_pinned_dial(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+    from urllib.error import URLError
+    from urllib.request import Request
+
+    policy = urls.ProxyPolicy("explicit", "http://proxy.example")
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 80)) for ip in ("8.8.8.8", "10.0.0.1")]
+    lookup = Mock(return_value=addresses)
+    dial = Mock(side_effect=OSError("fixture dial stopped"))
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(socket.socket, "connect", dial)
+
+    def fetch():
+        urls.open_http(Request("https://public.example/"), timeout=1, policy=policy, public_proxy=True)
+
+    with pytest.raises(ValueError, match="public research proxy"):
+        fetch()
+    dial.assert_not_called()
+    addresses.pop()
+    lookup.reset_mock()
+    with pytest.raises(URLError) as exc:
+        fetch()
+    assert "fixture dial stopped" in str(exc.value.reason)
+    lookup.assert_called_once_with("proxy.example", 80, type=socket.SOCK_STREAM)
+    dial.assert_called_once_with(("8.8.8.8", 80))
+
+
+def test_public_binding_requires_public_proxy_in_download_worker(bridge):
+    state, base, calls, _ = bridge
+    binding = {"tool": "urls", "proxy_mode": "explicit", "proxy_url": base, "allowed_hosts": ["public.invalid"]}
+    result = research.run(state, "demo", ["http://public.invalid/page"], public_binding=binding)
+    assert result["status"] == "failed" and "Private source addresses" in result["error"]
+    assert not calls
+
+
+def test_default_policy_round_trip_preserves_frozen_run(bridge):
+    state, base, calls, _ = bridge
+    binding = {"tool": "urls"}
+    explicit = {**binding, "allowed_hosts": [], "trust_proxy_egress": False, "allow_private": False,
+                "deny_terms": [], "proxy_mode": "direct", "no_proxy": []}
+    receipt = research_gate.policy_receipt(binding, egress_via_proxy=False)
+    assert receipt == research_gate.policy_receipt(explicit, egress_via_proxy=False)
+    changed = {**explicit, "deny_terms": ["protected"]}
+    assert receipt["policy_digest"] != research_gate.policy_receipt(changed, egress_via_proxy=False)["policy_digest"]
+    projects.bind(state, "demo", "research", binding, 1)
+    options = research.ObservationOptions(allow_private=True, run_id="stable-observation")
+    first = research.run(state, "demo", [base + "/page"], options)
+    assert first["status"] == "succeeded"
+    projects.bind(state, "demo", "research", explicit, 2)
+    assert research.run(state, "demo", [base + "/page"], options) == first
+    projects.bind(state, "demo", "research", changed, 3)
+    with pytest.raises(ValueError, match="different frozen request"):
+        research.run(state, "demo", [base + "/page"], options)
+    assert calls == ["/page"]
+
+
+def test_route_selection_once_across_admission_receipt_and_transport(bridge, tmp_path, monkeypatch):
+    import time
+    from unittest.mock import Mock
+
+    _, base, calls, _ = bridge
+    target = "http://public.invalid/page"
+    policy = {"tool": "urls", "proxy_mode": "env", "allowed_hosts": ["public.invalid"]}
+    monkeypatch.setenv("http_proxy", base)
+    parse = Mock(wraps=urls.parse_proxy_policy)
+    select = Mock(wraps=urls.proxy_for)
+    monkeypatch.setattr(urls, "parse_proxy_policy", parse)
+    monkeypatch.setattr(urls, "proxy_for", select)
+    audit, routes = research_gate.admit_research_request({"urls": [target]}, policy=policy)
+    monkeypatch.delenv("http_proxy")
+    transfer = research._Transfer(target, tmp_path / "response", 10000, time.monotonic() + 5, policy, routes[target])
+    result = research._fetch(transfer)
+    assert audit["egress_via_proxy"] and result["egress_via_proxy"] and calls == [target]
+    parse.assert_called_once_with(policy)
+    select.assert_called_once_with(urls.parse_http_url(target), urls.ProxyPolicy("env"))

@@ -174,12 +174,9 @@ def _guard_attempt(files):
     return grant, worker, activity_id
 
 
-def _guard_task(files, grant, activity_id, start):
-    opening, attempt, result = start
+def _guard_task(files, grant, activity_id, opening, attempt):
     task = readback_task(opening)
     run_id = grant['run_id']
-    if result is not None and result['run_id'] != run_id:
-        raise ValueError('Readback guard does not bind the original start')
     if training_readback_task(task):
         raise ValueError('Training readback is unavailable')
     waiting = files.load_check(opening, attempt, run_id, task, waiting=True)
@@ -207,9 +204,10 @@ def _guard(home, project, campaign):
     deadline = sampled + remaining
     work_cutoff = deadline - READBACK_CLEANUP_SECONDS
     guard = process_identity.identity(os.getpid())
-    start = files.load()
-    opening, attempt, result = start
-    task = _guard_task(files, grant, activity_id, start)
+    opening, attempt, result = files.load()
+    if result is not None and result['run_id'] != grant['run_id']:
+        raise ValueError('Readback guard does not bind the original start')
+    task = _guard_task(files, grant, activity_id, opening, attempt)
     fenced_publication = receipt_recovery_activity(task) == FIXED_CHECK_RECOVERY_ACTIVITY
     files.write('readback-guard', {'activity_id': activity_id, 'worker': worker, 'guard': guard,
                                    'deadline_monotonic': deadline, 'work_cutoff_monotonic': work_cutoff})

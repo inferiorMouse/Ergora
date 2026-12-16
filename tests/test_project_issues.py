@@ -215,3 +215,24 @@ def test_tracker_transport_is_preserved_outside_identity(source, provider, mode)
     snapshot = issues.capture(source.state, "demo", "7", 3)["snapshot"]
     issue_identity.validate_snapshot(snapshot)
     assert snapshot["payload"]["tracker_binding"] == binding
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_tracker_rejects_invalid_transport_in_live_and_frozen_bindings(source, provider):
+    from ergora.identity import canonical_sha256
+    from ergora.issues import backends
+
+    original = bind(source, provider)
+    source.raw = json.dumps(native(provider)).encode()
+    snapshot = issues.capture(source.state, "demo", "7", 2)["snapshot"]
+    for fields in ({"proxy_mode": "explicit", "proxy_url": "http://user:fixture@proxy.example"},
+                   {"proxy_mode": "explicit"}, {"proxy_url": "http://proxy.example"},
+                   {"no_proxy": ["invalid,entry"]}):
+        binding = {**original, **fields}
+        snapshot["payload"]["tracker_binding"] = binding
+        snapshot["sha256"] = canonical_sha256(snapshot["payload"])
+        for validate, value in ((issue_identity.tracker_identity, binding), (backends.for_binding, binding),
+                                (issue_identity.validate_snapshot, snapshot)):
+            with pytest.raises(ValueError, match="proxy") as exc:
+                validate(value)
+            assert "fixture" not in str(exc.value)

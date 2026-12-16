@@ -8,7 +8,7 @@ import unicodedata
 from collections import Counter
 from math import log2
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 from ergora.identity import canonical_sha256
 from ergora.storage import urls
@@ -31,7 +31,9 @@ _DUMP = re.compile(
 )
 _LOCAL_NAMES = "|".join(suffix.removeprefix(".") for suffix in urls.LOCAL_HOST_SUFFIXES)
 _HOST = re.compile(rf"(?<![\w.-])(?:localhost|(?:[\w-]+\.)+(?:{_LOCAL_NAMES}))\b", re.I)
-_ADDRESS = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}\b|(?<![\w:])[a-f\d]*:[a-f\d.:]*:[a-f\d.:]*(?![\w:])", re.I)
+_ADDRESS = re.compile(
+    r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}\b|(?<!\w)(?:[a-f\d]{1,4}:[a-f\d.:]*:[a-f\d.:]*|::[a-f\d.:]*)(?!\w)", re.I,
+)
 _INVALID = "Research request contains restricted or sensitive data"
 
 
@@ -122,10 +124,11 @@ def validate_route(parsed, policy):
     allowed = {name.rstrip(".").lower() for name in policy.get("allowed_hosts", [])}
     if allowed and host not in allowed:
         raise ValueError("Source host outside allowed_hosts")
-    proxy = urls.proxy_for(parsed, urls.parse_proxy_policy(policy))
-    if proxy and not allowed and policy.get("trust_proxy_egress") is not True:
+    transport = urls.parse_proxy_policy(policy)
+    route = urls.HttpRoute(parsed, transport)
+    if route.proxy and not allowed and policy.get("trust_proxy_egress") is not True:
         raise ValueError("Proxy DNS requires allowed_hosts or trust_proxy_egress")
-    return proxy is not None
+    return route
 
 
 def validate_observation(url, policy):
@@ -135,9 +138,16 @@ def validate_observation(url, policy):
     return validate_target(url, {**policy, "allow_private": True})
 
 
+def check_observation_host(parsed, policy):
+    """Manual observations defer public host checks until the run is recorded."""
+    if not policy.get("allow_private"):
+        urls.require_public_host(parsed.hostname)
+        _check_text(parsed.hostname, _denied(policy))
+
+
 def validate_target(url, policy, *, endpoint=False):
     parsed = source_url(url, allow_private=policy.get("allow_private", False))
-    proxied = validate_route(parsed, policy)
+    route = validate_route(parsed, policy)
     denied = _denied(policy)
     host_terms = _denied({**policy, "project_terms": []}) if endpoint or parsed.is_loopback else denied
     if policy.get("allow_private"):
@@ -152,13 +162,17 @@ def validate_target(url, policy, *, endpoint=False):
     _check_text(query, denied)
     for field in query.split("&"):
         _check_text(field.partition("=")[2], denied, keywords=True)
-    return proxied
+    return route
 
 
 def validate_research_request(request, *, policy=None):
     """Return the exact accepted inputs and non-secret audit fields before any I/O."""
-    if policy is None:
-        policy = {}
+    audit, _ = admit_research_request(request, policy={} if policy is None else policy)
+    return audit
+
+
+def admit_research_request(request, *, policy):
+    """Admit every first hop together, keeping transport details outside the ledger."""
     if not isinstance(request, dict) or not isinstance(policy, dict) or set(request) - {*_LIMITS, "queries", "urls"}:
         raise ValueError("Invalid research request")
     if type(policy.get("allow_private", False)) is not bool:
@@ -175,9 +189,11 @@ def validate_research_request(request, *, policy=None):
     denied = _denied(policy)
     for query in queries:
         _check_text(_decoded(query), denied, keywords=True)
-    routes = [validate_target(url, policy) for url in targets]
-    return {**limits, "queries": queries, "urls": targets, **policy_receipt(policy, limits),
-            "egress_via_proxy": any(routes)}
+    search = policy.get("tool") == "search-endpoint"
+    urls_to_fetch = [policy["endpoint"] + "?" + urlencode({"q": query}) for query in queries] if search else targets
+    routes = {url: validate_target(url, policy, endpoint=search) for url in urls_to_fetch}
+    receipt = policy_receipt({**policy, "limits": limits}, egress_via_proxy=any(r.proxy for r in routes.values()))
+    return {**limits, "queries": queries, "urls": targets, **receipt}, routes
 
 
 def _fold(text):
@@ -246,13 +262,18 @@ def _denied_text(text, terms):
                                       for start in offsets) for term in identifiers)
 
 
-def policy_receipt(policy, limits=None):
-    denied = _denied(policy)
-    proxy = urls.parse_proxy_policy(policy)
-    digest = canonical_sha256({"limits": limits, "no_proxy": proxy.no_proxy,
-                               "allowed_hosts": policy.get("allowed_hosts"), "trust_proxy_egress": policy.get("trust_proxy_egress"),
-                               "deny_terms": denied, "proxy_mode": proxy.proxy_mode,
-                               "proxy": urls.redact_proxy_url(proxy.proxy_url) if proxy.proxy_url else None,
-                               "allow_private": policy.get("allow_private", False),
-                               "tool": policy.get("tool"), "endpoint": policy.get("endpoint")})
-    return {"policy_digest": digest, "egress_via_proxy": proxy.via_proxy}
+def policy_receipt(binding, *, egress_via_proxy: bool):
+    """Hash effective defaults without publishing transport or local identifiers."""
+    normalized = {
+        "tool": binding.get("tool"), "endpoint": binding.get("endpoint"), "limits": binding.get("limits"),
+        "proxy_mode": str(binding.get("proxy_mode") or "direct"),
+        "proxy_url": binding.get("proxy_url"),
+        "no_proxy": list(binding.get("no_proxy") or []),
+        "allowed_hosts": list(binding.get("allowed_hosts") or []),
+        "trust_proxy_egress": bool(binding.get("trust_proxy_egress", False)),
+        "allow_private": bool(binding.get("allow_private", False)),
+        "deny_terms": list(binding.get("deny_terms") or []),
+        "project_terms": _denied(binding)[1],
+        "egress_via_proxy": bool(egress_via_proxy),
+    }
+    return {"policy_digest": canonical_sha256(normalized), "egress_via_proxy": normalized["egress_via_proxy"]}

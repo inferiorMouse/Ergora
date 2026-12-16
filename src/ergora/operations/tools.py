@@ -117,7 +117,30 @@ def _local_check(binding: dict, repo: Path) -> dict:
     return check
 
 
-def _connectivity_probe(binding: dict) -> tuple[str, list[str]]:
+def public_research_addresses(binding: dict) -> list[tuple]:
+    """Check explicit proxy configuration even when the endpoint bypasses it."""
+    policy = urls.parse_proxy_policy(binding)
+    try:
+        addresses = urls.public_http_addresses(policy.proxy_url, label="research proxy") if policy.proxy_url else []
+        if binding.get("tool") == "search-endpoint" or "endpoint" in binding:
+            endpoint = binding.get("endpoint", "")
+            proxy = urls.proxy_for(urls.parse_http_url(endpoint), policy)
+            if proxy is None:
+                return urls.public_http_addresses(endpoint, label="search endpoint")
+            if not policy.proxy_url:
+                return urls.public_http_addresses(proxy, label="research proxy")
+        return addresses
+    except ValueError:
+        raise ValueError("Private research URLs over HTTP require explicit server opt-in") from None
+
+
+def _connectivity_probe(binding: dict, *, require_public: bool = False) -> tuple[str, list[str]]:
+    if require_public:
+        family, _, _, _, address = public_research_addresses(binding)[0]
+        return ("connectivity", [sys.executable, "-c",
+            "import socket,sys; s=socket.socket(int(sys.argv[1]),socket.SOCK_STREAM); "
+            "s.settimeout(30); s.connect((sys.argv[2],int(sys.argv[3]))); s.close()",
+            str(int(family)), address[0], str(address[1])])
     endpoint = urls.parse_http_url(binding["endpoint"])
     proxy = urls.proxy_for(endpoint, urls.parse_proxy_policy(binding))
     if proxy:
@@ -138,7 +161,7 @@ def _probe_value(dimension: str, output: Path) -> str:
     return match.group() if match else "not_confirmed"
 
 
-def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> None:
+def _probe_check(check: dict, binding: dict, repo: Path, deadline: float, *, allow_private_research: bool) -> None:
     tool = binding["tool"]
     commands = []
     if check["installed"] and check["supported"] and components.COMPONENTS[tool]["kind"] == "agent":
@@ -148,11 +171,18 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> Non
             check.update(installed=False, probe_status="failed", task_availability="blocked")
             return
     elif tool in ("reme", "search-endpoint"):
+        require_public = tool == "search-endpoint" and not (allow_private_research and binding.get("allow_private"))
         try:
-            commands.append(_connectivity_probe(binding))
+            commands.append(_connectivity_probe(binding, require_public=require_public))
         except ValueError:
+            if tool == "search-endpoint" and not allow_private_research:
+                raise
             check.update(connectivity="invalid_endpoint", probe_status="failed", task_availability="blocked")
             return
+    _run_probes(commands, check, repo, deadline)
+
+
+def _run_probes(commands, check, repo, deadline):
     if not commands:
         check["probe_status"] = "unsupported" if not check["supported"] else "not_applicable"
         return
@@ -175,11 +205,11 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> Non
                 check[dimension] = "not_confirmed"
 
 
-def doctor(state: State, project_id: str, *, project: dict | None = None,
-           probe: bool = False, timeout: int = 5) -> dict:
+def doctor(state: State, project_id: str | dict, *, probe: bool = False, timeout: int = 5,
+           allow_private_research: bool = True) -> dict:
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
         raise ValueError("Doctor active probe timeout must be 1–30 seconds")
-    project = state.project(project_id) if project is None else project
+    project = state.project(project_id) if isinstance(project_id, str) else project_id
     configuration = projects.effective_configuration(project)
     checks = []
     local_results = {}
@@ -209,10 +239,10 @@ def doctor(state: State, project_id: str, *, project: dict | None = None,
             key = json.dumps(binding, sort_keys=True)
             if key not in active_results:
                 result = deepcopy(local_results[key])
-                _probe_check(result, binding, Path(project["repo"]), deadline)
+                _probe_check(result, binding, Path(project["repo"]), deadline, allow_private_research=allow_private_research)
                 active_results[key] = result
             check.update(deepcopy(active_results[key]))
-    return {"schema_version": 1, "project": project_id, "project_revision": project["revision"],
+    return {"schema_version": 1, "project": project["id"], "project_revision": project["revision"],
             "configuration_sha256": configuration["sha256"], "checks": checks,
             "execution_capabilities": execution_capability_matrix(deadline=deadline),
             "probe": {"requested": probe, "active_budget_seconds": timeout,

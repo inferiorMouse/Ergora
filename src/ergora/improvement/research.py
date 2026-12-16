@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request
 
 from ergora.configuration import catalog as components
@@ -40,12 +40,19 @@ def _resolve_target(url: str, allow_private: bool = False) -> list[tuple]:
 
 
 @dataclass(frozen=True)
+class _Batch:
+    policy: dict
+    routes: dict[str, urls.HttpRoute]
+
+
+@dataclass(frozen=True)
 class _Transfer:
     url: str
     filename: Path
     max_bytes: int
     deadline: float
     policy: dict
+    route: urls.HttpRoute
 
 
 def _bind_lifetime(deadline, controller_pid, gate):
@@ -68,14 +75,12 @@ def _bind_lifetime(deadline, controller_pid, gate):
     signal.setitimer(signal.ITIMER_REAL, max(.001, deadline - time.monotonic()))
 
 
-def _source_request(target, policy):
+def _redirect_route(target, policy):
     endpoint = policy.get("endpoint")
-    proxied = research_gate.validate_target(target, policy, endpoint=bool(endpoint))
+    route = research_gate.validate_target(target, policy, endpoint=bool(endpoint))
     if endpoint and urlsplit(target)[:2] != urlsplit(endpoint)[:2]:
         raise ValueError("Search redirect outside configured provider")
-    proxy = urls.parse_proxy_policy(policy)
-    request = Request(target, headers={"User-Agent": "Ergora/0.1 source-observer", "Accept-Encoding": "identity"})
-    return request, proxy, proxied
+    return route
 
 
 def _save_response(response, transfer):
@@ -106,11 +111,14 @@ def _save_response(response, transfer):
 def _fetch(transfer):
     target = transfer.url
     proxied = False
-    for _ in range(6):
-        request, proxy, via_proxy = _source_request(target, transfer.policy)
-        proxied |= via_proxy
+    if transfer.policy.get("tool") == "urls":
+        research_gate.check_observation_host(transfer.route.target, transfer.policy)
+    for hop in range(6):
+        route = _redirect_route(target, transfer.policy) if hop else transfer.route
+        proxied |= route.proxy is not None
+        request = Request(target, headers={"User-Agent": "Ergora/0.1 source-observer", "Accept-Encoding": "identity"})
         try:
-            response = urls.open_http(request, timeout=15, policy=proxy,
+            response = urls.open_http(request, timeout=15, policy=route,
                                       public_proxy=transfer.policy.get("public_proxy", False),
                                       resolve=lambda url=target: _resolve_target(url, transfer.policy.get("allow_private", False)))
         except HTTPError as error:
@@ -351,8 +359,8 @@ def _record(state, project_id, run_id, observation):
 class _Session:
     """One controller lifetime and its nonrenewable transfer and wall allowances."""
 
-    def __init__(self, state, document, policy):
-        self.state, self.document, self.policy = state, document, policy
+    def __init__(self, state, document, batch: _Batch):
+        self.state, self.document, self.batch = state, document, batch
         self.run_id = document["id"]
         self.folder = state.root / "research-downloads" / self.run_id
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -410,7 +418,8 @@ class _Session:
         partial = self.folder / (uuid.uuid4().hex + ".part")
         doc["inflight"] = {"filename": partial.name, "counted": 0}
         self.checkpoint()
-        fetched = _download(_Transfer(url, partial, remaining, self.deadline, self.policy), self.check, self.progress)
+        transfer = _Transfer(url, partial, remaining, self.deadline, self.batch.policy, self.batch.routes[url])
+        fetched = _download(transfer, self.check, self.progress)
         doc["inflight"]["finished"] = True
         self.checkpoint()
         self.check()
@@ -443,7 +452,7 @@ class _Session:
         self.checkpoint()
 
 
-def _execute(state, project_id, request, policy, run_id):
+def _execute(state, project_id, request, batch: _Batch, run_id):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", run_id):
         raise ValueError("Invalid research run ID")
     locks = state.root / "locks"
@@ -451,7 +460,7 @@ def _execute(state, project_id, request, policy, run_id):
     with file_lock(locks / f"research-{run_id}.lock", blocking=False):
         document = _start(state, project_id, run_id, request)
         if document["status"] == "running":
-            _Session(state, document, policy).execute()
+            _Session(state, document, batch).execute()
     return document
 
 
@@ -481,10 +490,11 @@ def run(state: State, project_id: str, urls: list[str], options: ObservationOpti
     validate_request(urls, options.max_bytes, options.timeout)
     private = options.allow_private or binding.get("allow_private", False)
     policy = {**binding, "allow_private": private, "public_proxy": public_binding is not None}
-    routes = [research_gate.validate_observation(target, policy) for target in urls]
+    routes = {target: research_gate.validate_observation(target, policy) for target in urls}
+    receipt = research_gate.policy_receipt(policy, egress_via_proxy=any(r.proxy for r in routes.values()))
     request = {"urls": urls, "max_bytes": options.max_bytes, "timeout_seconds": options.timeout,
-               "allow_private": private, **research_gate.policy_receipt(policy), "egress_via_proxy": any(routes)}
-    return _execute(state, project_id, request, policy, options.run_id or uuid.uuid4().hex)
+               "allow_private": private, **receipt}
+    return _execute(state, project_id, request, _Batch(policy, routes), options.run_id or uuid.uuid4().hex)
 
 
 def _search_items(raw):
@@ -533,19 +543,14 @@ def execute_readonly_research(state: State, project_id: str, request: dict, *, a
     private = allow_private or binding.get("allow_private", False)
     policy = {**binding, "allow_private": private,
               "project_terms": research_gate.project_terms(state.project(project_id))}
-    audit = research_gate.validate_research_request(request, policy=policy)
-    targets = audit["urls"]
+    audit, routes = research_gate.admit_research_request(request, policy=policy)
     search = binding["tool"] == "search-endpoint"
-    if search:
-        targets = [binding["endpoint"] + "?" + urlencode({"q": query}) for query in audit["queries"]]
-        routes = [research_gate.validate_target(target, policy, endpoint=True) for target in targets]
-        audit["egress_via_proxy"] = any(routes)
     run_id = uuid.uuid4().hex
-    frozen = {"urls": targets, "timeout_seconds": audit["timeout"], "max_bytes": audit["max_bytes"],
+    frozen = {"urls": list(routes), "timeout_seconds": audit["timeout"], "max_bytes": audit["max_bytes"],
               "allow_private": private, "egress_via_proxy": audit["egress_via_proxy"], "audit": audit}
     write_immutable_record(state.root / "research-downloads" / run_id / "request.json",
                            {"project": project_id, "id": run_id, **frozen})
-    document = _execute(state, project_id, frozen, policy, run_id)
+    document = _execute(state, project_id, frozen, _Batch(policy, routes), run_id)
     if document["status"] != "succeeded":
         raise ValueError(document.get("error", "Research cancelled"))
     return {"execution_authorized": False, "source_trust": "untrusted_external_evidence", "run_id": run_id,

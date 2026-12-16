@@ -1,11 +1,12 @@
 import { api } from "./api.js";
+import { app, bindingFor } from "./state.js";
 import {
   $, node, button, pre, lines, short, heading, panel, empty, row,
   field, selectField, checkbox, status, notify, form, modal, table,
 } from "./ui.js";
 
-export function researchView(data, base, { refresh }) {
-  const observing = form(
+function observationForm(data, base, refresh) {
+  return form(
     [
       field("来源 URL（每行一个，最多 10 个）", "urls", "", "textarea", {
         required: true,
@@ -41,6 +42,16 @@ export function researchView(data, base, { refresh }) {
       modal("资料观察结果", pre(result));
     },
   );
+}
+
+export function researchView(data, base, { refresh }) {
+  const { tool } = bindingFor(data, "research");
+  const component = app.bootstrap.tools.research.find((entry) => entry.tool === tool);
+  const canObserve = component?.operations.includes("research.run");
+  const observing = canObserve
+    ? observationForm(data, base, refresh)
+    : node("p", {}, "当前工具仅支持查询。请在终端运行 ",
+        node("code", {}, `ergora project research query ${data.project.id} --query "关键词"`));
   const proposals = data.research.proposals.map((item) =>
     node(
       "div",
@@ -107,13 +118,13 @@ export function researchView(data, base, { refresh }) {
     node(
       "div",
       { className: "grid-two equal-columns" },
-      panel("发起观察", null, observing),
+      panel(canObserve ? "发起观察" : "查询资料", null, observing),
       panel(
         "资料提案",
         null,
         proposals.length
           ? proposals
-          : empty("尚无来源快照。先发起一次资料观察。"),
+          : empty("尚无来源快照。"),
       ),
     ),
     panel(

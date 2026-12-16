@@ -276,7 +276,7 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
         project = state.project(project_id)
         return projects.project_output({
             "project": project, "configuration": projects.effective_configuration(project),
-            "tools": tools.doctor(state, project_id, project=project),
+            "tools": tools.doctor(state, project),
             "agent_runs": run_inspection.runs(state, project_id), "memories": memory.records(state, project_id),
             "skills": skill_assets.versions(state, project_id), "evaluations": evaluation.listing(state, project_id),
             "research": research.listing(state, project_id),
@@ -295,8 +295,8 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     def probe_tools(project_id: str, body: DoctorPayload):
         project = state.project(project_id)
         if not allow_private_research:
-            require_public_research(components.resolve_binding(project, "research")["binding"])
-        return tools.doctor(state, project_id, project=project, probe=True, timeout=body.timeout)
+            require_public_research(components.resolve_binding(project, "research")["binding"], probing=True)
+        return tools.doctor(state, project, probe=True, timeout=body.timeout, allow_private_research=allow_private_research)
 
     @application.get("/api/projects/{project_id}/issues/{issue_id}")
     def project_issue(project_id: str, issue_id: str):

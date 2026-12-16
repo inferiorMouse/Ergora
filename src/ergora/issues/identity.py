@@ -10,7 +10,7 @@ import json
 import math
 import re
 
-from ergora.storage.urls import parse_http_url
+from ergora.storage.urls import parse_http_url, parse_proxy_policy
 
 _APIS = {'github': 'https://api.github.com', 'gitlab': 'https://gitlab.com/api/v4'}
 
@@ -20,6 +20,7 @@ def tracker_identity(binding: dict) -> dict:
     if (not isinstance(binding, dict) or not isinstance(binding.get('tool'), str)
             or binding['tool'] not in _APIS):
         raise ValueError('Select a GitHub or GitLab tracker binding to read issues')
+    parse_proxy_policy(binding)
     provider = binding['tool']
     allowed = {'tool', 'project', 'api_url', 'token_env', 'proxy_mode', 'proxy_url', 'no_proxy'} | ({'api_version'} if provider == 'github' else set())
     project = binding.get('project')

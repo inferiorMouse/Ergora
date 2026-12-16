@@ -104,7 +104,8 @@ def _stage(state, packet, replay, **updates):
     proposal = {**_proposal(packet, replay), **updates}
     doc = rsi.reserve_triage(state, project="demo", packet=packet)
     return rsi.record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"],
-                                      decision_kind="RsiProposal", proposal=proposal)
+                                      decision_kind="RsiProposal", proposal=proposal,
+                                      read_projection=observer_input.read_incident_projection)
 
 
 def _verify(state, doc, replay):
@@ -299,7 +300,8 @@ def test_no_change_single_layer_and_key_stability(state, packet, replay):
             _stage(state, packet, replay, layer=layer)
     doc = rsi.reserve_triage(state, project="demo", packet=packet)
     args = {"optimization_id": doc["id"], "expected_revision": doc["revision"], "decision_kind": "NoChange"}
-    with pytest.raises(ValueError):
+    args["read_projection"] = observer_input.read_incident_projection
+    with pytest.raises(ValueError, match="Expected NoChange"):
         rsi.record_triage_decision(state, **args, reason="skip")
     result = rsi.record_triage_decision(state, **args, reason="not_reproduced")
     assert result["status"] == "no_change" and "builder" not in result
@@ -330,11 +332,13 @@ def test_triage_selects_only_the_escalating_retry(state):
     packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="one")
     group, = packet["incidents"]
     assert group["taxonomy"] == "infra_host_defect" and group["run_ids"] == ids
-    refs = incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+    refs = incident_clusters.verify_triage_evidence(
+        state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
     assert refs == [ref["ref_id"] for ref in packet["evidence_refs"] if ref["key"] == 4]
     group.update(taxonomy="infra_agent_caused", cluster_key=canonical_sha256(["infra_agent_caused", _NODE, "signature", "invalid tool"]))
     with pytest.raises(ValueError, match="Failure absent"):
-        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
 
 
 def test_triage_skill_sync():
@@ -474,6 +478,29 @@ def _native_run(state, digest=None):
         run = engine.decide_run(state, run["run_id"], "approve", opts)
     assert run["status"] == ("completed" if digest else "failed"), run.get("stop_reason")
     return run
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+def test_reservation_rechecks_disk_receipt_without_sqlite_drift(base, monkeypatch, replay):
+    state = _native_project(base, monkeypatch)
+    failed = [_native_run(state) for _ in range(2)]
+    ids = [run["run_id"] for run in failed]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="receipt")
+    assert all("verified_attempts" not in item for item in packet["runs"])
+    reserved = experience.triage_packet(state, packet=packet)
+    assert reserved["status"] == "reserved"
+    path = state.root / "runs" / failed[0]["node_states"][_NODE]["last_run_id"] / "stage-timing.json"
+    path.chmod(0o600)
+    path.write_bytes(b"{}")
+    assert observer_input.read_incident_projection(state, ids[0], project="demo")["completeness"] == "incomplete"
+    with state.connect() as db:
+        for run in packet["runs"]:
+            row = db.execute("""SELECT fencing_epoch, (SELECT max(seq) FROM autopilot_events WHERE run_id=?)
+                                FROM autopilot_runs WHERE run_id=?""", (run["run_id"], run["run_id"])).fetchone()
+            assert tuple(row) == (run["fencing_epoch"], run["latest_seq"])
+    with pytest.raises(ValueError, match="Incident snapshot changed"):
+        experience.record_triage_decision(state, optimization_id=reserved["id"], expected_revision=reserved["revision"],
+                                          decision_kind="RsiProposal", proposal=_proposal(packet, replay))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
@@ -626,3 +653,14 @@ def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, pac
     metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
     assert metrics["eligible_exposures"] == 1 and metrics["verified_completion_rate"] == 1
     assert metrics["new_failure_classes"] == []
+
+
+def test_triage_rejects_missing_reader_before_reservation_or_decision(state, packet):
+    with pytest.raises(TypeError, match="Expected an incident projection reader"):
+        rsi.triage_packet(state, packet=packet, read_projection=None)
+    with pytest.raises(TypeError, match="Expected an incident projection reader"):
+        rsi.record_triage_decision(state, optimization_id="unused", expected_revision=1, decision_kind="NoChange",
+                                   reason="not_reproduced", read_projection=None)
+    with pytest.raises(TypeError, match="Expected an incident projection reader"):
+        incident_clusters.verify_triage_evidence(state, packet, packet["incidents"][0]["cluster_key"], read_projection=None)
+    assert not rsi.list_optimizations(state)["decisions"]

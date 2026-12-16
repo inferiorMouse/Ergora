@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 from types import EllipsisType
-from typing import Any
+from typing import Any, cast
 
 import ergora.autopilot.engine as autopilot_engine
 import ergora.autopilot.supervisor as autopilot_supervisor
@@ -68,15 +68,7 @@ class TuiSession:
         self.shell_stop = Event()
         self.transcript: list[dict[str, str]] = []
         self.checkpoints: list[dict[str, Any]] = []
-        self._cached_autopilot_progress: dict[str, Any] | None = None
-
-    @property
-    def cached_autopilot_progress(self) -> dict[str, Any] | None:
-        return self._cached_autopilot_progress
-
-    @cached_autopilot_progress.setter
-    def cached_autopilot_progress(self, snapshot: dict[str, Any] | None) -> None:
-        self._cached_autopilot_progress = snapshot
+        self.cached_autopilot_progress: dict[str, Any] | None = None
 
     @property
     def goal_state(self) -> LocalGoalState:
@@ -189,7 +181,7 @@ class TuiSession:
             lines.append(f"  {marker} {item.get('id')} -> {item.get('repo')}")
         if not items:
             lines.append("  (none yet — register a project via `ergora project add <id> <repo>`)")
-        return CommandResult(output="\n".join(lines), data={"projects": items})
+        return CommandResult(output="\n".join(lines), data={"projects": projects.project_output(items)})
 
     def _cmd_agents(self, _args: str) -> CommandResult:
         lines = [
@@ -366,7 +358,7 @@ class TuiSession:
         if preview["changed_count"] == 0:
             return CommandResult(
                 output=f"No role bindings changed on {project_id} (remains at rev.{preview['expected_revision']}).",
-                data={"project": self.state.project(project_id), "updated_roles": []},
+                data={"project": projects.project_output(self.state.project(project_id)), "updated_roles": []},
             )
         expected_rev = int(preview["expected_revision"])
         saved = model_routing.apply_role_bindings(
@@ -381,7 +373,7 @@ class TuiSession:
                 f"Updated {len(saved['updated_roles'])} role binding(s) on {saved['project']['id']} "
                 f"(rev.{expected_rev} -> rev.{saved['project']['revision']})."
             ),
-            data=saved,
+            data=cast(dict[str, Any], projects.project_output(saved)),
         )
 
     def _backend_set(self, tokens: list[str]) -> CommandResult:
@@ -520,11 +512,10 @@ class TuiSession:
             f"  Resumed session : {self.resume_session or '(new)'}",
             f"  Turns / Notes   : {len(self.transcript)} turns, {len(self.constraints)} #constraints",
         ]
-        data: dict[str, Any] = {"goal": self.goal_state.to_dict(), "mode": self.mode}
+        data = {"goal": self.goal_state.to_dict(), "mode": self.mode, "autopilot_progress": snapshot}
         if snapshot is not None:
             lines.append("")
             lines.append(_tui_progress.format_autopilot_panel_text(snapshot, events_limit=5))
-            data["autopilot_progress"] = snapshot
         return CommandResult(output="\n".join(lines), data=data)
 
     def _cmd_clear(self, _args: str) -> CommandResult:

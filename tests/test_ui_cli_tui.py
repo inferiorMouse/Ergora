@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
@@ -206,8 +207,25 @@ def test_idle_progress_is_read_once(tmp_path, monkeypatch, command):
         return {"active_run_id": None}
 
     monkeypatch.setattr(supervisor, "load_session", read_session)
+    class App:
+        def create_background_task(self, coroutine):
+            return asyncio.create_task(coroutine)
+
+    reads = []
+    original = session.autopilot_progress_snapshot
+
+    def snapshot(*, events_limit):
+        reads.append(events_limit)
+        return original(events_limit=events_limit)
+
+    monkeypatch.setattr(session, "autopilot_progress_snapshot", snapshot)
     assert session.handle_line(command).status == "ok"
     assert calls == [session.supervisor_session_id]
+    reads.clear()
+    session.cached_autopilot_progress = {"run_id": "stale"}
+    result = asyncio.run(tui._execute_terminal_line(session, command, lambda *a, **kw: None, App()))
+    assert result == (False, "Ready")
+    assert len(reads) == 1 and session.cached_autopilot_progress is None
 
 
 def test_poll_retains_heartbeats_across_read_errors_and_resets_on_run_change(

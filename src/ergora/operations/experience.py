@@ -451,20 +451,8 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     refs = [{"run_id": rid, **ref} for rid, doc in views.items() for ref in doc["evidence_refs"]]
     for doc in views.values():
         _recheck(state, doc)
-    snapshots = [
-        {
-            **{k: doc[k] for k in ("run_id", "fencing_epoch", "latest_seq", "completeness")},
-            "verified_attempts": sorted(
-                (
-                    {"attempt": a["attempt"], "node": a.get("node"), "status": a.get("status")}
-                    for a in doc["attempts"]
-                    if a.get("verified") is True
-                ),
-                key=lambda item: item["attempt"],
-            ),
-        }
-        for doc in views.values()
-    ]
+    snapshots = [{k: doc[k] for k in ("run_id", "fencing_epoch", "latest_seq", "completeness")}
+                 for doc in views.values()]
     for snapshot in snapshots:
         if errors := views[snapshot["run_id"]].get("integrity_errors"):
             snapshot["integrity_errors"] = errors
@@ -494,7 +482,16 @@ def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None
                               milestone=packet["milestone"])
     if fresh != packet:
         raise ValueError("Incident packet differs from verified source evidence")
-    return rsi_custody.triage_packet(state, project=project, packet=packet, policy=policy, budget_ratio=budget_ratio)
+    if budget_ratio is not None:
+        policy = {**(policy or {}), "budget_ratio": budget_ratio}
+    return rsi_custody.triage_packet(state, project=project, packet=packet, policy=policy,
+                                     read_projection=observer_input.read_incident_projection)
+
+
+def record_triage_decision(state, *, optimization_id, expected_revision, decision_kind, **decision):
+    return rsi_custody.record_triage_decision(
+        state, optimization_id=optimization_id, expected_revision=expected_revision, decision_kind=decision_kind,
+        read_projection=observer_input.read_incident_projection, **decision)
 
 
 def assess_adoption(state, *, optimization_id):

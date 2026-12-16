@@ -261,13 +261,17 @@ def test_doctor_probes_proxy_without_claiming_search_or_memory_availability(stat
             monkeypatch.setenv("NO_PROXY", "")
         else:
             route["proxy_url"] = proxy
-        project["bindings"].update(research={"tool": "search-endpoint", "allowed_hosts": ["unresolvable.invalid"], **route},
-                                   memory={"tool": "reme", **route})
-        local = tools.doctor(state, "demo", project=project)
+        project["bindings"]["research"] = {"tool": "search-endpoint", "allowed_hosts": ["unresolvable.invalid"], **route}
+        local = tools.doctor(state, project)
         search = next(row for row in local["checks"] if row["layer"] == "research")
         assert search["installed"] is None and search["authentication"] == "not_required"
         assert search["connectivity"] == search["task_availability"] == "not_checked"
-        result = tools.doctor(state, "demo", project=project, probe=True)
+        refused = tools.doctor(state, project, probe=True)
+        blocked = next(row for row in refused["checks"] if row["layer"] == "research")
+        assert blocked["connectivity"] == "invalid_endpoint" and blocked["task_availability"] == "blocked"
+        project["bindings"]["memory"] = {"tool": "reme", **route}
+        project["bindings"]["research"]["allow_private"] = True
+        result = tools.doctor(state, project, probe=True)
         for layer in ("research", "memory"):
             row = next(item for item in result["checks"] if item["layer"] == layer)
             assert row["probe_status"] == "succeeded" and row["connectivity"] == "tcp_reachable"

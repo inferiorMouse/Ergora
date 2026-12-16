@@ -97,6 +97,7 @@ async def _execute_terminal_line(
     append: Callable[..., None],
     app: Any,
 ) -> tuple[bool, str]:
+    result = None
     stop_poll = asyncio.Event()
     poller = app.create_background_task(_run_live_autopilot_poller(session, stop_poll, append, app))
     try:
@@ -114,7 +115,10 @@ async def _execute_terminal_line(
         poller.cancel()
         with suppress(asyncio.CancelledError):
             await poller
-        await asyncio.to_thread(session.autopilot_progress_snapshot, events_limit=8)
+        if result is not None and "autopilot_progress" in result.data:
+            session.cached_autopilot_progress = result.data["autopilot_progress"]
+        else:
+            await asyncio.to_thread(session.autopilot_progress_snapshot, events_limit=8)
 
 
 def _command_token(document):

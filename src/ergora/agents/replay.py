@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol
 
 from ergora.agents import graph_bindings, graph_inputs
 from ergora.definitions import agents
@@ -11,11 +11,17 @@ from ergora.graph import kernel
 from ergora.storage.assets import canonical_sha256
 
 
+class _LeafAllowance(Protocol):
+    tokens: int
+
+    def invoke(self, send: Callable[[dict], dict], request: dict) -> dict: ...
+
+
 class ReplayBudget(Protocol):
     tokens: int
     deadline: float
 
-    def reserve(self, tokens: int) -> Any: ...
+    def reserve(self, tokens: int) -> _LeafAllowance: ...
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,13 @@ def run_case(manifest, case, directory, request: ReplayRequest, *, send: Callabl
     graph_inputs.bounded_json(result.outputs, graph_inputs.RESULT_LIMIT)
     return {"status": "completed", "outputs": result.outputs, "leaves": replay.leaves,
             **({"tools": replay.tools} if replay.tools else {})}
+
+
+@dataclass(frozen=True)
+class _LeafTicket:
+    request: dict
+    payload: dict
+    allowance: _LeafAllowance
 
 
 class _Replay:
@@ -77,36 +90,36 @@ class _Replay:
         if "model_revision" in self.limits:
             payload["model_revision"] = self.limits["model_revision"]
         allowance = self.budget.reserve(self.limits["max_leaf_tokens"])
-        return kernel.Reservation([kernel.Ticket(path, (request, payload, allowance))])
+        return kernel.Reservation([kernel.Ticket(path, _LeafTicket(request, payload, allowance))])
 
     def dispatch(self, ticket, stop_requested):
         if ticket.path in self.fixtures:
             return ticket.payload["result"]
-        _, payload, allowance = ticket.payload
+        leaf: _LeafTicket = ticket.payload
         if stop_requested():
             raise InterruptedError("Replay stopped before model dispatch")
-        return allowance.invoke(self.send, payload)
+        return leaf.allowance.invoke(self.send, leaf.payload)
 
     def settle(self, ticket, outcome):
         path = ticket.path
         if not outcome.sent:
             if path not in self.fixtures:
-                self.budget.tokens += ticket.payload[2].tokens
+                self.budget.tokens += ticket.payload.allowance.tokens
             return kernel.NodeEffects()
         result = outcome.result()
         if path in self.fixtures:
             self.tools[path] = {"attempt": ticket.payload["attempt"], "result_sha256": canonical_sha256(result)}
         else:
-            request, payload, allowance = ticket.payload
-            self.budget.tokens += allowance.tokens
-            agents.validate_result(result, payload["response_schema"])
+            leaf: _LeafTicket = ticket.payload
+            self.budget.tokens += leaf.allowance.tokens
+            agents.validate_result(result, leaf.payload["response_schema"])
             self.leaves[path] = {
-                "prompt_bytes": request["prompt_bytes"], "prompt_sha256": request["prompt_sha256"],
-                "result": result, "tokens": self.limits["max_leaf_tokens"] - allowance.tokens,
+                "prompt_bytes": leaf.request["prompt_bytes"], "prompt_sha256": leaf.request["prompt_sha256"],
+                "result": result, "tokens": self.limits["max_leaf_tokens"] - leaf.allowance.tokens,
                 "result_sha256": canonical_sha256(result),
             }
-            if "model_revision" in payload:
-                self.leaves[path].update(prompt=payload["prompt"], model_revision=payload["model_revision"])
+            if "model_revision" in leaf.payload:
+                self.leaves[path].update(prompt=leaf.payload["prompt"], model_revision=leaf.payload["model_revision"])
         self.remaining -= len(graph_inputs.bounded_json(result, self.remaining))
         return kernel.NodeEffects({path: {"result": result}})
 

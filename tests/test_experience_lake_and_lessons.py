@@ -600,25 +600,30 @@ def test_exact_attemptless_witness_and_tampered_digest(tmp_path, monkeypatch):
     group, = packet["incidents"]
     assert group["decision"] == "admitted" and group["witnesses"][_HOST]["seq"] == 3
     ref = next(item for item in packet["evidence_refs"] if item["key"] == 3)
-    assert incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"]) == [ref["ref_id"]]
+    assert incident_clusters.verify_triage_evidence(
+        state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection) == [ref["ref_id"]]
     witness = group["witnesses"][_HOST]
     witness["seq"] = 2
     with pytest.raises(ValueError, match="Failure absent"):
-        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
     witness["ref_id"] = next(item["ref_id"] for item in packet["evidence_refs"] if item["key"] == 2)
     with pytest.raises(ValueError, match="Failure absent"):
-        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
     witness.update(seq=3, ref_id=ref["ref_id"])
+    original_sha = ref["sha256"]
     ref["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="sealed event"):
-        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
-    group["witnesses"][_HOST]["seq"] = 1
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
+    ref["sha256"] = original_sha
+    ref_1 = next(item for item in packet["evidence_refs"] if item["key"] == 1)
+    witness.update(seq=1, ref_id=ref_1["ref_id"])
     with pytest.raises(ValueError, match="Failure absent"):
-        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
     witness.update(seq=3, ref_id=ref["ref_id"])
-    ref["sha256"] = canonical_sha256(json.loads(
-        state.read_query(lambda db: db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=3", (_HOST,)).fetchone()[0])
-    ))
     with pytest.raises(ValueError, match="Incident snapshot changed"):
         incident_clusters.verify_triage_evidence(
             state, packet, group["cluster_key"],

@@ -16,7 +16,7 @@ import ergora.improvement.retrospectives as retrospectives
 import ergora.improvement.skill_adoption as skills
 from ergora.configuration import catalog
 from ergora.interfaces.http_models import Payload, RevisionPayload
-from ergora.storage import urls
+from ergora.operations import tools
 from ergora.storage.state import State
 
 
@@ -299,16 +299,13 @@ def _register_evaluation_routes(router: APIRouter, state: State) -> None:
         return evaluation.compare(state, project_id, baseline, candidate)
 
 
-def require_public_research(binding: dict, *, allow_private: bool = False) -> None:
+def require_public_research(binding: dict, *, allow_private: bool = False, probing: bool = False) -> None:
     message = "Private research URLs over HTTP require explicit server opt-in"
     if allow_private or binding.get("allow_private"):
         raise ValueError(message)
-    policy = urls.parse_proxy_policy(binding)
-    if policy.proxy_url:
-        try:
-            urls.public_proxy_addresses(policy.proxy_url)
-        except ValueError:
-            raise ValueError(message) from None
+    # A search probe validates and pins the next hop at the dial boundary.
+    if not probing or binding.get("tool") != "search-endpoint":
+        tools.public_research_addresses(binding)
 
 
 def _register_research_routes(router: APIRouter, state: State, *, allow_private_research: bool) -> None:
