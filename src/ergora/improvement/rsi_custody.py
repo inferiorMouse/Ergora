@@ -475,8 +475,7 @@ def record_verification_and_adopt(state, *, optimization_id, expected_revision, 
 
 
 def assess_adoption(state, *, optimization_id, read_projection, after_runs=None):
-    if not callable(read_projection):
-        raise TypeError("Expected an incident projection reader")
+    incident_clusters.require_projection_reader(read_projection)
     with state.connect() as db:
         doc = _load(db, optimization_id)
         _require_head(db, doc)

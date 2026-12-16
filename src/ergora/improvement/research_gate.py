@@ -165,14 +165,9 @@ def validate_target(url, policy, *, endpoint=False):
     return route
 
 
-def validate_research_request(request, *, policy=None):
-    """Return the exact accepted inputs and non-secret audit fields before any I/O."""
-    audit, _ = admit_research_request(request, policy={} if policy is None else policy)
-    return audit
-
-
-def admit_research_request(request, *, policy):
+def admit_research_request(request, *, policy=None):
     """Admit every first hop together, keeping transport details outside the ledger."""
+    policy = {} if policy is None else policy
     if not isinstance(request, dict) or not isinstance(policy, dict) or set(request) - {*_LIMITS, "queries", "urls"}:
         raise ValueError("Invalid research request")
     if type(policy.get("allow_private", False)) is not bool:
@@ -192,7 +187,7 @@ def admit_research_request(request, *, policy):
     search = policy.get("tool") == "search-endpoint"
     urls_to_fetch = [policy["endpoint"] + "?" + urlencode({"q": query}) for query in queries] if search else targets
     routes = {url: validate_target(url, policy, endpoint=search) for url in urls_to_fetch}
-    receipt = policy_receipt({**policy, "limits": limits}, egress_via_proxy=any(r.proxy for r in routes.values()))
+    receipt = policy_receipt(policy, egress_via_proxy=any(r.proxy for r in routes.values()), limits=limits)
     return {**limits, "queries": queries, "urls": targets, **receipt}, routes
 
 
@@ -262,18 +257,19 @@ def _denied_text(text, terms):
                                       for start in offsets) for term in identifiers)
 
 
-def policy_receipt(binding, *, egress_via_proxy: bool):
+def policy_receipt(binding, *, egress_via_proxy: bool, limits: dict | None = None):
     """Hash effective defaults without publishing transport or local identifiers."""
+    explicit, identifiers = _denied(binding)
     normalized = {
-        "tool": binding.get("tool"), "endpoint": binding.get("endpoint"), "limits": binding.get("limits"),
+        "tool": binding.get("tool"), "endpoint": binding.get("endpoint"), "limits": limits,
         "proxy_mode": str(binding.get("proxy_mode") or "direct"),
         "proxy_url": binding.get("proxy_url"),
         "no_proxy": list(binding.get("no_proxy") or []),
         "allowed_hosts": list(binding.get("allowed_hosts") or []),
         "trust_proxy_egress": bool(binding.get("trust_proxy_egress", False)),
         "allow_private": bool(binding.get("allow_private", False)),
-        "deny_terms": list(binding.get("deny_terms") or []),
-        "project_terms": _denied(binding)[1],
+        "deny_terms": explicit,
+        "project_terms": identifiers,
         "egress_via_proxy": bool(egress_via_proxy),
     }
     return {"policy_digest": canonical_sha256(normalized), "egress_via_proxy": normalized["egress_via_proxy"]}

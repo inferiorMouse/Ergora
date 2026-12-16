@@ -298,6 +298,7 @@ def _inventory(state, doc, after_runs):
 
 def adoption_metrics(state, doc, after_runs, read_projection):
     """Count only settled, candidate-bound exposures with at most one hit per run."""
+    require_projection_reader(read_projection)
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
     outcomes = []

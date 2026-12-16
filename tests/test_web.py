@@ -949,3 +949,50 @@ socket.socket.connect = connect
     assert len(commands) == 1
     check = next(row for row in resp.json()["checks"] if row["layer"] == "research")
     assert check["connectivity"] == "tcp_reachable"
+
+
+def test_search_doctor_bounds_slow_dns_and_falls_back_across_validated_addresses(console, monkeypatch):
+    import socket
+    import time
+
+    from ergora.runtime import processes
+
+    client, state, _ = console
+    binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
+    projects.bind(state, "demo", "research", binding, 1)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: (time.sleep(1.6), [])[1])
+    started = time.monotonic()
+    resp = client.post("/api/projects/demo/doctor", json={"timeout": 1})
+    elapsed = time.monotonic() - started
+    assert resp.status_code == 200 and elapsed < 1.35
+    check = next(row for row in resp.json()["checks"] if row["layer"] == "research")
+    assert check["probe_status"] == "timed_out" and check["connectivity"] == "timed_out"
+
+    answers = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:4860:4860::8888", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443)),
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: answers)
+
+    def probe_dual_stack(argv, repo, output, timeout):
+        if argv[:2] == [sys.executable, "-c"]:
+            harness = """
+import socket
+def deny_lookup(*args, **kwargs):
+    raise AssertionError("unexpected DNS lookup")
+def connect(sock, address):
+    if sock.family == socket.AF_INET6:
+        raise OSError("network unreachable")
+    assert sock.family == socket.AF_INET and address == ("8.8.8.8", 443)
+socket.getaddrinfo = deny_lookup
+socket.socket.connect = connect
+"""
+            subprocess.run([*argv[:2], harness + argv[2], *argv[3:]], check=True, text=True, capture_output=True, timeout=5)
+            return {"status": "succeeded"}
+        return {"status": "failed"}
+
+    monkeypatch.setattr(processes, "run", probe_dual_stack)
+    dual = client.post("/api/projects/demo/doctor", json={"timeout": 5})
+    assert dual.status_code == 200
+    dual_check = next(row for row in dual.json()["checks"] if row["layer"] == "research")
+    assert dual_check["connectivity"] == "tcp_reachable"

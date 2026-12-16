@@ -29,7 +29,7 @@ _TAGS = "".join(chr(i) for i in range(0xE0000, 0xE0080))
 ])
 def test_sensitive_keywords_never_enter_audit(query):
     with pytest.raises(ValueError, match=r"restricted or sensitive|compact technical keywords|Invalid research queries") as exc:
-        research_gate.validate_research_request({"queries": [query]}, policy={"deny_terms": ["protected"]})
+        research_gate.admit_research_request({"queries": [query]}, policy={"deny_terms": ["protected"]})
     assert query not in str(exc.value)
 
 
@@ -42,7 +42,7 @@ def test_sensitive_keywords_never_enter_audit(query):
 ])
 def test_url_gate_rejects_before_dns(url):
     with pytest.raises(ValueError, match=r"HTTP\(S\) URL|Private source addresses|restricted or sensitive|compact technical keywords"):
-        research_gate.validate_research_request({"urls": [url]}, policy={"deny_terms": ["protected"]})
+        research_gate.admit_research_request({"urls": [url]}, policy={"deny_terms": ["protected"]})
 
 
 @pytest.mark.parametrize("fields", [
@@ -53,7 +53,7 @@ def test_url_gate_rejects_before_dns(url):
 ])
 def test_request_cannot_expand_operator_policy(fields):
     with pytest.raises(ValueError, match=r"Invalid research (queries|urls|request|bound)|Duplicate research queries"):
-        research_gate.validate_research_request({"queries": ["public error class"], **fields})
+        research_gate.admit_research_request({"queries": ["public error class"], **fields})
 
 
 @pytest.mark.parametrize("proxy", [
@@ -207,9 +207,9 @@ def test_proxy_handles_dns_and_revalidates_hops_without_persisting_credentials(b
 
 def test_audit_preserves_public_technical_keywords_and_binds_policy():
     request = {"queries": ["task-mcp read receipt", "local variable referenced before assignment"]}
-    audit = research_gate.validate_research_request(request)
+    audit, _ = research_gate.admit_research_request(request)
     assert audit["queries"] == request["queries"]
-    restricted = research_gate.validate_research_request(request, policy={"deny_terms": ["protected"]})
+    restricted, _ = research_gate.admit_research_request(request, policy={"deny_terms": ["protected"]})
     assert audit["policy_digest"] != restricted["policy_digest"]
 
 
@@ -273,7 +273,7 @@ def test_uniform_sanitizer_removes_controls_hidden_tags_and_framing(bridge, mime
 def test_public_technical_identifiers_and_upstream_commit():
     target = "https://api.github.com/repos/pytorch/pytorch/commits/" + "abcdef0123456789" * 2 + "01234567"
     request = {"queries": ["torch/nn c++/20 http/2", "github.com/pytorch/pytorch", "std::vector torch::Tensor"], "urls": [target]}
-    audit = research_gate.validate_research_request(request)
+    audit, _ = research_gate.admit_research_request(request)
     assert audit["queries"] == request["queries"] and audit["urls"] == [target]
 
 
@@ -425,7 +425,7 @@ def test_authenticated_plaintext_cannot_reach_explicit_proxy(bridge):
 
 @pytest.mark.parametrize("term", ["std::vector", "torch::Tensor", "std::abs", "foo::123", "2001:4860:4860::8888", "time 12:34:56"])
 def test_query_colons_preserve_public_technical_terms(term):
-    assert research_gate.validate_research_request({"queries": [term]})["queries"] == [term]
+    assert research_gate.admit_research_request({"queries": [term]})[0]["queries"] == [term]
 
 
 def test_proxy_dns_set_is_checked_once_before_the_pinned_dial(monkeypatch):
@@ -485,22 +485,27 @@ def test_default_policy_round_trip_preserves_frozen_run(bridge):
     assert calls == ["/page"]
 
 
-def test_route_selection_once_across_admission_receipt_and_transport(bridge, tmp_path, monkeypatch):
-    import time
-    from unittest.mock import Mock
-
-    _, base, calls, _ = bridge
+@pytest.mark.parametrize("entrypoint", ["run", "execute_readonly_research"])
+def test_route_selection_once_across_admission_receipt_and_transport(bridge, monkeypatch, entrypoint):
+    state, base, calls, _ = bridge
     target = "http://public.invalid/page"
-    policy = {"tool": "urls", "proxy_mode": "env", "allowed_hosts": ["public.invalid"]}
+    projects.bind(state, "demo", "research", {"tool": "urls", "proxy_mode": "env", "allowed_hosts": ["public.invalid"]}, 1)
     monkeypatch.setenv("http_proxy", base)
-    parse = Mock(wraps=urls.parse_proxy_policy)
-    select = Mock(wraps=urls.proxy_for)
-    monkeypatch.setattr(urls, "parse_proxy_policy", parse)
-    monkeypatch.setattr(urls, "proxy_for", select)
-    audit, routes = research_gate.admit_research_request({"urls": [target]}, policy=policy)
-    monkeypatch.delenv("http_proxy")
-    transfer = research._Transfer(target, tmp_path / "response", 10000, time.monotonic() + 5, policy, routes[target])
-    result = research._fetch(transfer)
-    assert audit["egress_via_proxy"] and result["egress_via_proxy"] and calls == [target]
-    parse.assert_called_once_with(policy)
-    select.assert_called_once_with(urls.parse_http_url(target), urls.ProxyPolicy("env"))
+    original_select = urls.proxy_for
+    selected = []
+
+    def select_once(parsed, policy):
+        proxy = original_select(parsed, policy)
+        selected.append((parsed.hostname, parsed.path, policy.proxy_mode, proxy))
+        monkeypatch.delenv("http_proxy", raising=False)
+        return proxy
+
+    monkeypatch.setattr(urls, "proxy_for", select_once)
+    if entrypoint == "run":
+        result = research.run(state, "demo", [target])
+        assert result["request"]["egress_via_proxy"] is True
+        assert result["results"][0]["egress_via_proxy"] is True
+    else:
+        result = research.execute_readonly_research(state, "demo", {"urls": [target]})
+        assert result["audit"]["egress_via_proxy"] is True and result["egress_via_proxy"] is True
+    assert selected == [("public.invalid", "/page", "env", base)] and calls == [target]

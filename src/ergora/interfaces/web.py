@@ -34,7 +34,7 @@ from ergora.evidence.agent_sources import RunNotFound
 from ergora.interfaces.autopilot_http import build_autopilot_router
 from ergora.interfaces.definitions_http import build_definitions_router
 from ergora.interfaces.http_models import Payload, RevisionPayload
-from ergora.interfaces.improvement_http import build_improvement_router, require_public_research
+from ergora.interfaces.improvement_http import build_improvement_router, probe_project_tools, require_public_research
 from ergora.interfaces.routing_http import build_routing_router, enriched_model_catalog
 from ergora.interfaces.sessions_http import build_sessions_router
 from ergora.interfaces.ui_http import build_ui_router
@@ -293,10 +293,8 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
 
     @application.post("/api/projects/{project_id}/doctor")
     def probe_tools(project_id: str, body: DoctorPayload):
-        project = state.project(project_id)
-        if not allow_private_research:
-            require_public_research(components.resolve_binding(project, "research")["binding"], probing=True)
-        return tools.doctor(state, project, probe=True, timeout=body.timeout, allow_private_research=allow_private_research)
+        return probe_project_tools(state, state.project(project_id), body.timeout,
+                                   allow_private_research=allow_private_research)
 
     @application.get("/api/projects/{project_id}/issues/{issue_id}")
     def project_issue(project_id: str, issue_id: str):

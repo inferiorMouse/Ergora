@@ -506,7 +506,7 @@ def test_project_identifiers_block_before_observation_but_preserve_public_commit
     policy = {"project_terms": research_gate.project_terms(project)}
     for term in ("example_source", "local module", "re-po", "demo"):
         with pytest.raises(ValueError, match="sensitive"):
-            research_gate.validate_research_request({"queries": [term]}, policy=policy)
+            research_gate.admit_research_request({"queries": [term]}, policy=policy)
     target = "https://api.github.com/repos/pytorch/pytorch/commits/" + "abcdef1234" * 4
     request = {"queries": ["github.com/pytorch/pytorch"], "urls": [target]}
-    assert research_gate.validate_research_request(request, policy=policy)["urls"] == [target]
+    assert research_gate.admit_research_request(request, policy=policy)[0]["urls"] == [target]

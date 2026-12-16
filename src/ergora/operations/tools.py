@@ -7,6 +7,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -117,6 +118,10 @@ def _local_check(binding: dict, repo: Path) -> dict:
     return check
 
 
+class PublicResearchError(ValueError):
+    """Raised when a public-only research endpoint or proxy resolves to a non-public address."""
+
+
 def public_research_addresses(binding: dict) -> list[tuple]:
     """Check explicit proxy configuration even when the endpoint bypasses it."""
     policy = urls.parse_proxy_policy(binding)
@@ -130,17 +135,44 @@ def public_research_addresses(binding: dict) -> list[tuple]:
             if not policy.proxy_url:
                 return urls.public_http_addresses(proxy, label="research proxy")
         return addresses
-    except ValueError:
-        raise ValueError("Private research URLs over HTTP require explicit server opt-in") from None
+    except ValueError as error:
+        raise PublicResearchError(str(error)) from None
 
 
-def _connectivity_probe(binding: dict, *, require_public: bool = False) -> tuple[str, list[str]]:
-    if require_public:
-        family, _, _, _, address = public_research_addresses(binding)[0]
-        return ("connectivity", [sys.executable, "-c",
-            "import socket,sys; s=socket.socket(int(sys.argv[1]),socket.SOCK_STREAM); "
-            "s.settimeout(30); s.connect((sys.argv[2],int(sys.argv[3]))); s.close()",
-            str(int(family)), address[0], str(address[1])])
+def _resolve_public_addresses(binding: dict, remaining: float) -> tuple[list[tuple] | None, Exception | None]:
+    if remaining <= 0:
+        return None, TimeoutError("budget_exhausted")
+    outcome: dict[str, list[tuple] | Exception] = {}
+
+    def lookup() -> None:
+        try:
+            outcome["addresses"] = public_research_addresses(binding)
+        except (OSError, ValueError) as error:
+            outcome["error"] = error
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(remaining)
+    if worker.is_alive():
+        return None, TimeoutError("timed_out")
+    if "error" in outcome:
+        return None, outcome["error"]  # type: ignore[return-value]
+    return outcome.get("addresses", []), None  # type: ignore[return-value]
+
+
+def _connectivity_probe(binding: dict, *, addresses: list[tuple] | None = None) -> tuple[str, list[str]]:
+    if addresses is not None:
+        targets = [(int(family), address[0], int(address[1])) for family, _, _, _, address in addresses]
+        script = (
+            "import json,socket,sys\n"
+            "for family,host,port in json.loads(sys.argv[1]):\n"
+            " s=socket.socket(family,socket.SOCK_STREAM); s.settimeout(30)\n"
+            " try: s.connect((host,port)); sys.exit(0)\n"
+            " except OSError: pass\n"
+            " finally: s.close()\n"
+            "sys.exit(1)\n"
+        )
+        return ("connectivity", [sys.executable, "-c", script, json.dumps(targets)])
     endpoint = urls.parse_http_url(binding["endpoint"])
     proxy = urls.proxy_for(endpoint, urls.parse_proxy_policy(binding))
     if proxy:
@@ -161,6 +193,29 @@ def _probe_value(dimension: str, output: Path) -> str:
     return match.group() if match else "not_confirmed"
 
 
+def _endpoint_probe_command(check: dict, binding: dict, deadline: float, *, allow_private_research: bool) -> list[tuple[str, list[str]]] | None:
+    require_public = binding["tool"] == "search-endpoint" and not (allow_private_research and binding.get("allow_private"))
+    if not require_public:
+        try:
+            return [_connectivity_probe(binding)]
+        except ValueError:
+            check.update(connectivity="invalid_endpoint", probe_status="failed", task_availability="blocked")
+            return None
+    addresses, error = _resolve_public_addresses(binding, deadline - time.monotonic())
+    if isinstance(error, TimeoutError):
+        status = str(error)
+        check["probe_status"] = status
+        if status == "timed_out":
+            check["connectivity"] = "timed_out"
+        return None
+    if error is not None:
+        if not allow_private_research:
+            raise error
+        check.update(connectivity="invalid_endpoint", probe_status="failed", task_availability="blocked")
+        return None
+    return [_connectivity_probe(binding, addresses=addresses)]
+
+
 def _probe_check(check: dict, binding: dict, repo: Path, deadline: float, *, allow_private_research: bool) -> None:
     tool = binding["tool"]
     commands = []
@@ -171,14 +226,10 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float, *, all
             check.update(installed=False, probe_status="failed", task_availability="blocked")
             return
     elif tool in ("reme", "search-endpoint"):
-        require_public = tool == "search-endpoint" and not (allow_private_research and binding.get("allow_private"))
-        try:
-            commands.append(_connectivity_probe(binding, require_public=require_public))
-        except ValueError:
-            if tool == "search-endpoint" and not allow_private_research:
-                raise
-            check.update(connectivity="invalid_endpoint", probe_status="failed", task_availability="blocked")
+        resolved = _endpoint_probe_command(check, binding, deadline, allow_private_research=allow_private_research)
+        if resolved is None:
             return
+        commands = resolved
     _run_probes(commands, check, repo, deadline)
 
 
@@ -205,12 +256,12 @@ def _run_probes(commands, check, repo, deadline):
                 check[dimension] = "not_confirmed"
 
 
-def doctor(state: State, project_id: str | dict, *, probe: bool = False, timeout: int = 5,
+def doctor(state: State, project: str | dict, *, probe: bool = False, timeout: int = 5,
            allow_private_research: bool = True) -> dict:
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 30:
         raise ValueError("Doctor active probe timeout must be 1–30 seconds")
-    project = state.project(project_id) if isinstance(project_id, str) else project_id
-    configuration = projects.effective_configuration(project)
+    project_doc = state.project(project) if isinstance(project, str) else project
+    configuration = projects.effective_configuration(project_doc)
     checks = []
     local_results = {}
     for layer in components.CATALOG:
@@ -225,7 +276,7 @@ def doctor(state: State, project_id: str | dict, *, probe: bool = False, timeout
             continue
         key = json.dumps(binding, sort_keys=True)
         if key not in local_results:
-            local_results[key] = _local_check(binding, Path(project["repo"]))
+            local_results[key] = _local_check(binding, Path(project_doc["repo"]))
         checks.append({"layer": layer, "configuration_valid": True, "source": resolved["source"],
                        **deepcopy(local_results[key])})
     deadline = None
@@ -239,10 +290,10 @@ def doctor(state: State, project_id: str | dict, *, probe: bool = False, timeout
             key = json.dumps(binding, sort_keys=True)
             if key not in active_results:
                 result = deepcopy(local_results[key])
-                _probe_check(result, binding, Path(project["repo"]), deadline, allow_private_research=allow_private_research)
+                _probe_check(result, binding, Path(project_doc["repo"]), deadline, allow_private_research=allow_private_research)
                 active_results[key] = result
             check.update(deepcopy(active_results[key]))
-    return {"schema_version": 1, "project": project["id"], "project_revision": project["revision"],
+    return {"schema_version": 1, "project": project_doc["id"], "project_revision": project_doc["revision"],
             "configuration_sha256": configuration["sha256"], "checks": checks,
             "execution_capabilities": execution_capability_matrix(deadline=deadline),
             "probe": {"requested": probe, "active_budget_seconds": timeout,

@@ -299,13 +299,29 @@ def _register_evaluation_routes(router: APIRouter, state: State) -> None:
         return evaluation.compare(state, project_id, baseline, candidate)
 
 
-def require_public_research(binding: dict, *, allow_private: bool = False, probing: bool = False) -> None:
-    message = "Private research URLs over HTTP require explicit server opt-in"
+_PRIVATE_RESEARCH_ERROR = "Private research URLs over HTTP require explicit server opt-in"
+
+
+def require_public_research(binding: dict, *, allow_private: bool = False) -> None:
     if allow_private or binding.get("allow_private"):
-        raise ValueError(message)
-    # A search probe validates and pins the next hop at the dial boundary.
-    if not probing or binding.get("tool") != "search-endpoint":
+        raise ValueError(_PRIVATE_RESEARCH_ERROR)
+    try:
         tools.public_research_addresses(binding)
+    except ValueError:
+        raise ValueError(_PRIVATE_RESEARCH_ERROR) from None
+
+
+def probe_project_tools(state: State, project: dict, timeout: int, *, allow_private_research: bool) -> dict:
+    if not allow_private_research:
+        binding = catalog.resolve_binding(project, "research")["binding"]
+        if binding.get("allow_private"):
+            raise ValueError(_PRIVATE_RESEARCH_ERROR)
+        if binding.get("tool") != "search-endpoint":
+            require_public_research(binding)
+    try:
+        return tools.doctor(state, project, probe=True, timeout=timeout, allow_private_research=allow_private_research)
+    except tools.PublicResearchError:
+        raise ValueError(_PRIVATE_RESEARCH_ERROR) from None
 
 
 def _register_research_routes(router: APIRouter, state: State, *, allow_private_research: bool) -> None:
