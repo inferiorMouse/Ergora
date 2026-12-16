@@ -18,7 +18,7 @@ from ergora.improvement import incident_clusters, rsi_custody
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
-from ergora.storage.state import State
+from ergora.storage.state import InspectionChangedError, State, WalWithoutShmError
 
 
 def _reader(state):
@@ -47,8 +47,7 @@ def list_runs(state, **options: Unpack[Inventory]) -> dict:
     if since:
         datetime.fromisoformat(since)
     before, last = cursor.split("/", 1) if cursor else (None, None)
-    with _reader(state).connect() as db:
-        rows = db.execute("""
+    rows = _reader(state).read_query(lambda db: db.execute("""
             SELECT run_id, project, status, updated_at, fencing_epoch,
                    coalesce(json_extract(document,'$.workflow.preset'),json_extract(document,'$.workflow.id'),
                             json_extract(document,'$.workflow')) AS workflow
@@ -58,7 +57,7 @@ def list_runs(state, **options: Unpack[Inventory]) -> dict:
             AND (:before IS NULL OR (updated_at,run_id)<(:before,:last))
             ORDER BY updated_at DESC, run_id DESC LIMIT :n""",
             {"project": options.get("project"), "status": options.get("status"), "workflow": options.get("workflow"),
-             "since": since, "before": before, "last": last, "n": limit + 1}).fetchall()
+             "since": since, "before": before, "last": last, "n": limit + 1}).fetchall())
     result = incident_clusters.bounded_lists({"runs": [dict(row) for row in rows[:limit]], "next_cursor": None})
     if len(result["runs"]) < len(rows):
         if not result["runs"]:
@@ -71,17 +70,17 @@ def list_runs(state, **options: Unpack[Inventory]) -> dict:
 
 
 def _run_fence(state, rid, project):
-    with state.connect() as db:
-        row = db.execute("""SELECT project, status, fencing_epoch, updated_at, json_extract(document,'$.manifest_digest') AS manifest_digest,
+    row = state.read_query(lambda db: db.execute("""
+            SELECT project, status, fencing_epoch, updated_at, json_extract(document,'$.manifest_digest') AS manifest_digest,
             coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?),0) AS latest_seq
-            FROM autopilot_runs WHERE run_id=?""", (rid, rid)).fetchone()
+            FROM autopilot_runs WHERE run_id=?""", (rid, rid)).fetchone())
     if not row or (project is not None and row["project"] != project):
         raise ValueError("Unknown run in selected project")
     return {**dict(row), "run_id": rid}
 
 
 def _display(state, doc):
-    with state.connect() as db:
+    def query(db):
         db.execute("BEGIN")
         ops = db.execute("SELECT op_id,leaf_path,attempt_id,provider,state,fencing_epoch,updated_at FROM external_operations "
                          "WHERE run_id=? ORDER BY op_id LIMIT ?", (doc["run_id"], MAX_ROWS + 1))
@@ -89,6 +88,8 @@ def _display(state, doc):
                            (doc["project"], MAX_ROWS + 1))
         return incident_clusters.bounded_lists({**doc, "external_operations": (dict(op) for op in ops),
                                                 "decisions": (json.loads(value) for value, in prior)})
+
+    return state.read_query(query)
 
 
 def _events(state, snap):
@@ -114,9 +115,10 @@ def _streams(state, ids, project):
 
 
 def _window(state, project, limit):
-    with state.connect(timeout=0.03) as db:
-        return [row[0] for row in db.execute("SELECT run_id FROM autopilot_runs WHERE ? IS NULL OR project=? "
-                                            "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, project, _limit(limit)))]
+    return state.read_query(lambda db: [row[0] for row in db.execute(
+        "SELECT run_id FROM autopilot_runs WHERE ? IS NULL OR project=? ORDER BY updated_at DESC,run_id DESC LIMIT ?",
+        (project, project, _limit(limit)),
+    )], timeout=0.03)
 
 
 def cluster_failures(state, *, project=None, window_runs=30, group_by="signature") -> dict:
@@ -156,7 +158,7 @@ def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None
                 if (group["actionable"] and run_id in group["run_ids"]
                         and not rsi_custody.is_advisory_dismissed(db, project, group["cluster_key"])):
                     return _hint(group, project, run_id) if monotonic() < deadline else None
-    except (TimeoutError, sqlite3.OperationalError):
+    except (TimeoutError, sqlite3.OperationalError, InspectionChangedError, WalWithoutShmError):
         return None
     return None
 

@@ -376,12 +376,8 @@ def _backup_before_init(root: Path, version: int) -> Path:
 @contextmanager
 def file_lock(path: Path, *, blocking: bool = True, timeout: float | None = None):
     """Cross-process mutex; keep the file open for the whole remote operation."""
-    if os.name == "nt":
-        stream = path.open("a+b")
-    else:
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags, 0o600)
-        stream = os.fdopen(descriptor, "a+b")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    stream = path.open("a+b") if os.name == "nt" else os.fdopen(os.open(path, flags, 0o600), "a+b")
     with stream as lock:
         if os.name == "nt":
             import msvcrt
@@ -441,6 +437,10 @@ class InspectionChangedError(ValueError):
     """A writer invalidated an immutable SQLite read."""
 
 
+class WalWithoutShmError(ValueError):
+    """A non-empty WAL exists without its shared-memory index."""
+
+
 def _quiet_database(database: Path):
     info = database.stat()
     wal = database.with_name(database.name + "-wal")
@@ -451,7 +451,7 @@ def _quiet_database(database: Path):
     # An empty WAL has no committed frames. Check its identity again after the read.
     if wal_info and wal_info.st_size:
         if not database.with_name(database.name + "-shm").is_file():
-            raise InspectionChangedError("Cannot inspect a WAL without its shared index")
+            raise WalWithoutShmError("Cannot inspect a WAL without its shared index")
         return None
     if database.with_name(database.name + "-journal").exists():
         raise ValueError("Pending SQLite recovery")
@@ -595,12 +595,22 @@ class State:
         return db
 
     def read_query(self, reader: Callable[[sqlite3.Connection], _T], *, timeout=None) -> _T:
-        try:
-            with self.connect(timeout=timeout) as db:
-                return reader(db)
-        except InspectionChangedError:
-            with self.connect(timeout=timeout, allow_quiet=False) as db:
-                return reader(db)
+        delays = (0.01, 0.025, 0.05)
+        attempt = 0
+        while True:
+            try:
+                with (self.connect() if timeout is None else self.connect(timeout=timeout)) as db:
+                    return reader(db)
+            except WalWithoutShmError:
+                # Wait for writer teardown without rebuilding an orphaned WAL index in place.
+                if attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
+                attempt += 1
+            except InspectionChangedError:
+                live = self.connect(allow_quiet=False) if timeout is None else self.connect(timeout=timeout, allow_quiet=False)
+                with live as db:
+                    return reader(db)
 
     @contextmanager
     def transaction(self, *, timeout=None):

@@ -16,25 +16,25 @@
 
 [工作流角色绑定](delivery/graph-execution.md#工作流角色绑定)现按传递依赖解析。源码验证通过 469 项，另有 460 项依赖 Git。NFS 实测确认，原生排他重命名不可用时仍可发布文件和目录。
 
-[资源与恢复测试](delivery/graph-execution.md#资源与恢复测试)现使用生成的输入检查字节交付与运行持久化。文档目录中的源文件也计入代码预算。Linux 源码验证通过 4,606 项，跳过 20 项。
+[资源与恢复测试](delivery/graph-execution.md#资源与恢复测试)覆盖生成的输入、持久化和源码预算。
 
-[Agent 执行与进程所有权](delivery/graph-execution.md#agent-执行与进程所有权)已分离执行与检查职责。五个目标模块均低于 600 行。Linux 源码验证通过 4,307 项，跳过 20 项。
+[Agent 执行与进程所有权](delivery/graph-execution.md#agent-执行与进程所有权)将执行与检查分离。
 
-[Autopilot 分派与工作区证据](delivery/graph-execution.md#分派与工作区证据)现使用统一的有界 Git 执行器，并依据冻结记录与原始尝试核验交接。Linux 源码验证通过 4,357 项，跳过 21 项。
+[Autopilot 分派与工作区证据](delivery/graph-execution.md#分派与工作区证据)共用有界 Git 执行器，依据冻结记录核验交接。
 
-[并发恢复](delivery/graph-execution.md#并发恢复)现可在多个写入方竞争时保留分离作业的执行进程身份、STOP 请求和已提交的叶节点结果。最终复测的八组 Linux 源码测试通过 686 项，跳过两项。
+[并发恢复](delivery/graph-execution.md#并发恢复)保留分离作业的进程归属、STOP 请求和已提交结果。
 
-[图执行协调](delivery/graph-execution.md#共享图执行协调器)统一了独立执行与 Autopilot 的依赖和恢复规则。自定义优化与基准工作流可以自行命名叶节点。Linux 源码测试通过 4,347 项，跳过 21 项。
+[图执行协调](delivery/graph-execution.md#共享图执行协调器)统一独立运行与 Autopilot 的依赖和恢复规则。
 
-[分离作业](delivery/graph-execution.md#分离作业)支持按操作键恢复与人工处置。Linux 源码测试通过 4,341 项，跳过 21 项。
+[分离作业](delivery/graph-execution.md#分离作业)支持按操作键恢复并记录人工处置。
 
-[运行记录](delivery/graph-execution.md#持久化运行记录)已切换到 SQLite WAL。本地恢复验证通过。Linux 源码测试通过 4,311 项，跳过 21 项。
+[运行记录](delivery/graph-execution.md#持久化运行记录)使用 SQLite WAL。
 
-[运行回执](delivery/graph-execution.md#运行回执)现在固定统一的提示布局和结构化工作区路径。Linux 源码检查通过 4,322 项，跳过 21 项。
+[运行回执](delivery/graph-execution.md#运行回执)固定提示布局和工作区路径。
 
-[复核与恢复](delivery/bundled-presets.md#复核与恢复)已通过本地源码检查。跨轮阻断问题必须核验后才能自动验收。只读重试保留原始证据和用量记录。
+[复核与恢复](delivery/bundled-presets.md#复核与恢复)要求自动验收前核验阻断问题已解决，并保留重试证据和用量。
 
-[预设目录集成](delivery/bundled-presets.md#预设目录集成)通过本地 14 组、共 1,248 项源码测试，覆盖技能上限、审查分片与工作区恢复。
+[预设目录集成](delivery/bundled-presets.md#预设目录集成)通过 14 组共 1,248 项测试。
 
 [七项预设](delivery/bundled-presets.md)将优化报告模板和流图分析改为按需挂载的技能。[迁移指南](delivery/retired-presets.md)
 

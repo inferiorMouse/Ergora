@@ -1542,6 +1542,18 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
     budget = _capacity.compute_leaf_prompt_budget(run, compiled, review)
     assert budget["upstream_count"] == 3
     assert budget["estimated_per_upstream_headroom_bytes"] == budget["base_headroom_bytes"] // 3
+    packet = {
+        "evidence_files": [{"name": "diff.patch", "text": "patch"}],
+        "review_packet": {"diff_name": "diff.patch", "diff_bytes": 5, "diff_sha256": hashlib.sha256(b"patch").hexdigest(),
+                          "packet_sha256": "a" * 64},
+    }
+    routing = {"node_overrides": {review["path"]: {"mode": "task-mcp"}}}
+    boundary = budget["base_compiled_bytes"] + 3 * _capacity._DEPENDENCY_RESERVE
+    for limit, route in ((boundary, "inline"), (boundary - 1, "paged")):
+        config = {**run["config"], "mode": "text-only", "routing": routing, "budget": {"max_prompt_bytes": limit}}
+        probe = {**run, "initial_context": packet, "config": config, "admission": dict(run["admission"])}
+        _capacity.freeze_packet_diff_delivery_plan(probe, compiled)
+        assert probe["admission"]["packet_diff_delivery"][review["path"]]["route"] == route
     run["round"] = 2
     receipts[plan["path"]] = receipt({"candidate": candidate}, 2)
     with pytest.raises(_routing.LeafAdmissionRejectionError, match="current round"):

@@ -6,6 +6,12 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Live reads and event replay
 
+Read-only queries now wait 10, 25 and 50 ms for a missing WAL index before raising `WalWithoutShmError`. Project lookup and blob verification leave the original index absent. Local recall checks the database and WAL again after reading a private copy. A concurrent write forced two reads of the same exposure and the metrics counted it once.
+
+Run listing reads the ordered IDs first, loads one projection at a time and skips runs deleted meanwhile. Replay rejects an empty page before the pinned sequence. The benchmark reviewer accepted the inline patch with exactly three upstream reserves and switched to paging with one byte less.
+
+The first governance run flagged two obsolete module exemptions. Removing them lowered the complexity exemption count from 63 to 61. The selected Linux source checks passed 735 cases across 12 files, including the two filtered selections. Both code maps, preset synchronization, Ruff, extended complexity checks and targeted Pyright passed. These checks cover local source only.
+
 Live SQLite queries retry once through a read-only connection when a writer invalidates the immutable read. Strict inspection rejects a populated WAL without its index. Local recall rebuilds the missing index on a private copy. Tests covered schema and query errors with changed and unchanged database stamps. On a filesystem with coarse timestamps, a writer that closes and checkpoints within one tick can leave the same stamp. The concurrent test keeps the committed WAL visible until the read completes.
 
 Opening acceptance reads one event. Replay read 513 events in pages of up to 256 and excluded an append after the first page. Nested workflows preserve entry prerequisites without exporting them as additional evidence. Benchmark prompt estimates now include indirect Job and planner inputs. The retry pilot reproduced the dropped diagnostic, retained the original attempt within 150 bytes and rejected both an oversized candidate and a missing attempt ID.

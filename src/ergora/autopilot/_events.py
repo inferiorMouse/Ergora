@@ -158,6 +158,8 @@ def _iter_events(directory: Path) -> Iterator[dict[str, Any]]:
     while snapshot_seq is None or after_seq < snapshot_seq:
         snapshot_seq, rows = state.read_query(page)
         if not rows:
+            if snapshot_seq > after_seq:
+                raise ValueError("Event stream truncated before snapshot_seq")
             return
         after_seq = rows[-1][0]
         for _, document in rows:

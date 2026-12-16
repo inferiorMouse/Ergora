@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`286` 个文件（`100,941` 行）
+- **追踪 Python 模块**：`286` 个文件（`100,949` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（75 个文件，32,801 行）
+## `autopilot`（75 个文件，32,803 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（316 行）
@@ -147,7 +147,7 @@
   - 公开符号：`checkpoint_still_gates_pending()` (L31), `checkpoint_scope()` (L59), `release_pending_checkpoint_if_unblocked()` (L90), `apply_final_decision()` (L145), `apply_node_decision()` (L196), `apply_decision()` (L536)，…（另 1 项）
 - **`src/ergora/autopilot/_dispatch.py`**（251 行）
   - 公开符号：`prepare_tickets_locked()` (L206)
-- **`src/ergora/autopilot/_events.py`**（385 行）
+- **`src/ergora/autopilot/_events.py`**（387 行）
   - 公开符号：`leaf_resource_meter()` (L61), `generation()` (L74), `insert()` (L81), `notify()` (L93), `append_event()` (L100), `append_leaf_completed_event()` (L127)，…（另 8 项）
 - **`src/ergora/autopilot/_evidence.py`**（91 行）
   - 公开符号：`split_attachment()` (L18), `task_mcp_parts()` (L35), `publish()` (L52), `compact()` (L61), `expand()` (L70)
@@ -202,7 +202,7 @@
   - 公开符号：`read_repo_text()` (L139), `record_repo_view_ci_dirs()` (L391), `lesson_scope()` (L410), `admission_repo_scope()` (L416), `freeze_repo_view()` (L434)
 - **`src/ergora/autopilot/_staging.py`**（208 行）
 - **`src/ergora/autopilot/_store.py`**（471 行）
-  - 公开符号：`remember_runner_outcome()` (L68), `live_runner_outcome()` (L76), `validate_run_id()` (L90), `runs_dir()` (L96), `run_dir()` (L101), `state_lock()` (L111)，…（另 19 项）
+  - 公开符号：`remember_runner_outcome()` (L69), `live_runner_outcome()` (L77), `validate_run_id()` (L91), `runs_dir()` (L97), `run_dir()` (L102), `state_lock()` (L112)，…（另 19 项）
 - **`src/ergora/autopilot/_task_context.py`**（493 行）
   - 公开符号：`verify_settled_workspace_captures_for_leaf()` (L198), `shared_task_prefix()` (L411)
 - **`src/ergora/autopilot/_tasks.py`**（515 行）
@@ -405,7 +405,7 @@
 - **`src/ergora/graph/wake_evidence.py`**（366 行）
   - 公开符号：`validate_recipient()` (L35), `require_recipient_binding()` (L44), `wake_intent()` (L55), `require_assignment_bindings()` (L61), `require_training_assignment_wait()` (L70), `assignment_intent()` (L84)，…（另 17 项）
 
-## `improvement`（14 个文件，6,213 行）
+## `improvement`（14 个文件，6,207 行）
 
 - **`src/ergora/improvement/__init__.py`**（0 行）
 - **`src/ergora/improvement/case_markdown.py`**（45 行）
@@ -414,14 +414,14 @@
   - 公开符号：`class NativePreparationConflict` (L51), `availability()` (L72), `read_preview()` (L142), `get_preview()` (L152), `inspect_proposal()` (L164), `prepare()` (L476)，…（另 10 项）
 - **`src/ergora/improvement/evaluation.py`**（1002 行）
   - 公开符号：`manifest_sha256()` (L26), `case_input_sha256()` (L42), `split_overlap()` (L46), `register()` (L73), `suite()` (L115), `listing()` (L138)，…（另 14 项）
-- **`src/ergora/improvement/incident_clusters.py`**（214 行）
+- **`src/ergora/improvement/incident_clusters.py`**（222 行）
   - 公开符号：`bounded_lists()` (L23), `failure()` (L42), `failures()` (L63), `clusters()` (L70), `indexed()` (L93), `verify_triage_evidence()` (L118)，…（另 1 项）
 - **`src/ergora/improvement/kernel.py`**（278 行）
   - 公开符号：`validate_binding()` (L53), `available()` (L57), `listing()` (L80), `get()` (L86), `create()` (L172), `operate()` (L197)，…（另 4 项）
 - **`src/ergora/improvement/lessons.py`**（383 行）
   - 公开符号：`allows_zero_token_failure()` (L48), `workspace_diagnostic_signals()` (L125), `select_lesson_signal()` (L172), `distill_lessons()` (L286), `text_for_backend()` (L361), `recall_lessons()` (L370)
-- **`src/ergora/improvement/memory.py`**（577 行）
-  - 公开符号：`parse_expiry()` (L37), `catalog()` (L62), `records()` (L73), `observation_time()` (L78), `list_active_local()` (L133), `history()` (L139)，…（另 15 项）
+- **`src/ergora/improvement/memory.py`**（563 行）
+  - 公开符号：`parse_expiry()` (L28), `catalog()` (L53), `records()` (L63), `observation_time()` (L68), `list_active_local()` (L120), `history()` (L126)，…（另 15 项）
 - **`src/ergora/improvement/research.py`**（463 行）
   - 公开符号：`is_public_unicast_ip()` (L58), `pinned_opener()` (L111), `validate_url()` (L251), `validate_request()` (L255), `text_content()` (L279), `get()` (L288)，…（另 5 项）
 - **`src/ergora/improvement/retrospectives.py`**（783 行）
@@ -497,15 +497,15 @@
 - **`src/ergora/issues/writebacks.py`**（448 行）
   - 公开符号：`prepare()` (L260), `prepare_label()` (L264), `status()` (L328), `send()` (L346), `observe()` (L402), `validate_storage()` (L434)
 
-## `operations`（6 个文件，2,131 行）
+## `operations`（6 个文件，2,133 行）
 
 - **`src/ergora/operations/__init__.py`**（0 行）
 - **`src/ergora/operations/backups.py`**（842 行）
   - 公开符号：`info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
 - **`src/ergora/operations/evidence.py`**（293 行）
   - 公开符号：`aggregate_evidence()` (L277)
-- **`src/ergora/operations/experience.py`**（406 行）
-  - 公开符号：`class Inventory` (L34), `list_runs()` (L43), `cluster_failures()` (L122), `dismiss_advisory()` (L128), `advisory_hint()` (L142), `class Selection` (L164)，…（另 8 项）
+- **`src/ergora/operations/experience.py`**（408 行）
+  - 公开符号：`class Inventory` (L34), `list_runs()` (L43), `cluster_failures()` (L124), `dismiss_advisory()` (L130), `advisory_hint()` (L144), `class Selection` (L166)，…（另 8 项）
 - **`src/ergora/operations/services.py`**（377 行）
   - 公开符号：`status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
 - **`src/ergora/operations/tools.py`**（213 行）
@@ -561,7 +561,7 @@
 - **`src/ergora/runtime/windows_job.py`**（277 行）
   - 公开符号：`class Job` (L38), `spawn_in_process_job()` (L219), `class SyncIoCanceller` (L247)
 
-## `storage`（11 个文件，4,058 行）
+## `storage`（11 个文件，4,068 行）
 
 - **`src/ergora/storage/__init__.py`**（0 行）
 - **`src/ergora/storage/artifact_query.py`**（281 行）
@@ -580,7 +580,7 @@
   - 公开符号：`class GitLimits` (L38), `class GitOutput` (L46), `kill_session()` (L59), `drain_bounded()` (L67), `run_bounded()` (L118), `isolated_git_context()` (L227)，…（另 8 项）
 - **`src/ergora/storage/git_repository.py`**（489 行）
   - 公开符号：`verify_ref_namespace_no_links()` (L316), `verify_worktree_git_dirs()` (L405)
-- **`src/ergora/storage/state.py`**（624 行）
-  - 公开符号：`owner_epoch()` (L77), `open_database()` (L86), `unsupported_schema_message()` (L111), `is_transient_sqlite_error()` (L194), `peek_header_ids()` (L242), `tracked_connection()` (L252)，…（另 6 项）
+- **`src/ergora/storage/state.py`**（634 行）
+  - 公开符号：`owner_epoch()` (L77), `open_database()` (L86), `unsupported_schema_message()` (L111), `is_transient_sqlite_error()` (L194), `peek_header_ids()` (L242), `tracked_connection()` (L252)，…（另 7 项）
 - **`src/ergora/storage/urls.py`**（78 行）
   - 公开符号：`class ParsedHttpUrl` (L14), `parse_http_url()` (L55)

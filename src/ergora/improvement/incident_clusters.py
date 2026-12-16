@@ -123,9 +123,12 @@ def verify_triage_evidence(state, packet, cluster_key):
     snapshots = {item["run_id"]: item for item in packet["runs"]}
     refs = {item["ref_id"] for item in packet["evidence_refs"]}
     deadline = monotonic() + MAX_SECONDS
-    with State(state.root, read_only=True).connect() as db:
+
+    def query(db):
         db.execute("BEGIN")
-        evidence = [_read_failure(db, packet, group, snapshots[rid], deadline) for rid in group["run_ids"]]
+        return [_read_failure(db, packet, group, snapshots[rid], deadline) for rid in group["run_ids"]]
+
+    evidence = State(state.root, read_only=True).read_query(query)
     if not evidence or not refs.issuperset(evidence):
         raise ValueError("Missing sealed event references")
     return evidence
@@ -162,9 +165,8 @@ def _outcome(db, rid, doc, deadline):
 def _projection(state, rid, run, doc, read_projection):
     if _active_digest(run) not in (None, doc["selected_digest"]):
         return None
-    with state.connect() as db:
-        if not _in_scope(db, rid, run, doc["applicability_scope"]):
-            return None
+    if not state.read_query(lambda db: _in_scope(db, rid, run, doc["applicability_scope"])):
+        return None
     try:
         return read_projection(state, rid, project=doc["project"])
     except (ValueError, OSError, KeyError, TypeError, IndexError):
@@ -172,10 +174,10 @@ def _projection(state, rid, run, doc, read_projection):
 
 
 def _inventory(state, doc, after_runs):
-    with state.connect() as db:
-        rows = db.execute("""SELECT run_id, status, document, updated_at, fencing_epoch FROM autopilot_runs
-            WHERE project=? AND status IN ('completed','failed') AND updated_at>?
-            ORDER BY updated_at, run_id LIMIT ?""", (doc["project"], doc["adopted_at"], MAX_ROWS + 1)).fetchall()
+    rows = state.read_query(lambda db: db.execute("""
+        SELECT run_id, status, document, updated_at, fencing_epoch FROM autopilot_runs
+        WHERE project=? AND status IN ('completed','failed') AND updated_at>?
+        ORDER BY updated_at, run_id LIMIT ?""", (doc["project"], doc["adopted_at"], MAX_ROWS + 1)).fetchall())
     if len(rows) > MAX_ROWS:
         raise ValueError("Exposure window exceeds 1000 runs")
     for rid, status, data, stamp, epoch in rows:
@@ -192,20 +194,26 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     deadline = monotonic() + MAX_SECONDS
     outcomes = []
     completed = 0
-    for rid, status, run, stamp, epoch in _inventory(local, doc, after_runs):
+    for snapshot in _inventory(local, doc, after_runs):
         if monotonic() >= deadline:
             raise TimeoutError("Exposure inspection timed out")
+        rid, status, run, _, _ = snapshot
         projection = _projection(local, rid, run, doc, read_projection)
         if projection is None:
             continue
-        with local.connect() as db:
+
+        def query(db, snapshot=snapshot, projection=projection):
+            rid, _, run, stamp, epoch = snapshot
             db.execute("BEGIN")
             if not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=? AND updated_at=? AND fencing_epoch=?",
                               (rid, stamp, epoch)).fetchone():
                 raise ValueError("Run changed during exposure inspection")
-            if _exposed(run, doc, projection):
-                outcomes.append((rid, _outcome(db, rid, doc, deadline)))
-                completed += status == "completed" and projection.get("completeness") == "verified"
+            return _outcome(db, rid, doc, deadline) if _exposed(run, doc, projection) else None
+
+        outcome = local.read_query(query)
+        if outcome is not None:
+            outcomes.append((rid, outcome))
+            completed += status == "completed" and projection.get("completeness") == "verified"
     groups = clusters(outcomes, "signature")
     count = len(outcomes)
     hits = sum(g["distinct_runs"] for g in groups if g["cluster_key"] == doc["cluster_key"])

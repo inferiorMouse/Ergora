@@ -329,6 +329,7 @@ def test_leaf_floor_boundary_and_frozen_grant_options():
 
 @pytest.mark.parametrize("marker", [
     '{"stop_disposition":"infra_blocked","evidence":[]}',
+    '{"stop_disposition":"diagnosis_only","evidence":["trace"],"evidence_refs":["trace"]}',
     '{"disposition":"infra_blocked","evidence":[" "]}',
     '{"disposition":"infra_blocked","disposition":"diagnosis_only","evidence":["trace"]}',
     '{"stop_disposition":"infra_blocked","evidence":["trace"]',
@@ -485,6 +486,7 @@ def test_factual_retry_with_dependency_fits_exact_compact_boundary(project, monk
         _tasks.verify_leaf_task_prefix(task.content.replace(b"attempt=", b"attempt?"), run, leaf, opening, upstream)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP admission requires Linux")
 def test_compiled_overflow_spills_verified_response(project):
     pytest.importorskip("mcp")
     state, _, _ = project

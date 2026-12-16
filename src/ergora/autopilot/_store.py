@@ -23,6 +23,7 @@ from ergora.autopilot._types import (
     SAFE_SLUG_RE,
     TERMINAL_STATUSES,
     AutopilotConflictError,
+    AutopilotNotFoundError,
     DispatchTicket,
     ExecContext,
     LeafOutcome,
@@ -428,17 +429,16 @@ def _expand_projection(directory: Path, record: dict) -> dict:
 
 
 def list_runs(state: State, project: str | None) -> Iterable[dict]:
-    """Read the index and run projections at a single WAL snapshot."""
-    rows = state.read_query(lambda db: db.execute(
-        "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs "
+    """Pin the ordered run IDs and load each current projection on demand."""
+    run_ids = state.read_query(lambda db: [row[0] for row in db.execute(
+        "SELECT run_id FROM autopilot_runs "
         "WHERE ? IS NULL OR project=? ORDER BY updated_at DESC, run_id DESC", (project, project),
-    ).fetchall())
-    for row in rows:
+    )])
+    for run_id in run_ids:
         try:
-            directory = run_dir(state, row["run_id"])
-            record = _checked_projection(directory, _records.decode(row))
-            yield _expand_projection(directory, record)
-        except (OSError, ValueError):
+            directory = run_dir(state, run_id)
+            yield _expand_projection(directory, _checked_projection(directory, _records.projection(state, run_id)))
+        except (AutopilotNotFoundError, OSError, ValueError):
             continue
 
 

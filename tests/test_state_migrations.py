@@ -14,6 +14,7 @@ import pytest
 
 import ergora.operations.backups as state_backups
 from ergora.configuration import projects
+from ergora.storage import blobs
 from ergora.storage import state as storage
 from ergora.storage.state import State
 
@@ -115,8 +116,9 @@ def test_read_query_retries_torn_database_only_when_changed(tmp_path, monkeypatc
             assert caught.value is failure and len(attempts) == 1
 
 
-def test_missing_wal_index_is_strict_for_inspection_but_recoverable_for_live_queries(tmp_path):
+def test_missing_wal_index_never_creates_shm_for_connect_read_query_or_verify_blob(tmp_path):
     writer = State(tmp_path / "writer")
+    digest = blobs.put_blob(writer, b"evidence")
     home = tmp_path / "copy"
     home.mkdir()
     with writer.connect() as db:
@@ -125,10 +127,16 @@ def test_missing_wal_index_is_strict_for_inspection_but_recoverable_for_live_que
         for name in ("ergora.sqlite3", "ergora.sqlite3-wal"):
             (home / name).write_bytes((writer.root / name).read_bytes())
     reader = State(home, read_only=True)
-    with pytest.raises(storage.InspectionChangedError, match="Cannot inspect a WAL without its shared index"), reader.connect():
+    message = "Cannot inspect a WAL without its shared index"
+    with pytest.raises(storage.WalWithoutShmError, match=message), reader.connect():
         pytest.fail("Forensic inspection must leave the missing index untouched")
     assert not (home / "ergora.sqlite3-shm").exists()
-    assert reader.project("demo") == {}
+    with pytest.raises(storage.WalWithoutShmError, match=message):
+        reader.project("demo")
+    assert not (home / "ergora.sqlite3-shm").exists()
+    with pytest.raises(storage.WalWithoutShmError, match=message):
+        blobs.verify_blob(reader, digest)
+    assert not (home / "ergora.sqlite3-shm").exists()
 
 
 @pytest.fixture

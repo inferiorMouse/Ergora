@@ -16,25 +16,25 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 [Workflow role bindings](delivery/graph-execution.md#workflow-role-bindings) now follow transitive dependencies. The source checks passed 469 cases. Another 460 require Git. File and directory publication passed on NFS with native no-replace rename unavailable.
 
-[Resource and recovery tests](delivery/graph-execution.md#resource-and-recovery-tests) now check byte delivery and run persistence with generated inputs. Source files under documentation directories count toward code budgets. Linux source checks passed 4,606 tests with 20 skips.
+[Resource and recovery tests](delivery/graph-execution.md#resource-and-recovery-tests) cover generated inputs, persistence and source budgets.
 
-[Agent execution and process ownership](delivery/graph-execution.md#agent-execution-and-process-ownership) now separate execution from inspection. All five targeted modules are below 600 source lines. Linux source checks passed 4,307 cases with 20 skips.
+[Agent execution and process ownership](delivery/graph-execution.md#agent-execution-and-process-ownership) separate execution from inspection.
 
-[Autopilot dispatch and workspace evidence](delivery/graph-execution.md#dispatch-and-workspace-evidence) now share one bounded Git runner and verify handoffs from the frozen run and original attempts. Linux source verification passed 4,357 tests with 21 skips.
+[Autopilot dispatch and workspace evidence](delivery/graph-execution.md#dispatch-and-workspace-evidence) share a bounded Git runner and verify handoffs against frozen records.
 
-[Concurrent recovery](delivery/graph-execution.md#concurrent-recovery) now preserves detached Job ownership, STOP and committed leaf outcomes across competing writers. The final eight Linux source suites passed 686 tests with two skips.
+[Concurrent recovery](delivery/graph-execution.md#concurrent-recovery) preserves detached Job ownership, STOP requests and committed results.
 
-[Graph coordination](delivery/graph-execution.md#shared-graph-coordination) now uses the same dependency and recovery rules for standalone execution and Autopilot. Custom optimization and benchmark workflows can name their own leaves. Linux source verification passed 4,347 tests with 21 skips.
+[Graph coordination](delivery/graph-execution.md#shared-graph-coordination) shares dependency and recovery rules across standalone runs and Autopilot.
 
-[Detached Jobs](delivery/graph-execution.md#detached-jobs) support recovery by operation key and audited operator decisions. Linux source verification passed 4,341 tests with 21 skips.
+[Detached Jobs](delivery/graph-execution.md#detached-jobs) support recovery by operation key and audited decisions.
 
-[Run records](delivery/graph-execution.md#durable-run-records) now use SQLite WAL. Local recovery passed. Linux source checks passed 4,311 tests with 21 skips.
+[Run records](delivery/graph-execution.md#durable-run-records) use SQLite WAL.
 
-[Run receipts](delivery/graph-execution.md#run-receipts) now bind one prompt layout and structured workspace paths. Linux source checks passed 4,322 cases with 21 skips.
+[Run receipts](delivery/graph-execution.md#run-receipts) bind prompt layout and workspace paths.
 
-[Review and recovery](delivery/bundled-presets.md#review-and-recovery) passed local source checks. Automatic acceptance requires verified resolution of earlier blockers. Read-only retries retain the original evidence and metering.
+[Review and recovery](delivery/bundled-presets.md#review-and-recovery) require verified blocker resolution for automatic acceptance and preserve retry evidence and metering.
 
-The [integrated catalog](delivery/bundled-presets.md#catalog-integration) passed 1,248 local source tests across 14 suites, including Skill limits, review planning and workspace recovery.
+The [integrated catalog](delivery/bundled-presets.md#catalog-integration) passed 1,248 tests across 14 suites.
 
 The [seven-preset catalog](delivery/bundled-presets.md) moves report layouts and flow mapping into optional Skills. [Migration guide](delivery/retired-presets.md)
 

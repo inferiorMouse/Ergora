@@ -21,16 +21,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from ergora.configuration import catalog as components
 from ergora.improvement.case_markdown import split_front_matter
 from ergora.storage.assets import canonical_sha256, decode_record
-from ergora.storage.state import (
-    State,
-    file_lock,
-    inspect_schema,
-    now,
-    open_database,
-    peek_header_ids,
-    tracked_connection,
-    unsupported_schema_message,
-)
+from ergora.storage.state import State, WalWithoutShmError, file_lock, now, open_database, tracked_connection
 from ergora.storage.urls import parse_http_url
 
 
@@ -62,8 +53,7 @@ def _latest_documents(db: sqlite3.Connection, project_id: str) -> list[dict]:
 def catalog(state: State, project_id: str) -> dict:
     """Review all latest revisions at one server time; this is not a recall source."""
     state.project(project_id)
-    with state.connect() as db:
-        documents = _latest_documents(db, project_id)
+    documents = state.read_query(lambda db: _latest_documents(db, project_id))
     observed = now()
     instant = datetime.fromisoformat(observed)
     return {"project": project_id, "observed_at": observed,
@@ -92,32 +82,29 @@ def _file_version(path: Path) -> tuple | None:
 
 
 def _local_documents(state: State, project: str) -> list[dict]:
+    try:
+        return State(state.root, read_only=True).read_query(lambda db: _project_memories(db, project))
+    except WalWithoutShmError:
+        pass
+
     database = state.root / "ergora.sqlite3"
     wal, shm, journal = (database.with_name(database.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
     before = _file_version(database), _file_version(wal)
-    header = peek_header_ids(database) if before[1] is None else None
-    if (header is not None and not header[2]) or journal.exists() or (before[1] is not None and shm.exists()):
+    if before[1] is None or before[1][2] == 0 or shm.exists() or journal.exists():
         return State(state.root, read_only=True).read_query(lambda db: _project_memories(db, project))
 
-    # A checkpointed database still has a WAL-mode header. A normal mode=ro
-    # schema read would create an empty WAL and shared-memory index beside it.
+    # Rebuild the missing index only on a private copy of the database and WAL.
     uri = database.as_uri() + "?mode=ro&immutable=1"
-    with tracked_connection(database, lambda: open_database(uri, uri=True), precheck_current=True) as db:
-        if before[1] is None:
-            status, version, _ = inspect_schema(db)
-            if status != "current":
-                raise ValueError(unsupported_schema_message(version))
-            documents = _project_memories(db, project)
-        else:
-            # After an interrupted writer, committed WAL frames can survive without
-            # an index. Let SQLite rebuild its index in a private copy.
-            with TemporaryDirectory() as temporary:
-                private = Path(temporary) / database.name
-                with closing(open_database(private, writable=True)) as copy:
-                    db.backup(copy)
-                shutil.copyfile(wal, private.with_name(wal.name))
-                with State(private.parent, read_only=True).connect(allow_quiet=False) as copy:
-                    documents = _project_memories(copy, project)
+    with TemporaryDirectory() as temporary:
+        private = Path(temporary) / database.name
+        with (
+            tracked_connection(database, lambda: open_database(uri, uri=True), precheck_current=True) as db,
+            closing(open_database(private, writable=True)) as copy,
+        ):
+            db.backup(copy)
+        shutil.copyfile(wal, private.with_name(wal.name))
+        with State(private.parent, read_only=True).connect(allow_quiet=False) as copy:
+            documents = _project_memories(copy, project)
     if before != (_file_version(database), _file_version(wal)) or journal.exists():
         raise ValueError("Project database changed during local recall")
     return documents
@@ -138,9 +125,8 @@ def list_active_local(state: State, project: str, *, now: datetime | str | None 
 
 def history(state: State, project_id: str, memory_id: str) -> list[dict]:
     state.project(project_id)
-    with state.connect() as db:
-        result = [json.loads(row[0]) for row in db.execute(
-            "SELECT document FROM memories WHERE project=? AND id=? ORDER BY revision", (project_id, memory_id))]
+    result = state.read_query(lambda db: [json.loads(row[0]) for row in db.execute(
+        "SELECT document FROM memories WHERE project=? AND id=? ORDER BY revision", (project_id, memory_id))])
     if not result:
         raise ValueError("Unknown memory in this project")
     return result
@@ -317,7 +303,7 @@ def lesson_from_markdown(text: str, source: dict) -> dict | None:
     return card
 
 
-def record_lesson_card(state: State, project: str, card: dict, source: dict, *, expires_at: str | None = None,
+def record_lesson_card(state: State, project: str, card: dict, source: dict, *, expires_at: str | None = None,  # noqa: PLR0913, RUF100 - public call signature
                        fencing_epoch: int | None = None) -> dict | None:
     """Insert revision one once. Corrections, expiry and tombstones survive terminal retries."""
     state.project(project)
@@ -382,7 +368,7 @@ def restore(state: State, project_id: str, memory_id: str, revision: int, expect
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, *args, **kwargs):
         return None
 
 
