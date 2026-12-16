@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import IO, NamedTuple
 
@@ -439,14 +440,20 @@ class GitMaterials:
         return self._run(arguments, self.max_bytes if limit is None else limit, input_data,
                          reject_stderr=reject_stderr, diff_limitations=diff_limitations)
 
+    @cached_property
+    def _object_format(self) -> str:
+        return self.read("rev-parse", "--show-object-format").decode("ascii").strip()
+
+    def verify_commit(self, commit: str) -> None:
+        length = {"sha1": 40, "sha256": 64}.get(self._object_format)
+        if not isinstance(commit, str) or len(commit) != length or not re.fullmatch(r"[0-9a-f]+", commit):
+            raise ValueError("Expected a full Git commit ID in lowercase hexadecimal")
+        if self.read("cat-file", "-t", commit).strip() != b"commit":
+            raise ValueError("Expected a local Git commit object")
+
     def resolve_commit_range(self, base: str, head: str, comparison: str) -> tuple[str, str]:
-        object_format = self.read("rev-parse", "--show-object-format").decode("ascii").strip()
-        oid_length = {"sha1": 40, "sha256": 64}.get(object_format)
-        for commit in (base, head):
-            if oid_length is None or not re.fullmatch("[0-9a-f]{" + str(oid_length) + "}", commit):
-                raise ValueError("Review base and head must be full lowercase commit IDs, not refs or abbreviations")
-            if self.read("cat-file", "-t", commit).strip() != b"commit":
-                raise ValueError("Review requires actual local commit objects")
+        self.verify_commit(base)
+        self.verify_commit(head)
         if comparison == "merge-base":
             bases = self.read("merge-base", "--all", base, head).decode("ascii").splitlines()
             if len(bases) != 1:
@@ -456,7 +463,7 @@ class GitMaterials:
             diff_base = base
         else:
             raise ValueError("Review comparison must be merge-base or base")
-        return object_format, diff_base
+        return self._object_format, diff_base
 
     def repository_sources(self, commits: dict[str, str], paths: list[str], *,
                            authorize: Callable[[str], bool] | None = None,

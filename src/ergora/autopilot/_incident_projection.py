@@ -1,5 +1,6 @@
 """Read immutable round and attempt evidence without advancing an Autopilot run."""
 
+import os
 from collections import Counter
 from pathlib import Path
 from typing import TypedDict
@@ -26,6 +27,7 @@ from ergora.improvement import lessons
 from ergora.storage import assets
 from ergora.storage.state import State
 
+REOPEN_EVENTS = frozenset({"failed_leaves_retried", "budget_extended", "transport_retry"}) | _provenance.QUOTA_REOPEN_EVENTS
 _INVALID = (ValueError, OSError, KeyError, TypeError, IndexError, RecursionError)
 
 
@@ -59,12 +61,15 @@ def _capture(directory, run, path, node, round_number):
         expected_artifact_sha256=(artifact or {}).get("sha256"),
     )
     if result["status"] == "verified" and (result["artifact"] != artifact or result["receipt"] != receipt):
-        return "mismatch"
-    return result["status"]
+        return "mismatch", False
+    absent = (result["status"] == "missing_receipt" and artifact is None and receipt is None
+              and not result["has_outcome_journal"]
+              and not os.path.lexists(directory / "artifacts/workspace" / f"ws-{node['last_run_id']}.md"))
+    return result["status"], absent
 
 
 def _inventory(directory, run, projection):
-    seen = set()
+    seen, absent = set(), set()
     leaves = {leaf["path"]: leaf for leaf in run.get("leaves", [])}
     for entry in (*run.get("round_history", []), run):
         for path, node in entry.get("node_states", {}).items():
@@ -78,11 +83,14 @@ def _inventory(directory, run, projection):
             projection["attempts"].append(item)
             if (node.get("workspace_receipt") or node.get("workspace_artifact")
                     or (path in leaves and identity.workspace_authorized(run.get("config", {}), leaves[path]))):
-                status = _capture(directory, run, path, node, item["round"])
+                status, empty = _capture(directory, run, path, node, item["round"])
+                if empty:
+                    absent.add(attempt)
                 capture = {"node": path, "attempt": attempt, "round": item["round"], "status": status}
                 if status == "verified":
                     capture["sha256"] = node["workspace_artifact"]["sha256"]
                 projection["captures"].append(capture)
+    return absent
 
 
 def _settlements(run, receipts):
@@ -251,15 +259,14 @@ def _attempts(result, receipts, failures):
 
 
 def _verify_attempts(state, directory, run, result, readers):
+    absent = _inventory(directory, run, result)
     checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=True)
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
     _scheduler.verify_dispatch_leaves(checked, run, leaves)
     _artifacts(result, checked)
-    if any(item["status"] != "verified" for item in result["captures"]):
-        return
     failures = {}
     if run["status"] == "completed":
-        completed = readers[0](state, directory, run, checked)
+        completed = readers[0](state, directory, run, (checked, leaves))
         receipts = {key: item["receipt"] for key, item in completed["attempts"].items()}
         failures = completed.get("failed_attempts", {})
     else:
@@ -269,6 +276,13 @@ def _verify_attempts(state, directory, run, result, readers):
         if run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
             failures = readers[1](state, directory, run, leaves, verified)
         receipts = {attempt: original.receipt for attempt, original in verified.items()}
+    # Only authenticated unsent reservations can lack all workspace evidence.
+    result["captures"] = [
+        item for item in result["captures"]
+        if item["attempt"] not in absent or failures.get(item["attempt"], {}).get("launched") is not False
+    ]
+    if any(item["status"] != "verified" for item in result["captures"]):
+        return
     result["settlements"] = list(_settlements(run, receipts))
     _attempts(result, receipts, failures)
     project_indexed_skills(result, state, run, receipts)
@@ -287,7 +301,6 @@ def _project(state, directory, run, readers):
         "workflow_digest": None, "workflow_digests": {}, "agent_digests": {}, "skill_digests": {},
         "dispatched_leaves": [], "skill_sources": {}, "indexed_skills_unread": {}, "outcome": {}, "artifact_ids": {},
     }
-    _inventory(directory, run, result)
     try:
         _verify_attempts(state, directory, run, result, readers)
     except _INVALID:
@@ -402,8 +415,28 @@ def verify_failure_reservations(directory, run, events):
 
 
 def pre_dispatch_timeout(node):
-    return (node["status"] == "failed" and node["last_run_id"] is None
-            and node["attempts"] == 0 and node["timeout_reason"] == "wall_timeout")
+    return (node.get("status") == "failed" and node.get("last_run_id") is None
+            and node.get("timeout_reason") == "wall_timeout")
+
+
+def _refused_dispatch(event):
+    return (event.get("agent_run_id") is None and event.get("timeout_grant") is None
+            and event.get("status") == "budget_exhausted" and event.get("timeout_reason") == "wall_timeout")
+
+
+def check_transport_deadlines(dispatch, replacement, seconds):
+    name, event = replacement
+    grant = dispatch.get("timeout_grant")
+    if not isinstance(grant, dict):
+        raise ValueError("Missing transport retry deadline")
+    limits = {key: seconds(grant.get(key)) for key in ("deadline", "deadline_epoch")}
+    if name == "leaf_failed" and _refused_dispatch(event):
+        return
+    renewed = event.get("timeout_grant")
+    if name != "leaf_dispatched" or not isinstance(renewed, dict):
+        raise ValueError("Missing transport retry deadline")
+    if any(seconds(renewed.get(key)) > limit for key, limit in limits.items()):
+        raise ValueError("Transport retry extended original deadline")
 
 
 def retry_prefix_end(run, path, steps):
@@ -412,12 +445,11 @@ def retry_prefix_end(run, path, steps):
     if tail in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
         return len(steps) - 2
     node = run["node_states"][path]
-    if tail == ["leaf_failed"] and pre_dispatch_timeout(node):
-        end = steps[0][1]
-        if (end.get("agent_run_id") is None and end["node"] == path and end["round"] == run["round"]
-                and end["status"] == "budget_exhausted" and end["timeout_reason"] == node["timeout_reason"]
-                and end["error"] == node["summary"]):
-            return 0
+    if tail and tail[-1] == "leaf_failed" and (len(steps) == 1 or tail[0] in REOPEN_EVENTS):
+        end = steps[-1][1]
+        if (pre_dispatch_timeout(node) and _refused_dispatch(end) and end["node"] == path
+                and end["round"] == run["round"] and end["error"] == node["summary"]):
+            return len(steps) - 1
     raise ValueError("Missing terminal dispatch after retry")
 
 

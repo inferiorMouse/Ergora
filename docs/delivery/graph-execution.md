@@ -22,6 +22,14 @@ Only the current round determines whether the operator tightened the limit. The 
 
 The nine local R4 suites passed 616 cases. The five incident and experience suites passed 149, Task MCP passed 246 and the three governance, architecture and preset suites passed 221. The incident tests include a native reviewer retry that checks result, timing and prompt hashes before retry, after recovery and after approval. The quota cancellation test checks the sibling’s original attempt ID at pause and after abort. Local providers supplied the responses. Live models, native Windows and the original laboratory repositories remain unverified.
 
+Dispatch counts span rounds. Assessment checks each round’s events to distinguish a timeout before reservation from an attempt reserved but never launched. A dispatched transport retry must still respect both original deadlines. A workspace writer may lack a capture receipt only when the observer verifies that it never launched and finds no capture evidence. A second quota pause or a later abort preserves authenticated attempts. Unknown usage stays unknown and cannot supply the retry cost required for lessons.
+
+If a workflow or dependency is unavailable, activation guidance gives the reason and omits the configuration. Feedback evidence and review ranges share Git commit validation. Each observer read binds frozen leaves once. The project Skill index producer still awaits integration.
+
+Two storage reliability failures reproduced outside the R4 selection when the observer read partial node records. An intermediate check caught a change to the missing receipt diagnostic across seven run states. The full rerun followed restoration of that diagnostic.
+
+The eleven local R5 suites passed 782 cases. Incident and experience suites passed 155, Task MCP passed 246, governance, architecture and presets passed 221, storage reliability passed 51 and the workspace loop passed 109. Local providers supplied the responses. Live models, native Windows and the original laboratory repositories remain unverified.
+
 Before the fixes, adding a note changed feedback identity or blocked reads, a prelaunch timeout hid a completed sibling and two rejected verifications added five blobs. Earlier checks also exposed an isolated import mismatch and missing provider metering in the retry fixture. The test environment binds isolated interpreters to the current source and the fixture supplies usage events. Ruff, extended complexity, Pyright, both source maps and preset synchronization passed. SQLite remains at schema version 2.
 
 ## Incident and research checks

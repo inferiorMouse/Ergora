@@ -231,7 +231,8 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=True)
     if run["project"] != project or checked["manifest"]["root"]["digest"] != snapshot:
         raise ValueError("Snapshot or project differs from the selected run")
-    return _completed(local, directory, run, checked)
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
+    return _completed(local, directory, run, (checked, leaves))
 
 
 def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
@@ -247,14 +248,14 @@ def _incident_failures(state, directory, run, leaves, verified):
     return _retry_costs(state, directory, run, leaves, events)[2]
 
 
-def _completed(state, directory, run, checked, *, verified_excerpts=False):
+def _completed(state, directory, run, frozen, *, verified_excerpts=False):
+    checked, leaves = frozen
     project = run["project"]
     run_id = run["run_id"]
     if (run["status"] != "completed" or not run.get("finished_at")
             or run.get("pending_decision") or run.get("reconciliation") or _store.active_in_flight_list(run)):
         raise ValueError("Observation requires a settled completed run of the selected project")
     _owner_receipts.confirm_acceptance(directory, run)
-    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
     _completion.load_admitted_acceptance_command(directory, run)
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
     if selected_benchmark:
@@ -636,18 +637,12 @@ def _failed_tokens(ctx, node, events, observed, tokens):
     if observed["input"]["request"]["task_sha256"] != node["last_task_sha256"] or end["error"] != node["summary"]:
         raise ValueError("Failed node differs from its original input or diagnostic")
     signal = _failed_signal(ctx, observed, dispatch, end)
-    if type(tokens) is not int or tokens < 0:
-        if not lessons.allows_zero_token_failure("failed", [signal]):
-            raise ValueError("Missing provider metering")
-        return None, signal
     return tokens, signal
 
 
 def _sibling_tokens(ctx, observed, receipt, tokens):
     state, _, view, leaf, _ = ctx
     path, attempt = leaf["path"], observed["run"]["id"]
-    if type(tokens) is not int or tokens < 0:
-        raise ValueError("Missing provider metering")
     if _agent_receipts.effective_leaf_mode(view["config"], path, run=view) in ("task-mcp", "workspace-task-mcp"):
         _verify_restricted_mcp(state, observed, path, attempt, receipt)
     return tokens
@@ -747,18 +742,15 @@ def _verify_dispatched_failure(ctx, dispatch, end, reopen_name: str | None = Non
     return _attempt_tokens(usage), usage
 
 
-def _check_transport_retry(ctx, steps, offset, next_event):
+def _check_transport_retry(ctx, steps, offset):
     state, _, run, leaf, _ = ctx
     dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
     attempt = dispatch["agent_run_id"]
     if reopen_name == "transport_retry":
-        grant, replacement = dispatch.get("timeout_grant"), next_event.get("timeout_grant")
-        if not isinstance(grant, dict) or not isinstance(replacement, dict):
-            raise ValueError("Missing transport retry deadline")
+        _incident_projection.check_transport_deadlines(dispatch, steps[offset + 3], _seconds)
         if (not leaf["readonly_safe"] or "owner_clock" in run or end["status"] != "failed"
                 or end.get("failure_kind") or steps[offset + 2][1].get("agent_run_id") != attempt
                 or sum(name == "transport_retry" for name, _ in steps) != 1
-                or any(_seconds(replacement.get(k)) > _seconds(grant.get(k)) for k in ("deadline", "deadline_epoch"))
                 or not (_outcomes.transport_drop(end["error"]) or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
             raise ValueError("Invalid transport retry or extended original deadline")
 
@@ -767,7 +759,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     """Bind each overwritten failure to its native receipt and the same-round replacement dispatch."""
     paths = {leaf["path"]: leaf for leaf in leaves}
     counts = Counter(e["details"]["node"] for e in events if e["event"] == "leaf_dispatched")
-    if any(counts[path] != node["attempts"] for path, node in run["node_states"].items()):
+    if any(counts[path] != node.get("attempts") for path, node in run["node_states"].items()):
         raise ValueError("Dispatch history differs from the original attempt counts")
     failed_attempts: dict[str, dict] = {}
     costs: dict[str, int | None] = {}
@@ -784,7 +776,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
 
 def _verify_retry_steps(ctx, steps, costs):
     metered = True
-    reopen_events = frozenset({"failed_leaves_retried", "budget_extended", "transport_retry"}) | _provenance.QUOTA_REOPEN_EVENTS
+    reopen_events = _incident_projection.REOPEN_EVENTS
     prefix_end = _incident_projection.retry_prefix_end(ctx.run, ctx.leaf["path"], steps)
     offset = 0
     while offset < prefix_end:
@@ -807,7 +799,7 @@ def _verify_retry_steps(ctx, steps, costs):
                 and steps[offset + 1][0] == "leaf_failed" and steps[offset + 2][0] in reopen_events):
             dispatch, end, reopen_name, next_event = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0], steps[offset + 3][1]
             attempt = dispatch["agent_run_id"]
-            _check_transport_retry(ctx, steps, offset, next_event)
+            _check_transport_retry(ctx, steps, offset)
             if attempt in costs or next_event.get("agent_run_id") == attempt:
                 raise ValueError("Retry differs from the original read-only Agent attempt")
             count, usage = _verify_dispatched_failure(ctx, dispatch, end, reopen_name)
@@ -820,9 +812,7 @@ def _verify_retry_steps(ctx, steps, costs):
     return metered
 
 
-def _failed_lesson(state, directory, run, leaves=None, incident=None):
-    if leaves is None:
-        leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
+def _failed_lesson(state, directory, run, leaves, incident=None):
     failures, verified = incident if incident is not None else ({}, {})
     raw = _raw_events(directory, run)
     events = _incident_projection.failure_events(raw, run)
@@ -830,16 +820,18 @@ def _failed_lesson(state, directory, run, leaves=None, incident=None):
     _grants.external_context(directory, run["initial_context"], verify=True)
     signals = []
     retried, metered_retried, failed_attempts = _retry_costs(state, directory, run, leaves, raw)
-    if not metered_retried:
+    if incident is None and not metered_retried:
         raise ValueError("Missing provider metering for retried attempt")
     for attempt in retried:
         if [name for name, _ in events.pop(attempt)] != _external_wait.expected_retried_events(failed_attempts.get(attempt)):
             raise ValueError("Duplicate or unresolved retried attempt")
-    tokens: int | None = sum(count for count in retried.values() if type(count) is int)
+    tokens = sum(count for count in retried.values() if type(count) is int) if metered_retried else None
     failures.update(failed_attempts)
     for view, leaf, node, attempt in _unique_attempts(directory, run, leaves):
         ctx = _Attempt(state, directory, view, leaf, failures)
         count, signal = _failed_attempt(ctx, node, events.pop(attempt), verified)
+        if incident is None and count is None and not lessons.allows_zero_token_failure("failed", [signal]):
+            raise ValueError("Missing provider metering")
         tokens = None if count is None or tokens is None else tokens + count
         if signal and view["round"] == run["round"]:
             signals.append(signal)
@@ -889,12 +881,12 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
                 or checked.get("owner_run_id") != (run_id if "owner_clock" in run else None)):
             return {**result, "reason": "snapshot-drift"}
         scope = _lesson_scope(local, run, root)
+        leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
         if run["status"] == "completed":
-            completed = _completed(local, directory, run, checked, verified_excerpts=True)
+            completed = _completed(local, directory, run, (checked, leaves), verified_excerpts=True)
             tokens = completed.get("agent_tokens", completed["tokens"])
             signals = _benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
         else:
-            leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
             tokens, signals = _failed_lesson(local, directory, run, leaves)
             backend = signals[0]["backend"]
             if scope["applicability"].get("backend", backend) != backend:

@@ -82,12 +82,7 @@ def _guard(projection, kind, leaf):
 
 def _commit(state, project, commit):
     git = GitMaterials(Path(state.project(project)["repo"]))
-    object_format = git.read("rev-parse", "--show-object-format").strip()
-    length = {b"sha1": 40, b"sha256": 64}.get(object_format)
-    if not isinstance(commit, str) or len(commit) != length or not re.fullmatch(r"[0-9a-f]+", commit):
-        raise ValueError("Expected a full Git commit ID")
-    if git.read("cat-file", "-t", commit).strip() != b"commit":
-        raise ValueError("Evidence object must be a commit")
+    git.verify_commit(commit)
     return git.read("cat-file", "commit", commit)
 
 

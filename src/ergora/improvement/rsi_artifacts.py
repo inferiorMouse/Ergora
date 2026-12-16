@@ -327,15 +327,14 @@ def activation(state, doc, *, revert=False):
             imports.append({"kind": item["kind"], "source": source})
     guidance = {"bundle_ref": ref, "unavailable": unavailable, "installed": bool(installed),
                 "imports": [] if unavailable else imports}
-    if ref["kind"] == "workflow":
+    if unavailable:
+        guidance["next"] = unavailable[0]["reason"]
+    elif ref["kind"] == "workflow":
         guidance["config"] = {"workflow": ref["id"], "workflow_version": ref["version"]}
     elif ref["kind"] == "agent":
         guidance["next"] = "Pin bundle_ref in the parent workflow and select its verified version."
     elif ref["kind"] == "skill":
-        if unavailable:
-            guidance["next"] = unavailable[0]["reason"]
-        else:
-            guidance["leaf_skill"] = "project:" + ref["id"] + "@" + ref["digest"]
+        guidance["leaf_skill"] = "project:" + ref["id"] + "@" + ref["digest"]
     else:
         guidance["next"] = "Deploy through the code owner and obtain a host execution witness."
     return {"activation_performed": False, "activation": guidance}
