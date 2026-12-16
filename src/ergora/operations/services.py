@@ -19,9 +19,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-import ergora.configuration.registration_files as native_resources
 import ergora.configuration.registrations as registrations
 from ergora._paths import IMPORT_ROOT
+from ergora.configuration.registration_files import validate_installation
 from ergora.storage.assets import decode_record, read_regular_bytes, write_atomic_text
 from ergora.storage.state import State, file_lock
 
@@ -71,7 +71,7 @@ def _context(state: State, project_id: str) -> tuple[dict, dict, Path]:
     if not registration or registration["status"] != "published":
         raise ValueError("Services require a published unified project registration")
     execution = registration["definition"]["execution"]
-    native_resources.validate_installation(Path(execution["installation"]))
+    validate_installation(Path(execution["installation"]))
     return project, execution, Path(execution["state_directory"]) / "ergora-services"
 
 

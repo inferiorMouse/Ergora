@@ -1,4 +1,4 @@
-"""Inspect and publish the exact files selected by an execution registration."""
+"""Validate execution installations and inspect and publish registration files."""
 
 import hashlib
 import json

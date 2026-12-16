@@ -21,17 +21,16 @@ from ergora.storage.state import State
 FIXED_CHECK_PROOF_TIMEOUT = 20
 
 
-def registered_command(installation: Path, *, module: str, entrypoint: str = 'main',
-                       argument: str | None = None, application_dependencies: bool = False) -> list[str]:
+def _registered_command(installation: Path, *, module: str, entrypoint: str = 'main',
+                        application_dependencies: bool = False) -> list[str]:
     """Load this application package while retaining the registered interpreter's dependencies."""
-    arguments = repr(argument) if argument is not None else ''
     bootstrap = (f'import sys;sys.path.insert(0,{str(IMPORT_ROOT)!r});'
                  'import ergora;sys.path.pop(0);')
     if application_dependencies and (abi := sysconfig.get_config_var('SOABI')):
         # Some formal operations use application libraries. Use them last and only with the same ABI.
         bootstrap += (f'import sysconfig;\nif sysconfig.get_config_var("SOABI") == {abi!r}:\n'
                       f' sys.path.append({sysconfig.get_path("purelib")!r})\n')
-    bootstrap += f'from ergora.{module} import {entrypoint};{entrypoint}({arguments})'
+    bootstrap += f'from ergora.{module} import {entrypoint};{entrypoint}()'
     return [str(installation / '.venv/bin/python'), '-P', '-c', bootstrap]
 
 
@@ -109,7 +108,7 @@ def _task_operation(project: dict, home: Path, operation: str, payload: dict, ti
                        ERGORA_EXECUTION_INSTALLATION=str(installation),
                        AGENTFLOW_CONFIG_DIR=execution['config_directory'],
                        AGENTFLOW_STATE_DIR=execution['state_directory'])
-    command = registered_command(installation, module='evidence.original_jobs' if operation == 'verify-evidence' else 'agents.candidate_checks', application_dependencies=True)
+    command = _registered_command(installation, module='evidence.original_jobs' if operation == 'verify-evidence' else 'agents.candidate_checks', application_dependencies=True)
     request = {**payload, 'project': project, 'control_home': str(home), 'operation': operation, 'timeout': timeout}
     try:
         if deadline is None:
@@ -137,8 +136,6 @@ def _task_operation(project: dict, home: Path, operation: str, payload: dict, ti
 
 
 def _observe_fixed_check(action, project, home, *, deadline, stop_requested, supervised_cleanup):
-    from ergora.agents.checks import action_observations
-
     payload = {'operation_id': action.operation_id, 'job_sha256': action.job_sha256}
     if action.verify_pending:
         payload['verify_pending'] = True
@@ -160,9 +157,7 @@ def _observe_fixed_check(action, project, home, *, deadline, stop_requested, sup
 
 
 def register_action_observers() -> None:
-    """Register development-owned native action observers on the shared runtime registry."""
-    from ergora.agents.checks import action_observations
-
+    """Register the native fixed-check observer in the agents.checks registry."""
     action_observations.register_observer(action_observations.FixedCheckStatus, _observe_fixed_check)
 
 
@@ -250,7 +245,7 @@ def worker(state: State, project_id: str, request: Path | None) -> dict | None:
     project = _project(state, project_id)
     execution = project["registration"]["definition"]["execution"]
     root = validate_installation(Path(execution["installation"]))
-    command = registered_command(root, module="execution.fixed_check_jobs", entrypoint="worker_main")
+    command = _registered_command(root, module="execution.fixed_check_jobs", entrypoint="worker_main")
     env = dict(os.environ, ERGORA_EXECUTION_INSTALLATION=str(root), AGENTFLOW_CONFIG_DIR=execution["config_directory"],
                AGENTFLOW_STATE_DIR=execution["state_directory"])
     result = subprocess.run(command, env=env, input=json.dumps({"home": str(state.root), "request": str(request) if request else None}),

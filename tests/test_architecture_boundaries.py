@@ -825,7 +825,8 @@ def test_production_boundaries():
         assert not expired, (module, expired)
         if _writes_version(tree):
             writers.add(rel.as_posix())
-        if rel.parts[0] in {"graph", "runtime", "storage", "execution", "autopilot", "review"}:
+        if (rel.parts[0] in {"graph", "runtime", "storage", "execution", "autopilot", "review"}
+                or rel.parts[:2] == ("agents", "checks")):
             violations = _preset_control(tree, literals)
             assert not violations, (module, violations)
     assert writers == {"storage/state.py"}

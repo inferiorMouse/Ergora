@@ -7,7 +7,13 @@ import json
 import ergora.configuration.projects as projects
 import ergora.issues.backends as issue_backends
 from ergora.configuration import validation as contracts
-from ergora.issues.snapshots import snapshot, snapshot_from_row, validate_digest
+from ergora.issues.snapshots import (
+    ExportCandidate,
+    exported_source_candidate,
+    snapshot,
+    snapshot_from_row,
+    validate_digest,
+)
 from ergora.storage.state import State, now
 
 _SHA = {'type': 'string', 'pattern': '^[a-f0-9]{64}$', 'not': {'pattern': '\\s'}}
@@ -59,7 +65,6 @@ def show(state: State, project_id: str, issue_id: str) -> dict:
 def remote_candidate(state: State, project_id: str, task_id: str, expected_revision: int, *,
                      run_id: str, candidate_sha: str, base_branch: str) -> dict:
     """Compare original exported content with current local and remote refs; persist nothing."""
-    from ergora.issues.snapshots import ExportCandidate, exported_source_candidate
     from ergora.storage import candidate_exports as tasks
 
     project = state.project(project_id)
@@ -152,8 +157,6 @@ def review_link(state: State, project_id: str, digest: str) -> dict:
 def link_review(state: State, project_id: str, task_id: str, expected_revision: int, *,
                 run_id: str, candidate_sha: str, base_branch: str, review_number: str, reason: str) -> dict:
     """Associate one existing native review with the original candidate; never mutate the provider."""
-    from ergora.issues.snapshots import ExportCandidate, exported_source_candidate
-
     project = state.project(project_id)
     _revision(project, expected_revision)
     contracts.validate(reason, contracts.CANDIDATE_REVIEW_CONTEXT['properties']['reason'], 'Review context reason')

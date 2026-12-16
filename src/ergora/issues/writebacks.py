@@ -6,10 +6,9 @@ from abc import ABC, abstractmethod
 
 import ergora.configuration.projects as projects
 import ergora.issues.backends as issue_backends
-import ergora.issues.snapshots as issue_snapshots
 from ergora.configuration import validation as contracts
 from ergora.issues import identity as issue_sources
-from ergora.issues.snapshots import ExportCandidate, exported_source_candidate
+from ergora.issues.snapshots import ExportCandidate, exported_source_candidate, snapshot_from_row, validate_digest
 from ergora.storage.assets import canonical_sha256 as identity
 from ergora.storage.state import State, now
 
@@ -227,14 +226,14 @@ def _record(row) -> dict:
 
 
 def _load(db, project_id: str, digest: str) -> dict:
-    issue_snapshots.validate_digest(digest)
+    validate_digest(digest)
     row = db.execute('SELECT * FROM issue_writebacks WHERE project=? AND sha=?', (project_id, digest)).fetchone()
     if row is None:
         raise ValueError('No saved issue writeback for this project and intent')
     record = _record(row)
     saved = db.execute('SELECT * FROM issue_snapshots WHERE project=? AND sha=?',
                        (project_id, record['intent']['source']['snapshot_sha256'])).fetchone()
-    if saved is None or _source(issue_snapshots.snapshot_from_row(saved)) != record['intent']['source']:
+    if saved is None or _source(snapshot_from_row(saved)) != record['intent']['source']:
         raise ValueError('Issue writeback target differs from its original source snapshot')
     return record
 
@@ -304,7 +303,7 @@ def _prepare(state: State, project_id: str, task_id: str, expected_revision: int
 
 
 def _attempt(intent: dict, saved_at: str, target_response_sha256: str) -> dict:
-    issue_snapshots.validate_digest(target_response_sha256)
+    validate_digest(target_response_sha256)
     if not isinstance(saved_at, str) or not saved_at:
         raise ValueError('Invalid issue writeback attempt time')
     return {'schema_version': 1, 'intent_sha256': identity(intent), 'saved_at': saved_at,
@@ -316,7 +315,7 @@ def _matched_response(intent: dict, native: dict) -> None:
     if not isinstance(native, dict) or set(native) != {'comment', 'response_sha256', 'http_status'}:
         raise ValueError('Invalid saved native comment receipt')
     comment = native['comment']
-    issue_snapshots.validate_digest(native['response_sha256'])
+    validate_digest(native['response_sha256'])
     if (native['http_status'] != 201 or not isinstance(comment, dict)
             or set(comment) != {'id', 'actor_id', 'body', 'ordinary', 'created_at', 'updated_at'}
             or type(comment['id']) is not int or comment['id'] < 1 or comment['ordinary'] is not True

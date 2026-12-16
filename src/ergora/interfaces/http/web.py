@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
@@ -46,21 +46,6 @@ from ergora.interfaces.presentation.brand import brand_payload
 from ergora.interfaces.presentation.keybindings import keybindings_payload
 from ergora.storage.assets import write_atomic_text
 from ergora.storage.state import State
-
-
-def build_ui_router(state: State) -> APIRouter:
-    """Build read-only UI metadata routes consumed by the Obsidian Dark Web console."""
-    router = APIRouter()
-
-    @router.get("/api/ui/brand")
-    def ui_brand():
-        return brand_payload()
-
-    @router.get("/api/ui/keybindings")
-    def ui_keybindings():
-        return keybindings_payload(state.root)
-
-    return router
 
 
 class ProjectPayload(Payload):
@@ -247,6 +232,14 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     def index():
         return FileResponse(console / "index.html")
 
+    @application.get("/api/ui/brand")
+    def ui_brand():
+        return brand_payload()
+
+    @application.get("/api/ui/keybindings")
+    def ui_keybindings():
+        return keybindings_payload(state.root)
+
     @application.get("/api/bootstrap")
     def bootstrap():
         return {"version": __version__, "projects": projects.project_output(projects.list_projects(state)), "tools": tools.catalog(),
@@ -407,7 +400,6 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     application.include_router(build_sessions_router(state))
     application.include_router(build_improvement_router(state, allow_private_research=allow_private_research))
     application.include_router(build_routing_router(state))
-    application.include_router(build_ui_router(state))
     application.include_router(build_autopilot_router(state))
 
     return application

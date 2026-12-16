@@ -1,11 +1,10 @@
-"""Shared project-scoped snapshot reads for issue and task use cases."""
+"""Read project-scoped issue snapshots and bind them to exported candidates."""
 
 import json
 import re
 from dataclasses import dataclass
 
-from ergora.issues import identity as issue_sources
-from ergora.issues.identity import validate_snapshot
+from ergora.issues.identity import bind_snapshot, validate_snapshot
 from ergora.storage import candidate_exports
 from ergora.storage.assets import canonical_sha256 as sha
 from ergora.storage.state import State
@@ -37,7 +36,7 @@ def exported_source_candidate(state: State, project: dict, binding: dict,
     saved = envelope['issue_source']
     if saved != snapshot(state, project['id'], saved['sha256']):
         raise ValueError('Task source differs from its saved original snapshot')
-    issue_sources.bind_snapshot(saved, project['id'], binding, original['spec']['request']['tracker'])
+    bind_snapshot(saved, project['id'], binding, original['spec']['request']['tracker'])
     exported = candidate.checked_status(state, project['id'])
     facts = {key: exported[key] for key in ('intent_sha256', 'workflow_id', 'run_id', 'candidate_sha', 'repo', 'branch', 'lease_released')}
     task = {'id': task_id, 'creation_sha256': created['intent_sha256'], 'compiled_sha256': created['compiled_sha256'],

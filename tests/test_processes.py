@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ergora._paths import IMPORT_ROOT
 from ergora.autopilot.workspace.execution import helper as ws_helper
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.runtime.process import (
@@ -617,7 +618,7 @@ def test_linux_subreaper_reaps_grandchild_when_parent_is_sigkilled(tmp_path):
         f"processes.run([sys.executable, '-c', {child!r}], Path({str(tmp_path)!r}), Path({str(tmp_path / 'out')!r}), 30)"
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(processes.__file__).resolve().parents[2])
+    env["PYTHONPATH"] = str(IMPORT_ROOT)
     parent = subprocess.Popen([sys.executable, "-c", driver], env=env)
     try:
         deadline = time.monotonic() + 10.0
@@ -676,7 +677,7 @@ def test_linux_subreaper_terminate_and_confirm_leader_reaps_setsid_grandchild(tm
         f"processes.run([sys.executable, '-c', {child!r}], Path({str(tmp_path)!r}), Path({str(out_dir)!r}), 30, record_leader=True)"
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(processes.__file__).resolve().parents[2])
+    env["PYTHONPATH"] = str(IMPORT_ROOT)
     parent = subprocess.Popen([sys.executable, "-c", driver], env=env)
     try:
         leader_file = out_dir / "process-leader.json"
@@ -957,8 +958,7 @@ def test_linux_subreaper_ignores_ambient_python_paths(tmp_path, monkeypatch):
 def test_linux_subreaper_reports_negative_fatal_signal_without_core(tmp_path):
     cwd = tmp_path / "segv-cwd"
     cwd.mkdir()
-    pkg_root = Path(processes.__file__).resolve().parents[2]
-    old_cores = set(pkg_root.glob("core*"))
+    old_cores = set(IMPORT_ROOT.glob("core*"))
     code = (
         "import os, resource, signal; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
         "os.kill(os.getpid(), signal.SIGSEGV)"
@@ -966,7 +966,7 @@ def test_linux_subreaper_reports_negative_fatal_signal_without_core(tmp_path):
     result = processes.run([sys.executable, "-c", code], cwd, tmp_path / "out-segv", 10)
     assert result["status"] == "failed" and result["returncode"] == -int(signal.SIGSEGV)
     assert not list(cwd.glob("core*"))
-    assert set(pkg_root.glob("core*")) == old_cores
+    assert set(IMPORT_ROOT.glob("core*")) == old_cores
 
 
 @_linux_subreaper

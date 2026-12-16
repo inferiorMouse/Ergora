@@ -24,6 +24,7 @@ import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.server as mcp
 import ergora.agents.mcp.view as mcp_view
+from ergora._paths import IMPORT_ROOT
 from ergora.agents import run_inspection, runs
 from ergora.agents.attempts import run_admission
 from ergora.agents.backend_adapters import registry as backends
@@ -761,7 +762,7 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
             "    raise SystemExit(42)\n"
         )
         with ws_identity.workspace_lock(repo):
-            env = {**os.environ, "TMPDIR": str(alt_tmp), "PYTHONPATH": str(Path(ws_identity.__file__).resolve().parents[3])}
+            env = {**os.environ, "TMPDIR": str(alt_tmp), "PYTHONPATH": str(IMPORT_ROOT)}
             proc = subprocess.run([sys.executable, "-c", child_code, str(repo)], env=env, check=False)
             assert proc.returncode == 42
 

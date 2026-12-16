@@ -46,6 +46,7 @@ import ergora.agents.runs as agent_runs
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.skills as skills
 import ergora.definitions.workflows as workflow_definitions
+from ergora._paths import IMPORT_ROOT
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission
 from ergora.agents.backend_adapters import headless
@@ -2160,8 +2161,7 @@ print(json.dumps({"structured_output": {"summary": "Approved", "decision": "appr
     release_file.unlink()
     mode_file.write_text("recover", encoding="utf-8")
     run_rec = engine.start_run(state, raw_config=base_cfg, options=engine.StartOptions(auto_advance=False))
-    src_root = str(Path(engine.__file__).resolve().parents[2])
-    child_env = os.environ | {"PYTHONPATH": src_root}
+    child_env = os.environ | {"PYTHONPATH": str(IMPORT_ROOT)}
     proc = subprocess.Popen(
         [sys.executable, "-m", "ergora", "--home", str(state.root), "workflow", "autopilot", "advance", run_rec["run_id"]],
         env=child_env,

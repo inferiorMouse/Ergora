@@ -39,6 +39,7 @@ import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
+from ergora._paths import IMPORT_ROOT
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission, run_delivery
 from ergora.agents.backend_adapters import antigravity
@@ -1846,8 +1847,6 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path)
     from mcp.client.stdio import stdio_client
     from mcp.types import TextContent
 
-    from ergora._paths import IMPORT_ROOT
-
     _, path, scope = claim_scope
     view = mcp_view.ResourceView.load(path, scope["sha256"])
     uri = view.list("operator-evidence")["files"][0]["uri"]
@@ -1894,7 +1893,6 @@ def test_external_scope_slice_query_and_audit_over_stdio(scoped, tmp_path):
     from mcp.client.stdio import stdio_client
     from mcp.types import TextContent
 
-    from ergora._paths import IMPORT_ROOT
     from ergora.evidence.mcp_cleanup import parse_audit_events
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 
@@ -2632,7 +2630,7 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
         encoding="utf-8",
     )
     mcp_python = str(source_task_mcp / "bin" / "python")
-    src_root = str(Path(task_mcp.__file__).resolve().parents[2])
+    src_root = str(IMPORT_ROOT)
     out_dir = tmp_path / "proc-out"
     result = processes.run([sys.executable, str(fake_cli), mcp_python, str(scope_path), scope_sha, str(audit_path)], tmp_path, out_dir, 30)
     assert result["status"] == "succeeded" and result["returncode"] == 0, (out_dir / "stderr.txt").read_text(encoding="utf-8")

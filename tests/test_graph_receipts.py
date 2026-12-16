@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from fixtures.workflow_support import sha as receipt_identity
 
+from ergora._paths import IMPORT_ROOT
 from ergora.evidence import agent_sources
 from ergora.graph.frozen_plan import check_intent as receipt_check_intent
 from ergora.graph.frozen_plan import check_receipt as receipt_check_receipt
@@ -286,6 +287,22 @@ def test_assignment_recipient_requires_its_original_wait_and_schedule_before_res
         with pytest.raises(ValueError, match='lacks its verified original waiting Update and schedule'):
             asyncio.run(worker._deliver_verified(intent))
         assert not delivered
+
+
+def test_recipient_gate_launch_rejects_an_unknown_run(registration):
+    from ergora.agents.sessions.recipient_gate import RecipientGate
+    from ergora.configuration import registrations
+    from ergora.graph.receipts import CampaignFiles
+
+    state, definition = registration
+    project = registrations.register(state, definition, 0)
+    gate = RecipientGate.__new__(RecipientGate)
+    gate.files = CampaignFiles(state.root, project['id'], 'original')
+    command = [*gate.command_prefix('missing-run', 0), 'codex', 'resume', 'original-thread', '-']
+    result = subprocess.run(command, cwd=state.root, env={**os.environ, 'PYTHONPATH': str(IMPORT_ROOT)},
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert result.stderr.strip() == 'Unknown agent run in this project'
 
 
 def test_recipient_gate_obeys_the_same_native_cutoff_during_campaign_lock_contention(tmp_path, monkeypatch):
@@ -1001,6 +1018,16 @@ def test_receipt_recovery_only_accepts_original_receipt_and_reaped_processes(tmp
     else:
         with pytest.raises(ValueError):
             asyncio.run(call())
+
+
+def test_job_readback_launch_requires_an_original_attempt(tmp_path):
+    pytest.importorskip('temporalio')
+    state = State(tmp_path)
+    command = [sys.executable, '-P', '-m', 'ergora.agents.sessions.job_readback', str(state.root), 'demo', 'original']
+    result = subprocess.run(command, cwd=state.root, env={**os.environ, 'PYTHONPATH': str(IMPORT_ROOT)},
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert result.stderr.strip() == 'Campaign guard requires an original read attempt'
 
 
 def test_fixed_check_guard_refuses_a_saved_screen_notice(tmp_path):

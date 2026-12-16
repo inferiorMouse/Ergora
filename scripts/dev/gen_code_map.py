@@ -42,6 +42,8 @@ def _collect_packages() -> tuple[dict[str, list[tuple[str, int, str, list[str]]]
         rel = path.relative_to(SRC_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
         loc = len(text.splitlines())
+        if path.name == "__init__.py" and loc == 0:
+            continue
         tree = ast.parse(text, filename=rel)
         summary = _first_summary_line(ast.get_docstring(tree))
         symbols = _public_symbols(tree)
@@ -89,7 +91,8 @@ def build_code_maps() -> tuple[str, str]:
     for pkg in sorted(by_pkg):
         entries = by_pkg[pkg]
         pkg_loc = sum(item[1] for item in entries)
-        en_lines.append(f"## `{pkg}` ({len(entries)} files, {pkg_loc:,} lines)")
+        file_count = "1 file" if len(entries) == 1 else f"{len(entries)} files"
+        en_lines.append(f"## `{pkg}` ({file_count}, {pkg_loc:,} lines)")
         en_lines.append("")
         zh_lines.append(f"## `{pkg}`（{len(entries)} 个文件，{pkg_loc:,} 行）")
         zh_lines.append("")
