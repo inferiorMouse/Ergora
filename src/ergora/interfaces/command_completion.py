@@ -489,6 +489,36 @@ def _advance_to_subcommand(
     return idx, True
 
 
+def command_options(parser: argparse.ArgumentParser, argv: Sequence[str], path: Sequence[str]) -> dict[str, str | None]:
+    """Collect the last raw option values for a resolved command, even before argument validation."""
+    index = 0
+    for command in path:
+        subparsers = _find_subparsers_action(parser)
+        if subparsers is None:
+            return {}
+        index, stop = _advance_to_subcommand(parser, subparsers, argv, index)
+        if stop or argv[index] != command:
+            return {}
+        parser = subparsers.choices[command]
+        index += 1
+    options = _option_actions_map(parser)
+    values: dict[str, str | None] = {}
+    while index < len(argv) and argv[index] != "--":
+        token = argv[index]
+        action, inline, _ = _match_option_action(parser, options, token)
+        if action is None:
+            index += 1
+            continue
+        end, stop = _consume_option_arguments(parser, options, (action, inline), argv, index)
+        if stop:
+            index += 1
+            continue
+        value = argv[index + 1] if end > index + 1 else None
+        values[action.dest] = token.partition("=")[2] if inline else value
+        index = end
+    return values
+
+
 def resolve_command_argv(
     root_parser: argparse.ArgumentParser,
     argv: Sequence[str],

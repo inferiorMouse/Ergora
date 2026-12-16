@@ -6,6 +6,23 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Project Skills and reviewer rotation
 
+### Step 4 R3 remediation
+
+Local regressions reproduced acceptance of edited completed and empty interrupted transcripts at the receipt verifier, lost Skill exposure after STOP or abandonment, colliding hotspot snapshots, eviction of a valid Skill and incorrect structured CLI errors. Replay now checks the saved transcript digest even without optional reads. Separate provider fixtures emit a wrong read output or a foreign nested conversation ID before sealing. Missing writer captures keep the incident incomplete while authenticated reads remain visible.
+
+Admission copies hotspot bindings, syncs the snapshot parent and reuses each full digest within the run. It checks individual tree limits before reserving shared capacity. Start errors use the last stream format from the public command option reader.
+
+All 931 Linux source cases passed across ten suites. An additional check with an isolated provider configuration confirmed that a 501-directory Skill left the valid Skill on all four reviewers, as in the 33-level regression. Code maps, presets, Ruff, Pyright and public content checks passed. The two existing wall grant complexity exceptions and the test hygiene baseline stayed unchanged. Providers were local substitutes. Hosted CI and rollout remain unverified.
+
+#### Sibling Sweep
+
+Compared all seven registered backends across completed, rejected, failed and waiting turns. Only Antigravity verifies native read outputs. The initial coverage check at `agents/runs.py:129` precedes persistence. Of the four registered workflow tools, only `review.hotspots` snapshots review packets. Indexed and eager Skills share the tree check used at `definitions/workflows.py:611` and `:628`. Explicit pins still fail on invalid trees. The CLI start path and command completion share argument consumption. No further affected siblings.
+
+```bash
+rg -n 'delivered_task_mcp_read_digests|verify_task_mcp_receipt\(|verified_failed_reads\(|interrupted_reads\(|_project_index_reads\(|_capture_expected\(' src/ergora/{agents,autopilot}
+rg -n 'snapshot=|review\.hotspots|drop_last\(|max_directories=500, max_depth=32|_structured_start\(|completion\._|_consume_option_arguments\(' src/ergora/{autopilot,agents,development,definitions,interfaces}
+```
+
 ### Step 4 R2 remediation
 
 Task MCP now verifies dispatch identity, input inventory, grants, preflight and native audit through one path. Completed turns retain mandatory coverage checks. Interrupted Antigravity attempts only credit intact delivered reads. An existing transcript digest detects edits after exit. The observer merges those reads before evaluating lesson eligibility, including manual acceptance and external waits.

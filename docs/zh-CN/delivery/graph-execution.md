@@ -6,6 +6,23 @@
 
 ## 项目技能与审查轮换
 
+### 第 4 步第三轮整改
+
+本地回归测试复现了回执核验接受改动后的已完成输出和中断空输出、停止或放弃后技能读取丢失、热点快照目录冲突、有效技能被淘汰和命令行错误格式选择不当。即使没有可选读取，回放也核对已保存的输出摘要。替代提供方分别在封存前返回错误的读取结果和不匹配的嵌套会话标识。写入者缺少最终采集记录时，事件仍标为不完整，并保留已认证的读取。
+
+准入时复制热点绑定，同步快照父目录，并按完整摘要在运行内复用快照。单个技能树先检查上限，再预留共享容量。启动报错通过公开的命令选项接口采用最后指定的流格式。
+
+本地 Linux 源码验证通过了十个套件的全部 931 例。额外检查在隔离的提供方配置下确认，包含 501 个目录的技能与嵌套 33 层的回归用例一样，均未挤掉四个审查者的有效技能。代码索引、预设同步、Ruff、Pyright 和公开内容检查通过。两项既有时间授权复杂度豁免和测试卫生基线保持不变。提供方使用本地替代实现，尚未验证托管 CI 和部署。
+
+#### 同类排查
+
+对照全部七个后端在完成、拒绝、失败和等待时的处理，仅 Antigravity 核验原生读取输出。`agents/runs.py:129` 在持久化前检查覆盖。四种工作流工具中只有 `review.hotspots` 保存审查材料包快照。索引和直接加载的技能采用与 `definitions/workflows.py:611`、`:628` 相同的树限制。显式固定的无效树仍报错。命令行启动和补全共用选项参数解析，未发现其他受影响的同类路径。
+
+```bash
+rg -n 'delivered_task_mcp_read_digests|verify_task_mcp_receipt\(|verified_failed_reads\(|interrupted_reads\(|_project_index_reads\(|_capture_expected\(' src/ergora/{agents,autopilot}
+rg -n 'snapshot=|review\.hotspots|drop_last\(|max_directories=500, max_depth=32|_structured_start\(|completion\._|_consume_option_arguments\(' src/ergora/{autopilot,agents,development,definitions,interfaces}
+```
+
 ### 第 4 步第二轮整改
 
 任务 MCP 统一核验派发身份、输入清单、授权、预检和原生审计。完成的调用仍须覆盖全部必读内容。Antigravity 中断时只计入已完整交付的读取，利用已有的输出摘要检测退出后的改动。观察器先合并认证读取，再判断经验是否可用，覆盖人工验收与外部等待。

@@ -251,14 +251,13 @@ def _project(state, directory, run, completed=None):
         }
         index = _admission.project_skill_index(checked)
         _project_index_reads(result, index, {})
-        if any(item["status"] != "verified" for item in result["captures"]):
-            return result
         verified = _verify_attempts(state, run, leaves, result, completed)
         if index:
             events = completed["events"] if completed is not None else raw_events(directory, run)
             verified.update(interrupted_reads(state, run, events))
             _project_index_reads(result, index, verified)
-        if result["attempts"] and all(item.get("verified") for item in result["attempts"]):
+        if (result["attempts"] and all(item.get("verified") for item in result["attempts"])
+                and all(item["status"] == "verified" for item in result["captures"])):
             result["completeness"] = "verified"
     except _INVALID:
         if completed is not None:

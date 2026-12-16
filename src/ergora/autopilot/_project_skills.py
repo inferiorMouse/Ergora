@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from ergora.autopilot import _admission, _agent_receipts, _capacity, _projections
 from ergora.definitions import skill_material, skills, workflows
-from ergora.storage.assets import MAX_TREE_BYTES, BundleCapacityError
+from ergora.storage.assets import MAX_TREE_BYTES, BundleCapacityError, inventory_tree
 from ergora.storage.state import State
 
 _INDEX_LIMIT = 12
@@ -80,6 +80,7 @@ class _Plan:
         version = skills.get(self.state, self.run["project"], digest)
         if version["name"] != name:
             raise ValueError(f"Project Skill name differs from selector: {selector}")
+        inventory_tree(Path(version["path"]), reject_symlink_ancestors=True, max_directories=500, max_depth=32)
         self.versions[selector] = version
         return version
 
@@ -226,8 +227,11 @@ def _select(plan: _Plan, base: dict, heads: list[dict]) -> None:
             matches[head["name"]].append((node, budget))
     # Reserve global capacity in Skill priority order, independent of leaf traversal.
     for head in heads:
-        for node, budget in matches[head["name"]]:
-            _consider(plan, node, head, budget)
+        try:
+            for node, budget in matches[head["name"]]:
+                _consider(plan, node, head, budget)
+        except BundleCapacityError:
+            plan.skip("project_skill_budget_capped", head["name"])
 
 
 def _freeze(plan: _Plan, preview: dict, staging: ExitStack, directory: Path, owner: str | None):

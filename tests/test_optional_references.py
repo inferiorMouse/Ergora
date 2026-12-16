@@ -14,12 +14,12 @@ import pytest
 from fixtures.git_support import init_git_repo
 
 from ergora.agents import mcp as task_mcp
-from ergora.agents import mcp_audit, mcp_resources, mcp_scope, mcp_view
+from ergora.agents import mcp_audit, mcp_resources, mcp_scope, mcp_view, run_delivery
 from ergora.autopilot import _agent_receipts, engine, observer_input
 from ergora.configuration import projects
 from ergora.configuration import validation as contracts
 from ergora.definitions import skills, workflows
-from ergora.evidence import mcp_cleanup
+from ergora.evidence import agent_sources, mcp_cleanup
 from ergora.improvement import retrospectives
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -530,23 +530,38 @@ def _interrupt_provider(argv, failure):
         program = program[:program.index("print(json.dumps({'event': 'step_update'", program.index("out :="))] + (
             "None) for i, u in enumerate(req_uris)]; p.stdin.close(); p.wait(); "
         )
+    elif failure == "wrong-output":
+        program = program.replace("'output': out", "'output': '{}'")
+    elif failure == "foreign-step":
+        program = program.replace("'conversation_id': cid, 'step_type': 'tool'",
+                                  "'conversation_id': 'another-turn', 'step_type': 'tool'")
     elif failure == "partial":
         program += """import os, signal; print('{"event":', end='', flush=True); os.kill(os.getpid(), signal.SIGKILL); """
     argv[2] = program + "sys.exit(1)"
 
 
-def _reject_tampered_transcript(state, run, original):
+def _sealed_stdout(state, original):
     stdout = state.root / "runs" / original / "stdout.txt"
     raw = stdout.read_bytes()
-    events = [json.loads(line) for line in raw.splitlines()]
-    done = events[-1]["step_update"]
-    assert done["state"] == "DONE" and done["tool_name"] == "mcp_ergora_task_read"
-    altered = deepcopy(events)
-    altered[-1]["step_update"]["tool_info"]["output"] = "{}"
-    foreign = deepcopy(events)
-    foreign[-1]["step_update"]["conversation_id"] = "another-turn"
-    for tampered in (events[:-1], altered, foreign):
-        stdout.write_bytes(b"".join(json.dumps(event).encode() + b"\n" for event in tampered))
+    digest = agent_sources.record(state, "demo", original)["telemetry"]["source_sha256"]
+    assert digest == hashlib.sha256(raw).hexdigest()
+    return stdout, raw
+
+
+def _reject_edited_transcript(state, run, original):
+    stdout, raw = _sealed_stdout(state, original)
+    events = engine.read_run_events(state, run["run_id"])["events"]
+    dispatch, = [e["details"] for e in events if e["event"] == "leaf_dispatched" and e["details"]["agent_run_id"] == original]
+    stdout.write_bytes(b" " + raw)
+    try:
+        with pytest.raises(ValueError, match="native read transcript"):
+            if agent_sources.record(state, "demo", original)["status"] == "failed":
+                run_delivery.verified_failed_reads(state, "demo", run["run_id"], dispatch)
+            else:
+                run_delivery.verify_task_mcp_receipt(
+                    state, "demo", original, instance=dispatch["node"], input_digest=dispatch["input_digest"],
+                    parent_run_id=run["run_id"], dispatch_round=dispatch["round"], grant_sha256=dispatch.get("grant_sha256"),
+                )
         if run["status"] == "completed":
             with pytest.raises(ValueError, match="transcript|telemetry|original attempt"):
                 observer_input.read_incident_projection(state, run["run_id"])
@@ -554,12 +569,14 @@ def _reject_tampered_transcript(state, run, original):
             rejected = observer_input.read_incident_projection(state, run["run_id"])
             assert rejected["completeness"] == "incomplete"
             assert "seen" not in rejected["skill_digests"].get("root/author", {})
-    stdout.write_bytes(raw)
+    finally:
+        stdout.write_bytes(raw)
 
 
 @requires_task_mcp
 @pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize("failure", [None, "incomplete", "exit", "before-init", "before-done", "partial", "manual"])
+@pytest.mark.parametrize("failure", [None, "incomplete", "exit", "before-init", "before-done", "partial", "manual",
+                                     "wrong-output", "foreign-step"])
 def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, failure):
     from fixtures.autopilot_support import install_reader, workspace_reply
 
@@ -602,7 +619,7 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
     def check():
         projection = observer_input.read_incident_projection(State(state.root, read_only=True), run["run_id"])
         assert projection["workflow_digest"], projection
-        if failure in ("before-init", "before-done"):
+        if failure in ("before-init", "before-done", "wrong-output"):
             assert "seen" not in projection["skill_digests"].get(path, {})
             assert projection["indexed_skills_unread"] == {path: versions}
         else:
@@ -611,22 +628,39 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
             assert projection["indexed_skills_unread"] == {path: {"unseen": versions["unseen"]}}
         return projection
 
-    check()
     original = run["node_states"][path]["last_run_id"]
+    if failure in ("wrong-output", "foreign-step"):
+        stdout, raw = _sealed_stdout(state, original)
+        event = json.loads(raw.splitlines()[-1])
+        step = event["step_update"]
+        assert step["state"] == "DONE" and step["tool_name"] == "mcp_ergora_task_read"
+        read = AntigravityBackend.native_read_output_digests
+        if failure == "foreign-step":
+            assert step["conversation_id"] != event["conversation_id"]
+            with pytest.raises(ValueError, match="step_update belongs to an unknown conversation"):
+                read(stdout.parent, interrupted=True)
+            rejected = observer_input.read_incident_projection(state, run["run_id"])
+            assert rejected["completeness"] == "incomplete" and not rejected["workflow_digest"]
+            assert "seen" not in rejected["skill_digests"].get(path, {})
+            return
+        assert read(stdout.parent, interrupted=True) == {canonical_sha256({})}
+    check()
+    if failure == "before-init":
+        assert _sealed_stdout(state, original)[1] == b""
+    if failure in (None, "exit", "before-init"):
+        _reject_edited_transcript(state, run, original)
     if failure:
         audit = (state.root / "runs" / f"{original}.mcp-native.jsonl").read_bytes()
         assert b"tools/list" in audit
         assert (b"tools/call" in audit) == (failure != "before-init")
-        if failure == "exit":
-            _reject_tampered_transcript(state, run, original)
         run = engine.retry_failed_run(state, run["run_id"])
         assert run["status"] == ("awaiting_acceptance" if failure == "manual" else "completed"), run["node_states"]
         assert len(calls) == 2 and calls[1] == mandatory
         assert check()["completeness"] == "verified"
         if failure == "manual":
             return
-        if failure == "exit":
-            _reject_tampered_transcript(state, run, original)
+        if failure in ("exit", "before-init"):
+            _reject_edited_transcript(state, run, original)
     scope = state.root / "runs" / f"{original}.scope.json"
     raw = scope.read_bytes()
     scope.write_bytes(raw + b" ")
@@ -641,7 +675,8 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
 
 @requires_task_mcp
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
-def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["complete", "stop", "abandon"])
+def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkeypatch, action):
     from fixtures.autopilot_support import trial_review, workspace_reply
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -695,12 +730,24 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
         return projection
 
     assert check()["status"] == "waiting_external"
-    op = external_ops.operation_for_attempt(state, run_id, paused["in_flight"]["agent_run_id"])
-    external_ops.resolve_external_operation(state, op["op_id"], action="complete", note="Benchmark finished")
-    resumed = engine.advance_run(state, run_id)
+    original = paused["in_flight"]["agent_run_id"]
+    op = external_ops.operation_for_attempt(state, run_id, original)
+    if action == "stop":
+        resumed = engine.stop_run(state, run_id)
+    else:
+        external_ops.resolve_external_operation(state, op["op_id"], action=action, note="Operator resolution")
+        resumed = engine.advance_run(state, run_id)
+    if action != "complete":
+        assert resumed["status"] == "stopped" and len(writers) == 1
+        projection = check()
+        assert projection["completeness"] == "incomplete"
+        assert any(c["attempt"] == original and c["status"] == "missing_receipt" for c in projection["captures"])
+        return
     assert len(writers) == 2 and resumed["status"] == "awaiting_acceptance", resumed["node_states"]
-    assert engine.decide_run(state, run_id, action="approve")["status"] == "completed"
+    completed = engine.decide_run(state, run_id, action="approve")
+    assert completed["status"] == "completed"
     assert check()["completeness"] == "verified"
+    _reject_edited_transcript(state, completed, original)
 
 
 def test_interrupted_native_transcript_requires_intact_complete_lines(tmp_path):

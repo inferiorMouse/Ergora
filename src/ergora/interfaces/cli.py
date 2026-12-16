@@ -9,7 +9,6 @@ import stat
 import sys
 from contextlib import suppress
 from contextvars import ContextVar
-from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -856,22 +855,8 @@ _structured_errors = ContextVar("structured_errors", default=False)
 
 
 def _structured_start(parser, argv: tuple[str, ...]) -> bool:
-    path = ("workflow", "autopilot", "start")
-    if not (start := next((i + 3 for i in range(len(argv)) if argv[i:i + 3] == path), None)):
-        return False
-    for command in path:
-        if (actions := completion._find_subparsers_action(parser)) is None:
-            return False
-        parser = actions.choices[command]
-    options = completion._option_actions_map(parser)
-    for option, following in pairwise((*argv[start:], "")):
-        if option == "--":
-            break
-        action, inline, _ = completion._match_option_action(parser, options, option)
-        value = option.partition("=")[2] if inline else following
-        if action and (action.dest == "json" or (action.dest == "stream_format" and value == "ndjson")):
-            return True
-    return False
+    options = completion.command_options(parser, argv, ("workflow", "autopilot", "start"))
+    return "json" in options or options.get("stream_format") == "ndjson"
 
 
 class _CommandParser(argparse.ArgumentParser):

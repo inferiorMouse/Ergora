@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) now retains verified reads across retries and waits, pins backend restrictions, budgets whole Skill trees and preserves hotspot packets. Step 4 R2 passed 1,301 local source tests. Publication and rollout remain separate.
+[Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) now checks sealed transcripts across waits and retries, preserves verified reads after STOP and isolates packet snapshots and oversized Skills. Step 4 R3 passed 931 local source cases. Publication and rollout remain separate.
 
 [Plan A round 3 remediation](delivery/graph-execution.md#plan-a-round-3-remediation) binds inherited review history at admission, commits decisions with their journal and requires verified cumulative file changes for repair cards. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the current baseline. Local source and bilingual documentation checks passed. Four-axis review remains pending.
 

@@ -5,6 +5,7 @@ import math
 import os
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, Unpack
 
@@ -102,6 +103,7 @@ def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expect
         raise ValueError("Task MCP native audit differs from the recorded receipt")
     return {
         "run": run,
+        "output": directory / run_id,
         "scope": scope,
         "grant": grant,
         "digest": digest,
@@ -128,6 +130,14 @@ def _verify_descriptor_binding(state, run, native, grant, has_resources):
             raise ValueError("Task MCP descriptor binding differs from the reserved native input")
 
 
+def _delivered_digests(common, run, *, interrupted=False):
+    expected = (run.get("telemetry") or {}).get("source_sha256")
+    verify = partial(common["adapter"].delivered_task_mcp_read_digests, common["output"], common["scope"],
+                     interrupted=interrupted, expected_sha256=expected)
+    # Only an unsealed interruption can defer opening stdout until a read needs credit.
+    return verify if interrupted and expected is None else verify()
+
+
 def verified_failed_reads(state: State, project: str, parent: str, dispatch: dict) -> dict:
     """Credit only authenticated optional delivery even when mandatory coverage is incomplete."""
     attempt = dispatch["agent_run_id"]
@@ -141,15 +151,8 @@ def verified_failed_reads(state: State, project: str, parent: str, dispatch: dic
                            "grant_sha256": dispatch.get("grant_sha256")}
     common = _verify_task_mcp_common(state, run, identity, run["status"], (dispatch["mode"],))
     interrupted = not run.get("host_validation")
-
-    def delivered():
-        return common["adapter"].delivered_task_mcp_read_digests(
-            state.root / "runs" / attempt, common["scope"], interrupted=interrupted,
-            expected_sha256=(run.get("telemetry") or {}).get("source_sha256"),
-        )
-
-    return mcp_audit.optional_reads(common["scope"], common["raw"], delivered if interrupted else delivered(),
-                                    strict_delivery=not interrupted)
+    delivered = _delivered_digests(common, run, interrupted=interrupted)
+    return mcp_audit.optional_reads(common["scope"], common["raw"], delivered, strict_delivery=not interrupted)
 
 
 def _completed_delivery(state, project_id, run_id, identity, *, rejected=False):
@@ -157,7 +160,7 @@ def _completed_delivery(state, project_id, run_id, identity, *, rejected=False):
     run = agent_sources.record(state, project_id, run_id)
     modes = ("task-mcp",) if rejected else ("task-mcp", "workspace-task-mcp")
     common = _verify_task_mcp_common(state, run, identity, "failed" if rejected else "succeeded", modes)
-    common["delivered"] = common["adapter"].delivered_task_mcp_read_digests(state.root / "runs" / run_id, common["scope"])
+    common["delivered"] = _delivered_digests(common, run)
     common["cleanup"] = mcp_cleanup.verify_cleanup(common["raw"], common["digest"])
     return common
 

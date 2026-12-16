@@ -1057,13 +1057,20 @@ def _publish_read_grants(run_dir, admitted, config, project):
         fsync_directory(artifacts)
         artifacts.rename(run_dir / "artifacts")
         fsync_directory(run_dir)
+    snapshots = {}
     for binding in admitted["admission"].get("tool_bindings", {}).values():
-        if binding["capability"] == hotspot_tool.WORKFLOW_NODE["capability"]:
-            request = binding["request"]
-            target = run_dir / "artifacts" / "review-packet"
-            packets.read(Path(request["directory"]), sha256=request["packet_sha256"], snapshot=target)
-            request["directory"] = binding["intent"]["directory"] = str(target)
-            binding["input_sha256"] = canonical_sha256(request)
+        if binding["capability"] != hotspot_tool.WORKFLOW_NODE["capability"]:
+            continue
+        request = binding["request"]
+        digest = request["packet_sha256"]
+        if digest not in snapshots:
+            target = run_dir / "artifacts" / f"review-packet-{digest[:12]}"
+            packets.read(Path(request["directory"]), sha256=digest, snapshot=target)
+            fsync_directory(target.parent)
+            snapshots[digest] = str(target)
+        binding["request"] = {**request, "directory": snapshots[digest]}
+        binding["intent"] = {**binding["intent"], "directory": snapshots[digest]}
+        binding["input_sha256"] = canonical_sha256(binding["request"])
     _evidence.publish(run_dir, admitted["initial_context"])
     _publish_repo_view_grant(run_dir, admitted, config, project)
 

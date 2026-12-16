@@ -7767,13 +7767,62 @@ def test_shell_free_hotspot_from_selected_review_packet(tmp_path, monkeypatch, i
             run = advanced.json()
     else:
         run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=directory))
-    frozen = _store.run_dir(state, run["run_id"]) / "artifacts/review-packet"
+    frozen = _store.run_dir(state, run["run_id"]) / "artifacts" / f"review-packet-{selected['packet_sha256'][:12]}"
     assert (frozen / "packet.json").read_bytes() == (directory / "packet.json").read_bytes()
     assert run["pending_decision"]["kind"] == "final_acceptance"
     assert run["node_states"]["root/scan"]["status"] == "completed"
     binding = run["admission"]["tool_bindings"]["root/scan"]
     assert binding["request"] == {"directory": str(frozen), "packet_sha256": selected["packet_sha256"]}
     assert not run["leaves"][0]["permissions"]["shell"]
+
+
+def test_hotspot_packets_survive_admission_rollback_and_share_only_identical_snapshots(tmp_path, monkeypatch):
+    from fixtures.review_support import make_packet_source
+
+    from ergora.development.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    requests = {}
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        options["requirements"].write_text(f"Review {name}")
+        selected = packets.prepare(repo, destination=directory, **options)
+        requests[name] = {"directory": str(directory), "packet_sha256": selected["packet_sha256"]}
+    duplicate = tmp_path / "duplicate"
+    duplicate.mkdir()
+    (duplicate / "packet.json").write_bytes((tmp_path / "first" / "packet.json").read_bytes())
+    requests["again"] = {**requests["first"], "directory": str(duplicate)}
+    doc = workflow_definition("packet-analysis", [
+        {"id": name, "operation": "tool", "capability": "review.hotspots",
+         "depends_on": [], "inputs": {"request": {"input": name}}} for name in requests
+    ])
+    doc["inputs"] = list(requests)
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Compare", "inputs": {"extra": requests}}
+    original = json.loads(json.dumps(config))
+    opts = engine.StartOptions(allowed_tools=("review.hotspots",), auto_advance=False)
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("Cannot publish manifest")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow_definitions, "prepare_manifest", fail_manifest)
+        with pytest.raises(OSError, match="Cannot publish manifest"):
+            engine.start_run(state, raw_config=config, options=opts)
+    assert config == original and not engine.list_runs(state)
+    run = engine.start_run(state, raw_config=config, options=opts)
+    assert config == original
+    artifacts = _store.run_dir(state, run["run_id"]) / "artifacts"
+    assert len(list(artifacts.glob("review-packet-*"))) == 2
+    for name, request in requests.items():
+        binding = run["admission"]["tool_bindings"][f"root/{name}"]
+        frozen = artifacts / f"review-packet-{request['packet_sha256'][:12]}"
+        assert binding["intent"]["directory"] == binding["request"]["directory"] == str(frozen)
+        assert (frozen / "packet.json").read_bytes() == (Path(request["directory"]) / "packet.json").read_bytes()
+    advanced = engine.advance_run(state, run["run_id"])
+    assert all(node["status"] == "completed" for node in advanced["node_states"].values())
 
 
 def test_external_tool_action_requires_its_displayed_decision(tmp_path):
@@ -9829,6 +9878,14 @@ def test_explicit_rotation_respects_timeout_only_and_rejects_all_pinned_axes(tmp
         assert "--max-concurrency" in json.loads(capsys.readouterr().err)["error"]
 
 
+def test_start_stream_format_uses_last_option_on_argument_error(capsys):
+    args = ["workflow", "autopilot", "start", "--stream-format", "ndjson", "--stream-format", "human"]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, "--max-concurrency", "invalid"])
+    assert exc.value.code == 2
+    assert "usage:" in capsys.readouterr().err
+
+
 def test_http_followup_review_accepts_only_inline_packet(review_candidates):
     client = pytest.importorskip("fastapi.testclient")
     from ergora.interfaces.web import create_app
@@ -9869,6 +9926,26 @@ def test_project_skill_manifest_caps_distinct_indexed_trees(tmp_path, limit):
     assert capped["names"] == ["second"]
     trees = _store.run_dir(state, run["run_id"]) / "manifest/assets/leaf-skills"
     assert {file.name for file in trees.iterdir()} == {"first", "bindings.json"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
+def test_overdeep_project_skill_does_not_evict_valid_review_skill(tmp_path):
+    pytest.importorskip("mcp")
+    state, _ = _make_project(tmp_path)
+    for name in ("alpha", "zulu"):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\napplies_to: {{roles: [reviewer]}}\n---\nRead")
+        if name == "alpha":
+            nested = source.joinpath(*(["sub"] * 33))
+            nested.mkdir(parents=True)
+            (nested / "note.md").write_text("Too deep")
+        skills.import_bundle(state, "demo-proj", source)
+    run = engine.start_run(state, raw_config={**_REVIEW_CONFIG, "mode": "task-mcp"}, options=engine.StartOptions(auto_advance=False))
+    index = run["admission"]["project_skill_index"]
+    assert len(index) == 4 and all([item["name"] for item in items] == ["zulu"] for items in index.values())
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_budget_capped"]
+    assert capped["names"] == ["alpha"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
