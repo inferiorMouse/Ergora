@@ -102,7 +102,7 @@ sys.exit(int(Path(sys.argv[1]).read_bytes() == b'old'))
 def _proposal(packet, replay):
     group = next(g for g in packet["incidents"] if g["actionable"])
     return {"layer": "L4", "cluster_key": group["cluster_key"], "causal_signature": "identical reviewer retry",
-            "target_identity": "autopilot retry diagnostic", "intervention_class": "repair",
+            "target": {"kind": "file", "id": "autopilot retry diagnostic"}, "intervention_class": "repair",
             "canonical_intervention": {"action": "retain previous attempt under capacity pressure"},
             "applicability_scope": {"workflow": "review", "node": _NODE},
             "incumbent_digest": sha256_bytes(replay.before.read_bytes()),
@@ -265,7 +265,7 @@ def test_modified_verifier_and_negative_history(state, packet, replay):
     assert not receipt["verifier_immutable"] and _submit(state, receipt)["status"] == "rejected"
     other = experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="two")
     for invalid in (None, {}, {"kind": "mechanism_verified"}, {"kind": "later_run", "evidence_digest": "1"*64}):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="discriminator|artifact digest"):
             _stage(state, other, replay, causal_discriminator=invalid)
     discriminator = {"kind": "prior_eval_defect", "evidence_digest": put_blob(state, b"verifier changed")}
     reopened = _stage(state, other, replay, causal_discriminator=discriminator)
@@ -275,7 +275,7 @@ def test_modified_verifier_and_negative_history(state, packet, replay):
 def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
     assert SCHEMA_VERSION == 2
     for bad in ({"execution_authorized": True}, {"incident_id": "0"*64}, {"packet_sha256": "0"*64}, {"project": "other"}):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="incident"):
             rsi.reserve_triage(state, project="demo", packet={**packet, **bad})
     for ratio in (0, -1, 0.051, True, float("nan")):
         with pytest.raises(ValueError, match="budget"):
@@ -286,7 +286,7 @@ def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
     assert doc["id"] == rsi.optimization_id("demo", "one", packet["incident_id"], canonical_sha256({}))
     proposal = _stage(state, packet, replay)
     replay.verifier.write_text("import time\ntime.sleep(30)")
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="timed out"):
         rsi.verify_candidate_in_subprocess(state, optimization_id=doc["id"], expected_revision=proposal["revision"],
                                            replay=replay, timeout=0.2)
     recovered = rsi.reserve_triage(state, project="demo", packet=packet)
@@ -301,7 +301,8 @@ def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
 def test_builder_selection(state, packet, replay, case):
     layer, kind, builder = case
     artifact = {"skill": b"skill", "tool": b"old"}.get(kind, b"workflow")
-    staged = _stage(state, packet, replay, layer=layer, intervention_class=kind, incumbent_digest=sha256_bytes(artifact))
+    target = {"kind": "file", "id": "retry"} if kind == "tool" else {"kind": artifact.decode(), "id": "guide" if kind == "skill" else "review"}
+    staged = _stage(state, packet, replay, layer=layer, intervention_class=kind, target=target, incumbent_digest=sha256_bytes(artifact))
     assert staged["builder"]["builder_kind"] == builder
 
 
@@ -529,7 +530,7 @@ def test_native_receipts_bind_incidents_and_downstream_completion(base, monkeypa
     replay.verifier.write_text("import sys, pathlib\nsys.exit(int(not (pathlib.Path(sys.argv[1]) / 'instructions.md').exists()))")
     proposal = {**_proposal(packet, replace(replay, before=before / "workflow.json")), "causal_signature": group["signature"],
                 "layer": "L1", "incumbent_digest": packet["runs"][0]["workflow_digest"],
-                "target_identity": "review output", "canonical_intervention": "require a structured review"}
+                "target": {"kind": "workflow", "id": "review"}, "canonical_intervention": "require a structured review"}
     staged = experience.triage_packet(state, packet=packet, policy={"decision": {"decision_kind": "RsiProposal",
                                                                                  "proposal": proposal}})
     adopted = _submit(state, _verify(state, staged, replay))
@@ -640,7 +641,7 @@ def test_read_only_verification_and_decision_inventory(state, packet):
     before = files()
     assert verify_blob(state, digest) == {"sha256": digest, "size": len(raw)}
     for invalid in (empty, "0" * 64):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="artifact"):
             verify_blob(state, invalid)
     assert rsi.list_optimizations(state)["decisions"] == [reservation]
     assert files() == before

@@ -6,11 +6,11 @@ from typing import TypedDict
 
 from ergora.agents import run_delivery
 from ergora.autopilot import (
-    _acceptance,
     _admission,
     _agent_receipts,
     _completion,
     _owner_receipts,
+    _pauses,
     _provenance,
     _receipts,
     _records,
@@ -113,6 +113,8 @@ def _settlements(run, receipts):
 def failure_observation(state, observed, dispatch, tokens, diagnostic):
     original = observed["run"]
     kind, error = diagnostic
+    if original.get("host_validation") and original.get("failure_diagnostic"):
+        error = assets.canonical_json_bytes(original["failure_diagnostic"]).decode()
     row = {"node": dispatch["node"], "round": dispatch["round"], "input_digest": dispatch["input_digest"],
            "status": original["status"], "provider_status": observed["stage_timing"]["status"],
            "failure_kind": original.get("failure_kind") or kind, "tokens": tokens,
@@ -196,9 +198,15 @@ def _outcome(directory, run, leaves, receipts, result):
         _completion.verify_report_reviewer_verdicts(run["run_id"], report, specs, final)
         _provenance.verify_report_review_provenance(directory, run, report, final)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
-    outcome.update(all_reviews_approved=report["all_reviews_approved"] if verdicts else None,
-                   verdicts=verdicts or None, has_revision_producer=_acceptance._has_revision_producer(run, leaves, report),
-                   acceptance_command_passed=(report.get("acceptance_command") or {}).get("passed"))
+    facts = _pauses.quality_facts(run, report, leaves)
+    if (facts["workflow_id"] != outcome["workflow_id"] or report["round"] != run["round"]
+            or report["max_rounds"] != facts["max_rounds"] or report["manifest_digest"] != run["manifest_digest"]):
+        raise ValueError("Review outcome differs from the frozen run")
+    if facts["loop_stop_reason"] == "max_rounds" and run["round"] != facts["max_rounds"]:
+        raise ValueError("Uncorroborated round exhaustion")
+    if not run["config"].get("acceptance_command") and facts["acceptance_command_passed"] is not None:
+        raise ValueError("Unexpected acceptance command")
+    outcome.update(**facts, all_reviews_approved=report["all_reviews_approved"] if verdicts else None, verdicts=verdicts or None)
     if history := report.get("review_ledger"):
         items = ledger.latest(history["rounds"]).values()
         outcome["open_blockers"] = sum(i["severity"] in ("P0", "P1") and i["state"] != "verified" for i in items)
@@ -235,8 +243,8 @@ def _verify_attempts(state, directory, run, result, readers):
         receipts = {attempt: _receipts.verify_leaf(state, view, leaf).receipt
                     for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(run, leaves)
                     if node["status"] == "completed"}
-        if readers and any(a["status"] == "failed" for a in result["attempts"]):
-            readers[1](state, directory, run, checked, failures)
+        if readers and run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
+            failures = readers[1](state, directory, run, checked, leaves)
     result["settlements"] = list(_settlements(run, receipts))
     _attempts(result, receipts, failures)
     index = run.get("admission", {}).get("project_skill_index", {})

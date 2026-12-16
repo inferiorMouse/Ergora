@@ -194,12 +194,16 @@ def restore_permissions(root):
                     path.chmod(0o600)
 
 
+def require_confinement():
+    if sys.platform != "linux" or not landlock.probe_landlock().supported:
+        raise ValueError("RSI verification requires Linux Landlock filesystem isolation")
+
+
 def _command(script, candidate, mode, output):
     argv = [sys.executable, "-I", "-B", str(script), str(candidate), mode]
-    if sys.platform == "linux":
-        policy = landlock.build_policy("landlock-workspace", workspace=output, extra_readonly_paths=[script.parent, Path(__file__).parents[2]])
-        argv = landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
-        argv.insert(2, "-B")
+    policy = landlock.build_policy("landlock-workspace", workspace=output, extra_readonly_paths=[script.parent, Path(__file__).parents[2]])
+    argv = landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
+    argv.insert(2, "-B")
     return argv
 
 
@@ -248,7 +252,9 @@ def _installed(state, project, ref):
     if ref["kind"] == "file":
         return False
     stored = _OWNERS[ref["kind"]].library(state.root).lookup(ref["id"], ref["version"])
-    return bool(stored and stored["digest"] == ref["digest"])
+    if stored and stored["digest"] != ref["digest"]:
+        return None
+    return bool(stored)
 
 
 def _matches_source(source, member):
@@ -266,23 +272,26 @@ def activation(state, doc, *, revert=False):
     commands, unavailable = [], []
     for member in [*snapshot["dependencies"], snapshot]:
         item = _ref(member)
-        if item["kind"] == "file" or _installed(state, project, item):
+        installed = _installed(state, project, item)
+        if item["kind"] == "file" or installed:
             continue
         command = {"workflow": ["workflow", "import"], "agent": ["workflow", "agents", "import"],
                    "skill": ["project", "skill", "import", project]}[item["kind"]]
         source = doc["source_paths"].get(item["digest"])
-        if item["kind"] == "skill" and item["id"].startswith("ergora-"):
+        if installed is None:
+            unavailable.append({"ref": item, "reason": "Version occupied by another digest. Publish a new version."})
+        elif item["kind"] == "skill" and item["id"].startswith("ergora-"):
             unavailable.append({"ref": item, "reason": "Bundled skill requires a parent definition revision"})
         elif source and _matches_source(source, member):
             commands.append(shlex.join(["ergora", "--home", str(state.root), *command, source]))
         else:
             unavailable.append({"ref": item, "reason": "Restore the verified source before import"})
-    guidance = {"bundle_ref": ref, "unavailable": unavailable, "installed": _installed(state, project, ref), "commands": commands}
+    guidance = {"bundle_ref": ref, "unavailable": unavailable, "installed": bool(_installed(state, project, ref)), "commands": [] if unavailable else commands}
     if ref["kind"] == "workflow":
         guidance["config"] = {"workflow": ref["id"], "workflow_version": ref["version"]}
     elif ref["kind"] == "agent":
         guidance["next"] = "Pin bundle_ref in the parent workflow and select its verified version."
-    elif ref["kind"] == "skill":
+    elif ref["kind"] == "skill" and not unavailable:
         guidance["leaf_skill"] = "project:" + ref["id"] + "@" + ref["digest"]
     else:
         guidance["next"] = "Deploy through the code owner and obtain a host execution witness."

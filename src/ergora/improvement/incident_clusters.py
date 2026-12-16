@@ -7,6 +7,7 @@ from datetime import datetime
 from time import monotonic
 
 from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.improvement import rsi_feedback
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.state import State
 
@@ -16,7 +17,7 @@ PASSIVE_TAXONOMIES = {"guard_worked", "infra_external"}
 _BUDGET = {"budget_exhausted", "wall_timeout", "InsufficientHeadroom", "PromptCapacityError",
            "insufficient_leaf_headroom", "prompt_capacity_error"}
 _SEVERITY = ("unknown", "guard_worked", "infra_external", "behavioral", "budget_exhausted",
-             "infra_agent_caused", "infra_host_defect")
+             "infra_agent_caused", "quality_non_convergence", "quality_escape", "infra_host_defect")
 _RULES = (
     ("infra_host_defect", r"infra host defect|sqlite|traceback|(?:runtime|type|key|value|attribute|assertion|index|os)error|(?:host|runtime|storage|receipt).*(?:error|exception|defect|mismatch|corrupt|failed)|identical input|native process cleanup"),
     ("budget_exhausted", r"budget exhausted|wall timeout|wall seconds.*(?:budget|timeout)|insufficient ?(?:leaf )?headroom|prompt ?capacity ?error|budget\.wall seconds"),
@@ -58,7 +59,7 @@ def _structured(event, details):
         return "infra_external"
     if details.get("timeout_reason") == "inactivity":
         return "unknown"
-    return next((tag for tag in reversed(_SEVERITY) if tag in fields), None)
+    return next((tag for tag in reversed(_SEVERITY) if not tag.startswith("quality_") and tag in fields), None)
 
 
 def _tightened(details):
@@ -67,12 +68,35 @@ def _tightened(details):
     return type(explicit) in (int, float) and type(default) in (int, float) and 0 < explicit < default
 
 
+def _non_convergence(event):
+    d = event["details"]
+    reason = d.get("loop_stop_reason")
+    rejected = d.get("rejected_reviewers") or []
+    exhausted = reason in ("max_rounds", "recurring_stall") and rejected and d.get("all_reviews_approved") is False
+    if d.get("has_revision_producer") is not True or not (exhausted or d.get("acceptance_command_passed") is False):
+        return None
+    signature = f"non_convergence:{d['workflow_id']}:{reason or 'acceptance_failed'}:{','.join(rejected) or 'acceptance_command'}"
+    return {"seq": event["seq"], "round": d["round"], "node": None, "attempt": None,
+            "failure_kind": reason or "acceptance_failed", "signature": signature,
+            "taxonomy": "quality_non_convergence", "operator_tightened": d.get("operator_tightened") is True}
+
+
+def matches_outcome(event, outcome):
+    d = event["details"]
+    keys = ("workflow_id", "loop_stop_reason", "has_revision_producer", "max_rounds", "rejected_reviewers",
+            "operator_tightened", "acceptance_command_passed")
+    return (outcome.get("rounds_used") == d.get("round") and all(k in outcome and outcome[k] == d.get(k) for k in keys)
+            and (outcome.get("all_reviews_approved") is None or outcome["all_reviews_approved"] == d["all_reviews_approved"]))
+
+
 def _failure(event, seen, inputs):
     d = event["details"]
     aid, node, run = d.get("agent_run_id"), d.get("node"), event.get("run_id")
     name = event["event"]
     if name == "leaf_dispatched":
         inputs[run, aid] = d.get("input_digest")
+    if name == "checkpoint_waiting" and d.get("kind") == "final_acceptance":
+        return _non_convergence(event)
     if name not in _FAILURES or (name == "checkpoint_waiting" and d.get("kind") not in ("budget_exhausted", "provider_quota_exhausted")):
         return None
     if name == "transport_retry" and not any(d.get(k) for k in (
@@ -125,12 +149,12 @@ def failures(stream, *, observe=None):
         if key not in winners or priority > winners[key][0]:
             winners[key] = (priority, item)
     for key, (_, item) in winners.items():
-        item["operator_tightened"] = key in tightened and item["taxonomy"] == "budget_exhausted"
+        item["operator_tightened"] = key in tightened and item["taxonomy"] in {"budget_exhausted", "quality_non_convergence"}
         yield item
 
 
 def _actionable(tag, count):
-    return tag == "infra_host_defect" or (count >= 2 and tag in {"behavioral", "infra_agent_caused", "budget_exhausted"})
+    return tag == "infra_host_defect" or (count >= 2 and tag in {"behavioral", "infra_agent_caused", "budget_exhausted", "quality_non_convergence", "quality_escape"})
 
 
 def incident_key(item, group_by="signature"):
@@ -172,16 +196,43 @@ def indexed(db, ids, deadline, *, observe=None):
         yield rid, failures(_timed_events(rows, deadline), observe=observe)
 
 
+def feedback_refs(doc):
+    rid, key = doc["run_id"], doc["id"]
+    return [evidence_reference(rid, "feedback", key, canonical_sha256(doc)),
+            evidence_reference(rid, "feedback_evidence", key, doc["evidence"]["blob"])]
+
+
+def _read_feedback(db, packet, group, run, witness):
+    rid = run["run_id"]
+    for doc in run["feedback"]:
+        if doc["id"] != witness["seq"]:
+            continue
+        item, = rsi_feedback.incidents([doc])
+        refs = feedback_refs(doc)
+        if (incident_key(item) != group["cluster_key"] or refs[0]["ref_id"] != witness["ref_id"]
+                or any({"run_id": rid, **ref} not in packet["evidence_refs"] for ref in refs)):
+            raise ValueError("Missing sealed feedback references")
+        rsi_feedback.check_fences(db, doc)
+        return [ref["ref_id"] for ref in refs]
+    raise ValueError("Missing original feedback")
+
+
 def _read_failure(db, packet, group, run, deadline):
     rid = run["run_id"]
     row = db.execute("""SELECT fencing_epoch, (SELECT max(seq) FROM autopilot_events WHERE run_id=?)
         FROM autopilot_runs WHERE project=? AND run_id=?""", (rid, packet["project"], rid)).fetchone()
     if not row or tuple(row) != (run["fencing_epoch"], run["latest_seq"]) or run["completeness"] != "verified":
         raise ValueError("Incident snapshot changed")
+    if rsi_feedback.inventory(db, rid) != run["feedback_digest"]:
+        raise ValueError("Feedback inventory changed")
     witness = group["witnesses"][rid]
+    if group["taxonomy"] == "quality_escape":
+        return _read_feedback(db, packet, group, run, witness)
     seq = witness["seq"]
 
     def verify_attempt(event, item):
+        if item and item["taxonomy"] == "quality_non_convergence":
+            return matches_outcome(event, run["outcome"])
         return corroborated(item, run["attempts"], True) if item else None
 
     _, stream = next(indexed(db, [rid], deadline, observe=verify_attempt))
@@ -196,7 +247,7 @@ def _read_failure(db, packet, group, run, deadline):
     if (event["run_id"] != rid or event["seq"] != seq or expected["ref_id"] != witness["ref_id"]
             or expected not in packet["evidence_refs"]):
         raise ValueError("Missing sealed event references")
-    return expected["ref_id"]
+    return [expected["ref_id"]]
 
 
 INVENTORY = ("workflow_digest", "workflow_digests", "agent_digests", "skill_digests", "dispatched_leaves", "artifact_ids")
@@ -213,7 +264,8 @@ def _verified_runs(state, packet, ids, deadline, *, read_projection):
                 or any(snapshot.get(k) != projection.get(k) for k in INVENTORY)):
             raise ValueError("Incident snapshot changed")
         attempts = {a["attempt"]: a for a in projection["attempts"]}
-        yield {**snapshot, "attempts": attempts}
+        feedback = rsi_feedback.verified(state, rid, read_projection, projection=projection)
+        yield {**snapshot, "attempts": attempts, "outcome": projection.get("outcome", {}), "feedback": feedback}
 
 
 def require_projection_reader(read_projection):
@@ -238,7 +290,9 @@ def verify_triage_evidence(state, packet, cluster_key, *, read_projection):
 
     def query(db):
         db.execute("BEGIN")
-        return [_read_failure(db, packet, group, run, deadline) for run in runs]
+        if any(rsi_feedback.inventory(db, snap["run_id"]) != snap["feedback_digest"] for snap in packet["runs"]):
+            raise ValueError("Feedback inventory changed")
+        return [ref for run in runs for ref in _read_failure(db, packet, group, run, deadline)]
 
     evidence = local.read_query(query)
     if not evidence:
@@ -280,10 +334,18 @@ def _exposed(doc, projection):
         projection, doc["artifact_kind"], doc["selected_digest"], doc["applicability_scope"].get("node"))
 
 
-def _outcome(db, rid, doc, deadline):
+def _outcome(db, rid, doc, deadline, projection):
     node = doc["applicability_scope"].get("node")
-    _, stream = next(indexed(db, [rid], deadline))
-    return [item for item in stream if node is None or item["node"] == node]
+
+    attempts = {a["attempt"]: a for a in projection["attempts"]}
+
+    def observe(event, item):
+        if item and item["taxonomy"] == "quality_non_convergence":
+            return True if matches_outcome(event, projection.get("outcome", {})) else None
+        return True if item and corroborated(item, attempts, True) else None
+
+    _, stream = next(indexed(db, [rid], deadline, observe=observe))
+    return [item for item in stream if node is None or item["node"] in (None, node)]
 
 
 def _projection(state, rid, run, doc, read_projection):
@@ -298,7 +360,7 @@ def _projection(state, rid, run, doc, read_projection):
 def _inventory(state, doc, after_runs):
     rows = state.read_query(lambda db: db.execute("""
         SELECT run_id, status, document, updated_at, fencing_epoch FROM autopilot_runs
-        WHERE project=? AND status IN ('completed','failed') AND updated_at>?
+        WHERE project=? AND status IN ('completed','failed','aborted','awaiting_acceptance','awaiting_decision') AND updated_at>?
         ORDER BY updated_at, run_id LIMIT ?""", (doc["project"], doc["adopted_at"], MAX_ROWS + 1)).fetchall())
     if len(rows) > MAX_ROWS:
         raise ValueError("Exposure window exceeds 1000 runs")
@@ -310,36 +372,75 @@ def _inventory(state, doc, after_runs):
             yield rid, status, run, stamp, epoch
 
 
+def _eligibility(status, run, outcome, incidents):
+    if status == "awaiting_acceptance":
+        if outcome.get("has_revision_producer") is False:
+            return True
+        if any(i["taxonomy"] == "quality_non_convergence" for i in incidents):
+            return False
+        return None
+    if status == "awaiting_decision":
+        kind = (run.get("pending_decision") or {}).get("kind")
+        if kind not in {"budget_exhausted", "provider_quota_exhausted"}:
+            return None
+    return status == "completed"
+
+
+def _evaluate(local, snapshot, doc, read_projection, deadline):
+    rid, status, run, stamp, epoch = snapshot
+    projection = _projection(local, rid, run, doc, read_projection)
+    if not projection or not _exposed(doc, projection):
+        return None
+    digest = local.read_query(lambda db: rsi_feedback.inventory(db, rid))
+    feedback = rsi_feedback.verified(local, rid, read_projection, projection=projection)
+
+    def query(db):
+        db.execute("BEGIN")
+        if (not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=? AND updated_at=? AND fencing_epoch=?",
+                           (rid, stamp, epoch)).fetchone() or rsi_feedback.inventory(db, rid) != digest):
+            raise ValueError("Run changed during exposure inspection")
+        for item in feedback:
+            rsi_feedback.check_fences(db, item)
+        return _outcome(db, rid, doc, deadline, projection)
+
+    incidents = local.read_query(query)
+    node = doc["applicability_scope"].get("node")
+    incidents.extend(i for i in rsi_feedback.incidents(feedback) if node is None or i["node"] in (None, node))
+    return _eligibility(status, run, projection.get("outcome", {}), incidents), incidents
+
+
 def adoption_metrics(state, doc, after_runs, read_projection):
-    """Count only settled, candidate-bound exposures with at most one hit per run."""
+    """Count one settled observation per witnessed run and keep unresolved waits separate."""
     require_projection_reader(read_projection)
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
-    outcomes = []
+    outcomes, pending, escapes = [], [], set()
     completed = 0
     for snapshot in _inventory(local, doc, after_runs):
         if monotonic() >= deadline:
             raise TimeoutError("Exposure inspection timed out")
-        rid, status, run, _, _ = snapshot
-        projection = _projection(local, rid, run, doc, read_projection)
-        if projection is None:
+        evaluated = _evaluate(local, snapshot, doc, read_projection, deadline)
+        if evaluated is None:
             continue
-
-        def query(db, snapshot=snapshot, projection=projection):
-            rid, _, run, stamp, epoch = snapshot
-            db.execute("BEGIN")
-            if not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=? AND updated_at=? AND fencing_epoch=?",
-                              (rid, stamp, epoch)).fetchone():
-                raise ValueError("Run changed during exposure inspection")
-            return _outcome(db, rid, doc, deadline) if _exposed(doc, projection) else None
-
-        outcome = local.read_query(query)
-        if outcome is not None:
-            outcomes.append((rid, outcome))
-            completed += status == "completed" and projection.get("completeness") == "verified"
+        success, incidents = evaluated
+        escapes.update(incident_key(i) for i in incidents if i["taxonomy"] == "quality_escape"
+                       and incident_key(i) != doc["cluster_key"])
+        if success is None:
+            pending.append(snapshot[0])
+        else:
+            outcomes.append((snapshot[0], incidents))
+            completed += success
     groups = clusters(outcomes, "signature")
     count = len(outcomes)
     hits = sum(g["distinct_runs"] for g in groups if g["cluster_key"] == doc["cluster_key"])
     new = {g["taxonomy"] for g in groups} - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
-    return {"exposure_unverifiable": doc["artifact_kind"] == "file" and not count, "eligible_exposures": count, "target_failure_rate": hits / count if count else None,
+    if escapes:
+        new.add("quality_escape")
+    evaluable = count
+    if doc.get("target_taxonomy") == "quality_escape":
+        evaluable = sum(any(incident_key(i) == doc["cluster_key"] for i in rows) for _, rows in outcomes)
+    return {"new_quality_escapes": len(escapes), "exposure_unverifiable": doc["artifact_kind"] == "file" and not count and not pending,
+            "eligible_exposures": count, "pending_exposures": len(pending), "verified_completions": completed,
+            "target_evaluable": evaluable, "target_recurrences": hits,
+            "target_failure_rate": hits / evaluable if evaluable else None,
             "verified_completion_rate": completed / count if count else None, "new_failure_classes": sorted(new)}

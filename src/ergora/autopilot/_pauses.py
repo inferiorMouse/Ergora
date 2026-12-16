@@ -169,6 +169,21 @@ def _final_acceptance_reason_and_options(
     return reason, _with_extend_option(options, run, at_max=at_max)
 
 
+def quality_facts(run, report, leaves):
+    workflow = run["workflow"]
+    kind = profiles._workflow_budget_kind(workflow["id"], workflow.get("version"))
+    maximum = run["config"]["budget"]["max_rounds"]
+    rejected = {row["node"] for row in report["review_verdicts"]
+                if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
+    producer = (any(leaf["role"] != "reviewer" for leaf in leaves)
+                and _acceptance._has_revision_producer(run, leaves, report))
+    return {"has_revision_producer": producer, "workflow_id": workflow["id"],
+            "loop_stop_reason": run.get("loop_stop_reason"), "max_rounds": maximum,
+            "operator_tightened": maximum == 1 and (profiles._workflow_defaults(kind)["max_rounds"] or 1) > 1,
+            "acceptance_command_passed": (report.get("acceptance_command") or {}).get("passed"),
+            "rejected_reviewers": sorted(leaf["path"] for leaf in leaves if leaf["short_path"] in rejected)}
+
+
 def _pause_final_acceptance(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -209,6 +224,7 @@ def _pause_final_acceptance(
         **{key: pending[key] for key in ("kind", "node", "short_node", "phase", "round", "decision_id",
                                          "all_reviews_approved", "options", "summary")},
         **_acceptance.incumbent_fields(run),
+        **quality_facts(run, report, run["leaves"]),
     }
 
 

@@ -235,7 +235,16 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
 
 
 def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
-    return _incident_projection.read(state, run_id, project, _completed, _failed_lesson)
+    return _incident_projection.read(state, run_id, project, _completed, _incident_failures)
+
+
+def _incident_failures(state, directory, run, checked, leaves):
+    if any(node["status"] == "failed" for node in run["node_states"].values()):
+        failures = {}
+        _failed_lesson(state, directory, run, checked, failures)
+        return failures
+    events = _raw_events(directory, run)
+    return _retry_costs(state, directory, run, leaves, events)[2]
 
 
 def _completed(state, directory, run, checked, *, verified_excerpts=False):

@@ -71,8 +71,8 @@ def _semantic(value):
     return " ".join(value.split()) if isinstance(value, str) else value
 
 
-def hypothesis_key(causal_signature, target_identity, intervention_class, canonical_intervention, applicability_scope):
-    return canonical_sha256(_semantic([causal_signature, target_identity, intervention_class,
+def hypothesis_key(causal_signature, target, intervention_class, canonical_intervention, applicability_scope):
+    return canonical_sha256(_semantic([causal_signature, target, intervention_class,
                                        canonical_intervention, applicability_scope]))
 
 
@@ -299,7 +299,7 @@ def _verify_discriminator(state, discriminator):
 
 def _target(packet, proposal, scope):
     target = proposal.get("target", {})
-    if not isinstance(target, dict) or target.keys() - {"kind", "id"}:
+    if not isinstance(target, dict) or ("target" in proposal and target.keys() != {"kind", "id"}):
         raise ValueError("Invalid artifact target")
     kind = proposal.get("artifact_kind", target.get("kind"))
     layer = proposal["layer"]
@@ -312,7 +312,7 @@ def _target(packet, proposal, scope):
             raise ValueError("Conflicting artifact kind or intervention layer")
         allowed = {kind}
     if allowed == {"file"}:
-        return {"kind": "file", "id": _text(target.get("id", proposal.get("target_identity")))}
+        return {"kind": "file", "id": _text(target.get("id"))}
     group = next((g for g in packet["incidents"] if g["cluster_key"] == proposal.get("cluster_key")), None)
     if not group:
         raise ValueError("Expected an admitted cluster")
@@ -328,7 +328,7 @@ def _target(packet, proposal, scope):
 
 
 def _proposal(packet, proposal):
-    allowed = {"layer", "applicability_scope", "causal_signature", "target_identity", "intervention_class",
+    allowed = {"layer", "applicability_scope", "causal_signature", "intervention_class",
                "canonical_intervention", "hypothesis_key", "cluster_key", "incumbent_digest", "sibling_sweep",
                "causal_discriminator", "artifact_kind", "target"}
     if proposal.keys() - allowed:
@@ -342,9 +342,9 @@ def _proposal(packet, proposal):
     scope = {k: _text(v) for k, v in scope.items()}
     if scope.get("project", packet["project"]) != packet["project"]:
         raise ValueError("Invalid applicability scope")
-    fields = {k: _text(proposal.get(k)) for k in ("causal_signature", "intervention_class")}
+    fields: dict = {k: _text(proposal.get(k)) for k in ("causal_signature", "intervention_class")}
     target = _target(packet, proposal, scope)
-    fields["target_identity"] = target["id"]
+    fields["target"] = target
     change = _semantic(proposal.get("canonical_intervention"))
     if not change or not isinstance(change, str | dict):
         raise ValueError("Expected one canonical intervention")
@@ -355,7 +355,7 @@ def _proposal(packet, proposal):
     kind = "code_repair" if layer == "L4" or (layer == "L2" and tool) else "template_evolution"
     builder = {"builder_kind": kind, "execution_mode": "staged_no_advance", "isolation": "detached-worktree",
                "auto_accept": False, "final_accept": "human"}
-    return {**fields, "artifact_kind": target["kind"], "target": target, "layer": layer, "canonical_intervention": change, "applicability_scope": scope,
+    return {**fields, "artifact_kind": target["kind"], "layer": layer, "canonical_intervention": change, "applicability_scope": scope,
             "cluster_key": _digest(proposal.get("cluster_key")), "incumbent_digest": _digest(proposal.get("incumbent_digest")),
             "hypothesis_key": key, "sibling_sweep": _text(proposal.get("sibling_sweep")), "builder": builder,
             "causal_discriminator": proposal.get("causal_discriminator")}
@@ -372,6 +372,7 @@ def _decision_fields(state, packet, decision, read_projection):
         raise ValueError("Expected NoChange with a valid reason or one RsiProposal")
     fields = _proposal(packet, decision["proposal"])
     fields["evidence_refs"] = incident_clusters.verify_triage_evidence(state, packet, fields["cluster_key"], read_projection=read_projection)
+    fields["target_taxonomy"] = next(g["taxonomy"] for g in packet["incidents"] if g["cluster_key"] == fields["cluster_key"])
     fields["failure_classes"] = sorted({item["taxonomy"] for item in packet["incidents"]})
     return {"decision_kind": kind, **fields}
 
@@ -453,7 +454,12 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
         doc = _load(db, optimization_id, expected_revision)
     if doc["status"] != "proposed":
         raise ValueError("Invalid proposal or incumbent binding")
+    rsi_artifacts.require_confinement()
     frozen = rsi_artifacts.freeze(state, doc, replay)
+    planned = {**doc, **frozen.bindings, "revision": expected_revision + 2}
+    receipt = _receipt(planned, replay, dict.fromkeys(("before", "after", "control"), -2147483648), False)
+    if len(canonical_json_bytes({**receipt, "verdict": "inconclusive", "signature": "0" * 64})) > MAX_OUTPUT_BYTES:
+        raise ValueError("Bindings exceed the signed receipt size limit")
     with state.transaction() as db:
         building = _save(db, doc, "building")
         verifying = _save(db, building, "verifying", **frozen.bindings, **lease)
@@ -467,19 +473,23 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
         raise
 
 
+def _receipt(verifying, replay, codes, immutable):
+    return {**{k: verifying[k] for k in _SIGNED}, "optimization_id": verifying["id"], "revision": verifying["revision"] + 1, "selected_digest": verifying["candidate_digest"],
+               "incumbent_digest": verifying["incumbent_digest"], "verifier_digest": verifying["verifier_digest"],
+               "exit_codes": codes, "child_process_isolated": True, "verifier_immutable": immutable,
+               "reported_cost_complete": replay.reported_cost_complete, "delta_cost": replay.delta_cost,
+               "path_b_authorized": replay.path_b_authorized, "ledger": replay.ledger}
+
+
 def _verify(state, verifying, replay, artifacts, timeout):
-    optimization_id, selected = verifying["id"], verifying["candidate_digest"]
+    optimization_id = verifying["id"]
     codes = {}
     immutable = True
     with _scratch(state, verifying) as scratch:
         for phase in ("before", "after", "control"):
             codes[phase], unchanged = rsi_artifacts.replay_phase(state, scratch / phase, phase, artifacts, timeout)
             immutable &= unchanged and rsi_artifacts.read_file(replay.verifier) == artifacts.verifier
-    receipt = {**{k: verifying[k] for k in _SIGNED}, "optimization_id": optimization_id, "revision": verifying["revision"] + 1, "selected_digest": selected,
-               "incumbent_digest": verifying["incumbent_digest"], "verifier_digest": verifying["verifier_digest"],
-               "exit_codes": codes, "child_process_isolated": True, "verifier_immutable": immutable,
-               "reported_cost_complete": replay.reported_cost_complete, "delta_cost": replay.delta_cost,
-               "path_b_authorized": replay.path_b_authorized, "ledger": replay.ledger}
+    receipt = _receipt(verifying, replay, codes, immutable)
     # Seal after child cleanup. A lost response can recover this exact receipt without rerunning.
     receipt["verdict"] = _verdict(receipt)
     key = secrets.token_bytes(32)
@@ -523,7 +533,7 @@ def _authenticate(state, doc, verification, selected):
         raise ValueError("Invalid verification signature")
     expected = {**{k: doc[k] for k in _SIGNED}, "optimization_id": doc["id"], "selected_digest": selected, "incumbent_digest": doc["incumbent_digest"],
                 "verifier_digest": doc["verifier_digest"], "revision": doc["revision"] - int(doc["status"] == "eligible")}
-    if doc["target_identity"] != doc["target"]["id"] or selected != doc["candidate_digest"] or any(receipt.get(k) != v for k, v in expected.items()):
+    if selected != doc["candidate_digest"] or any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("Verification receipt binding mismatch")
     rsi_artifacts.authenticate(state, doc)
     verdict = _verdict(receipt)
@@ -545,11 +555,11 @@ def verification_receipt(state, *, optimization_id, expected_revision):
 def _head(db, doc):
     # Active rows form a stack. A revert removes exactly one owner, even for a reused digest.
     row = db.execute("""SELECT document FROM optimizations WHERE project=? AND id GLOB 'rsi:v1:*'
-        AND json_extract(document,'$.artifact_kind')=? AND json_extract(document,'$.target_identity')=? AND json_extract(document,'$.adopted_at') IS NOT NULL
+        AND json_extract(document,'$.artifact_kind')=? AND json_extract(document,'$.target.id')=? AND json_extract(document,'$.adopted_at') IS NOT NULL
         ORDER BY json_extract(document,'$.reverted_at') IS NULL DESC,
                  json_extract(document,'$.reverted_at') DESC, json_extract(document,'$.selection_depth') DESC,
                  json_extract(document,'$.adopted_at') DESC LIMIT 1""",
-        (doc["project"], doc["artifact_kind"], doc["target_identity"])).fetchone()
+        (doc["project"], doc["artifact_kind"], doc["target"]["id"])).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -600,10 +610,12 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
     metrics = incident_clusters.adoption_metrics(state, doc, after_runs, read_projection)
     status = doc["status"]
     assessment = "insufficient_exposure"
-    if metrics["eligible_exposures"]:
+    if metrics["target_evaluable"]:
         assessment = "recurrence" if metrics["target_failure_rate"] else "clean"
         if status != "demotion_recommended":
             status = "demotion_recommended" if assessment == "recurrence" else "observed"
+    if metrics["new_quality_escapes"]:
+        status, assessment = "demotion_recommended", "quality_escape"
     with state.transaction() as db:
         current = _load(db, optimization_id, doc["revision"])
         _require_head(db, current)

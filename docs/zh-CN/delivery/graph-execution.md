@@ -4,6 +4,18 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
+## 分类型故障托管
+
+用稳定的 `kind` 和 `id` 选择目标。支持 `workflow`、`agent`、`skill` 和 `file`。资源包的原始树摘要须来自已准入的运行证据。将目录传给 `exp verify`，用多个 `--dep DIR` 提供尚未安装的依赖。每个阶段使用全新副本、`ERGORA_VERIFY_DEPS_DIR` 下的精确依赖和可写输出目录。签名清单保留空目录和可执行位。核验要求 Linux Landlock，核验程序应独立可信。批准和回退只更新本地托管记录。选择新定义前请查看返回的启用说明。
+
+`exp assess` 核验实际调度与交付情况。声明的摘要和未读取的索引技能都不能证明使用。宿主代码需要运行时证据。等待人工批准的正常生产流程计入待定。生产者耗尽轮次后仍有必要评审异议，可能意味着未收敛。纯评审提出异议也可能是成功的结果。
+
+对已核验的批准结果，可用 `ergora exp feedback RUN --project PROJECT --kind false_approval --defect-class missing_check --leaf root/audit --evidence-file regression.txt --summary "已复现回归"` 提交反馈。也可用 `--evidence-run RUN` 指定另一次已结算的运行，或用 `--evidence-commit SHA` 指定项目已有提交。操作者提供归因，宿主核验来源、结论和快照。两个不同运行可证明问题复现。补充证据或推进检查点后应重新检查。
+
+本地分组验证覆盖九个测试文件，共 605 项不同用例。故障与体验套件通过 138 项，Task MCP 通过 246 项，治理、架构和预设套件通过 221 项。并发负载下出现超时后，两个依赖时间的代理用例单独复跑通过。其余 Task MCP 用例出现一条依赖弃用警告。额外的原生重试回放在恢复前后核验了失败结果、计时和提示词的哈希。回放使用本地提供方夹具。真实模型表现和原实验仓库复现仍待验证。
+
+首轮检查发现隔离导入缺失、诊断断言过时、草稿编译调用错误、复杂度豁免过时，以及文件系统回退时发布锁进入仓库视图。工作树环境已让隔离解释器能导入本地包。仓库视图现在统一发布私有暂存成员。双语代码地图、预设锁定、静态检查、改动模块复杂度和类型检查均通过。SQLite 模式版本仍为 2。
+
 ## 故障与资料查询核验
 
 故障包保留运行计数和事件引用。记录提案前，系统重新读取并核验磁盘回执。测试中，预留后修改回执，即使 SQLite 计数保持不变，系统也会拒绝提案。
@@ -74,9 +86,9 @@
 
 决策包含 `decision_kind`。选择 `NoChange` 时填写 `reason`，选择 `RsiProposal` 时提供单个 `proposal`。按技能所列字段填写，适用范围可限定项目、工作流或节点。重新提出被拒绝或已回退的假设，需要提供因果变化类型和已存证据摘要。用 `ergora exp decisions` 查看修订号和暂存的构建参数。中断后如无法确认执行结果，需要先核对记录。
 
-用 `ergora exp verify --id "$id" --expected-revision "$revision" --verifier check.py --before incumbent.py --after candidate.py --delta-cost 0 --reported-cost-complete --json > receipt.json` 保存签名回执。示例假定成本核算完整且增量为零。核验程序接收冻结文件路径以及 `replay` 或 `control`。复现原故障时应无诊断输出并返回 1，两次候选检查均应返回 0。宿主在本地保存制品和签名回执。Python 隔离模式和进程清理不提供操作系统沙箱。应保护状态目录，并由候选作者之外的人员管理核验程序。
+用 `ergora exp verify --id "$id" --expected-revision "$revision" --verifier check.py --before incumbent.py --after candidate.py --delta-cost 0 --reported-cost-complete --json > receipt.json` 保存签名回执。示例假定成本核算完整且增量为零。核验程序接收冻结文件路径以及 `replay` 或 `control`。复现原故障时应无诊断输出并返回 1，两次候选检查均应返回 0。宿主在本地保存制品和签名回执。文件系统策略不限制网络访问。应保护状态目录，并由候选作者之外的人员管理核验程序。
 
-使用 `ergora exp adopt` 提交回执、选定摘要和预期修订号，批准需加 `--approve`。成本增加时还需显式授权，并记录增量成本和避免的故障。选择和回退只更新本地托管记录。宿主改动通过 `config.inputs.extra.selected_digest` 绑定到后续运行。用 `ergora exp assess` 检查有效暴露。复发时系统建议降级，用 `ergora exp revert` 指定原因和预期修订号恢复原选择。
+使用 `ergora exp adopt` 提交回执、选定摘要和预期修订号，批准需加 `--approve`。成本增加时还需显式授权，并记录增量成本和避免的故障。选择和回退只更新本地托管记录。用 `ergora exp assess` 检查有效暴露。复发时系统建议降级，用 `ergora exp revert` 指定原因和预期修订号恢复原选择。
 
 重新分诊会保留仍在执行的核验。宿主确认进程退出、租约到期或核验中断后，用 `ergora exp decisions` 取得处于 `reconciliation_required` 的记录和最新修订号。运行 `ergora exp reconcile --id "$id" --expected-revision "$revision" --resolution retry` 重新预留，或选择 `abort` 拒绝此次优化。重新提出假设和批准采用时都会校验证据的全部字节。评估和回退只接受当前选择的记录标识，即使两次选择的内容摘要相同。
 

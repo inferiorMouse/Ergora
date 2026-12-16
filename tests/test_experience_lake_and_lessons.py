@@ -102,6 +102,7 @@ def test_authorized_event_slices_and_packet(lake, capsys, tmp_path):
     expected = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()[2:14]
     assert data["content"].encode() == expected and hashlib.sha256(expected).hexdigest() == data["slice_sha256"]
     assert experience.read_ref(lake, _HOST, ref, grep_pattern="no-such-text")["size"] == 0
+    assert experience.read_ref(lake, _HOST, ref, length=4, grep_pattern="absent")["next_offset"] == 4
     for bad in ("../../ergora.sqlite3", "0" * 64, experience.show_run(lake, _FIRST)["evidence_refs"][0]["ref_id"]):
         with pytest.raises(ValueError, match="reference"):
             experience.read_ref(lake, _HOST, bad)

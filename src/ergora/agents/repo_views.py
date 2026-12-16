@@ -13,7 +13,7 @@ from ergora.agents import git_blobs, git_object_store
 from ergora.configuration import validation as contracts
 from ergora.evidence import mcp_cleanup
 from ergora.identity import canonical_json_bytes, canonical_sha256
-from ergora.storage.assets import fixed_file, pinned_directory, rename_exclusive, write_atomic_bytes
+from ergora.storage.assets import fixed_file, fsync_directory, pinned_directory, rename_exclusive
 
 MAX_REPO_BYTES = 128 << 20
 
@@ -76,6 +76,17 @@ def _verify_git_object_descriptor(
         store.close()
 
 
+def _stage_member(path: Path, content: bytes) -> None:
+    # The entire private directory is published atomically. A per-file publication
+    # journal would add a lock file to the sealed inventory on fallback filesystems.
+    with path.open("xb") as stream:
+        stream.write(content)
+        stream.flush()
+        path.chmod(0o400)
+        os.fsync(stream.fileno())
+    fsync_directory(path.parent)
+
+
 def _repo_files(
     repository: Path,
     commit: str,
@@ -101,7 +112,7 @@ def _repo_files(
             if staging is not None:
                 target = staging / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                write_atomic_bytes(target, content, mode=0o400, exclusive=True)
+                _stage_member(target, content)
         return files
     finally:
         store.close()
@@ -302,12 +313,7 @@ def _publish_repo_descriptor_at(
             "Repository view",
         )
         mcp_cleanup.check_scope_capacity({"repo_view": descriptor})
-        write_atomic_bytes(
-            staging / mcp_cleanup.repo_manifest_path(descriptor).name,
-            canonical_json_bytes(record),
-            mode=0o400,
-            exclusive=True,
-        )
+        _stage_member(staging / mcp_cleanup.repo_manifest_path(descriptor).name, canonical_json_bytes(record))
         for directory, _, _ in os.walk(staging, topdown=False):
             os.chmod(directory, 0o500)
         if parent_fd is None:

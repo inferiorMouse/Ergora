@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from ergora.improvement import incident_clusters, rsi_custody
+from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
 from ergora.operations import experience
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
@@ -20,7 +20,7 @@ _ACTIONS = {
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "adopt": rsi_custody.record_verification_and_adopt,
-    "receipt": rsi_custody.verification_receipt,
+    "receipt": rsi_custody.verification_receipt, "feedback": experience.record_feedback,
     "verify": rsi_custody.verify_candidate_in_subprocess, "reconcile": rsi_custody.reconcile_optimization,
     "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
 }
@@ -42,7 +42,7 @@ def register_exp_parser(commands):
             if name != "assess":
                 parser.add_argument("--expected-revision", required=True, type=int)
         else:
-            parser.add_argument("--project", required=name in {"inspect", "dismiss"})
+            parser.add_argument("--project", required=name in {"inspect", "dismiss", "feedback"})
         parser.add_argument("--json", action="store_true")
         return parser
 
@@ -81,6 +81,17 @@ def register_exp_parser(commands):
     inspect.add_argument("--run", action="append", dest="run_ids", required=True)
     inspect.add_argument("--milestone", required=True)
     inspect.add_argument("--out", type=Path, dest="out_dir")
+
+    feedback = action("feedback", "Attach independent evidence to a verified outcome")
+    feedback.add_argument("run_id")
+    feedback.add_argument("--kind", choices=rsi_feedback.KINDS, required=True)
+    feedback.add_argument("--defect-class", required=True)
+    feedback.add_argument("--summary", required=True, help="Concise observation (up to 512 characters)")
+    feedback.add_argument("--leaf")
+    evidence = feedback.add_mutually_exclusive_group(required=True)
+    evidence.add_argument("--evidence-file", type=Path)
+    evidence.add_argument("--evidence-run")
+    evidence.add_argument("--evidence-commit")
 
     dismiss = action("dismiss", "Dismiss a project cluster for this version of Ergora")
     dismiss.add_argument("--cluster", dest="cluster_key", required=True)
@@ -210,7 +221,7 @@ def _write_receipt(path, result):
 
 
 def handle_exp(args):
-    state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage"}, existing_only=True)
+    state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage", "feedback"}, existing_only=True)
     try:
         result = _render(_ACTIONS[args.operation](state, **_options(args)), state.root if args.home is not None else None)
     except (KeyError, TypeError, AttributeError) as error:

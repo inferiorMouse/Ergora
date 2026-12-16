@@ -36,7 +36,7 @@ def incident(tmp_path, monkeypatch):
     })
     packet = experience.inspect_incidents(state, project="demo", run_ids=[rid], milestone="stage", out_dir=tmp_path)
     proposal = {"cluster_key": packet["incidents"][0]["cluster_key"], "layer": "L4", "causal_signature": "busy",
-                "target_identity": "reader", "intervention_class": "repair", "canonical_intervention": "retry once",
+                "target": {"kind": "file", "id": "reader"}, "intervention_class": "repair", "canonical_intervention": "retry once",
                 "applicability_scope": {"project": "demo"}, "incumbent_digest": sha256_bytes(b"old"),
                 "sibling_sweep": "Checked the two SQLite read paths"}
     return state, packet, {"decision_kind": "RsiProposal", "proposal": proposal}

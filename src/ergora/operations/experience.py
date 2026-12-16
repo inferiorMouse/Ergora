@@ -14,8 +14,8 @@ from typing import TypedDict, Unpack
 
 from ergora import __version__
 from ergora.autopilot import engine, observer_input
-from ergora.improvement import incident_clusters, rsi_custody
-from ergora.storage import assets
+from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
+from ergora.storage import assets, blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import InspectionChangedError, State, WalWithoutShmError
@@ -90,7 +90,8 @@ def _run_fence(state, rid, project):
             FROM autopilot_runs WHERE run_id=?""", (rid, rid)).fetchone())
     if not row or (project is not None and row["project"] != project):
         raise ValueError("Unknown run in selected project")
-    return {**dict(row), "run_id": rid}
+    feedback = state.read_query(lambda db: rsi_feedback.inventory(db, rid))
+    return {**dict(row), "run_id": rid, "feedback_digest": feedback}
 
 
 def _display(state, doc):
@@ -104,7 +105,7 @@ def _display(state, doc):
         prior = db.execute("""
             SELECT o.document FROM optimizations o LEFT JOIN artifact_blobs b
             ON b.sha256=json_extract(o.document,'$.packet_blob')
-            WHERE o.project=:project AND o.id GLOB 'rsi:*' AND (
+            WHERE o.project=:project AND (o.id GLOB 'rsi:v1:*' OR o.id GLOB 'rsi:dismiss:v1:*') AND (
                 json_extract(o.document,'$.milestone_id')=:rid OR
                 json_extract(o.document,'$.cluster_key') IN (SELECT value FROM json_each(:keys)) OR
                 :rid IN (SELECT value FROM json_each(o.document,'$.run_ids')) OR
@@ -140,8 +141,26 @@ def _events(state, snap):
 def _streams(state, ids, project):
     for rid in ids:
         snap = _run_fence(state, rid, project)
-        yield rid, incident_clusters.failures(_events(state, snap))
+        yield rid, _quality_stream(state, rid, incident_clusters.failures(_events(state, snap)), snap)
         _recheck(state, snap)
+
+
+def _quality_stream(state, rid, stream, snap=None):
+    rows = list(stream)
+    if any(item["taxonomy"] == "quality_non_convergence" for item in rows):
+        view = _view(state, rid, {})
+        _recheck(state, view)
+        yield from (item for item in view["incidents"] if item["taxonomy"] != "quality_non_convergence" or item["verified"])
+        return
+    yield from rows
+    if snap is None or snap["feedback_digest"] != canonical_sha256([]):
+        docs = rsi_feedback.verified(state, rid, observer_input.read_incident_projection)
+        yield from rsi_feedback.incidents(docs)
+
+
+def _advisory_streams(state, db, ids, deadline):
+    for rid, rows in incident_clusters.indexed(db, ids, deadline):
+        yield rid, _quality_stream(state, rid, rows)
 
 
 def _window(state, project, limit):
@@ -199,11 +218,11 @@ def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None
             project = row[0]
             ids = [run_id, *(r[0] for r in db.execute("SELECT run_id FROM autopilot_runs WHERE project=? AND run_id!=? "
                     "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, run_id, _limit(window_runs) - 1)))]
-            for group in incident_clusters.clusters(incident_clusters.indexed(db, ids, deadline), "signature"):
+            for group in incident_clusters.clusters(_advisory_streams(_reader(state), db, ids, deadline), "signature"):
                 if (group["actionable"] and run_id in group["run_ids"]
                         and not rsi_custody.is_advisory_dismissed(db, project, group["cluster_key"])):
                     return _hint(group, project, run_id) if monotonic() < deadline else None
-    except (TimeoutError, sqlite3.OperationalError, InspectionChangedError, WalWithoutShmError):
+    except (ValueError, OSError, sqlite3.OperationalError, InspectionChangedError, WalWithoutShmError):
         return None
     return None
 
@@ -261,13 +280,17 @@ def _projection(state, snap):
     return projected
 
 
-def _incidents(events, options, attempts, refs, complete):
+def _incidents(events, options, attempts, refs, projected):
+    complete = projected["completeness"] == "verified"
+
     def observe(event, item):
         _track_attempt(attempts, event)
         if not _matches(item or {}, options):
             return None
         if item or event["seq"] == 1:
             refs.append(incident_clusters.evidence_reference(event["run_id"], "event", event["seq"], canonical_sha256(event)))
+        if item and item["taxonomy"] == "quality_non_convergence":
+            return complete and incident_clusters.matches_outcome(event, projected.get("outcome", {}))
         return incident_clusters.corroborated(item, attempts, complete) if item else None
 
     return list(incident_clusters.failures(events, observe=observe))
@@ -281,7 +304,13 @@ def _view(state, rid, options):
     projected = _projection(state, snap)
     attempts = {a["attempt"]: a for a in projected["attempts"]}
     refs = []
-    incidents = _incidents(_events(state, snap), options, attempts, refs, projected["completeness"] == "verified")
+    feedback = rsi_feedback.verified(state, rid, observer_input.read_incident_projection, projection=projected)
+    incidents = _incidents(_events(state, snap), options, attempts, refs, projected)
+    for doc, item in zip(feedback, rsi_feedback.incidents(feedback), strict=True):
+        if _matches(item, options):
+            incidents.append(item)
+            refs.extend(incident_clusters.feedback_refs(doc))
+    projected["quality_feedback"] = feedback or None
     selected = [a for a in attempts.values() if _matches(a, options)]
     for kind, field in (("result", "result_sha256"), ("timing", "stage_timing_sha256"), ("prompt", "prompt_sha256")):
         refs.extend(incident_clusters.evidence_reference(rid, kind, a["attempt"], a[field])
@@ -323,7 +352,7 @@ def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
         doc = _view(state, rid, {"project": options.get("project"), "round_number": number, "leaf": leaf})
         views.append(doc)
         skills = {k: v for k, v in doc.get("skill_digests", {}).items() if leaf is None or k == leaf}
-        outcome = doc.get("outcome", {})
+        outcome = {**doc.get("outcome", {}), "quality_feedback": doc["quality_feedback"]}
         return {"run_id": rid, "workflow_digest": doc.get("workflow_digest"), "manifest_digest": doc["manifest_digest"],
                 "status": doc["status"], "agent_digests": {k: v for k, v in doc.get("agent_digests", {}).items() if leaf is None or k == leaf},
                 **{key: outcome.get(key) for key in ("loop_stop_reason", "workflow_id", "rounds_used", "max_rounds",
@@ -367,7 +396,11 @@ def _artifact_path(root, doc, ref):
 @assets.without_publication_recovery()
 def _read(state, doc, ref):
     key, rid = ref["key"], doc["run_id"]
-    if ref["kind"] == "event":
+    if ref["kind"] == "feedback":
+        raw = canonical_json_bytes(next(item for item in doc["quality_feedback"] if item["id"] == key))
+    elif ref["kind"] == "feedback_evidence":
+        raw = blobs.get_blob(state, ref["sha256"])
+    elif ref["kind"] == "event":
         page = engine.read_run_events_range(state, rid, after_seq=key - 1, snapshot_seq=doc["latest_seq"], limit=1)
         if not page["events"]:
             raise ValueError("Missing original event")
@@ -388,9 +421,11 @@ def _grep(data, pattern):
         raise ValueError("Grep pattern exceeds 512 bytes")
     worker = """import re, sys
 pattern = re.compile(sys.argv[1].encode())
+offset = 0
 for line in sys.stdin.buffer:
     if pattern.search(line):
-        sys.stdout.buffer.write(line)
+        print(offset, offset + len(line))
+    offset += len(line)
 """
     try:
         proc = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", worker, pattern],
@@ -399,7 +434,7 @@ for line in sys.stdin.buffer:
         raise ValueError("Grep exceeded the query deadline") from error
     if proc.returncode:
         raise ValueError("Invalid grep pattern")
-    return proc.stdout
+    return [tuple(map(int, pair.split())) for pair in proc.stdout.splitlines()]
 
 
 def _slice(data, allow_trim):
@@ -416,6 +451,22 @@ def _slice(data, allow_trim):
         allow_trim = True
 
 
+def _page(raw, offset, length, pattern):
+    window = raw[offset:offset + length]
+    spans = _grep(window, pattern) if pattern else [(0, len(window))]
+    data = b"".join(window[start:end] for start, end in spans)
+    selected, fields = _slice(data, offset + length < len(raw))
+    remaining = len(selected)
+    cursor = offset + len(window)
+    if remaining < len(data):
+        for start, end in spans:
+            if remaining < end - start:
+                cursor = offset + start + remaining
+                break
+            remaining -= end - start
+    return selected, fields, cursor if cursor < len(raw) else None
+
+
 def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
     offset, length = options.get("offset", 0), options.get("length", 16384)
     if type(offset) is not int or type(length) is not int or offset < 0 or not 1 <= length <= MAX_OUTPUT_BYTES:
@@ -430,13 +481,11 @@ def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
     _recheck(state, doc)
     if offset > len(raw):
         raise ValueError("Read offset exceeds artifact size")
-    data = raw[offset:offset + length]
-    if pattern := options.get("grep_pattern"):
-        data = _grep(data, pattern)
-    selected, fields = _slice(data, offset + length < len(raw))
-    truncated = offset + length < len(raw) or len(selected) < len(data)
+    selected, fields, cursor = _page(raw, offset, length, options.get("grep_pattern"))
+    if ref["kind"] in ("feedback", "feedback_evidence"):
+        fields["source_trust"] = "operator_feedback_evidence"
     return {"ref_id": ref_id, "offset": offset, "size": len(selected), "total_bytes": len(raw),
-            "truncated": truncated, "next_offset": offset + len(selected) if truncated else None,
+            "truncated": cursor is not None, "next_offset": cursor,
             "slice_sha256": hashlib.sha256(selected).hexdigest(), **fields}
 
 
@@ -448,7 +497,8 @@ def _corroborated(group, views):
                      incident_clusters.incident_key(i) == group["cluster_key"]), None)
         if view["completeness"] != "verified" or item is None:
             return False
-        ref = next(r for r in view["evidence_refs"] if r["kind"] == "event" and r["key"] == item["seq"])
+        kind = "feedback" if item["taxonomy"] == "quality_escape" else "event"
+        ref = next(r for r in view["evidence_refs"] if r["kind"] == kind and r["key"] == item["seq"])
         witnesses[rid] = {"seq": item["seq"], "ref_id": ref["ref_id"]}
     group["witnesses"] = witnesses
     return True
@@ -475,7 +525,7 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     refs = [{"run_id": rid, **ref} for rid, doc in views.items() for ref in doc["evidence_refs"]]
     for doc in views.values():
         _recheck(state, doc)
-    snapshots = [{k: doc.get(k) for k in ("run_id", "fencing_epoch", "latest_seq", "completeness", *incident_clusters.INVENTORY)}
+    snapshots = [{k: doc.get(k) for k in ("run_id", "fencing_epoch", "latest_seq", "completeness", "feedback_digest", *incident_clusters.INVENTORY)}
                  for doc in views.values()]
     for snapshot in snapshots:
         if errors := views[snapshot["run_id"]].get("integrity_errors"):
@@ -523,3 +573,7 @@ def record_triage_decision(state, *, optimization_id, expected_revision, decisio
 def assess_adoption(state, *, optimization_id):
     return rsi_custody.assess_adoption(state, optimization_id=optimization_id,
                                       read_projection=observer_input.read_incident_projection)
+
+
+def record_feedback(state, **options):
+    return rsi_feedback.record(state, read_projection=observer_input.read_incident_projection, **options)

@@ -10,7 +10,7 @@ import pytest
 from fixtures import git_support
 from fixtures import workflow_support as wf
 
-from ergora.autopilot import _incident_projection, engine
+from ergora.autopilot import _incident_projection, engine, observer_input
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import agents, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
@@ -45,7 +45,7 @@ import json, pathlib, sys
 task = sys.stdin.read()
 print(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':300,'output_tokens':40}}}}))
 data = {{'summary':'Checked','artifacts':{{'response':'Evidence'}}}}
-if 'validation-implementer' not in task:
+if 'decision' in json.loads(pathlib.Path(sys.argv[sys.argv.index('--output-schema')+1]).read_text())['properties']:
     data['decision'] = 'request-changes' if 'Reject patch' in task else 'approve'
 if 'Invalid reply' in task:
     data = {{}}
@@ -85,7 +85,13 @@ def _bundles(lab):
     ref = wf.ref(agents.inspect_bundle(new), "agent")
     workflow = wf.definition("review", [wf.leaf("audit", ref)])
     workflow["version"] = "2.0.0"
-    updated = wf.write_bundle(folder / "workflow", workflow, "Validate every dependency.")
+    inherited = folder / "workflow/skills/guide"
+    inherited.mkdir(parents=True)
+    (inherited / "SKILL.md").write_text("---\nname: guide\ndescription: Required checks\n---\nCheck every source.\n")
+    wf.write_bundle(folder / "workflow", workflow, "Validate every dependency.")
+    workflow["resources"].append({"kind": "skill", "id": "review-guide", "path": "skills/guide",
+                                  "digest": assets.digest_tree(inherited)[0]})
+    updated = wf.write_bundle(folder / "workflow", workflow)
     return {"workflow": (folder / "review-1.0.0", updated), "agent": (old, new), "skill": (old / skill, new / skill)}
 
 
@@ -156,8 +162,15 @@ def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
         metrics = _exp(state, capsys, "assess", "--id", doc["id"])
         assert metrics["eligible_exposures"] == metrics["verified_completion_rate"] == 1
     view = experience.show_run(state, completed["run_id"])
+    assert view["skill_digests"][_LEAF]["guide"] == assets.digest_tree(pairs["workflow"][1] / "skills/guide")[0]
     assert view["skill_digests"][_LEAF]["architecture-evidence"] == docs[-1]["selected_digest"]
     assert not incident_clusters.witnessed(view, "agent", docs[1]["selected_digest"], "root/other")
+    evidence = state.root.parent / "evidence"
+    evidence.write_text("Independent replay failed")
+    _exp(state, capsys, "feedback", completed["run_id"], "--project", "demo", "--kind", "false_approval",
+         "--leaf", _LEAF, "--defect-class", "missing_validation", "--summary", "Incorrectly approved", "--evidence-file", evidence)
+    assessed = _exp(state, capsys, "assess", "--id", docs[0]["id"])
+    assert assessed["status"] == "demotion_recommended" and assessed["new_failure_classes"] == ["quality_escape"]
 
 
 def test_indexed_body_requires_verified_positive_coverage():
@@ -201,3 +214,183 @@ def test_snapshot_inventory_pins_modes_directories_and_dependencies(lab):
         db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (sha256_bytes(b"fixture"),))
     with pytest.raises(ValueError, match="digest"):
         rsi_artifacts.authenticate(state, {**doc, **frozen.bindings})
+
+
+def _metrics(state, run, digest, **fields):
+    doc = {"project": "demo", "adopted_at": "2000-01-01T00:00:00+00:00", "artifact_kind": "agent",
+           "selected_digest": digest, "applicability_scope": {}, "cluster_key": "0" * 64, "failure_classes": [], **fields}
+    return incident_clusters.adoption_metrics(state, doc, run, observer_input.read_incident_projection)
+
+
+def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
+    state, reviewer, _ = lab
+    writer = wf.ref(agents.import_bundle(state, wf.EXAMPLES / "agents/validation-implementer"), "agent")
+    producer = {**wf.leaf("write", writer), "role": "implementer"}
+    audit = {**wf.leaf("audit", reviewer), "depends_on": ["write"]}
+    wf.imported(lab, wf.definition("loop", [producer, audit]))
+    runs = [_run(state, "Reject patch", workflow="loop", budget={"max_rounds": 2}, accept=False) for _ in range(2)]
+    assert all(run["status"] == "awaiting_acceptance" and run["round"] == 2 for run in runs), runs[0].get("stop_reason")
+    ids = [run["run_id"] for run in runs]
+    groups = _exp(state, capsys, "failures", "--project", "demo")["clusters"]
+    group, = [g for g in groups if g["taxonomy"] == "quality_non_convergence"]
+    assert group["distinct_runs"] == 2 and group["actionable"]
+    assert group["signature"] == "non_convergence:loop:max_rounds:root/audit"
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="loop")
+    assert packet["incidents"][0]["decision"] == "admitted"
+    metrics = _metrics(state, ids, reviewer["digest"])
+    assert metrics["eligible_exposures"] == 2 and metrics["verified_completion_rate"] == 0
+    assert metrics["new_failure_classes"] == ["quality_non_convergence"]
+    pending = _run(state, workflow="loop", accept=False)
+    metrics = _metrics(state, [pending["run_id"]], reviewer["digest"])
+    assert metrics["eligible_exposures"] == 0 and metrics["pending_exposures"] == 1
+    _exp(state, capsys, "feedback", pending["run_id"], "--project", "demo", "--kind", "operator_rejection",
+         "--defect-class", "missed_check", "--summary", "Independent check failed", "--evidence-run", ids[0])
+    metrics = _metrics(state, [pending["run_id"]], reviewer["digest"])
+    assert metrics["pending_exposures"] == metrics["new_quality_escapes"] == 1
+    assert metrics["new_failure_classes"] == ["quality_escape"]
+    options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
+    engine.decide_run(state, pending["run_id"], "approve", options)
+    assert not experience.show_run(state, pending["run_id"])["quality_feedback"]
+    wf.imported(lab, wf.definition("axes", [wf.leaf(name, reviewer) for name in ("logic", "design", "tests", "style")]))
+    review = _run(state, "Reject patch", workflow="axes", accept=False)
+    diff = _exp(state, capsys, "diff", ids[0], review["run_id"])
+    assert diff["a"]["rounds_used"] == diff["a"]["max_rounds"] == 2
+    assert diff["b"]["status"] == "awaiting_acceptance" and not diff["b"]["all_reviews_approved"]
+    assert list(diff["b"]["verdicts"].values()) == ["request-changes"] * 4
+    assert diff["b"]["finding_counts"] is None and not diff["b"]["failures"]
+    metrics = _metrics(state, [review["run_id"]], reviewer["digest"])
+    assert metrics["eligible_exposures"] == metrics["verified_completion_rate"] == 1
+
+
+def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
+    state, reviewer, folder = lab
+    targets = [_run(state)["run_id"] for _ in range(3)]
+    oracle = _run(state, "Reject patch", accept=False)["run_id"]
+    regression = folder / "regression.txt"
+    regression.write_text("failure 证据")
+    commit = git_support.commit_files(folder / "repo", "reproduce", {"case.py": "assert False\n"})
+
+    def record(rid, source, value, *, summary="Witnessed regression", code=0, kind="false_approval"):
+        return _exp(state, capsys, "feedback", rid, "--project", "demo", "--leaf", _LEAF, "--kind", kind,
+                    "--defect-class", "duplicate_entry", "--summary", summary, "--evidence-" + source, value, code=code)
+
+    assert "distinct" in record(targets[0], "run", targets[0], code=2)
+    assert "verdict" in record(oracle, "file", regression, code=2)
+    assert "verdict" in record(targets[1], "file", regression, code=2, kind="false_positive")
+    assert "Git" in record(targets[0], "commit", "f" * 40, code=2)
+    first = record(targets[0], "run", oracle)
+    assert first == record(targets[0], "run", oracle)
+    assert "Conflicting" in record(targets[0], "run", oracle, summary="changed", code=2)
+    single, = experience.cluster_failures(state)["clusters"]
+    assert single["distinct_runs"] == 1 and not single["actionable"]
+    file = record(targets[1], "file", regression, summary="Different prose")
+    record(targets[2], "commit", commit)
+    packet = experience.inspect_incidents(state, project="demo", run_ids=targets, milestone="post")
+    group, = packet["incidents"]
+    assert group["signature"] == "false_approval:duplicate_entry:review"
+    assert group["decision"] == "admitted" and group["distinct_runs"] == 3
+    assert not _exp(state, capsys, "decisions")["decisions"]
+    assert not _exp(state, capsys, "show", targets[1])["decisions"]
+    assert _exp(state, capsys, "diff", targets[0], oracle)["a"]["quality_feedback"] == [first]
+    refs = [ref for ref in packet["evidence_refs"] if ref["kind"].startswith("feedback")]
+    assert len(refs) == 6
+    regression.unlink()
+    for ref in refs:
+        data = _exp(state, capsys, "read", ref["run_id"], "--ref", ref["ref_id"])
+        assert data["source_trust"] == "operator_feedback_evidence" and data["slice_sha256"] == ref["sha256"]
+    metrics = _metrics(state, targets, reviewer["digest"])
+    assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["quality_escape"]
+    verify = incident_clusters.verify_triage_evidence
+    reader = observer_input.read_incident_projection
+    assert set(verify(state, packet, group["cluster_key"], read_projection=reader)) == {r["ref_id"] for r in refs}
+    record(targets[2], "run", oracle, kind="escaped_defect")
+    with pytest.raises(ValueError, match="inventory"):
+        verify(state, packet, group["cluster_key"], read_projection=reader)
+    with state.transaction() as db:
+        db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (file["evidence"]["blob"],))
+    with pytest.raises(ValueError, match="digest"):
+        experience.cluster_failures(state)
+
+
+@pytest.mark.parametrize("name", ["result.json", "result.txt"])
+def test_failed_result_ref_requires_original_digest(lab, monkeypatch, capsys, name):
+    state, _, _ = lab
+    failed = _run(state, "Invalid reply")
+    rid = failed["run_id"]
+    projection = observer_input.read_incident_projection(state, rid)
+    attempt, = projection["attempts"]
+    aid = attempt["attempt"]
+    directory = state.root / "runs" / aid
+    output = directory / name
+    raw = canonical_json_bytes({"decision": "approve", "summary": "验证失败"})
+    output.write_bytes(raw)
+    original = {"id": aid, "result": str(output), "result_sha256": sha256_bytes(raw), "status": "failed",
+                "stage_timing_sha256": attempt["stage_timing_sha256"]}
+    observed = {"run": original, "stage_timing": {"status": "succeeded"}, "prompt": {"sha256": attempt["prompt_sha256"]}}
+
+    def project(*args, **kwargs):
+        row = _incident_projection.failure_observation(state, observed, attempt, 340, ("rejected", "错" * 1024))
+        return {**projection, "attempts": [{**attempt, **row}]}
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", project)
+    view = _exp(state, capsys, "show", rid)
+    assert view["attempts"][0]["status"] == "failed" and len(view["attempts"][0]["failure_diagnostic"].encode()) <= 2048
+    ref = next(r for r in view["evidence_refs"] if r["kind"] == "result")
+    packet = _exp(state, capsys, "inspect", "--project", "demo", "--run", rid, "--milestone", "delivery")
+    assert {"run_id": rid, **ref} in packet["evidence_refs"]
+    data = _exp(state, capsys, "read", rid, "--ref", ref["ref_id"], "--length", raw.index("验".encode()) + 1)
+    assert data["next_offset"] == raw.index("验".encode()) and raw.startswith(data["content"].encode())
+    output.write_bytes(b"tampered")
+    assert "reference" in _exp(state, capsys, "read", rid, "--ref", ref["ref_id"], code=2)
+
+
+def test_quality_reducer_does_not_promote_tightened_or_review_only():
+    details = {"kind": "final_acceptance", "round": 1, "max_rounds": 1, "has_revision_producer": True,
+               "workflow_id": "loop", "loop_stop_reason": "max_rounds", "all_reviews_approved": False,
+               "operator_tightened": True, "rejected_reviewers": ["root/audit"], "acceptance_command_passed": None}
+
+    def stream(**changes):
+        return incident_clusters.failures([{"run_id": "a", "event": "checkpoint_waiting", "seq": 4,
+                                             "details": {**details, **changes}}])
+
+    group, = incident_clusters.clusters([("a", stream()), ("b", stream())], "signature")
+    assert group["operator_tightened"] and not group["actionable"]
+    assert not list(stream(has_revision_producer=False))
+    assert not list(stream(rejected_reviewers=[]))
+    row, = stream(rejected_reviewers=[], loop_stop_reason=None, acceptance_command_passed=False)
+    assert row["signature"] == "non_convergence:loop:acceptance_failed:acceptance_command"
+
+
+def test_decision_pauses_and_aborts_require_a_dispatched_artifact(lab):
+    state, reviewer, _ = lab
+    digest = reviewer["digest"]
+    doc = {"project": "demo", "adopted_at": "2000-01-01T00:00:00+00:00", "artifact_kind": "agent",
+           "selected_digest": digest, "applicability_scope": {}, "cluster_key": "0" * 64, "failure_classes": []}
+    with state.transaction() as db:
+        for index, kind in enumerate(("budget_exhausted", "provider_quota_exhausted", "manual", "abort")):
+            stamp = now()
+            status = "aborted" if kind == "abort" else "awaiting_decision"
+            rid = str(index) * 16
+            run = {"pending_decision": {"kind": kind}, "created_at": stamp, "project": "demo", "run_id": rid}
+            db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
+                       (rid, "demo", status, json.dumps(run), stamp))
+
+    def reader(*args, **kwargs):
+        return {"dispatched_leaves": [_LEAF], "agent_digests": {_LEAF: digest}, "completeness": "verified", "attempts": []}
+
+    metrics = incident_clusters.adoption_metrics(state, doc, None, reader)
+    assert metrics["eligible_exposures"] == 3 and metrics["pending_exposures"] == 1
+    assert metrics["verified_completion_rate"] == 0
+    absent = incident_clusters.adoption_metrics(state, {**doc, "artifact_kind": "file"}, None, reader)
+    assert absent["exposure_unverifiable"] and not absent["eligible_exposures"]
+
+
+def test_misbound_bundle_is_rejected_before_reserving(lab):
+    state, _, _ = lab
+    failed = [_run(state, "Invalid reply") for _ in range(2)]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=[r["run_id"] for r in failed], milestone="misbound")
+    digest = packet["runs"][0]["agent_digests"][_LEAF]
+    with pytest.raises(ValueError, match="unwitnessed incumbent"):
+        _propose(state, packet, "workflow", digest, 0.05)
+    with state.connect() as db:
+        assert not db.execute("SELECT 1 FROM optimizations").fetchone()
