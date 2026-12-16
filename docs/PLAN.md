@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover all 4,830 collected tests once. Faster HTTP server shutdown cut teardown from 53.922 to 0.775 seconds across 121 tests. The longest group projects to about 939 seconds pending a timed CI run.
+[Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover 89 modules and 4,830 test IDs exactly once across 6 groups. Hosted CI timings are pending. With faster HTTP server shutdown, pytest wall time fell from 81.578664 to 27.411543 seconds and teardown from 53.880599 to 0.711427 seconds (`0f2e0d36` to `ccc8519b`). Both runs passed all 121 tests with 0 skips. Ruff passed locally, as did 191 governance, architecture and CI tests and 515 tests across 10 HTTP and issue-server suites.
 
 [Live reads and event replay](delivery/graph-execution.md#live-reads-and-event-replay) now retry invalidated SQLite queries and stream events through a fixed sequence. The selected Linux source runs passed 640 cases with 183 skips. Git-dependent integration and external confidentiality checks remain open.
 

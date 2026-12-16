@@ -4,11 +4,11 @@ English · [简体中文](../zh-CN/delivery/site-and-wheel.md)
 
 ## Linux test groups
 
-Four local HTTP test servers now poll every 10 ms. An initial run on shared temporary storage missed a cancellation deadline and skipped four cases without FastAPI. With the CI extras and default temporary storage, the same 121 review association, issue writeback and research tests passed before and after the change. Wall time fell from 87.315 to 27.860 seconds. The pytest phase log measured 53.922 and 0.775 seconds of teardown respectively.
+The HTTP test servers now poll every 0.01 seconds. The same 121 review association, issue writeback and research tests passed with 0 skips on both `0f2e0d36` and `ccc8519b`. The local pytest phase timer recorded session wall time of 81.578664 and 27.411543 seconds, respectively. Total teardown time fell from 53.880599 to 0.711427 seconds.
 
-The W0 report for `0f2e0d36` gives 25 module totals, two rounded to tenths. A 16-shard run of the other 64 modules passed 2,169 tests and skipped nine. We scaled those timings to each original group's remaining time, using W0's reported benchmark CLI share and preserving the 30.04-second TUI case. Assigning the longest remaining file to the lightest group projected 939.40, 939.31, 939.39, 939.28, 939.34 and 939.39 seconds for groups 0 through 5 before shutdown savings. Hosted timings remain unverified.
+To rebalance `scripts/ci/linux-groups.json`, we sorted 89 modules by local runtime, longest first, and assigned each to the group with the lowest total time so far. Each module and each of the 4,830 collected test IDs appears once across the 6 groups. Hosted CI wall times are pending.
 
-All 89 files and 4,830 collected test IDs appeared exactly once. Ruff passed. Local source checks passed 191 governance, architecture and CI tests, 161 tests across the four selected suites, 95 tests in five other modules sharing the issue server and the separate memory HTTP test.
+Ruff passed locally. All 191 governance, architecture and CI tests passed, along with all 515 tests in 10 HTTP and issue-server suites, including `tests/test_candidate_observations.py`.
 
 ## Integrated guides and installed wheel
 
