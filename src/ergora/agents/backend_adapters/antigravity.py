@@ -232,7 +232,7 @@ def _write_exclusive_text(path_or_name: Path | str, content: str, *, dir_fd: int
 
 
 def _agy_hook_config_json(name: str, hook_script: Path) -> str:
-    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(hook_script))}"
+    command = f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(hook_script))}"
     config = {
         name: {
             "PreToolUse": [
@@ -1503,8 +1503,8 @@ class AntigravityBackend(HeadlessCliBackend):
                 _register_git_proxy(protocol, proxy)
             rollback.pop_all()
         return [
-            sys.executable, "-I", str(Path(landlock.__file__).resolve()), "--policy-json", str(policy_file), "--",
-            sys.executable, "-I", "-c", _AGY_ISOLATED_EXEC_CODE, str(home), str(tmp), request.mode, str(executable),
+            sys.executable, "-I", "-B", str(Path(landlock.__file__).resolve()), "--policy-json", str(policy_file), "--",
+            sys.executable, "-I", "-B", "-c", _AGY_ISOLATED_EXEC_CODE, str(home), str(tmp), request.mode, str(executable),
             *argv[1:],
         ]
 
@@ -1534,7 +1534,7 @@ class AntigravityBackend(HeadlessCliBackend):
             rollback.pop_all()
         argv.extend(("--log-file", str(tmp / "cli.log")))
         return [
-            sys.executable, "-I", "-c", _AGY_WORKSPACE_EXEC_CODE, str(home), str(tmp),
+            sys.executable, "-I", "-B", "-c", _AGY_WORKSPACE_EXEC_CODE, str(home), str(tmp),
             str(executable), *argv[1:],
         ]
 

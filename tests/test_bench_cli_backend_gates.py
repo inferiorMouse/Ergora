@@ -612,8 +612,8 @@ def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path,
     assert separator and task == "Inspect frozen materials."
     assert "mcp_ergora_task_list" in notice
     assert list(cwd.iterdir()) == []
-    assert argv[:3] == [sys.executable, "-I", str(Path(landlock.__file__).resolve())]
-    assert "-m" not in argv[:5]
+    assert argv[:4] == [sys.executable, "-I", "-B", str(Path(landlock.__file__).resolve())]
+    assert "-m" not in argv[:6]
     assert "--sandbox" not in argv
     assert "--mode" not in argv
     assert "--disable-slash-commands" in argv
