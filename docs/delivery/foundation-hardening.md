@@ -20,6 +20,10 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 The [whole-revision audit](../review/materials.md#audit-one-revision) and diff planner exclude only recognized type guards from runtime cycles. A conflicting binding anywhere in the file disqualifies the name even after a fresh import. Structural analysis retains call targets that agree across branches and distinguishes definition-time expressions from deferred bodies. The compaction index counts changed non-regular Python tests as omissions. Comment-only edits still require valid Python at both endpoints.
 
+Two regression tests reproduced a missing lazy import under `__class__` and a false module entry for `src.typing.py`. Guard aliases starting with `__` now retain runtime edges. The index checks path components before joining module names, so `import typing` creates no edge to that dotted filename.
+
+All 457 local source tests passed across topology (97), compaction (20), partitioning (30), hotspots (37), review packets (103), slice metrics and recovery (50), governance (44) and architecture boundaries (76). Ruff, extended complexity, Pyright and both code maps passed. The topology suite passed again with clean shutdown after the test runner waited for the fork server to exit on shared storage.
+
 R7 checks both spellings of class-private bindings. For example, assigning to `__check` inside class `C` can change a guard named `_C__check`. The audit, planner and compaction index check the same four local `typing` paths, so a file named `src.typing.py` leaves standard guard handling intact. Later `except*` handlers ignore aliases that earlier handlers may have rebound. Ordinary `except` handlers remain independent.
 
 R7 local source verification passed 455 tests across eight suites, covering topology (97), compaction (20), partitioning (28), hotspots (37), review packets (103), slice metrics and recovery (50), governance (44) and architecture boundaries (76).

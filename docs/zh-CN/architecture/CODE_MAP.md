@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`290` 个文件（`103,082` 行）
+- **追踪 Python 模块**：`290` 个文件（`103,084` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -315,7 +315,7 @@
 - **`src/ergora/definitions/workflows.py`**（2436 行）
   - 公开符号：`bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L305), `preset_leaf_projections_for_root()` (L365)，…（另 50 项）
 
-## `development`（16 个文件，4,624 行）
+## `development`（16 个文件，4,626 行）
 
 - **`src/ergora/development/__init__.py`**（0 行）
 - **`src/ergora/development/dags.py`**（200 行）
@@ -345,8 +345,8 @@
   - 公开符号：`security_surface_touched()` (L23), `binding()` (L32), `summarize()` (L91), `verify()` (L102), `read()` (L113), `import_preflight()` (L133)
 - **`src/ergora/development/review/sources.py`**（99 行）
   - 公开符号：`collect()` (L51), `read()` (L80)
-- **`src/ergora/development/review/topology.py`**（603 行）
-  - 公开符号：`sources()` (L28), `strongly_connected_components()` (L70), `module_name()` (L94), `runtime_nodes()` (L190), `class Import` (L195), `extract_imports()` (L220)，…（另 5 项）
+- **`src/ergora/development/review/topology.py`**（605 行）
+  - 公开符号：`sources()` (L28), `strongly_connected_components()` (L70), `module_name()` (L94), `runtime_nodes()` (L192), `class Import` (L197), `extract_imports()` (L222)，…（另 5 项）
 
 ## `evidence`（6 个文件，1,981 行）
 

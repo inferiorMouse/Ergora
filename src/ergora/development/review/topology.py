@@ -93,6 +93,8 @@ def strongly_connected_components(deps: dict[str, set[str]]) -> tuple[dict[str, 
 
 def module_name(path: str) -> str:
     parts = PurePosixPath(path).with_suffix("").parts
+    if not all(part.isidentifier() for part in parts):
+        return ""
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
@@ -116,7 +118,7 @@ def _conflicting_bindings(node: ast.AST, guards: dict[str, str]) -> Iterator[str
         yield from names
         return
     for alias, name in zip(node.names, names, strict=True):
-        if _class_private(name) or alias.name != expected or guards.setdefault(name, expected) != expected:
+        if name.startswith("__") or alias.name != expected or guards.setdefault(name, expected) != expected:
             yield name
 
 
@@ -241,9 +243,9 @@ def _module_imports(tree: ast.Module, path: str, local_typing: bool) -> tuple[li
 def module_index(paths: Iterable[str]) -> dict[str, set[str]]:
     names = defaultdict(set)
     for path in paths:
-        name = module_name(path)
-        names[name].add(path)
-        names[name.removeprefix("src.")].add(path)
+        for candidate in (path, path.removeprefix("src/")):
+            if name := module_name(candidate):
+                names[name].add(path)
     return names
 
 
@@ -345,7 +347,7 @@ def _tables(files: dict, imports: dict, shapes: dict[str, module_shape.Shape], i
                               importer_dirs=sorted({_parent(p) for p in modules.incoming[path]})))
         if shape.sloc > 600:
             large.append(dict(**facts, max_branch_count=shape.max_branch_count))
-    names = {p: module_name(p).removeprefix("src.") for p in shapes}
+    names = {p: module_name(p.removeprefix("src/")) for p in shapes}
     return dict(directories=_directories(files, shapes, directories), dependency_edges=edges,
                 dependency_components=dict(module=modules.components(), package=packages.components(),
                                            directory=directories.components()),
@@ -389,7 +391,7 @@ def _measure(item: tuple[str, bytes | str], churn: bool, local_typing: bool) -> 
         if tree is None:
             return path, [], error or "invalid-source"
         imports, bindings = _module_imports(tree, path, local_typing)
-        name = module_name(path).removeprefix("src.")
+        name = module_name(path.removeprefix("src/"))
         return path, imports, module_shape.measure(tree, text, bindings, module=name, churn=churn)
     except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as exc:
         return path, [], hygiene.parse_error(exc)
