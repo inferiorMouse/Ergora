@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover all 4,830 collected tests once. Faster HTTP server shutdown cut teardown from 53.922 to 0.775 seconds across 121 tests. The longest group projects to about 939 seconds pending a timed CI run.
+
 [Live reads and event replay](delivery/graph-execution.md#live-reads-and-event-replay) now retry invalidated SQLite queries and stream events through a fixed sequence. The selected Linux source runs passed 640 cases with 183 skips. Git-dependent integration and external confidentiality checks remain open.
 
 [Graph execution and recovery](delivery/graph-execution.md#troubleshooting-controls) now preserve admitted roles, deliver current Job measurements through indirect dependencies and verify diagnostic stops before cancelling siblings. Local source checks cover compact retries, staged pauses and publication recovery. Git-dependent integration remains open.

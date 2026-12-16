@@ -67,7 +67,7 @@ def make_issue_source(tmp_path: Path):
                 self.wfile.write(service.raw)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
         service.url = f"http://127.0.0.1:{server.server_port}"

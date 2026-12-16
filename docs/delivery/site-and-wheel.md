@@ -2,6 +2,14 @@
 
 English · [简体中文](../zh-CN/delivery/site-and-wheel.md)
 
+## Linux test groups
+
+Four local HTTP test servers now poll every 10 ms. An initial run on shared temporary storage missed a cancellation deadline and skipped four cases without FastAPI. With the CI extras and default temporary storage, the same 121 review association, issue writeback and research tests passed before and after the change. Wall time fell from 87.315 to 27.860 seconds. The pytest phase log measured 53.922 and 0.775 seconds of teardown respectively.
+
+The W0 report for `0f2e0d36` gives 25 module totals, two rounded to tenths. A 16-shard run of the other 64 modules passed 2,169 tests and skipped nine. We scaled those timings to each original group's remaining time, using W0's reported benchmark CLI share and preserving the 30.04-second TUI case. Assigning the longest remaining file to the lightest group projected 939.40, 939.31, 939.39, 939.28, 939.34 and 939.39 seconds for groups 0 through 5 before shutdown savings. Hosted timings remain unverified.
+
+All 89 files and 4,830 collected test IDs appeared exactly once. Ruff passed. Local source checks passed 191 governance, architecture and CI tests, 161 tests across the four selected suites, 95 tests in five other modules sharing the issue server and the separate memory HTTP test.
+
 ## Integrated guides and installed wheel
 
 The operator guides now cover specialist proposal handoff, explicitly granted benchmark Jobs and candidate checks. The site contains 80 English and Chinese page pairs. The local qualification bundle identifies the committed source and exact reproducible wheel used by every Linux test group.
