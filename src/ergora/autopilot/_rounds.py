@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
 from ergora.definitions import graph_contracts
+from ergora.evidence.workspace import capture_complete
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import (
     check_document_tree,
@@ -87,13 +88,6 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
         if rollback := rollbacks.get(entry["round"] + 1):
             head, source = rollback["target_head"], rollback["to_round"]
     return head, source
-
-
-def capture_complete(receipt: dict) -> bool:
-    return not any(receipt.get(key) for key in (
-        "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
-        "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
-    ))
 
 
 def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_contracts.TrialRoles) -> bool:
@@ -185,10 +179,56 @@ class RoundHistoryError(ValueError):
     """The committed history cannot be recovered from its original archives."""
 
 
-def _blob_relpath(number: Any, digest: Any) -> str:
+def _blob_name(number: Any, digest: Any) -> str:
     if type(number) is not int or number < 1 or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Invalid Autopilot round blob identity")
-    return f"rounds/round-{number:04d}-{digest[:12]}.json"
+    return f"round-{number:04d}-{digest[:12]}.json"
+
+
+def _blob_relpath(number: Any, digest: Any) -> str:
+    return f"rounds/{_blob_name(number, digest)}"
+
+
+def _review_blob_relpath(number: int, digest: str) -> str:
+    return f"review-rounds/{_blob_name(number, digest)}"
+
+
+def _review_reference(number: int, digest: str) -> dict:
+    return {
+        "schema_version": 1, "storage": "review_round_blob", "round": number,
+        "blob_relpath": _review_blob_relpath(number, digest), "blob_sha256": digest,
+    }
+
+
+def _check_review_round(entry: dict) -> None:
+    if not isinstance(entry, dict) or "storage" in entry or not isinstance(entry.get("reviews"), list):
+        raise ValueError("Invalid Autopilot review round blob payload")
+
+
+def _review_lists(run: dict, *, loading: bool) -> tuple[list, list]:
+    def entries(container, key):
+        if not isinstance(container, dict) or key not in container:
+            return []
+        value = container[key]
+        if loading and value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError(f"Invalid Autopilot review round list: {key}")
+        return value
+
+    report = run.get("acceptance_report")
+    ledger = report.get("review_ledger") if isinstance(report, dict) else None
+    return entries(run.get("initial_context"), "prior_review"), entries(ledger, "rounds")
+
+
+def _with_reviews(run: dict, prior: list, settled: list) -> dict:
+    if prior:
+        run = {**run, "initial_context": {**run["initial_context"], "prior_review": prior}}
+    if settled:
+        report = run["acceptance_report"]
+        ledger = {**report["review_ledger"], "rounds": settled}
+        run = {**run, "acceptance_report": {**report, "review_ledger": ledger}}
+    return run
 
 
 def _reference(entry: dict, digest: str) -> dict:
@@ -208,21 +248,39 @@ def load_round_history_entry(directory: Path, entry: dict) -> dict:
         raise ValueError("Invalid Autopilot round history entry")
     if entry.get("storage") != "round_blob":
         raise ValueError("Invalid Autopilot round blob discriminator")
-    digest = entry.get("blob_sha256")
+    digest = entry.get("blob_sha256", "")
     relative = _blob_relpath(entry.get("round"), digest)
     if relative != entry.get("blob_relpath"):
         raise ValueError("Invalid Autopilot round blob path")
+    snapshot = _read_blob(directory, relative, digest, "Autopilot round blob")
+    if canonical_json_bytes(_reference(snapshot, digest)) != canonical_json_bytes(entry):
+        raise ValueError("Autopilot round blob differs from its canonical metadata")
+    return snapshot
+
+
+def _read_blob(directory: Path, relative: str, digest: str, label: str) -> dict:
     try:
         raw = read_regular_bytes(directory / relative, max_bytes=MAX_RUN_STATE_BYTES, reject_symlink_ancestors=True)
     except OSError as error:
-        raise ValueError(f"Cannot read Autopilot round blob: {relative}") from error
-    actual = hashlib.sha256(raw).hexdigest()
-    if actual != digest:
-        raise ValueError("Autopilot round blob digest mismatch")
+        raise ValueError(f"Cannot read {label}: {relative}") from error
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(f"{label} digest mismatch")
     snapshot = decode_record(raw)
-    check_document_tree(snapshot, "Autopilot round blob")
-    if canonical_sha256(snapshot) != digest or canonical_json_bytes(_reference(snapshot, actual)) != canonical_json_bytes(entry):
-        raise ValueError("Autopilot round blob differs from its canonical identity or metadata")
+    check_document_tree(snapshot, label)
+    if canonical_sha256(snapshot) != digest:
+        raise ValueError(f"{label} differs from its canonical identity")
+    return snapshot
+
+
+def _load_review(directory: Path, number: int, entry: dict) -> dict:
+    if not isinstance(entry, dict) or entry.get("storage") != "review_round_blob":
+        raise ValueError("Invalid Autopilot review round blob discriminator")
+    digest = entry.get("blob_sha256", "")
+    expected = _review_reference(number, digest)
+    if canonical_json_bytes(expected) != canonical_json_bytes(entry):
+        raise ValueError("Invalid Autopilot review round blob reference")
+    snapshot = _read_blob(directory, expected["blob_relpath"], digest, "Autopilot review round blob")
+    _check_review_round(snapshot)
     return snapshot
 
 
@@ -231,8 +289,6 @@ def resolve_round_history(directory: Path, run: dict) -> dict:
     entries = run.get("round_history", [])
     if not isinstance(entries, list):
         raise RoundHistoryError("Invalid Autopilot round history")
-    if not entries:
-        return run
     history = []
     try:
         for number, entry in enumerate(entries, 1):
@@ -240,9 +296,15 @@ def resolve_round_history(directory: Path, run: dict) -> dict:
             if snapshot["round"] != number:
                 raise ValueError("Autopilot round blob reference is out of order")
             history.append(snapshot)
+        if history:
+            run = {**run, "round_history": history}
+        prior, settled = _review_lists(run, loading=True)
+        return _with_reviews(
+            run, [_load_review(directory, i, entry) for i, entry in enumerate(prior, 1)],
+            [_load_review(directory, i, entry) for i, entry in enumerate(settled, 1)],
+        )
     except (ValueError, RecursionError) as error:
         raise RoundHistoryError(str(error)) from error
-    return {**run, "round_history": history}
 
 
 def _publish_blob(path: Path, raw: bytes, directory_fd: int | None) -> None:
@@ -261,33 +323,60 @@ def _publish_blob(path: Path, raw: bytes, directory_fd: int | None) -> None:
         raise ValueError("Existing Autopilot round blob differs from its immutable bytes")
 
 
+def _blob_bytes(entry: dict, label: str) -> bytes:
+    check_document_tree(entry, label)
+    raw = canonical_json_bytes(entry)
+    if len(raw) > MAX_RUN_STATE_BYTES:
+        raise ValueError(f"{label} exceeds the single-round state limit")
+    return raw
+
+
 def _store_entry(directory: Path, descriptor: int | None, number: int, entry: dict) -> dict:
     if entry.get("round") != number:
         raise ValueError("Autopilot archived rounds must be in order")
-    check_document_tree(entry, "Autopilot round blob")
-    raw = canonical_json_bytes(entry)
-    if len(raw) > MAX_RUN_STATE_BYTES:
-        raise ValueError("Autopilot round blob exceeds the single-round state limit")
+    raw = _blob_bytes(entry, "Autopilot round blob")
     ref = _reference(entry, hashlib.sha256(raw).hexdigest())
     _publish_blob(directory / ref["blob_relpath"], raw, descriptor)
     return ref
 
 
-def compact_round_history(directory: Path, run: dict) -> dict:
-    """Publish all archives before their ordered references can enter a recovery projection."""
-    if not run.get("round_history"):
-        return run
-    rounds = directory / "rounds"
+def _store_reviews(directory: Path, descriptor: int | None, entries: list) -> list:
+    references = []
+    for number, entry in enumerate(entries, 1):
+        _check_review_round(entry)
+        raw = _blob_bytes(entry, "Autopilot review round blob")
+        ref = _review_reference(number, hashlib.sha256(raw).hexdigest())
+        _publish_blob(directory / ref["blob_relpath"], raw, descriptor)
+        references.append(ref)
+    return references
+
+
+@contextmanager
+def _archive_directory(directory: Path, name: str):
+    rounds = directory / name
     with pinned_directory(directory) as parent:
         with suppress(FileExistsError):
             os.mkdir(rounds if parent is None else rounds.name, 0o700, dir_fd=parent)
         with pinned_directory(rounds) as descriptor:
-            references = [_store_entry(directory, descriptor, number, entry)
-                          for number, entry in enumerate(run["round_history"], 1)]
+            yield descriptor
             # A retry may find entries whose previous directory sync failed.
             fsync_directory(rounds, nofollow_ancestors=True)
         fsync_directory(directory, nofollow_ancestors=True)
-    return {**run, "round_history": references}
+
+
+def compact_round_history(directory: Path, run: dict) -> dict:
+    """Publish all archives before their ordered references can enter a recovery projection."""
+    prior, settled = _review_lists(run, loading=False)
+    if run.get("round_history"):
+        with _archive_directory(directory, "rounds") as descriptor:
+            references = [_store_entry(directory, descriptor, number, entry)
+                          for number, entry in enumerate(run["round_history"], 1)]
+        run = {**run, "round_history": references}
+    if prior or settled:
+        with _archive_directory(directory, "review-rounds") as descriptor:
+            run = _with_reviews(run, _store_reviews(directory, descriptor, prior),
+                                _store_reviews(directory, descriptor, settled))
+    return run
 
 
 def iter_completed_round_leaves(run: dict[str, Any], leaves: list[dict[str, Any]]):

@@ -6,6 +6,7 @@ import re
 from ergora.autopilot import _agent_receipts, _completion, _rounds, _settlement
 from ergora.autopilot.workspace import identity
 from ergora.definitions import graph_contracts
+from ergora.evidence.workspace import capture_complete
 from ergora.improvement import memory
 from ergora.storage.assets import parse_json
 
@@ -39,7 +40,7 @@ def _summary(attempt: dict) -> str:
 def _change_rejection(receipt: dict, base: str) -> str | None:
     head = receipt.get("round_end_head")
     if (receipt.get("git_observations_ok") is not True or not identity.verified_clean(receipt)
-            or receipt.get("native_interruption") or not _rounds.capture_complete(receipt)
+            or receipt.get("native_interruption") or not capture_complete(receipt)
             or receipt.get("baseline_head") != base or not memory.valid_commit(head)
             or not memory.valid_workspace_artifact(receipt.get("artifact_uri"), receipt.get("artifact_sha256"))):
         return "incomplete-evidence"

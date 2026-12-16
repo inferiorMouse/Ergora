@@ -188,8 +188,7 @@ def _diagnostics(entry, pair, attempts, settlements):
     node = nodes[path]
     receipt = node.get("workspace_receipt")
     if (not node.get("workspace_artifact") or not isinstance(receipt, dict) or not identity.verified_clean(receipt)
-            or receipt.get("git_observations_ok") is not True or receipt.get("native_interruption")
-            or not _rounds.capture_complete(receipt)):
+            or receipt.get("git_observations_ok") is not True or receipt.get("native_interruption")):
         return []
     writer = attempts[node["last_run_id"]]
     review = attempts[nodes[reviewer]["last_run_id"]]

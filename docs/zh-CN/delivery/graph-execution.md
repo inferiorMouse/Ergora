@@ -4,37 +4,39 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
-## 计划 A 第四轮整改
+## 计划 A 第九轮
 
-### 第八轮修复与验证
+### 审查轮次存储
 
-复审准入检查现在按每名审查者成功执行一次后的记录估算空间。除两份历史记录和必填处置外，估算还包括已完成的节点、超时来源与授权、按尝试保存的摘要、资源用量和最终验收状态。启用所有者回执时，按串行调度预留每次准备、预约、完成、执行窗口结束和最终结算的回执。每名审查者另预留 32,768 字节，用于回复摘录的 JSON 转义和两份摘要。新发现和回复内容仍可能增加数据量，保存时会再次检查字节数和 JSON 树。
+Autopilot 在提交 SQLite 事务前，把规范 JSON 写入运行目录的 `review-rounds/round-NNNN-<摘要前缀>.json`。轮次从 1 开始，文件名使用 SHA-256 摘要的前 12 位小写十六进制字符。`initial_context.prior_review` 和 `acceptance_report.review_ledger.rounds` 按序保存引用，包含版本 1、存储标识 `review_round_blob`、轮次、相对路径和完整摘要。相同位置且内容一致的记录共用一个文件。问题状态和裁决仍保存在 SQLite 中。每次保存分别检查实际记录和各轮归档。每轮上限为 2 MiB、64 层、100,000 个 JSON 值。准入阶段不再预测后续决策或回执。
 
-四名审查者各报告 200 个 P1，每个问题含 23 条引用。复审提交 800 条已核实的处置后，SQLite 文档和估算均为 99,806 个值。再分配 97 条单字符引用，两份历史合计增加 194 个值。四名审查者全部完成，`status` 能重新读取恰好 100,000 个值的记录，状态为 `awaiting_acceptance`。多一条引用就需要 100,002 个值，准入检查在调用审查者和插入复审记录前拒绝请求。所有者回执用例中，串行和四路并发分别实测 2,599 和 2,530 个值，均未超过 2,599 的估算。各用例实测字节数均在预算内。
+读取时拒绝内联审查轮次、篡改的引用、符号链接、受损字节及非规范内容。备份时要连同数据库保留完整运行目录。历史受损时，STOP 会记录停止请求并报告 `RoundHistoryError`。恢复测试还原原始归档或引用后重试 STOP，运行进入 `stopped`。工作区诊断、修复经验和试验分析统一使用 `evidence.workspace.capture_complete` 的七项检查。
 
-账本估算保留 `dismissed`、`accepted-risk` 和 `superseded` 状态，仅要求处置当前阻塞项。审查记录不再多计 `axis`。审查节点缺少尝试 ID、输出摘要或输入摘要时，人工状态视图会发出警告，显示可用摘录并隐藏未经核实的问题 ID。
+四个本地审查进程各返回 200 个 P1 问题，每个问题含 25 条引用。复审核实了 800 条处置。SQLite 记录在 `awaiting_acceptance` 时有 3,236 个值，批准后有 3,244 个值，独立中止用例有 3,242 个值。两轮历史从两个文件重建，其中首轮由两处引用共享。四个叶节点逐一人工批准后，最终记录有 3,340 个值。带所有者回执时，串行和四路并发批准后分别有 3,647 和 3,578 个值。自动验收遇到一个未解决的阻塞项后在 `max_rounds` 暂停。只有操作员声明的实测采纳证据仍禁止批准，允许中止。测试直接读取数据库原始记录，重新打开状态并核验原始审查回执和决策日志。
 
-下表记录本提交在 Linux 上的源码检查。横线表示并行筛选时 pytest 未报告未选中数。预设和双语代码地图一致。Ruff 与扩展复杂度检查通过，Pyright 零错误、零警告。两种语言的文档均通过严格构建。测试使用本地 Git、模拟提供方和测试用沙箱策略。真实提供方、生产隔离、安装、托管 CI 和下一轮四轴复核尚未验证。
+首次运行时，两个日志回放用例直接传入原始引用，在检查日志前失败。修正后的用例先重开运行，再核验畸形计划和颠倒的决策顺序。下表记录修正后的 Linux 源码检查。测试使用本地 Git、模拟提供方和测试用沙箱策略。横线表示并行筛选时 pytest 未报告未选中数。各选集有重叠。真实提供方、生产隔离、安装、托管 CI 和四轴轮换结论尚未验证。
 
 | 按命令顺序列出的 pytest 选集 | 通过 | 跳过 | 未选中 |
 |---|---:|---:|---:|
-| 治理、预设、材料包、指标、经验与共享用例 | 469 | 0 | 0 |
+| 治理、预设、材料包、指标、经验与共享用例 | 468 | 0 | 0 |
 | RSI 策略与记忆 | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| 交接 | 34 | 0 | 137 |
+| 交接 | 37 | 0 | 137 |
 | 存储与沙箱 | 18 | 0 | 35 |
 | 安装 FastAPI 与 MCP 的检查点回滚 | 28 | 0 | 0 |
 | 系统 Python 回滚，缺少 FastAPI（两项 HTTP 测试）和 MCP（一项交接测试） | 25 | 3 | 0 |
 | 配额与来源核验 | 60 | 0 | 0 |
 | 工作区试验、超时、产物和仓库视图 | 22 | 0 | — |
-| Autopilot 与交接全量，包含上面两组筛选用例 | 502 | 0 | 0 |
+| Autopilot 与交接全量，包含上面两组筛选用例 | 505 | 0 | 0 |
+| 轮次归档与恢复 | 42 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
 PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
 python3 scripts/dev/gen_code_map.py --check
 ruff check src/ tests/
-ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,interfaces/autopilot_cli}.py
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
+ruff check --preview --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_admission,_incident_projection,_rounds,_acceptance,_agent_receipts,_completion,_decisions,_events,_provenance,_records,_resolution_signals,_scheduler,_store,_task_context,engine,slice_metrics}.py src/ergora/{development/review/ledger,improvement/lessons,evidence/workspace,interfaces/autopilot_cli}.py
 pyright src/ergora
 PYTHONPATH=src python3 - <<'PY'
 import json
@@ -42,9 +44,9 @@ from pathlib import Path
 from runpy import run_path
 sloc = run_path("tests/test_architecture_boundaries.py")["_sloc"]
 caps = json.loads(Path("tests/architecture/sloc_ratchet.json").read_bytes())
-names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _store _task_context"
+names = "engine observer_input _agent_receipts _completion _provenance _records _scheduler _rounds _store _owner_receipts _task_context"
 paths = [f"autopilot/{name}.py" for name in names.split()]
-for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py"]:
+for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.py", "improvement/lessons.py", "evidence/workspace.py"]:
     size = sloc((Path("src/ergora") / path).read_text())
     print(path, size, caps.get(path, 600))
     assert size <= caps.get(path, 600)
@@ -65,6 +67,8 @@ PYTHONPATH=src /usr/bin/python3 -m pytest -q -rs -n 6 tests/test_checkpoint_roll
 PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.py
 PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_stage2_workspace_loop.py -k 'trial_review or invalid_trial or timeout or artifact or repo_view'
 PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_autopilot.py tests/test_autopilot_handoff.py
+PYTHONPATH=src python3 -m pytest -q tests/test_round_offload.py
+PYTHONPATH=src python3 -m pytest -q --log-cli-level=INFO tests/test_autopilot_handoff.py -k 'engineering_review_ledger_large_followup'
 python3 - <<'PY'
 import subprocess
 from pathlib import Path
@@ -77,16 +81,18 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** 对照首次写入、普通保存和事务保存，只有首次写入调用复审估算。核对原生预约与完成、两种超时来源、自动与人工验收、带和不带所有者回执的路径，并对照账本观察记录与估算。人工状态只有一处回退读取，紧凑 JSON 输出已检查摘录类型。未发现其他需要修复的调用方。
+**Sibling Sweep** 对照首次写入、普通保存与事务保存，三者均经过 `_persist_run_state`。运行、列表和交接读取共用展开路径。STOP 与两处所有者检查直接解析归档。执行轮次和审查轮次共用固定目录发布与有界读取，操作员证据文件保留独立格式。估算函数及其调用方均已删除。测试修改数据库记录后，重新加载展开的历史再核验账本。试验停滞判断、修复经验和诊断经验共用一个完整性判断。工作区采集负责写入标志，报告逐项解释。
 
 ```bash
-git grep -nE 'minimum_followup_ledger|_check_settled_review_budget|_persist_run_state\(' -- src/ergora tests
-git grep -nE '_review_response\(|node\["(last_run_id|output_sha256|last_input_digest|response_excerpt)"\]' -- src/ergora/interfaces/
-git grep -nE 'leaf_depends_on|ancestors_map\(' -- src/ergora
-git grep -nE '"prior_review"|MAX_RUN_STATE_BYTES|_persist_run_state\(|_verify_recorded_decisions|verify_decision_(events|history)\(|rounds\[:-1\]' -- src/ergora/autopilot src/ergora/development/review
+git grep -nE 'compact_round_history\(|resolve_round_history\(|_persist_run_state\(|minimum_followup_ledger|_check_settled_review_budget|_project_review_attempt|_project_final_checkpoint' -- src/ergora tests
+git grep -nE 'capture_complete|evidence_collection_limit_reached' -- src/ergora/'*.py'
+git grep -nE '(= mutate_run\(|verified_review_history\()' -- tests/test_autopilot*.py
+git grep -n 'verified_review_history(' -- src/ergora
 ```
 
-以下章节仅记录此前各自版本的结果。第三轮对应 `02f0163d`。第二轮前加固记录对应 `3f8be17f`。
+### 第八轮修复与验证
+
+在 `62a56790` 中，每个问题含 23 条引用的用例达到 99,806 个值。增加 97 条引用后，等待验收时恰好有 100,000 个值，再增加一条便因达到 100,002 个值而被拒绝。当时的检查止于最终决策前。随后的评审发现批准、中止、所有者回执、人工叶节点检查点、实测采纳和异议路径存在遗漏。当时的十组选集包括 Autopilot 与交接全量 502 项。
 
 ## 计划 A 第三轮整改
 

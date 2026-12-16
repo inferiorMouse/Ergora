@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-[计划 A 第八轮修复](delivery/graph-execution.md#第八轮修复与验证)在启动复审前检查完整的结算记录。实测 100,000 个值可结算并重开，100,002 个值在调用前被拒绝。人工状态在绑定缺失时仍能显示摘录。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。十组本地测试已运行，Autopilot 与交接全量通过 502 项。四轴轮换复核待执行。
+[计划 A 第九轮](delivery/graph-execution.md#审查轮次存储)在每次运行的 `review-rounds/` 中按轮归档，同一轮内容相同的记录只保存一份。800 个阻塞项各含 25 条引用时，SQLite 记录在结算时有 3,236 个值，批准后有 3,244 个值。Autopilot 与交接全量 505 项、归档测试 42 项均在本地通过。四轴轮换复核待执行。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。
 
 第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
 

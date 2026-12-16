@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ergora.evidence.workspace import capture_complete
 from ergora.improvement import memory, rsi_policy, shared_cases
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -134,10 +135,7 @@ def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settle
     if (not memory.valid_digest(review_sha256) or not memory.valid_workspace_artifact(uri, digest)
             or receipt.get("artifact_uri") != uri or receipt.get("artifact_sha256") != digest
             or not memory.valid_commit(commit) or receipt.get("git_observations_ok") is not True
-            or receipt.get("native_interruption") or any(receipt.get(key) for key in (
-                "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached",
-                "evidence_omitted_files", "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
-            ))):
+            or receipt.get("native_interruption") or not capture_complete(receipt)):
         return []
     if settlement and (settlement["artifact_sha256"] != digest or settlement["review_sha256"] != review_sha256
                        or settlement["measured_candidate"] != commit or settlement.get("evidence_incomplete")):

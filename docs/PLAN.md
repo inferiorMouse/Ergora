@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Plan A round 8 fixes](delivery/graph-execution.md#round-8-fixes-and-verification) check the settled record before opening a follow-up. A run with 100,000 values settled and reopened. Admission rejected 100,002 before dispatch. Human status retains excerpts when bindings are missing. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. Ten local selections ran, including 502 passing Autopilot and handoff cases. Rotated four-axis review remains pending.
+[Plan A round 9](delivery/graph-execution.md#review-round-storage) stores each review round once per run in `review-rounds/`. With 800 blockers and 25 citations each, the SQLite record held 3,236 values at settlement and 3,244 after approval. All 505 Autopilot and handoff cases and 42 archive cases passed locally. Rotated four-axis review remains pending. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline.
 
 Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`.
 

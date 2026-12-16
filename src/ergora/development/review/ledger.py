@@ -273,35 +273,6 @@ def _required(prior: dict) -> set[str]:
     return {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] not in CLEARED_STATES}
 
 
-def minimum_followup_ledger(context: dict, reviewers: Sequence[str]) -> dict:
-    """Budget mandatory fields only. Independent shortest values are never review evidence."""
-    prior = context["prior_review"]
-    adjudications = context.get("prior_adjudications", [])
-    current = latest(prior, adjudications)
-    states = {key: item["state"] for key, item in current.items()}
-    dispositions: dict[str, list[dict]] = {path: [] for path in reviewers}
-    for key in sorted(_required(current)):
-        states[key] = "open"
-        dispositions[current[key]["reviewer_instance"]].append(
-            {"finding_id": key, "state": "open", "evidence_refs": ["x"]}
-        )
-    record = candidate(context)
-    reviews = []
-    for index, path in enumerate(reviewers, 1):
-        provenance = {
-            "node": path, "declared_backend": "x", "declared_model": "x", "effective_backend": "x",
-            "effective_model": "x", "substituted": False, "fallback_decision_id": None, "fallback_reason": None,
-        }
-        reviews.append({
-            "reviewer_instance": path, "run_id": f"{index:032x}", "result_sha256": "0" * 64,
-            "source_digest": record["source_digest"], "manifest_digest": "0" * 64, "effort": None,
-            "provenance": {**provenance, "rotation_achieved": True}, "verdict": "approve",
-            "findings": [], "evidence": [], "dispositions": dispositions[path],
-        })
-    return {"rounds": [*prior, {**record, "reviews": reviews}], "states": states,
-            **({"adjudications": adjudications} if adjudications else {})}
-
-
 def validate_followup(document: dict, prior: dict, verdict: str) -> bool:
     items = document.get("dispositions", [])
     dispositions = {item["finding_id"]: item for item in items}

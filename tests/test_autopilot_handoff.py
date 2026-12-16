@@ -3113,61 +3113,36 @@ def _json_values(item):
     return 1
 
 
-def _settle_projected_review(state, run_id):
-    directory = _store.run_dir(state, run_id)
-    opening = persistence.document(directory)
-    del opening["fencing_epoch"]
-    projected, budget = _store._check_settled_review_budget(directory, opening)
-    engine.advance_run(state, run_id)
+def _check_review_storage(state, run, case):
+    run_id = run["run_id"]
+    directory, loaded = _store.load_run_state(state, run_id)
     with State(state.root, read_only=True).connect() as db:
         raw, = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
-    actual = json.loads(raw)
-    values, size = _json_values(actual), len(raw.encode("utf-8"))
-    limit = _json_values(projected)
-    logging.getLogger(__name__).info("owner=%s values=%d/%d bytes=%d/%d", "owner_clock" in actual, values, limit, size, budget)
-    assert values <= limit and size <= budget
-    assert actual.keys() == projected.keys()
-    assert actual["status"] == projected["status"] == "awaiting_acceptance"
-    assert actual["pending_decision"]["options"] == projected["pending_decision"]["options"]
-    assert actual["resource_meter"]["completed_leaves"] == 4
-    for path, node in actual["node_states"].items():
-        assert node.keys() == projected["node_states"][path].keys()
-        assert node["timeout_sources"] == projected["node_states"][path]["timeout_sources"]
-        assert node["dispatch_budget"] == projected["node_states"][path]["dispatch_budget"]
-    return values, limit
+    doc = json.loads(raw)
+    values = _json_values(doc)
+    logging.getLogger(__name__).info("%s %s values=%d bytes=%d", case, doc["status"], values, len(raw.encode()))
+    assert values < 10_000
+    refs = doc["acceptance_report"]["review_ledger"]["rounds"]
+    assert len(refs) == len(list((directory / "review-rounds").iterdir())) == 2
+    assert doc["initial_context"]["prior_review"] == refs[:1]
+    rounds = run["acceptance_report"]["review_ledger"]["rounds"]
+    assert loaded["status"] == run["status"] and loaded["initial_context"]["prior_review"] == rounds[:1]
+    assert loaded["acceptance_report"] == run["acceptance_report"]
+    for number, (ref, snapshot) in enumerate(zip(refs, rounds, strict=True), 1):
+        digest = canonical_sha256(snapshot)
+        assert ref == {"schema_version": 1, "storage": "review_round_blob", "round": number, "blob_sha256": digest,
+                       "blob_relpath": f"review-rounds/round-{number:04d}-{digest[:12]}.json"}
+        assert (directory / ref["blob_relpath"]).read_bytes() == canonical_json_bytes(snapshot)
+    assert engine.verified_review_history(state, loaded)[0] == rounds
+    if "owner_clock" in run and run["status"] == "completed":
+        assert _owner_receipts.confirm_acceptance(directory, loaded) == canonical_sha256(doc["owner_history"])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-@pytest.mark.parametrize("concurrency", [1, 4])
-def test_engineering_review_ledger_owner_settlement_budget(review_ledger_candidates, concurrency):
+@pytest.mark.parametrize("case", ["approve", "abort", "human", "measured-adoption", "dissent", "owner-1", "owner-4"])
+def test_engineering_review_ledger_large_followup(review_ledger_candidates, case, tmp_path, capsys):
     state, config, _, start = review_ledger_candidates
-    config["auto_accept"] = False
-    config["budget"].update(max_rounds=1, max_concurrency=concurrency, leaf_timeout_seconds=360)
-    first = start(1, None, "open")
-    opening = start(2, first["run_id"], "verified", advance=False, owner=True)
-    assert "owner_clock" in opening
-    actual, projected = _settle_projected_review(state, opening["run_id"])
-    if concurrency == 1:
-        assert actual == projected
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-@pytest.mark.parametrize(("evidence_bytes", "citations", "blockers", "error"), [
-    (270_000, 0, 0, "2097152 byte limit"),
-    (0, 128, 0, "100000 values"),
-    (240_000, 0, 0, None),
-    # Two copies of 800 findings plus states fit. Mandatory dispositions add 6,400 values.
-    (0, 25, 200, "100000 values"),
-    (0, 23, 200, None),
-])
-def test_engineering_review_ledger_followup_storage_budget(
-    review_ledger_candidates, tmp_path, capsys, evidence_bytes, citations, blockers, error,
-):
-    state, config, _, start = review_ledger_candidates
-    config["budget"]["max_prompt_bytes"] = 196_608
-    if blockers:
-        config["auto_accept"] = False
-        config["budget"]["max_rounds"] = 1
+    config["budget"].update(max_prompt_bytes=196_608, max_rounds=1)
     calls = tmp_path / "reviewers"
     reviewer = f"""import json, sys
 prompt = sys.stdin.read()
@@ -3178,83 +3153,99 @@ response = dict(findings=[], evidence=[], limitations=[])
 decision = 'approve'
 if '"re_review":' in prompt:
     brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
-    assert len(brief['required_dispositions']) == {blockers}
+    assert len(brief['required_dispositions']) == 200
     response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'])
                                 for fid in brief['required_dispositions']]
+    if {case == 'dissent'} and axis == 'correctness':
+        decision = 'request-changes'
+        response['dispositions'][0]['state'] = 'open'
 else:
-    row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
-    if {blockers}:
-        decision = 'request-changes'
-        offset = ['architecture', 'correctness', 'code-quality', 'test-quality'].index(axis) * {blockers}
-        def refs(i):
-            return ['a'] * ({citations} + (offset+i <= extra) + (offset+i+800 <= extra))
-        response['findings'] = [dict(row, severity='P1', trigger='Negative size', line=i, evidence_refs=refs(i))
-                                for i in range(1, {blockers} + 1)]
-    elif {evidence_bytes}:
-        decision = 'request-changes'
-        response.update(findings=[dict(row, severity='P1', trigger='Negative size')], evidence=['x' * {evidence_bytes}])
-    else:
-        response['findings'] = [dict(row, severity='P2', line=i, evidence_refs=['a'] * {citations}) for i in range(1, 85)]
+    decision = 'request-changes'
+    response['findings'] = [dict(axis=axis, file='src/train.py', line=i, summary='Check size', fix='Check sign',
+                                 severity='P1', trigger='Negative size', evidence_refs=['a'] * 25)
+                            for i in range(1, 201)]
 result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
 print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
 """
-    first = start(1, None, "open", reviewer_cli="extra = 0\n" + reviewer)
-    run_id = first["run_id"]
+    first = start(1, None, "open", reviewer_cli=reviewer)
     history = first["acceptance_report"]["review_ledger"]
+    assert len(history["states"]) == 800 and set(history["states"].values()) == {"open"}
+    config["auto_accept"] = case in ("dissent", "measured-adoption")
+    if case == "human":
+        config["default_gate"] = "human"
+    if case == "measured-adoption":
+        config["inputs"]["extra"] = {"review_stage": case}
+    owner = case.startswith("owner-")
+    if owner:
+        config["budget"].update(max_concurrency=int(case[-1]), leaf_timeout_seconds=360)
+    run = start(2, first["run_id"], "verified", reviewer_cli=reviewer, owner=owner)
+    run_id = run["run_id"]
+    assert ("owner_clock" in run) == owner
+    if case == "human":
+        for _ in range(4):
+            assert run["status"] == "awaiting_decision" and run["pending_decision"]["phase"] == "before"
+            run = engine.decide_run(state, run_id, "approve")
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert len(run["decision_history"]) == (4 if case == "human" else 0)
+    assert run["resource_meter"]["completed_leaves"] == 4
+    axes = calls.read_text().splitlines()
+    assert len(set(axes[:4])) == 4 and sorted(axes[4:]) == sorted(axes[:4])
+    settled = run["acceptance_report"]["review_ledger"]
+    assert settled["rounds"][:-1] == history["rounds"]
+    assert settled["states"].keys() == history["states"].keys()
+    assert list(settled["states"].values()).count("verified") == (799 if case == "dissent" else 800)
+    if case == "dissent":
+        assert run["loop_stop_reason"] == "max_rounds" and "open" in settled["states"].values()
+    if case == "measured-adoption":
+        assert run["acceptance_report"]["measured_adoption_eligible"] is False
+        assert "approve" not in run["pending_decision"]["options"]
+    _check_review_storage(state, run, case)
+    action = "abort" if case in ("abort", "measured-adoption") else "approve"
+    options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]) if owner else None
+    terminal = engine.decide_run(state, run_id, action, options)
+    assert terminal["status"] == ("aborted" if action == "abort" else "completed")
+    _check_review_storage(state, terminal, case)
+    capsys.readouterr()
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == terminal["status"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.parametrize("evidence_bytes", [270_000, 240_000, 0], ids=["large", "control", "many-citations"])
+def test_engineering_review_ledger_large_cleared_history(review_ledger_candidates, evidence_bytes):
+    state, config, _, start = review_ledger_candidates
+    config["budget"]["max_prompt_bytes"] = 196_608
+    reviewer = f"""import json, sys
+prompt = sys.stdin.read()
+axis = prompt.split('Target Leaf: root/')[1].split()[0]
+response = dict(findings=[], evidence=[], limitations=[])
+decision = 'approve'
+if '"re_review":' in prompt:
+    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+    assert not brief['required_dispositions']
+else:
+    row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
+    if {evidence_bytes}:
+        decision = 'request-changes'
+        response.update(findings=[dict(row, severity='P1', trigger='Negative size')], evidence=['x' * {evidence_bytes}])
+    else:
+        response['findings'] = [dict(row, severity='P2', line=i, evidence_refs=['a'] * 128) for i in range(1, 85)]
+result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
+"""
+    first = start(1, None, "open", reviewer_cli=reviewer)
+    history = first["acceptance_report"]["review_ledger"]
+    assert len(history["states"]) == (4 if evidence_bytes else 336)
     if evidence_bytes:
         items = [{"finding_id": key, "disposition": "dismissed", "reason": "Guarded", "evidence_ref": "caller.py:1"}
                  for key in history["states"]]
-        assert len(items) == 4
-        engine.decide_run(state, run_id, "approve", engine.DecisionOptions(finding_adjudications=items))
-    elif blockers:
-        assert len(history["states"]) == 4 * blockers and set(history["states"].values()) == {"open"}
-    else:
-        assert len(history["states"]) == 4 * 84
-    initial_calls = calls.read_text().splitlines()
-    assert len(set(initial_calls)) == 4
-    if error:
-        with pytest.raises(ValueError, match=f"Projected settled Autopilot run state exceeds .*{error}"):
-            start(2, run_id, "verified", reviewer_cli=reviewer)
-        assert calls.read_text().splitlines() == initial_calls
-        assert [run["run_id"] for run in engine.list_runs(state)] == [run_id]
-        return
-    second = start(2, run_id, "verified", reviewer_cli=reviewer, advance=not blockers)
-    if blockers:
-        baseline, projected = _settle_projected_review(state, second["run_id"])
-        assert baseline == projected
-    reopened = engine.inspect_run(State(state.root), second["run_id"])
-    assert reopened["status"] == ("awaiting_acceptance" if blockers else "completed")
-    settled = reopened["acceptance_report"]["review_ledger"]
+        engine.decide_run(state, first["run_id"], "approve", engine.DecisionOptions(finding_adjudications=items))
+    second = start(2, first["run_id"], "verified", reviewer_cli=reviewer)
+    assert second["status"] == "completed", second.get("stop_reason")
+    settled = second["acceptance_report"]["review_ledger"]
     assert settled["rounds"][:-1] == history["rounds"]
-    assert settled["states"] == dict.fromkeys(history["states"], "verified" if blockers else "dismissed")
-    assert len(calls.read_text().splitlines()) == 8
-    if not blockers:
-        return
-
-    # Each extra citation survives in two independent copies of the prior history.
-    extra = (100_000 - baseline) // 2
-    assert 0 < extra < 1600
-    for index, count in ((3, extra), (5, extra + 1)):
-        prior = start(index, None, "open", reviewer_cli=f"extra = {count}\n" + reviewer)
-        previous = prior["acceptance_report"]["review_ledger"]["rounds"]
-        assert _json_values(previous) == _json_values(history["rounds"]) + count
-        before = calls.read_text().splitlines()
-        if count == extra:
-            control = start(index + 1, prior["run_id"], "verified", reviewer_cli=reviewer, advance=False)
-            actual, projected = _settle_projected_review(state, control["run_id"])
-            assert actual == projected == baseline + 2 * count and actual in (99_999, 100_000)
-            assert sorted(calls.read_text().splitlines()[len(before):]) == sorted(initial_calls)
-            capsys.readouterr()
-            assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", control["run_id"]]) == 0
-            assert "awaiting_acceptance" in capsys.readouterr().out
-        else:
-            assert baseline + 2 * count in (100_001, 100_002)
-            with pytest.raises(ValueError, match="Projected settled Autopilot run state exceeds .*100000 values"):
-                start(index + 1, prior["run_id"], "verified", reviewer_cli=reviewer)
-            assert calls.read_text().splitlines() == before
-            with state.connect() as db:
-                assert db.execute("SELECT count(*) FROM autopilot_runs").fetchone()[0] == index
-            logging.getLogger(__name__).info("rejected values=%d launches=0 inserts=0", baseline + 2 * count)
+    assert settled["states"] == dict.fromkeys(history["states"], "dismissed" if evidence_bytes else "open")
+    _check_review_storage(state, second, str(evidence_bytes))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
@@ -3264,7 +3255,8 @@ def test_non_owner_review_rejects_shadow_dependencies(review_ledger_candidates):
     accepted = engine.decide_run(state, run_id, "approve")
     assert "owner_clock" not in accepted and accepted["leaves"][0]["depends_on"] == []
     assert engine.verified_review_history(state, accepted)[0]
-    changed = mutate_run(state, run_id, lambda doc: doc["leaves"][0].update(leaf_depends_on=[]))
+    mutate_run(state, run_id, lambda doc: doc["leaves"][0].update(leaf_depends_on=[]))
+    _, changed = _store.load_run_state(state, run_id)
     with pytest.raises(ValueError, match="dependencies differ from its frozen graph"):
         engine.verified_review_history(state, changed)
     with pytest.raises(ValueError, match="dependencies differ from its frozen graph"):
@@ -3455,11 +3447,10 @@ def test_engineering_review_ledger_rejects_unreadable_projection_before_commit(r
     directory, run = _store.load_run_state(state, second["run_id"])
     original = persistence.document(directory)
     events = persistence.events(directory)
-    for rounds in (run["initial_context"]["prior_review"], run["acceptance_report"]["review_ledger"]["rounds"]):
-        review, = (row for row in rounds[0]["reviews"] if row["findings"])
-        review["evidence"] = ["a:1"] * 50_001
+    review, = (row for row in run["initial_context"]["prior_review"][0]["reviews"] if row["findings"])
+    review["evidence"] = ["a:1"] * 100_001
     assert len(canonical_json_bytes(run)) < engine.MAX_RUN_STATE_BYTES
-    with _store.state_lock(directory), pytest.raises(ValueError, match="Autopilot run state exceeds 64 levels / 100000 values"):
+    with _store.state_lock(directory), pytest.raises(ValueError, match="Autopilot review round blob exceeds 64 levels / 100000 values"):
         _store.save_run_state(directory, run, changes=[("run_completed", {})])
     assert persistence.document(directory) == original and persistence.events(directory) == events
     assert engine.inspect_run(State(state.root), directory.name)["acceptance_report"] == second["acceptance_report"]
@@ -3488,7 +3479,8 @@ def test_engineering_review_ledger_rejects_first_round_prior_adjudications(revie
     with pytest.raises(ValueError, match="Unknown review finding_id"):
         ledger.append([earlier], candidate, current["reviews"], adjudications=forged)
 
-    edited = mutate_run(state, first["run_id"], mirror)
+    mutate_run(state, first["run_id"], mirror)
+    _, edited = _store.load_run_state(state, first["run_id"])
     assert not ledger.settled(edited["initial_context"], edited["acceptance_report"])
     with pytest.raises(ValueError, match="review history differs from the original admission"):
         start(2, first["run_id"], "verified", advance=False)
@@ -3509,7 +3501,9 @@ def test_engineering_review_ledger_rejects_changed_findings(review_ledger_candid
             assert type(left["line"]) is int and left["line"] == 1
             left["line"] = change
 
-    mutate_run(state, run["run_id"], change_finding)
+    change_finding(run)
+    directory = _store.run_dir(state, run["run_id"])
+    _store.save_run_state(directory, run)
     capsys.readouterr()
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--format", "human"]) == 0
     summary = capsys.readouterr().out
@@ -3607,6 +3601,8 @@ def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates
         engine.advance_run(state, run_id)
     assert persistence.events(directory) == before
 
+    references = persistence.document(directory)["initial_context"]["prior_review"]
+
     def strip_history(doc):
         doc["initial_context"].pop("prior_adjudications")
         doc["initial_context"].pop("prior_review")
@@ -3614,7 +3610,7 @@ def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates
     mutate_run(state, run_id, strip_history)
     with pytest.raises(ValueError, match=mismatch):
         engine.advance_run(state, run_id)
-    mutate_run(state, run_id, lambda doc: doc["initial_context"].update(prior_review=second["initial_context"]["prior_review"]))
+    mutate_run(state, run_id, lambda doc: doc["initial_context"].update(prior_review=references))
     pending = engine.advance_run(state, run_id)
     assert pending["status"] == "awaiting_acceptance"
     mutate_run(state, run_id, inject)
@@ -3681,9 +3677,10 @@ def test_decision_replay_preserves_review_journal_after_interruption(review_ledg
     snapshot = replayed["admission"]["coverage"]["root_digest"]
     assert observer_input.read(reopened, replayed["project"], run_id, snapshot)["run"] == run_id
     if mutation == "reversed-order":
-        changed = mutate_run(reopened, run_id, lambda doc: doc["decision_history"].reverse())
+        mutate_run(reopened, run_id, lambda doc: doc["decision_history"].reverse())
     else:
-        changed = mutate_run(reopened, run_id, lambda doc: doc["decision_history"][0].update(planned_events=[None]))
+        mutate_run(reopened, run_id, lambda doc: doc["decision_history"][0].update(planned_events=[None]))
+    _, changed = _store.load_run_state(reopened, run_id)
     assert persistence.events(directory) == before
     with pytest.raises(ValueError, match=error):
         engine.verified_review_history(reopened, changed)
