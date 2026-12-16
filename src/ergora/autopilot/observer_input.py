@@ -772,7 +772,11 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     failed_attempts: dict[str, dict] = {}
     costs: dict[str, int | None] = {}
     metered = True
-    for (_, path), steps in _collect_retry_history(events).items():
+    history = _collect_retry_history(events)
+    for path, node in run["node_states"].items():
+        if _incident_projection.pre_dispatch_timeout(node) and (run["round"], path) not in history:
+            raise ValueError("Missing pre-dispatch timeout event")
+    for (_, path), steps in history.items():
         ctx = _Attempt(state, directory, run, paths[path], failed_attempts)
         metered = _verify_retry_steps(ctx, steps, costs) and metered
     return costs, metered, failed_attempts
@@ -781,9 +785,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
 def _verify_retry_steps(ctx, steps, costs):
     metered = True
     reopen_events = frozenset({"failed_leaves_retried", "budget_extended", "transport_retry"}) | _provenance.QUOTA_REOPEN_EVENTS
-    if [name for name, _ in steps[-2:]] not in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
-        raise ValueError("Missing terminal dispatch after retry")
-    prefix_end = len(steps) - 2
+    prefix_end = _incident_projection.retry_prefix_end(ctx.run, ctx.leaf["path"], steps)
     offset = 0
     while offset < prefix_end:
         name = steps[offset][0]
@@ -855,7 +857,7 @@ def _unique_attempts(directory, run, leaves):
         for leaf in leaves:
             node = view["node_states"][leaf["path"]]
             attempt = node["last_run_id"]
-            if not attempt and node["status"] == "pending":
+            if (not attempt and node["status"] == "pending") or (history is run and _incident_projection.pre_dispatch_timeout(node)):
                 continue
             identity = (leaf["path"], node["last_input_digest"], node["status"], node["output_sha256"],
                         canonical_sha256(node.get("workspace_receipt")), canonical_sha256(node.get("workspace_artifact")))

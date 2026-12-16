@@ -401,6 +401,25 @@ def verify_failure_reservations(directory, run, events):
         raise ValueError("Failed run has dispatches outside its original owner reservations")
 
 
+def pre_dispatch_timeout(node):
+    return (node["status"] == "failed" and node["last_run_id"] is None
+            and node["attempts"] == 0 and node["timeout_reason"] == "wall_timeout")
+
+
+def retry_prefix_end(run, path, steps):
+    """Exclude the terminal dispatch pair or a corroborated refusal before reservation."""
+    tail = [name for name, _ in steps[-2:]]
+    if tail in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
+        return len(steps) - 2
+    node = run["node_states"][path]
+    if tail == ["leaf_failed"] and pre_dispatch_timeout(node):
+        end = steps[0][1]
+        if (end.get("agent_run_id") is None and end["node"] == path and end["round"] == run["round"]
+                and end["status"] == "budget_exhausted" and end["timeout_reason"] == node["timeout_reason"]
+                and end["error"] == node["summary"]):
+            return 0
+    raise ValueError("Missing terminal dispatch after retry")
+
 
 def failure_events(events, run):
     if (not events or events[0]["event"] != "run_started"

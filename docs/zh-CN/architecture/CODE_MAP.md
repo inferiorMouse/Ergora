@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`296` 个文件（`103,616` 行）
+- **追踪 Python 模块**：`296` 个文件（`103,640` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（75 个文件，33,043 行）
+## `autopilot`（75 个文件，33,064 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（316 行）
@@ -163,8 +163,8 @@
 - **`src/ergora/autopilot/_handoff_files.py`**（227 行）
 - **`src/ergora/autopilot/_handoff_payloads.py`**（234 行）
 - **`src/ergora/autopilot/_handoff_receipts.py`**（300 行）
-- **`src/ergora/autopilot/_incident_projection.py`**（420 行）
-  - 公开符号：`class IncidentProjection` (L32), `verify_cancelled()` (L114), `failure_observation()` (L127), `project_indexed_skills()` (L190), `read()` (L301), `extract_workspace_diagnostic_signals()` (L348)，…（另 3 项）
+- **`src/ergora/autopilot/_incident_projection.py`**（439 行）
+  - 公开符号：`class IncidentProjection` (L32), `verify_cancelled()` (L114), `failure_observation()` (L127), `project_indexed_skills()` (L190), `read()` (L301), `extract_workspace_diagnostic_signals()` (L348)，…（另 5 项）
 - **`src/ergora/autopilot/_invocation.py`**（522 行）
   - 公开符号：`execute_dispatch_unlocked()` (L474)
 - **`src/ergora/autopilot/_outcomes.py`**（373 行）
@@ -226,8 +226,8 @@
 - **`src/ergora/autopilot/gpu_job_owner.py`**（61 行）
 - **`src/ergora/autopilot/handoff.py`**（500 行）
   - 公开符号：`class EvidenceSubmission` (L38), `export_execution_handoff()` (L83), `inspect_handoff()` (L240), `list_handoffs()` (L264), `attach_execution_evidence()` (L301), `verify_evidence_packet()` (L392)，…（另 1 项）
-- **`src/ergora/autopilot/observer_input.py`**（914 行）
-  - 公开符号：`read()` (L228), `read_incident_projection()` (L237), `lesson_evidence()` (L871)
+- **`src/ergora/autopilot/observer_input.py`**（916 行）
+  - 公开符号：`read()` (L228), `read_incident_projection()` (L237), `lesson_evidence()` (L873)
 - **`src/ergora/autopilot/profiles.py`**（1219 行）
   - 公开符号：`ensure_safe_dir()` (L175), `validate_profile_name()` (L192), `validate_checkpoint_target()` (L201), `looks_like_credential_key()` (L212), `declared_budget()` (L311), `timeout_ceiling()` (L322)，…（另 22 项）
 - **`src/ergora/autopilot/slice_metrics.py`**（197 行）
@@ -405,7 +405,7 @@
 - **`src/ergora/graph/wake_evidence.py`**（371 行）
   - 公开符号：`validate_recipient()` (L35), `require_recipient_binding()` (L44), `wake_intent()` (L55), `require_assignment_bindings()` (L61), `require_training_assignment_wait()` (L70), `assignment_intent()` (L84)，…（另 17 项）
 
-## `improvement`（17 个文件，7,527 行）
+## `improvement`（17 个文件，7,530 行）
 
 - **`src/ergora/improvement/__init__.py`**（0 行）
 - **`src/ergora/improvement/case_markdown.py`**（45 行）
@@ -432,8 +432,8 @@
   - 公开符号：`read_file()` (L21), `class FrozenReplay` (L133), `freeze()` (L141), `authenticate()` (L162), `restore_permissions()` (L215), `require_confinement()` (L228)，…（另 2 项）
 - **`src/ergora/improvement/rsi_custody.py`**（655 行）
   - 公开符号：`dismiss_advisory()` (L40), `is_advisory_dismissed()` (L53), `optimization_id()` (L62), `hypothesis_key()` (L74), `reserve_triage()` (L160), `reconcile_optimization()` (L270)，…（另 10 项）
-- **`src/ergora/improvement/rsi_feedback.py`**（226 行）
-  - 公开符号：`inventory()` (L27), `check_fences()` (L122), `record()` (L130), `verified()` (L205), `incidents()` (L221)
+- **`src/ergora/improvement/rsi_feedback.py`**（229 行）
+  - 公开符号：`inventory()` (L27), `check_fences()` (L124), `record()` (L132), `verified()` (L208), `incidents()` (L224)
 - **`src/ergora/improvement/rsi_policy.py`**（660 行）
   - 公开符号：`class RsiCadencePolicy` (L36), `check_milestone_rsi_admission()` (L62), `validate_disjoint_public_suite()` (L106), `class ObserverBudget` (L111), `observe()` (L332), `measure_template_trial()` (L443)，…（另 1 项）
 - **`src/ergora/improvement/shared_cases.py`**（390 行）

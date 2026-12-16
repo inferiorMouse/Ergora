@@ -114,7 +114,7 @@ def _propose(state, packet, kind, digest, ratio, *, node=_LEAF):
     return experience.triage_packet(state, packet=packet, policy={"budget_ratio": ratio, "decision": decision})
 
 
-def _adopt(state, capsys, packet, pair, options, *, node=_LEAF):
+def _verify_bundle(state, capsys, packet, pair, options, *, node=_LEAF):
     kind, deps, ratio = options
     before, after = pair
     old = assets.digest_tree(before)[0]
@@ -142,10 +142,41 @@ sys.exit(int((path / 'SKILL.md').exists() and 'Check all callers.' not in (path 
     if kind == "workflow":
         agent, = snapshot["dependencies"]
         assert "empty" in agent["directories"] and agent["files"]["helper"]["executable_bits"] == 0o111
-    doc = _exp(state, capsys, "adopt", *binding, receipt["revision"], "--verification", signed,
-               "--selected-digest", receipt["selected_digest"], "--approve")
+    adopt = ["adopt", *binding, receipt["revision"], "--verification", signed,
+             "--selected-digest", receipt["selected_digest"], "--approve"]
+    return receipt, snapshot, adopt
+
+
+def _adopt(state, capsys, packet, pair, options, *, node=_LEAF):
+    _, _, adopt = _verify_bundle(state, capsys, packet, pair, options, node=node)
+    doc = _exp(state, capsys, *adopt)
     assert doc["status"] == "adopted" and not doc["activation_performed"] and not doc["activation"]["installed"]
     return doc
+
+
+@requires_landlock
+def test_receipt_and_adoption_recheck_stored_workflow_dependency(lab, capsys):
+    state, _, _ = lab
+    pairs = _bundles(lab)
+    seeds = [_run(state, "Invalid reply")["run_id"] for _ in range(2)]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=seeds, milestone="repair")
+    options = ("workflow", ["--dep", pairs["agent"][1]], 0.01)
+    receipt, snapshot, adopt = _verify_bundle(state, capsys, packet, pairs["workflow"], options)
+    recover = ["receipt", "--id", receipt["optimization_id"], "--expected-revision", receipt["revision"]]
+    original = _exp(state, capsys, "decisions")
+    agent, = snapshot["dependencies"]
+    digest = agent["files"]["helper"]["sha256"]
+    raw = blobs.get_blob(state, digest)
+    with state.transaction() as db:
+        db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (digest,))
+    for command in (recover, adopt):
+        assert "Artifact digest mismatch" in _exp(state, capsys, *command, code=2)
+        assert _exp(state, capsys, "decisions") == original
+    with state.transaction() as db:
+        db.execute("UPDATE artifact_blobs SET inline_blob=? WHERE sha256=?", (raw, digest))
+    assert _exp(state, capsys, *recover) == receipt
+    adopted = _exp(state, capsys, *adopt)
+    assert adopted["status"] == "adopted" and adopted["selected_digest"] == receipt["selected_digest"]
 
 
 @requires_landlock
@@ -431,8 +462,21 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
         verify(state, packet, group["cluster_key"], read_projection=reader)
     with state.transaction() as db:
         db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (file["evidence"]["blob"],))
+    regression.write_text("failure 证据")
+    assert "Artifact digest mismatch" in record(targets[1], "file", regression, summary="Different prose", code=2)
     with pytest.raises(ValueError, match="digest"):
         experience.cluster_failures(state)
+
+
+def test_feedback_requires_full_sha256_commit(request, monkeypatch, capsys):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
+    state, _, folder = request.getfixturevalue("lab")
+    commit = git_support.commit_files(folder / "repo", "reproduce", {"case.py": "assert False\n"})
+    assert len(commit) == 64
+    args = ["feedback", _run(state)["run_id"], "--project", "demo", "--leaf", _LEAF, "--kind", "false_approval",
+            "--defect-class", "missing_check", "--summary", "Incorrectly approved", "--evidence-commit"]
+    assert "full Git commit ID" in _exp(state, capsys, *args, commit[:40], code=2)
+    assert _exp(state, capsys, *args, commit)["evidence"]["commit"] == commit
 
 
 def _host_check():
@@ -589,24 +633,37 @@ task = sys.stdin.read()
 marker = pathlib.Path(__file__).with_suffix(".ready")
 print(json.dumps({{'type':'thread.started','thread_id':'quota'}}), flush=True)
 if "Target Leaf: root/audit" in task:
-    for _ in range(500):
-        if marker.exists():
-            break
-        time.sleep(.01)
+    deadline = time.monotonic() + 30
+    while not marker.exists():
+        if time.monotonic() >= deadline:
+            sys.exit("Timed out waiting for sibling readiness at " + str(marker))
+        time.sleep(.05)
     print(json.dumps({{'type':'turn.failed','usage':{{'input_tokens':300,'output_tokens':40}},
                       'error':{{'message':"You've hit your usage limit. Try again later."}}}}))
     sys.exit(1)
-marker.touch()
-time.sleep(10)
+protocol = pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).parent
+ready = marker.with_suffix(".tmp")
+ready.write_text(protocol.stem)
+ready.rename(marker)
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    time.sleep(.1)
+sys.exit("Sibling cancellation watchdog expired")
 """)
     run = _run(state, workflow="parallel", budget={"max_concurrency": 2})
+    marker = folder / "codex.ready"
+    assert marker.is_file(), run["stop_reason"]
+    sibling = run["node_states"]["root/sibling"]
+    assert sibling["last_run_id"] and marker.read_text() == sibling["last_run_id"]
     assert run["status"] == "awaiting_decision", run["stop_reason"]
     assert run["pending_decision"]["kind"] == "provider_quota_exhausted"
-    assert run["node_states"]["root/sibling"]["status"] == "cancelled"
+    assert sibling["status"] == "cancelled"
     rid = run["run_id"]
     for status in ("awaiting_decision", "aborted"):
         projection = observer_input.read_incident_projection(state, rid)
         assert projection["status"] == status and projection["completeness"] == "verified"
+        attempt, = [a for a in projection["attempts"] if a["node"] == "root/sibling"]
+        assert attempt["attempt"] == sibling["last_run_id"] and attempt["status"] == "cancelled"
         assert projection["dispatched_leaves"] == [_LEAF, "root/sibling"]
         group = experience.cluster_failures(state)["clusters"][0]
         assert _metrics(state, [rid], reviewer["digest"], group)["eligible_exposures"] == 1
@@ -616,7 +673,8 @@ time.sleep(10)
 
 
 @requires_landlock
-def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, capsys):
+@pytest.mark.parametrize("trigger", ["leaf_completed", "leaf_dispatched"])
+def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, capsys, trigger):
     state, _, _ = lab
     pair = _bundles(lab)["agent"]
     seeds = [_run(state, "Invalid reply")["run_id"] for _ in range(2)]
@@ -627,20 +685,28 @@ def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, 
     workflow = wf.definition("review", [wf.leaf("audit", reviewer), second])
     wf.imported(lab, {**workflow, "version": "2.0.0"})
     tick = 1000.0
+    reserved = trigger == "leaf_dispatched"
+    trigger_node = "root/second" if reserved else _LEAF
 
     def exhaust(event):
         nonlocal tick
-        if event["event"] == "leaf_dispatched" and event["details"]["node"] == "root/second":
-            tick += 61
+        if event["event"] == trigger and event["details"]["node"] == trigger_node:
+            tick += 61 if reserved else 59.5
 
     config = {"project": "demo", "workflow": "review", "workflow_version": "2.0.0", "goal": "Review", "mode": "text-only",
               "budget": {"wall_seconds": 60}, "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(clock=lambda: tick, on_event=exhaust))
     rid = run["run_id"]
-    assert run["status"] == "awaiting_decision" and "exhausted before leaf launch" in run["stop_reason"]
+    assert run["status"] == "awaiting_decision" and run["pending_decision"]["kind"] == "budget_exhausted"
+    failed = run["node_states"]["root/second"]
+    assert failed["status"] == "failed" and failed["timeout_reason"] == "wall_timeout"
+    assert failed["attempts"] == int(reserved) and (failed["last_run_id"] is not None) == reserved
+    if reserved:
+        assert "exhausted before leaf launch" in run["stop_reason"]
     for status in ("awaiting_decision", "aborted"):
         projection = observer_input.read_incident_projection(state, rid)
         assert projection["status"] == status and projection["completeness"] == "verified"
+        assert len(projection["attempts"]) == 1 + int(reserved)
         assert projection["dispatched_leaves"] == [_LEAF]
         assert not incident_clusters.witnessed(projection, "agent", reviewer["digest"], "root/second")
         metrics = _exp(state, capsys, "assess", "--id", adopted["id"])
@@ -648,3 +714,8 @@ def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, 
         if status == "awaiting_decision":
             options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
             engine.decide_run(state, rid, "abort", options)
+    if not reserved:
+        with state.transaction() as db:
+            db.execute("""UPDATE autopilot_events SET document=json_set(document,'$.details.timeout_reason','leaf_timeout')
+                          WHERE run_id=? AND event='leaf_failed'""", (rid,))
+        assert observer_input.read_incident_projection(state, rid)["completeness"] == "incomplete"

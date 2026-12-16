@@ -81,9 +81,11 @@ def _guard(projection, kind, leaf):
 
 
 def _commit(state, project, commit):
-    if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
-        raise ValueError("Expected a full Git commit ID")
     git = GitMaterials(Path(state.project(project)["repo"]))
+    object_format = git.read("rev-parse", "--show-object-format").strip()
+    length = {b"sha1": 40, b"sha256": 64}.get(object_format)
+    if not isinstance(commit, str) or len(commit) != length or not re.fullmatch(r"[0-9a-f]+", commit):
+        raise ValueError("Expected a full Git commit ID")
     if git.read("cat-file", "-t", commit).strip() != b"commit":
         raise ValueError("Evidence object must be a commit")
     return git.read("cat-file", "commit", commit)
@@ -146,6 +148,7 @@ def record(state, *, read_projection, **options):
             if _identity(current) == _identity(body):
                 if any(current[k] != v for k, v in body.items()):
                     raise ValueError("Conflicting feedback for the same observation")
+                blobs.verify_blob(state, current["evidence"]["blob"])
                 return current
         if len(rows) >= MAX_ROWS:
             raise ValueError("Feedback inventory at inspection limit")
