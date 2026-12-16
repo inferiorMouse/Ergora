@@ -5,8 +5,10 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from ergora.agents.backend_adapters.base import AgentBackend
+from ergora.agents.backend_adapters.base import AgentBackend, provider_events
+from ergora.identity import sha256_bytes
 from ergora.runtime import processes
+from ergora.storage.assets import read_regular_bytes
 
 
 def read_events(output: Path):
@@ -14,6 +16,20 @@ def read_events(output: Path):
         for line in stream:
             if line.strip():
                 yield json.loads(line)
+
+
+def transcript_events(output: Path, limit: int, *, interrupted: bool, expected_sha256: str | None) -> list[dict]:
+    """Verify original bytes before discarding a partial final write from an interrupted process."""
+    raw = read_regular_bytes(output / "stdout.txt", max_bytes=limit, reject_symlink_ancestors=True)
+    if expected_sha256 is not None and sha256_bytes(raw) != expected_sha256:
+        raise ValueError("Native transcript differs from the original attempt")
+    if interrupted and raw and not raw.endswith(b"\n"):
+        prefix, _, last = raw.rpartition(b"\n")
+        try:
+            json.loads(last.decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raw = prefix
+    return list(provider_events(raw))
 
 
 def headless_turn(events: Iterable[object], event_key: str, opening_name: str, terminal_name: str, *, interrupted: bool = False) -> tuple[dict, dict]:

@@ -15,7 +15,6 @@ from ergora.autopilot import (
     _agent_receipts,
     _completion,
     _dispatch,
-    _events,
     _external_wait,
     _grants,
     _incident_projection,
@@ -38,7 +37,7 @@ from ergora.evidence import agent_sources, mcp_cleanup
 from ergora.graph import kernel
 from ergora.improvement import lessons, memory
 from ergora.storage import assets
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
+from ergora.storage.assets import canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
 
@@ -46,62 +45,8 @@ _MAX_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
-def _is_valid_plan_entry(item: object) -> bool:
-    if not isinstance(item, dict):
-        return False
-    name = item.get("event")
-    return isinstance(name, str) and bool(name.strip()) and (name == "decision_recorded" or isinstance(item.get("details"), dict))
-
-
-def _validate_decision_plan(decision: dict[str, Any]) -> None:
-    plan_list = decision.get("planned_events")
-    if not isinstance(plan_list, list) or not plan_list or any(not _is_valid_plan_entry(item) for item in plan_list):
-        raise ValueError("Committed decision is missing required planned_events")
-    names = [item["event"] for item in plan_list]
-    if "decision_recorded" not in names:
-        raise ValueError("Committed decision planned_events lacks decision_recorded")
-    if decision.get("action") == "retry" and decision.get("effective_binding") is not None:
-        if _provenance.FALLBACK_APPROVED_EVENT not in names:
-            raise ValueError("Fallback decision planned_events lacks provider_fallback_approved")
-    elif decision.get("action") == "retry" and _provenance.QUOTA_RETRY_EVENT not in names:
-        raise ValueError("Quota retry decision planned_events lacks quota_retry_approved")
-
-
-def _observed_decision_events(events: list[dict[str, Any]]) -> list[tuple[Any, int, Any, dict[str, Any]]]:
-    observed: list[tuple[Any, int, Any, dict[str, Any]]] = []
-    for event in events:
-        if "decision_id" not in event:
-            continue
-        slot = event.get("event_slot")
-        if type(slot) is not int:
-            raise ValueError("Raw checkpoint event has invalid non-integer event_slot")
-        observed.append((event["decision_id"], slot, event["event"], event["details"]))
-    return observed
-
-
-def _raw_events(directory: Path, run: dict) -> list[dict]:
-    events = []
-    size = 0
-    for seq, event in enumerate(_events._iter_events(directory), 1):
-        if (type(event.get("seq")) is not int or event["seq"] != seq or event.get("run_id") != run["run_id"]
-                or not isinstance(event.get("details"), dict) or "_truncated" in event["details"]
-                or not event.get("timestamp")):
-            raise ValueError(f"Incomplete, truncated or foreign raw event at sequence {seq}")
-        size += len(canonical_json_bytes(event))
-        if size > _MAX_BYTES:
-            raise ValueError("Complete raw event stream exceeds observer capacity")
-        events.append(event)
-    planned = []
-    for decision in run["decision_history"]:
-        _validate_decision_plan(decision)
-        planned.extend(_provenance.decision_events(decision))
-    if canonical_json_bytes(_observed_decision_events(events)) != canonical_json_bytes(planned):
-        raise ValueError("Raw checkpoint events differ from committed decisions")
-    return events
-
-
 def _events_for(directory: Path, run: dict) -> list[dict]:
-    events = _raw_events(directory, run)
+    events = _incident_projection.raw_events(directory, run)
     terminal = [e for e in events if e["event"] == "run_completed"]
     if (not events or events[0]["event"] != "run_started"
             or events[0]["details"].get("manifest_digest") != run["manifest_digest"]
@@ -231,12 +176,7 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
 
 
 def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
-    return _incident_projection.read(state, run_id, project, _completed, _failed_incident)
-
-
-def _failed_incident(state, directory, run, receipts):
-    receipts.update(_incident_projection.interrupted_reads(state, run, _raw_events(directory, run)))
-    return _failed_lesson(state, directory, run)
+    return _incident_projection.read(state, run_id, project, _completed, _failed_lesson)
 
 
 def _completed(state, directory, run, project, snapshot, *, verified_excerpts=False):
@@ -794,7 +734,7 @@ def _verify_failure_reservations(directory, run, events):
 
 def _failed_lesson(state, directory, run):
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
-    raw = _raw_events(directory, run)
+    raw = _incident_projection.raw_events(directory, run)
     events = _failure_events(raw, run)
     _verify_failure_reservations(directory, run, events)
     _grants.external_context(directory, run["initial_context"], verify=True)
@@ -837,7 +777,7 @@ def _failed_lesson(state, directory, run):
             tokens = None if count is None or tokens is None else tokens + count
             if signal and view["round"] == run["round"]:
                 signals.append(signal)
-    if events or not signals or _raw_events(directory, run) != raw:
+    if events or not signals or _incident_projection.raw_events(directory, run) != raw:
         raise ValueError("Incomplete original terminal evidence")
     return tokens, signals
 

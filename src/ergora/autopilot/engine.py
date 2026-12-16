@@ -74,7 +74,7 @@ from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import recovery as ws_recovery
 from ergora.autopilot.workspace import rollback as ws_rollback
 from ergora.definitions import graph_contracts
-from ergora.development.review import findings, ledger, preflight
+from ergora.development.review import findings, hotspot_tool, ledger, packets, preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import execution_capability_matrix
 from ergora.graph.kernel import RoundPlan, root_input_port
@@ -1057,6 +1057,13 @@ def _publish_read_grants(run_dir, admitted, config, project):
         fsync_directory(artifacts)
         artifacts.rename(run_dir / "artifacts")
         fsync_directory(run_dir)
+    for binding in admitted["admission"].get("tool_bindings", {}).values():
+        if binding["capability"] == hotspot_tool.WORKFLOW_NODE["capability"]:
+            request = binding["request"]
+            target = run_dir / "artifacts" / "review-packet"
+            packets.read(Path(request["directory"]), sha256=request["packet_sha256"], snapshot=target)
+            request["directory"] = binding["intent"]["directory"] = str(target)
+            binding["input_sha256"] = canonical_sha256(request)
     _evidence.publish(run_dir, admitted["initial_context"])
     _publish_repo_view_grant(run_dir, admitted, config, project)
 

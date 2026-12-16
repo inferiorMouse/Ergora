@@ -7728,7 +7728,8 @@ def test_after_gate_settled_during_publication_drains_booked_independent_leaf(tm
     assert resumed["node_states"]["root/fast-b"]["last_run_id"] == booked
 
 
-def test_shell_free_hotspot_from_selected_review_packet(tmp_path):
+@pytest.mark.parametrize("inline", [False, True])
+def test_shell_free_hotspot_from_selected_review_packet(tmp_path, monkeypatch, inline):
     from fixtures.review_support import make_packet_source
 
     from ergora.development.review import packets
@@ -7742,12 +7743,36 @@ def test_shell_free_hotspot_from_selected_review_packet(tmp_path):
               "depends_on": [], "inputs": {"request": {"input": "request"}}}])
     doc["inputs"] = ["request"]
     workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
-    run = engine.start_run(state, raw_config={"project": "demo", "workflow": doc["id"], "goal": "Analyze the packet"},
-                           options=engine.StartOptions(review_packet=directory))
+    config = {"project": "demo", "workflow": doc["id"], "goal": "Analyze the packet"}
+    if inline:
+        import tempfile
+
+        client = pytest.importorskip("fastapi.testclient")
+        from ergora.interfaces.web import create_app
+
+        link = tmp_path / "linked-temp"
+        link.symlink_to(tmp_path, target_is_directory=True)
+        monkeypatch.setenv("TMPDIR", str(link))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        assert Path(tempfile.gettempdir()) == link
+        with client.TestClient(create_app(state.root), base_url="http://127.0.0.1", headers={"X-Ergora-Request": "1"}) as http:
+            url = "/api/autopilot/runs"
+            response = http.post(url, json={"config": config, "review_packet": json.loads((directory / "packet.json").read_bytes()),
+                                            "advance": False})
+            assert response.status_code == 200, response.text
+            run_id = response.json()["run_id"]
+            assert response.json()["node_states"]["root/scan"]["status"] != "completed"
+            advanced = http.post(f"{url}/{run_id}/advance")
+            assert advanced.status_code == 200, advanced.text
+            run = advanced.json()
+    else:
+        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=directory))
+    frozen = _store.run_dir(state, run["run_id"]) / "artifacts/review-packet"
+    assert (frozen / "packet.json").read_bytes() == (directory / "packet.json").read_bytes()
     assert run["pending_decision"]["kind"] == "final_acceptance"
     assert run["node_states"]["root/scan"]["status"] == "completed"
     binding = run["admission"]["tool_bindings"]["root/scan"]
-    assert binding["request"] == {"directory": str(directory), "packet_sha256": selected["packet_sha256"]}
+    assert binding["request"] == {"directory": str(frozen), "packet_sha256": selected["packet_sha256"]}
     assert not run["leaves"][0]["permissions"]["shell"]
 
 
@@ -9598,6 +9623,9 @@ def test_review_rotation_distinguishes_auto_and_explicit_unavailability(review_c
     with pytest.raises(ValueError, match=r"^Explicit review rotation cannot be satisfied: Review rotation skipped .*requires at least two eligible families") as exc:
         engine.start_run(state, raw_config=raw, options=engine.StartOptions(**start, swap_review_models=True))
     assert block in str(exc.value)
+    blocked = {"allowed_backends": [] if block == "allowed_backends" else ["antigravity-cli"]}
+    with pytest.raises(ValueError, match="No permitted compatible reviewer route"):
+        engine.start_run(state, raw_config={**config, "routing": blocked}, options=engine.StartOptions(**start))
 
 
 def test_project_skill_scopes_eager_budget_and_run_opt_out(tmp_path, capsys, monkeypatch):
@@ -9788,14 +9816,15 @@ def test_explicit_rotation_respects_timeout_only_and_rejects_all_pinned_axes(tmp
     profiles.save_profile(state, "pinned", {**cfg, "routing": {"review_backend": "codex"}})
     command = ["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "pinned",
                "--no-advance", "--swap-review-models"]
-    for flags in (["--json", "--compact"], ["--stream", "--stream-format", "ndjson"], ["--json", "--format", "human"]):
+    for flags in (["--json", "--compact"], ["--stream", "--stream-format", "ndjson"], ["--json", "--format", "human"],
+                  ["--jso", "--format", "human"]):
         assert cli.main([*command, *flags]) == 2
         result = capsys.readouterr()
         assert not result.out and "ERROR:" not in result.err
         error = json.loads(result.err)
         assert error["event"] == "error"
         assert ("--json conflicts" if "human" in flags else "Explicit review rotation cannot be satisfied") in error["error"]
-    for flags in (["--json"], ["--stream-format=ndjson"]):
+    for flags in (["--json"], ["--jso"], ["--stream-format=ndjson"], ["--stream-for=ndjson"]):
         assert cli.main([*command, *flags, "--max-concurrency", "invalid"]) == 2
         assert "--max-concurrency" in json.loads(capsys.readouterr().err)["error"]
 
@@ -9819,14 +9848,19 @@ def test_http_followup_review_accepts_only_inline_packet(review_candidates):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
-def test_project_skill_manifest_caps_distinct_indexed_trees(tmp_path):
+@pytest.mark.parametrize("limit", ["bytes", "files"])
+def test_project_skill_manifest_caps_distinct_indexed_trees(tmp_path, limit):
     pytest.importorskip("mcp")
     state, _ = _make_project(tmp_path)
     for name in ("first", "second"):
         source = tmp_path / name
         source.mkdir()
         (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\napplies_to: {{roles: [reviewer]}}\n---\nRead")
-        (source / "notes.md").write_bytes(b"x" * 5_010_000)
+        if limit == "bytes":
+            (source / "notes.md").write_bytes(b"x" * 5_010_000)
+        else:
+            for number in range(249 if name == "first" else 259):
+                (source / f"note-{number}.md").write_text("note")
         skills.import_bundle(state, "demo-proj", source)
     run = engine.start_run(state, raw_config={**_REVIEW_CONFIG, "mode": "task-mcp"}, options=engine.StartOptions(auto_advance=False))
     index = run["admission"]["project_skill_index"]
@@ -9835,6 +9869,42 @@ def test_project_skill_manifest_caps_distinct_indexed_trees(tmp_path):
     assert capped["names"] == ["second"]
     trees = _store.run_dir(state, run["run_id"]) / "manifest/assets/leaf-skills"
     assert {file.name for file in trees.iterdir()} == {"first", "bindings.json"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP scope admission requires Linux or WSL2")
+def test_project_skill_byte_budget_prioritizes_later_leaf_over_role(tmp_path):
+    pytest.importorskip("mcp")
+    state, _ = _make_project(tmp_path)
+    config = {**_REVIEW_CONFIG, "mode": "task-mcp"}
+    opts = engine.StartOptions(auto_advance=False)
+    baseline = engine.start_run(state, raw_config=config, options=opts)
+    last = baseline["leaves"][-1]["path"]
+    for name, scope in (("general", "{roles: [reviewer]}"), ("specific", f"{{leaves: [{last}]}}")):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Demo\napplies_to: {scope}\n---\nRead")
+        (source / "notes.md").write_bytes(b"x" * 5_100_000)
+        skills.import_bundle(state, "demo-proj", source)
+    run = engine.start_run(state, raw_config=config, options=opts)
+    index = run["admission"]["project_skill_index"]
+    assert list(index) == [last] and [item["name"] for item in index[last]] == ["specific"]
+    capped, = [d for d in run["admission"]["diagnostics"] if d["code"] == "project_skill_budget_capped"]
+    assert capped["names"] == ["general"]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_bundle_capacity_types(tmp_path, strict):
+    from ergora.storage.assets import MAX_TREE_BYTES, BundleCapacityError, inventory_tree
+
+    tree = tmp_path / "bundle"
+    (tree / "one" / "two").mkdir(parents=True)
+    for limit in ({"max_directories": 1}, {"max_depth": 1}):
+        with pytest.raises(BundleCapacityError, match="directory count or depth limit"):
+            inventory_tree(tree, reject_symlink_ancestors=strict, **limit)
+    with (tree / "large").open("wb") as stream:
+        stream.truncate(MAX_TREE_BYTES + 1)
+    with pytest.raises(BundleCapacityError, match="10 MB / 500 files"):
+        inventory_tree(tree, reject_symlink_ancestors=strict)
 
 
 def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_path):
@@ -9848,8 +9918,22 @@ def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_pa
     operation = "a" * 32
     request = {"isolation": "auto_bwrap_or_fallback", "command": ["false"], "timeout_seconds": 5}
     intent = {**request, "qualified_cpu_profile": "bwrap", "provider": "local"}
-    identity = {"operation_id": operation, "intent": intent}
-    record = {"binding": {"capability": "job.local", "intent": intent}}
+    leaf = {"path": "root/job", "capability": "job.local", "depends_on": []}
+    bindings = {"root/job": {"capability": "job.local", "intent": intent, "request": request}}
+    run = {"run_id": "a" * 16, "project": "demo-proj", "project_revision": 1, "manifest_digest": "b" * 64,
+           "round": 1, "config": {}, "admission": {"tool_bindings": bindings, "tool_clock": tool_nodes.grant_clock(60)},
+           "node_states": {"root/job": {}}}
+    run_dir = _store.run_dir(state, run["run_id"], create=True)
+    write_immutable_record(run_dir / "tool-grant.json", {
+        "run_id": run["run_id"], "manifest_digest": run["manifest_digest"], "project_revision": 1,
+        "bindings": bindings, "clock": run["admission"]["tool_clock"],
+    })
+    source = run_dir / "inputs" / operation
+    source.mkdir(parents=True)
+    record = tool_nodes.request(state, run, leaf, operation)
+    entry = {"input_dir": str(source), "input_digest": tool_nodes.prepare(source, record)["digest"],
+             "round": 1, "agent_run_id": operation}
+    identity = tool_nodes.dispatch_identity(record)
     directory = state.root / "graph-jobs" / operation
     worker = directory / resource_name(operation, "job")
     worker.mkdir(parents=True)
@@ -9860,21 +9944,15 @@ def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_pa
     raw = json.dumps(controls).encode()
     (worker / "isolation.json").write_bytes(raw)
     handle = JobHandle("local", operation, "job", "uid")
-    assert job_tool._execution_controls(intent, handle, raw)["abi_version"] == 3
     terminal = job_tool._terminal(state, identity, None, directory, handle, JobObservation("failed", 1))
-    observed = job_tool.observe(state, identity, request)
-    assert terminal["status"] == observed["native_status"] == "failed"
-    for receipt in (terminal, observed):
-        with pytest.raises(tool_nodes.ToolEnded, match="job.local ended with failed") as exc:
-            tool_nodes._require_result("failed", record, receipt)
-        outcome = tool_nodes._ended_outcome(exc.value, {}, "root/job")
-        run = {"admission": {}, "node_states": {"root/job": {}}}
-        _scheduler._apply_observed_leaf_result(run, "root/job", outcome)
-        assert run["node_states"]["root/job"]["status"] == "failed"
-        diag, = run["admission"]["diagnostics"]
-        assert diag["code"] == "isolation_degraded"
-        assert diag["observations"] == [{"path": "root/job", "phase": "worker", "requested": "bwrap",
-                                         "effective": "landlock", "network_isolation_lost": True, "abi_version": 3}]
+    assert terminal["status"] == "failed" and terminal["execution_controls"]["abi_version"] == 3
+    outcome = tool_nodes.reconcile(state, run, leaf, entry)
+    _scheduler._apply_observed_leaf_result(run, "root/job", outcome)
+    assert run["node_states"]["root/job"]["status"] == "failed"
+    diag, = run["admission"]["diagnostics"]
+    assert diag["code"] == "isolation_degraded"
+    assert diag["observations"] == [{"path": "root/job", "phase": "worker", "requested": "bwrap",
+                                     "effective": "landlock", "network_isolation_lost": True, "abi_version": 3}]
     (worker / "isolation.json").write_bytes(raw + b" ")
     with pytest.raises(ValueError, match="Failed Job execution controls"):
         job_tool.observe(state, identity, request)

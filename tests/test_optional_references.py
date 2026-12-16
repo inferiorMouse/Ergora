@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -521,9 +522,44 @@ def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_
     assert 0 < size(run) - size(baseline) <= 4096
 
 
+def _interrupt_provider(argv, failure):
+    program = argv[2].rsplit("print(json.dumps(", 1)[0]
+    if failure == "before-init":
+        program = program[:program.index("print(json.dumps(init_ev")] + program[program.index("p = subprocess.Popen"):]
+    elif failure == "before-done":
+        program = program[:program.index("print(json.dumps({'event': 'step_update'", program.index("out :="))] + (
+            "None) for i, u in enumerate(req_uris)]; p.stdin.close(); p.wait(); "
+        )
+    elif failure == "partial":
+        program += """import os, signal; print('{"event":', end='', flush=True); os.kill(os.getpid(), signal.SIGKILL); """
+    argv[2] = program + "sys.exit(1)"
+
+
+def _reject_tampered_transcript(state, run, original):
+    stdout = state.root / "runs" / original / "stdout.txt"
+    raw = stdout.read_bytes()
+    events = [json.loads(line) for line in raw.splitlines()]
+    done = events[-1]["step_update"]
+    assert done["state"] == "DONE" and done["tool_name"] == "mcp_ergora_task_read"
+    altered = deepcopy(events)
+    altered[-1]["step_update"]["tool_info"]["output"] = "{}"
+    foreign = deepcopy(events)
+    foreign[-1]["step_update"]["conversation_id"] = "another-turn"
+    for tampered in (events[:-1], altered, foreign):
+        stdout.write_bytes(b"".join(json.dumps(event).encode() + b"\n" for event in tampered))
+        if run["status"] == "completed":
+            with pytest.raises(ValueError, match="transcript|telemetry|original attempt"):
+                observer_input.read_incident_projection(state, run["run_id"])
+        else:
+            rejected = observer_input.read_incident_projection(state, run["run_id"])
+            assert rejected["completeness"] == "incomplete"
+            assert "seen" not in rejected["skill_digests"].get("root/author", {})
+    stdout.write_bytes(raw)
+
+
 @requires_task_mcp
 @pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize("failure", [None, "incomplete", "exit"])
+@pytest.mark.parametrize("failure", [None, "incomplete", "exit", "before-init", "before-done", "partial", "manual"])
 def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, failure):
     from fixtures.autopilot_support import install_reader, workspace_reply
 
@@ -538,7 +574,7 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
     versions = {name: skills.import_bundle(state, "demo", _write_skill(tmp_path / name, name))["digest"]
                 for name in ("seen", "unseen")}
     config = {"project": "demo", "workflow": workflow, "goal": "Analyze", "mode": "task-mcp",
-              "auto_accept": True, "routing": {"node_overrides": {path: {
+              "auto_accept": failure != "manual", "routing": {"node_overrides": {path: {
                   "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}}}}
     mandatory = []
     if failure == "incomplete":
@@ -551,10 +587,11 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
     def command(self, request):
         argv, stdin = workspace_reply(request, {"summary": "Done", "artifacts": {"response": "Analyzed"}})
         reads = mandatory if calls else [{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}]
+        if failure == "before-init":
+            reads = []
         argv[4] = json.dumps(reads)
-        if failure == "exit" and not calls:
-            # Keep the authenticated DONE response, then stop before any terminal result.
-            argv[2] = argv[2].rsplit("print(json.dumps(", 1)[0] + "sys.exit(1)"
+        if failure and failure != "incomplete" and not calls:
+            _interrupt_provider(argv, failure)
         calls.append(reads)
         return argv, stdin
 
@@ -564,25 +601,32 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
 
     def check():
         projection = observer_input.read_incident_projection(State(state.root, read_only=True), run["run_id"])
-        assert projection["skill_digests"][path]["seen"] == versions["seen"], projection
-        assert "unseen" not in projection["skill_digests"][path]
-        assert projection["indexed_skills_unread"] == {path: {"unseen": versions["unseen"]}}
+        assert projection["workflow_digest"], projection
+        if failure in ("before-init", "before-done"):
+            assert "seen" not in projection["skill_digests"].get(path, {})
+            assert projection["indexed_skills_unread"] == {path: versions}
+        else:
+            assert projection["skill_digests"].get(path, {}).get("seen") == versions["seen"], str(projection)
+            assert "unseen" not in projection["skill_digests"][path]
+            assert projection["indexed_skills_unread"] == {path: {"unseen": versions["unseen"]}}
         return projection
 
     check()
     original = run["node_states"][path]["last_run_id"]
-    if not failure:
-        from ergora.autopilot import _incident_projection
-
-        dispatched, = [e for e in engine.read_run_events(state, run["run_id"])["events"] if e["event"] == "leaf_dispatched"]
-        waiting = {"event": "external_wait_recorded", "details": {"node": path, "agent_run_id": original, "round": 1}}
-        receipts = _incident_projection.interrupted_reads(state, run, [dispatched, waiting])
-        assert set(receipts[original]["optional_references_read"]) == {calls[0][0]["path"]}
     if failure:
+        audit = (state.root / "runs" / f"{original}.mcp-native.jsonl").read_bytes()
+        assert b"tools/list" in audit
+        assert (b"tools/call" in audit) == (failure != "before-init")
+        if failure == "exit":
+            _reject_tampered_transcript(state, run, original)
         run = engine.retry_failed_run(state, run["run_id"])
-        assert run["status"] == "completed", run["node_states"]
+        assert run["status"] == ("awaiting_acceptance" if failure == "manual" else "completed"), run["node_states"]
         assert len(calls) == 2 and calls[1] == mandatory
         assert check()["completeness"] == "verified"
+        if failure == "manual":
+            return
+        if failure == "exit":
+            _reject_tampered_transcript(state, run, original)
     scope = state.root / "runs" / f"{original}.scope.json"
     raw = scope.read_bytes()
     scope.write_bytes(raw + b" ")
@@ -593,3 +637,86 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
     audit.write_bytes(audit.read_bytes().replace(b"{", b"{ ", 1))
     with pytest.raises(ValueError, match="audit|receipt"):
         observer_input.read_incident_projection(state, run["run_id"])
+
+
+@requires_task_mcp
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkeypatch):
+    from fixtures.autopilot_support import trial_review, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.autopilot import external_ops
+
+    state, repo = State(tmp_path / "state"), tmp_path / "repo"
+    init_git_repo(repo, {"model.py": "VALUE = 0\n"}, message="Baseline")
+    projects.create(state, "demo", repo)
+    versions = {name: skills.import_bundle(state, "demo", _write_skill(tmp_path / name, name))["digest"]
+                for name in ("seen", "unseen")}
+    config = {"project": "demo", "workflow": "training-optimization-loop", "workspace_dir": str(repo),
+              "goal": "Reduce latency", "budget": {"max_rounds": 1},
+              "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                          "allow_provider_switch": True, "backend_reason": "Local CLI fixture"}}
+    baseline = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    writers = []
+
+    def command(self, request):
+        reply = {"summary": "Plan", "artifacts": {"response": "Test candidate"}}
+        if request.role == "implementer":
+            assert request.mode == "workspace-task-mcp"
+            writers.append(request)
+            if len(writers) == 1:
+                (repo / "model.py").write_text("VALUE = 1\n")
+                subprocess.run(["git", "commit", "-qam", "Trial"], cwd=repo, check=True)
+                wait = {"provider": "slurm", "external_handle": "job-42", "summary": "Queued"}
+                reply = {"summary": "Wait", "artifacts": {"response": json.dumps({"external_wait": wait})}}
+            else:
+                assert check()["completeness"] == "incomplete"
+                reply = {"summary": "Measured", "artifacts": {"response": "Benchmark complete"}}
+        elif request.role != "experiment-planner":
+            candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            reply = {"summary": "Approved", "decision": "approve", **trial_review(candidate, baseline, delta="+12%")}
+        argv, stdin = workspace_reply(request, reply)
+        if request.role == "implementer" and len(writers) == 1:
+            argv[4] = json.dumps([{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}])
+        argv[2] = argv[2].replace("'structured_output': reply}}",
+                                  "'structured_output': reply, 'usage': {'input_tokens': 100, 'output_tokens': 20, 'total_tokens': 120}}}")
+        return argv, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    paused = engine.start_run(state, raw_config=config)
+    assert paused["status"] == "waiting_external", paused["node_states"]
+    run_id = paused["run_id"]
+
+    def check():
+        projection = observer_input.read_incident_projection(state, run_id)
+        path = "root/execute"
+        assert projection["skill_digests"].get(path, {}).get("seen") == versions["seen"], str(projection)
+        assert projection["indexed_skills_unread"][path] == {"unseen": versions["unseen"]}
+        return projection
+
+    assert check()["status"] == "waiting_external"
+    op = external_ops.operation_for_attempt(state, run_id, paused["in_flight"]["agent_run_id"])
+    external_ops.resolve_external_operation(state, op["op_id"], action="complete", note="Benchmark finished")
+    resumed = engine.advance_run(state, run_id)
+    assert len(writers) == 2 and resumed["status"] == "awaiting_acceptance", resumed["node_states"]
+    assert engine.decide_run(state, run_id, action="approve")["status"] == "completed"
+    assert check()["completeness"] == "verified"
+
+
+def test_interrupted_native_transcript_requires_intact_complete_lines(tmp_path):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    stdout = tmp_path / "stdout.txt"
+    stdout.write_bytes(b'{"event":')
+    read = AntigravityBackend.native_read_output_digests
+    assert read(tmp_path, interrupted=True) == frozenset()
+    opening = b'{"event":"init","conversation_id":"original"}\n'
+    stdout.write_bytes(opening + b'{"event":')
+    with pytest.raises(ValueError, match="native read transcript"):
+        read(tmp_path)
+    stdout.write_bytes(opening + b'broken\n{"event":')
+    with pytest.raises(ValueError, match="native read transcript"):
+        read(tmp_path, interrupted=True)
+    stdout.write_bytes(opening + b'{"event":"step_update","conversation_id":"foreign"}\n{"event":')
+    with pytest.raises(ValueError, match="unknown conversation"):
+        read(tmp_path, interrupted=True)

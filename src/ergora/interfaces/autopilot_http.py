@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ConfigDict, Field
 
 from ergora.autopilot import engine, profiles, supervisor
+from ergora.development.review import packets
 from ergora.interfaces.http_models import Payload
 from ergora.storage.state import State
 
@@ -149,12 +150,12 @@ def _start_run_action(state: State, body: StartRunPayload) -> dict[str, Any]:
     else:
         raw_config = body.config
     overrides = body.model_dump(exclude_unset=True, exclude={"profile", "config", "content", "format", "advance", "review_packet"})
-    with TemporaryDirectory() as staging:
+    with ExitStack() as staging:
         if body.review_packet is not None:
             # HTTP accepts packet content only. The same packet reader and candidate checks run at admission.
-            packet = Path(staging) / "packet.json"
-            packet.write_bytes((json.dumps(body.review_packet, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode())
-            overrides["review_packet"] = packet.parent
+            directory = Path(staging.enter_context(TemporaryDirectory(dir=state.root.resolve())))
+            (directory / "packet.json").write_bytes(packets.encode(body.review_packet))
+            overrides["review_packet"] = directory
         options = engine.bind_start_options(overrides, auto_advance=body.advance)
         run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
     return _run_payload(state, run)

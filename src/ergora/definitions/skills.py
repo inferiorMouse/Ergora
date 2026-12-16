@@ -5,7 +5,6 @@ import json
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 
 from ergora.configuration.document_yaml import load_document_yaml
@@ -160,37 +159,33 @@ def versions(state: State, project_id: str, *, heads_only: bool = False) -> dict
                     "SELECT document FROM skill_events WHERE project=? ORDER BY rowid DESC", (project_id,))]}
 
 
-@dataclass(frozen=True)
-class _SkillActivation:
-    state: State
-
-    def _set_active(self, project_id: str, name: str, action: str, reason: str | None, expected_revision: int | None) -> dict:
-        self.state.project(project_id)
-        if reason is None:
-            reason = f"Operator {action}d project skill"
-        if not reason.strip():
-            raise ValueError("A reason is required to change Skill activation")
-        with self.state.transaction() as db:
-            head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
-            if head is None:
-                raise ValueError(f"Unknown project Skill: {name}")
-            if expected_revision is not None and head["revision"] != expected_revision:
-                raise ValueError("Active skill changed; reload the current revision")
-            revision = head["revision"] + 1
-            event = {"action": action, "reason": reason, "from": head["digest"], "to": head["digest"], "revision": revision, "at": now()}
-            db.execute("UPDATE skill_heads SET revision=? WHERE project=? AND name=?", (revision, project_id, name))
-            db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, name, json.dumps(event)))
-        return event
+def _set_active(state: State, project_id: str, name: str, event: dict, expected_revision: int | None) -> dict:
+    state.project(project_id)
+    if event["reason"] is None:
+        event["reason"] = f"Operator {event['action']}d project skill"
+    if not event["reason"].strip():
+        raise ValueError("A reason is required to change Skill activation")
+    with state.transaction() as db:
+        head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
+        if head is None:
+            raise ValueError(f"Unknown project Skill: {name}")
+        if expected_revision is not None and head["revision"] != expected_revision:
+            raise ValueError("Active skill changed; reload the current revision")
+        revision = head["revision"] + 1
+        event.update({"from": head["digest"], "to": head["digest"], "revision": revision, "at": now()})
+        db.execute("UPDATE skill_heads SET revision=? WHERE project=? AND name=?", (revision, project_id, name))
+        db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, name, json.dumps(event)))
+    return event
 
 
 def deactivate(state: State, project_id: str, name: str, reason: str | None = None,
                *, expected_revision: int | None = None) -> dict:
-    return _SkillActivation(state)._set_active(project_id, name, "deactivate", reason, expected_revision)
+    return _set_active(state, project_id, name, {"action": "deactivate", "reason": reason}, expected_revision)
 
 
 def activate(state: State, project_id: str, name: str, reason: str | None = None,
              *, expected_revision: int | None = None) -> dict:
-    return _SkillActivation(state)._set_active(project_id, name, "activate", reason, expected_revision)
+    return _set_active(state, project_id, name, {"action": "activate", "reason": reason}, expected_revision)
 
 
 def import_hint(version: dict) -> str:

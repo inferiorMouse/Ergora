@@ -6,6 +6,25 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Project Skills and reviewer rotation
 
+### Step 4 R2 remediation
+
+Task MCP now verifies dispatch identity, input inventory, grants, preflight and native audit through one path. Completed turns retain mandatory coverage checks. Interrupted Antigravity attempts only credit intact delivered reads. An existing transcript digest detects edits after exit. The observer merges those reads before evaluating lesson eligibility, including manual acceptance and external waits.
+
+The first workspace pause test exposed a missing final capture while a writer still held its reservation. The observer now checks recorded captures and permits a pending capture during suspension and resumed dispatch. The test follows the original operation through resolution, a second invocation without rereading, and acceptance. Local provider substitutes also exercised exit before initialization, exit before delivery, a partial final line, and transcript changes before and after retry.
+
+Admission pins the normalized backend allowlist and freezes the exact hotspot packet bytes under the run. Automatic Skills reserve shared capacity in priority order and release superseded staging directories on eviction. The initial capacity change lost the file-specific error detail. Restoring it passed all 40 workflow-package cases. Integration review extended the checks to priority across leaves, the active resumed writer, and abbreviated options on argument errors.
+
+All 1,301 local Linux source cases passed across 14 suites, including 350 Autopilot, 25 optional reference, 246 Task MCP, 62 quota and 129 governance and architecture cases. Three parallel pytest processes warned while removing old temporary directories. All 257 affected cases passed again with separate temporary roots and no warnings. Another 11 command completion cases passed with the optional terminal dependency available. Both code maps, preset synchronization, Ruff, Pyright and public content checks passed. The test hygiene baseline stayed fixed. Four receipt complexity findings were removed. The two remaining wall grant exemptions cover unchanged functions. Live providers, hosted CI and deployment remain unverified.
+
+#### Sibling Sweep
+
+Compared all seven registered backends, seven preset roots, completed and interrupted Task MCP readers, live and recovered Jobs, indexed and eager selection, both inventory modes, and CLI, profile and HTTP admission. Only Antigravity checks native output digests. The shared fixes cover suspended attempts, quota fallback, tree eviction and deferred hotspot execution. The separate definition revision planner at `definitions/bundles.py:503` rejects invalid directory edits before inventory and never retries automatic Skill admission.
+
+```bash
+rg -n 'delivered_task_mcp_read_digests|optional_reads\(|verify_task_mcp_receipt\(|external_wait_recorded|_project_index_reads|_require_result\(' src/ergora/{agents,autopilot}
+rg -n 'allowed_backends|control_bindings\(|BundleCapacityError|bundle exceeds|drop_last\(|packet\.json|review\.hotspots|_structured_start|_set_active\(' src/ergora/{autopilot,definitions,development,interfaces,storage}
+```
+
 ### Step 4 R1 remediation
 
 Project Skill imports reject unknown frontmatter keys. Existing heads without an activation field default to indexing. The CLI exposes revision checks for both activation changes. Admission counts distinct Skill trees against the complete manifest, applies backend restrictions to every Agent and lifts default concurrency only for independent read-only reviewers. HTTP follow-up accepts inline packets. Local worker controls survive command failure and recovery.

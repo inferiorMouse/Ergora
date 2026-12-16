@@ -25,6 +25,9 @@ QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 def control_bindings(config: dict) -> dict:
     """Pin operator controls that are absent from the immutable composition."""
     result = {}
+    routing = config.get("routing", {})
+    if "allowed_backends" in routing:
+        result["allowed_backends"] = routing["allowed_backends"]
     if routes := config.get("loop", {}).get("revise_routes"):
         result["revise_routes"] = routes
     if floor := config.get("budget", {}).get("min_leaf_start_seconds"):
@@ -486,6 +489,7 @@ def validate_fallback_binding(
     leaf_mode: str,
 ) -> dict[str, Any]:
     """Fail-closed validation of an operator-approved fallback backend/model for a paused leaf."""
+    pins = read_admitted_leaf_bindings(run_dir, run)
     fallback_backend, fallback_model = fallback
     require_allowed_backend(run["config"]["routing"], target_path, fallback_backend)
     component = catalog.COMPONENTS.get(fallback_backend)
@@ -514,7 +518,6 @@ def validate_fallback_binding(
         resolved_model = graph_bindings.effective_leaf_model(candidate, codex_config, leaf_mode)
         if resolved_model is not None:
             candidate["model"] = resolved_model
-    pins = read_admitted_leaf_bindings(run_dir, run)
     if fallback_backend == "codex" and leaf_mode == "workspace-task-mcp":
         admitted_binding = (pins.get(target_path) or {}).get("binding") or {}
         if admitted_binding.get("tool") == "codex" and admitted_binding.get("sandbox") == "current-container":

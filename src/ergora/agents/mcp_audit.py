@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -313,21 +313,27 @@ def require_external_read(record: dict | None, artifact: dict, subject: str) -> 
         )
 
 
+_Delivery = frozenset[str] | None | Callable[[], frozenset[str] | None]
+
+
 def _collect_verified_spans(
-    scope: dict,
-    events: list[dict],
+    reads,
     required_uris: Collection[str],
     optional_uris: Collection[str],
-    delivered_output_digests: frozenset[str] | None,
+    delivered_output_digests: _Delivery,
+    strict_delivery: bool,
 ) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]]:
     ranges: dict[str, list[tuple[int, int]]] = {uri: [] for uri in required_uris}
     optional_ranges: dict[str, list[tuple[int, int]]] = {}
-    # Defer raising until _scoped_reads finishes validating every audit event; unlike required files
-    # (which fail IncompleteResourceCoverageError if a tampered span breaks 0..EOF), optional/repo reads
-    # have no EOF gate and therefore fail closed on any unverified native delivery.
+    # Always exhaust the scoped audit. Interrupted turns may stop between the server
+    # response and native delivery, so only open their transcript for optional reads.
     missing_repo = False
     missing_optional = False
-    for uri, span, output_digest in _scoped_reads(scope, events):
+    for uri, span, output_digest in reads:
+        if not strict_delivery and uri not in optional_uris:
+            continue
+        if callable(delivered_output_digests):
+            delivered_output_digests = delivered_output_digests()
         if delivered_output_digests is not None and output_digest not in delivered_output_digests:
             missing_repo |= span is None
             missing_optional |= span is not None and uri in optional_uris
@@ -338,14 +344,14 @@ def _collect_verified_spans(
             ranges[uri].append(span)
         elif uri in optional_uris and span[1] > span[0]:
             optional_ranges.setdefault(uri, []).append(span)
-    if missing_repo:
+    if strict_delivery and missing_repo:
         raise ValueError("Repository read lacks intact native delivery")
-    if missing_optional:
+    if strict_delivery and missing_optional:
         raise ValueError("Optional reference read lacks intact native delivery")
     return ranges, optional_ranges
 
 
-def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: frozenset[str] | None) -> tuple[dict, dict, dict]:
+def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delivery, strict_delivery: bool = True) -> tuple[dict, dict, dict]:
     required: dict[str, dict[str, Any]] = {}
     optional_refs: dict[str, dict[str, Any]] = {}
     for uri, details in scope['files'].items():
@@ -360,7 +366,9 @@ def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: frozens
     events = mcp_cleanup.parse_audit_events(audit, 'Native resource read audit')
     if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
         raise ValueError("Read receipt belongs to a different task scope")
-    ranges, optional_ranges = _collect_verified_spans(scope, events, required, optional_refs, delivered_output_digests)
+    ranges, optional_ranges = _collect_verified_spans(
+        _scoped_reads(scope, events), required, optional_refs, delivered_output_digests, strict_delivery,
+    )
     optional_read = {
         uri: {
             'sha256': optional_refs[uri]['sha256'],
@@ -372,9 +380,9 @@ def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: frozens
     return required, ranges, optional_read
 
 
-def optional_reads(scope: dict, audit: bytes, delivered_output_digests: frozenset[str] | None) -> dict:
+def optional_reads(scope: dict, audit: bytes, delivered_output_digests: _Delivery, *, strict_delivery: bool = True) -> dict:
     """Authenticate delivered spans without claiming complete mandatory coverage."""
-    return _verified_reads(scope, audit, delivered_output_digests)[2]
+    return _verified_reads(scope, audit, delivered_output_digests, strict_delivery)[2]
 
 
 def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:

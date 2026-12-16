@@ -30,6 +30,7 @@ import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
 import ergora.interfaces.autopilot_cli as autopilot_cli
 import ergora.interfaces.cluster_cli as cluster_cli
+import ergora.interfaces.command_completion as completion
 import ergora.interfaces.exp_cli as exp_cli
 import ergora.interfaces.review_cli as review_cli
 import ergora.interfaces.routing_cli as routing_cli
@@ -49,7 +50,6 @@ from ergora.agents import (
 )
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
-from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_argv
 from ergora.storage.state import State, resolve_home
 
 
@@ -855,12 +855,22 @@ def _command_group(commands, name, help_text, registrars) -> None:
 _structured_errors = ContextVar("structured_errors", default=False)
 
 
-def _structured_start(argv: tuple[str, ...]) -> bool:
-    for i, part in enumerate(argv):
-        if part == "workflow" and argv[i:i + 3] == ("workflow", "autopilot", "start"):
-            options = argv[i + 3:]
-            return ("--json" in options or "--stream-format=ndjson" in options or
-                    ("--stream-format", "ndjson") in pairwise(options))
+def _structured_start(parser, argv: tuple[str, ...]) -> bool:
+    path = ("workflow", "autopilot", "start")
+    if not (start := next((i + 3 for i in range(len(argv)) if argv[i:i + 3] == path), None)):
+        return False
+    for command in path:
+        if (actions := completion._find_subparsers_action(parser)) is None:
+            return False
+        parser = actions.choices[command]
+    options = completion._option_actions_map(parser)
+    for option, following in pairwise((*argv[start:], "")):
+        if option == "--":
+            break
+        action, inline, _ = completion._match_option_action(parser, options, option)
+        value = option.partition("=")[2] if inline else following
+        if action and (action.dest == "json" or (action.dest == "stream_format" and value == "ndjson")):
+            return True
     return False
 
 
@@ -1743,8 +1753,8 @@ def _write_stderr_error(message: str) -> None:
 
 def _resolve_argv(command_parser: argparse.ArgumentParser, argv: list[str]) -> tuple[str, ...]:
     try:
-        return resolve_command_argv(command_parser, argv).argv
-    except CommandCompletionError as error:
+        return completion.resolve_command_argv(command_parser, argv).argv
+    except completion.CommandCompletionError as error:
         try:
             command_parser.error(str(error))
         except BrokenPipeError:
@@ -1764,7 +1774,7 @@ def _flush_exit_streams(original_stdout: Any) -> None:
 
 
 def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tuple[str, ...]) -> int:
-    structured = _structured_start(resolved_argv)
+    structured = _structured_start(command_parser, resolved_argv)
     token = _structured_errors.set(structured)
     original_stdout = sys.stdout
     if original_stdout is not None:

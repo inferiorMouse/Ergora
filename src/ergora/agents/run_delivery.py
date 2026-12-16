@@ -6,7 +6,7 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict, Unpack
 
 import ergora.agents.backends as agent_backends
 import ergora.definitions.workflows as workflow_definitions
@@ -33,21 +33,20 @@ def _native_input_digest(input_digest, grant, wall_digest=None):
     return canonical_sha256(binding)
 
 
-def _verify_task_mcp_common(
-    state: State,
-    project_id: str,
-    run_id: str,
-    *,
-    input_digest: str,
-    instance: str,
-    parent_run_id: str | None = None,
-    dispatch_round: int | None = None,
-    grant_sha256: str | None = None,
-    expected_status: str = "succeeded",
-    allowed_modes: tuple[str, ...] = ("task-mcp", "workspace-task-mcp"),
-) -> dict[str, Any]:
-    agent_sources.session_id(run_id, "Agent run ID")
-    run = agent_sources.record(state, project_id, run_id)
+class _Dispatch(TypedDict):
+    input_digest: str
+    instance: str
+    parent_run_id: NotRequired[str | None]
+    dispatch_round: NotRequired[int | None]
+    grant_sha256: NotRequired[str | None]
+
+
+def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expected_status: str,
+                            allowed_modes: tuple[str, ...]) -> dict[str, Any]:
+    run_id = agent_sources.session_id(run["id"], "Agent run ID")
+    instance, input_digest = identity["instance"], identity["input_digest"]
+    dispatch_round, grant_sha256 = identity.get("dispatch_round"), identity.get("grant_sha256")
+    parent_run_id = identity.get("parent_run_id")
     directory = state.root / "runs"
     prepared = workflow_definitions.inspect_input(directory / (run_id + ".input"), material=True,
         expected_digest=input_digest, expected_owner=run.get("inventory_root"))
@@ -69,19 +68,8 @@ def _verify_task_mcp_common(
     repo = scope.get("repo_view")
     external = {**scope.get("external_artifacts", {}), **scope.get("packet_files", {})}
     grant = task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
-    wall = run.get("wall_grant_sha256")
-    reservation = _wall_reservation(state, run_id)
-    if (reservation != run.get("wall_reservation") or wall != native["scope"].get("wall_grant_sha256")
-            or (reservation is not None and wall is None) or (wall is not None and wall != _wall_digest(run))):
-        raise ValueError("Task MCP wall grant differs from its original reservation")
-    if external or repo is not None or wall is not None:
-        binding = {"native_input_sha256": _native_input_digest(input_digest, grant, wall)}
-        if external or repo is not None:
-            binding["scope_grant_sha256"] = grant
-        if wall is not None:
-            binding["wall_grant_sha256"] = wall
-        if any(run.get(k) != value or native["scope"].get(k) != value for k, value in binding.items()):
-            raise ValueError("Task MCP descriptor binding differs from the reserved native input")
+    _verify_descriptor_binding(state, run, native, grant, bool(external) or repo is not None)
+
     def _same_run_file(recorded: object, actual: Path) -> bool:
         return (isinstance(recorded, str)
                 and Path(recorded).name == actual.name
@@ -112,8 +100,6 @@ def _verify_task_mcp_common(
     receipt = mcp_audit.native_receipt(raw, audit_path, digest, expected_tools=scope["tools"])
     if not mcp_audit.same_receipt(native["native"], receipt, audit_path):
         raise ValueError("Task MCP native audit differs from the recorded receipt")
-    delivered = adapter.delivered_task_mcp_read_digests(directory / run_id, scope)
-    cleanup = mcp_cleanup.verify_cleanup(raw, digest)
     return {
         "run": run,
         "scope": scope,
@@ -122,22 +108,66 @@ def _verify_task_mcp_common(
         "receipt": receipt,
         "preflight_cleanup": preflight_cleanup,
         "raw": raw,
-        "delivered": delivered,
-        "cleanup": cleanup,
+        "adapter": adapter,
     }
 
 
-def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input_digest: str, instance: str,
-                            parent_run_id: str | None = None, dispatch_round: int | None = None,
-                            grant_sha256: str | None = None) -> dict:
+def _verify_descriptor_binding(state, run, native, grant, has_resources):
+    wall = run.get("wall_grant_sha256")
+    reservation = _wall_reservation(state, run["id"])
+    if (reservation != run.get("wall_reservation") or wall != native["scope"].get("wall_grant_sha256")
+            or (reservation is not None and wall is None) or (wall is not None and wall != _wall_digest(run))):
+        raise ValueError("Task MCP wall grant differs from its original reservation")
+    if has_resources or wall is not None:
+        binding = {"native_input_sha256": _native_input_digest(run["input_digest"], grant, wall)}
+        if has_resources:
+            binding["scope_grant_sha256"] = grant
+        if wall is not None:
+            binding["wall_grant_sha256"] = wall
+        if any(run.get(k) != value or native["scope"].get(k) != value for k, value in binding.items()):
+            raise ValueError("Task MCP descriptor binding differs from the reserved native input")
+
+
+def verified_failed_reads(state: State, project: str, parent: str, dispatch: dict) -> dict:
+    """Credit only authenticated optional delivery even when mandatory coverage is incomplete."""
+    attempt = dispatch["agent_run_id"]
+    run = agent_sources.find_run(state, project, attempt)
+    if run is None or not (run.get("task_mcp") or {}).get("native"):
+        return {}
+    if run["status"] not in ("failed", "timed_out", "cancelled") or dispatch["mode"] not in ("task-mcp", "workspace-task-mcp"):
+        raise ValueError("Expected a failed Task MCP attempt")
+    identity: _Dispatch = {"instance": dispatch["node"], "input_digest": dispatch["input_digest"],
+                           "parent_run_id": parent, "dispatch_round": dispatch["round"],
+                           "grant_sha256": dispatch.get("grant_sha256")}
+    common = _verify_task_mcp_common(state, run, identity, run["status"], (dispatch["mode"],))
+    interrupted = not run.get("host_validation")
+
+    def delivered():
+        return common["adapter"].delivered_task_mcp_read_digests(
+            state.root / "runs" / attempt, common["scope"], interrupted=interrupted,
+            expected_sha256=(run.get("telemetry") or {}).get("source_sha256"),
+        )
+
+    return mcp_audit.optional_reads(common["scope"], common["raw"], delivered if interrupted else delivered(),
+                                    strict_delivery=not interrupted)
+
+
+def _completed_delivery(state, project_id, run_id, identity, *, rejected=False):
+    agent_sources.session_id(run_id, "Agent run ID")
+    run = agent_sources.record(state, project_id, run_id)
+    modes = ("task-mcp",) if rejected else ("task-mcp", "workspace-task-mcp")
+    common = _verify_task_mcp_common(state, run, identity, "failed" if rejected else "succeeded", modes)
+    common["delivered"] = common["adapter"].delivered_task_mcp_read_digests(state.root / "runs" / run_id, common["scope"])
+    common["cleanup"] = mcp_cleanup.verify_cleanup(common["raw"], common["digest"])
+    return common
+
+
+def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> dict:
     """Reopen an original successful restricted attempt using the owner's reserved identities and grant."""
-    common = _verify_task_mcp_common(
-        state, project_id, run_id, input_digest=input_digest, instance=instance,
-        parent_run_id=parent_run_id, dispatch_round=dispatch_round, grant_sha256=grant_sha256,
-    )
+    common = _completed_delivery(state, project_id, run_id, identity)
     return {
-        "run_id": run_id, "instance": instance, "parent_run_id": parent_run_id, "dispatch_round": dispatch_round,
-        "input_digest": input_digest, "grant_sha256": common["grant"], "scope_sha256": common["digest"],
+        "run_id": run_id, "instance": identity["instance"], "parent_run_id": identity.get("parent_run_id"),
+        "dispatch_round": identity.get("dispatch_round"), "input_digest": identity["input_digest"], "grant_sha256": common["grant"], "scope_sha256": common["digest"],
         "native": common["receipt"], "preflight_cleanup": common["preflight_cleanup"],
         "coverage": mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"]),
         "external_reads": _external_read_receipts(common["scope"], common["raw"], common["delivered"]),
@@ -145,25 +175,18 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, *, input
     }
 
 
-def verify_rejected_task_mcp_delivery(state: State, project_id: str, run_id: str, *, input_digest: str, **identity) -> None:
+def verify_rejected_task_mcp_delivery(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> None:
     """A rejected trial still needs intact delivery and cleanup before a read-only retry."""
-    common = _verify_task_mcp_common(
-        state, project_id, run_id, input_digest=input_digest, expected_status="failed", allowed_modes=("task-mcp",), **identity,
-    )
+    common = _completed_delivery(state, project_id, run_id, identity, rejected=True)
     mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"])
 
 
 def verify_task_mcp_incomplete_delivery_receipt(
-    state: State, project_id: str, run_id: str, *, input_digest: str, instance: str,
-    parent_run_id: str | None = None, dispatch_round: int | None = None,
-    grant_sha256: str | None = None, verify_external: Callable[[dict], None] | None = None,
+    state: State, project_id: str, run_id: str, *, verify_external: Callable[[dict], None] | None = None,
+    **identity: Unpack[_Dispatch],
 ) -> dict:
     """Verify an intact read-only attempt failed specifically from confirmed incomplete evidence delivery."""
-    common = _verify_task_mcp_common(
-        state, project_id, run_id, input_digest=input_digest, instance=instance,
-        parent_run_id=parent_run_id, dispatch_round=dispatch_round, grant_sha256=grant_sha256,
-        expected_status="failed", allowed_modes=("task-mcp",),
-    )
+    common = _completed_delivery(state, project_id, run_id, identity, rejected=True)
     run = common["run"]
     host_val = run.get("host_validation")
     if (
@@ -179,7 +202,7 @@ def verify_task_mcp_incomplete_delivery_receipt(
     except mcp_audit.IncompleteResourceCoverageError as coverage_error:
         return {
             "run_id": run_id,
-            "instance": instance,
+            "instance": identity["instance"],
             "scope_sha256": common["digest"],
             "cleanup": common["cleanup"],
             "missing_resources": coverage_error.missing,

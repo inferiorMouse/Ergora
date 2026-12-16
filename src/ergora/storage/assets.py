@@ -23,8 +23,12 @@ INPUT_LIMIT = 1_048_576
 MAX_TREE_BYTES = 10_000_000
 
 
+class _FileSizeError(ValueError):
+    """A bounded file read exceeded its byte limit."""
+
+
 class BundleCapacityError(ValueError):
-    """The combined tree exceeds its byte or file count limit."""
+    """The combined tree exceeds its byte, file count, directory count or depth limit."""
 
 
 class WindowsReparsePointError(ValueError):
@@ -867,7 +871,7 @@ def _read_regular_descriptor(
                 raise ValueError(f'File identity changed during open: {path.name}')
             _check_fallback_path(path, reject_symlink_ancestors)
         if max_bytes is not None and details.st_size > max_bytes:
-            raise ValueError(f'File exceeds {max_bytes} byte limit: {path.name}')
+            raise _FileSizeError(f'File exceeds {max_bytes} byte limit: {path.name}')
         with os.fdopen(descriptor, 'rb', closefd=False) as stream:
             # Size the common read to this file, even when the remaining tree budget is several MB.
             raw = stream.read(details.st_size + 1 if max_bytes is not None else -1)
@@ -877,7 +881,7 @@ def _read_regular_descriptor(
     finally:
         os.close(descriptor)
     if max_bytes is not None and len(raw) > max_bytes:
-        raise ValueError(f'File exceeds {max_bytes} byte limit: {path.name}')
+        raise _FileSizeError(f'File exceeds {max_bytes} byte limit: {path.name}')
     return raw, details
 
 
@@ -1067,22 +1071,14 @@ def _read_strict_entry(path: Path, max_bytes: int | None, dir_fd: int | None) ->
 def _hash_regular_entry(
     path: Path, *, label: str, max_bytes: int, strict: bool, dir_fd: int | None,
 ) -> tuple[int, str, int]:
-    if strict:
-        content, opened = _read_strict_entry(path, max_bytes, dir_fd)
-        return len(content), hashlib.sha256(content).hexdigest(), stat.S_IMODE(opened.st_mode) & 0o111
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        descriptor = os.open(path, flags)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise ValueError(f"{label} bundles cannot contain symlinks, reparse points or .git") from error
-        raise
-    with os.fdopen(descriptor, "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode):
-            raise ValueError(f"{label} bundles cannot contain special files: {path.name}")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        return opened.st_size, digest, stat.S_IMODE(opened.st_mode) & 0o111
+        if strict:
+            content, opened = _read_strict_entry(path, max_bytes, dir_fd)
+        else:
+            content, opened = read_regular_with_stat(path, max_bytes=max_bytes)
+    except _FileSizeError as error:
+        raise BundleCapacityError(f"{label} bundle exceeds 10 MB / 500 files. {error}") from error
+    return len(content), hashlib.sha256(content).hexdigest(), stat.S_IMODE(opened.st_mode) & 0o111
 
 
 def inventory_tree(directory: Path, *, label: str = "Skill", max_directories: int | None = None,
@@ -1098,7 +1094,7 @@ def inventory_tree(directory: Path, *, label: str = "Skill", max_directories: in
                 directories.append(path.relative_to(directory).as_posix())
                 if ((max_directories is not None and len(directories) > max_directories) or
                         (max_depth is not None and depth >= max_depth)):
-                    raise ValueError(f"{label} bundle exceeds directory count or depth limit")
+                    raise BundleCapacityError(f"{label} bundle exceeds directory count or depth limit")
             elif stat.S_ISREG(details.st_mode):
                 if len(files) >= 500:
                     raise BundleCapacityError(f"{label} bundle exceeds 10 MB / 500 files")
@@ -1107,8 +1103,6 @@ def inventory_tree(directory: Path, *, label: str = "Skill", max_directories: in
                     strict=reject_symlink_ancestors, dir_fd=dir_fd,
                 )
                 total += size
-                if total > MAX_TREE_BYTES:
-                    raise BundleCapacityError(f"{label} bundle exceeds 10 MB / 500 files")
                 files[path.relative_to(directory).as_posix()] = {"sha256": digest, "executable_bits": executable_bits}
             else:
                 raise ValueError(f"{label} bundles cannot contain special files: {path.name}")

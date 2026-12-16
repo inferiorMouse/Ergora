@@ -57,7 +57,7 @@ class _Plan:
     sources: dict[str, Path] = field(default_factory=dict)
     selection: dict[str, list[str]] = field(default_factory=dict)
     indexed: dict[str, list[str]] = field(default_factory=dict)
-    accepted: list[tuple[str, str]] = field(default_factory=list)
+    accepted: dict[str, list[str]] = field(default_factory=dict)
     skipped: dict[str, set[str]] = field(default_factory=dict)
     pinned: dict[str, str] = field(default_factory=dict)
 
@@ -91,22 +91,23 @@ class _Plan:
     def stage(self, staging: ExitStack, base: dict) -> tuple[Path | None, dict]:
         if not self.selection:
             return None, base
-        directory = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-leaf-skills-"))) / "leaf-skills"
+        directory = Path(staging.enter_context(TemporaryDirectory(prefix="ergora-leaf-skills-", dir=self.state.root))) / "leaf-skills"
         workflows.stage_leaf_skills(directory, self.selection, indexed_leaves=self.mcp.intersection(self.selection),
                                     project_sources=self.sources, indexed_only=self.indexed)
         root = base["root"]
         return directory, workflows.preview(self.state.root, root["id"], root["version"], base["grant"], leaf_skill_root=directory)
 
     def drop_last(self) -> None:
-        path, selector = self.accepted.pop()
+        selector, paths = self.accepted.popitem()
         name, _ = skills.parse_leaf_selector(selector)
-        self.selection[path].remove(selector)
-        if not self.selection[path]:
-            del self.selection[path]
-        if name in self.indexed.get(path, ()):
-            self.indexed[path].remove(name)
-            if not self.indexed[path]:
-                del self.indexed[path]
+        for path in paths:
+            self.selection[path].remove(selector)
+            if not self.selection[path]:
+                del self.selection[path]
+            if name in self.indexed.get(path, ()):
+                self.indexed[path].remove(name)
+                if not self.indexed[path]:
+                    del self.indexed[path]
         if all(selector not in items for items in self.selection.values()):
             del self.sources[selector]
         self.skip("project_skill_budget_capped", name)
@@ -116,10 +117,12 @@ class _Plan:
 
     def report(self) -> None:
         eager = []
-        for path, selector in self.accepted:
-            if self.versions[selector]["name"] not in self.indexed.get(path, ()):
-                eager.append(self.versions[selector]["name"])
-                self.run["config"].setdefault("leaf_skills", {}).setdefault(path, []).append(selector)
+        for selector, paths in self.accepted.items():
+            name = self.versions[selector]["name"]
+            for path in paths:
+                if name not in self.indexed.get(path, ()):
+                    eager.append(name)
+                    self.run["config"].setdefault("leaf_skills", {}).setdefault(path, []).append(selector)
         diagnostics = self.run["admission"]["diagnostics"]
         indexed = [name for names in self.indexed.values() for name in names]
         if indexed or eager:
@@ -194,7 +197,7 @@ def _consider(plan: _Plan, node: dict, head: dict, budget: _LeafBudget) -> None:
             return
     plan.remaining -= cost
     plan.sources[selector] = tree
-    plan.accepted.append((path, selector))
+    plan.accepted.setdefault(selector, []).append(path)
     plan.selection.setdefault(path, []).append(selector)
 
 
@@ -205,6 +208,7 @@ def _select(plan: _Plan, base: dict, heads: list[dict]) -> None:
     scopes = {path: {"remaining": n["limits"]["material_bytes"] - n["usage"]["material_bytes"]}
               for path, n in nodes.items() if n["kind"] == "workflow"}
     material = base["grant"]["limits"]["material_bytes"]
+    matches = {head["name"]: [] for head in heads}
     for leaf in run["leaves"]:
         if _excluded(run, leaf):
             continue
@@ -219,6 +223,10 @@ def _select(plan: _Plan, base: dict, heads: list[dict]) -> None:
         budget = _LeafBudget(remaining, min(_EAGER_BYTES, int(0.15 * remaining), int(0.20 * material)),
                              [s for parent, s in scopes.items() if path.startswith(parent + "/")])
         for head in candidates:
+            matches[head["name"]].append((node, budget))
+    # Reserve global capacity in Skill priority order, independent of leaf traversal.
+    for head in heads:
+        for node, budget in matches[head["name"]]:
             _consider(plan, node, head, budget)
 
 
@@ -229,10 +237,12 @@ def _freeze(plan: _Plan, preview: dict, staging: ExitStack, directory: Path, own
     if heads:
         plan.reserve_manifest(expected, trees, owner)
         _select(plan, expected, heads)
-        if plan.accepted:
-            trees, expected = plan.stage(staging, preview)
+    restage = bool(plan.accepted)
     while True:
         try:
+            if restage:
+                staging.close()
+                trees, expected = plan.stage(staging, preview)
             manifest = workflows.prepare_manifest(plan.state.root, root["id"], root["version"], preview["grant"], directory,
                                                    owner_run_id=owner, leaf_skill_root=trees)
             break
@@ -241,7 +251,6 @@ def _freeze(plan: _Plan, preview: dict, staging: ExitStack, directory: Path, own
             if not plan.accepted:
                 raise
             plan.drop_last()
-            trees, expected = plan.stage(staging, preview)
     plan.report()
     return manifest, expected
 

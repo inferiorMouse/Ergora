@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, relative_path
-from ergora.storage.assets import is_link, publish_directory, read_regular_bytes
+from ergora.storage.assets import is_link, publish_directory, read_regular_bytes, write_atomic_bytes
 from ergora.storage.git import GitMaterials, GitMaterialSizeError, text_blob
 
 MAX_PACKET_BYTES = 10_000_000
@@ -160,6 +160,14 @@ def resolve_commits(reader: GitMaterials, base: str, head: str) -> tuple[str, st
     return expand(base), expand(head)
 
 
+def encode(packet: dict) -> bytes:
+    """Serialize a local review packet with its on-disk byte limit."""
+    encoded = (json.dumps(packet, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(encoded) > MAX_PACKET_BYTES:
+        raise ValueError(f"Complete review packet exceeds 10 MB including JSON, diff and documents. {_SPLIT_HINT}")
+    return encoded
+
+
 def prepare(repository: Path, *, repository_id: str, base: str, head: str, requirements: Path,
             destination: Path, context_paths: list[str] | None = None, evidence: list[Path] | None = None,
             comparison: str = "merge-base", max_source_bytes: int = DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
@@ -210,9 +218,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
             "source": source, "requirements": request, "evidence": documents,
             "limits": {"max_source_bytes": max_source_bytes}, "coverage": dict(_COVERAGE)}
         _check(packet)
-        encoded = (json.dumps(packet, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        if len(encoded) > MAX_PACKET_BYTES:
-            raise ValueError(f"Complete review packet exceeds 10 MB including JSON, diff and documents. {_SPLIT_HINT}")
+        encoded = encode(packet)
     except (ValueError, OSError) as error:
         raise ValueError("Review packet not published; no coverage claimed for " + json.dumps(scope, ensure_ascii=False)
                          + ": " + _material_error(error)) from error
@@ -226,7 +232,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
     return {"directory": str(destination), **_summary(packet, hashlib.sha256(encoded).hexdigest())}
 
 
-def read(directory: Path, *, sha256: str | None = None) -> dict:
+def read(directory: Path, *, sha256: str | None = None, snapshot: Path | None = None) -> dict:
     """Verify complete material offline; does not authenticate its Git origin."""
     directory = directory.expanduser().absolute()
     if is_link(directory) or not directory.is_dir():
@@ -241,6 +247,9 @@ def read(directory: Path, *, sha256: str | None = None) -> dict:
         raise ValueError("Review packet differs from expected SHA256")
     packet = parse_json(encoded.decode("utf-8"), "local review packet")
     _check(packet)
+    if snapshot is not None:
+        snapshot.mkdir(parents=True)
+        write_atomic_bytes(snapshot / "packet.json", encoded, exclusive=True)
     return {"packet_sha256": actual, "packet": packet}
 
 
