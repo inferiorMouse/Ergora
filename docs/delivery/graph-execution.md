@@ -4,6 +4,44 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Typed incident custody
+
+Serial integration on Linux passed 565 source tests for Step 4C, 387 for Step 5A with four Windows-only skips, and 378 for Step 5B-1. The Step 5B-2 custody hardening suite passed 39 tests. Replay tests count actual calls within confinement. File targets retain signed snapshots and bundles retain import paths.
+
+Two integration regressions have focused checks. A completed run without valid feedback cannot establish that a quality escape was resolved. A 61,440-byte proposal for an agent with long paths exceeded 64 KiB on rollback after assessment. Removing expired lease details and duplicate source paths from the reverted record lets the decisions list return the full 2,048-byte reason. The original signed receipt remains available by digest.
+
+Choose a target with a stable `kind` and `id`. The kinds are `workflow`, `agent`, `skill` and `file`. For a bundle, use the incumbent tree digest from the admitted witnesses. Supply directories to `exp verify` and repeat `--dep DIR` for unpublished dependencies. Each phase receives a fresh copy, exact dependency pins under `ERGORA_VERIFY_DEPS_DIR` and a writable output directory. The signed inventory preserves empty directories and executable bits. Verification requires Linux Landlock. The verifier must be independent and trusted. Approval and rollback change local custody only. Check the returned activation instructions before selecting a new definition.
+
+`exp assess` checks actual dispatch and delivery. A declared digest or an unread indexed Skill cannot establish exposure. Host code needs a runtime witness. Clean producer waits remain pending. A required objection after the final producer round may indicate non-convergence. A review-only objection can be a successful result.
+
+Use `ergora exp feedback RUN --project PROJECT --kind false_approval --defect-class missing_check --leaf root/audit --evidence-file regression.txt --summary "Regression reproduced"` for a verified approval. Alternatives include `--evidence-run RUN` for a distinct settled oracle or `--evidence-commit SHA` for an existing project commit. Feedback records the operator's attribution. The host verifies the source, verdict and snapshot. Two distinct runs can establish recurrence. Reinspect after adding evidence or advancing a checkpoint.
+
+After confirming exposure on the selected leaf, `exp assess` counts an exact target recurrence even if the failure occurred on a different leaf. For example, an intervention on `root/write` can target a failure on `root/audit`. Unrelated failures on other leaves stay out of scope. A confirmed recurrence counts while a producer awaits acceptance. The wait contributes no completion. If the wall budget runs out before launch, completed siblings still count during the pause and after abort. A verified failure before reservation creates no attempt. A reserved attempt that never launched contributes no exposure.
+
+Notes, checkpoint edits that leave the run paused and host check receipts preserve feedback. When either the target or the evidence run advances through a retry, a new round or a decision, the old observation becomes inactive. You can submit fresh evidence for the same observation. The append-only limit counts all stored rows. Duplicate submissions recheck the stored evidence. Commit evidence requires a full lowercase object ID in the project repository’s hash format.
+
+`exp verify` checks dependencies, incumbent identity and receipt size before publishing replay blobs. Both `exp receipt` and `exp adopt --approve` reject a damaged dependency member without changing the revision or selection. Restoring its original bytes makes the same signed receipt usable again. If a project Skill shares its digest with an embedded copy, revise the parent definition. For project imports, the source directory name must match the Skill name.
+
+Only the current round determines whether the operator tightened the limit. The 85 ms advisory uses indexed events in one SQLite snapshot. Use `exp failures` or `exp inspect` for quality incidents that require live receipt or Git checks.
+
+The nine local R4 suites passed 616 cases. The five incident and experience suites passed 149, Task MCP passed 246 and the three governance, architecture and preset suites passed 221. The incident tests include a native reviewer retry that checks result, timing and prompt hashes before retry, after recovery and after approval. The quota cancellation test checks the sibling’s original attempt ID at pause and after abort. Local providers supplied the responses. Live models, native Windows and the original laboratory repositories remain unverified.
+
+Dispatch counts span rounds. Assessment checks each round’s events to distinguish a timeout before reservation from an attempt reserved but never launched. A dispatched transport retry must still respect both original deadlines. A workspace writer may lack a capture receipt only when the observer verifies that it never launched and finds no capture evidence. A second quota pause or a later abort preserves authenticated attempts. Unknown usage stays unknown and cannot supply the retry cost required for lessons.
+
+If a workflow or dependency is unavailable, activation guidance gives the reason and omits the configuration. Feedback evidence and review ranges share Git commit validation. Each observer read binds frozen leaves once. The integrated observer matches positive reads under the full indexed Skill prefix across completed and interrupted attempts.
+
+Two storage reliability failures reproduced outside the R4 selection when the observer read partial node records. An intermediate check caught a change to the missing receipt diagnostic across seven run states. The full rerun followed restoration of that diagnostic.
+
+The eleven local R5 suites passed 782 cases. Incident and experience suites passed 155, Task MCP passed 246, governance, architecture and presets passed 221, storage reliability passed 51 and the workspace loop passed 109. Local providers supplied the responses. Live models, native Windows and the original laboratory repositories remain unverified.
+
+Before the fixes, adding a note changed feedback identity or blocked reads, a prelaunch timeout hid a completed sibling and two rejected verifications added five blobs. Earlier checks also exposed an isolated import mismatch and missing provider metering in the retry fixture. The test environment binds isolated interpreters to the current source and the fixture supplies usage events. Ruff, extended complexity, Pyright, both source maps and preset synchronization passed. SQLite remains at schema version 2.
+
+The twelve local R6 suites passed 848 cases. Incident and experience suites passed 160, Task MCP passed 246, governance, architecture and presets passed 221, storage reliability passed 51, the workspace loop passed 109 and Mode B passed 61.
+
+The observer checks the current round for a pause or sibling failure after a leaf reopens. Completed work still counts when a retry lacks time to start or the host refuses a writer lock. A host refusal must match the recorded error and creates no provider lesson. The observer checks each writer attempt even after a retry replaces it. Unlaunched and externally suspended attempts must have no final report, receipt or outcome journal. After an external wait, the resumed writer captures the carried evidence.
+
+Three Mode B tests lost usage data when the fixture changed. They now pass usage directly. With an approving reviewer, a failed workspace acceptance command produced `quality_non_convergence` and counted as a failure. A passing command left the run pending. These local checks used provider fixtures and the host's Landlock ABI 1. Production still requires ABI 4 for acceptance commands. Live providers, native Windows and the original laboratory repositories remain unverified.
+
 ## Plan A round 10
 
 ### Review round storage
@@ -331,7 +369,7 @@ Use `ergora exp verify --id "$id" --expected-revision "$revision" --verifier che
 
 Verification emits signed JSON including the verdict. To recover a pending receipt, get the current revision from `ergora exp decisions` and run `ergora exp receipt --id "$id" --expected-revision "$revision" --out receipt.json`. A different existing file is never replaced.
 
-Use `ergora exp adopt --verification receipt.json` with the record ID, selected digest and expected revision. Add `--strict` to exit 1 after recording a rejected or inconclusive verdict. Approval requires `--approve`. Positive cost also requires explicit authorization and an incremental cost and avoided failure ledger. Selection and rollback update local custody only. For host changes, bind the selected digest to subsequent runs through `config.inputs.extra.selected_digest`. Use `ergora exp assess` to check exposure. A recurrence advises demotion. Use `ergora exp revert` with a reason and expected revision to restore the prior selection.
+Use `ergora exp adopt --verification receipt.json` with the record ID, selected digest and expected revision. Add `--strict` to exit 1 after recording a rejected or inconclusive verdict. Approval requires `--approve`. Positive cost also requires explicit authorization and an incremental cost and avoided failure ledger. Selection and rollback update local custody only. Host changes require a runtime witness. Use `ergora exp assess` to check exposure. A recurrence advises demotion. Use `ergora exp revert` with a reason and expected revision to restore the prior selection.
 
 After an interruption, get the current revision from `ergora exp decisions`. On Linux, reconciliation detects an exited local verifier directly, removes its private scratch directory and refuses to interrupt a live verifier. Remote recovery relies on lease expiry. Use `ergora exp reconcile --id "$id" --expected-revision "$revision" --resolution retry` to reserve it again or choose `abort` to reject it. Both reopening and approval verify all discriminator bytes. Assessment and rollback require the current selection's record ID even when a later selection reuses a digest.
 

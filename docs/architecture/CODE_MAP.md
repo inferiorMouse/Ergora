@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `307` files (`106,568` lines)
+- **Tracked Python modules**: `309` files (`107,747` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -16,7 +16,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/identity.py`** (19 lines) — Canonical JSON bytes used to bind stored and native receipts.
   - Public: `canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents` (58 files, 19,637 lines)
+## `agents` (58 files, 19,632 lines)
 
 - **`src/ergora/agents/__init__.py`** (0 lines)
 - **`src/ergora/agents/_job_controls.py`** (55 lines) — Verify local worker execution controls against the admitted isolation grant.
@@ -87,8 +87,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `launch()` (L22), `serve()` (L339), `probe()` (L417)
 - **`src/ergora/agents/mcp_audit.py`** (418 lines) — Authenticate native Task MCP receipts and prove continuous required byte coverage.
   - Public: `read_audit()` (L16), `verify_native()` (L32), `same_receipt()` (L43), `verify_preflight()` (L51), `native_receipt()` (L66), `validated_read_range()` (L101), ... (+4 more)
-- **`src/ergora/agents/mcp_paging.py`** (353 lines) — Fit byte and line reads to the serialized response budget without splitting UTF-8.
-  - Public: `class ReadOptions` (L16), `merge_byte_spans()` (L27)
+- **`src/ergora/agents/mcp_paging.py`** (342 lines) — Fit byte and line reads to the serialized response budget without splitting UTF-8.
+  - Public: `class ReadOptions` (L17), `merge_byte_spans()` (L28)
 - **`src/ergora/agents/mcp_resources.py`** (276 lines) — Resolve snapshot and artifact grants and index bounded source declarations.
   - Public: `is_inlined_in_prompt()` (L18), `is_optional_reference()` (L24), `is_required_attachment()` (L43), `repo_resource()` (L129), `remaining_external_slots()` (L162), `context_preview()` (L254)
 - **`src/ergora/agents/mcp_scope.py`** (249 lines) — Admit Skill attachments and publish immutable per-attempt tool and resource grants.
@@ -105,8 +105,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class RecipientBlocked` (L52), `require_supported_recipient()` (L56), `verified_source()` (L61), `check_wake_commands()` (L92), `verified_receipt_recovery()` (L100), `assignment_wait()` (L119), ... (+7 more)
 - **`src/ergora/agents/replay.py`** (129 lines) — Execute a frozen workflow case against a metered model and original tool fixtures.
   - Public: `class ReplayBudget` (L20), `class ReplayRequest` (L28), `run_case()` (L33)
-- **`src/ergora/agents/repo_views.py`** (367 lines) — Verify and publish sealed repository inventories and Git object descriptors.
-  - Public: `verify_repo_materialization()` (L110), `repo_view_inventory_paths()` (L202), `class RepoViewOptions` (L212), `materialize_repo_view()` (L334)
+- **`src/ergora/agents/repo_views.py`** (373 lines) — Verify and publish sealed repository inventories and Git object descriptors.
+  - Public: `verify_repo_materialization()` (L121), `repo_view_inventory_paths()` (L213), `class RepoViewOptions` (L223), `materialize_repo_view()` (L340)
 - **`src/ergora/agents/review_requests.py`** (486 lines) — Bind complete review sources to original, independently callable leaf inputs.
   - Public: `task_identity()` (L53), `prepare_graph_task()` (L90), `prepare()` (L125), `verify()` (L138), `prepare_finding()` (L235), `report()` (L388), ... (+1 more)
 - **`src/ergora/agents/run_admission.py`** (280 lines) — Prepare role input and validate composition permissions, backend binding and workspace.
@@ -128,7 +128,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/workflow_tools.py`** (120 lines) — Installed tool operations shared by standalone graph execution and its catalog.
   - Public: `operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot` (80 files, 33,765 lines)
+## `autopilot` (80 files, 34,117 lines)
 
 - **`src/ergora/autopilot/__init__.py`** (1 lines)
 - **`src/ergora/autopilot/_acceptance.py`** (299 lines) — Aggregate verified leaf receipts, review provenance and acceptance checks.
@@ -153,7 +153,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `leaf_resource_meter()` (L61), `generation()` (L74), `insert()` (L81), `notify()` (L93), `append_event()` (L100), `append_leaf_completed_event()` (L122), ... (+8 more)
 - **`src/ergora/autopilot/_evidence.py`** (91 lines) — Run-owned storage and Task MCP transport for frozen operator evidence.
   - Public: `split_attachment()` (L18), `task_mcp_parts()` (L35), `publish()` (L52), `compact()` (L61), `expand()` (L70)
-- **`src/ergora/autopilot/_external_wait.py`** (636 lines) — Single-owner lifecycle orchestration for workspace executor external_wait handoffs.
+- **`src/ergora/autopilot/_external_wait.py`** (635 lines) — Single-owner lifecycle orchestration for workspace executor external_wait handoffs.
   - Public: `cancelled_external_wait()` (L22), `suspend_live()` (L39), `suspend_on_recovery()` (L58), `suspend_entry_on_recovery()` (L84), `class PausedHeadMismatchError` (L95), `verify_paused_workspace_head()` (L99), ... (+11 more)
 - **`src/ergora/autopilot/_feedback.py`** (317 lines) — Validate required flow maps and extract bounded blocker references from leaf results.
   - Public: `extract_flow_map_identities()` (L44), `class FlowMapBlockError` (L65), `extract_advisory_blockers_for_leaf()` (L271)
@@ -165,8 +165,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/autopilot/_handoff_files.py`** (227 lines) — Validate handoff identifiers, normalized paths and bounded record values.
 - **`src/ergora/autopilot/_handoff_payloads.py`** (234 lines) — Build non-authorizing training and development payloads from accepted receipts.
 - **`src/ergora/autopilot/_handoff_receipts.py`** (302 lines) — Verify original attempts, ordered dependencies and handoff review coverage.
-- **`src/ergora/autopilot/_incident_projection.py`** (321 lines) — Read immutable round and attempt evidence without advancing an Autopilot run.
-  - Public: `class IncidentProjection` (L28), `raw_events()` (L131), `interrupted_reads()` (L158), `project_non_completed_incident()` (L231), `read()` (L240), `extract_workspace_diagnostic_signals()` (L307)
+- **`src/ergora/autopilot/_incident_projection.py`** (632 lines) — Read immutable round and attempt evidence without advancing an Autopilot run.
+  - Public: `class IncidentProjection` (L37), `verify_cancelled()` (L158), `failure_observation()` (L171), `raw_events()` (L216), `interrupted_reads()` (L243), `project_indexed_skills()` (L282), ... (+10 more)
 - **`src/ergora/autopilot/_invocation.py`** (522 lines) — Launch agent and custom backends, monitor liveness and capture writer outcomes.
   - Public: `execute_dispatch_unlocked()` (L474)
 - **`src/ergora/autopilot/_isolation_hints.py`** (61 lines) — Operator-only warnings about observed losses of requested isolation.
@@ -177,8 +177,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `clock_domain()` (L31), `admission_clock()` (L75), `require_manual_final()` (L91), `admit()` (L96), `require_clock()` (L114), `history()` (L119), ... (+6 more)
 - **`src/ergora/autopilot/_patches.py`** (274 lines) — Decode Git paths, index packet patches and enforce workspace exclusions.
   - Public: `diff_index()` (L216), `check_workspace_capture_exclusions_for_receipt()` (L251)
-- **`src/ergora/autopilot/_pauses.py`** (372 lines) — Derive operator choices and publish final and leaf checkpoint summaries.
-  - Public: `pause_at_leaf()` (L296), `pause_for_headroom()` (L367)
+- **`src/ergora/autopilot/_pauses.py`** (387 lines) — Derive operator choices and publish final and leaf checkpoint summaries.
+  - Public: `quality_facts()` (L172), `pause_at_leaf()` (L311), `pause_for_headroom()` (L382)
 - **`src/ergora/autopilot/_preverify.py`** (354 lines) — Detect changes between independent receipt verification and locked settlement.
   - Public: `class PreverifyStaleError` (L23), `preverify_round_workspace_evidence()` (L255), `entry_capture_key()` (L320), `verify_entry_capture()` (L338)
 - **`src/ergora/autopilot/_progression.py`** (347 lines) — Archive rounds, schedule revisions and settle benchmark evidence.
@@ -238,8 +238,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/autopilot/gpu_job_owner.py`** (61 lines) — Give a detached local GPU Job its own long-lived guard owner on Linux.
 - **`src/ergora/autopilot/handoff.py`** (502 lines) — Export and inspect accepted proposals and attach operator execution evidence.
   - Public: `class EvidenceSubmission` (L38), `export_execution_handoff()` (L83), `inspect_handoff()` (L241), `list_handoffs()` (L265), `attach_execution_evidence()` (L302), `verify_evidence_packet()` (L394), ... (+1 more)
-- **`src/ergora/autopilot/observer_input.py`** (831 lines) — Read complete original Autopilot telemetry without acquiring a run lock.
-  - Public: `read()` (L172), `read_incident_projection()` (L178), `lesson_evidence()` (L786)
+- **`src/ergora/autopilot/observer_input.py`** (858 lines) — Read complete original Autopilot telemetry without acquiring a run lock.
+  - Public: `read()` (L174), `read_incident_projection()` (L184), `lesson_evidence()` (L814)
 - **`src/ergora/autopilot/profiles.py`** (1235 lines) — Declarative Autopilot configuration parsing and reusable profile storage.
   - Public: `ensure_safe_dir()` (L175), `validate_profile_name()` (L192), `validate_checkpoint_target()` (L201), `looks_like_credential_key()` (L212), `declared_budget()` (L311), `timeout_ceiling()` (L322), ... (+23 more)
 - **`src/ergora/autopilot/slice_metrics.py`** (272 lines) — Committed workspace deltas and the slice policy frozen at development admission.
@@ -311,7 +311,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/data/drivers/mini.py`** (67 lines) — Runs in the optional mini-swe-agent environment; no Ergora imports required.
   - Public: `class ManagedLocalEnvironment` (L17), `main()` (L29)
 
-## `definitions` (8 files, 4,366 lines)
+## `definitions` (8 files, 4,375 lines)
 
 - **`src/ergora/definitions/__init__.py`** (0 lines)
 - **`src/ergora/definitions/agents.py`** (103 lines) — Static specialist recipes: verified bundles and an immutable-version library.
@@ -320,8 +320,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `read_json()` (L43), `convert_document()` (L50), `resource_changes_from_directory()` (L85), `check_path_spellings()` (L111), `inspect_bundle()` (L121), `shared_skill_sources()` (L176), ... (+2 more)
 - **`src/ergora/definitions/graph_contracts.py`** (512 lines) — Validate compiled workflow topology and bind semantic roles without runtime dependencies.
   - Public: `preset_id()` (L13), `preset_version()` (L19), `preset_leaf_path()` (L25), `has_workspace_permission()` (L34), `has_context_resource()` (L41), `workflow_identity()` (L51), ... (+19 more)
-- **`src/ergora/definitions/packages.py`** (307 lines) — Exact workflow dependency locks and offline definition installation.
-  - Public: `write_lock()` (L121), `write_preset_lock()` (L126), `sync()` (L276)
+- **`src/ergora/definitions/packages.py`** (316 lines) — Exact workflow dependency locks and offline definition installation.
+  - Public: `dependency_closure()` (L75), `write_lock()` (L130), `write_preset_lock()` (L135), `sync()` (L285)
 - **`src/ergora/definitions/skill_material.py`** (77 lines) — Frozen per-leaf Skill selections and exact prompt framing.
   - Public: `class SkillBindings` (L12), `rendered_bytes()` (L22), `uri()` (L26), `catalog_line()` (L30), `attachment_text()` (L35), `render_resource()` (L45), ... (+1 more)
 - **`src/ergora/definitions/skills.py`** (326 lines) — Agent Skills assets, content identities and atomic version-head history.
@@ -429,7 +429,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/graph/wake_evidence.py`** (371 lines) — Recipient bindings, guarded readback grants, recovery proofs, and original check evidence.
   - Public: `validate_recipient()` (L35), `require_recipient_binding()` (L44), `wake_intent()` (L55), `require_assignment_bindings()` (L61), `require_training_assignment_wait()` (L70), `assignment_intent()` (L84), ... (+17 more)
 
-## `improvement` (15 files, 6,938 lines)
+## `improvement` (17 files, 7,647 lines)
 
 - **`src/ergora/improvement/__init__.py`** (0 lines)
 - **`src/ergora/improvement/case_markdown.py`** (45 lines) — Bounded shared-case Markdown decoding for publication and frozen readers.
@@ -438,8 +438,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class NativePreparationConflict` (L51), `availability()` (L72), `read_preview()` (L142), `get_preview()` (L152), `inspect_proposal()` (L164), `prepare()` (L476), ... (+10 more)
 - **`src/ergora/improvement/evaluation.py`** (1002 lines) — Frozen evaluation inputs and candidate-bound evidence, independent of generators.
   - Public: `manifest_sha256()` (L26), `case_input_sha256()` (L42), `split_overlap()` (L46), `register()` (L73), `suite()` (L115), `listing()` (L138), ... (+14 more)
-- **`src/ergora/improvement/incident_clusters.py`** (331 lines) — Shared experiment failure signatures, sealed event references and downstream exposure counts.
-  - Public: `bounded_lists()` (L30), `evidence_reference()` (L97), `corroborated()` (L101), `failures()` (L109), `incident_key()` (L136), `clusters()` (L140), ... (+4 more)
+- **`src/ergora/improvement/incident_clusters.py`** (444 lines) — Shared experiment failure signatures, sealed event references and downstream exposure counts.
+  - Public: `bounded_lists()` (L31), `matches_outcome()` (L84), `evidence_reference()` (L121), `corroborated()` (L125), `failures()` (L133), `incident_key()` (L161), ... (+7 more)
 - **`src/ergora/improvement/kernel.py`** (278 lines) — ForgeKernel campaigns remain native; Ergora records project ownership and evidence.
   - Public: `validate_binding()` (L53), `available()` (L57), `listing()` (L80), `get()` (L86), `create()` (L172), `operate()` (L197), ... (+4 more)
 - **`src/ergora/improvement/lessons.py`** (417 lines) — Distill one verified terminal observation and recall bounded historical advice.
@@ -452,8 +452,12 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `source_url()` (L112), `validate_route()` (L122), `validate_observation()` (L134), `check_observation_host()` (L141), `validate_target()` (L148), `admit_research_request()` (L168), ... (+2 more)
 - **`src/ergora/improvement/retrospectives.py`** (783 lines) — Source-bound proposals; original inputs, memory, versions and adoption stay authoritative.
   - Public: `read_baseline_files()` (L124), `prepare()` (L166), `inspect_input()` (L213), `check()` (L279), `export()` (L295), `prepare_memory()` (L326), ... (+8 more)
-- **`src/ergora/improvement/rsi_custody.py`** (656 lines) — Revision-checked incident decisions and candidate selection in the v2 evidence store.
+- **`src/ergora/improvement/rsi_artifacts.py`** (327 lines) — Capture, authenticate and replay pinned RSI artifacts in fresh, owner-bound workspaces.
+  - Public: `read_file()` (L20), `class FrozenReplay` (L133), `freeze()` (L141), `authenticate()` (L162), `require_confinement()` (L215), `replay_phase()` (L226), ... (+1 more)
+- **`src/ergora/improvement/rsi_custody.py`** (701 lines) — Revision-checked incident decisions and candidate selection in the v2 evidence store.
   - Public: `dismiss_advisory()` (L43), `is_advisory_dismissed()` (L56), `optimization_id()` (L65), `hypothesis_key()` (L77), `reserve_triage()` (L169), `reconcile_optimization()` (L297), ... (+10 more)
+- **`src/ergora/improvement/rsi_feedback.py`** (224 lines) — Append-only operator quality evidence tied to verified run snapshots.
+  - Public: `inventory()` (L27), `check_fences()` (L119), `record()` (L127), `verified()` (L203), `incidents()` (L219)
 - **`src/ergora/improvement/rsi_policy.py`** (660 lines) — Milestone cadence and public evaluation suite rules for RSI.
   - Public: `class RsiCadencePolicy` (L36), `check_milestone_rsi_admission()` (L62), `validate_disjoint_public_suite()` (L106), `class ObserverBudget` (L111), `observe()` (L332), `measure_template_trial()` (L443), ... (+1 more)
 - **`src/ergora/improvement/shared_cases.py`** (403 lines) — Explicit local case lookup and append-only Markdown publication.
@@ -461,7 +465,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (19 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (25 files, 8,394 lines)
+## `interfaces` (25 files, 8,423 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
 - **`src/ergora/interfaces/_tui_input.py`** (148 lines) — Terminal input syntax, command catalog and results.
@@ -488,8 +492,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `preview()` (L119)
 - **`src/ergora/interfaces/definitions_http.py`** (146 lines) — Agent definition, workflow definition, and composition HTTP routes.
   - Public: `class DefinitionImportPayload` (L16), `class DefinitionRevisionPayload` (L20), `class WorkflowRevisionCheckPayload` (L27), `class DefinitionFilePayload` (L31), `class DefinitionDocumentPayload` (L38), `class CompositionSelectionPayload` (L43), ... (+3 more)
-- **`src/ergora/interfaces/exp_cli.py`** (258 lines) — Inspect experiment evidence and manage staged RSI decisions.
-  - Public: `register_exp_parser()` (L33), `render_advisory()` (L151), `write_all()` (L204), `handle_exp()` (L222), `maybe_emit_advisory()` (L242)
+- **`src/ergora/interfaces/exp_cli.py`** (287 lines) — Inspect experiment evidence and manage staged RSI decisions.
+  - Public: `register_exp_parser()` (L33), `render_advisory()` (L171), `write_all()` (L233), `handle_exp()` (L251), `maybe_emit_advisory()` (L271)
 - **`src/ergora/interfaces/http_models.py`** (11 lines) — Shared strict request models for the local control-plane HTTP routers.
   - Public: `class Payload` (L6), `class RevisionPayload` (L10)
 - **`src/ergora/interfaces/improvement_http.py`** (359 lines) — Improvement, retrospective, memory, skill, evaluation, and research HTTP routes.
@@ -531,15 +535,15 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/issues/writebacks.py`** (448 lines) — Explicit candidate writebacks; native observations never replace a send receipt.
   - Public: `prepare()` (L260), `prepare_label()` (L264), `status()` (L328), `send()` (L346), `observe()` (L402), `validate_storage()` (L434)
 
-## `operations` (6 files, 2,316 lines)
+## `operations` (6 files, 2,399 lines)
 
 - **`src/ergora/operations/__init__.py`** (0 lines)
 - **`src/ergora/operations/backups.py`** (842 lines) — Offline state snapshots; canonical records and their absolute paths stay intact.
   - Public: `info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
 - **`src/ergora/operations/evidence.py`** (293 lines) — Summarize local telemetry without changing or executing archive contents.
   - Public: `aggregate_evidence()` (L277)
-- **`src/ergora/operations/experience.py`** (504 lines) — Bounded read-only experiment evidence and zero-token incident collection.
-  - Public: `class Inventory` (L34), `list_runs()` (L57), `cluster_failures()` (L154), `dismiss_advisory()` (L173), `advisory_hint()` (L189), `class Selection` (L211), ... (+9 more)
+- **`src/ergora/operations/experience.py`** (587 lines) — Bounded read-only experiment evidence and zero-token incident collection.
+  - Public: `class Inventory` (L34), `list_runs()` (L57), `cluster_failures()` (L178), `dismiss_advisory()` (L197), `advisory_hint()` (L213), `class Selection` (L235), ... (+10 more)
 - **`src/ergora/operations/services.py`** (377 lines) — Explicit local service operations; Supervisor owns process lifetime and logs.
   - Public: `status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
 - **`src/ergora/operations/tools.py`** (300 lines) — Tool catalog and project readiness; selection never changes the reference runtime.
@@ -601,15 +605,15 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/runtime/windows_job.py`** (277 lines) — Windows process lifetime ownership shared by commands and source fetches.
   - Public: `class Job` (L38), `spawn_in_process_job()` (L219), `class SyncIoCanceller` (L247)
 
-## `storage` (12 files, 4,489 lines)
+## `storage` (12 files, 4,491 lines)
 
 - **`src/ergora/storage/__init__.py`** (0 lines)
 - **`src/ergora/storage/artifact_query.py`** (281 lines) — Bounded queries over byte-verified local artifacts.
   - Public: `bounded_integer()` (L37), `select_query_target()` (L226)
 - **`src/ergora/storage/artifacts.py`** (360 lines) — Content-addressed external artifacts and verified byte ranges of fixed files.
   - Public: `class EdgeIndexerSpec` (L36), `class ArtifactStore` (L52), `class VerifiedBlockFile` (L138), `handle_digest()` (L160), `validated_handles()` (L164), `class LocalReadOnlyArtifactStore` (L285)
-- **`src/ergora/storage/assets.py`** (1146 lines) — Immutable record decoding and bounded file trees with original content identity.
-  - Public: `class BundleCapacityError` (L30), `class WindowsReparsePointError` (L34), `check_document_tree()` (L38), `parse_json()` (L52), `observation_bytes()` (L75), `relative_path()` (L100), ... (+27 more)
+- **`src/ergora/storage/assets.py`** (1141 lines) — Immutable record decoding and bounded file trees with original content identity.
+  - Public: `class BundleCapacityError` (L30), `class WindowsReparsePointError` (L34), `check_document_tree()` (L38), `parse_json()` (L52), `observation_bytes()` (L75), `relative_path()` (L100), ... (+28 more)
 - **`src/ergora/storage/blobs.py`** (92 lines) — Durable, content-addressed binary artifacts.
   - Public: `put_blob()` (L40), `get_blob()` (L72), `verify_blob()` (L82), `verify_blobs()` (L90)
 - **`src/ergora/storage/candidate_exports.py`** (258 lines) — Read original candidate publications and their immutable creation and run receipts.
@@ -618,8 +622,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `remove_tree_at()` (L127)
 - **`src/ergora/storage/file_exchange.py`** (190 lines)
   - Public: `class ContractViolation` (L12), `require()` (L16), `identifier()` (L25), `safe_file()` (L30), `read_json()` (L50), `publish()` (L54), ... (+1 more)
-- **`src/ergora/storage/git.py`** (533 lines) — Offline, bounded Git objects shared by formal and advisory source readers.
-  - Public: `class GitLimits` (L38), `class GitOutput` (L46), `kill_session()` (L59), `drain_bounded()` (L67), `run_bounded()` (L118), `isolated_git_context()` (L216), ... (+9 more)
+- **`src/ergora/storage/git.py`** (540 lines) — Offline, bounded Git objects shared by formal and advisory source readers.
+  - Public: `class GitLimits` (L39), `class GitOutput` (L47), `kill_session()` (L60), `drain_bounded()` (L68), `run_bounded()` (L119), `isolated_git_context()` (L217), ... (+9 more)
 - **`src/ergora/storage/git_repository.py`** (489 lines) — Resolve trusted Git executables and repository metadata without running Git.
   - Public: `verify_ref_namespace_no_links()` (L316), `verify_worktree_git_dirs()` (L405)
 - **`src/ergora/storage/state.py`** (634 lines) — Durable local state shared by the CLI and control plane.

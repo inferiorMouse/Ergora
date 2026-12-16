@@ -5,13 +5,13 @@ description: Diagnose one sealed incident and recommend at most one staged chang
 
 ## Stage 2A
 
-Use a single read-only task-mcp leaf with write: [], shell: false, network: []. Check packet admission, project, snapshot and the observer cap of 5% of campaign time and cost. Pull raw slices through the host equivalent of ergora exp read --ref for the selected run. Cite offsets and hashes. Never trust summaries alone. Check current source, reproduction, clean controls and whether a guard acted correctly.
+Use one read-only task-mcp leaf with write: [], shell: false, network: []. Check admission, project, snapshot and the observer cap of 5% of campaign time and cost. Read original evidence with ergora exp read --ref. Cite offsets and hashes. Check reproduction, clean controls and whether a guard worked.
 
-Check ergora exp decisions for rejected or reverted hypothesis_key history. Reopen only with a causal_discriminator carrying evidence_digest and kind implementation_changed, mechanism_verified, capability_added or prior_eval_defect. A newer run or rephrased claim is insufficient.
+Check ergora exp decisions for rejected or reverted hypothesis_key history. Reopen only with a causal_discriminator carrying evidence_digest and kind implementation_changed, mechanism_verified, capability_added or prior_eval_defect. Rewording is insufficient.
 
 ## Sibling Sweep
 
-Record 1-2 bounded read-only grep or ast-grep queries, exact targets and hits or zero siblings. Enumerate the peer family side by side to find omission and symmetry bugs. Include tightly coupled fixes and list verified out-of-scope follow-ups with file and line separately.
+Record 1-2 bounded read-only grep or ast-grep queries, targets and hits or zero siblings. Compare peers for omissions. Include coupled fixes and list verified out-of-scope findings with file and line.
 
 ## Escalation Ladder
 
@@ -21,6 +21,8 @@ Record 1-2 bounded read-only grep or ast-grep queries, exact targets and hits or
 
 Return JSON with decision_kind NoChange and reason already_fixed, guard_worked, insufficient_evidence, not_reproduced, insufficient_budget, no_material_benefit, outside_authority or inconclusive.
 
-Otherwise return decision_kind RsiProposal with one atomic proposal. Include cluster_key, layer (L1 to L4), causal_signature, target_identity, intervention_class, canonical_intervention, applicability_scope, incumbent_digest and sibling_sweep. Use tool for L2 tools. Exclude incidental run IDs, dates, prose and commits from hypothesis identity.
+Otherwise return decision_kind RsiProposal with one proposal. Include cluster_key, layer, causal_signature, target {kind,id}, intervention_class, canonical_intervention, applicability_scope, incumbent_digest and sibling_sweep. Use file for L4 or L2 tool. Select workflow, agent or skill by witnessed tree digest at a dispatched leaf. Require independent replay and control with exact dependency pins (--dep). Adoption changes custody only. Unread skills and declared digests give no exposure.
 
-Stage dev-loop for L4 or L2 tools and template-forge for L1, L2 skills or L3 with --no-advance --acceptance-isolation detached-worktree, auto_accept: false, final_accept: human. Never start a builder, edit a verifier, push, merge or adopt.
+Check exp feedback evidence for quality_escape. Require a verified verdict and independent evidence for false approvals. Count exhausted producer loops separately. Review-only objections can detect real defects.
+
+Stage dev-loop for L4 or L2 tools and template-forge otherwise with --no-advance --acceptance-isolation detached-worktree, auto_accept: false, final_accept: human. Never launch a builder, edit a verifier, push, merge or adopt.

@@ -3865,8 +3865,6 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
 
     # Observer input verifies the host-validation failure without falsifying provider telemetry.
     run_dir = state.root / "autopilot" / "runs" / admitted["run_id"]
-    _tokens, _signals = observer_input._failed_lesson(State(state.root, read_only=True), run_dir, failed)
-    assert _signals[0]["signature"] == f"host_validation/{_agent_receipts.INVALID_TRIAL_FEEDBACK}"
     snapshot_digest = workflow_definitions.inspect_manifest(run_dir / "manifest")["manifest"]["root"]["digest"]
     lessons = observer_input.lesson_evidence(State(state.root), "opt-demo", admitted["run_id"], snapshot_digest)
     assert lessons["verified"] is True, lessons

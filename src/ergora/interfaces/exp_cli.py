@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from ergora.improvement import incident_clusters, rsi_custody
+from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
 from ergora.operations import experience
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
@@ -20,7 +20,7 @@ _ACTIONS = {
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "adopt": rsi_custody.record_verification_and_adopt,
-    "receipt": rsi_custody.verification_receipt,
+    "receipt": rsi_custody.verification_receipt, "feedback": experience.record_feedback,
     "verify": rsi_custody.verify_candidate_in_subprocess, "reconcile": rsi_custody.reconcile_optimization,
     "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
 }
@@ -42,7 +42,7 @@ def register_exp_parser(commands):
             if name != "assess":
                 parser.add_argument("--expected-revision", required=True, type=int)
         else:
-            parser.add_argument("--project", required=name in {"inspect", "dismiss"})
+            parser.add_argument("--project", required=name in {"inspect", "dismiss", "feedback"})
         parser.add_argument("--json", action="store_true")
         return parser
 
@@ -82,18 +82,25 @@ def register_exp_parser(commands):
     inspect.add_argument("--milestone", required=True)
     inspect.add_argument("--out", type=Path, dest="out_dir")
 
+    _feedback_arguments(action("feedback", "Attach independent evidence to a verified outcome"))
+
     dismiss = action("dismiss", "Dismiss a project cluster for this version of Ergora")
     dismiss.add_argument("--cluster", dest="cluster_key", required=True)
     dismiss.add_argument("--reason")
 
     triage = action("triage", "Reserve a sealed incident and record a read-only triage decision")
     triage.add_argument("--packet", type=Path, required=True)
-    triage.add_argument("--policy", type=Path, help="JSON observer budget and structured decision")
+    triage.add_argument("--policy", type=Path, help=(
+        "JSON object with optional budget_ratio (<=0.05), campaign_budget {tokens,wall_seconds}, "
+        "decision {decision_kind: NoChange, reason} or {decision_kind: RsiProposal, proposal}. "
+        "Proposal fields include cluster_key, layer, causal_signature, target {kind,id} "
+        "(file|workflow|agent|skill), intervention_class, canonical_intervention, "
+        "applicability_scope {project,workflow,node}, incumbent_digest and sibling_sweep."))
     triage.add_argument("--budget-ratio", type=float)
     action("decisions", "List staged and historical optimization decisions")
     verify = action("verify", "Run a trusted verifier and emit a signed replay receipt")
     verify.description = (
-        "Run verifier.py candidate.py <mode> on frozen copies. In replay mode the incumbent must exit 1 "
+        "Run verifier.py candidate-path <mode> on frozen copies. In replay mode the incumbent must exit 1 "
         "with empty stderr and the candidate must exit 0. In control mode the candidate must exit 0. "
         "The signed JSON on stdout includes the verdict. Save it with --out for exp adopt --verification. "
         "Recover a lost handoff with exp receipt using the current revision from exp decisions."
@@ -103,6 +110,7 @@ def register_exp_parser(commands):
         parser.add_argument("--out", type=Path, help="Atomically save the signed JSON receipt without replacing a different file")
     for name in ("before", "after", "verifier"):
         verify.add_argument("--" + name, required=True, type=Path)
+    verify.add_argument("--dep", dest="deps", action="append", type=Path, default=[], help="Pinned dependency bundle directory (repeatable)")
     verify.add_argument("--timeout", default=30, type=float, help="Seconds per replay phase")
     verify.add_argument("--reported-cost-complete", action="store_true", help="Confirm complete accounting or the verdict is inconclusive")
     verify.add_argument("--delta-cost", required=True, type=float,
@@ -124,6 +132,18 @@ def register_exp_parser(commands):
     action("revert", "Restore the prior selection").add_argument("--reason", required=True)
 
 
+def _feedback_arguments(feedback):
+    feedback.add_argument("run_id")
+    feedback.add_argument("--kind", choices=rsi_feedback.KINDS, required=True)
+    feedback.add_argument("--defect-class", required=True)
+    feedback.add_argument("--summary", required=True, help="Concise observation (up to 512 characters)")
+    feedback.add_argument("--leaf")
+    evidence = feedback.add_mutually_exclusive_group(required=True)
+    evidence.add_argument("--evidence-file", type=Path)
+    evidence.add_argument("--evidence-run")
+    evidence.add_argument("--evidence-commit")
+
+
 def _document(path):
     raw = read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True)
     value = assets.parse_json(raw.decode("utf-8"), "experiment document", finite=True, bounded=True)
@@ -141,7 +161,7 @@ def _options(args):
         if args.out is not None and (args.out.exists() or args.out.is_symlink()):
             raise ValueError("Receipt output already exists. Choose a new file")
         options["replay"] = rsi_custody.CandidateReplay(**{k: options.pop(k) for k in
-            ("before", "after", "verifier", "reported_cost_complete", "delta_cost", "path_b_authorized", "ledger")})
+            ("before", "after", "verifier", "reported_cost_complete", "delta_cost", "path_b_authorized", "ledger", "deps")})
     if args.operation == "adopt":
         options["promotion"] = rsi_custody.Promotion(options.pop("verification_receipt"), options.pop("selected_digest"),
                                                      options.pop("operator_approved"))
@@ -164,8 +184,16 @@ def render_advisory(hint, *, home=None):
                                            "--cluster", dismiss["cluster_key"]])}
 
 
-def _decision(doc):
+def _decision(doc, home):
     result = dict(doc)
+    if activation := doc.get("activation"):
+        guidance = dict(activation)
+        prefix = ["ergora", "--home", str(home)] if home is not None else ["ergora"]
+        commands = {"workflow": ["workflow", "import"], "agent": ["workflow", "agents", "import"],
+                    "skill": ["project", "skill", "import", doc["project"]]}
+        guidance["commands"] = [shlex.join([*prefix, *commands[item["kind"]], item["source"]])
+                                for item in guidance.pop("imports")]
+        result["activation"] = guidance
     if triage := doc.get("triage"):
         role = triage["triage_skill_role"]
         result["triage"] = {k: v for k, v in triage.items() if k != "triage_skill_role"}
@@ -183,10 +211,10 @@ def _render(result, home):
     if hint := result.get("rsi_advisory"):
         result = {**result, "rsi_advisory": render_advisory(hint, home=home)}
     if "decisions" in result:
-        result = {**result, "decisions": [_decision(doc) for doc in result["decisions"]]}
+        result = {**result, "decisions": [_decision(doc, home) for doc in result["decisions"]]}
         if len(canonical_json_bytes(result)) >= MAX_OUTPUT_BYTES:
             return incident_clusters.bounded_lists(result)
-    return _decision(result)
+    return _decision(result, home)
 
 
 def _write_receipt(path, encoded):
@@ -197,8 +225,9 @@ def _write_receipt(path, encoded):
             else:
                 assets.write_exclusive_bytes_at(fd, path.name, encoded)
         except FileExistsError:
-            if read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True) != encoded:
-                raise ValueError("Receipt output already exists with different content") from None
+            with assets.without_publication_recovery():
+                if read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True) != encoded:
+                    raise ValueError("Receipt output already exists with different content") from None
 
 
 def write_all(buffer, data: bytes) -> None:
@@ -220,7 +249,7 @@ def _emit_utf8(encoded):
 
 
 def handle_exp(args):
-    state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage"}, existing_only=True)
+    state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage", "feedback"}, existing_only=True)
     try:
         result = _render(_ACTIONS[args.operation](state, **_options(args)), state.root if args.home is not None else None)
     except (KeyError, TypeError, AttributeError) as error:

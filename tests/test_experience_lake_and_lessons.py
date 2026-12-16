@@ -86,7 +86,7 @@ def test_inventory_forward_clusters_and_run_filters(lake, capsys):
     diff = experience.diff_runs(lake, _HOST, _HEALTHY, leaf=_NODE)
     assert diff == _cli(lake, capsys, "diff", _HOST, _HEALTHY, "--leaf", _NODE)
     assert diff["a"]["prompt_bytes"] == 55 and diff["a"]["attempt_count"] == 1
-    assert {"workflow_digest", "failures", "prompt_bytes"} <= set(diff["changed"])
+    assert {"manifest_digest", "failures", "prompt_bytes"} <= set(diff["changed"])
     assert _files(lake.root) == before
 
 
@@ -102,6 +102,7 @@ def test_authorized_event_slices_and_packet(lake, capsys, tmp_path):
     expected = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()[2:14]
     assert data["content"].encode() == expected and hashlib.sha256(expected).hexdigest() == data["slice_sha256"]
     assert experience.read_ref(lake, _HOST, ref, grep_pattern="no-such-text")["size"] == 0
+    assert experience.read_ref(lake, _HOST, ref, length=4, grep_pattern="absent")["next_offset"] == 4
     for bad in ("../../ergora.sqlite3", "0" * 64, experience.show_run(lake, _FIRST)["evidence_refs"][0]["ref_id"]):
         with pytest.raises(ValueError, match="reference"):
             experience.read_ref(lake, _HOST, bad)
@@ -127,6 +128,12 @@ def test_advisory_budget_json_and_versioned_dismissal(lake, capsys, monkeypatch)
     clock = [10.0]
     monkeypatch.setattr(experience, "monotonic", lambda: clock[0])
     monkeypatch.setattr(incident_clusters, "monotonic", lambda: clock[0])
+    with monkeypatch.context() as snapshot:
+        snapshot.setattr(State, "read_query", lambda *args, **kwargs: pytest.fail("Unexpected secondary read"))
+        assert experience.advisory_hint(lake, _HOST)
+        ticks = iter((10.0, 10.1))
+        snapshot.setattr(experience, "monotonic", lambda: next(ticks, 10.1))
+        assert experience.advisory_hint(lake, _HOST) is None
     for rid in (_HEALTHY, _REMOTE, _GUARD):
         assert experience.advisory_hint(lake, rid) is None
     assert experience.advisory_hint(lake, _FIRST, window_runs=1) is None
@@ -346,8 +353,10 @@ def test_live_wal_and_failed_snapshot_are_distinct(lake):
         db.execute("UPDATE autopilot_runs SET fencing_epoch=7 WHERE run_id=?", (_HOST,))
         assert experience.show_run(lake, _HOST)["fencing_epoch"] == 7
         assert db.execute("SELECT COUNT(*) FROM optimizations").fetchone()[0] == 0
-    with pytest.raises(ValueError, match="Completed runs"):
-        _incident_projection.project_non_completed_incident(lake, lake.root, {"status": "completed"})
+    completed = "1" * 16
+    _seed(lake, completed, "completed", [])
+    with pytest.raises((ValueError, OSError), match="manifest|Manifest"):
+        observer_input.read_incident_projection(lake, completed)
 
 
 def test_identical_retry_and_agent_clusters(tmp_path):
@@ -676,3 +685,16 @@ def test_verified_budget_checkpoint_observes_operator_tightening(tmp_path, monke
     group, = packet["incidents"]
     assert group["distinct_runs"] == 2 and group["decision"] == "observing"
     assert not experience.advisory_hint(state, _FIRST)
+
+
+def test_evidence_utf8_page_boundary(lake):
+    rid = "9" * 16
+    _seed(lake, rid, "failed", [("leaf_failed", {"error": "问题 🔎"})])
+    ref = experience.show_run(lake, rid)["evidence_refs"][0]["ref_id"]
+    raw = experience.read_ref(lake, rid, ref)["content"].encode()
+    split = raw.index("🔎".encode())
+    first = experience.read_ref(lake, rid, ref, length=split + 3)
+    assert first["next_offset"] == split and first["slice_sha256"] == hashlib.sha256(raw[:split]).hexdigest()
+    rest = experience.read_ref(lake, rid, ref, offset=first["next_offset"])
+    assert rest["next_offset"] is None and (first["content"] + rest["content"]).encode() == raw
+    assert experience.read_ref(lake, rid, ref, offset=split + 1)["encoding"] == "base64"

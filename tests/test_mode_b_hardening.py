@@ -695,11 +695,8 @@ def test_stagnation_advisory_counts_falsified_diagnostic_rounds_but_not_pure_pro
 
 
 def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None, require_file: tuple[str, str] | None = None):
-    argv, stdin_text = workspace_reply(request, reply)
-    program = argv[2].replace(
-        "'structured_output': reply}}",
-        "'structured_output': reply, 'usage': {'input_tokens': 100, 'output_tokens': 20, 'total_tokens': 120}}}",
-    )
+    usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    argv, stdin_text = workspace_reply(request, reply, usage=usage)
     prefix = ""
     if drop_file is not None:
         name, text = drop_file
@@ -713,7 +710,7 @@ def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | Non
             f"actual = (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).read_text(encoding='utf-8'); "
             f"assert actual == {expected!r}, actual; "
         )
-    argv[2] = prefix + program
+    argv[2] = prefix + argv[2]
     return argv, stdin_text
 
 
@@ -843,6 +840,9 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     assert observed["tokens"] == 480 and attempt1_id in observed["failed_attempts"]
     lessons = observer_input.lesson_evidence(state, "demo", paused["run_id"], snapshot)
     assert lessons["verified"] is True and lessons["metered_tokens"] == 480
+    assert observer_input.read_incident_projection(state, paused["run_id"])["completeness"] == "verified"
+    (run_dir / "artifacts/workspace" / f"ws-{attempt1_id}.md").write_text("Unexpected pre-resume report")
+    assert observer_input.read_incident_projection(state, paused["run_id"])["completeness"] == "incomplete"
 
 
 def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
@@ -1016,7 +1016,8 @@ def test_native_malformed_external_wait_supports_retry_failed_and_lesson_evidenc
             if attempts == 1:
                 # Lone surrogate INSIDE first 500 chars + >500-char unknown key tests both sanitization and truncation parity.
                 bad_raw = '{"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "w", "\\ud800' + ("k" * 560) + '": 1}}'
-                return _metered_workspace_reply(request, {"summary": "Bad wait", "artifacts": {"response": bad_raw}})
+                return _metered_workspace_reply(request, {"summary": "Bad wait", "artifacts": {"response": bad_raw}},
+                                                drop_file=("progress.txt", "Partial result"))
             return _metered_workspace_reply(request, {"summary": "Fixed", "artifacts": {"response": "Recovered cleanly"}})
         if request.role == "experiment-planner":
             return _metered_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Proceed"}})
@@ -1040,13 +1041,19 @@ def test_native_malformed_external_wait_supports_retry_failed_and_lesson_evidenc
     retried = engine.retry_failed_run(state, run["run_id"])
     assert retried["status"] == "awaiting_acceptance", retried.get("stop_reason")
     assert attempts == 2
+    prior = run["node_states"]["root/execute"]["last_run_id"]
+    projection = observer_input.read_incident_projection(state, run["run_id"])
+    assert projection["completeness"] == "verified"
+    assert {row["attempt"] for row in projection["captures"]} == {prior, retried["node_states"]["root/execute"]["last_run_id"]}
+    (run_dir / "artifacts/workspace" / f"ws-{prior}.receipt.json").unlink()
+    assert observer_input.read_incident_projection(state, run["run_id"])["completeness"] == "incomplete"
 
 
 @pytest.mark.usefixtures("source_task_mcp")
 def test_external_wait_crash_recovery_reopened_state_and_tamper_boundaries(campaign, monkeypatch):
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
-    config["budget"] = {"max_rounds": 1}
+    config["budget"] = {"max_rounds": 1, "wall_seconds": 60, "min_leaf_start_seconds": 55}
     now_t = [2000.0]
     exec_calls = 0
 
@@ -1121,7 +1128,14 @@ def test_external_wait_crash_recovery_reopened_state_and_tamper_boundaries(campa
     with state.transaction() as db:
         db.execute("UPDATE external_operations SET result_document=? WHERE op_id=?", (json.dumps(op["result_document"]), op["op_id"]))
     external_ops.resolve_external_operation(State(state.root), op["op_id"], action="complete")
-    settled = engine.advance_run(State(state.root), recovered["run_id"], clock=lambda: now_t[0])
+    paused = engine.advance_run(State(state.root), recovered["run_id"], clock=lambda: now_t[0])
+    assert paused["pending_decision"]["reason"] == "insufficient_leaf_headroom"
+    view = observer_input.read_incident_projection(state, paused["run_id"])
+    assert view["completeness"] == "verified" and not view["captures"]
+    assert any(item["attempt"] == attempt_id and item["verified"] for item in view["attempts"])
+    decision = engine.DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"],
+                                      clock=lambda: now_t[0], wall_seconds=120)
+    settled = engine.decide_run(state, paused["run_id"], "extend", decision)
     assert settled["status"] == "awaiting_acceptance", settled.get("stop_reason")
     assert exec_calls == 2
     assert 16.0 <= settled["execution_elapsed_seconds"] < 23.0

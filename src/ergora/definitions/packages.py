@@ -72,6 +72,15 @@ def _check_portable_inventory(files: dict, directories: Iterable[str] = ()) -> N
         _remember_path(relative, names)
 
 
+def dependency_closure(home: Path, root: dict, supplied: list[tuple[str, dict]]) -> tuple[dict, ...]:
+    """Compile with exact unpublished dependencies and return their dependency-first pins."""
+    definition = root["definition"]
+    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+    drafts = {workflows._ref_key(workflows._reference(doc, kind)): doc for kind, doc in supplied}
+    composition = workflows._compile_candidate(home, root, grant, drafts)
+    return tuple(ref for ref in workflows.bundle_references(composition) if ref != composition["root"])
+
+
 def _locked_packages(home: Path, composition: dict) -> list[dict]:
     libraries = _libraries(home)
     result = []

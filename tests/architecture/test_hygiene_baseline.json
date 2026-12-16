@@ -242,7 +242,6 @@
     "test_registrations.py": 3,
     "test_review_packets.py": 6,
     "test_review_partitions.py": 1,
-    "test_rsi_custody_and_triage.py": 4,
     "test_rsi_incident_replay.py": 2,
     "test_rsi_policy.py": 3,
     "test_schema_contracts.py": 1,

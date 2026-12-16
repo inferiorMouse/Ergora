@@ -478,18 +478,22 @@ def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_
     event = _read_event(attempt, artifact, data["sha256"], data["size"], 0, 50, "a" * 64)
     reads = mcp_audit.verify_reads(scope, _audit_bytes(scope, [event]), delivered_output_digests=frozenset({"a" * 64}))
     assert set(reads["optional_references_read"]) == {artifact}
-    projection = _incident_projection.project_non_completed_incident(State(state.root, read_only=True), directory, run)
+    projection = observer_input.read_incident_projection(state, run["run_id"])
+    embedded = projection["skill_digests"][path]["ergora-evidence-report"]
+    assert projection["skill_sources"][path]["ergora-evidence-report"] == "embedded"
+    original = {path: {"ergora-evidence-report": embedded}}
     expected = {path: {"local-guide": doc["digest"]}}
-    assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
+    assert projection["skill_digests"] == original and projection["indexed_skills_unread"] == expected
     eof = _read_event(attempt, artifact, data["sha256"], data["size"], data["size"], 0, "b" * 64)
     empty = mcp_audit.verify_reads(scope, _audit_bytes(scope, [eof]), delivered_output_digests=frozenset({"b" * 64}))
     assert "optional_references_read" not in empty
-    _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **empty}})
-    assert projection["skill_digests"] == {} and projection["indexed_skills_unread"] == expected
-    _incident_projection._project_index_reads(projection, index, {attempt: {"node": "root/other", **reads}})
-    assert projection["skill_digests"] == {}
-    _incident_projection._project_index_reads(projection, index, {attempt: {"node": path, **reads}})
-    assert projection["skill_digests"] == expected and projection["indexed_skills_unread"] == {}
+    _incident_projection.project_indexed_skills(projection, state, run, {}, {attempt: {"node": path, **empty}})
+    assert projection["skill_digests"] == original and projection["indexed_skills_unread"] == expected
+    _incident_projection.project_indexed_skills(projection, state, run, {}, {attempt: {"node": "root/other", **reads}})
+    assert projection["skill_digests"] == original
+    _incident_projection.project_indexed_skills(projection, state, run, {}, {attempt: {"node": path, **reads}})
+    assert projection["skill_digests"] == {path: {**original[path], **expected[path]}}
+    assert projection["indexed_skills_unread"] == {}
 
 
 @pytest.mark.parametrize("description", ["Short", "字" * 255])
@@ -710,11 +714,9 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
         elif request.role != "experiment-planner":
             candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
             reply = {"summary": "Approved", "decision": "approve", **trial_review(candidate, baseline, delta="+12%")}
-        argv, stdin = workspace_reply(request, reply)
+        argv, stdin = workspace_reply(request, reply, usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120})
         if request.role == "implementer" and len(writers) == 1:
             argv[4] = json.dumps([{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}])
-        argv[2] = argv[2].replace("'structured_output': reply}}",
-                                  "'structured_output': reply, 'usage': {'input_tokens': 100, 'output_tokens': 20, 'total_tokens': 120}}}")
         return argv, stdin
 
     monkeypatch.setattr(AntigravityBackend, "command", command)

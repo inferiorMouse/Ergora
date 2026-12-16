@@ -10,20 +10,24 @@ import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
 
 from ergora.autopilot import observer_input
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import rsi_artifacts
 from ergora.improvement import rsi_custody as custody
 from ergora.interfaces import cli, exp_cli
 from ergora.operations import experience
-from ergora.runtime import process_identity
+from ergora.runtime import landlock, process_identity
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
 from ergora.storage.state import State, now
+
+requires_landlock = pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported,
+                                       reason="Linux Landlock verification")
 
 
 @pytest.fixture
@@ -43,7 +47,7 @@ def incident(tmp_path, monkeypatch):
     })
     packet = experience.inspect_incidents(state, project="demo", run_ids=[rid], milestone="stage", out_dir=tmp_path)
     proposal = {"cluster_key": packet["incidents"][0]["cluster_key"], "layer": "L4", "causal_signature": "busy",
-                "target_identity": "reader", "intervention_class": "repair", "canonical_intervention": "retry once",
+                "target": {"kind": "file", "id": "reader"}, "intervention_class": "repair", "canonical_intervention": "retry once",
                 "applicability_scope": {"project": "demo"}, "incumbent_digest": sha256_bytes(b"old"),
                 "sibling_sweep": "Checked the two SQLite read paths"}
     return state, packet, {"decision_kind": "RsiProposal", "proposal": proposal}
@@ -187,6 +191,7 @@ def _proposal_overhead(incident, tmp_path):
     return len(canonical_json_bytes(baseline)) - len(sweep.encode())
 
 
+@requires_landlock
 def test_full_proposal_survives_retry_and_wider_revision(incident, tmp_path, capsys):
     state, _, decision = incident
     decision["proposal"]["sibling_sweep"] = "x" * (61_440 - _proposal_overhead(incident, tmp_path))
@@ -206,6 +211,7 @@ def test_full_proposal_survives_retry_and_wider_revision(incident, tmp_path, cap
 
 
 @pytest.mark.parametrize("complete", [False, True])
+@requires_landlock
 def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_path, capsys, complete):
     state, packet, decision = incident
     overhead = _proposal_overhead(incident, tmp_path)
@@ -242,12 +248,13 @@ def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_pa
     assert _cli(state, capsys, "decisions", "--json") == {"decisions": [verdict], "truncated": False}
 
 
+@requires_landlock
 def test_verification_lease_starts_after_artifact_preparation(staged, capsys, monkeypatch):
     state, doc, args = staged
     start = datetime(2030, 1, 1, tzinfo=UTC)
     prepared = start + timedelta(minutes=10)
     clock = start
-    read = custody.read_regular_bytes
+    read = rsi_artifacts.read_file
 
     class Clock(datetime):
         @classmethod
@@ -261,7 +268,7 @@ def test_verification_lease_starts_after_artifact_preparation(staged, capsys, mo
         return read(path, **kwargs)
 
     monkeypatch.setattr(custody, "datetime", Clock)
-    monkeypatch.setattr(custody, "read_regular_bytes", delayed_read)
+    monkeypatch.setattr(rsi_artifacts, "read_file", delayed_read)
     for timeout in ("1e11", "1e300"):
         assert "lease" in _cli(state, capsys, *args, "--delta-cost=0", "--timeout", timeout, code=2)
         assert clock == start and custody.list_optimizations(state)["decisions"] == [doc]
@@ -272,26 +279,26 @@ def test_verification_lease_starts_after_artifact_preparation(staged, capsys, mo
 
 
 @pytest.mark.parametrize("number", ["nan", "inf", "-inf"])
-def test_nonfinite_before_replay_or_budget_writes(staged, capsys, number):
+def test_nonfinite_before_replay_or_budget_writes(staged, capsys, number, monkeypatch):
     state, doc, args = staged
-    marker = state.root.parent / "started"
-    Path(args[-1]).write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    replay = Mock(wraps=rsi_artifacts.replay_phase)
+    monkeypatch.setattr(rsi_artifacts, "replay_phase", replay)
     for flag in ("--delta-cost", "--timeout"):
         options = ["--delta-cost=0"] if flag == "--timeout" else []
         assert "finite" in _cli(state, capsys, *args, *options, f"{flag}={number}", code=2)
     error = _cli(state, capsys, "triage", "--packet", state.root.parent / "incident-packet.json",
                  f"--budget-ratio={number}", code=2)
     assert "budget" in error
-    assert not marker.exists() and custody.list_optimizations(state)["decisions"] == [doc]
+    replay.assert_not_called()
+    assert custody.list_optimizations(state)["decisions"] == [doc]
     with state.connect() as db:
         assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
 
 
-def test_malformed_ledger_fails_before_publication_or_replay(staged, capsys, tmp_path):
+def test_malformed_ledger_fails_before_publication_or_replay(staged, capsys, tmp_path, monkeypatch):
     state, doc, args = staged
-    marker = tmp_path / "started"
-    verifier = Path(args[-1])
-    verifier.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n" + verifier.read_text())
+    replay = Mock(wraps=rsi_artifacts.replay_phase)
+    monkeypatch.setattr(rsi_artifacts, "replay_phase", replay)
     ledger = tmp_path / "ledger.json"
     verify = [*args, "--delta-cost=1", "--reported-cost-complete", "--path-b-authorized", "--ledger", ledger]
     valid = {"incremental_cost": 1, "avoided_failure": "timeout"}
@@ -299,13 +306,34 @@ def test_malformed_ledger_fails_before_publication_or_replay(staged, capsys, tmp
                     {"avoided_failure": "  "}, {"avoided_failure": 2}, {"extra": 1}):
         ledger.write_bytes(canonical_json_bytes({**valid, **invalid}))
         assert "ledger" in _cli(state, capsys, *verify, code=2)
-        assert not marker.exists()
+        replay.assert_not_called()
         assert custody.list_optimizations(state)["decisions"] == [doc]
         with state.connect() as db:
             assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
     ledger.write_bytes(canonical_json_bytes(valid))
     assert _cli(state, capsys, *verify)["verdict"] == "eligible"
-    assert marker.exists()
+    assert replay.call_count == 3
+
+
+def test_unavailable_landlock_preserves_custody(staged, capsys, monkeypatch):
+    state, doc, args = staged
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(False, None, "", "", 0, "unavailable"))
+    assert "Linux Landlock" in _cli(state, capsys, *args, "--delta-cost=0", code=2)
+    assert custody.list_optimizations(state)["decisions"] == [doc]
+    with state.connect() as db:
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
+
+
+@requires_landlock
+def test_rejected_replay_leaves_no_artifact_blobs(staged, capsys):
+    state, doc, args = staged
+    with state.connect() as db:
+        count = db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0]
+        assert "dependencies" in _cli(state, capsys, *args, "--delta-cost=0", "--dep", args[-1], code=2)
+        Path(args[args.index("--before") + 1]).write_bytes(b"wrong incumbent")
+        assert "incumbent" in _cli(state, capsys, *args, "--delta-cost=0", code=2)
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == count
+    assert custody.list_optimizations(state)["decisions"] == [doc]
 
 
 def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
@@ -321,6 +349,7 @@ def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
 @pytest.mark.parametrize(("delta", "complete", "verdict", "expected"), [
     ("0", True, "eligible", "adopted"), ("1", True, "rejected", "rejected"), ("0", False, "inconclusive", "inconclusive"),
 ])
+@requires_landlock
 def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_path, capsys, delta, complete, verdict, expected):
     state, doc, args = staged
     path = tmp_path / "receipt.json"
@@ -354,6 +383,7 @@ def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_pa
 
 
 @pytest.mark.parametrize("defect", ["verdict", "key"])
+@requires_landlock
 def test_receipt_authentication_rejects_rebound_blobs(staged, capsys, tmp_path, defect):
     state, doc, args = staged
     signed = _cli(state, capsys, *args, "--delta-cost=0", "--reported-cost-complete")
@@ -400,6 +430,7 @@ def test_experiment_stdout_handles_short_writes(staged, monkeypatch, guarded):
     assert output.endswith(b"\n")
 
 
+@requires_landlock
 def test_strict_adoption_yaml_is_utf8(incident, tmp_path, capsys):
     incident[2]["proposal"]["sibling_sweep"] = "核验"
     state, doc, args = _stage(incident, tmp_path)
@@ -416,6 +447,7 @@ def test_strict_adoption_yaml_is_utf8(incident, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("unbuffered", [False, True])
+@requires_landlock
 def test_strict_adoption_preserves_failure_on_closed_stdout(staged, tmp_path, unbuffered):
     state, doc, args = staged
     env = {**os.environ, "PYTHONIOENCODING": "latin-1"}
@@ -441,6 +473,7 @@ def test_strict_adoption_preserves_failure_on_closed_stdout(staged, tmp_path, un
     assert current["status"] == "rejected" and current["revision"] == signed["revision"] + 1
 
 
+@requires_landlock
 def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident, capsys, tmp_path):
     state, doc, args = staged
     signed = _cli(state, capsys, *args, "--delta-cost=1", "--reported-cost-complete", "--out", tmp_path / "signed")
@@ -512,6 +545,7 @@ _READONLY_CACHE = (
 )
 
 
+@requires_landlock
 def test_verifier_cleans_nonempty_readonly_cache(staged, capsys):
     state, _, args = staged
     verifier = Path(args[-1])
@@ -522,18 +556,18 @@ def test_verifier_cleans_nonempty_readonly_cache(staged, capsys):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux PID generation and SIGKILL recovery")
 @pytest.mark.parametrize("resolution", ["retry", "abort"])
+@requires_landlock
 def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     state, doc, args = staged
     root = state.root / "tmp"
     other = root / "rsi-unrelated"
     other.mkdir(parents=True)
-    marker = state.root.parent / "ready"
-    Path(args[-1]).write_text(_READONLY_CACHE + f"import time\nPath({str(marker)!r}).touch()\ntime.sleep(30)\n")
+    Path(args[-1]).write_text(_READONLY_CACHE + "import time\nPath('ready').touch()\ntime.sleep(30)\n")
     command = [sys.executable, "-m", "ergora", "--home", str(state.root), "exp", *args, "--delta-cost=0"]
     with subprocess.Popen(command) as child:
         try:
             deadline = time.monotonic() + 15
-            while not marker.exists():
+            while not list(root.glob("rsi-*/before/output/ready")):
                 assert child.poll() is None and time.monotonic() < deadline
                 time.sleep(0.02)
             active, = custody.list_optimizations(state)["decisions"]
@@ -542,8 +576,8 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
                          "--resolution", resolution, "--json"]
             assert "interrupted" in _cli(state, capsys, *reconcile, code=2)
             scratch, = set(root.iterdir()) - {other}
-            assert (scratch / "before" / "candidate.py").read_bytes() == b"old"
-            assert (scratch / "before" / "cache" / "item").is_file()
+            assert (scratch / "before" / "candidate").read_bytes() == b"old"
+            assert (scratch / "before" / "output" / "cache" / "item").is_file()
             (scratch / "external").symlink_to(other, target_is_directory=True)
             other.chmod(0o750)
         finally:

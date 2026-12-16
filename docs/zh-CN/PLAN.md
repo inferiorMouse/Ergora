@@ -6,13 +6,15 @@
 
 ## 当前交付
 
-第 4C 步通过 565 项，第 5A 步通过 387 项，跳过 4 项 Windows 专用测试。[故障决策](delivery/graph-execution.md#故障决策)将提案与材料包一并提交，重试时保持原有额度，实验命令以 UTF-8 完整输出。
+[分类型故障托管](delivery/graph-execution.md#分类型故障托管)把回放绑定到文件和资源包。评估核对实际执行、跨尝试读取和各次写入凭证。真实服务回放仍待验证。
+
+第 4C、5A 和 5B-1 步的合并检查分别通过 565、387 和 378 项。第 5A 步跳过 4 项 Windows 专用测试。[故障决策](delivery/graph-execution.md#故障决策)将提案与材料包一并提交，重试时保持原有额度，实验命令以 UTF-8 完整输出。
 
 [项目技能与审查轮换](delivery/graph-execution.md#项目技能与审查轮换)现已覆盖等待和重试期间的输出摘要核验、停止后的认证读取、材料包快照隔离和单个超限技能的跳过。
 
 [故障与资料查询核验](delivery/graph-execution.md#故障与资料查询核验)在记录提案前重新读取回执，公网资料连通性探测只连接已核验的地址。控制台按工具能力显示网址观察表单。
 
-[计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档，超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。[Linux 测试分组](delivery/site-and-wheel.md#linux-测试分组)覆盖 90 个模块、6 组并行，缩短 HTTP 服务器清理等待后总耗时从 81.58 秒降至 27.41 秒（121 项通过）。
+[计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档，超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。[Linux 测试分组](delivery/site-and-wheel.md#linux-测试分组)现将 94 个模块分为 6 组。
 
 第二阶段 A 已接入[测试质量提示](delivery/foundation-hardening.md#自动测试质量提示)，测试 AST 上限为 80K。第二阶段 B 将依据 W0 测量分批整改。
 

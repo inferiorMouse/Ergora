@@ -3,10 +3,10 @@
   "agents/backend_adapters/codex.py": 692,
   "agents/invocation.py": 1048,
   "agents/job_tool.py": 634,
-  "autopilot/_projections.py": 1571,
+  "autopilot/_projections.py": 1569,
   "autopilot/_scheduler.py": 1938,
   "autopilot/engine.py": 1684,
-  "autopilot/observer_input.py": 764,
+  "autopilot/observer_input.py": 763,
   "autopilot/profiles.py": 1084,
   "autopilot/supervisor.py": 687,
   "definitions/workflows.py": 2127,
@@ -15,9 +15,9 @@
   "improvement/evaluation.py": 885,
   "improvement/retrospectives.py": 708,
   "interfaces/autopilot_cli.py": 1190,
-  "interfaces/cli.py": 1618,
+  "interfaces/cli.py": 1602,
   "operations/backups.py": 760,
   "runtime/gpu_pool.py": 1554,
   "runtime/landlock.py": 1546,
-  "storage/assets.py": 997
+  "storage/assets.py": 984
 }

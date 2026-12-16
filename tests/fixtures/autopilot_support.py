@@ -186,7 +186,7 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
-def workspace_reply(request, reply, *, read=True, omit_last_byte=False):
+def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
     init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
@@ -227,11 +227,11 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False):
         "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
         ") for i, u in enumerate(req_uris)] if p else None; "
         "(p.stdin.close(), p.wait()) if p else None; "
-        "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
+        "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply, **json.loads(sys.argv[6])}}), flush=True)"
     )
     return [
         sys.executable, "-c", program,
-        json.dumps(mcp_argv), json.dumps(reads), cid, json.dumps(init_ev), json.dumps(reply),
+        json.dumps(mcp_argv), json.dumps(reads), cid, json.dumps(init_ev), json.dumps(reply), json.dumps({"usage": usage} if usage else {}),
     ], "\n"
 
 

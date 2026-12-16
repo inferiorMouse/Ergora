@@ -6,13 +6,15 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-Step 4C passed 565 tests. Step 5A passed 387 with four Windows-only skips. [Incident decisions](delivery/graph-execution.md#incident-decisions) store proposals and packets atomically, preserve retry limits and complete UTF-8 experiment output.
+[Typed incident custody](delivery/graph-execution.md#typed-incident-custody) binds replay to files and bundles. Assessment checks actual dispatch, reads across attempts and each writer capture. Live provider replay remains open.
+
+Steps 4C, 5A and 5B-1 passed 565, 387 and 378 tests respectively. Step 5A skipped four Windows-only cases. [Incident decisions](delivery/graph-execution.md#incident-decisions) store proposals and packets atomically and preserve retry limits. Experiment commands complete UTF-8 writes.
 
 [Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) checks sealed transcripts across waits and retries, preserves verified reads after STOP and isolates packet snapshots and oversized Skills.
 
 [Incident and research checks](delivery/graph-execution.md#incident-and-research-checks) recheck live receipts before recording a proposal, pin public research probes to validated addresses and gate URL observation controls by tool capability.
 
-[Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover 90 modules across 6 groups with faster HTTP server teardown (`0f2e0d36` to `ccc8519b`, 81.58s to 27.41s, 121 passed).
+[Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) now cover 94 modules in six groups.
 
 Phase 2A integrates [automatic test hygiene](delivery/foundation-hardening.md#automatic-test-hygiene) with an 80K test AST limit. Phase 2B will use W0 measurements for waves W1–W4.
 

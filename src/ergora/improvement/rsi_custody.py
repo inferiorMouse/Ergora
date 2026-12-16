@@ -16,12 +16,12 @@ from pathlib import Path
 
 from ergora import __version__
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
-from ergora.improvement import incident_clusters
+from ergora.improvement import incident_clusters, rsi_artifacts
 from ergora.improvement.rsi_policy import ObserverBudget
-from ergora.runtime import process_identity, processes
+from ergora.runtime import process_identity
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
-from ergora.storage.assets import check_document_tree, fixed_directory, is_link, read_regular_bytes
+from ergora.storage.assets import check_document_tree, fixed_directory, is_link
 from ergora.storage.cleanup import remove_tree_at
 from ergora.storage.state import State, now
 
@@ -74,8 +74,8 @@ def _semantic(value):
     return " ".join(value.split()) if isinstance(value, str) else value
 
 
-def hypothesis_key(causal_signature, target_identity, intervention_class, canonical_intervention, applicability_scope):
-    return canonical_sha256(_semantic([causal_signature, target_identity, intervention_class,
+def hypothesis_key(causal_signature, target, intervention_class, canonical_intervention, applicability_scope):
+    return canonical_sha256(_semantic([causal_signature, target, intervention_class,
                                        canonical_intervention, applicability_scope]))
 
 
@@ -324,10 +324,51 @@ def _verify_discriminator(state, discriminator):
     blobs.verify_blob(state, _digest(discriminator["evidence_digest"]))
 
 
+def _target(packet, proposal, scope, intervention_class):
+    target = proposal.get("target", {})
+    if not isinstance(target, dict) or ("target" in proposal and target.keys() != {"kind", "id"}):
+        raise ValueError("Invalid artifact target")
+    kind = proposal.get("artifact_kind", target.get("kind"))
+    layer = proposal["layer"]
+    digest = _digest(proposal.get("incumbent_digest"))
+    allowed = {"workflow", "agent", "skill"} if layer in {"L1", "L3"} else {"file"}
+    if layer == "L2" and intervention_class != "tool":
+        allowed = {"skill"}
+    if "artifact_kind" in proposal or target:
+        if not isinstance(kind, str) or kind not in allowed or target.get("kind", kind) != kind:
+            raise ValueError("Conflicting artifact kind or intervention layer")
+        allowed = {kind}
+    if allowed == {"file"}:
+        return {"kind": "file", "id": _text(target.get("id"))}
+    group = next((g for g in packet["incidents"] if g["cluster_key"] == proposal.get("cluster_key")), None)
+    if not group:
+        raise ValueError("Expected an admitted cluster")
+    matches = {(k, (run.get("artifact_ids") or {}).get(digest)) for run in packet["runs"]
+               if run["run_id"] in group["run_ids"] for k in allowed
+               if incident_clusters.witnessed(run, k, digest, scope.get("node"))}
+    if len(matches) != 1:
+        raise ValueError("Conflicting or unwitnessed incumbent digest")
+    kind, identity = matches.pop()
+    if not identity or target.get("id", identity) != identity:
+        raise ValueError("Unwitnessed artifact target")
+    return {"kind": kind, "id": identity}
+
+
+def _skill_source(packet, proposal, scope):
+    group = next(g for g in packet["incidents"] if g["cluster_key"] == proposal["cluster_key"])
+    sources = {run["skill_sources"][path][name]
+               for run in packet["runs"] if run["run_id"] in group["run_ids"]
+               for path in run["dispatched_leaves"] if not scope.get("node") or path == scope["node"]
+               for name, digest in run["skill_digests"].get(path, {}).items() if digest == proposal["incumbent_digest"]}
+    if len(sources) != 1:
+        raise ValueError("Ambiguous witnessed Skill origin")
+    return sources.pop()
+
+
 def _proposal(packet, proposal):
-    allowed = {"layer", "applicability_scope", "causal_signature", "target_identity", "intervention_class",
+    allowed = {"layer", "applicability_scope", "causal_signature", "intervention_class",
                "canonical_intervention", "hypothesis_key", "cluster_key", "incumbent_digest", "sibling_sweep",
-               "causal_discriminator"}
+               "causal_discriminator", "artifact_kind", "target"}
     if proposal.keys() - allowed:
         raise ValueError("Unexpected proposal fields")
     layer = proposal.get("layer")
@@ -339,18 +380,22 @@ def _proposal(packet, proposal):
     scope = {k: _text(v) for k, v in scope.items()}
     if scope.get("project", packet["project"]) != packet["project"]:
         raise ValueError("Invalid applicability scope")
-    fields = {k: _text(proposal.get(k)) for k in ("causal_signature", "target_identity", "intervention_class")}
+    fields: dict = {k: _text(proposal.get(k)) for k in ("causal_signature", "intervention_class")}
+    target = _target(packet, proposal, scope, fields["intervention_class"])
+    fields["target"] = target
     change = _semantic(proposal.get("canonical_intervention"))
     if not change or not isinstance(change, str | dict):
         raise ValueError("Expected one canonical intervention")
     key = hypothesis_key(**fields, canonical_intervention=change, applicability_scope=scope)
     if proposal.get("hypothesis_key", key) != key:
         raise ValueError("Hypothesis identity mismatch")
+    if target["kind"] == "skill":
+        fields["skill_source"] = _skill_source(packet, proposal, scope)
     tool = fields["intervention_class"] == "tool"
     kind = "code_repair" if layer == "L4" or (layer == "L2" and tool) else "template_evolution"
     builder = {"builder_kind": kind, "execution_mode": "staged_no_advance", "isolation": "detached-worktree",
                "auto_accept": False, "final_accept": "human"}
-    return {**fields, "layer": layer, "canonical_intervention": change, "applicability_scope": scope,
+    return {**fields, "artifact_kind": target["kind"], "layer": layer, "canonical_intervention": change, "applicability_scope": scope,
             "cluster_key": _digest(proposal.get("cluster_key")), "incumbent_digest": _digest(proposal.get("incumbent_digest")),
             "hypothesis_key": key, "sibling_sweep": _text(proposal.get("sibling_sweep")), "builder": builder,
             "causal_discriminator": proposal.get("causal_discriminator")}
@@ -368,6 +413,7 @@ def _decision_fields(state, packet, decision, read_projection):
     fields = _proposal(packet, decision["proposal"])
     fields["evidence_refs"] = incident_clusters.verify_triage_evidence(
         state, packet, fields["cluster_key"], read_projection=read_projection)
+    fields["target_taxonomy"] = next(g["taxonomy"] for g in packet["incidents"] if g["cluster_key"] == fields["cluster_key"])
     fields["failure_classes"] = sorted({item["taxonomy"] for item in packet["incidents"]})
     return {"decision_kind": kind, **fields}
 
@@ -421,29 +467,10 @@ class CandidateReplay:
     delta_cost: float
     path_b_authorized: bool = False
     ledger: dict | None = None
+    deps: tuple[Path, ...] = ()
 
 
-def _artifact(path):
-    return read_regular_bytes(path, max_bytes=8_388_608, reject_symlink_ancestors=True)
-
-
-def _run_replay(root, phase, payload, verifier, timeout):
-    work = root / phase
-    work.mkdir()
-    script, candidate = work / "verify.py", work / "candidate.py"
-    script.write_bytes(verifier)
-    candidate.write_bytes(payload)
-    mode = "control" if phase == "control" else "replay"
-    result = processes.run([sys.executable, "-I", "-B", str(script), str(candidate), mode],
-                           work, work / "output", timeout, env={})
-    if result["status"] == "timed_out":
-        raise TimeoutError("Candidate replay timed out")
-    if result.get("subtree_cleanup") or result["status"] not in {"failed", "succeeded"}:
-        raise ValueError("Unconfirmed replay cleanup")
-    # An unhandled exception also exits 1 and cannot witness the intended baseline failure.
-    if phase == "before" and (work / "output/stderr.txt").stat().st_size:
-        raise ValueError("Expected a clean baseline failure signal")
-    return result["returncode"], _artifact(script) == verifier and _artifact(candidate) == payload
+_SIGNED = ("source_paths", "artifact_kind", "target", "snapshot_blob", "incumbent_snapshot_blob", "bundle_meta", "applicability_scope")
 
 
 def _sign(key, receipt):
@@ -474,19 +501,22 @@ def _preflight(replay, timeout):
 
 def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision, replay: CandidateReplay, timeout: float = 30):
     _preflight(replay, timeout)
-    before, after, verifier = map(_artifact, (replay.before, replay.after, replay.verifier))
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
-    if doc["status"] != "proposed" or sha256_bytes(before) != doc["incumbent_digest"] or before == after:
+    if doc["status"] != "proposed":
         raise ValueError("Invalid proposal or incumbent binding")
-    blobs.put_blob(state, before)
-    selected, verifier_digest = blobs.put_blob(state, after), blobs.put_blob(state, verifier)
-    with state.transaction() as db:
-        building = _save(db, doc, "building")
-        lease = _lease(timeout)
-        verifying = _save(db, building, "verifying", candidate_digest=selected, verifier_digest=verifier_digest, **lease)
+    rsi_artifacts.require_confinement()
+    with rsi_artifacts.freeze(state, doc, replay) as (frozen, pending):
+        planned = {**doc, **frozen.bindings, "revision": expected_revision + 2}
+        receipt = _receipt(planned, replay, dict.fromkeys(("before", "after", "control"), -2147483648), False)
+        if len(canonical_json_bytes({**receipt, "verdict": "inconclusive", "signature": "0" * 64})) > MAX_OUTPUT_BYTES:
+            raise ValueError("Bindings exceed the signed receipt size limit")
+        with state.transaction() as db:
+            building = _save(db, doc, "building")
+            verifying = _save(db, building, "verifying", **frozen.bindings, **_lease(timeout))
+            pending.publish(state, db)
     try:
-        return _verify(state, verifying, replay, (before, after, verifier), timeout)
+        return _verify(state, verifying, replay, frozen, timeout)
     except BaseException:
         with state.transaction() as db:
             current = _load(db, optimization_id)
@@ -495,20 +525,23 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
         raise
 
 
-def _verify(state, verifying, replay, artifacts, timeout):
-    before, after, verifier = artifacts
-    optimization_id, selected = verifying["id"], verifying["candidate_digest"]
-    codes = {}
-    immutable = True
-    with _scratch(state, verifying) as scratch:
-        for phase, payload in (("before", before), ("after", after), ("control", after)):
-            codes[phase], unchanged = _run_replay(scratch, phase, payload, verifier, timeout)
-            immutable &= unchanged and _artifact(replay.verifier) == verifier
-    receipt = {"optimization_id": optimization_id, "revision": verifying["revision"] + 1, "selected_digest": selected,
+def _receipt(verifying, replay, codes, immutable):
+    return {**{k: verifying[k] for k in _SIGNED}, "optimization_id": verifying["id"], "revision": verifying["revision"] + 1, "selected_digest": verifying["candidate_digest"],
                "incumbent_digest": verifying["incumbent_digest"], "verifier_digest": verifying["verifier_digest"],
                "exit_codes": codes, "child_process_isolated": True, "verifier_immutable": immutable,
                "reported_cost_complete": replay.reported_cost_complete, "delta_cost": replay.delta_cost,
                "path_b_authorized": replay.path_b_authorized, "ledger": replay.ledger}
+
+
+def _verify(state, verifying, replay, artifacts, timeout):
+    optimization_id = verifying["id"]
+    codes = {}
+    immutable = True
+    with _scratch(state, verifying) as scratch:
+        for phase in ("before", "after", "control"):
+            codes[phase], unchanged = rsi_artifacts.replay_phase(state, scratch / phase, phase, artifacts, timeout)
+            immutable &= unchanged and rsi_artifacts.read_file(replay.verifier) == artifacts.verifier
+    receipt = _receipt(verifying, replay, codes, immutable)
     # Seal after child cleanup. A lost response can recover this exact receipt without rerunning.
     receipt["verdict"] = _verdict(receipt)
     key = secrets.token_bytes(32)
@@ -551,11 +584,11 @@ def _authenticate(state, doc, selected):
     signature = _digest(receipt.pop("signature", None))
     if not hmac.compare_digest(_sign(blobs.get_blob(state, doc["key_blob"]), receipt), signature):
         raise ValueError("Invalid verification signature")
-    expected = {"optimization_id": doc["id"], "selected_digest": selected, "incumbent_digest": doc["incumbent_digest"],
+    expected = {**{k: doc[k] for k in _SIGNED}, "optimization_id": doc["id"], "selected_digest": selected, "incumbent_digest": doc["incumbent_digest"],
                 "verifier_digest": doc["verifier_digest"], "revision": doc["revision"] - int(doc["status"] == "eligible")}
     if selected != doc["candidate_digest"] or any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("Verification receipt binding mismatch")
-    blobs.get_blob(state, selected)
+    rsi_artifacts.authenticate(state, doc)
     verdict = _verdict(receipt)
     if receipt.get("verdict") != verdict:
         raise ValueError("Verification verdict mismatch")
@@ -574,11 +607,11 @@ def verification_receipt(state, *, optimization_id, expected_revision):
 def _head(db, doc):
     # Active rows form a stack. A revert removes exactly one owner, even for a reused digest.
     row = db.execute("""SELECT document FROM optimizations WHERE project=? AND id GLOB 'rsi:v1:*'
-        AND json_extract(document,'$.target_identity')=? AND json_extract(document,'$.adopted_at') IS NOT NULL
+        AND json_extract(document,'$.artifact_kind')=? AND json_extract(document,'$.target.id')=? AND json_extract(document,'$.adopted_at') IS NOT NULL
         ORDER BY json_extract(document,'$.reverted_at') IS NULL DESC,
                  json_extract(document,'$.reverted_at') DESC, json_extract(document,'$.selection_depth') DESC,
                  json_extract(document,'$.adopted_at') DESC LIMIT 1""",
-        (doc["project"], doc["target_identity"])).fetchone()
+        (doc["project"], doc["artifact_kind"], doc["target"]["id"])).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -589,13 +622,14 @@ def _require_head(db, doc):
         raise ValueError("Expected an active adoption, candidate may have been superseded")
 
 
-def _approve(state, db, doc):
+def _approve(state, db, doc, activation):
     head = _head(db, doc)
     if head and head["selected_digest"] != doc["incumbent_digest"]:
         raise ValueError("Incumbent changed since proposal")
     previous = head if head and head["status"] in _ACTIVE else None
     _allowed(state, db, doc["project"], doc["hypothesis_key"], doc["causal_discriminator"])
     return _save(db, doc, "adopted", selected_digest=doc["candidate_digest"], operator_approved=True, adopted_at=now(),
+                 **activation,
                  previous_optimization_id=previous["id"] if previous else None,
                  selection_depth=previous.get("selection_depth", 0) + 1 if previous else 1)
 
@@ -613,12 +647,14 @@ def record_verification_and_adopt(state, *, optimization_id, expected_revision, 
     if canonical_sha256(promotion.verification_receipt) != doc.get("verification_blob"):
         raise ValueError("Invalid verification receipt or state")
     status, _ = _authenticate(state, doc, _digest(promotion.selected_digest))
+    approve = status == "eligible" and promotion.operator_approved is True
+    activation = rsi_artifacts.activation(state, doc) if approve else None
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] == "verifying":
             current = _save(db, current, status)
-        if status == "eligible" and promotion.operator_approved is True:
-            return _approve(state, db, current)
+        if activation is not None:
+            return _approve(state, db, current, activation)
         return current
 
 
@@ -630,10 +666,12 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
     metrics = incident_clusters.adoption_metrics(state, doc, after_runs, read_projection)
     status = doc["status"]
     assessment = "insufficient_exposure"
-    if metrics["eligible_exposures"]:
+    if metrics["target_evaluable"]:
         assessment = "recurrence" if metrics["target_failure_rate"] else "clean"
         if status != "demotion_recommended":
             status = "demotion_recommended" if assessment == "recurrence" else "observed"
+    if metrics["new_quality_escapes"]:
+        status, assessment = "demotion_recommended", "quality_escape"
     with state.transaction() as db:
         current = _load(db, optimization_id, doc["revision"])
         _require_head(db, current)
@@ -644,11 +682,18 @@ def revert_adoption(state, *, optimization_id, expected_revision, reason):
     reason = _text(reason)
     if len(canonical_json_bytes(reason)) > 2048 + 2:  # Include the two JSON string delimiters.
         raise ValueError("Revert reason exceeds 2048 bytes after JSON escaping")
+    with state.connect() as db:
+        doc = _load(db, optimization_id, expected_revision)
+        _require_head(db, doc)
+    activation = rsi_artifacts.activation(state, doc, revert=True)
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
         _require_head(db, doc)
+        # The signed receipt retains the source paths. A reverted selection no longer owns a verifier.
+        for key in ("source_paths", "verification_owner", "verification_started_at", "verification_lease_expires_at"):
+            doc.pop(key, None)
         reverted = _save(db, doc, "reverted", reason=reason, reverted_at=now(),
-                         selected_digest=doc["incumbent_digest"])
+                         selected_digest=doc["incumbent_digest"], **activation)
         head = _head(db, doc)
         if (not head or head["selected_digest"] != reverted["selected_digest"]
                 or (head["id"] if head["status"] in _ACTIVE else None) != doc.get("previous_optimization_id")):
