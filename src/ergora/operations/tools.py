@@ -10,7 +10,6 @@ import tempfile
 import time
 from copy import deepcopy
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import ergora.agents.backends as agent_backends
 import ergora.agents.invocation as agents
@@ -21,6 +20,7 @@ from ergora.agents import workflow_tools
 from ergora.configuration import catalog as components
 from ergora.execution.capabilities import execution_capability_matrix
 from ergora.runtime import processes
+from ergora.storage import urls
 from ergora.storage.state import State
 
 
@@ -100,6 +100,9 @@ def _local_check(binding: dict, repo: Path) -> dict:
     elif tool == "forgekernel":
         check.update(kernel.available(binding), runtime="native ForgeKernel campaign; candidate only")
         check["remediation"].append("Use the pinned Forge installer, verify its task, Claude credentials and GPU, then evaluate the candidate independently.")
+    elif tool == "search-endpoint":
+        check.update(authentication="not_required", version="not_applicable")
+        check["remediation"].append("Probe tests TCP to the next hop only. Run a research query to verify search results.")
     elif tool == "reme":
         check["authentication"] = ("credentials_present" if os.environ.get(binding["token_env"]) else "credentials_missing") if binding.get("token_env") else "external"
         check["remediation"].append("Start the ReMe endpoint and set the named token environment variable if required; run memory sync to verify its protocol and authorization.")
@@ -114,15 +117,12 @@ def _local_check(binding: dict, repo: Path) -> dict:
     return check
 
 
-def _connectivity_probe(address: str) -> tuple[str, list[str]]:
-    endpoint = urlsplit(address if "://" in address else "//" + address)
-    if endpoint.scheme not in ("", "http", "https"):
-        raise ValueError("Unsupported endpoint scheme")
-    port = endpoint.port
-    if port is None:
-        port = 443 if endpoint.scheme == "https" else 80
-    if not endpoint.hostname or not port:
-        raise ValueError("Missing endpoint host/port")
+def _connectivity_probe(binding: dict) -> tuple[str, list[str]]:
+    endpoint = urls.parse_http_url(binding["endpoint"])
+    proxy = urls.proxy_for(endpoint, urls.parse_proxy_policy(binding))
+    if proxy:
+        endpoint = urls.parse_http_url(proxy)
+    port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
     # DNS and TCP both run in the bounded child. No credentials or application data are sent.
     return ("connectivity", [sys.executable, "-c",
         "import socket,sys; socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=30).close()",
@@ -147,9 +147,9 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> Non
         except (OSError, ValueError):
             check.update(installed=False, probe_status="failed", task_availability="blocked")
             return
-    elif tool == "reme":
+    elif tool in ("reme", "search-endpoint"):
         try:
-            commands.append(_connectivity_probe(binding["endpoint"]))
+            commands.append(_connectivity_probe(binding))
         except ValueError:
             check.update(connectivity="invalid_endpoint", probe_status="failed", task_availability="blocked")
             return

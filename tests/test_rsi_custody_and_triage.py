@@ -608,3 +608,21 @@ def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(
     record = rsi.reserve_triage(state, project="demo", packet=packet)
     assert experience.show_run(state, _FIRST)["decisions"] == [record]
     assert experience.show_run(state, "b" * 16)["decisions"] == []
+
+
+def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, packet):
+    rid, digest = "c" * 16, "f" * 64
+    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+    _seed(state, rid, digest=digest)
+    with state.transaction() as db:
+        db.execute("DELETE FROM autopilot_events WHERE run_id=? AND seq=2", (rid,))
+        for seq, kind in enumerate(("leaf_failed", "transport_retry", "leaf_dispatched", "leaf_completed"), 2):
+            details = {"agent_run_id": rid + ("1" if seq <= 3 else "2"), "node": _NODE, "round": 1}
+            if kind == "leaf_failed":
+                details["error"] = "connection reset"
+            event = {"event": kind, "details": details, "timestamp": now(), "seq": seq, "run_id": rid}
+            db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, seq, kind, now(), json.dumps(event)))
+    metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
+    assert metrics["eligible_exposures"] == 1 and metrics["verified_completion_rate"] == 1
+    assert metrics["new_failure_classes"] == []

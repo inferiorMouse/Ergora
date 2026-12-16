@@ -19,7 +19,8 @@ from urllib.request import (
     getproxies_environment,
 )
 
-_CONTROL_OR_SPACE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home", ".corp")
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
@@ -40,6 +41,7 @@ class ParsedHttpUrl:
     hostname: str
     port: int | None
     path: str
+    query: str = ""
 
     @property
     def is_loopback(self) -> bool:
@@ -76,18 +78,24 @@ def _parse_port(parts: SplitResult) -> int | None:
     return port
 
 
-def parse_http_url(url: str, *, allow_trailing_dot: bool = False) -> ParsedHttpUrl:
-    """Validate URL syntax without rewriting its spelling or applying caller transport policy."""
+def _split_http_url(url: str, allow_query: bool) -> SplitResult:
     if not isinstance(url, str) or not url:
         raise ValueError("Expected a non-empty URL string without whitespace or control characters")
-    if _CONTROL_OR_SPACE.search(url):
+    if CONTROL_OR_SPACE_RE.search(url):
         raise ValueError("HTTP(S) URL contains forbidden whitespace or control characters")
-    if "?" in url or "#" in url:
+    if "\\" in url:
+        raise ValueError("HTTP(S) URL contains a backslash")
+    if ("?" in url and not allow_query) or "#" in url:
         raise ValueError("HTTP(S) URL must be without a query or fragment")
     try:
-        parts = urlsplit(url)
+        return urlsplit(url)
     except ValueError:
         raise ValueError("HTTP(S) URL has an invalid authority") from None
+
+
+def parse_http_url(url: str, *, allow_trailing_dot: bool = False, allow_query: bool = False) -> ParsedHttpUrl:
+    """Validate URL syntax without rewriting its spelling or applying caller transport policy."""
+    parts = _split_http_url(url, allow_query)
     if parts.scheme not in ("http", "https"):
         raise ValueError("Expected an absolute HTTP(S) URL")
     if parts.username is not None or parts.password is not None:
@@ -99,7 +107,7 @@ def parse_http_url(url: str, *, allow_trailing_dot: bool = False) -> ParsedHttpU
         _validate_ipv6(hostname, parts.netloc)
     elif not _valid_dns_or_ipv4(hostname, allow_trailing_dot=allow_trailing_dot):
         raise ValueError("HTTP(S) URL has an invalid hostname")
-    return ParsedHttpUrl(parts.scheme, hostname, _parse_port(parts), parts.path)
+    return ParsedHttpUrl(parts.scheme, hostname, _parse_port(parts), parts.path, parts.query)
 
 
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
@@ -153,7 +161,7 @@ def require_public_host(host: str) -> None:
     try:
         address = ipaddress.ip_address(name)
     except ValueError:
-        public = ("." in name and not name.endswith((".localhost", ".local", ".internal", ".lan", ".home", ".corp"))
+        public = ("." in name and not name.endswith(LOCAL_HOST_SUFFIXES)
                   and not re.fullmatch(r"(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*", name))
     else:
         public = is_public_unicast_ip(address)
@@ -164,7 +172,7 @@ def require_public_host(host: str) -> None:
 def redact_proxy_url(url: str) -> str:
     """Return only a validated origin. Never echo malformed operator input."""
     try:
-        if not isinstance(url, str) or _CONTROL_OR_SPACE.search(url) or any(ch in url for ch in "#?\\"):
+        if not isinstance(url, str) or CONTROL_OR_SPACE_RE.search(url) or any(ch in url for ch in "#?\\"):
             raise ValueError
         if any(unicodedata.category(ch) in ("Cf", "Cs") for ch in url):
             raise ValueError
@@ -285,18 +293,33 @@ def pinned_opener(addresses: list[tuple]):
     return build_opener(ProxyHandler({}), _NoRedirect(), PinnedHTTPHandler(), PinnedHTTPSHandler())
 
 
-def open_http(request: Request, *, timeout: float, policy: ProxyPolicy, resolve=None):
+def public_proxy_addresses(proxy: str) -> list[tuple]:
+    """Require every possible proxy dial to be public, including DNS answers."""
+    target = parse_http_url(proxy)
+    require_public_host(target.hostname)
+    try:
+        addresses = socket.getaddrinfo(target.hostname, target.port or 80, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError("Cannot resolve public research proxy") from None
+    if not addresses or not all(isinstance(row[4][0], str) and is_public_unicast_ip(row[4][0]) for row in addresses):
+        raise ValueError("Expected a public research proxy")
+    return addresses
+
+
+def open_http(request: Request, *, timeout: float, policy: ProxyPolicy, resolve=None, public_proxy=False):
     """Make one request without ambient proxy discovery or automatic redirects."""
-    target = parse_http_url(request.full_url.partition("?")[0], allow_trailing_dot=True)
+    target = parse_http_url(request.full_url, allow_trailing_dot=True, allow_query=True)
     proxy = proxy_for(target, policy)
     if proxy:
         if target.scheme == "http" and any(request.has_header(k) for k in ("Authorization", "Private-token")):
             raise ValueError("Cannot proxy authenticated plaintext HTTP")
         # For HTTPS, set_proxy sets the tunnel target. HTTPSConnection.connect
         # dials the proxy, runs CONNECT via _tunnel(), then verifies target TLS.
-        request.add_unredirected_header("Host", urlsplit(request.full_url).netloc)
+        request.add_unredirected_header("Host", request.host)
         parts = urlsplit(proxy)
         request.set_proxy(parts.netloc + ("" if parts.port else ":80"), "http")
+        if public_proxy and policy.proxy_mode == "explicit":
+            return pinned_opener(public_proxy_addresses(proxy)).open(request, timeout=timeout)
     elif resolve:
         return pinned_opener(resolve()).open(request, timeout=timeout)
     return build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout)

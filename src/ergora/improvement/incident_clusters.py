@@ -12,7 +12,7 @@ from ergora.storage.state import State
 
 _FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired",
              "checkpoint_waiting", "budget_exhausted")
-_PASSIVE = {"guard_worked", "infra_external"}
+PASSIVE_TAXONOMIES = {"guard_worked", "infra_external"}
 _BUDGET = {"budget_exhausted", "wall_timeout", "InsufficientHeadroom", "PromptCapacityError",
            "insufficient_leaf_headroom", "prompt_capacity_error"}
 _SEVERITY = ("unknown", "guard_worked", "infra_external", "behavioral", "budget_exhausted",
@@ -75,6 +75,10 @@ def _failure(event, seen, inputs):
         inputs[run, aid] = d.get("input_digest")
     if name not in _FAILURES or (name == "checkpoint_waiting" and d.get("kind") not in ("budget_exhausted", "provider_quota_exhausted")):
         return None
+    if name == "transport_retry" and not any(d.get(k) for k in (
+        "error", "reason", "message", "summary", "failure_kind", "kind", "signature", "timeout_reason",
+    )):
+        return None
     kind = d.get("failure_kind") or d.get("kind") or name
     text = str(d.get("error") or d.get("reason") or d.get("message") or d.get("summary") or kind)[:1024]
     stable = re.sub(r"\b[0-9a-f]{12,64}\b", "<id>", str(d.get("signature") or text)[:1024].casefold())
@@ -83,11 +87,23 @@ def _failure(event, seen, inputs):
     taxonomy = _structured(name, d) or next((tag for tag, pattern in _RULES if re.search(pattern, reason)), "unknown")
     digest = d.get("input_digest") or inputs.get((run, aid))
     key = (run, node, digest, signature)
-    if digest and aid and seen.setdefault(key, aid) != aid and taxonomy not in _PASSIVE | {"budget_exhausted"}:
+    if taxonomy not in PASSIVE_TAXONOMIES | {"budget_exhausted"} and digest and aid and seen.setdefault(key, aid) != aid:
         taxonomy = "infra_host_defect"
     return {"seq": event["seq"], "round": d.get("round"), "node": node, "attempt": aid,
             "failure_kind": kind, "signature": signature, "taxonomy": taxonomy,
             "operator_tightened": taxonomy == "budget_exhausted" and _tightened(d)}
+
+
+def evidence_reference(rid, kind, key, digest):
+    return {"ref_id": canonical_sha256([rid, kind, key, digest]), "kind": kind, "key": key, "sha256": digest}
+
+
+def corroborated(item, attempts, complete):
+    if item["attempt"] is None:
+        return complete
+    attempt = attempts.get(item["attempt"], {})
+    return (attempt.get("verified") is True and attempt.get("node") == item["node"]
+            and attempt.get("status") != "completed")
 
 
 def failures(stream, *, observe=None):
@@ -95,15 +111,17 @@ def failures(stream, *, observe=None):
     seen, inputs, winners, tightened = {}, {}, {}, set()
     for event in stream:
         item = _failure(event, seen, inputs)
-        if observe is not None and not observe(event, item):
+        # An observer returns None to exclude the row, otherwise its corroboration verdict.
+        verified = observe(event, item) if observe is not None else False
+        if item is None or verified is None:
             continue
-        if item is None:
-            continue
+        complete = not event["details"].get("_truncated")
+        if observe is not None:
+            item = {**item, "verified": complete and verified}
         key = (event.get("run_id"), item["node"], item["signature"])
         if item["operator_tightened"]:
             tightened.add(key)
-        complete = not event["details"].get("_truncated")
-        priority = (_SEVERITY.index(item["taxonomy"]), complete and item.get("verified", False), complete)
+        priority = (_SEVERITY.index(item["taxonomy"]), complete and verified, complete)
         if key not in winners or priority > winners[key][0]:
             winners[key] = (priority, item)
     for key, (_, item) in winners.items():
@@ -163,23 +181,35 @@ def _read_failure(db, packet, group, run, deadline):
     witness = group["witnesses"][rid]
     seq = witness["seq"]
 
-    def prefer_sealed(event, item):
-        if item:
-            item["verified"] = event["seq"] == seq and not event["details"].get("_truncated")
-        return True
+    def verify_attempt(event, item):
+        return corroborated(item, run["attempts"], True) if item else None
 
-    _, stream = next(indexed(db, [rid], deadline, observe=prefer_sealed))
+    _, stream = next(indexed(db, [rid], deadline, observe=verify_attempt))
     failure = next((item for item in stream if item["node"] == group["node"] and item["signature"] == group["signature"]), None)
-    if not failure or not failure["verified"] or failure["taxonomy"] != group["taxonomy"] or failure["operator_tightened"]:
+    if (not failure or failure["seq"] != seq or not failure["verified"]
+            or failure["taxonomy"] != group["taxonomy"] or failure["operator_tightened"]):
         raise ValueError("Failure absent from original events")
     raw = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=?", (rid, seq)).fetchone()[0]
     event = json.loads(raw)
     digest = canonical_sha256(event)
-    ref = canonical_sha256([rid, "event", seq, digest])
-    expected = {"run_id": rid, "kind": "event", "key": seq, "sha256": digest, "ref_id": ref}
-    if event["run_id"] != rid or event["seq"] != seq or ref != witness["ref_id"] or expected not in packet["evidence_refs"]:
+    expected = {"run_id": rid, **evidence_reference(rid, "event", seq, digest)}
+    if (event["run_id"] != rid or event["seq"] != seq or expected["ref_id"] != witness["ref_id"]
+            or expected not in packet["evidence_refs"]):
         raise ValueError("Missing sealed event references")
-    return ref
+    return expected["ref_id"]
+
+
+def _verified_runs(state, packet, ids, deadline):
+    from ergora.autopilot import observer_input
+
+    snapshots = {item["run_id"]: item for item in packet["runs"]}
+    for rid in ids:
+        if monotonic() >= deadline:
+            raise TimeoutError("Advisory budget exhausted")
+        projection = observer_input.read_incident_projection(state, rid, project=packet["project"])
+        if projection["completeness"] != "verified":
+            raise ValueError("Incident snapshot changed")
+        yield {**snapshots[rid], "attempts": {a["attempt"]: a for a in projection["attempts"]}}
 
 
 def verify_triage_evidence(state, packet, cluster_key):
@@ -192,14 +222,15 @@ def verify_triage_evidence(state, packet, cluster_key):
             or set(group.get("witnesses", {})) != set(group["run_ids"])
             or count != len(group["run_ids"]) or count != group["distinct_runs"] or not _actionable(group["taxonomy"], count)):
         raise ValueError("Invalid incident cluster")
-    snapshots = {item["run_id"]: item for item in packet["runs"]}
+    local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
+    runs = list(_verified_runs(local, packet, group["run_ids"], deadline))
 
     def query(db):
         db.execute("BEGIN")
-        return [_read_failure(db, packet, group, snapshots[rid], deadline) for rid in group["run_ids"]]
+        return [_read_failure(db, packet, group, run, deadline) for run in runs]
 
-    evidence = State(state.root, read_only=True).read_query(query)
+    evidence = local.read_query(query)
     if not evidence:
         raise ValueError("Missing sealed event references")
     return evidence
@@ -288,6 +319,6 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     groups = clusters(outcomes, "signature")
     count = len(outcomes)
     hits = sum(g["distinct_runs"] for g in groups if g["cluster_key"] == doc["cluster_key"])
-    new = {g["taxonomy"] for g in groups} - set(doc["failure_classes"]) - _PASSIVE
+    new = {g["taxonomy"] for g in groups} - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
     return {"eligible_exposures": count, "target_failure_rate": hits / count if count else None,
             "verified_completion_rate": completed / count if count else None, "new_failure_classes": sorted(new)}

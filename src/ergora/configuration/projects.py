@@ -13,6 +13,29 @@ from ergora.configuration.bindings import validate_binding
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, now
+from ergora.storage.urls import redact_proxy_url
+
+
+def _display_proxy(value):
+    if value is None:
+        return None
+    try:
+        origin = redact_proxy_url(value)
+    except ValueError:
+        return "<redacted invalid proxy_url>"
+    return origin if "@" in value else value
+
+
+def project_output(value):
+    """Redact stored proxy credentials without rewriting valid configuration receipts."""
+    if isinstance(value, list):
+        return [project_output(item) for item in value]
+    if isinstance(value, dict):
+        # Registration previews represent scalar changes with JSON pointers.
+        proxy_change = str(value.get("path", "")).endswith("/proxy_url")
+        return {key: _display_proxy(item) if key == "proxy_url" or (proxy_change and key in {"before", "after"})
+                else project_output(item) for key, item in value.items()}
+    return value
 
 
 def new_document(project_id: str, repo: Path) -> dict:

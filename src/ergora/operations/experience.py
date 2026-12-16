@@ -220,10 +220,6 @@ def _matches(item, options):
                for k, v in (("round_number", "round"), ("leaf", "node"), ("attempt", "attempt")))
 
 
-def _reference(rid, kind, key, digest):
-    return {"ref_id": canonical_sha256([rid, kind, key, digest]), "kind": kind, "key": key, "sha256": digest}
-
-
 def _recheck(state, doc):
     fresh = _run_fence(state, doc["run_id"], doc["project"])
     if any(doc[k] != v for k, v in fresh.items()):
@@ -269,15 +265,10 @@ def _incidents(events, options, attempts, refs, complete):
     def observe(event, item):
         _track_attempt(attempts, event)
         if not _matches(item or {}, options):
-            return False
+            return None
         if item or event["seq"] == 1:
-            refs.append(_reference(event["run_id"], "event", event["seq"], canonical_sha256(event)))
-        if item:
-            attempt = attempts.get(item["attempt"], {})
-            verified = complete if item["attempt"] is None else (
-                attempt.get("verified") and attempt["node"] == item["node"] and attempt.get("status") != "completed")
-            item["verified"] = bool(verified) and not event["details"].get("_truncated")
-        return True
+            refs.append(incident_clusters.evidence_reference(event["run_id"], "event", event["seq"], canonical_sha256(event)))
+        return incident_clusters.corroborated(item, attempts, complete) if item else None
 
     return list(incident_clusters.failures(events, observe=observe))
 
@@ -292,9 +283,9 @@ def _view(state, rid, options):
     refs = []
     incidents = _incidents(_events(state, snap), options, attempts, refs, projected["completeness"] == "verified")
     selected = [a for a in attempts.values() if _matches(a, options)]
-    refs.extend(_reference(rid, "result", a["attempt"], a["result_sha256"]) for a in selected if a.get("result_sha256"))
+    refs.extend(incident_clusters.evidence_reference(rid, "result", a["attempt"], a["result_sha256"]) for a in selected if a.get("result_sha256"))
     captures = [c for c in projected["captures"] if _matches(c, options)]
-    refs.extend(_reference(rid, "workspace", c["attempt"], c["sha256"]) for c in captures if c.get("sha256"))
+    refs.extend(incident_clusters.evidence_reference(rid, "workspace", c["attempt"], c["sha256"]) for c in captures if c.get("sha256"))
     rounds = {item["round"] for item in selected}
     settlements = [s for s in projected["settlements"] if s["round"] in rounds]
     if not (selected or incidents or captures) and any(options.get(k) is not None for k in ("round_number", "leaf", "attempt")):
@@ -440,7 +431,7 @@ def _corroborated(group, views):
 
 
 def _decision(group, verified):
-    if group["taxonomy"] in {"guard_worked", "infra_external"}:
+    if group["taxonomy"] in incident_clusters.PASSIVE_TAXONOMIES:
         return group["taxonomy"]
     if not verified or group["taxonomy"] == "unknown":
         return "insufficient_evidence"

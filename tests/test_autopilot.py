@@ -7432,7 +7432,13 @@ def test_project_leaf_skill_cli_freezes_selected_version_across_registry_changes
     tree = _store.run_dir(state, started["run_id"]) / local["relative_path"]
     assert skills.digest_tree(tree)[0] == first["digest"]
     second = _import_project_skill(state, tmp_path, note="Replacement reference")
-    skills.move_head(state, "demo-proj", second["name"], second["digest"], 1, "adopt", "Update guidance")
+    skills.move_head(
+        state,
+        "demo-proj",
+        second["name"],
+        second["digest"],
+        skills.HeadChange(1, "adopt", "Update guidance"),
+    )
     Path(first["path"]).rename(tmp_path / "removed")
     prompts = {}
 

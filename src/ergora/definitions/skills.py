@@ -7,7 +7,6 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, TypedDict, Unpack
 
 from ergora.configuration.document_yaml import load_document_yaml
 from ergora.storage.assets import digest_tree, is_link, relative_path
@@ -203,31 +202,26 @@ def export(state: State, project_id: str, digest: str, destination: Path) -> dic
     return {"digest": digest, "destination": str(destination.resolve())}
 
 
-class HeadDecision(NamedTuple):
+@dataclass(frozen=True)
+class HeadDecision:
     expected_revision: int
     reason: str
 
 
 def rollback(state: State, project_id: str, name: str, digest: str,
-             *decision: *tuple[int, str], **fields) -> dict:
+             approval: HeadDecision) -> dict:
     """Restore a previously active version after an explicit operator decision."""
-    approval = HeadDecision(*decision, **fields)
     target = get(state, project_id, digest)
     if target["name"] != name:
         raise ValueError("Rollback target is a different skill")
     history = versions(state, project_id)["history"]
     if not any(event["to"] == digest for event in history):
         raise ValueError("Rollback target was never an active version")
-    return move_head(state, project_id, name, digest, approval.expected_revision, "rollback", approval.reason)
-
-
-class _AdoptionEvidence(TypedDict, total=False):
-    expected_digest: str | None
-    evidence: list[str] | None
+    return move_head(state, project_id, name, digest, HeadChange(approval.expected_revision, "rollback", approval.reason))
 
 
 @dataclass(frozen=True)
-class _HeadChange:
+class HeadChange:
     expected_revision: int
     action: str
     reason: str
@@ -244,9 +238,8 @@ class _HeadChange:
 
 
 def move_head(state: State, project_id: str, name: str, digest: str,
-              *decision: *tuple[int, str, str], **proof: Unpack[_AdoptionEvidence]) -> dict:
+              change: HeadChange) -> dict:
     """Record the expected revision, action and reason with any evaluated baseline evidence."""
-    change = _HeadChange(*decision, **proof)
     if not change.reason.strip():
         raise ValueError("A reason is required for adoption or rollback")
     with state.transaction() as db:

@@ -21,7 +21,7 @@ def tracker_identity(binding: dict) -> dict:
             or binding['tool'] not in _APIS):
         raise ValueError('Select a GitHub or GitLab tracker binding to read issues')
     provider = binding['tool']
-    allowed = {'tool', 'project', 'api_url', 'token_env'} | ({'api_version'} if provider == 'github' else set())
+    allowed = {'tool', 'project', 'api_url', 'token_env', 'proxy_mode', 'proxy_url', 'no_proxy'} | ({'api_version'} if provider == 'github' else set())
     project = binding.get('project')
     if (set(binding) - allowed or not isinstance(project, str) or len(project) > 300
             or not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+', project)

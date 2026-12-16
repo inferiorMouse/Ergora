@@ -74,7 +74,7 @@ def test_candidate_evaluation_adoption_and_rollback(skill_project, tmp_path):
     candidate_run = evaluation.evaluate(state, "demo", candidate["digest"], suite["digest"])
     comparison = evaluation.compare(state, "demo", base_run["id"], candidate_run["id"])
     assert comparison["eligible"] and comparison["averages"]["candidate"]["holdout"] == .9
-    skills.adopt(state, "demo", base_run["id"], candidate_run["id"], 1, "Reviewed fixture evidence")
+    skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Reviewed fixture evidence"))
     active = skill_assets.versions(State(state.root), "demo")["active"][0]
     assert active["digest"] == candidate["digest"] and active["revision"] == 2
     projects.bind(state, "demo", "implementer", {"tool": "command", "argv": [sys.executable, "-c", "import sys;print(sys.stdin.read())"]}, 1)
@@ -84,8 +84,8 @@ def test_candidate_evaluation_adoption_and_rollback(skill_project, tmp_path):
     assert invocation["context"]["memories"][0]["id"] == note["id"]
     assert "IMPROVED" in Path(invocation["output"], "stdin.txt").read_text()
     with pytest.raises(ValueError, match="Active skill changed"):
-        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], 1, "stale")
-    skill_assets.rollback(state, "demo", "test-skill", baseline["digest"], 2, "Restore previous active skill")
+        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "stale"))
+    skill_assets.rollback(state, "demo", "test-skill", baseline["digest"], skill_assets.HeadDecision(2, "Restore previous active skill"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     after_rollback = agent_runs.run_agent(state, "demo", "implementer", "Check restored context", skill_names=["test-skill"])
     assert "BASELINE" in Path(after_rollback["output"], "stdin.txt").read_text()
@@ -104,7 +104,7 @@ def test_holdout_regression_partial_evidence_and_mutation_are_rejected(skill_pro
     bad = evaluation.evaluate(state, "demo", candidate["digest"], suite["digest"])
     assert "holdout" in " ".join(evaluation.compare(state, "demo", base["id"], bad["id"])["reasons"])
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", base["id"], bad["id"], 1, "must not pass")
+        skills.adopt(state, "demo", base["id"], bad["id"], skill_assets.HeadDecision(1, "must not pass"))
     partial = evaluation.evaluate(state, "demo", candidate["digest"], suite["digest"], ["validation"])
     assert not evaluation.compare(state, "demo", base["id"], partial["id"])["eligible"]
     (repo / "evaluate.py").write_text("print('changed scorer')")
@@ -163,7 +163,7 @@ def test_historical_split_overlap_remains_readable_but_cannot_support_adoption(s
     comparison = evaluation.compare(state, "demo", base_id, candidate_id)
     assert not comparison["eligible"] and "split overlap" in " ".join(comparison["reasons"])
     with pytest.raises(ValueError, match="not eligible.*split overlap"):
-        skills.adopt(state, "demo", base_id, candidate_id, 1, "Duplicate train and holdout evidence")
+        skills.adopt(state, "demo", base_id, candidate_id, skill_assets.HeadDecision(1, "Duplicate train and holdout evidence"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     assert evaluation.get(state, "demo", candidate_id) == runs[-1]
 
@@ -232,7 +232,7 @@ def test_adoption_requires_matching_original_evaluation_archive(skill_project, m
     assert not result["eligible"] and any("candidate" in reason for reason in result["reasons"])
     assert evaluation.get(state, "demo", proposed["id"]) == proposed
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", original["id"], proposed["id"], 1, "Incomplete archived proof")
+        skills.adopt(state, "demo", original["id"], proposed["id"], skill_assets.HeadDecision(1, "Incomplete archived proof"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
@@ -270,7 +270,7 @@ print(json.dumps(result))
     if drift is None:
         assert run["status"] == "succeeded" and run["reported_cost"] == .375
         assert run["reported_cost_complete"] and all(row["execution_identity"] == identity for row in run["cases"])
-        skills.adopt(state, "demo", base_run["id"], run["id"], 1, "Controlled identity and correctness evidence")
+        skills.adopt(state, "demo", base_run["id"], run["id"], skill_assets.HeadDecision(1, "Controlled identity and correctness evidence"))
     else:
         assert run["status"] == "failed" and [row["id"] for row in run["cases"]] == ["train", "validation"]
         row = run["cases"][-1]
@@ -279,7 +279,7 @@ print(json.dumps(result))
         assert run["reported_cost"] == (.25 if drift in ("provider", "model") else .125)
         assert comparison["reported_cost_complete"] is (drift in ("provider", "model"))
         with pytest.raises(ValueError, match="not eligible"):
-            skills.adopt(state, "demo", base_run["id"], run["id"], 1, "Cannot adopt on mismatched evidence")
+            skills.adopt(state, "demo", base_run["id"], run["id"], skill_assets.HeadDecision(1, "Cannot adopt on mismatched evidence"))
 
 
 def test_selected_evaluation_archive_omits_unselected_case_material(skill_project):
@@ -450,7 +450,7 @@ def test_adoption_rejects_evidence_from_a_different_suite(skill_project):
     base_run = evaluation.evaluate(state, "demo", baseline["digest"], suite["digest"])
     candidate_run = evaluation.evaluate(state, "demo", candidate["digest"], other_suite["digest"])
     with pytest.raises(ValueError, match="same frozen evaluation suite"):
-        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], 1, "Different evidence")
+        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Different evidence"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
@@ -570,7 +570,7 @@ print({scored_response!r})
     assert not comparison["eligible"] and "candidate" not in comparison["averages"]
     assert comparison["reported_cost"] == .375 + subtotal and comparison["reported_cost_complete"] is complete
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", base_run["id"], result["id"], 1, "Cannot adopt unevaluable candidate")
+        skills.adopt(state, "demo", base_run["id"], result["id"], skill_assets.HeadDecision(1, "Cannot adopt unevaluable candidate"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
@@ -826,7 +826,7 @@ def test_comparison_rejects_inconsistent_completed_cost_evidence(skill_project, 
     assert comparison["reported_cost"] == base_run["reported_cost"]
     assert any(detail in reason for reason in comparison["reasons"])
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], 1, "Unverified original cost")
+        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Unverified original cost"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     assert evaluation.get(state, "demo", candidate_run["id"]) == candidate_run
 
@@ -867,7 +867,7 @@ def test_completed_evaluation_checks_cap_at_archived_precision(skill_project, mo
     if ambiguous:
         assert any("cost limit is ambiguous" in reason for reason in comparison["reasons"])
         with pytest.raises(ValueError, match="not eligible"):
-            skills.adopt(state, "demo", base_run["id"], candidate_run["id"], 1, "Ambiguous recorded cap")
+            skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Ambiguous recorded cap"))
 
 
 @pytest.fixture
@@ -1011,7 +1011,7 @@ def test_retrospective_current_head_conflict_and_no_change_proposal(retrospectiv
     import ergora.improvement.retrospectives as retrospectives
 
     state, packet, source, baseline, options = retrospective_case
-    skill_assets.rollback(state, 'demo', baseline['name'], baseline['digest'], 1, 'Explicit retained baseline revision')
+    skill_assets.rollback(state, 'demo', baseline['name'], baseline['digest'], skill_assets.HeadDecision(1, 'Explicit retained baseline revision'))
     with pytest.raises(ValueError, match='Active Skill changed'):
         retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
     assert not options['destination'].exists()
@@ -2031,9 +2031,9 @@ def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
         return {"tokens": 3, "response": {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "ok"}}}
 
     monkeypatch.setattr(kernel.RoundFrame, "ready", observe_ready)
-    result = replay.run_case(manifest, {"task": "Review"}, directory / "case", budget,
-                             {"max_prompt_bytes": 65536, "max_concurrency": 2, "max_leaf_tokens": 32, "tool_results": {}},
-                             send=send)
+    limits = {"max_prompt_bytes": 65536, "max_concurrency": 2, "max_leaf_tokens": 32, "tool_results": {}}
+    result = replay.run_case(manifest, {"task": "Review"}, directory / "case",
+                             replay.ReplayRequest(budget, limits), send=send)
     assert {path: row["tokens"] for path, row in result["leaves"].items()} == {"root/left": 3, "root/right": 3}
     assert budget.tokens == 34
 

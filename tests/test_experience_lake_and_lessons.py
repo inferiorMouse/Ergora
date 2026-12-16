@@ -531,6 +531,17 @@ def test_structured_incidents_and_retry_taxonomy(name, details, expected):
     assert item["taxonomy"] == expected
 
 
+@pytest.mark.parametrize("reason", ["wall_timeout", "guard_rejected", "network_outage"])
+def test_passive_or_budget_event_cannot_seed_host_defect(reason):
+    common = {"node": _NODE, "input_digest": "same", "signature": "shared timeout"}
+    events = [{"event": "leaf_failed", "seq": seq, "run_id": _HOST,
+               "details": {**common, "agent_run_id": aid, "timeout_reason": timeout}}
+              for seq, (aid, timeout) in enumerate(((_FIRST, reason), (_SECOND, "inactivity")), 1)]
+    item, = incident_clusters.failures(events)
+    assert item["taxonomy"] == {"wall_timeout": "budget_exhausted", "guard_rejected": "guard_worked",
+                                "network_outage": "infra_external"}[reason]
+
+
 def test_distinct_nodes_keep_separate_episodes_and_dismissals(lake):
     rid = "9" * 16
     events = [("run_failed", {"node": node, "error": f"RuntimeError workspace/ws-{aid}.md"})
@@ -564,8 +575,11 @@ def test_experiment_invalid_selectors_and_bounds(lake):
         experience.diff_runs(lake, _FIRST, _SECOND, leaf="absent")
     assert experience.diff_runs(lake, _FIRST, _HEALTHY, leaf=_NODE)["b"]["warnings"]
     ref = experience.show_run(lake, _HOST)["evidence_refs"][0]["ref_id"]
+    end = experience.read_ref(lake, _HOST, ref)["total_bytes"]
+    empty = experience.read_ref(lake, _HOST, ref, offset=end)
+    assert empty["content"] == "" and empty["size"] == 0 and not empty["truncated"]
     with pytest.raises(ValueError, match="Read offset exceeds artifact size"):
-        experience.read_ref(lake, _HOST, ref, offset=999999)
+        experience.read_ref(lake, _HOST, ref, offset=end + 1)
     for key in ("0" * 63, "z" * 64, None):
         with pytest.raises(ValueError, match="Invalid cluster key"):
             experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=key)
@@ -587,10 +601,14 @@ def test_exact_attemptless_witness_and_tampered_digest(tmp_path, monkeypatch):
     assert group["decision"] == "admitted" and group["witnesses"][_HOST]["seq"] == 3
     ref = next(item for item in packet["evidence_refs"] if item["key"] == 3)
     assert incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"]) == [ref["ref_id"]]
-    group["witnesses"][_HOST]["seq"] = 2
-    with pytest.raises(ValueError, match="sealed event"):
+    witness = group["witnesses"][_HOST]
+    witness["seq"] = 2
+    with pytest.raises(ValueError, match="Failure absent"):
         incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
-    group["witnesses"][_HOST]["seq"] = 3
+    witness["ref_id"] = next(item["ref_id"] for item in packet["evidence_refs"] if item["key"] == 2)
+    with pytest.raises(ValueError, match="Failure absent"):
+        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+    witness.update(seq=3, ref_id=ref["ref_id"])
     ref["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="sealed event"):
         incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])

@@ -29,8 +29,9 @@ _DUMP = re.compile(
     r"|\b(?:debug|info|warn(?:ing)?|error|fatal)\s*[:\]]|\b\d{4}-\d\d-\d\d[T ]\d\d:|\b(?:print|console\.log|printf|raise)\s*\(",
     re.I,
 )
-_HOST = re.compile(r"(?<![\w.-])(?:localhost|(?:[\w-]+\.)+(?:localhost|internal|local|lan|corp|home))\b", re.I)
-_ADDRESS = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}\b|[a-f\d]*:[a-f\d.:]*:[a-f\d.:]*", re.I)
+_LOCAL_NAMES = "|".join(suffix.removeprefix(".") for suffix in urls.LOCAL_HOST_SUFFIXES)
+_HOST = re.compile(rf"(?<![\w.-])(?:localhost|(?:[\w-]+\.)+(?:{_LOCAL_NAMES}))\b", re.I)
+_ADDRESS = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}\b|(?<![\w:])[a-f\d]*:[a-f\d.:]*:[a-f\d.:]*(?![\w:])", re.I)
 _INVALID = "Research request contains restricted or sensitive data"
 
 
@@ -108,10 +109,9 @@ def _decoded(text):
 
 def source_url(url, *, allow_private=False):
     """Validate the complete target lexically, including before proxy-side DNS."""
-    if (not isinstance(url, str) or len(url) > 4096 or "#" in url or "\\" in url
-            or re.search(r"[\s\x00-\x1f\x7f-\x9f]", url)):
+    if not isinstance(url, str) or len(url) > 4096:
         raise ValueError("Invalid HTTP(S) URL or control characters")
-    parsed = urls.parse_http_url(url.partition("?")[0], allow_trailing_dot=True)
+    parsed = urls.parse_http_url(url, allow_trailing_dot=True, allow_query=True)
     if not allow_private:
         urls.require_public_host(parsed.hostname)
     return parsed
@@ -148,7 +148,7 @@ def validate_target(url, policy, *, endpoint=False):
     path = _decoded(parsed.path)
     curated = parsed.hostname in {"github.com", "api.github.com", "gitlab.com"} or parsed.hostname in policy.get("allowed_hosts", [])
     _check_text(path, denied, curated=curated)
-    query = _decoded(urlsplit(url).query.replace("+", " "))
+    query = _decoded(parsed.query.replace("+", " "))
     _check_text(query, denied)
     for field in query.split("&"):
         _check_text(field.partition("=")[2], denied, keywords=True)

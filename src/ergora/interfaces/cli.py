@@ -49,7 +49,7 @@ from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
 from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_argv
 from ergora.storage.state import State, resolve_home
-from ergora.storage.urls import direct_https, parse_http_url, redact_proxy_url
+from ergora.storage.urls import direct_https, parse_http_url
 
 
 def _definition_edit_parsers(operations, *, workflow=False) -> None:
@@ -1018,17 +1018,16 @@ def _observer_request(endpoint: str, data: dict) -> dict:
     from socket import SHUT_RDWR
     from threading import Timer
     from time import monotonic
-    from urllib.parse import urlsplit
 
-    url = urlsplit(endpoint)
-    if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+    url = parse_http_url(endpoint)
+    if url.scheme != "https":
         raise ValueError("Select an HTTPS data-only inference endpoint without embedded credentials")
     deadline = monotonic() + data["timeout_seconds"]
     payload = json.dumps(data, allow_nan=False).encode()
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise ValueError("Inference deadline expired before connection")
-    connection = direct_https(parse_http_url(endpoint), timeout=remaining)
+    connection = direct_https(url, timeout=remaining)
     timer = None
     try:
         connection.connect()
@@ -1064,7 +1063,7 @@ def _observer_request(endpoint: str, data: dict) -> dict:
 def _replay_workflow_case(manifest, case, directory, budget, limits):
     from ergora.agents import replay
 
-    return replay.run_case(manifest, case, directory, budget, limits,
+    return replay.run_case(manifest, case, directory, replay.ReplayRequest(budget, limits),
                            send=lambda data: _observer_request(limits["endpoint"], data))
 
 
@@ -1165,16 +1164,6 @@ def _project_import_reference(state: State, args):
     return registrations.preview_import(state, specification, args.revision)
 
 
-def _project_output(value):
-    """Keep embedded proxy credentials out of printed binding and configuration receipts."""
-    if isinstance(value, list):
-        return [_project_output(item) for item in value]
-    if isinstance(value, dict):
-        return {key: redact_proxy_url(item) if key == "proxy_url" else _project_output(item)
-                for key, item in value.items()}
-    return value
-
-
 def _handle_project(args) -> int:
     state = State(args.home)
     operations = {
@@ -1192,7 +1181,7 @@ def _handle_project(args) -> int:
         "role-bindings": lambda: routing_cli.role_matrix(state, args),
         "bind-roles": lambda: routing_cli.bind_roles(state, args, _read_utf8_json),
     }
-    return _emit(_project_output(operations[args.operation]()))
+    return _emit(projects.project_output(operations[args.operation]()))
 
 
 def _handle_issue(args) -> int:
@@ -1563,8 +1552,10 @@ def _handle_skill(args) -> int:
         "import": lambda: skill_assets.import_bundle(state, args.project, args.directory, args.hypothesis),
         "list": lambda: {**skill_assets.versions(state, args.project), "available_shared_skills": workflow_definitions.bundled_skill_ids()},
         "export": lambda: skill_assets.export(state, args.project, args.digest, args.destination),
-        "adopt": lambda: skills.adopt(state, args.project, args.baseline_run, args.candidate_run, args.revision, args.reason),
-        "rollback": lambda: skill_assets.rollback(state, args.project, args.name, args.digest, args.revision, args.reason),
+        "adopt": lambda: skills.adopt(state, args.project, args.baseline_run, args.candidate_run,
+            skill_assets.HeadDecision(args.revision, args.reason)),
+        "rollback": lambda: skill_assets.rollback(state, args.project, args.name, args.digest,
+            skill_assets.HeadDecision(args.revision, args.reason)),
     }
     return _emit(operations[args.operation]())
 
@@ -1586,7 +1577,8 @@ def _handle_evaluation(args) -> int:
 def _handle_research(args) -> int:
     state = State(args.home)
     if args.operation == "run":
-        output = research.run(state, args.project, args.urls, args.max_bytes, args.timeout, args.allow_private, args.id)
+        output = research.run(state, args.project, args.urls, research.ObservationOptions(
+            args.max_bytes, args.timeout, args.allow_private, args.id))
         return _emit(output, 0 if output["status"] == "succeeded" else 1)
     operations = {
         "query": lambda: research.execute_readonly_research(state, args.project, {
@@ -1596,7 +1588,7 @@ def _handle_research(args) -> int:
         "show": lambda: research.get(state, args.project, args.id),
         "cancel": lambda: research.cancel(state, args.project, args.id),
         "proposal": lambda: research.proposal(state, args.project, args.id),
-        "review": lambda: research.review(state, args.project, args.id, args.status, args.revision, args.reason),
+        "review": lambda: research.review(state, args.project, args.id, research.ReviewDecision(args.status, args.revision, args.reason)),
     }
     return _emit(operations[args.operation]())
 

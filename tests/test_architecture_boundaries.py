@@ -251,10 +251,12 @@ def _find_guarded_symbol_uses(
     package: str,
     target_module: str,
     guarded_symbols: frozenset[str],
+    allowed_attributes: frozenset[ast.expr] = frozenset(),
+    require_import: bool = True,
 ) -> list[tuple[int, str]]:
     """Return (lineno, reason) for direct, relative, aliased, wildcard, or getattr references to guarded symbols."""
     findings: list[tuple[int, str]] = []
-    imports_target = _imports_target_module(tree, package, target_module)
+    imports_target = not require_import or _imports_target_module(tree, package, target_module)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             source = resolve_name("." * node.level + (node.module or ""), package)
@@ -264,7 +266,7 @@ def _find_guarded_symbol_uses(
                         findings.append((node.lineno, f"wildcard import from {target_module}"))
                     elif alias.name in guarded_symbols:
                         findings.append((node.lineno, f"direct import of {target_module}.{alias.name}"))
-        elif imports_target and isinstance(node, ast.Attribute) and node.attr in guarded_symbols:
+        elif imports_target and isinstance(node, ast.Attribute) and node.attr in guarded_symbols and node not in allowed_attributes:
             findings.append((node.lineno, f"attribute access .{node.attr} alongside {target_module} import"))
         elif imports_target and isinstance(node, ast.Call):
             if (
@@ -632,28 +634,51 @@ def test_version_contract(statement, blocked):
     assert _writes_version(ast.parse(statement)) is blocked
 
 
-def test_outbound_http_transport_is_centralized_in_storage_urls():
-    """Only storage/urls.py owns outbound HTTP openers/proxies (services.py keeps local Unix socket subclass)."""
-    forbidden_urllib = frozenset({"urlopen", "build_opener", "ProxyHandler"})
-    forbidden_http_client = frozenset({"HTTPConnection", "HTTPSConnection"})
-    root = Path(__file__).resolve().parents[1] / "src" / "ergora"
-    offenders: list[tuple[str, str]] = []
-    for path in sorted(root.rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
-        if rel.startswith("data/") or rel == "storage/urls.py":
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "urllib.request":
-                for alias in node.names:
-                    if alias.name in forbidden_urllib:
-                        offenders.append((rel, f"urllib.request.{alias.name}"))
-            elif isinstance(node, ast.ImportFrom) and node.module == "http.client":
-                for alias in node.names:
-                    if alias.name in forbidden_http_client and not (rel == "operations/services.py" and alias.name == "HTTPConnection"):
-                        offenders.append((rel, f"http.client.{alias.name}"))
-            elif isinstance(node, ast.Attribute) and node.attr in (forbidden_urllib | forbidden_http_client):
-                if rel == "operations/services.py" and node.attr == "HTTPConnection":
-                    continue
-                offenders.append((rel, node.attr))
+_HTTP_GATES = {
+    "urllib.request": frozenset({
+        "urlopen", "urlretrieve", "build_opener", "install_opener", "OpenerDirector", "ProxyHandler",
+        "HTTPHandler", "HTTPSHandler", "getproxies", "getproxies_environment",
+    }),
+    "http.client": frozenset({"HTTPConnection", "HTTPSConnection"}),
+}
+
+
+def _http_transport_violations(tree, module):
+    allowed = frozenset(
+        base for node in tree.body
+        if module == "ergora.operations.services" and isinstance(node, ast.ClassDef) and node.name == "_UnixConnection"
+        for base in node.bases if ast.unparse(base) == "http.client.HTTPConnection"
+    )
+    return [hit for target, symbols in _HTTP_GATES.items() for hit in _find_guarded_symbol_uses(
+        tree, package=module.rpartition(".")[0], target_module=target, guarded_symbols=symbols,
+        allowed_attributes=allowed, require_import=False,
+    )]
+
+
+@pytest.mark.parametrize("statement,blocked", [
+    ("from urllib.request import *", True),
+    ("from http.client import *", True),
+    ("from urllib.request import urlopen as fetch", True),
+    ("import urllib.request as req; getattr(req, 'urlopen')", True),
+    ("from http import client as c; c.HTTPSConnection", True),
+    ("from urllib.request import Request", False),
+    ("from http.client import HTTPConnection", True),
+    ("class _UnixConnection(http.client.HTTPConnection): pass", False),
+    ("class Other(http.client.HTTPConnection): pass", True),
+    ("class _UnixConnection(http.client.HTTPConnection): other = http.client.HTTPConnection", True),
+    ("class _UnixConnection(factory(http.client.HTTPConnection)): pass", True),
+    *((f"urllib.request.{name}", True) for name in (
+        "urlopen", "build_opener", "install_opener", "OpenerDirector", "HTTPHandler", "HTTPSHandler",
+        "getproxies", "getproxies_environment", "ProxyHandler", "urlretrieve",
+    )),
+])
+def test_http_transport_scanner_contract(statement, blocked):
+    tree = ast.parse(statement)
+    assert bool(_http_transport_violations(tree, "ergora.operations.services")) is blocked
+    assert bool(_http_transport_violations(tree, "ergora.operations.other")) is (blocked or "_UnixConnection" in statement)
+
+
+def test_outbound_http_transport_is_centralized_in_storage_urls(module_paths):
+    offenders = [(module, line, reason) for module, path in module_paths.items() if module != "ergora.storage.urls"
+                 for line, reason in _http_transport_violations(ast.parse(path.read_bytes()), module)]
     assert not offenders, f"Outbound HTTP transport must route through storage/urls.py: {offenders}"

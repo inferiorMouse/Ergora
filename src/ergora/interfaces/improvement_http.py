@@ -14,7 +14,9 @@ import ergora.improvement.memory as memory
 import ergora.improvement.research as research
 import ergora.improvement.retrospectives as retrospectives
 import ergora.improvement.skill_adoption as skills
+from ergora.configuration import catalog
 from ergora.interfaces.http_models import Payload, RevisionPayload
+from ergora.storage import urls
 from ergora.storage.state import State
 
 
@@ -274,11 +276,13 @@ def _register_skill_routes(router: APIRouter, state: State) -> None:
 
     @router.post("/api/projects/{project_id}/skills/adopt")
     def adopt_skill(project_id: str, body: AdoptPayload):
-        return skills.adopt(state, project_id, body.baseline_run, body.candidate_run, body.revision, body.reason)
+        return skills.adopt(state, project_id, body.baseline_run, body.candidate_run,
+            skill_assets.HeadDecision(body.revision, body.reason))
 
     @router.post("/api/projects/{project_id}/skills/rollback")
     def rollback_skill(project_id: str, body: RollbackPayload):
-        return skill_assets.rollback(state, project_id, body.name, body.digest, body.revision, body.reason)
+        return skill_assets.rollback(state, project_id, body.name, body.digest,
+            skill_assets.HeadDecision(body.revision, body.reason))
 
 
 def _register_evaluation_routes(router: APIRouter, state: State) -> None:
@@ -295,12 +299,27 @@ def _register_evaluation_routes(router: APIRouter, state: State) -> None:
         return evaluation.compare(state, project_id, baseline, candidate)
 
 
+def require_public_research(binding: dict, *, allow_private: bool = False) -> None:
+    message = "Private research URLs over HTTP require explicit server opt-in"
+    if allow_private or binding.get("allow_private"):
+        raise ValueError(message)
+    policy = urls.parse_proxy_policy(binding)
+    if policy.proxy_url:
+        try:
+            urls.public_proxy_addresses(policy.proxy_url)
+        except ValueError:
+            raise ValueError(message) from None
+
+
 def _register_research_routes(router: APIRouter, state: State, *, allow_private_research: bool) -> None:
     @router.post("/api/projects/{project_id}/research-runs")
     def observe_sources(project_id: str, body: ResearchPayload):
-        if body.allow_private and not allow_private_research:
-            raise ValueError("Private research URLs over HTTP require explicit server opt-in")
-        return research.run(state, project_id, body.urls, body.max_bytes, body.timeout, body.allow_private, body.id)
+        options = research.ObservationOptions(body.max_bytes, body.timeout, body.allow_private, body.id)
+        if allow_private_research:
+            return research.run(state, project_id, body.urls, options)
+        binding = catalog.resolve_binding(state.project(project_id), "research")["binding"]
+        require_public_research(binding, allow_private=body.allow_private)
+        return research.run(state, project_id, body.urls, options, public_binding=binding)
 
     @router.post("/api/projects/{project_id}/research-runs/{run_id}/cancel")
     def cancel_research(project_id: str, run_id: str):
@@ -312,7 +331,7 @@ def _register_research_routes(router: APIRouter, state: State, *, allow_private_
 
     @router.post("/api/projects/{project_id}/research-proposals/{proposal_id}/review")
     def review_source(project_id: str, proposal_id: str, body: ReviewPayload):
-        return research.review(state, project_id, proposal_id, body.status, body.revision, body.reason)
+        return research.review(state, project_id, proposal_id, research.ReviewDecision(body.status, body.revision, body.reason))
 
 
 def build_improvement_router(state: State, *, allow_private_research: bool) -> APIRouter:

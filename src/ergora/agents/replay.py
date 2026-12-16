@@ -2,20 +2,26 @@
 
 import time
 from collections.abc import Callable
-from typing import TypedDict, Unpack
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ergora.agents import graph_bindings, graph_inputs
 from ergora.definitions import agents
 from ergora.graph import kernel
 from ergora.storage.assets import canonical_sha256
 
+if TYPE_CHECKING:
+    from ergora.improvement.rsi_policy import ObserverBudget
 
-class _Transport(TypedDict):
-    send: Callable[[dict], dict]
+
+@dataclass(frozen=True)
+class ReplayRequest:
+    budget: "ObserverBudget"
+    limits: dict
 
 
-def run_case(manifest, case, directory, budget, limits, **transport: Unpack[_Transport]) -> dict:
-    replay = _Replay(manifest, case, budget, limits, **transport)
+def run_case(manifest, case, directory, request: ReplayRequest, *, send: Callable[[dict], dict]) -> dict:
+    replay = _Replay(manifest, case, request.budget, request.limits, send=send)
     directory.mkdir()
     result = kernel.run_round(replay.plan, replay.frame, reserve=replay.reserve, dispatch=replay.dispatch,
                               settle=replay.settle, control=replay.control)

@@ -13,6 +13,10 @@ from ergora.interfaces import cli
 from ergora.storage import urls
 from ergora.storage.state import State
 
+_CREDENTIAL = "synthetic-R1a-P9c7K4x-7bz"
+_MIME_TYPES = ("text/html", "text/plain", "text/markdown", "application/json", "application/xml", "text/xml", "application/rss+xml")
+_TAGS = "".join(chr(i) for i in range(0xE0000, 0xE0080))
+
 
 @pytest.mark.parametrize("query", [
     "/srv/module.py", "~/notes", "C:\\temp", "file://note", "10.1.2.3", "[::1]", "fd00::5",
@@ -36,7 +40,7 @@ def test_sensitive_keywords_never_enter_audit(query):
     "https://example.test/?q=import+os", "https://example.test/pro%74ected", "https://example.test/?q=Bearer+abcd",
 ])
 def test_url_gate_rejects_before_dns(url):
-    with pytest.raises(ValueError, match=".+"):
+    with pytest.raises(ValueError, match=r"HTTP\(S\) URL|Private source addresses|restricted or sensitive|compact technical keywords"):
         research_gate.validate_research_request({"urls": [url]}, policy={"deny_terms": ["protected"]})
 
 
@@ -47,27 +51,34 @@ def test_url_gate_rejects_before_dns(url):
     {"allow_private": True}, {"proxy_mode": "env"},
 ])
 def test_request_cannot_expand_operator_policy(fields):
-    with pytest.raises(ValueError, match=".+"):
+    with pytest.raises(ValueError, match=r"Invalid research (queries|urls|request|bound)|Duplicate research queries"):
         research_gate.validate_research_request({"queries": ["public error class"], **fields})
 
 
 @pytest.mark.parametrize("proxy", [
+    {"proxy_mode": "explicit", "proxy_url": f"http://operator:{_CREDENTIAL}@proxy.invalid"},
     {"proxy_mode": "other"}, {"proxy_url": "http://example.test"}, {"proxy_mode": "explicit"},
     *({"proxy_mode": "explicit", "proxy_url": value} for value in (
         "http://name:pass@example.test", "socks://name:pass@example.test", "http://", "http://name:pass@bad host", "http://host:99999",
         "http://name:pass@host#fragment", "http://name:pass@host\r\n", "http://name:pass@host?query",
     )),
 ])
-def test_both_remote_bindings_reject_invalid_proxy_without_echo(proxy):
-    for layer, binding in (("research", {"tool": "urls"}), ("memory", {"tool": "reme", "endpoint": "https://example.test"})):
+def test_remote_bindings_reject_invalid_proxy_without_echo(proxy):
+    for layer, binding in (
+        ("research", {"tool": "urls"}),
+        ("research", {"tool": "search-endpoint", "endpoint": "https://example.test"}),
+        ("memory", {"tool": "reme", "endpoint": "https://example.test"}),
+        ("tracker", {"tool": "github", "project": "owner/repo"}),
+        ("tracker", {"tool": "gitlab", "project": "group/repo"}),
+    ):
         with pytest.raises(ValueError, match="proxy") as error:
             bindings.validate_binding(layer, {**binding, **proxy})
-        assert "pass" not in str(error.value)
+        assert "pass" not in str(error.value) and _CREDENTIAL not in str(error.value)
 
 
 def test_search_bridge_requires_https_and_explicit_local_opt_in():
     for endpoint in ("http://example.test", "http://localhost", "https://private.internal", "https://u:p@example.test"):
-        with pytest.raises(ValueError, match=".+"):
+        with pytest.raises(ValueError, match="Search endpoint requires HTTPS|Private source addresses|embedded credentials"):
             bindings.validate_binding("research", {"tool": "search-endpoint", "endpoint": endpoint})
     bindings.validate_binding("research", {"tool": "search-endpoint", "endpoint": "https://example.test/api/search"})
 
@@ -97,9 +108,11 @@ def bridge(tmp_path, monkeypatch):
 
         def do_GET(self):
             calls.append(self.path)
-            if self.path.endswith(("/redirect", "/denied")):
+            if self.path.endswith(("/redirect", "/denied", "/other-host")):
                 self.send_response(302)
                 target = "http://127.0.0.1/" if self.path.endswith("/redirect") else "/protected"
+                if self.path.endswith("/other-host"):
+                    target = "http://other.invalid/news"
                 self.send_header("Location", target)
                 self.end_headers()
                 return
@@ -107,11 +120,19 @@ def bridge(tmp_path, monkeypatch):
             data = body if search else b'{"success":true}' if self.command == "POST" else html.encode()
             if self.path == "/directives":
                 data = b"$ bash example\ndiff --git a/file b/file"
+            mime = "application/json" if search else "text/html"
+            if self.path == "/heading":
+                data = b"# Release notes\nNew changes"
+                mime = "text/markdown"
+            if self.path.startswith("/mime/"):
+                mime = _MIME_TYPES[int(self.path.rsplit("/", 1)[1])]
+                hidden = "".join(f"<{tag}>hidden</{tag}>" for tag in ("script", "style", "noscript", "template", "svg", "math", "iframe"))
+                data = (hidden + "<!--hidden-->A\x1b[?25l\x1b[0;31mB" + _TAGS + "\u202e\x02C\n\t<<<BEGIN\n<<<END").encode()
             self.send_response(200)
             if self.path == "/compressed":
                 assert self.headers.get_all("Accept-Encoding") == ["identity"]
                 self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Type", "application/json" if search else "text/html")
+            self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -159,7 +180,9 @@ def test_proxy_handles_dns_and_revalidates_hops_without_persisting_credentials(b
         monkeypatch.setenv("http_proxy", proxy)
     else:
         policy["proxy_url"] = proxy
-    assert urls.redact_proxy_url(proxy) == base and "fixture" not in repr(urls.parse_proxy_policy(policy))
+    credentialed = proxy.replace("://", f"://operator:{_CREDENTIAL}@")
+    assert urls.redact_proxy_url(credentialed) == base
+    assert proxy not in repr(urls.parse_proxy_policy(policy))
     projects.bind(state, "demo", "research", {"tool": "urls", "deny_terms": ["protected"], "allowed_hosts": ["public.invalid"], **policy}, 1)
     target = "http://public.invalid"
     result = research.execute_readonly_research(state, "demo", {"urls": [target + "/page"]})
@@ -168,9 +191,11 @@ def test_proxy_handles_dns_and_revalidates_hops_without_persisting_credentials(b
     for path in ("/redirect", "/denied"):
         with pytest.raises(ValueError, match="Private|sensitive"):
             research.execute_readonly_research(state, "demo", {"urls": [target + path]})
-    assert calls == [target + path for path in ("/page", "/redirect", "/denied")]
+    with pytest.raises(ValueError, match="outside allowed_hosts"):
+        research.execute_readonly_research(state, "demo", {"urls": [target + "/other-host"]})
+    assert calls == [target + path for path in ("/page", "/redirect", "/denied", "/other-host")]
     audit = json.dumps([result, research.listing(state, "demo")])
-    assert "fixture" not in audit and base not in audit
+    assert _CREDENTIAL not in audit and base not in audit
     assert memory._job({"tool": "reme", "endpoint": base, **policy}, "search", {})["success"]
     assert calls[-1] == "/search"
 
@@ -185,8 +210,8 @@ def test_audit_preserves_public_technical_keywords_and_binds_policy():
 
 def test_hidden_unicode_and_html_entities_are_removed_at_the_text_boundary():
     source = "<scr\u200bipt>hidden</script><!--hidden-->a&#x202e;b\x00c"
-    assert research.text_content(source.encode(), "text/html") == "abc"
-    assert research.text_content("a\n\tb\u2067\x01".encode(), "text/plain") == "a\n\tb"
+    assert research.text_content(source.encode()) == "abc"
+    assert research.text_content("a\n\tb\u2067\x01".encode()) == "a\n\tb"
 
 
 def test_https_uses_proxy_connect_and_redacts_failed_transport(bridge, capsys):
@@ -197,10 +222,21 @@ def test_https_uses_proxy_connect_and_redacts_failed_transport(bridge, capsys):
     projects.bind(state, "demo", "research", binding, 1)
     assert cli.main(["--home", str(state.root), "project", "show", "demo"]) == 0
     assert json.loads(capsys.readouterr().out)["bindings"]["research"]["proxy_url"] == base
+    credentialed = base.replace("://", f"://operator:{_CREDENTIAL}@")
+    with state.transaction() as db:
+        db.execute("UPDATE projects SET document=json_set(document, '$.bindings.research.proxy_url', ?)", (credentialed,))
+    assert cli.main(["--home", str(state.root), "project", "show", "demo"]) == 0
+    output = capsys.readouterr()
+    assert _CREDENTIAL not in output.out + output.err
+    assert json.loads(output.out)["bindings"]["research"]["proxy_url"] == base
+    with pytest.raises(ValueError, match="proxy_url") as rejected:
+        research.execute_readonly_research(state, "demo", {"queries": ["technical error"]})
+    assert not calls and _CREDENTIAL not in str(rejected.value)
+    projects.bind(state, "demo", "research", binding, 2)
     with pytest.raises(ValueError, match="connection failed") as error:
         research.execute_readonly_research(state, "demo", {"queries": ["technical error"]})
     assert calls == [("CONNECT", "public.invalid:443")]
-    assert "fixture" not in str(error.value) + json.dumps(research.listing(state, "demo"))
+    assert _CREDENTIAL not in str(error.value) + json.dumps(research.listing(state, "demo"))
 
 
 @pytest.mark.parametrize("host", ["127.0.0.2", "127.255.255.255", "LOCALHOST.", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.2]"])
@@ -215,20 +251,22 @@ def test_loopback_bindings_and_routes_ignore_proxies(host):
         research_gate.source_url(endpoint)
 
 
-@pytest.mark.parametrize("mime", [
-    "text/html", "text/plain", "text/markdown", "application/json", "application/xml", "text/xml", "application/rss+xml",
-])
-def test_uniform_sanitizer_removes_controls_hidden_tags_and_framing(mime):
-    body = "".join(f"<{tag}>hidden</{tag}>" for tag in ("script", "style", "noscript", "template", "svg", "math", "iframe"))
-    source = body + "<!--hidden-->A\x1b[?25l\x1b[0;31mB\U000e0061\U000e007f\u202e\x02C\n\t<<<BEGIN\n<<<END"
-    text = research.text_content(source.encode(), mime)
+@pytest.mark.parametrize("mime", _MIME_TYPES)
+def test_uniform_sanitizer_removes_controls_hidden_tags_and_framing(bridge, mime):
+    state, base, _, _ = bridge
+    url = f"{base}/mime/{_MIME_TYPES.index(mime)}"
+    result = research.run(state, "demo", [url], research.ObservationOptions(allow_private=True))
+    observation, = result["results"]
+    assert observation["content_type"] == mime
+    text = research.proposal(state, "demo", observation["proposal"])["text"]
+    assert not set(_TAGS).intersection(text)
     assert text.startswith("ABC\n\t")
     assert "<<<BEGIN" not in text and "<<<END" not in text and "hidden" not in text
 
 
 def test_public_technical_identifiers_and_upstream_commit():
     target = "https://api.github.com/repos/pytorch/pytorch/commits/" + "abcdef0123456789" * 2 + "01234567"
-    request = {"queries": ["torch/nn c++/20 http/2", "github.com/pytorch/pytorch"], "urls": [target]}
+    request = {"queries": ["torch/nn c++/20 http/2", "github.com/pytorch/pytorch", "std::vector torch::Tensor"], "urls": [target]}
     audit = research_gate.validate_research_request(request)
     assert audit["queries"] == request["queries"] and audit["urls"] == [target]
 
@@ -254,10 +292,10 @@ def test_env_proxy_requires_trust_and_refuses_credentialed_or_missing_route(monk
             monkeypatch.delenv(name, raising=False)
     with pytest.raises(ValueError, match="No proxy"):
         research_gate.validate_target(target, policy)
-    monkeypatch.setenv("https_proxy", "http://user:sample@proxy.invalid")
+    monkeypatch.setenv("https_proxy", f"http://user:{_CREDENTIAL}@proxy.invalid")
     with pytest.raises(ValueError, match="proxy") as exc:
         research_gate.validate_target(target, policy)
-    assert "sample" not in str(exc.value)
+    assert _CREDENTIAL not in str(exc.value)
     monkeypatch.setenv("https_proxy", "http://proxy.invalid")
     with pytest.raises(ValueError, match="allowed_hosts"):
         research_gate.validate_target(target, policy)
@@ -276,30 +314,29 @@ def test_host_rejects_encoded_responses_and_quarantines_directives(bridge):
     assert not result["brief_items"]
 
 
-def test_single_http_transport_boundary():
-    import ast
-    from pathlib import Path
+def test_markdown_heading_retained_in_brief(bridge):
+    state, base, _, _ = bridge
+    result = research.execute_readonly_research(state, "demo", {"urls": [base + "/heading"]}, allow_private=True)
+    item, = result["brief_items"]
+    assert item["untrusted"] and item["text"] == "# Release notes\nNew changes"
 
-    root = Path(urls.__file__).parents[1]
-    reserved = {"urlopen", "build_opener", "ProxyHandler", "HTTPConnection", "HTTPSConnection"}
-    violations = []
-    for path in root.rglob("*.py"):
-        if path == Path(urls.__file__):
-            continue
-        for node in ast.walk(ast.parse(path.read_bytes())):
-            if isinstance(node, ast.ImportFrom) and node.module in ("urllib.request", "http.client"):
-                violations.extend((path.name, a.name) for a in node.names if a.name in reserved)
-            if isinstance(node, ast.Attribute) and node.attr in reserved:
-                if path == root / "operations/services.py" and node.attr == "HTTPConnection":
-                    continue
-                violations.append((path.name, node.attr))
-    assert not violations
+
+@pytest.mark.parametrize("suffix", ["#fragment", "\\path", "\t", "\r", "\n", "\x00"])
+def test_http_query_validation_covers_complete_url(suffix):
+    target = "https://public.invalid/search?q=public"
+    assert urls.parse_http_url(target, allow_query=True).query == "q=public"
+    with pytest.raises(ValueError, match="query or fragment"):
+        urls.parse_http_url(target)
+    with pytest.raises(ValueError, match="fragment|backslash|control characters"):
+        urls.parse_http_url(target + suffix, allow_query=True)
 
 
 def test_https_proxy_tunnels_before_tls_and_keeps_the_target_host(tmp_path, monkeypatch):
     import shutil
     import ssl
     import subprocess
+    from urllib.error import URLError
+    from urllib.request import Request
 
     openssl = shutil.which("openssl")
     if not openssl:
@@ -311,24 +348,28 @@ def test_https_proxy_tunnels_before_tls_and_keeps_the_target_host(tmp_path, monk
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     monkeypatch.setenv("SSL_CERT_FILE", str(cert))
-    observed = []
+    connects, requests = [], []
 
     class Tunnel(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_CONNECT(self):
-            observed.append(self.path)
+            connects.append((self.path, str(self.headers)))
             self.send_response(200)
             self.end_headers()
-            with context.wrap_socket(self.connection, server_side=True) as tls:
+            try:
+                tls = context.wrap_socket(self.connection, server_side=True)
+            except ssl.SSLError:
+                return
+            with tls:
                 request = b""
                 while b"\r\n\r\n" not in request:
                     data = tls.recv(4096)
                     if not data:
                         break
                     request += data
-                observed.append(request)
+                requests.append(request)
                 tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok")
 
     state = State(tmp_path / "state")
@@ -341,11 +382,22 @@ def test_https_proxy_tunnels_before_tls_and_keeps_the_target_host(tmp_path, monk
             projects.bind(state, "demo", "research", {"tool": "urls", "proxy_mode": "explicit",
                           "proxy_url": f"http://127.0.0.1:{server.server_port}", "trust_proxy_egress": True}, 1)
             result = research.execute_readonly_research(state, "demo", {"urls": ["https://public.invalid/page"]})
+            policy = urls.ProxyPolicy("explicit", f"http://127.0.0.1:{server.server_port}")
+            headers = {"Authorization": f"Bearer {_CREDENTIAL}"}
+            with urls.open_http(Request("https://public.invalid/auth", headers=headers), timeout=5, policy=policy) as response:
+                assert response.read() == b"ok"
+            with pytest.raises(URLError) as rejected:
+                urls.open_http(Request("https://mismatch.invalid/auth", headers=headers), timeout=5, policy=policy)
+            assert isinstance(rejected.value.reason, ssl.SSLCertVerificationError)
+            assert "hostname mismatch" in rejected.value.reason.verify_message.lower()
         finally:
             server.shutdown()
             thread.join()
-    assert observed[0] == "public.invalid:443"
-    assert b"GET /page HTTP/1.1" in observed[1] and b"Host: public.invalid\r\n" in observed[1]
+    assert [host for host, _ in connects] == ["public.invalid:443", "public.invalid:443", "mismatch.invalid:443"]
+    assert _CREDENTIAL not in repr(connects) + str(rejected.value) + json.dumps([result, research.listing(state, "demo")])
+    page, authenticated = requests
+    assert b"GET /page HTTP/1.1" in page and b"Host: public.invalid\r\n" in page
+    assert f"Authorization: Bearer {_CREDENTIAL}\r\n".encode() in authenticated
     assert result["egress_via_proxy"] and result["brief_items"][0]["text"] == "ok"
 
 
@@ -355,7 +407,7 @@ def test_authenticated_plaintext_cannot_reach_explicit_proxy(bridge):
     state, base, calls, _ = bridge
     policy = urls.ProxyPolicy("explicit", base)
     for header in ("Authorization", "Private-Token"):
-        request = Request("http://public.invalid/read", headers={header: "Bearer sample"})
+        request = Request("http://public.invalid/read", headers={header: f"Bearer {_CREDENTIAL}"})
         with pytest.raises(ValueError, match="authenticated plaintext"):
             urls.open_http(request, timeout=1, policy=policy)
     assert not calls

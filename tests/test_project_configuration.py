@@ -183,3 +183,51 @@ def test_cli_and_api_return_the_same_readonly_effective_configuration(legacy_pro
         assert dashboard.status_code == 200 and dashboard.json()["configuration"] == configuration
         assert client.get("/api/projects/unknown/configuration").status_code == 400
     assert State(state.root).project("demo") == project
+
+
+@pytest.mark.parametrize("proxy,expected", [
+    ("http://proxy.example/", "http://proxy.example/"),
+    ("not-a-url", "<redacted invalid proxy_url>"),
+    ("socks5://proxy.example", "<redacted invalid proxy_url>"),
+    ("http://operator:synthetic-A95rQ@proxy.example", "http://proxy.example"),
+    (None, None),
+])
+def test_proxy_inspection_parity_and_digest(legacy_project, capsys, proxy, expected):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from ergora.interfaces import cli, web
+
+    state, project = legacy_project
+    project["bindings"]["research"] = {"tool": "urls", "proxy_mode": "explicit", "proxy_url": proxy}
+    with state.transaction() as db:
+        db.execute("UPDATE projects SET document=? WHERE id='demo'", (json.dumps(project),))
+
+    def inspect(*args):
+        assert cli.main(["--home", str(state.root), "project", *args]) == 0
+        output = capsys.readouterr()
+        assert "synthetic-A95rQ" not in output.out + output.err
+        return json.loads(output.out)
+
+    shown = inspect("show", "demo")
+    assert shown["bindings"]["research"]["proxy_url"] == expected
+    assert inspect("list") == [shown]
+    config = inspect("config", "demo")
+    assert config["layers"]["research"]["binding"]["proxy_url"] == expected
+    if proxy == "http://proxy.example/":
+        assert config == projects.effective_configuration(project)
+        content = {k: v for k, v in config.items() if k != "sha256"}
+        encoded = json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        assert config["sha256"] == hashlib.sha256(encoded).hexdigest()
+    with TestClient(web.create_app(state.root), base_url="http://127.0.0.1:8977",
+                    headers={"Origin": "http://127.0.0.1:8977", "X-Ergora-Request": "1"}) as client:
+        assert client.get("/api/bootstrap").json()["projects"] == [shown]
+        assert client.get("/api/projects/demo/configuration").json() == config
+        dashboard = client.get("/api/projects/demo/dashboard").json()
+        assert dashboard["configuration"] == config and dashboard["project"] == shown
+        updated = client.put("/api/projects/demo/bindings/kernel", json={"binding": {"tool": "manual"}, "revision": 1})
+        assert updated.json()["bindings"]["research"]["proxy_url"] == expected
+        settings = client.put("/api/projects/demo/correction-suggestions", json={"enabled": False, "revision": 2})
+        assert settings.json()["bindings"]["research"]["proxy_url"] == expected
+    assert state.project("demo")["bindings"]["research"]["proxy_url"] == proxy

@@ -25,26 +25,16 @@ from ergora.configuration import catalog as components
 from ergora.configuration.bindings import validate_binding
 from ergora.improvement import research_gate
 from ergora.storage import urls
-from ergora.storage.assets import fsync_directory, read_raw, write_immutable_record
+from ergora.storage.assets import fsync_directory, read_raw, write_atomic_bytes, write_immutable_record
 from ergora.storage.state import State, file_lock, now
-from ergora.storage.urls import is_public_unicast_ip
-
-URL_CONTROL_OR_WHITESPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
-_INVALID_SOURCE_URL_MSG = "Source requires an HTTP(S) URL without credentials, control characters or fragment"
 
 
 def _resolve_target(url: str, allow_private: bool = False) -> list[tuple]:
-    if not isinstance(url, str) or len(url) > 4096 or URL_CONTROL_OR_WHITESPACE_RE.search(url):
-        raise ValueError(_INVALID_SOURCE_URL_MSG)
-    parsed = urlsplit(url)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.fragment):
-        raise ValueError(_INVALID_SOURCE_URL_MSG)
+    parsed = research_gate.source_url(url, allow_private=allow_private)
     addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     if not addresses:
         raise ValueError("Source host resolved to no addresses")
-    if not allow_private and any(not isinstance(row[4][0], str) or not is_public_unicast_ip(row[4][0]) for row in addresses):
+    if not allow_private and any(not isinstance(row[4][0], str) or not urls.is_public_unicast_ip(row[4][0]) for row in addresses):
         raise ValueError("Private source addresses require explicit allow_private")
     return addresses
 
@@ -121,13 +111,14 @@ def _fetch(transfer):
         proxied |= via_proxy
         try:
             response = urls.open_http(request, timeout=15, policy=proxy,
+                                      public_proxy=transfer.policy.get("public_proxy", False),
                                       resolve=lambda url=target: _resolve_target(url, transfer.policy.get("allow_private", False)))
         except HTTPError as error:
             error.close()
             if error.code not in (301, 302, 303, 307, 308):
                 raise ValueError(f"Source returned HTTP {error.code}") from None
             location = error.headers.get("Location")
-            if not location or URL_CONTROL_OR_WHITESPACE_RE.search(location):
+            if not location or urls.CONTROL_OR_SPACE_RE.search(location):
                 raise ValueError("Invalid redirect Location") from None
             try:
                 redirected = urljoin(target, location)
@@ -203,10 +194,6 @@ def _download(transfer, check, progress):
             receiver.close()
 
 
-def validate_url(url: str, allow_private: bool = False):
-    _resolve_target(url, allow_private)
-
-
 def validate_request(urls: list[str], max_bytes: int, timeout: int):
     if not 1 <= len(urls) <= 10 or len(set(urls)) != len(urls) or not 1 <= max_bytes <= 10_000_000 or not 1 <= timeout <= 300:
         raise ValueError("Require 1–10 unique URLs, 1–10000000 total bytes and 1–300 seconds")
@@ -215,8 +202,8 @@ def validate_request(urls: list[str], max_bytes: int, timeout: int):
 _HIDDEN = {"script", "style", "noscript", "template", "svg", "math", "iframe"}
 _CSI = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
 _DIRECTIVE = re.compile(
-    r"(?im)^\s*(?:[$#>]\s+|\#!|diff\s|---\s|\+\+\+\s|@@|\*\*\* (?:begin|end) patch|"
-    r"(?:run\s+)?(?:sudo|bash|sh|zsh|powershell|curl|wget|git apply|patch|rm|chmod|exec|pip install)\b)|```"
+    r"(?im)^\s*(?:[$>]\s+|\#!|diff\s|---\s|\+\+\+\s|@@|\*\*\* (?:begin|end) patch|"
+    r"(?:\#\s+)?(?:run\s+)?(?:sudo|bash|sh|zsh|powershell|curl|wget|git apply|patch|rm|chmod|exec|pip install)\b)|```"
 )
 
 
@@ -241,7 +228,7 @@ class _Text(HTMLParser):
             self.parts.append(data)
 
 
-def text_content(raw: bytes, content_type: str) -> str:
+def text_content(raw: bytes) -> str:
     """Treat markup and invisible controls identically regardless of the supplied MIME type."""
     parser = _Text()
     parser.feed(_visible(raw.decode("utf-8", errors="replace")))
@@ -288,11 +275,18 @@ def proposal(state: State, project_id: str, proposal_id: str) -> dict:
         raise ValueError("Unknown research proposal in this project")
     document = json.loads(row[0])
     raw = _verified_snapshot(state, project_id, document["sha"], 10_000_000)
-    return {**document, "text": text_content(raw, document["content_type"])}
+    return {**document, "text": text_content(raw)}
 
 
-def review(state: State, project_id: str, proposal_id: str, *decision: *tuple[str, int, str]) -> dict:
-    status, expected_revision, reason = decision
+@dataclass(frozen=True)
+class ReviewDecision:
+    status: str
+    expected_revision: int
+    reason: str
+
+
+def review(state: State, project_id: str, proposal_id: str, decision: ReviewDecision) -> dict:
+    status, expected_revision, reason = decision.status, decision.expected_revision, decision.reason
     if status not in ("reviewed", "dismissed") or not reason.strip():
         raise ValueError("Choose reviewed/dismissed and provide a reason")
     with state.transaction() as db:
@@ -322,11 +316,16 @@ def _start(state, project_id, run_id, request):
 
 
 def _snapshot(state, project_id, partial):
-    sha = hashlib.sha256(partial.read_bytes()).hexdigest()
+    raw = read_raw(partial, 10_000_000)
+    sha = hashlib.sha256(raw).hexdigest()
     sources = state.root / "sources"
     destination = sources / project_id / f"{sha}.raw"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    partial.replace(destination)
+    try:
+        write_atomic_bytes(destination, raw, exclusive=True)
+    except FileExistsError:
+        _verified_snapshot(state, project_id, sha, 10_000_000)
+    partial.unlink()
     for directory in (destination.parent, sources, state.root):
         fsync_directory(directory)
     return sha
@@ -470,15 +469,18 @@ class ObservationOptions:
     run_id: str | None = None
 
 
-def run(state: State, project_id: str, urls: list[str], *args, **kwargs) -> dict:
-    """Observe operator-selected URLs with positional or named ObservationOptions fields."""
-    options = ObservationOptions(*args, **kwargs)
-    binding = _binding(state, project_id)
+def run(state: State, project_id: str, urls: list[str], options: ObservationOptions | None = None,
+        *, public_binding: dict | None = None) -> dict:
+    """Use the exact binding admitted by the HTTP server throughout the transfer."""
+    options = options or ObservationOptions()
+    binding = _binding(state, project_id) if public_binding is None else public_binding
+    if public_binding is not None:
+        validate_binding("research", binding)
     if binding["tool"] != "urls":
         raise ValueError("Research binding does not support URL observations")
     validate_request(urls, options.max_bytes, options.timeout)
     private = options.allow_private or binding.get("allow_private", False)
-    policy = {**binding, "allow_private": private}
+    policy = {**binding, "allow_private": private, "public_proxy": public_binding is not None}
     routes = [research_gate.validate_observation(target, policy) for target in urls]
     request = {"urls": urls, "max_bytes": options.max_bytes, "timeout_seconds": options.timeout,
                "allow_private": private, **research_gate.policy_receipt(policy), "egress_via_proxy": any(routes)}
@@ -501,7 +503,7 @@ def _search_items(raw):
         fields = [result.get(key, "") for key in ("title", "snippet")]
         if not all(isinstance(field, str) for field in fields) or not any(fields):
             raise ValueError("Search results require a title or snippet")
-        items.append(text_content("\n".join(fields).encode("utf-8", "ignore"), "text/html"))
+        items.append(text_content("\n".join(fields).encode("utf-8", "ignore")))
     return items
 
 
@@ -517,7 +519,7 @@ def _brief(state, project_id, observations, search):
     for snapshot in observations:
         sha = snapshot["sha"]
         raw = _verified_snapshot(state, project_id, sha, 1_000_000)
-        excerpts = _search_items(raw) if search else [text_content(raw, snapshot["content_type"])]
+        excerpts = _search_items(raw) if search else [text_content(raw)]
         for text in excerpts:
             if text.strip() and not _DIRECTIVE.search(text):
                 items.append({"untrusted": True, "text": text.strip()[:1024],
