@@ -10,6 +10,7 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
 from itertools import islice, repeat
@@ -96,41 +97,132 @@ def module_name(path: str) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _typing_guards(tree: ast.AST) -> set[str]:
-    guards = {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
-    if isinstance(tree, ast.Module):
-        for node in tree.body:
+_Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+@dataclass
+class _Guards:
+    # Each root maps to the exact expression known to denote typing.TYPE_CHECKING.
+    names: dict[str, str]
+    last_binding: dict[str, int] = field(default_factory=dict)
+    enclosing: "_Guards | None" = None
+
+    def branch(self) -> "_Guards":
+        return _Guards(self.names.copy(), self.last_binding, self.enclosing)
+
+    def intersect(self, other: "_Guards") -> None:
+        self.names = dict(self.names.items() & other.names.items())
+
+    def bind(self, node: ast.AST) -> "_Guards":
+        outer = self.enclosing or self
+        if isinstance(node, ast.ClassDef):
+            body = _Guards(outer.names.copy(), enclosing=outer)
+            self.names.pop(node.name, None)
+            return body
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            self._imports(node)
+            return self
+        for name in module_shape.bound_names(node):
+            self.names.pop(name, None)
+        if isinstance(node, _Function | ast.Lambda):
+            local = module_shape.scope_bindings(node)
+            # A delayed call can see later writes to an enclosing name.
+            stable = {k: v for k, v in outer.names.items()
+                      if k not in local and outer.last_binding.get(k, 0) <= node.lineno}
+            return _Guards(stable, local)
+        if isinstance(node, module_shape.Comprehension):
+            return self.branch()
+        return self
+
+    def _imports(self, node: ast.Import | ast.ImportFrom) -> None:
+        for alias, name in zip(node.names, module_shape.bound_names(node), strict=True):
+            self.names.pop(name, None)
             if isinstance(node, ast.Import):
-                guards.update(f"{a.asname}.TYPE_CHECKING" for a in node.names if a.name == "typing" and a.asname)
-            elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "typing":
-                guards.update(a.asname for a in node.names if a.name == "TYPE_CHECKING" and a.asname)
-    return guards
+                if alias.name == "typing":
+                    self.names[name] = f"{name}.TYPE_CHECKING"
+            elif not node.level and node.module == "typing" and alias.name == "TYPE_CHECKING":
+                self.names[name] = name
+            elif alias.name == "*":
+                self.names.clear()
 
 
-def _runtime_prefix(test: ast.expr, guards: set[str]) -> list[ast.expr] | None:
+def _runtime_prefix(test: ast.expr, guards: _Guards) -> list[ast.expr] | None:
     terms = test.values if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
     for index, term in enumerate(terms):
-        if hygiene.dotted(term) in guards:
+        key = hygiene.dotted(term)
+        if guards.names.get(key.partition(".")[0]) == key:
             return terms[:index]
+        if any(isinstance(n, ast.NamedExpr) for n in ast.walk(term)):
+            break
     return None
 
 
+_Visit = tuple[ast.AST, str, _Guards]
+
+
+def _conditional(node: ast.If, scope: str, guards: _Guards, imports_only: bool) -> Iterator[_Visit]:
+    prefix = _runtime_prefix(node.test, guards)
+    if prefix is not None:
+        if imports_only:
+            typed = guards.branch()
+            for child in node.body:
+                yield child, "type_checking", typed
+        for child in [*prefix, *node.orelse]:
+            yield child, scope, guards
+        return
+    yield node.test, scope, guards
+    # Neither arm can establish a guard on its own. Keep only agreed bindings at the join.
+    left, right = guards.branch(), guards.branch()
+    for child in node.body:
+        yield child, scope, left
+    for child in node.orelse:
+        yield child, scope, right
+    guards.names = left.names
+    guards.intersect(right)
+
+
+def _optional_blocks(node: ast.AST, scope: str, guards: _Guards) -> Iterator[_Visit]:
+    # Loops may be empty, and exceptions can bypass imports in the try body.
+    before = guards.branch()
+    for field_name, value in ast.iter_fields(node):
+        if field_name in {"handlers", "orelse", "finalbody"}:
+            guards.intersect(before)
+        for child in value if isinstance(value, list) else [value]:
+            if isinstance(child, ast.AST):
+                yield child, scope, guards
+            if isinstance(child, ast.ExceptHandler | ast.match_case):
+                guards.intersect(before)
+    if isinstance(node, ast.Match | ast.For | ast.AsyncFor | ast.While):
+        guards.intersect(before)
+
+
+def _children(node: ast.AST, scope: str, guards: _Guards, imports_only: bool) -> Iterator[_Visit]:
+    if isinstance(node, ast.If):
+        yield from _conditional(node, scope, guards, imports_only)
+        return
+    if isinstance(node, ast.For | ast.AsyncFor | ast.While | ast.Try | ast.TryStar | ast.Match):
+        yield from _optional_blocks(node, scope, guards)
+        return
+    inner = guards.bind(node)
+    if scope == "top_level" and isinstance(node, _Function):
+        scope = "lazy"
+    for child in module_shape.ordered_children(node):
+        yield child, scope, inner
+
+
 def _scoped_nodes(tree: ast.AST, *, imports_only: bool) -> Iterator[tuple[ast.AST, str]]:
-    guards = _typing_guards(tree)
-    stack = [(tree, "top_level")]
+    last = module_shape.scope_bindings(tree) if isinstance(tree, ast.Module) else {}
+    guards = _Guards({"TYPE_CHECKING": "TYPE_CHECKING", "typing": "typing.TYPE_CHECKING"}, last)
+    # Suspend each parent's iterator until its child has applied all of its bindings.
+    stack: list[Iterator[_Visit]] = [iter([(tree, "top_level", guards)])]
     while stack:
-        node, scope = stack.pop()
+        visit = next(stack[-1], None)
+        if visit is None:
+            stack.pop()
+            continue
+        node, scope, current = visit
         yield node, scope
-        if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test, guards)) is not None:
-            if imports_only:
-                stack.extend((child, "type_checking") for child in node.body)
-            children = iter([*prefix, *node.orelse])
-        else:
-            children = ast.iter_child_nodes(node)
-        if scope == "top_level" and isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            scope = "lazy"
-        stack.extend((child, scope) for child in children
-                     if not imports_only or isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case))
+        stack.append(_children(node, scope, current, imports_only))
 
 
 def runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:

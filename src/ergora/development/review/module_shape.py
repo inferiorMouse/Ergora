@@ -5,7 +5,7 @@ import io
 import re
 import tokenize
 from collections import ChainMap, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 from ergora.development.review import hotspots, hygiene
@@ -132,7 +132,10 @@ class Shape:
         if isinstance(node, ast.Call):
             root, dot, rest = hygiene.dotted(node.func).partition(".")
             bound = bool(enclosing_class and root in {"self", "cls"} and dot and "." not in rest)
-            call = (enclosing_class if bound else aliases.get(root, root)) + dot + rest
+            target = enclosing_class if bound else aliases.get(root, root)
+            if not target:
+                return
+            call = target + dot + rest
             for index, value in enumerate(node.args, start=int(bound)):
                 if isinstance(value, ast.Tuple) and len(value.elts) >= 3:
                     self.packs.append((call, index, node.lineno))
@@ -150,32 +153,130 @@ def _sloc(text: str) -> int:
     return sum(bool(line.strip()) and i not in comments for i, line in enumerate(source.split("\n"), 1))
 
 
+Comprehension = ast.ListComp | ast.DictComp | ast.SetComp | ast.GeneratorExp
+
+
+def bound_names(node: ast.AST) -> tuple[str, ...]:
+    """Names invalidating an import binding in the current namespace."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+            return (name,)
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            return (name,)
+        case (ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name))
+              | ast.MatchStar(name=str(name)) | ast.MatchMapping(rest=str(name))):
+            return (name,)
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            return tuple(names)
+        case ast.Import() | ast.ImportFrom():
+            return tuple(a.asname or a.name.partition(".")[0] for a in node.names)
+    return ()
+
+
+def scope_bindings(owner: ast.Module | _Function | ast.Lambda) -> dict[str, int]:
+    """Collect locals and their last possible binding line, without entering child scopes."""
+    names: dict[str, int] = {}
+    if not isinstance(owner, ast.Module):
+        names.update((arg.arg, arg.lineno) for arg in ast.iter_child_nodes(owner.args) if isinstance(arg, ast.arg))
+    stack: list[ast.AST] = [owner.body] if isinstance(owner, ast.Lambda) else list(owner.body)
+    while stack:
+        node = stack.pop()
+        for name in bound_names(node):
+            names[name] = max(names.get(name, 0), getattr(node, "lineno", 0))
+        if not isinstance(node, _Function | ast.ClassDef | ast.Lambda | Comprehension):
+            stack.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def ordered_children(node: ast.AST) -> list[ast.AST]:
+    # A store takes effect after the value is evaluated. Comprehensions visit targets before the result.
+    if isinstance(node, ast.Assign):
+        return [node.value, *node.targets]
+    if isinstance(node, ast.AnnAssign) and node.value:
+        return [node.value, node.target, node.annotation]
+    if isinstance(node, ast.NamedExpr):
+        return [node.value, node.target]
+    if isinstance(node, Comprehension):
+        return [*node.generators, node.key, node.value] if isinstance(node, ast.DictComp) else [*node.generators, node.elt]
+    children = list(ast.iter_child_nodes(node))
+    if isinstance(node, ast.comprehension | ast.For | ast.AsyncFor):
+        children[:2] = [node.iter, node.target]
+    return children
+
+
+def _scope_nodes(body: Iterable[ast.AST], aliases: ChainMap[str, str]) -> Iterator[tuple[ast.AST, ChainMap[str, str]]]:
+    stack = [(child, aliases) for child in reversed(list(body))]
+    while stack:
+        node, current = stack.pop()
+        if isinstance(node, _Function | ast.ClassDef):
+            # Decorators, defaults, annotations and bases are evaluated in the defining scope.
+            yield from _scope_nodes(node.decorator_list, current)
+            decorators = set(node.decorator_list)
+            header = (child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt) and child not in decorators)
+            yield from _scope_nodes(header, current)
+            yield node, current
+            continue
+        if isinstance(node, ast.Lambda):
+            stack.append((node.body, current.new_child(dict.fromkeys(scope_bindings(node), ""))))
+            stack.append((node.args, current))
+            continue
+        if isinstance(node, Comprehension):
+            current = current.new_child()
+        if not isinstance(node, ast.arg):
+            yield node, current
+        stack.extend((child, current) for child in reversed(ordered_children(node)))
+
+
+@dataclass
+class _Scope:
+    owner: ast.Module | _Function | ast.ClassDef
+    path: tuple[str, ...]
+    parent: ChainMap[str, str]
+    snapshot: dict[str, str] | None = None
+    enclosing_class: str = ""
+
+    def observe(self, shape: Shape, bindings: dict[ast.AST, dict[str, str]], module: str) -> Iterator["_Scope"]:
+        # Classes execute immediately. Their methods close over the live, non-class namespace.
+        base = ChainMap(self.snapshot) if self.snapshot is not None else self.parent
+        aliases = base.new_child()
+        if isinstance(self.owner, _Function):
+            aliases.update(dict.fromkeys(scope_bindings(self.owner), ""))
+        closure = self.parent if self.snapshot is not None else aliases
+        cls = ".".join((module, *self.path)) if self.snapshot is not None else ""
+        for node, current in _scope_nodes(self.owner.body, aliases):
+            if isinstance(node, _Function | ast.ClassDef):
+                path = (*self.path, node.name)
+                if isinstance(node, ast.ClassDef):
+                    snapshot = dict(base if cls else current)
+                    nested = _Scope(node, path, closure, snapshot)
+                    yield from nested.observe(shape, bindings, module)
+                else:
+                    yield _Scope(node, path, closure, enclosing_class=cls)
+                current[node.name] = ".".join((module, *path))
+            elif isinstance(node, ast.Import | ast.ImportFrom):
+                current.update(bindings.get(node, {}))
+            elif isinstance(node, ast.Call | ast.Constant | ast.List | ast.Tuple):
+                shape.observe(node, current, self.enclosing_class)
+            else:
+                for name in bound_names(node):
+                    current[name] = ""
+
+
 def measure(tree: ast.Module, text: str, bindings: dict[ast.AST, dict[str, str]], *, module: str, churn: bool) -> Shape:
     sloc = _sloc(text)
     shape = Shape(sloc, _forwarding(tree))
     named = {cls.name for cls in tree.body if isinstance(cls, ast.ClassDef)
              and any(hygiene.dotted(base).split(".")[-1] == "NamedTuple" for base in cls.bases)}
-    classes = set()
-    enclosing: dict[ast.AST, ChainMap[str, str]] = {}
-    for owner, scope, nodes in hygiene.scopes_in(tree):
-        if isinstance(owner, ast.ClassDef):
-            classes.add(scope)
-        enclosing_class = ".".join((module, *scope[:-1])) if scope[:-1] in classes else ""
+    pending = [_Scope(tree, (), ChainMap())]
+    while pending:
+        scope = pending.pop()
+        owner = scope.owner
         if isinstance(owner, _Function):
-            shape.bundles.extend(_bundles(owner, ".".join(scope), named))
+            shape.bundles.extend(_bundles(owner, ".".join(scope.path), named))
             if churn or sloc > 600:
                 branches = hotspots.score_function_iterative(owner, set()).branch_count
                 shape.max_branch_count = max(shape.max_branch_count, branches)
-        parent = enclosing.pop(owner, ChainMap())
-        aliases = parent.new_child()
-        # scopes_in uses a LIFO walk. Apply each runtime import in statement order.
-        for node in reversed(nodes):
-            if node in bindings:
-                aliases.update(bindings[node])
-            elif isinstance(node, _Function | ast.ClassDef):
-                enclosing[node] = parent if isinstance(owner, ast.ClassDef) else aliases
-            elif isinstance(node, ast.Call | ast.Constant | ast.List | ast.Tuple):
-                shape.observe(node, aliases, enclosing_class)
+        pending.extend(scope.observe(shape, bindings, module))
     return shape
 
 
