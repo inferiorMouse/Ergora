@@ -134,6 +134,20 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
     return _RETRY_DIAGNOSTIC_PREFIX + " ".join(text.splitlines()).strip()[:_MAX_RETRY_DIAGNOSTIC_CHARS]
 
 
+def _compact_retry_line(run, leaf):
+    active = _active_retry_context(run, leaf)
+    if active is None or active[1] == "unknown":
+        raise workflow_definitions.PromptCapacityError("Cannot bind compact retry to a previous attempt")
+    context, previous, reason = active
+    kind = context.get("failure_kind") or "failed"
+    prefix = f"{_RETRY_DIAGNOSTIC_PREFIX}attempt={previous} failure_kind={kind} "
+    detail = reason.encode()[:24].decode(errors="ignore")
+    line = prefix + detail
+    if len(_task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, line])) > 256 or len(line.splitlines()) != 1:
+        raise workflow_definitions.PromptCapacityError("Invalid or oversized retry identity")
+    return line
+
+
 def _retry_diagnostic_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
     line = _retry_diagnostic_line(run, leaf)
     return ["", _RETRY_DIAGNOSTIC_HEADING, line] if line else []
@@ -198,15 +212,20 @@ def build_leaf_task(
     diagnostic: dict | None = None,
     round_evidence_dir: Path | None = None,
 ) -> _routing.LeafTask:
+    return _compose_leaf_task(run, leaf, (upstream, diagnostic, round_evidence_dir), compact=False)
+
+
+def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
+    upstream, diagnostic, round_evidence_dir = context
     projection = _projections.effective_run_projection(run, leaf)
     opening = _task_context._opening_task(run, leaf, run["round"], live_dispatch=True)
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         if "benchmark" in (run.get("config", {}).get("loop") or {}):
             raise ValueError(f"Projection mode 'blind_problem_brief' is incompatible with benchmark loop leaf {leaf['path']}")
         return opening
-    lines = list(upstream or ())
+    lines: list[str] = list(upstream or ())
     lines.extend(_workspace_task_lines(run, leaf, round_evidence_dir))
-    diag_lines = _retry_diagnostic_lines(run, leaf)
+    diag_lines = ["", _RETRY_DIAGNOSTIC_HEADING, _compact_retry_line(run, leaf)] if compact else _retry_diagnostic_lines(run, leaf)
     diag_sha = hashlib.sha256(_task_context._task_bytes(diag_lines)).hexdigest() if diag_lines else None
     lines.extend(diag_lines)
     if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
@@ -252,10 +271,7 @@ def _without_retry_diagnostic(run: dict[str, Any], leaf_path: str) -> dict[str, 
     retry_ctx = node.get("retry_context")
     if isinstance(retry_ctx, dict):
         cleaned = {k: v for k, v in retry_ctx.items() if k not in ("failure_kind", "failure_diagnostic")}
-        if ws_identity.workspace_authorized(run["config"], {"path": leaf_path}):
-            node["retry_context"] = cleaned
-        else:
-            node.pop("retry_context", None)
+        node["retry_context"] = cleaned
         states[leaf_path] = node
     return {**run, "node_states": states}
 
@@ -351,6 +367,8 @@ def _strip_retry_diagnostic_prefix(
     expected_diag = _retry_diagnostic_line(run, leaf)
     if expected_diag is None:
         return tail
+    if tail.startswith(diag_prefix + (_RETRY_DIAGNOSTIC_PREFIX + "attempt=").encode()):
+        expected_diag = _compact_retry_line(run, leaf)
     expected_block = _task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, expected_diag])
     return tail[len(expected_block):] if tail.startswith(expected_block) else tail
 
@@ -432,6 +450,17 @@ def _fit_or_drop_retry_diagnostic(
         _routing._check_compiled_prompt_capacity(candidate_run, composition, leaf["path"], (task, limit), run_dir=run_dir)
         return candidate_run, task
     except workflow_definitions.PromptCapacityError:
+        compact = _compose_leaf_task(candidate_run, leaf, context, compact=True)
+    try:
+        _routing._check_compiled_prompt_capacity(candidate_run, composition, leaf["path"], (compact, limit), run_dir=run_dir)
+        return candidate_run, compact
+    except workflow_definitions.PromptCapacityError as error:
+        # Only a workspace retry retains an independent, attempt-specific context line.
+        origin = candidate_run["node_states"][leaf["path"]].get("retry_origin") or {}
+        if not ws_identity.workspace_authorized(candidate_run["config"], leaf) or origin.get("last_run_id") != retry_ctx["previous_run_id"]:
+            raise workflow_definitions.PromptCapacityError(
+                f"Autopilot leaf {leaf['path']} cannot fit its complete prompt with a compact retry diagnostic: {error}"
+            ) from error
         upstream, diagnostic, round_evidence_dir = context
         trimmed = _without_retry_diagnostic(candidate_run, leaf["path"])
         return trimmed, build_leaf_task(

@@ -9300,7 +9300,7 @@ def test_retry_failed_forwards_failure_diagnostic_to_factual_reviewer_and_verifi
     with pytest.raises(ValueError, match="frozen task differs"):
         _tasks.verify_leaf_task_prefix(retried_bytes, unbound_round2, rev_leaf, attempt_ref, [])
 
-    # Tight prompt capacity deterministically drops the optional retry diagnostic rather than failing dispatch.
+    # A read-only retry must fit at least the attempt identity.
     run_dir = _store.run_dir(state, rid)
     composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
     tight_retry_state = _admission.build_retry_state(
@@ -9314,8 +9314,8 @@ def test_retry_failed_forwards_failure_diagnostic_to_factual_reviewer_and_verifi
         composition, _CORRECTNESS, _tasks.build_leaf_task(resumed, rev_leaf),
     )
     tight_run["config"] = {**tight_run["config"], "budget": {**tight_run["config"]["budget"], "max_prompt_bytes": plain_bytes + 8}}
-    fitted = _tasks._fit_leaf_task(tight_run, composition, rev_leaf, ([], {}, None), run_dir=run_dir)
-    assert b"Retry Failure Diagnostic:" not in fitted.content and fitted.retry_diagnostic_sha256 is None
+    with pytest.raises(workflow_definitions.PromptCapacityError, match="cannot fit"):
+        _tasks._fit_leaf_task(tight_run, composition, rev_leaf, ([], {}, None), run_dir=run_dir)
 
     # Blind proposer retries must never leak failure diagnostics into the frozen brief.
     blind_run = engine.start_run(

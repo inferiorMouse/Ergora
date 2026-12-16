@@ -15,19 +15,11 @@ from typing import TypedDict, Unpack
 
 from ergora import __version__
 from ergora.autopilot import engine, observer_input
+from ergora.improvement import incident_clusters, rsi_custody
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State, inspection_reads
-
-_FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired")
-_RULES = (
-    ("guard_worked", r"guard worked|blind.*(?:isolat|reject|deni|forbidden)|guard.*(?:deni|reject)|expected denial"),
-    ("infra_external", r"infra external|gateway|(?:http|remote)\D*5\d\d|\bdns\b|network (?:outage|unreachable)|connection reset|quota exhausted"),
-    ("infra_host_defect", r"infra host defect|sqlite|traceback|runtimeerror|typeerror|keyerror|(?:host|runtime|storage|receipt).*(?:error|exception|defect|mismatch|corrupt|failed)|identical input"),
-    ("infra_agent_caused", r"infra agent caused|agent caused|invalid (?:trial feedback|external wait|tool)|malformed (?:call|tool)"),
-    ("behavioral", r"behavioral|invalid (?:response|output|json|review)|review.*reject|request changes|stagnat|format violation|schema violation|malformed (?:response|json)"),
-)
 
 
 def _reader(state):
@@ -129,54 +121,10 @@ def _events(state, snap):
             yield event
 
 
-def _failure(event, seen, inputs):
-    d = event["details"]
-    aid, node = d.get("agent_run_id"), d.get("node")
-    if event["event"] == "leaf_dispatched":
-        inputs[aid] = d.get("input_digest")
-    if event["event"] not in _FAILURES:
-        return None
-    kind = d.get("failure_kind") or event["event"]
-    text = str(d.get("error") or d.get("reason") or d.get("message") or d.get("summary") or kind)[:1024]
-    signature = re.sub(r"\b[0-9a-f]{12,64}\b|\s+", " ", str(d.get("signature") or text)[:1024].casefold()).strip()
-    reason = re.sub("[-_]", " ", f"{kind} {signature} {text}".lower())
-    taxonomy = next((tag for tag, pattern in _RULES if re.search(pattern, reason)), "unknown")
-    digest = d.get("input_digest") or inputs.get(aid)
-    key = (node, digest, signature)
-    if digest and aid and key in seen and seen[key] != aid and taxonomy not in {"guard_worked", "infra_external"}:
-        taxonomy = "infra_host_defect"
-    seen[key] = aid
-    return {"seq": event["seq"], "round": d.get("round"), "node": node, "attempt": aid,
-            "failure_kind": kind, "signature": signature, "taxonomy": taxonomy}
-
-
-def _failures(stream):
-    seen, inputs = {}, {}
-    for event in stream:
-        if item := _failure(event, seen, inputs):
-            yield item
-
-
-def _clusters(events, group_by):
-    if group_by not in {"signature", "failure_kind", "node"}:
-        raise ValueError("Invalid failure grouping")
-    groups = {}
-    for rid, stream in events:
-        for item in stream:
-            tag = item["taxonomy"]
-            key = canonical_sha256([tag, group_by, item[group_by]])
-            group = groups.setdefault(key, {"cluster_key": key, "taxonomy": tag, group_by: item[group_by], "run_ids": []})
-            if rid not in group["run_ids"]:
-                group["run_ids"].append(rid)
-            count = group["distinct_runs"] = len(group["run_ids"])
-            group["actionable"] = tag == "infra_host_defect" or (count >= 2 and tag in {"behavioral", "infra_agent_caused"})
-    return list(groups.values())
-
-
 def _streams(state, ids, project):
     for rid in ids:
         snap = _snapshot(state, rid, project)
-        yield rid, _failures(_events(state, snap))
+        yield rid, incident_clusters.failures(_events(state, snap))
         if snap != _snapshot(state, rid, project):
             raise ValueError("Run changed during inspection")
 
@@ -191,7 +139,7 @@ def _window(state, project, limit):
 def cluster_failures(state, *, project=None, window_runs=30, group_by="signature") -> dict:
     state = _reader(state)
     ids = _window(state, project, window_runs)
-    return _bounded({"clusters": _clusters(_streams(state, ids, project), group_by), "execution_authorized": False})
+    return _bounded({"clusters": incident_clusters.clusters(_streams(state, ids, project), group_by), "execution_authorized": False})
 
 
 def _dismiss_id(project, key):
@@ -219,24 +167,8 @@ def _hint(group, project, rid):
     return {"cluster_key": key, "taxonomy": tag, "distinct_runs": count, "ergora_version": __version__,
             "summary": f"{tag} in {count} run(s)",
             "inspect_command": shlex.join(["ergora", "exp", "inspect", *flags, *runs, "--milestone", rid, "--out", "incident"]),
-            "triage_command": "ergora exp triage --packet incident/incident-packet.json",
+            "triage_command": shlex.join(["ergora", "exp", "triage", "--packet", "incident/incident-packet.json", *flags]),
             "dismiss_command": shlex.join(["ergora", "exp", "dismiss", *flags, "--cluster", key])}
-
-
-def _timed_events(rows, deadline):
-    for row in rows:
-        if monotonic() >= deadline:
-            raise TimeoutError("Advisory budget exhausted")
-        yield json.loads(row[0])
-
-
-def _indexed(db, ids, deadline):
-    kinds = (*_FAILURES, "leaf_dispatched")
-    slots = ",".join("?" for _ in kinds)
-    # Sort matches only. ORDER BY seq would favor a scan of all heartbeats over the event-kind index.
-    for rid in ids:
-        rows = db.execute(f"SELECT document FROM autopilot_events WHERE run_id=? AND event IN ({slots}) ORDER BY +seq", (rid, *kinds))
-        yield rid, _failures(_timed_events(rows, deadline))
 
 
 @inspection_reads()
@@ -253,7 +185,7 @@ def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None
             project = row[0]
             ids = [run_id, *(r[0] for r in db.execute("SELECT run_id FROM autopilot_runs WHERE project=? AND run_id!=? "
                     "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, run_id, _limit(window_runs) - 1)))]
-            for group in _clusters(_indexed(db, ids, deadline), "signature"):
+            for group in incident_clusters.clusters(incident_clusters.indexed(db, ids, deadline), "signature"):
                 if group["actionable"] and run_id in group["run_ids"] and not db.execute(
                         "SELECT 1 FROM optimizations WHERE id=? AND project=?", (_dismiss_id(project, group["cluster_key"]), project)).fetchone():
                     return _hint(group, project, run_id)
@@ -309,7 +241,7 @@ def _view(state, rid, options):
     refs, incidents, seen, inputs = [], [], {}, {}
     for event in _events(state, snap):
         _track_attempt(attempts, event)
-        item = _failure(event, seen, inputs)
+        item = incident_clusters.failure(event, seen, inputs)
         if item and _matches(item, options):
             attempt = attempts.get(item["attempt"], {})
             verified = attempt.get("verified") and attempt["node"] == item["node"] and attempt.get("status") != "completed"
@@ -469,7 +401,7 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     ids = sorted(set(run_ids))
     _limit(len(ids))
     views = {rid: _view(state, rid, {"project": project}) for rid in ids}
-    clusters = _clusters(((rid, doc["incidents"]) for rid, doc in views.items()), "signature")
+    clusters = incident_clusters.clusters(((rid, doc["incidents"]) for rid, doc in views.items()), "signature")
     for group in clusters:
         group["decision"] = _decision(group, _corroborated(group, views))
     refs = [{"run_id": rid, **ref} for rid, doc in views.items() for ref in doc["evidence_refs"]]
@@ -494,3 +426,17 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
                 if assets.read_regular_bytes(target, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True) != encoded:
                     raise ValueError("Output directory already contains a different incident packet") from None
     return packet
+
+
+def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None):
+    project = project if project is not None else packet["project"]
+    fresh = inspect_incidents(state, project=project, run_ids=[r["run_id"] for r in packet["runs"]],
+                              milestone=packet["milestone"])
+    if fresh != packet:
+        raise ValueError("Incident packet differs from verified source evidence")
+    return rsi_custody.triage_packet(state, project=project, packet=packet, policy=policy, budget_ratio=budget_ratio)
+
+
+def assess_adoption(state, *, optimization_id):
+    return rsi_custody.assess_adoption(state, optimization_id=optimization_id,
+                                      read_projection=observer_input.read_incident_projection)

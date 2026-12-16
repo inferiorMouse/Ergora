@@ -1,29 +1,38 @@
-"""Operator access to experiment evidence and optional advisory dismissal."""
+"""Inspect experiment evidence and manage staged RSI decisions."""
 
+import json
 import sqlite3
 import sys
 from contextlib import suppress
 from pathlib import Path
 
+from ergora.improvement import rsi_custody
 from ergora.operations import experience
-from ergora.storage.assets import canonical_json_bytes
+from ergora.storage.assets import canonical_json_bytes, read_regular_bytes
 from ergora.storage.state import State
 
 _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
-    "dismiss": experience.dismiss_advisory,
+    "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
+    "decisions": rsi_custody.list_optimizations, "adopt": rsi_custody.record_verification_and_adopt,
+    "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
 }
 
 
 def register_exp_parser(commands):
-    exp = commands.add_parser("exp", help="Inspect experiment evidence and manage RSI advisory hints")
+    exp = commands.add_parser("exp", help="Inspect experiment evidence and manage RSI decisions")
     exp.set_defaults(command="exp")
     actions = exp.add_subparsers(dest="operation", required=True)
 
     def action(name, help_text):
         parser = actions.add_parser(name, help=help_text)
-        parser.add_argument("--project", required=name in {"inspect", "dismiss"})
+        if name in {"adopt", "assess", "revert"}:
+            parser.add_argument("--id", dest="optimization_id", required=True)
+            if name != "assess":
+                parser.add_argument("--expected-revision", required=True, type=int)
+        else:
+            parser.add_argument("--project", required=name in {"inspect", "dismiss"})
         parser.add_argument("--json", action="store_true")
         return parser
 
@@ -67,12 +76,36 @@ def register_exp_parser(commands):
     dismiss.add_argument("--cluster", dest="cluster_key", required=True)
     dismiss.add_argument("--reason")
 
+    triage = action("triage", "Reserve a sealed incident and record a read-only triage decision")
+    triage.add_argument("--packet", type=Path, required=True)
+    triage.add_argument("--policy", type=Path, help="JSON observer budget and structured decision")
+    triage.add_argument("--budget-ratio", type=float)
+    action("decisions", "List staged and historical optimization decisions")
+    adopt = action("adopt", "Check a signed replay receipt and optionally approve adoption")
+    adopt.add_argument("--selected-digest", required=True)
+    adopt.add_argument("--verification", dest="verification_receipt", type=Path, required=True)
+    adopt.add_argument("--approve", dest="operator_approved", action="store_true")
+    action("assess", "Measure downstream exposure and recurrence")
+    action("revert", "Restore the prior selection").add_argument("--reason", required=True)
+
+
+def _document(path):
+    value = json.loads(read_regular_bytes(path, max_bytes=65536, reject_symlink_ancestors=True))
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object")
+    return value
+
 
 def handle_exp(args):
-    state = State(args.home, read_only=args.operation != "dismiss", existing_only=True)
+    state = State(args.home, read_only=args.operation not in {"dismiss", "triage", "adopt", "assess", "revert"}, existing_only=True)
     options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json"}}
     try:
+        for key in ("packet", "policy", "verification_receipt"):
+            if options.get(key) is not None:
+                options[key] = _document(options[key])
         result = _ACTIONS[args.operation](state, **options)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Invalid experiment document: {error}") from error
     except sqlite3.Error as error:
         raise ValueError(f"Cannot access experiment evidence: {error}") from error
     print(canonical_json_bytes(result).decode())
@@ -92,7 +125,7 @@ def maybe_emit_advisory(state, run, *, json_mode: bool = False, stream=None) -> 
             print(f"RSI Advisory Hint — {hint['summary']} (cluster {hint['cluster_key']})\n"
                   "Inspect this failure and investigate a fix?\n"
                   f"  {hint['inspect_command']}\n"
-                  f"  {hint['triage_command']} (requires Stage 2, unavailable in this build)\n"
+                  f"  {hint['triage_command']}\n"
                   f"  {hint['dismiss_command']}", file=stream if stream is not None else sys.stderr)
         return hint
     return None

@@ -10,7 +10,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 [Experiment evidence](delivery/graph-execution.md#experiment-evidence) now covers read-only inspection across run states, zero-token failure hints and corroborated workspace lessons. Local checks used synthetic runs. Integration still needs Git-dependent verification and representative live receipts.
 
-[Incident replay and progress](delivery/graph-execution.md#incident-replay-and-progress) now cover frozen leaf Skills, read-only capture checks and forward event paging. Six local replays passed. A strict expected failure records the tight-budget reviewer retry for follow-up.
+[Incident replay and progress](delivery/graph-execution.md#incident-replay-and-progress) now cover frozen leaf Skills, read-only capture checks and forward event paging. All seven local replays pass. Reviewer retries retain the preceding attempt or fail before dispatch. [Incident decisions](delivery/graph-execution.md#incident-decisions) now support staged changes, isolated verification, human selection, recurrence assessment and explicit rollback. The pilot used synthetic run receipts.
 
 [Workflow role bindings](delivery/graph-execution.md#workflow-role-bindings) now follow transitive dependencies. The source checks passed 469 cases. Another 460 require Git. File and directory publication passed on NFS with native no-replace rename unavailable.
 

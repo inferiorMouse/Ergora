@@ -193,7 +193,7 @@ def test_preset_listing_and_installation_are_offline_cli_operations(tmp_path, ca
     listed = json.loads(capsys.readouterr().out)
     assert listed == workflows.presets()
     available = sorted(path.name for path in (_PRESETS_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file())
-    assert len(available) == 13
+    assert len(available) == 14 and "ergora-rsi-triage" in available
     assert {"ergora-security-review", "ergora-mr-compaction", "ergora-optimization-report", "ergora-training-flow-map"} <= set(available)
     assert all(item["available_shared_skills"] == available for item in listed)
     assert not home.exists()

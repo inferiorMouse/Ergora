@@ -284,7 +284,6 @@ def test_guard_worked_blind_proposer_isolation_control(tmp_path):
     assert _views.leaf_read_grants(tmp_path, run, leaf, extra_grants=([{"uri": "private-member"}], None)) == (None, None)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Slice 3: tight reviewer prompt drops the retry diagnostic")
 def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatch):
     state = State(tmp_path / "home")
     project = {"id": "demo", "revision": 1, "schema_version": 1, "repo": str(tmp_path), "created": now(),
@@ -301,24 +300,34 @@ def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatc
     leaf, = preview["leaves"]
     path = leaf["path"]
     plain_bytes = _routing._compiled_prompt_bytes(composition, path, _tasks.build_leaf_task(preview, leaf))
-    run = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": plain_bytes + 8}}, options=opts)
+    run = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": plain_bytes + 140}}, options=opts)
     seen_tasks = []
 
     def review(ticket):
         seen_tasks.append(ticket["task_text"])
         if len(seen_tasks) == 1:
-            return {"status": "failed", "error": "Transient review interruption"}
+            return {"status": "failed", "error": "Transient review interruption " + "复" * 80}
         return {"status": "succeeded", "summary": "Checked", "verdict": "approve"}
 
     rid = run["run_id"]
     failed = engine.advance_run(state, rid, leaf_runner=review)
     support.record_native_failure(state, failed, path, "failed")
-    engine.retry_failed_run(state, rid, leaf_runner=review)
+    resumed = engine.retry_failed_run(state, rid, leaf_runner=review)
     events = support.events(_store.run_dir(state, rid))
     first, second = [e["details"] for e in events if e["event"] == "leaf_dispatched"]
-    if len(seen_tasks) != 2 or first["agent_run_id"] == second["agent_run_id"]:
-        pytest.fail("Expected two distinct dispatched attempts")
-    if first["input_digest"] == second["input_digest"] and seen_tasks[0] != seen_tasks[1]:
-        pytest.fail("The identical digest no longer represents an identical prompt")
+    assert len(seen_tasks) == 2 and first["agent_run_id"] != second["agent_run_id"]
     assert second["input_digest"] != first["input_digest"]
-    assert "Retry Failure Diagnostic:" in seen_tasks[1]
+    assert f"attempt={first['agent_run_id']} failure_kind=" in seen_tasks[1]
+    assert 0 < len(seen_tasks[1].encode()) - len(seen_tasks[0].encode()) <= 140
+    attempt = _tasks.OpeningAttempt(1, second["agent_run_id"])
+    frozen = seen_tasks[1].encode()
+    _tasks.verify_leaf_task_prefix(frozen, resumed, leaf, attempt, [])
+    with pytest.raises(ValueError, match="retry diagnostic differs"):
+        _tasks.verify_leaf_task_prefix(frozen.replace(b"attempt=", b"attempt?"), resumed, leaf, attempt, [])
+
+    node = failed["node_states"][path]
+    retry = _admission.build_retry_state(failed, leaf, node, (first["agent_run_id"], first["input_digest"], None, None, False))
+    tight = {**failed, "node_states": {path: {**node, **retry}}}
+    tight["config"]["budget"]["max_prompt_bytes"] = plain_bytes + 8
+    with pytest.raises(workflows.PromptCapacityError, match="cannot fit"):
+        _tasks._fit_leaf_task(tight, composition, leaf, ([], {}, None))
