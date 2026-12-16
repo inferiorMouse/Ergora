@@ -76,13 +76,18 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
     return visible, gap or (verdict is not None and verdict != expected)
 
 
+def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> tuple[list[dict], bool]:
+    context = run.get("initial_context", {})
+    history = context.get("prior_review")
+    axis = path.rsplit("/", 1)[-1] if engineering(run.get("workflow")) else None
+    return interpret(response, axis=axis, verdict=verdict,
+                     prior=ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ())) if history else None)
+
+
 def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:
     if not engineering(run.get("workflow")):
         return {}
-    context = run["initial_context"]
-    history = context.get("prior_review")
-    _, gap = interpret(response, axis=path.rsplit("/", 1)[-1], verdict=verdict or "unknown",
-                       prior=ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ())) if history else None)
+    _, gap = interpret_leaf(run, path, response, verdict or "unknown")
     return {"review_contract_gap": True} if gap else {}
 
 

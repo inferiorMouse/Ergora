@@ -416,7 +416,8 @@ def lesson_scope(project: dict, root: dict, benchmark: dict, commit: str) -> dic
 def admission_repo_scope(project: dict, config: dict, context: dict, root: dict, routes: list) -> dict:
     packet = context.get("review_packet", {}).get("repository", {})
     revisions = {row["source_commit"] for row in context.get("source_excerpts", [])}
-    revisions.update(v for v in (packet.get("head"), config["inputs"].get("repo_view", {}).get("commit")) if v)
+    revisions.update(v for v in (context.get("workspace_baseline_head"), packet.get("head"),
+                                 config["inputs"].get("repo_view", {}).get("commit")) if v)
     if len(revisions) > 1:
         return {}
     try:

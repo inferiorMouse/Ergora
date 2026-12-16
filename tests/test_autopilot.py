@@ -7349,16 +7349,10 @@ def test_review_findings_merge_only_exact_matches_and_preserve_sources():
 
 
 def test_review_finding_ids_stay_bound_to_their_sources_after_grouping():
-    reviews = [{"reviewer_instance": path, "run_id": run_id,
-                "findings": [{**_FINDING, "finding_id": key * 64} for key in keys]}
-               for path, run_id, keys in [(_CORRECTNESS, "r1", "ab"), ("root/architecture", "r2", "c"),
-                                          (_CORRECTNESS, "stale", "d")]]
-    run = {"workflow": {"response_contract": "engineering-review-v1"},
-           "leaves": [{"role": "reviewer", "path": row["reviewer_instance"]} for row in reviews[:2]],
-           "node_states": {row["reviewer_instance"]: {"status": "completed", "last_run_id": row["run_id"]} for row in reviews[:2]},
-           "acceptance_report": {"review_ledger": {"rounds": [{"reviews": reviews}]}}}
-    summary = autopilot_cli.format_run_human(run)
-    assert summary.count(_FINDING["summary"]) == 1 and "d" * 64 not in summary
+    rows = [{**_FINDING, "leaf": path, "agent_run_id": run_id, "finding_id": key * 64}
+            for path, run_id, keys in [(_CORRECTNESS, "r1", "ab"), ("root/architecture", "r2", "c")] for key in keys]
+    summary = "\n".join(autopilot_cli._finding_lines(rows, {}))
+    assert summary.count(_FINDING["summary"]) == 1
     for key in "ab":
         assert f"(root/correctness | r1) finding_id={key * 64}" in summary
     assert f"(root/architecture | r2) finding_id={'c' * 64}" in summary

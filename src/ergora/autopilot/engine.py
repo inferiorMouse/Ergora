@@ -848,15 +848,9 @@ def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
 
 
-def _admit_review_context(state: State, opts: StartOptions, config: dict, graph: dict) -> dict:
-    run_id = opts.prior_review
-    if run_id is None:
-        return {}
-    directory, prior = _store.load_run_state(state, run_id)
-    if (not findings.engineering(graph) or not findings.engineering(prior["workflow"])
-            or prior["project"] != config["project"] or opts.review_packet is None
-            or prior["status"] not in ("awaiting_acceptance", "completed", "aborted")):
-        raise ValueError("Select a settled engineering review of the same project and a new packet")
+def verified_review_history(state: State, prior: dict) -> tuple[list[dict], list[dict]]:
+    """Rebuild observations from original Agent results and verify the full ledger before use."""
+    directory = _store.run_dir(state, prior["run_id"])
     report = prior.get("acceptance_report") or {}
     if not report.get("review_ledger"):
         raise ValueError("Prior review lacks a complete original ledger")
@@ -867,10 +861,22 @@ def _admit_review_context(state: State, opts: StartOptions, config: dict, graph:
         _tasks.verify_opening_rendering(original.task, prior, leaf,
             _tasks.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]), original.supplied_input["request"])
         receipts.append(original.receipt)
-    _completion.verify_report_reviewer_verdicts(run_id, report, {leaf["path"]: leaf for leaf in leaves}, receipts)
+    _completion.verify_report_reviewer_verdicts(prior["run_id"], report, {leaf["path"]: leaf for leaf in leaves}, receipts)
     _provenance.verify_report_review_provenance(directory, prior, report, receipts)
     rounds = report["review_ledger"]["rounds"]
-    combined = _completion.carried_adjudications(directory, prior, rounds)
+    return rounds, _completion.carried_adjudications(directory, prior, rounds)
+
+
+def _admit_review_context(state: State, opts: StartOptions, config: dict, graph: dict) -> dict:
+    run_id = opts.prior_review
+    if run_id is None:
+        return {}
+    _, prior = _store.load_run_state(state, run_id)
+    if (not findings.engineering(graph) or not findings.engineering(prior["workflow"])
+            or prior["project"] != config["project"] or opts.review_packet is None
+            or prior["status"] not in ("awaiting_acceptance", "completed", "aborted")):
+        raise ValueError("Select a settled engineering review of the same project and a new packet")
+    rounds, combined = verified_review_history(state, prior)
     owners = {node["path"] for node in graph["instances"] if node.get("role") == "reviewer" and node["kind"] == "agent"}
     if missing := ledger.blocker_owners(rounds, combined) - owners:
         raise ValueError(f"Re-review would orphan open blockers owned by {sorted(missing)}")
@@ -956,8 +962,6 @@ def _prepare_start_admission(
         raise
     routes = bound.bindings
     _routing.validate_codex_routing(config, routes)
-    scope = _sources.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
-    _freeze_lessons(state, config, initial_context, scope, routes)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
     flow_map_reqs, flow_map_diags = _build_flow_map_requirements(effective_leaves, initial_context)
     workspace_requested = any(
@@ -984,6 +988,8 @@ def _prepare_start_admission(
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _admission.attach_workspace_admission(state, config, initial_context, admission,
                                 workspace_authorized=bool(slots and config.get("workspace_dir")))
+    scope = _sources.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
+    _freeze_lessons(state, config, initial_context, scope, routes)
     _admit_slice_policy(admission, config, project, initial_context, effective_leaves)
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound)

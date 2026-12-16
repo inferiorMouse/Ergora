@@ -251,18 +251,33 @@ def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = Fal
                for item in _final_approvals(run))
 
 
+def _verify_recorded_decisions(directory: Path, prior: dict) -> None:
+    """Compare both streams, including records whose entire decision was removed."""
+    history = prior.get("decision_history")
+    if not isinstance(history, list) or any(not isinstance(item, dict) or not item.get("decision_id") for item in history):
+        raise ValueError("Missing or invalid committed decision history")
+    expected = [(entry["decision_id"], _provenance.decision_record_details(entry)) for entry in history]
+    recorded = [(event.get("decision_id"), event.get("details")) for event in _events._iter_events(directory)
+                if event.get("event") == "decision_recorded" and event.get("run_id") == prior["run_id"]]
+    if canonical_json_bytes(recorded) != canonical_json_bytes(expected):
+        raise ValueError("Committed decision history contradicts the event log")
+
+
 def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> list[dict]:
     """Carry only final approval decisions bound to the verified report and decision journal."""
-    combined = list(prior["initial_context"].get("prior_adjudications", ()))
+    context = prior["initial_context"]
+    combined = list(context.get("prior_adjudications", ()))
+    ledger.validate_carried(context.get("prior_review", []), combined)
+    _verify_recorded_decisions(directory, prior)
     for entry in _final_approvals(prior):
-        if not (items := entry.get("finding_adjudications")):
-            continue
         if prior["status"] != "completed" or not entry.get("decision_id") or not entry.get("recorded_at"):
             raise ValueError("Missing completed approval for finding adjudications")
         approval_for_run(prior, directory.name)
         if [plan.get("event") for plan in entry.get("planned_events", ())] != ["run_completed", "decision_recorded"]:
             raise ValueError("Missing final approval audit events")
         _provenance.verify_decision_events(directory, prior, entry)
+        if not (items := entry.get("finding_adjudications")):
+            continue
         validated = ledger.validate_adjudications(rounds, combined, items)
         combined.extend({**item, "source_run_id": directory.name, "decision_id": entry["decision_id"],
                          "recorded_at": entry["recorded_at"]} for item in validated)

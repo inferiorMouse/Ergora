@@ -40,6 +40,7 @@ from ergora.autopilot import (
     _types,
     engine,
     handoff,
+    observer_input,
     profiles,
 )
 from ergora.configuration import projects
@@ -3123,7 +3124,9 @@ def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_
     second = start(4, first["run_id"], "disputed")
     assert second["status"] == "awaiting_acceptance"
     assert second["acceptance_report"]["review_ledger"]["states"] == {key: "disputed"}
-    assert f"finding_id={key} disputed" in autopilot_cli.format_run_human(second)
+    summary = autopilot_cli.format_run_human(second, state=state)
+    source = first["node_states"]["root/correctness"]["last_run_id"]
+    assert f"finding_id={key} disputed" in summary and f"src/train.py:1 Reject empty batch ({source})" in summary
     third = start(5, second["run_id"], "verified")
     assert third["status"] == "completed", third.get("stop_reason")
     history = third["acceptance_report"]["review_ledger"]
@@ -3143,7 +3146,7 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
     rows = [row for review in original["rounds"][0]["reviews"] for row in review["findings"]]
     real, disputed = [row["finding_id"] for row in rows]
     assert set(original["states"]) == {real, disputed}
-    summary = autopilot_cli.format_run_human(first)
+    summary = autopilot_cli.format_run_human(first, state=state)
     assert real in summary and disputed in summary
     item = {"finding_id": disputed, "disposition": "dismissed", "reason": "Caller checks sign", "evidence_ref": "caller.py:1"}
     command = ["--home", str(state.root), "workflow", "autopilot", "decide", run_id, "approve", "--decision-id", decision]
@@ -3153,7 +3156,11 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
     assert accepted["status"] == "completed"
     assert accepted["acceptance_report"]["review_ledger"] == original
     assert accepted["acceptance_report"]["all_reviews_approved"] is False
-    assert f"finding_id={disputed} dismissed" in autopilot_cli.format_run_human(accepted)
+    assert f"finding_id={disputed} dismissed" in autopilot_cli.format_run_human(accepted, state=state)
+    snapshot = accepted["admission"]["coverage"]["root_digest"]
+    observation = observer_input.read(state, accepted["project"], run_id, snapshot)
+    assert observation["run"] == run_id
+    assert observer_input.read_incident_projection(state, run_id)["completeness"] == "verified"
     entry = accepted["decision_history"][-1]
     assert entry["finding_adjudications"] == [{**item, "actor": "operator"}]
     path = tmp_path / "decisions.json"
@@ -3173,9 +3180,77 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
     third = start(3, second["run_id"], "verified", advance=False)
     assert third["initial_context"]["prior_adjudications"] == carried
     assert engine.inspect_run(state, run_id)["acceptance_report"]["review_ledger"] == original
-    mutate_run(state, run_id, lambda doc: doc["decision_history"][-1]["finding_adjudications"][0].update(reason="Changed"))
-    with pytest.raises(ValueError, match="contradicts the event log"):
-        start(4, run_id, "verified", advance=False)
+    changed = copy.deepcopy(entry)
+    changed["finding_adjudications"][0]["reason"] = "Changed"
+    stripped = {key: value for key, value in entry.items() if key != "finding_adjudications"}
+    for index, history in enumerate(([changed], [stripped], [{**entry, "finding_adjudications": []}], []), 4):
+        mutate_run(state, run_id, lambda doc, rows=history: doc.update(decision_history=rows))
+        with pytest.raises(ValueError, match="contradicts the event log"):
+            start(index, run_id, "verified", advance=False)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_rejects_first_round_prior_adjudications(review_ledger_candidates):
+    from ergora.development.review import ledger
+
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open")
+    assert first["status"] == "awaiting_acceptance" and not first["decision_history"]
+    fid, = first["acceptance_report"]["review_ledger"]["states"]
+    forged = [{"finding_id": fid, "disposition": "dismissed", "actor": "operator",
+               "reason": "Already checked", "evidence_ref": "caller.py:1"}]
+
+    def mirror(doc):
+        doc["initial_context"]["prior_adjudications"] = forged
+        doc["acceptance_report"]["review_ledger"].update(adjudications=forged, states={fid: "dismissed"})
+
+    current, = first["acceptance_report"]["review_ledger"]["rounds"]
+    earlier = {**current, "candidate_head": "0" * 40, "reviews": [
+        review for review in current["reviews"] if not review["findings"]
+    ]}
+    candidate = {key: value for key, value in current.items() if key != "reviews"}
+    with pytest.raises(ValueError, match="Unknown review finding_id"):
+        ledger.append([earlier], candidate, current["reviews"], adjudications=forged)
+
+    edited = mutate_run(state, first["run_id"], mirror)
+    assert not ledger.settled(edited["initial_context"], edited["acceptance_report"])
+    with pytest.raises(ValueError, match="Finding adjudications require a prior review round"):
+        start(2, first["run_id"], "verified", advance=False)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_rejects_swapped_review_finding_ids(review_ledger_candidates, capsys):
+    state, _, _, start = review_ledger_candidates
+    run = start(1, None, "open", dispute=True)
+
+    def swap(doc):
+        reviews = doc["acceptance_report"]["review_ledger"]["rounds"][0]["reviews"]
+        left, right = [row for review in reviews for row in review["findings"]]
+        left["finding_id"], right["finding_id"] = right["finding_id"], left["finding_id"]
+
+    mutate_run(state, run["run_id"], swap)
+    capsys.readouterr()
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--format", "human"]) == 0
+    summary = capsys.readouterr().out
+    assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
+    assert "Reject empty batch" in summary and "Reject negative size" in summary
+    fid = next(iter(run["acceptance_report"]["review_ledger"]["states"]))
+    item = {"finding_id": fid, "disposition": "dismissed", "reason": "Checked sign", "evidence_ref": "caller.py:1"}
+    with pytest.raises(ValueError, match="Review ledger differs from verified original receipts"):
+        engine.decide_run(state, run["run_id"], "approve", engine.DecisionOptions(finding_adjudications=[item]))
+    pending = engine.inspect_run(state, run["run_id"])
+    assert pending["status"] == "awaiting_acceptance" and not pending["decision_history"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_plain_approval_retains_blocker(review_ledger_candidates):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open")
+    accepted = engine.decide_run(state, first["run_id"], "approve")
+    assert accepted["status"] == "completed"
+    second = start(2, first["run_id"], "disputed")
+    assert second["status"] == "awaiting_acceptance"
+    assert list(second["acceptance_report"]["review_ledger"]["states"].values()) == ["disputed"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")

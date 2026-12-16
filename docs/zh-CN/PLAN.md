@@ -6,15 +6,15 @@
 
 ## 当前交付
 
-[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)已落地，包含预设校准、只降不升的源码检查基线和双语最佳实践。本地源码检查已通过。
+[计划 A 第二轮验证](delivery/graph-execution.md#计划-a-第二轮验证)覆盖跨轮裁决、原始问题标识、关联工作树经验和运行时预警。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)覆盖预设、异常断言别名和可选 HTTP 依赖。本地源码检查和严格文档构建通过。
 
 第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
 
 第二阶段 B 待办：依据 W0 测量分 W1–W4 批次整改，重新平衡 CI `linux-groups.json`，清理 `serve_forever(poll_interval=0.01)` 相关的退出等待。
 
-[逐条裁决与大型审查](delivery/graph-execution.md#逐条裁决与大型审查)将最终批准中的人工裁决带入下轮审查，压缩历史简报，并在工作区准入时提示过大的已提交变更。本地源码检查与集成审查已通过。
+[逐条裁决与大型审查](delivery/graph-execution.md#逐条裁决与大型审查)在复核前核对原始回执和审批日志。[后续审查与工作区经验](delivery/graph-execution.md#后续审查与工作区经验)保留默认模型轮换，排除不完整的修复证据。
 
-[后续审查与工作区经验](delivery/graph-execution.md#后续审查与工作区经验)支持在指定 `--prior-review` 时自动轮换符合条件的默认模型，并从已完成的运行中提炼经独立审查批准的修复经验。源码检查中的计时失败也在基线上复现。
+## 历史交付与原始验证范围
 
 [在线读取与事件回放](delivery/graph-execution.md#在线读取与事件回放)在 SQLite 读取失效后重试，并按固定序号上限分页读取事件。所选 Linux 源码测试通过 640 项，跳过 183 项。依赖 Git 的集成检查和外部保密规则检查仍待完成。
 

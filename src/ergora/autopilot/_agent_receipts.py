@@ -40,7 +40,7 @@ from ergora.storage.state import State
 
 _AGENT_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
-_MAX_RESULT_BYTES = 8_388_608
+MAX_RESULT_BYTES = 8_388_608
 _MCP_MODES = frozenset({"task-mcp", "workspace-task-mcp"})
 
 
@@ -409,7 +409,7 @@ def read_bound_leaf_task(
 def _result_document(state: State, run_id: str, digest: str, path: str) -> tuple[int, dict[str, Any]]:
     try:
         raw = read_regular_bytes(
-            state.root / "runs" / run_id / "result.json", max_bytes=_MAX_RESULT_BYTES, reject_symlink_ancestors=True,
+            state.root / "runs" / run_id / "result.json", max_bytes=MAX_RESULT_BYTES, reject_symlink_ancestors=True,
         )
     except FileNotFoundError as error:
         raise ReceiptVerificationError(path, f"original result receipt is missing (result.json does not exist for {run_id})") from error
@@ -549,7 +549,7 @@ def trial_payload(document: dict) -> dict:
     return {}
 
 
-def _evidence_exclusion(payload: dict) -> dict:
+def evidence_exclusion(payload: dict) -> dict:
     if (payload.get("confounded") or payload.get("incomplete") or payload.get("evidence_incomplete")
             or payload.get("evidence_complete") is False
             or payload.get("evidence_status") in ("incomplete", "confounded", "unverified")):
@@ -697,7 +697,7 @@ def validate_trial_review_document(
                 actual=item_bytes,
             )
     return {
-        **_evidence_exclusion(payload),
+        **evidence_exclusion(payload),
         "candidate_disposition": disposition,
         "measured_candidate": measured_candidate,
         "comparator_commit": comparator_commit,

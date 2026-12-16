@@ -157,6 +157,32 @@ def test_absent_commit_rejected_at_admission(tmp_path, repo):
         engine.start_run(state, raw_config=config(repo, review_base="a" * 40), options=engine.StartOptions(auto_advance=False))
 
 
+def test_compaction_advisory_clears_after_writer_reduces_mr(tmp_path, repo):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    base = ws_identity.git_head(repo)
+    commit(repo, **{"new.py": b"pass\n" * 3})
+
+    def compact(attempt):
+        if attempt["workspace_dir"]:
+            commit(repo, **{"new.py": b"pass\n"})
+        return {"status": "succeeded", "result": {"summary": "Done", "decision": "approve"}}
+
+    raw = config(repo, review_base=base, slice_budget={"warning": {"mr": {"prod_changed": 1}}})
+    run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(leaf_runner=compact))
+    assert run["admission"]["preflight_compaction_advisory"]["reasons"] == ["mr.warning"]
+    assert slice_metrics.current_metrics(run)[0]["mr"]["budget_status"] == "ok"
+    assert slice_metrics.status_advisory(run) is None
+    assert "compaction_advisory" not in engine.inspect_run(state, run["run_id"])
+
+
+def test_compaction_advisory_handles_partial_and_multiline_fields():
+    assert "unknown" in slice_metrics.format_advisory_line({"reasons": None})
+    line = slice_metrics.format_advisory_line({"severity": "warning\nnow", "reasons": ["mr.\twarning", None],
+                                              "suggested_leaf_skill": "root\x00/develop\rnext"})
+    assert line.isprintable() and "warning now (mr. warning)" in line and "root /develop next" in line
+
+
 def test_unavailable_inventory_cannot_pass_binding_limits():
     policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"files": 1}}}})
     result = slice_metrics.change_metrics(lambda args: (False, b"", "failed"), start="a", baseline="a", head="b", policy=policy)

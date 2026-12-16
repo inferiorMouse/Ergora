@@ -55,6 +55,8 @@ class _TestHygiene(ast.NodeVisitor):
         self.locals = {Path(file).stem, "sys.modules[__name__]", "__main__"}
         self.patchers = {"monkeypatch"}
         self.captures = {}
+        self.pytest_modules = {"pytest"}
+        self.raises_names = set()
 
     def visit_Module(self, node):
         # Pytest calls tests after the entire module, including later helpers, loads.
@@ -83,11 +85,23 @@ class _TestHygiene(ast.NodeVisitor):
 
     def _visit_scope(self, node):
         self.scope.append(node.name)
+        imports = self.pytest_modules, self.raises_names
+        self.pytest_modules, self.raises_names = self.pytest_modules.copy(), self.raises_names.copy()
         outer = self.locals, self.patchers, self.captures
         self.locals, self.patchers, self.captures = self.locals.copy(), self.patchers.copy(), {}
         self.generic_visit(node)
         self.locals, self.patchers, self.captures = outer
+        self.pytest_modules, self.raises_names = imports
         self.scope.pop()
+
+    def visit_Import(self, node):
+        self.pytest_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "pytest")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node):
+        if node.module == "pytest" and not node.level:
+            self.raises_names.update(alias.asname or alias.name for alias in node.names if alias.name == "raises")
+        self.generic_visit(node)
 
     def visit_withitem(self, node):
         self.generic_visit(node)
@@ -121,7 +135,9 @@ class _TestHygiene(ast.NodeVisitor):
 
     def visit_Call(self, node):
         match node.func:
-            case ast.Attribute(value=ast.Name(id="pytest"), attr="raises"):
+            case ast.Attribute(value=ast.Name(id=name), attr="raises") if name in self.pytest_modules:
+                self._check_raises(node)
+            case ast.Name(id=name) if name in self.raises_names:
                 self._check_raises(node)
             case ast.Name(id="getattr") if len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
                 self._check_measurement(node, node.args[1].value)
@@ -195,6 +211,31 @@ class Fake:
     pass
 """))
     assert dict(scan.patches) == {"test_case.py::service._save": 5}
+
+
+def test_raises_hygiene_tracks_pytest_aliases_only_in_their_scope():
+    scan = _TestHygiene("test_case.py")
+    scan.visit(ast.parse("""
+import pytest as pt
+from pytest import raises
+
+def test_case():
+    from pytest import raises as expect
+    pt.raises(ValueError)
+    raises(TypeError)
+    expect(RuntimeError)
+    expect(KeyError, match=".*")
+    pt.raises(OSError, match="busy")
+    with raises(OSError) as error:
+        check(error)
+
+def test_other():
+    from other import raises as expect
+    expect(ValueError)
+    other.raises(ValueError, match=".*")
+"""))
+    assert {ast.unparse(call) for call in scan.bare} == {"pt.raises(ValueError)", "raises(TypeError)", "expect(RuntimeError)"}
+    assert len(scan.violations) == 1 and "catch-all" in scan.violations[0]
 
 
 def test_raises_hygiene_requires_a_used_capture_or_specific_match():

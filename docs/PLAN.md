@@ -6,15 +6,15 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) landed with calibrated presets, declining source hygiene baselines and bilingual best practices. Local source checks passed.
+[Plan A round 2](delivery/graph-execution.md#plan-a-round-2-verification) covers adjudication replay, original finding IDs, linked worktree lessons and runtime warnings. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) covers presets, exception assertion aliases and optional HTTP dependencies. Local source checks and the strict documentation build passed.
 
 Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`.
 
 Phase 2B pending. Use W0 measurements for remediation waves W1–W4, rebalance CI `linux-groups.json` and clean up teardown with `serve_forever(poll_interval=0.01)`.
 
-[Audited finding decisions and large reviews](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) carry final operator decisions into the next review, compact historical briefs and flag large committed changes at workspace admission. Local source checks and integration review passed.
+[Audited decisions](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) verify receipts and approval events before follow-up. [Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) retain default rotation and exclude incomplete repair evidence.
 
-[Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) now rotate eligible defaults with `--prior-review` and distill independently approved repairs from completed runs. The source checks include timing failures reproduced on the baseline.
+## Earlier deliveries and their original validation scopes
 
 [Live reads and event replay](delivery/graph-execution.md#live-reads-and-event-replay) now retry invalidated SQLite queries and stream events through a fixed sequence. The selected Linux source runs passed 640 cases with 183 skips. Git-dependent integration and external confidentiality checks remain open.
 

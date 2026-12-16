@@ -445,7 +445,8 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
     excerpt = node.get("response_excerpt")
     if not isinstance(excerpt, str):
         return ""
-    if state is None or not excerpt.startswith("{") or "\n[Response excerpt. Original length " not in excerpt:
+    truncated = excerpt.startswith("{") and "\n[Response excerpt. Original length " in excerpt
+    if state is None or not (truncated or (run.get("acceptance_report") or {}).get("review_ledger")):
         return excerpt
     from ergora.agents import run_inspection
 
@@ -461,16 +462,15 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
 
 
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
-    workflow = run.get("workflow")
-    context = run.get("initial_context", {})
-    history = (run.get("acceptance_report") or {}).get("review_ledger", {})
-    latest = history.get("rounds") or []
-    reviews = {(r["reviewer_instance"], r["run_id"]): r for r in latest[-1]["reviews"]} if latest else {}
-    decisions = {a["finding_id"]: a["disposition"] for a in history.get("adjudications", ())}
-    decisions.update((a["finding_id"], a["disposition"]) for entry in run.get("decision_history", ())
-                     for a in entry.get("finding_adjudications", ()))
-    findings = []
-    lines = []
+    findings, lines = [], []
+    reviews, decisions, origins = {}, {}, {}
+    if (run.get("acceptance_report") or {}).get("review_ledger") is not None:
+        try:
+            if state is None:
+                raise ValueError("Original receipts unavailable")
+            reviews, decisions, origins = ledger.display_sources(*engine.verified_review_history(state, run))
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
+            lines.append("  Warning: unverified review ledger, finding IDs omitted")
     for leaf in run.get("leaves") or ():
         if not isinstance(leaf, dict):
             continue
@@ -479,20 +479,19 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
             path, run_id = leaf["path"], node.get("last_run_id")
             review = reviews.get((path, run_id))
             if review is None:
-                axis = path.rsplit("/", 1)[-1] if review_findings.engineering(workflow) else None
-                prior = context.get("prior_review")
-                rows, malformed = review_findings.interpret(
-                    _review_response(run, node, state), axis=axis, verdict=node.get("verdict"),
-                    prior=ledger.assigned(prior, path, adjudications=context.get("prior_adjudications", ())) if prior else None,
-                )
+                rows, malformed = review_findings.interpret_leaf(run, path, _review_response(run, node, state), node.get("verdict"))
                 if malformed:
                     lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
                 rows = [{**row, "finding_id": None} for row in rows]
             else:
                 rows = review["findings"]
                 source = f"({_clean_inline(path)} | {_clean_inline(run_id)})"
-                lines.extend(f"  {source} finding_id={fid} {_clean_inline(decisions.get(fid, item['state']))}"
-                             for item in review.get("dispositions", ()) if (fid := _clean_inline(item["finding_id"])))
+                for item in review["dispositions"]:
+                    fid = item["finding_id"]
+                    origin = origins[fid]
+                    label = _clean_inline(f"{origin['file']}:{origin['line']} {origin['summary']} ({origin['run_id']})")
+                    disposition = _clean_inline(decisions.get(fid, item["state"]))
+                    lines.append(f"  {source} finding_id={fid} {disposition} | {label}")
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
     lines.extend(_finding_lines(findings, decisions))
     return ["Review findings:", *lines] if lines else []

@@ -171,6 +171,7 @@ def apply_final_decision(
         if evidence_trust is not None and not report["all_reviews_approved"]:
             raise ValueError("Cannot approve measured-adoption acceptance without independent reviewer approval")
         if request.finding_adjudications:
+            ledger.verify_report_ledger(run.get("acceptance_report") or {}, report.get("review_ledger"))
             ledger.validate_adjudications(report.get("review_ledger", {}).get("rounds", []),
                                           run.get("initial_context", {}).get("prior_adjudications", ()),
                                           request.finding_adjudications)

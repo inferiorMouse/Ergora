@@ -10,11 +10,7 @@ Plan A slice A2A lets an operator dismiss a P0/P1 or accept its risk at final ap
 
 The reviewer brief summarizes cleared findings and older P2s. It retains evidence from reviews with uncleared findings or fresh observations. Workspace admission measures the committed range from the review base to the starting HEAD. Runtime warnings take precedence. [Large review commands](../review/materials.md#plan-a-large-review)
 
-The first code map command rejected the explicit `--write` option. The generator now accepts it and still checks both languages with `--check`. The native review fixture allows 60 seconds per leaf for receipt replay on slow storage. This changes only the test budget.
-
-Local Linux source checks passed 294 governance, architecture, review packet and slice cases, 46 selected Autopilot cases and four decision provenance regressions. Integration review found two issues. Grouped IDs now identify their reviewer and attempt, and every brief digest binds all carried decisions even when the original reviewer leaves the graph. The overlapping rechecks passed 30 status and handoff cases including a new grouping test, then 20 adjudication cases including third-run admission and rejection of edited decision history. Ruff, Pyright and both code maps passed. Tests used real local Git objects and substitute providers. Live services, installation and optional external confidentiality rules were outside these checks.
-
-**Sibling Sweep** used `git grep -nE 'ledger\.(assigned|append|blocker_owners|settled|brief|latest)\(|\["state"\] != "verified"' -- src/ergora` and `git grep -nE 'compaction_advisory|_material_error\(|MAX_PACKET_BYTES|status_advisory\(' -- src/ergora/{autopilot,interfaces,development/review}`. Both settlement readers, both assignment readers, brief projection, report construction and orphan checks use the carried decisions. Reviewer dispositions still clear blockers only through verification. Admission and runtime status share the advisory policy. Measured material and final encoded packet overflows both name the review commands. HTTP and Supervisor decisions keep their existing inputs.
+The first round cannot carry decisions. Later rounds can carry decisions only for earlier findings. Admission and human status verify the original results, tasks and journal together. Status warns and hides IDs on failure. Approval rejects adjudications if the pending ledger differs from the rebuilt ledger. Disputes show the original location, summary and attempt. Observers use the same decision digest as the publisher. Runtime measurements retire the preflight warning even after a successful compaction.
 
 ## Follow-up reviews and workspace lessons
 
@@ -22,9 +18,32 @@ Follow-up review compares each declared model family with the last verified effe
 
 Workspace resolution uses the frozen graph, sealed workspace capture and original review result. Benchmark and diagnostic evidence retain priority. A trial must advance the incumbent with complete evidence. A benchmark seed alone cannot produce a repair card.
 
-Local Linux source checks passed all 15 selected Autopilot cases and 120 governance and architecture cases. Memory, policy, experience and timing passed 404 cases with two timing failures. After review, all four workspace cases passed, including an added rejection of incomplete evidence in an approved development run. The checks used real Git commits with substitute providers. Both code maps, preset synchronization, Ruff, Pyright and public hygiene passed.
+Lesson scope uses the linked worktree’s starting commit. Stagnation and repair lessons share the capture completeness check. Distillation checks structured responses up to the Agent result limit. Incomplete writer or reviewer evidence prevents a card. An excluded diagnosis can fall back to an eligible writer summary.
 
-On NFS, preparation left less than 0.8 seconds of the one-second silence test and cancellation arrived before launch in the output flood test. Both failures reproduced on the unchanged baseline. Seven additional regressions passed. A separate review ledger check exceeded its 15-second leaf timeout on both revisions and also passed once on the baseline. Local-disk timing, live providers and external confidentiality rules remain unverified.
+## Plan A round 2 verification
+
+This commit was checked on Linux with real local Git and substitute providers. Presets had no drift, both code maps matched, Ruff passed and Pyright reported zero errors or warnings. In command order, the five pytest selections passed 388, 14, 6, 20 and 5 cases. The last four deselected 317, 142, 322 and 23 cases respectively. The strict documentation build passed. See [test governance](bundled-presets.md#test-governance-phase-1) for the optional dependency check. Live providers, installation, hosted CI and the separate timing suite remain outside this result.
+
+```bash
+PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
+PYTHONPATH=src python3 scripts/dev/gen_code_map.py --check
+ruff check src/ tests/
+pyright src/ergora
+PYTHONPATH=src pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py -q
+PYTHONPATH=src pytest tests/test_autopilot.py -k "prior_review or automatic_swap or swap_review_models or review_finding_ids or compaction_advisory or adjudicat" -q
+PYTHONPATH=src pytest tests/test_autopilot_handoff.py -k "engineering_review_ledger or adjudicat" -q
+PYTHONPATH=src pytest tests/test_rsi_policy.py tests/test_memory.py -k "distill_workspace_resolution or verified_resolution or resolution_requires or linked_worktree or incomplete" -q
+PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent or rollback_native_run_passes_observer_input_and_handoff" -q
+```
+
+**Sibling Sweep** compared decision publication, replay, observation, follow-up admission and status. The observer duplicated event construction and status read ledger IDs directly. Both now reuse verification. Workspace admission, transition and inspection share baseline and advisory rules. Development, troubleshooting and optimization use the same capture checks for lessons. Trial projections retain their compact response limit. The pytest alias search found only the new fixture.
+
+```bash
+git grep -nE 'prior_adjudications|decision_record_details\(|ledger\.observation\(|carried_adjudications\(' -- src/ergora
+git grep -nE 'evidence_collection_limit_reached|trial_payload\(|status_advisory\(|admission_repo_scope\(|from pytest import raises|import pytest as ' -- src/ergora/autopilot tests/'*.py'
+```
+
+Sections below retain the results of their original revisions.
 
 ## Live reads and event replay
 

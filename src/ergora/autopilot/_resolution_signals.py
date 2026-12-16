@@ -1,9 +1,28 @@
 """Derive a repair lesson from the completed observer's authenticated attempts."""
 
+import json
+
 from ergora.autopilot import _agent_receipts, _rounds, _settlement
 from ergora.autopilot.workspace import identity
 from ergora.definitions import graph_contracts
 from ergora.improvement import memory
+from ergora.storage.assets import parse_json
+
+
+def _eligible(attempt: dict) -> bool:
+    text = _agent_receipts.response_text(attempt["result"])
+    if not text or not text.lstrip().startswith(("{", "[")):
+        return True
+    try:
+        if len(text.encode()) > _agent_receipts.MAX_RESULT_BYTES:
+            return False
+        payload = parse_json(text, "Resolution evidence", bounded=True, finite=True)
+    except json.JSONDecodeError:
+        # Bracketed log prefixes such as "[OK] fixed" are plain text.
+        return text.lstrip().startswith("[") and not text.lstrip()[1:].lstrip().startswith("{")
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(payload, dict) and not _agent_receipts.evidence_exclusion(payload)
 
 
 def _summary(attempt: dict) -> str:
@@ -20,16 +39,15 @@ def _committed(receipt: dict, base: str) -> bool:
     check = receipt.get("acceptance_check")
     return (receipt.get("git_observations_ok") is True and identity.verified_clean(receipt)
             and not receipt.get("native_interruption")
-            and not receipt.get("truncated_evidence_files") and not receipt.get("diff_truncated")
+            and _rounds.capture_complete(receipt)
             and (check is None or check.get("passed") is True)
             and receipt.get("baseline_head") == base and memory.valid_commit(head) and head != base
             and bool(receipt.get("commits_since_baseline") or receipt.get("diff_paths")))
 
 
 def _approved(writer: dict, review: dict) -> bool:
-    for attempt in (writer, review):
-        if _agent_receipts._evidence_exclusion(_agent_receipts.trial_payload(attempt["result"])):
-            return False
+    if not _eligible(writer) or not _eligible(review):
+        return False
     receipt = review["receipt"]
     start, end = writer.get("round"), review.get("round")
     return (type(start) is int and type(end) is int and 1 <= start <= end
@@ -78,7 +96,8 @@ def extract(run: dict, completed: dict, scope: dict) -> list[dict]:
                  and graph_contracts.is_independent_reviewer(writer, leaf) and path in ancestors[leaf["path"]]]
     upstream = sorted(leaf["path"] for leaf in leaves if leaf["path"] in ancestors[path]
                       and leaf["role"] != "reviewer" and "capability" not in leaf)
-    diagnosis = next((text for name in [*upstream, path] if (text := _summary(attempts[name]))), "")
+    diagnosis = next((text for name in upstream if _eligible(attempts[name]) and (text := _summary(attempts[name]))),
+                     _summary(attempts[path]))
     for name in sorted(reviewers):
         review = attempts[name]
         if not _approved(attempts[path], review) or not _accepted_change(run, path, review):

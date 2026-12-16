@@ -10,11 +10,7 @@
 
 简报压缩已解除阻断的问题和早期 P2，保留仍有未清项或最新观察的审查证据。工作区准入时测量从审查基线到启动时 HEAD 的已提交变更，运行中产生的预警优先显示。[大型审查命令](../review/materials.md#拆分大型审查)
 
-首次生成代码地图时脚本不识别显式的 `--write`。现在已支持该参数，仍用 `--check` 检查两种语言。原生审查测试为慢速存储上的回执回放给每个叶节点留出 60 秒，仅调整测试预算。
-
-本地 Linux 源码检查通过治理、架构、审查材料包与变更预算用例 294 项，自动驾驶筛选用例 46 项，另有 4 项决策来源回归检查通过。集成审查发现的两项问题均已修复。分组后每个问题标识均列出对应的审查者和运行，原审查者移出工作流后所有简报的摘要仍覆盖完整裁决列表。复测先通过含新增分组测试的 30 项状态与交接用例，再通过含第三轮准入和拒绝篡改决策历史的 20 项裁决用例，含重复覆盖。Ruff、Pyright 和双语代码地图均通过。测试使用真实本地 Git 对象与模拟提供方。未验证真实服务、安装和可选的外部保密规则。
-
-**Sibling Sweep** 核对了两处验收、两处问题分派、简报投影、报告生成和缺失审查者检查。审查者仍只能通过核实解除阻断。准入和运行状态共用预警规则，材料测量与最终编码超限均提示两条审查命令。HTTP 与主管对话的决策输入保持不变。
+首轮不能携带裁决。后续轮次只能携带针对先前问题的裁决。准入和人类可读状态共用原始结果、任务与决策日志核验。状态页在核验失败时提示并隐藏标识，展示争议时列出原始位置、摘要和尝试。待批准账本与重建结果不一致时拒绝裁决。观察器使用与写入端一致的裁决摘要。工作区一旦有运行指标，预检警告即失效。
 
 ## 后续审查与工作区经验
 
@@ -22,9 +18,32 @@
 
 工作区修复经验取自冻结的执行图、密封的工作区捕获和原始审查结果。基准和诊断证据优先。试验必须在证据完整的情况下推进当前最优候选。仅有基准种子不能生成修复卡。
 
-本地 Linux 源码检查中，自动驾驶筛选用例通过 15 项，治理与架构用例通过 120 项。记忆、策略、经验与计时用例通过 404 项，另有两项计时失败。审查后四项工作区用例全部通过，其中新增一项验证开发流程即使获批也会拒绝不完整证据。测试使用真实 Git 提交和模拟提供方。双语代码地图、预设同步、Ruff、Pyright 和公开卫生检查通过。
+经验提取使用关联工作树启动时的提交。停滞判断和修复经验提取共用捕获完整性检查。提取时按 Agent 结果上限检查结构化响应。写入者或审查者的证据不完整时不生成卡片。跳过不完整的上游诊断后，可以使用合格的写入者摘要。
 
-在 NFS 上，准备工作使一秒静默测试剩余时间不足 0.8 秒，持续输出测试则在启动前收到取消请求。未修改的基线也复现了两项失败。额外回归检查通过七项，另有审查账本用例在两个版本上均超过 15 秒叶节点时限，该用例在基线上也曾通过一次。本地磁盘计时、真实提供方和外部保密规则仍未验证。
+## 计划 A 第二轮验证
+
+本次提交在 Linux 上使用本地 Git 和模拟提供方。下列命令中，预设无差异，双语代码地图一致，Ruff 通过，Pyright 无错误和警告。五组源码测试依次通过 388、14、6、20、5 项，后四组分别未选中 317、142、322、23 项。严格模式文档构建通过。可选依赖检查见[测试治理](bundled-presets.md#测试治理第一阶段)。未验证真实提供方、安装、托管 CI 或独立计时套件。
+
+```bash
+PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
+PYTHONPATH=src python3 scripts/dev/gen_code_map.py --check
+ruff check src/ tests/
+pyright src/ergora
+PYTHONPATH=src pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py -q
+PYTHONPATH=src pytest tests/test_autopilot.py -k "prior_review or automatic_swap or swap_review_models or review_finding_ids or compaction_advisory or adjudicat" -q
+PYTHONPATH=src pytest tests/test_autopilot_handoff.py -k "engineering_review_ledger or adjudicat" -q
+PYTHONPATH=src pytest tests/test_rsi_policy.py tests/test_memory.py -k "distill_workspace_resolution or verified_resolution or resolution_requires or linked_worktree or incomplete" -q
+PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent or rollback_native_run_passes_observer_input_and_handoff" -q
+```
+
+**Sibling Sweep** 对照了裁决发布、回放、观察、复核准入和状态显示。发现观察器重复构造事件，状态显示直接读取账本，两处均已改用统一核验。工作区准入、转换后状态和查询共用基线与预警规则。开发、排障和优化流程都检查捕获完整性。试验投影仍沿用紧凑响应限制。别名搜索只命中新测试。
+
+```bash
+git grep -nE 'prior_adjudications|decision_record_details\(|ledger\.observation\(|carried_adjudications\(' -- src/ergora
+git grep -nE 'evidence_collection_limit_reached|trial_payload\(|status_advisory\(|admission_repo_scope\(|from pytest import raises|import pytest as ' -- src/ergora/autopilot tests/'*.py'
+```
+
+以下章节仅记录此前各自版本的结果。
 
 ## 在线读取与事件回放
 

@@ -95,8 +95,7 @@ def _raw_events(directory: Path, run: dict) -> list[dict]:
     planned = []
     for decision in run["decision_history"]:
         for slot, plan in enumerate(_validate_decision_plan(decision)):
-            details = (plan["details"] if plan["event"] != "decision_recorded" else
-                       {k: v for k, v in decision.items() if k not in {"planned_events", "carryover_blockers"}})
+            details = _provenance.decision_record_details(decision) if plan["event"] == "decision_recorded" else plan["details"]
             planned.append((decision["decision_id"], slot, plan["event"], details))
     if canonical_json_bytes(_observed_decision_events(events)) != canonical_json_bytes(planned):
         raise ValueError("Raw checkpoint events differ from committed decisions")

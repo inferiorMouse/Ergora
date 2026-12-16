@@ -8,9 +8,11 @@
 
 [源码门禁](../architecture/testing.md)启用严格预期失败和限定范围的 `PT011`。临时基线登记 54 个长测试、151 个目标的 240 处私有补丁（含 9 个已审查目标的 14 处注入），以及 43 个文件中 179 处未核实异常原因的断言。清理时必须同步缩减基线。
 
-最初的联合检查中有两项文档检查因新页面尚未写入而失败，原生回滚用例也因隔离子进程无法加载源码而失败。补齐页面并复用 `source_task_mcp` 夹具后，四个 Linux 源码套件共通过 239 项，其中包含拆分的四项回滚检查。缺少 FastAPI 时，原先两项混合检查均被标记为跳过，拆分后两项核心检查通过，仅两项 HTTP 检查跳过。
+第一轮整改补全了 `pytest.raises` 的直接导入和别名检查。[第二轮验证](graph-execution.md#计划-a-第二轮验证)中的回滚筛选通过 5 项，包含原生观察器与交接检查。另在未安装 FastAPI 的环境运行以下四项拆分检查。请求校验和 CLI 重放通过，只有两项 HTTP 检查跳过，24 项未选中。后续章节保留各自版本的历史结果。
 
-预设同步、双语代码地图、Ruff、生产源码 Pyright 和双语链接及导航检查通过。主机缺少 MkDocs，未构建站点。后续阶段的自动材料包检查与存量整改见[当前计划](../PLAN.md)。
+```bash
+PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent" -q -rs
+```
 
 ## 复核与恢复
 

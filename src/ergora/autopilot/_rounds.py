@@ -89,6 +89,13 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
     return head, source
 
 
+def capture_complete(receipt: dict) -> bool:
+    return not any(receipt.get(key) for key in (
+        "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
+        "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
+    ))
+
+
 def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_contracts.TrialRoles) -> bool:
     trial = entry.get("settlement") or {}
     disposition = trial.get("candidate_disposition")
@@ -110,10 +117,7 @@ def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_co
                 and receipt.get("round_start_head") == head and trial.get("review_sha256")
                 and trial["review_sha256"] == (nodes.get(slots.reviewer) or {}).get("output_sha256")
                 and trial.get("artifact_sha256") and trial["artifact_sha256"] == (writer.get("workspace_artifact") or {}).get("sha256")
-                and not any(receipt.get(key) for key in (
-                    "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
-                    "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
-                )))
+                and capture_complete(receipt))
 
 
 def stagnation_advisory(run: dict) -> dict | None:

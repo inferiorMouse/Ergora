@@ -1216,7 +1216,9 @@ def _workspace_provider(monkeypatch, respond):
     monkeypatch.setattr(CodexBackend, "command", command)
 
 
-def _workspace_run(base, monkeypatch, workflow, *, incomplete=False):
+def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=False, files=0, responses=None):
+    import subprocess
+
     from fixtures.git_support import commit_files, init_git_repo
 
     from ergora.autopilot import engine
@@ -1229,6 +1231,12 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False):
     base_head = init_git_repo(repo)
     monkeypatch.setattr(identity, "_host_workspace_lock_path", lambda _: workspace / "writer.lock")
     projects.create(state, "demo", repo)
+    if linked:
+        branch = workspace / "linked"
+        subprocess.run(["git", "worktree", "add", "-qb", "repair", str(branch)], cwd=repo, check=True)
+        repo = branch
+        base_head = commit_files(repo, "Branch baseline", {"model.py": "VALUE = 0\n"})
+    replies = responses or {}
     workflows.install_preset(state, workflow)
     trial = workflow == "training-optimization-loop"
     candidate = None
@@ -1236,18 +1244,22 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False):
     def respond(request):
         nonlocal candidate
         if "Target Leaf: root/plan" in request.prompt or "Target Leaf: root/diagnose" in request.prompt:
-            return {"summary": "Diagnosed collective barrier deadlock", "artifacts": {"response": "root cause"}}
+            return {"summary": "Diagnosed collective barrier deadlock", "artifacts": {"response": replies.get("diagnose", "root cause")}}
         if "Target Leaf: root/execute" in request.prompt or "Target Leaf: root/develop" in request.prompt:
             assert request.cwd == repo
             candidate = commit_files(repo, "Fix abort path", {"model.py": "VALUE = 2\n"})
-            return {"summary": "Patched epoch abort path", "artifacts": {"response": "fixed"}}
+            if files:
+                drop, = (state.root / "autopilot" / "runs").glob("*/workspace-evidence/r*-*")
+                for index in range(files):
+                    (drop / f"{index:02d}.log").write_text("ok")
+            return {"summary": "Patched epoch abort path", "artifacts": {"response": replies.get("writer", "fixed")}}
         assert "Target Leaf: root/review" in request.prompt and candidate
         response = json.dumps({"evidence_incomplete": True}) if incomplete else "ok"
         if trial:
             payload = persistence.trial_review(candidate, base_head)["artifacts"]["response"]
             response = json.dumps({**json.loads(payload), "evidence_incomplete": True})
         return {"summary": "Verified non-collective abort on real callers", "decision": "approve",
-                "artifacts": {"response": response}}
+                "artifacts": {"response": replies.get("reviewer", response)}}
 
     _workspace_provider(monkeypatch, respond)
     config = {
@@ -1322,3 +1334,62 @@ def test_distill_workspace_resolution_from_original_review(base, monkeypatch, wo
     assert read()["verified"]
     result.write_bytes(result.read_bytes() + b" ")
     assert not read()["verified"]
+
+
+def _resolution_evidence(state, run):
+    from ergora.autopilot import observer_input
+
+    evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
+    assert evidence["verified"]
+    return evidence["signals"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_verified_resolution_linked_worktree_uses_branch_baseline(base, monkeypatch):
+    import subprocess
+
+    from ergora.improvement import memory
+
+    state, run, baseline, head = _workspace_run(base, monkeypatch, "dev-loop", linked=True, responses={"writer": "[OK] fixed"})
+    main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=state.project("demo")["repo"], text=True).strip()
+    receipt = run["node_states"]["root/develop"]["workspace_receipt"]
+    assert len({main, baseline, head}) == 3
+    assert run["initial_context"]["repo_scope"]["commit"] == receipt["baseline_head"] == baseline
+    signal, = _resolution_evidence(state, run)
+    assert (signal["category"], signal["base_commit"], signal["head_commit"]) == ("verified_resolution", baseline, head)
+    card, = memory.records(state, "demo")
+    assert f"Verified resolution {head[:12]} (base {baseline[:12]}" in card["text"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_verified_resolution_rejects_incomplete_capture(base, monkeypatch):
+    from ergora.improvement import memory
+
+    state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop", files=65)
+    receipt = run["node_states"]["root/develop"]["workspace_receipt"]
+    assert len(receipt["captured_evidence_files"]) == 64
+    assert receipt["evidence_collection_limit_reached"] and receipt["evidence_omitted_files"]
+    assert not _resolution_evidence(state, run) and not memory.records(state, "demo")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.parametrize("role", ["writer", "reviewer"])
+@pytest.mark.parametrize("payload", [32_768, 32_769, '[{"evidence_incomplete":true}]', "{broken"])
+def test_verified_resolution_excludes_incomplete_structured_results(base, monkeypatch, role, payload):
+    from ergora.improvement import memory
+
+    response = payload
+    if isinstance(payload, int):
+        template = json.dumps({"padding": "", "evidence_incomplete": True})
+        response = template.replace('""', '"' + "x" * (payload - len(template)) + '"')
+        assert len(response.encode()) == payload
+    state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop", responses={role: response})
+    assert not _resolution_evidence(state, run) and not memory.records(state, "demo")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_verified_resolution_skips_incomplete_diagnosis(base, monkeypatch):
+    responses = {"diagnose": json.dumps({"evidence_incomplete": True}), "writer": json.dumps({"padding": "x" * 33_000})}
+    state, run, _, _ = _workspace_run(base, monkeypatch, "troubleshoot-loop", responses=responses)
+    signal, = _resolution_evidence(state, run)
+    assert signal["diagnosis"] == "Patched epoch abort path"

@@ -78,6 +78,11 @@ def _check_target(states: dict[str, dict], fid: str) -> None:
         raise ValueError(f"Finding {fid} is already cleared ({states[fid]['state']})")
 
 
+def verify_report_ledger(report: dict, rebuilt: dict | None) -> None:
+    if report.get("review_ledger") != rebuilt:
+        raise ValueError("Review ledger differs from verified original receipts")
+
+
 def validate_adjudications(rounds: Sequence[dict], existing: Sequence[dict], new_items: Sequence[dict]) -> list[dict[str, str]]:
     if not rounds:
         raise ValueError("Finding adjudications require an engineering review ledger")
@@ -178,15 +183,28 @@ def blocker_owners(rounds: list[dict], adjudications: Sequence[dict] = ()) -> se
             if item["severity"] in ("P0", "P1") and item["state"] not in CLEARED_STATES}
 
 
+def validate_carried(rounds: list[dict], adjudications: Sequence[dict]) -> None:
+    if adjudications:
+        if not rounds:
+            raise ValueError("Finding adjudications require a prior review round")
+        latest(rounds, adjudications)
+
+
 def settled(context: dict, report: dict) -> bool:
     prior = context.get("prior_review", [])
     prior_adj = list(context.get("prior_adjudications", ()))
+    if prior_adj and not prior:
+        return False
     if "review_ledger" not in report:
         return not prior and not prior_adj
     history = report["review_ledger"]
     if not isinstance(history, dict) or not (rounds := history.get("rounds")):
         return False
-    if prior and (len(rounds) != len(prior) + 1 or rounds[:-1] != prior):
+    if rounds[:-1] != prior:
+        return False
+    try:
+        validate_carried(prior, prior_adj)
+    except ValueError:
         return False
     return list(history.get("adjudications", ())) == prior_adj and not blocker_owners(rounds, prior_adj)
 
@@ -247,6 +265,7 @@ def append(rounds: list[dict], candidate: dict, reviews: list[dict], *, adjudica
         raise ValueError("A review follow-up requires a new candidate")
     if rounds and rounds[0]["baseline"] != candidate["baseline"]:
         raise ValueError("Review baseline or original requirements changed")
+    validate_carried(rounds, adjudications)
     record = {**candidate, "reviews": reviews}
     validation.validate(record, _SCHEMA, "Review ledger round")
     history = [*rounds, record]
@@ -263,6 +282,13 @@ def candidate(ctx: dict) -> dict:
             "baseline": {"repository": repo["id"], "base": repo["base"], "diff_base": repo["diff_base"],
                          "requirements": packet["requirements_sha256"], "scope": ctx["extra"].get("review_scope", "static-only")},
             "changes": packet["head_changes"]}
+
+
+def display_sources(rounds: list[dict], adjudications: list[dict]) -> tuple[dict, dict, dict]:
+    """Index a verified history by attempt and preserve original locations for later dispositions."""
+    reviews = {(r["reviewer_instance"], r["run_id"]): r for r in rounds[-1]["reviews"]}
+    decisions = {item["finding_id"]: item["disposition"] for item in adjudications}
+    return reviews, decisions, latest(rounds[:-1])
 
 
 def _brief_findings(rounds: list[dict], path: str, adjudications: Sequence[dict]) -> tuple[list[dict], dict]:

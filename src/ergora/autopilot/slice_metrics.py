@@ -210,14 +210,25 @@ def budget_exceeded(run: dict) -> bool:
 
 
 def status_advisory(run: dict) -> dict | None:
-    advisories = [m["compaction_advisory"] for m in current_metrics(run) if "compaction_advisory" in m]
-    fallback = run.get("admission", {}).get("preflight_compaction_advisory")
-    return max(advisories, key=lambda a: a["severity"] == "exceeded", default=fallback)
+    metrics = current_metrics(run)
+    if not any(metrics):
+        return run.get("admission", {}).get("preflight_compaction_advisory")
+    advisories = [m["compaction_advisory"] for m in metrics if "compaction_advisory" in m]
+    return max(advisories, key=lambda a: a.get("severity") == "exceeded", default=None)
+
+
+def _inline(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
 
 
 def format_advisory_line(advisory: dict[str, Any]) -> str:
     stage = "preflight " if advisory.get("preflight") else ""
-    skill = f" | --leaf-skill {advisory['suggested_leaf_skill']}" if advisory.get("suggested_leaf_skill") else ""
-    reasons = ", ".join(advisory["reasons"])
-    return (f"  Compaction {stage}{advisory['severity']} ({reasons}){skill} | "
+    hint = _inline(advisory.get("suggested_leaf_skill"))
+    skill = f" | --leaf-skill {hint}" if hint else ""
+    raw = advisory.get("reasons")
+    reasons = ", ".join(filter(None, map(_inline, raw))) if isinstance(raw, list) else ""
+    severity = _inline(advisory.get("severity")) or "unknown"
+    return (f"  Compaction {stage}{severity} ({reasons}){skill} | "
             "ergora run review compaction-index | ergora run review plan")

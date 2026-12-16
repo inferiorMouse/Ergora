@@ -8,9 +8,11 @@ Development and engineering review presets now share evidence requirements for b
 
 [Source gates](../architecture/testing.md) enable strict expected failures and narrow `PT011`. The temporary baseline records 54 long tests, 240 private patches across 151 targets (including 14 injections across 9 reviewed targets) and 179 unchecked exception assertions across 43 files. Cleanup must shrink the baseline.
 
-The first combined check caught two documentation failures while the new pages were missing and a native rollback failure when an isolated child could not import the source. After adding the pages and reusing `source_task_mcp`, the four Linux source suites passed 239 cases, including the four split rollback checks. Without FastAPI, both original mixed cases registered as skipped. After the split, two core cases passed and only the two HTTP cases skipped.
+The hygiene visitor now checks direct and aliased imports of `pytest.raises`. The [round 2 rollback selection](graph-execution.md#plan-a-round-2-verification) passed five cases including native observation and handoff. In a separate environment without FastAPI, request validation and CLI replay passed, only the two HTTP cases skipped and 24 cases were deselected. Later sections retain their original historical results.
 
-Preset sync, both code maps, Ruff, production Pyright and bilingual link and navigation checks passed. MkDocs was unavailable, so the site build remains unverified. See the [current plan](../PLAN.md) for pending automatic packet checks and remediation.
+```bash
+PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent" -q -rs
+```
 
 ## Review and recovery
 

@@ -140,6 +140,8 @@ def _is_matching_fallback_decision(
 
 def decision_record_details(entry: dict) -> dict:
     """Bind even the largest decision without truncating its audit event."""
+    if "finding_adjudications_sha256" in entry:
+        raise ValueError("Finding adjudication digests belong only in the event log")
     details = {key: value for key, value in entry.items() if key not in {"planned_events", "carryover_blockers"}}
     if items := details.pop("finding_adjudications", None):
         details["finding_adjudications_sha256"] = canonical_sha256(items)
@@ -423,8 +425,7 @@ def verify_report_review_provenance(
                 target_round=target_round if type(target_round) is int else None,
             )
         )
-    if report.get("review_ledger") != review_ledger(run, verified_receipts, expected):
-        raise ValueError("Review ledger differs from verified original receipts")
+    ledger.verify_report_ledger(report, review_ledger(run, verified_receipts, expected))
     if "review_provenance" not in report:
         raise ValueError(f"Autopilot run {label_id} acceptance_report is missing mandatory review_provenance")
     recorded = report.get("review_provenance")
