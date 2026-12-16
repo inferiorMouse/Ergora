@@ -64,6 +64,7 @@ from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
+from ergora.storage import assets
 from ergora.storage.assets import canonical_sha256, is_link
 from ergora.storage.state import State, now
 
@@ -1278,12 +1279,12 @@ def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:
     )
 
 
-def _commit_effects(run, path, outcome):
+def _commit_effects(ctx, run, path, outcome):
     if outcome.status != "succeeded" or outcome.needs_reconciliation:
         if _isolated_review_failure(run, outcome):
             return kernel.NodeEffects(blocked=[path])
         return kernel.NodeEffects(blocked=[path], control=kernel.RoundControl("failed", outcome.summary, path))
-    if path == run["admission"].get("stop_on", {}).get("producer"):
+    if _settlement.diagnostic_pending(ctx, run, path):
         return kernel.NodeEffects(control=kernel.RoundControl("paused"))
     return kernel.NodeEffects({path: {}})
 
@@ -1394,7 +1395,7 @@ class _RoundWindow:
                     with _store.state_lock(self.ctx.run_dir):
                         latest, committed = self._commit(settle_ctx, ticket, outcome, elapsed)
                         self.outcomes[ticket.path] = committed
-                    return _commit_effects(latest, ticket.path, committed)
+                    return _commit_effects(settle_ctx, latest, ticket.path, committed)
                 except _preverify.PreverifyStaleError:
                     continue
             msg = f"Workspace capture changed repeatedly during settlement for {ticket.path}"
@@ -1436,6 +1437,8 @@ class _RoundWindow:
                 _charge_window(run, self.elapsed())
                 _store.save_run_state(self.ctx.run_dir, run)
                 self.started = None
+            if self.started is None:
+                self.started = measure_tick(self.ctx.clock)
             tickets, self.rejection = _prepare_batch_locked(
                 self.ctx, run, batch, self.started, workspace_snapshot=workspace_snapshot,
             )
@@ -1496,8 +1499,6 @@ class _RoundWindow:
             signal = kernel.RoundControl("failed" if self.rejection and not self.rejection.headroom else "paused")
             return kernel.Reservation(effects=kernel.NodeEffects(control=signal))
         tickets = self._bind_workspace_lock(ws_leaf, ws_stack, ws_fd, tickets)
-        if self.started is None:
-            self.started = measure_tick(self.ctx.clock)
         self.tickets.extend(tickets)
         return kernel.Reservation([kernel.Ticket(ticket.leaf["path"], ticket) for ticket in tickets])
 
@@ -1855,6 +1856,7 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
     _verify_retry_prepared_input(ctx, run, path, (attempt, digest, input_dir))
 
 
+@assets.without_publication_recovery()
 def is_retry_target_eligible_readonly(state: State, run_dir: Path, run: dict[str, Any], path: str) -> bool:
     """Shared read-only eligibility predicate matching _verify_retry_target for CLI recovery hints."""
     try:
@@ -1864,6 +1866,7 @@ def is_retry_target_eligible_readonly(state: State, run_dir: Path, run: dict[str
     return True
 
 
+@assets.without_publication_recovery()
 def is_run_retry_eligible_readonly(state: State, run_dir: Path, run: dict[str, Any]) -> bool:
     """Shared read-only batch retry eligibility predicate matching retry_failed_run."""
     ctx = ExecContext(state, run_dir)

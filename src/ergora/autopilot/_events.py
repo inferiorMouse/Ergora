@@ -72,9 +72,10 @@ def _latest(db: sqlite3.Connection, run_id: str) -> int:
 
 
 def generation(directory: Path) -> tuple[int, int]:
-    with _records.database(directory).connect() as db:
-        return tuple(db.execute("SELECT count(*), coalesce(max(seq),0) FROM autopilot_events WHERE run_id=?",
-                                (directory.name,)).fetchone())
+    return tuple(_records.database(directory).read_query(
+        lambda db: db.execute("SELECT count(*), coalesce(max(seq),0) FROM autopilot_events WHERE run_id=?",
+                              (directory.name,)).fetchone()
+    ))
 
 
 def insert(db: sqlite3.Connection, run_id: str, event: str, details: dict, **extra) -> dict:
@@ -132,9 +133,11 @@ def append_retry_event(run_dir: Path, details: dict, *, retry_id: str, on_event:
 
 
 def _iter_events(directory: Path) -> Iterator[dict[str, Any]]:
-    with _records.database(directory).connect() as db:
-        for row in db.execute("SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq", (directory.name,)):
-            yield json.loads(row[0])
+    return iter(_records.database(directory).read_query(
+        lambda db: [json.loads(row[0]) for row in db.execute(
+            "SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq", (directory.name,)
+        )]
+    ))
 
 
 def settled_leaf_times(directory: Path) -> dict[tuple[str, str], int]:
@@ -164,29 +167,39 @@ def _validate_read_bounds(after_seq: int, limit: int) -> None:
         raise ValueError(f"limit must be an integer between 1 and {MAX_EVENT_READ_LIMIT}")
 
 
+def _page_header(db: sqlite3.Connection, run_dir: Path, after_seq: int, limit: int) -> dict[str, Any]:
+    db.execute("BEGIN")
+    latest = _latest(db, run_dir.name)
+    if not latest and not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=?", (run_dir.name,)).fetchone():
+        raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_dir.name}")
+    return {"schema_version": 1, "run_id": run_dir.name, "after_seq": after_seq,
+            "limit": limit, "latest_seq": latest}
+
+
 def read_run_events(
     run_dir: Path,
     after_seq: int = 0,
     limit: int = DEFAULT_EVENT_READ_LIMIT,
 ) -> dict[str, Any]:
     _validate_read_bounds(after_seq, limit)
-    with _records.database(run_dir).connect() as db:
-        db.execute("BEGIN")
-        latest = _latest(db, run_dir.name)
-        if not latest and not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=?", (run_dir.name,)).fetchone():
-            raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_dir.name}")
+
+    def _query(db: sqlite3.Connection) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        page = _page_header(db, run_dir, after_seq, limit)
+        latest: int = page["latest_seq"]
         if after_seq:
             rows = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
                               (run_dir.name, min(after_seq, latest), limit))
         else:
             rows = db.execute("SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq DESC LIMIT ?",
                               (run_dir.name, limit))
-        events = [json.loads(row[0]) for row in rows]
+        return page, [json.loads(row[0]) for row in rows]
+
+    page, events = _records.database(run_dir).read_query(_query)
     if not after_seq:
         events.reverse()
     last = events[-1]["seq"] if events else after_seq
-    return {"schema_version": 1, "run_id": run_dir.name, "after_seq": after_seq, "limit": limit,
-            "last_seq": last, "latest_seq": latest, "total_events": latest,
+    latest = page["latest_seq"]
+    return {**page, "last_seq": last, "total_events": latest,
             "truncated": not after_seq and latest > limit, "has_more": bool(after_seq and last < latest),
             "events": events}
 
@@ -212,32 +225,33 @@ def read_run_events_range(
 ) -> dict[str, Any]:
     """Read in ascending order between exclusive cursors, through the inclusive snapshot."""
     _validate_range_bounds(after_seq, before_seq, snapshot_seq, limit)
-    with _records.database(run_dir).connect() as db:
-        db.execute("BEGIN")
-        latest = _latest(db, run_dir.name)
-        if not latest and not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=?", (run_dir.name,)).fetchone():
-            raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_dir.name}")
-        if snapshot_seq is None:
-            snapshot_seq = latest
-        if snapshot_seq > latest or after_seq > snapshot_seq:
+
+    def _query(db: sqlite3.Connection) -> tuple[dict[str, Any], int, list[tuple[str]]]:
+        page = _page_header(db, run_dir, after_seq, limit)
+        latest: int = page["latest_seq"]
+        snap = latest if snapshot_seq is None else snapshot_seq
+        if snap > latest or after_seq > snap:
             raise ValueError("Event range exceeds the latest sequence")
-        end = snapshot_seq if before_seq is None else min(snapshot_seq, before_seq - 1)
+        end = snap if before_seq is None else min(snap, before_seq - 1)
         rows = db.execute(
             "SELECT document FROM autopilot_events WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq ASC LIMIT ?",
             (run_dir.name, after_seq, end, limit + 1),
         ).fetchall()
+        return page, snap, rows
+
+    page, snap, rows = _records.database(run_dir).read_query(_query)
     events = [json.loads(row[0]) for row in rows[:limit]]
-    return {"schema_version": 1, "run_id": run_dir.name, "after_seq": after_seq, "before_seq": before_seq,
-            "snapshot_seq": snapshot_seq, "latest_seq": latest, "limit": limit, "has_more": len(rows) > limit,
+    return {**page, "before_seq": before_seq, "snapshot_seq": snap, "has_more": len(rows) > limit,
             "last_seq": events[-1]["seq"] if events else after_seq, "events": events}
 
 
 def read_recent_events(run_dir: Path, limit: int) -> list[dict[str, Any]]:
     """Bound the console detail response by bytes as well as rows."""
     _validate_read_bounds(0, limit)
-    remaining = 524_288
-    events = []
-    with _records.database(run_dir).connect() as db:
+
+    def _query(db: sqlite3.Connection) -> list[dict[str, Any]]:
+        remaining = 524_288
+        events = []
         for (raw,) in db.execute("SELECT CAST(document AS BLOB) FROM autopilot_events "
                                  "WHERE run_id=? ORDER BY seq DESC LIMIT ?", (run_dir.name, limit)):
             if len(raw) > remaining:
@@ -246,7 +260,9 @@ def read_recent_events(run_dir: Path, limit: int) -> list[dict[str, Any]]:
             remaining -= len(raw)
         if not events and not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=?", (run_dir.name,)).fetchone():
             raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_dir.name}")
-    return events[::-1]
+        return events
+
+    return _records.database(run_dir).read_query(_query)[::-1]
 
 
 def _sanitize_inline_text(raw: Any, *, max_len: int | None = None) -> str:

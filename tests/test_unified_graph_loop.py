@@ -1464,20 +1464,16 @@ def test_nested_join_exports_only_its_declared_evidence():
 
 
 def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contracts(base, monkeypatch):
-    from types import SimpleNamespace
-
     from fixtures.workflow_support import grant, leaf
 
     from ergora.autopilot import (
         _admission,
         _agent_receipts,
-        _feedback,
         _handoff_payloads,
         _routing,
         _scheduler,
         _task_context,
         _tasks,
-        _upstream,
         benchmark,
         tool_nodes,
     )
@@ -1522,26 +1518,101 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
         graph_contracts.admit_workflow_topology(leaves, rule={**rule, "feedback_node": aux["path"]}, bindings=compiled)
     run.update(round=1, round_history=[], node_states={item["path"]: {"status": "completed"} for item in leaves})
     monkeypatch.setattr(_task_context, "_opening_task", lambda *a, **kw: _routing.LeafTask(b"opening", 7))
-    auxiliary = {**aux, "role": "analyst"}
-    run["leaves"] = [job, plan, auxiliary, review]
-    assert _tasks.build_leaf_task(run, auxiliary).content == b"opening"
+    assert aux["role"] == "reviewer"
+    assert _tasks.build_leaf_task(run, aux).content == b"opening"
     for decision in (plan, review):
         assert _tasks.build_leaf_task(run, decision).content.rstrip().endswith(benchmark.trial_response_contract(decision["role"]))
     assert _task_context._benchmark_diagnostic_context(run, job["path"], {}) == {}
     observed = {"trial": {"parameters": {"mode": "diagnostic"}}, "receipt": "d" * 64}
 
-    def verify(state, run, producer, nstate, consumer):
-        response = observed if producer == job else {"candidate": candidate}
+    def receipt(response, number):
         data = {"artifacts": {"response": json.dumps(response)}}
-        return _agent_receipts.VerifiedLeafReceipt({}, data, {}, b"", 1), {}
+        return _agent_receipts.VerifiedLeafReceipt({}, data, {}, b"", number)
 
-    monkeypatch.setattr(_feedback, "_original_upstream_evidence", verify)
-    receipts = {}
-    result = _upstream._benchmark_diagnostics(SimpleNamespace(state=state), run, review, receipts)
+    receipts = {job["path"]: receipt(observed, 1), plan["path"]: receipt({"candidate": candidate}, 1)}
+    result = _task_context._benchmark_diagnostic_context(run, review["path"], receipts)
     assert result["diagnostic_stdout_sha256"] == observed["receipt"]
-    assert set(receipts) == {job["path"], plan["path"]}
+    assert benchmark.upstream_paths(run, review) == [aux["path"], job["path"], plan["path"]]
+    run["round"] = 2
+    receipts[plan["path"]] = receipt({"candidate": candidate}, 2)
+    with pytest.raises(_routing.LeafAdmissionRejectionError, match="current round"):
+        _task_context._benchmark_diagnostic_context(run, review["path"], receipts)
+    run["round"] = 1
     side = {**job, "path": "root/extra"}
     run["leaves"] = [job, plan, side, {**review, "depends_on": [plan["path"]]}]
     run["admission"]["tool_bindings"] = {side["path"]: {"capability": "job.local"}}
     run.update(project="demo", project_revision=1, run_id="test", manifest_digest="manifest")
     assert "parameters" not in tool_nodes.request(state, run, side, "other")
+
+
+def _transitive_measurement_config(base):
+    from fixtures.workflow_support import leaf
+
+    from ergora.configuration.catalog import DEFAULT_BINDINGS
+    from ergora.storage.state import now
+
+    state, _, directory = base
+    repo = directory / "project"
+    repo.mkdir()
+    project = {"id": "paired", "repo": str(repo), "schema_version": 1, "revision": 1,
+               "created": now(), "bindings": DEFAULT_BINDINGS}
+    with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES (?, ?)", ("paired", json.dumps(project)))
+    planner, _, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    document = definition("transitive", [
+        tool_node("local", []),
+        {**leaf("design", planner), "role": "experiment-planner", "depends_on": ["measure"]},
+        {**leaf("judge", reviewer), "depends_on": ["design"]},
+    ])
+    document["inputs"].append("request")
+    document["permissions"]["shell"] = True
+    imported(base, document)
+    driver = repo / "measure.py"
+    driver.write_text("""import json, sys
+params = json.loads(sys.argv[-1])
+score = 119 if params['candidate'].startswith('0') else 201
+print(json.dumps(dict(parameters=params, disposition='measured', quality_passed=True,
+                      paired_samples=[[100, score], [100, score]], window_sha256='c'*64)))
+""")
+    candidates = [str(i) * 64 for i in range(3)]
+    grant = {"capability": "job.local", "request": {"command": [sys.executable, str(driver)], "timeout_seconds": 60},
+             "driver_sha256": hashlib.sha256(driver.read_bytes()).hexdigest(), "driver_arg": 1,
+             "candidates": candidates, "seed": candidates[0], "baseline": candidates[0], "workload": "a" * 64,
+             "oracle": "b" * 64, "unit": "samples/window", "constraints": {"devices": "one"}}
+    return {"project": "paired", "workflow": "transitive", "mode": "text-only", "goal": "Compare candidates",
+            "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "max",
+                        "allow_provider_switch": True, "backend_reason": "Offline measurement"},
+            "budget": {"max_rounds": 2, "wall_seconds": 900, "max_prompt_bytes": 65536},
+            "loop": {"benchmark": grant, "metric": "rate", "comparison": "at_least",
+                     "target": 200, "feedback_node": "root/judge"}}
+
+
+def test_transitive_measurements_bind_original_job_and_planner(base, monkeypatch):
+    from ergora.autopilot import _receipts, _routing, _upstream
+
+    state, _, _ = base
+    config = _transitive_measurement_config(base)
+    benchmark_agents(monkeypatch, config, "measured")
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+    job, planner, reviewer = run["leaves"]
+    ctx = engine._prepare_advance_context(state, run["run_id"])
+    hashes = set()
+    for snapshot, score in zip([run["round_history"][0], run], [119, 201], strict=True):
+        current = {**run, **snapshot}
+        original = _receipts.verify_leaf(state, current, reviewer)
+        measured = _receipts.verify_leaf(state, current, job)
+        design = _receipts.verify_leaf(state, current, planner)
+        for producer in (measured, design):
+            assert producer.receipt["result_sha256"].encode() in original.task
+            assert producer.document["artifacts"]["response"].encode() in original.task
+        assert json.loads(measured.document["artifacts"]["response"])["trial"]["paired_samples"][0][1] == score
+        hashes.add(hashlib.sha256(original.task).hexdigest())
+    assert len(hashes) == 2
+    nodes = run["node_states"]
+    stale = {**nodes, job["path"]: run["round_history"][0]["node_states"][job["path"]]}
+    with pytest.raises(_routing.LeafAdmissionRejectionError, match="current round"):
+        _upstream.format_upstream_evidence(ctx, {**run, "node_states": stale}, reviewer)
+    nodes[job["path"]]["output_sha256"] = "0" * 64
+    with pytest.raises(_routing.LeafAdmissionRejectionError, match="cannot verify upstream evidence"):
+        _upstream.format_upstream_evidence(ctx, run, reviewer)

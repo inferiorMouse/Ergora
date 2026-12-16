@@ -129,11 +129,15 @@ def _compiled_upstream_bytes(
     run: dict[str, Any],
     leaf: dict[str, Any],
     lines: list[str],
-    diagnostic: dict[str, Any],
-    composition: dict[str, Any] | None,
+    sizing: tuple[dict[str, Any], dict[str, Any] | None],
+    limit: int,
 ) -> int:
+    diagnostic, composition = sizing
     if composition is not None:
-        task = _tasks.build_leaf_task(_tasks._without_lessons(run), leaf, upstream=lines, diagnostic=diagnostic)
+        candidate = _tasks._without_lessons(run)
+        context = (lines, diagnostic, None)
+        task = _tasks._compose_leaf_task(candidate, leaf, context, compact=False)
+        _, task = _tasks._fit_retry_diagnostic(candidate, composition, leaf, context, (task, limit))
         return _routing._compiled_prompt_bytes(composition, leaf["path"], task)
     return sum(len(line.encode("utf-8")) + 1 for line in lines)
 
@@ -211,12 +215,11 @@ def _first_overflow_producer(
     sizing: tuple[dict[str, Any], dict[str, Any] | None],
     effective_limit: int,
 ) -> tuple[int, tuple[str, Any]]:
-    diagnostic, composition = sizing
     lines = ["", _tasks.UPSTREAM_HEADING]
     actual = 0
     for entry in entries:
         lines.extend(entry.inline_lines)
-        actual = _compiled_upstream_bytes(run, leaf, lines, diagnostic, composition)
+        actual = _compiled_upstream_bytes(run, leaf, lines, sizing, effective_limit)
         if actual > effective_limit:
             return actual, (entry.producer_leaf["path"], entry.run_id)
     last = entries[-1]
@@ -251,10 +254,10 @@ def _fit_upstream_entries(
 ) -> tuple[list[str], list[dict[str, Any]]]:
     if not entries:
         return [], []
-    diagnostic, composition = sizing
     effective_limit = _routing._effective_compiled_limit(run, leaf["path"], run_dir=ctx.run_dir)
     inline_lines = ["", _tasks.UPSTREAM_HEADING, *(line for entry in entries for line in entry.inline_lines)]
-    if _compiled_upstream_bytes(run, leaf, inline_lines, diagnostic, composition) <= effective_limit:
+    actual = _compiled_upstream_bytes(run, leaf, inline_lines, sizing, effective_limit)
+    if actual <= effective_limit:
         return inline_lines, []
     projection = _projections.effective_run_projection(run, leaf)
     can_spill = (
@@ -269,7 +272,6 @@ def _fit_upstream_entries(
     max_new = mcp_resources.remaining_external_slots(existing_external or {})
     spilled_indices: set[int] = set()
     spilled_bytes = 0
-    actual = _compiled_upstream_bytes(run, leaf, inline_lines, diagnostic, composition)
     for idx in _eligible_spill_candidates(entries):
         if len(spilled_indices) >= max_new:
             break
@@ -278,7 +280,7 @@ def _fit_upstream_entries(
         spilled_indices.add(idx)
         spilled_bytes += entries[idx].response_bytes
         actual = _compiled_upstream_bytes(
-            run, leaf, _render_candidate_upstream_lines(entries, spilled_indices), diagnostic, composition,
+            run, leaf, _render_candidate_upstream_lines(entries, spilled_indices), sizing, effective_limit,
         )
         if actual <= effective_limit:
             break
@@ -424,17 +426,6 @@ def _collect_direct_upstream_entry(
     return entry, ws_grant
 
 
-def _benchmark_diagnostics(ctx, run, leaf, benchmark_receipts):
-    if "benchmark" in run["config"].get("loop", {}):
-        for producer in benchmark.diagnostic_producers(run, leaf["path"]):
-            path = producer["path"]
-            if path not in benchmark_receipts:
-                benchmark_receipts[path], _ = _feedback._original_upstream_evidence(
-                    ctx.state, run, producer, run["node_states"][path], leaf["path"],
-                )
-    return _task_context._benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)
-
-
 def format_upstream_evidence(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -445,7 +436,7 @@ def format_upstream_evidence(
     projection = _projections.effective_run_projection(run, leaf)
     by_path = {item["path"]: item for item in run["leaves"]}
     required_flow_producer = _feedback._check_required_flow_map_producer(run, leaf, by_path)
-    dependencies: list[str] = list(leaf.get("depends_on", ()))
+    dependencies = benchmark.upstream_paths(run, leaf)
     if required_flow_producer is not None and required_flow_producer not in dependencies:
         raise _feedback.FlowMapBlockError(
             f"Autopilot leaf {leaf['path']} omits required FlowMap producer {required_flow_producer} from depends_on",
@@ -482,6 +473,6 @@ def format_upstream_evidence(
             raise ValueError(f"Projection mode 'blind_problem_brief' is incompatible with benchmark loop leaf {leaf['path']}")
         return [], references, {}, [], []
     _attach_transitive_workspace_grants(ctx, run, leaf, by_path, (references, workspace_artifacts))
-    diagnostic = _benchmark_diagnostics(ctx, run, leaf, benchmark_receipts)
+    diagnostic = _task_context._benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)
     lines, spilled = _fit_upstream_entries(ctx, run, leaf, entries, (diagnostic, composition))
     return lines, references, diagnostic, spilled, workspace_artifacts

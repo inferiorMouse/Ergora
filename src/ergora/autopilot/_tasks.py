@@ -435,37 +435,22 @@ def _with_factual_tail_digest(candidate_run: dict[str, Any], leaf: dict[str, Any
     return replace(task, factual_tail_sha256=_projections.factual_tail_sha256(candidate_run, leaf))
 
 
-def _fit_or_drop_retry_diagnostic(
-    candidate_run: dict[str, Any],
-    composition: dict[str, Any],
-    leaf: dict[str, Any],
-    context: tuple[list[str], dict[str, Any], Path | None],
-    sizing: tuple[_routing.LeafTask, int, Path | None],
-) -> tuple[dict[str, Any], _routing.LeafTask]:
-    task, limit, run_dir = sizing
-    retry_ctx = (candidate_run.get("node_states") or {}).get(leaf["path"], {}).get("retry_context") or {}
-    if not task.retry_diagnostic_sha256 or retry_ctx.get("failure_kind") == external_ops.EXTERNAL_WAIT_RESOLVED:
-        return candidate_run, task
-    try:
-        _routing._check_compiled_prompt_capacity(candidate_run, composition, leaf["path"], (task, limit), run_dir=run_dir)
-        return candidate_run, task
-    except workflow_definitions.PromptCapacityError:
-        compact = _compose_leaf_task(candidate_run, leaf, context, compact=True)
-    try:
-        _routing._check_compiled_prompt_capacity(candidate_run, composition, leaf["path"], (compact, limit), run_dir=run_dir)
-        return candidate_run, compact
-    except workflow_definitions.PromptCapacityError as error:
-        # Only a workspace retry retains an independent, attempt-specific context line.
-        origin = candidate_run["node_states"][leaf["path"]].get("retry_origin") or {}
-        if not ws_identity.workspace_authorized(candidate_run["config"], leaf) or origin.get("last_run_id") != retry_ctx["previous_run_id"]:
-            raise workflow_definitions.PromptCapacityError(
-                f"Autopilot leaf {leaf['path']} cannot fit its complete prompt with a compact retry diagnostic: {error}"
-            ) from error
-        upstream, diagnostic, round_evidence_dir = context
-        trimmed = _without_retry_diagnostic(candidate_run, leaf["path"])
-        return trimmed, build_leaf_task(
-            trimmed, leaf, upstream=upstream, diagnostic=diagnostic, round_evidence_dir=round_evidence_dir,
-        )
+def _fit_retry_diagnostic(run, composition, leaf, context, sizing):
+    """Use identical attempt-bound bytes when sizing evidence and staging the final task."""
+    task, limit = sizing
+    path = leaf["path"]
+    retry = (run.get("node_states") or {}).get(path, {}).get("retry_context") or {}
+    if (not task.retry_diagnostic_sha256 or retry.get("failure_kind") == external_ops.EXTERNAL_WAIT_RESOLVED
+            or _routing._compiled_prompt_bytes(composition, path, task) <= limit):
+        return run, task
+    compact = _compose_leaf_task(run, leaf, context, compact=True)
+    # Only a workspace retry has another independently bound attempt identity.
+    origin = run["node_states"][path].get("retry_origin") or {}
+    if (ws_identity.workspace_authorized(run["config"], leaf) and origin.get("last_run_id") == retry["previous_run_id"]
+            and _routing._compiled_prompt_bytes(composition, path, compact) > limit):
+        trimmed = _without_retry_diagnostic(run, path)
+        return trimmed, _compose_leaf_task(trimmed, leaf, context, compact=False)
+    return run, compact
 
 
 def _fit_leaf_task(
@@ -511,14 +496,14 @@ def _fit_leaf_task(
                 diagnostic=diagnostic,
                 round_evidence_dir=round_evidence_dir,
             )
-    candidate_run, task = _fit_or_drop_retry_diagnostic(
-        candidate_run, composition, leaf, context, (task, limit, run_dir),
+    eff_limit = _routing._effective_compiled_limit(run, path, run_dir=run_dir)
+    candidate_run, task = _fit_retry_diagnostic(
+        candidate_run, composition, leaf, context, (task, eff_limit),
     )
     try:
         _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
     except workflow_definitions.PromptCapacityError as error:
         actual_bytes = _routing._compiled_prompt_bytes(composition, path, task)
-        eff_limit = _routing._effective_compiled_limit(run, path, run_dir=run_dir)
         sources = ", ".join(f"{dep} (Run {run['node_states'][dep]['last_run_id']})" for dep in leaf["depends_on"])
         detail = f" including upstream evidence from {sources}" if sources else ""
         if _views.is_round_planner(run, leaf):

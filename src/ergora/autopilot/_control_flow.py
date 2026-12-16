@@ -61,6 +61,14 @@ def route_schema(run, leaf):
     return schema
 
 
+def revision_target(run, report):
+    return report.get("revise_target", run.get("admission", {}).get("revise_from"))
+
+
+def revision_fields(report):
+    return {key: report[key] for key in ("revise_target", "revise_route") if key in report}
+
+
 def revision_choice(policy, route):
     if route is None:
         target = policy["default"]
@@ -80,14 +88,15 @@ def stop_marker(response, dispositions):
     if len(raw) > 32768:
         raise ValueError("Diagnostic marker exceeds 32768 bytes")
     marker = decode_record(raw)
-    keys = marker.keys() & {"stop_disposition", "disposition"}
-    if not keys:
+    if "disposition" in marker or "evidence" in marker:
+        raise ValueError("Use stop_disposition and evidence_refs for diagnostic stops")
+    if "stop_disposition" not in marker:
         return None
-    if len(keys) != 1 or (value := marker[keys.pop()]) not in dispositions:
+    value = marker["stop_disposition"]
+    if value not in dispositions:
         raise ValueError("Invalid diagnostic stop disposition")
-    refs = marker.keys() & {"evidence_refs", "evidence"}
-    evidence = marker[refs.pop()] if len(refs) == 1 else None
+    evidence = marker.get("evidence_refs")
     if (not isinstance(evidence, list) or not 1 <= len(evidence) <= 16
             or any(not isinstance(ref, str) or not ref.strip() or len(ref.encode()) > 512 for ref in evidence)):
         raise ValueError("Diagnostic stop requires bounded non-empty evidence references")
-    return {"disposition": value, "evidence": evidence}
+    return {"stop_disposition": value, "evidence_refs": evidence}

@@ -6,6 +6,16 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Troubleshooting controls
 
+Replaying an older multi-leaf graph preserves its admitted classification. Benchmark planners and reviewers receive the original Job measurement through indirect dependencies. Reviewers also receive the planner’s selection. A local driver produced scores of 119 and 201 with a substitute model command. The reviewer tasks included both original result digests and rejected a stale or altered Job receipt.
+
+A diagnostic producer now checks its verified response before cancelling unsent siblings. An explicit null revision route retained the original attempt through manual acceptance after reopening. Staging stopped below the wall floor without booking the leaf and dispatched it once after extension. The factual reviewer verified its compact retry at the exact byte limit. Eight spare bytes prevented a second booking.
+
+Closed SQLite reads leave sidecars unchanged. Active recovery can finish interrupted publication of block tables and workspace receipts. Read-only capture inspection rejects incomplete publication. The CLI and HTTP routes apply the same preset role restrictions.
+
+The nine selected source suites passed 449 tests with 111 skips. The focused Autopilot run passed two tests, including the unchanged profile digest, and skipped four. A local guard blocked Git and used the pre-edit preset tree for synchronization. Both code maps, preset pins, public hygiene, Ruff and Pyright passed. Extended complexity checks found no violations in changed functions. External confidentiality rules were unavailable. The integration owner still needs Git-dependent checks.
+
+Additional artifact, migration and workspace view checks passed 82 tests with one skip. The related package, backup, query and routing suites passed 81 with 41 skips and one failure. Renaming an open empty directory on NFS produced a stale file handle during inventory. The same test failed with the original storage implementation.
+
 The troubleshooting preset can stop on an evidence-backed diagnosis without launching the writer or granting acceptance. Its reviewer requires 600 seconds of remaining wall time when the total grant exceeds that floor. Conditional revisions use the original Agent result and preserve unaffected attempts. The startup event and TUI report the effective concurrency limit. Project role inspection and binding accept a bundled preset filter.
 
 The initial source checks exposed an import cycle, a missing configuration fallback during manifest replay and an ambiguous scheduler return path. The corrected dependency and type checks passed. A local provider substitute exercised native receipt storage, digest checks and recovery. Four mandatory attachments reconstructed the 261,120-byte JSON input. The audit rejected incomplete coverage.

@@ -53,8 +53,14 @@ def blind_paths(run: dict) -> frozenset[str]:
 
 
 def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
+    leaves = run.get("leaves", ())
+    admission = run.get("admission") or {}
+    kind = admission_coverage(run).get("kind", admission.get("runtime_kind"))
+    # Older admissions inferred only three-leaf trials. Never grant new ledger access on replay.
+    if admission and "trial_roles" not in admission and kind != "optimization-loop" and (kind or len(leaves) != 3):
+        return None
     return graph_contracts.resolve_trial_roles(
-        run.get("leaves", ()), declared=(run.get("admission") or {}).get("trial_roles"), blind_paths=blind_paths(run),
+        leaves, declared=admission.get("trial_roles"), blind_paths=blind_paths(run),
     )
 
 

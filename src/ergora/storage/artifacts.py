@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -12,13 +13,19 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, NotRequired, Protocol, TypedDict, Unpack
-from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
 from ergora._paths import DATA_ROOT
 from ergora.identity import canonical_sha256
-from ergora.storage.assets import fixed_directory, fixed_file, relative_path, rename_exclusive
+from ergora.storage.assets import (
+    fixed_directory,
+    fixed_file,
+    make_publish_temp_name,
+    publish_exclusive_at,
+    publish_exclusive_file,
+    relative_path,
+)
 
 DEFAULT_ARTIFACT_BLOCK_BYTES = 1_048_576
 MAX_ARTIFACT_BLOCK_BYTES = 16 * 1024 * 1024
@@ -218,7 +225,7 @@ def _verify_one(handle: dict, root: Path, tables: Path, *, full: bool, on_block:
                 raise ValueError("Artifact content or block hashes changed")
 
 
-def _record(handle: dict, root: Path, stream: BinaryIO) -> None:
+def _record(handle: dict, root: Path, stream: SpooledTemporaryFile[bytes]) -> None:
     table = hashlib.sha256()
 
     def record_hash(digest: bytes) -> None:
@@ -235,28 +242,29 @@ def _record(handle: dict, root: Path, stream: BinaryIO) -> None:
 def _publish_table(handle: dict, root: Path, directory: Path) -> None:
     if sys.platform == "win32" and not directory.anchor:
         directory = directory.absolute()
-    with fixed_directory(directory, "Artifact block table", create=True) as dir_fd:
+    # The destination digest is known only after scanning the source.
+    with SpooledTemporaryFile(max_size=65536, buffering=65536) as table, fixed_directory(directory, "Artifact block table", create=True) as dir_fd:
+        _record(handle, root, table)
+        table.seek(0)
+        name = _table_name(handle)
         parent = directory if dir_fd is None else Path(".")
-        temporary = parent / f".pending-{uuid4().hex}"
+        temporary = parent / make_publish_temp_name(name)
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600, dir_fd=dir_fd)
         try:
             try:
                 with open(fd, "wb", buffering=65536, closefd=False) as stream:
-                    _record(handle, root, stream)
+                    shutil.copyfileobj(table, stream, length=65536)
                     stream.flush()
                     os.fsync(fd)
             finally:
                 os.close(fd)
             # Preserve the first layout and authenticate the final named table on both paths.
             with suppress(FileExistsError):
-                rename_exclusive(temporary, parent / _table_name(handle), dir_fd=dir_fd)
+                if dir_fd is None:
+                    publish_exclusive_file(temporary, parent / name)
+                else:
+                    publish_exclusive_at(dir_fd, temporary.name, name)
             _table_hashes(handle, directory)
-            if dir_fd is not None:
-                sync_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
-                try:
-                    os.fsync(sync_fd)
-                finally:
-                    os.close(sync_fd)
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=dir_fd)

@@ -23,6 +23,7 @@ from ergora.autopilot import (
 from ergora.autopilot._handoff_files import HANDOFF_KINDS as HANDOFF_KINDS
 from ergora.autopilot._handoff_files import MAX_METRICS_BYTES as MAX_METRICS_BYTES
 from ergora.autopilot._types import AutopilotNotFoundError
+from ergora.storage import assets
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -235,6 +236,7 @@ def _recorded_provenance_matches(recorded: dict[str, Any], acceptance: _handoff_
     return canonical_json_bytes(value) == canonical_json_bytes(list(acceptance.verified_review_provenance))
 
 
+@assets.without_publication_recovery()
 def inspect_handoff(state: State, run_id: str, handoff_id: str) -> dict[str, Any]:
     """Load and verify a stored Autopilot execution handoff bundle against its live run."""
     safe_hid = _handoff_files._validate_handoff_id(handoff_id)
@@ -258,6 +260,7 @@ def inspect_handoff(state: State, run_id: str, handoff_id: str) -> dict[str, Any
     return record
 
 
+@assets.without_publication_recovery()
 def list_handoffs(state: State, run_id: str) -> list[dict[str, Any]]:
     """List and integrity-verify all stored handoff bundles for one Autopilot run."""
     run_dir, run, owner_history = _store.load_handoff_source(state, run_id)

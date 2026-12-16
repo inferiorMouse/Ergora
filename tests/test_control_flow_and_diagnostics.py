@@ -14,16 +14,22 @@ from ergora.autopilot import (
     _control_flow,
     _owner_receipts,
     _provenance,
+    _routing,
     _scheduler,
     _settlement,
+    _staging,
+    _tasks,
+    _tickets,
+    _upstream,
     engine,
     profiles,
 )
 from ergora.configuration import catalog, role_contracts
 from ergora.definitions import graph_contracts, workflows
+from ergora.graph import kernel
 from ergora.interfaces import cli, tui
 from ergora.runtime import processes
-from ergora.storage.state import now
+from ergora.storage.state import State, now
 
 ROUTES = {"source": "root/check", "default": "root/prepare", "routes": {"local": "root/edit"}}
 STOP = {"producer": "root/prepare", "dispositions": ["diagnosis_only", "infra_blocked"]}
@@ -55,14 +61,14 @@ def _config(project, **fields):
     return {"project": "demo", "workflow": "control-test", "goal": "Check execution", "mode": "text-only"}
 
 
-def _provider(monkeypatch, *, response="ready", route=None):
+def _provider(monkeypatch, *, response="ready", route: object = ...):
     calls = []
 
     def respond(argv, _cwd, output, _timeout, stdin, *_args, **_kwargs):
         path = next(name for name in ("prepare", "edit", "check") if f"Target Leaf: root/{name}" in stdin)
         calls.append(path)
         result = {"summary": path, "decision": "approve", "artifacts": {"response": response}}
-        if path == "check" and route is not None:
+        if path == "check" and route is not ...:
             result["artifacts"]["revise_route"] = route
             if calls.count(path) == 1:
                 result["decision"] = "request-changes"
@@ -183,9 +189,9 @@ def test_stop_without_acceptance_and_recovery(project, monkeypatch, disposition)
                 engine.advance_run(state, run["run_id"])
     done = engine.advance_run(state, run["run_id"])
     assert done["status"] == "stopped" and done["stop_reason"] == f"diagnostic_stop:{disposition}"
-    assert done["diagnostic_stop"] == {"producer": STOP["producer"], "disposition": disposition,
+    assert done["diagnostic_stop"] == {"producer": STOP["producer"], "stop_disposition": disposition,
                                        "result_sha256": done["node_states"][STOP["producer"]]["output_sha256"],
-                                       "evidence": ["receipt line 10"]}
+                                       "evidence_refs": ["receipt line 10"]}
     assert done["acceptance_report"] is None and done["pending_decision"] is None
     for path in ("root/edit", "root/check"):
         assert done["node_states"][path]["attempts"] == 0 and done["node_states"][path]["status"] == "pending"
@@ -194,7 +200,7 @@ def test_stop_without_acceptance_and_recovery(project, monkeypatch, disposition)
 
 
 def test_missing_diagnostic_evidence_blocks_release(project, monkeypatch):
-    calls = _provider(monkeypatch, response='{"disposition":"diagnosis_only"}')
+    calls = _provider(monkeypatch, response='{"stop_disposition":"diagnosis_only"}')
     run = engine.start_run(project[0], raw_config=_config(project, stop_on=STOP))
     assert run["status"] == "failed" and "evidence" in run["stop_reason"]
     assert "diagnostic_stop" not in run and calls == ["prepare"]
@@ -266,13 +272,21 @@ def test_preset_role_filter_without_formal_template(project, capsys):
     assert cli.main([*prefix, "role-bindings", *selector]) == 0
     roles = {"inspector", "implementer", "reviewer"}
     assert {row["role"] for row in json.loads(capsys.readouterr().out)["roles"]} == roles
+    before = state.project("demo")
     command = [*prefix, "bind-roles", *selector, "--revision", "1", "--tool-model", "codex=gpt-5.4"]
     assert cli.main([*command, "--dry-run"]) == 0
     preview = json.loads(capsys.readouterr().out)
     assert preview["resolved_bindings"].keys() == roles
     assert state.project("demo")["revision"] == 1
     assert cli.main([*command, "--preview-sha256", "0" * 64]) != 0
+    assert state.project("demo") == before
     assert cli.main([*command, "--preview-sha256", preview["preview_sha256"]]) == 0
+    after = state.project("demo")
+    assert after["revision"] == before["revision"] + 1
+    assert after["bindings"] == {**before["bindings"], **preview["resolved_bindings"]}
+    assert before["bindings"] != after["bindings"]
+    assert cli.main([*prefix, "bind-roles", *selector, "--revision", "2", "--set", "experiment-planner=codex"]) != 0
+    assert state.project("demo") == after
     assert cli.main([*command, "--dry-run"]) != 0
     assert "troubleshoot-loop" not in role_contracts.TEMPLATES
 
@@ -322,3 +336,197 @@ def test_invalid_stop_marker(marker):
     with pytest.raises(ValueError):
         _control_flow.stop_marker(marker, STOP["dispositions"])
     assert _control_flow.stop_marker("Proceed with the repro", STOP["dispositions"]) is None
+
+
+def test_null_revision_route_retains_original_owner_attempt(project, monkeypatch):
+    state, _, _ = project
+    calls = _provider(monkeypatch, route=None)
+    routes = {**ROUTES, "default": "root/edit", "routes": {"all": "root/prepare"}}
+    run = engine.start_run(state, raw_config=_config(project, revise_routes=routes),
+                           options=engine.StartOptions(owner_receipts=True))
+    assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+    assert calls == ["prepare", "edit", "check", "edit", "check"]
+    first = run["round_history"][0]
+    assert first["revise_route"] is None and first["revise_target"] == "root/edit"
+    reopened = State(state.root)
+    decision = engine.inspect_run(reopened, run["run_id"])["pending_decision"]
+    done = engine.decide_run(reopened, run["run_id"], "approve",
+                             engine.DecisionOptions(expected_decision_id=decision["decision_id"]))
+    assert done["status"] == "completed"
+    for path, node in done["node_states"].items():
+        prior = first["node_states"][path]
+        for key in ("last_run_id", "last_input_digest"):
+            assert (node[key] == prior[key]) == (path == "root/prepare")
+    directory = state.root / "autopilot" / "runs" / run["run_id"]
+    assert _owner_receipts.confirm_acceptance(directory, done)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_parallel_diagnostic_checks_marker_before_unsent_sibling(project, monkeypatch, stop):
+    state, agent, _ = project
+    document = _workflow(agent, stop_on={**STOP, "producer": "root/edit"})
+    document["nodes"][1]["depends_on"] = []
+    document["nodes"][2]["depends_on"] = ["prepare", "edit"]
+    document["limits"]["concurrency"] = 2
+    imported(project, document)
+    response = '{"stop_disposition":"diagnosis_only","evidence_refs":["line 1"]}' if stop else "continue"
+    calls = _provider(monkeypatch, response=response)
+    submit = kernel.ThreadPoolExecutor.submit
+
+    def complete_first(pool, *args, **kwargs):
+        future = submit(pool, *args, **kwargs)
+        future.result(timeout=30)
+        return future
+
+    monkeypatch.setattr(kernel.ThreadPoolExecutor, "submit", complete_first)
+    config = {"project": "demo", "workflow": "control-test", "goal": "Check execution", "mode": "text-only",
+              "budget": {"max_concurrency": 2}}
+    done = engine.start_run(state, raw_config=config)
+    assert done["admission"]["effective_max_concurrency"] == 2
+    if stop:
+        assert done["status"] == "stopped" and done["stop_reason"] == "diagnostic_stop:diagnosis_only"
+        assert calls == ["edit"]
+    else:
+        assert done["status"] == "awaiting_acceptance", done["stop_reason"]
+        assert calls == ["edit", "prepare", "check"]
+        assert done["node_states"]["root/prepare"]["status"] == "completed"
+
+
+def test_post_staging_headroom_cleans_before_booking_and_resumes(project, monkeypatch):
+    state, _, _ = project
+    epoch = 1_700_000_000.0
+    calls, booked, staged = [], [], []
+    stage = workflows.stage_manifest_input
+    book = _tickets._book_prepared_tickets
+
+    def clock():
+        return epoch
+
+    def after_stage(*args, **kwargs):
+        nonlocal epoch
+        result = stage(*args, **kwargs)
+        if args[1] == "root/edit" and not staged:
+            staged.append(args[3])
+            epoch += 75
+        return result
+
+    def booking(*args):
+        booked.extend(item[0]["path"] for item in args[2])
+        return book(*args)
+
+    def runner(ticket):
+        calls.append(ticket["leaf"]["path"])
+        return {"status": "succeeded", "summary": "Checked", "verdict": "approve"}
+
+    monkeypatch.setattr(workflows, "stage_manifest_input", after_stage)
+    monkeypatch.setattr(_tickets, "_book_prepared_tickets", booking)
+    config = {**_config(project), "budget": {"wall_seconds": 100, "min_leaf_start_seconds": 30}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(clock=clock, leaf_runner=runner))
+    pending = run["pending_decision"]
+    assert pending["reason"] == "insufficient_leaf_headroom" and 0 < pending["remaining_wall_seconds"] < 30
+    assert booked == calls == ["root/prepare"] and not staged[0].exists()
+    node = run["node_states"]["root/edit"]
+    assert node["status"] == "pending" and node["attempts"] == 0 and node["last_run_id"] is None
+    prior = run["node_states"]["root/prepare"]["last_run_id"]
+    done = engine.decide_run(state, run["run_id"], "extend", options=engine.DecisionOptions(
+        expected_decision_id=pending["decision_id"], wall_seconds=120, clock=clock, leaf_runner=runner))
+    assert done["status"] == "awaiting_acceptance", done["stop_reason"]
+    assert booked == calls == ["root/prepare", "root/edit", "root/check"]
+    assert done["node_states"]["root/prepare"]["last_run_id"] == prior
+
+
+def test_factual_retry_with_dependency_fits_exact_compact_boundary(project, monkeypatch):
+    state, _, _ = project
+    _provider(monkeypatch)
+    config = {**_config(project), "inputs": {"extra": {"leaf_projections": {"root/check": "reviewer_factual_manifest"}}}}
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+    ctx = engine._prepare_advance_context(state, run["run_id"])
+    manifest = workflows.inspect_manifest(ctx.run_dir / "manifest", material=True, include_inventory=True)
+    composition = manifest["composition"]
+    leaf = next(item for item in run["leaves"] if item["path"] == "root/check")
+    path = leaf["path"]
+    upstream, refs, _, _, _ = _upstream.format_upstream_evidence(ctx, run, leaf)
+    assert [ref["instance"] for ref in refs] == ["root/edit"]
+    context = (upstream, {}, None)
+
+    def size(task):
+        return _routing._compiled_prompt_bytes(composition, path, task)
+
+    original = size(_tasks.build_leaf_task(run, leaf, upstream=upstream))
+    node = run["node_states"][path]
+    node["retry_context"] = {"round": 1, "previous_run_id": node["last_run_id"], "reason": "timeout " * 24}
+    compact = _tasks._compose_leaf_task(run, leaf, context, compact=True)
+    full = _tasks.build_leaf_task(run, leaf, upstream=upstream)
+    limit = size(compact)
+    assert original < limit < size(full)
+    run["config"]["budget"]["max_prompt_bytes"] = limit
+    bindings = _tickets.bind_tickets(run, ctx.run_dir, [leaf], manifest)
+    tasks = _staging._compile_leaf_tasks(ctx, run, [leaf], (composition, bindings))
+    (_, task, _, attempt, _), = tasks
+    assert task.content == compact.content and size(task) == limit
+    assert task.retry_diagnostic_sha256 and task.factual_tail_sha256
+    staged = _staging._stage_prepared_inputs(ctx, run, tasks, manifest, None)
+    assert staged is not None
+    _, directory, _, prepared, _, _, _, _ = staged[0][0]
+    assert (directory / "task.txt").read_bytes() == task.content
+    entry = {"agent_run_id": attempt, "input_digest": prepared["digest"], "input_dir": directory, "used_custom_runner": False}
+    _tickets._mark_reserved_leaf(run, leaf, entry, prepared["request"]["task_sha256"], factual_tail_sha=task.factual_tail_sha256)
+    _tickets._record_retry_diagnostic_digest(run, attempt, task.retry_diagnostic_sha256)
+    opening = _tasks.OpeningAttempt(1, attempt, task.shared_size)
+    _tasks.verify_leaf_task_prefix(task.content, run, leaf, opening, upstream)
+    with pytest.raises(ValueError, match="retry diagnostic differs"):
+        _tasks.verify_leaf_task_prefix(task.content.replace(b"attempt=", b"attempt?"), run, leaf, opening, upstream)
+
+
+def test_compiled_overflow_spills_verified_response(project):
+    state, _, _ = project
+    config = {**_config(project), "mode": "task-mcp"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    ctx = engine._prepare_advance_context(state, run["run_id"])
+    composition = workflows.inspect_manifest(ctx.run_dir / "manifest", material=True)["composition"]
+    by_path = {item["path"]: item for item in run["leaves"]}
+    producer, leaf = by_path["root/edit"], by_path["root/check"]
+    ref = {"instance": producer["path"], "run_id": "a" * 32, "input_digest": "b" * 64, "result_sha256": "c" * 64}
+
+    def entry_for(text):
+        doc = {"summary": "verified", "artifacts": {"response": text}}
+        receipt = _agent_receipts.VerifiedLeafReceipt({}, doc, {}, b"", 1)
+        lines = _upstream.render_original_upstream(ref, doc, producer["role"])
+        return _upstream._UpstreamEntry(producer, ref["run_id"], lines, ref, receipt, text, len(text))
+
+    def inline(entry):
+        return _tasks.build_leaf_task(run, leaf, upstream=["", _tasks.UPSTREAM_HEADING, *entry.inline_lines])
+
+    limit = _routing._COMPOSITION_PROMPT_CEILING
+    entry = entry_for("x" * (limit - len(inline(entry_for("x")).content)))
+    task = inline(entry)
+    assert len(task.content) <= limit < _routing._compiled_prompt_bytes(composition, leaf["path"], task)
+    lines, records = _upstream._fit_upstream_entries(ctx, run, leaf, [entry], ({}, composition))
+    record, = records
+    assert record["uri"] in "\n".join(lines)
+    assert (ctx.run_dir / "artifacts" / record["uri"]).read_text() == entry.response_text
+    assert _routing._compiled_prompt_bytes(composition, leaf["path"], _tasks.build_leaf_task(run, leaf, upstream=lines)) <= limit
+
+
+def test_preset_http_filters_inspection_preview_and_apply(project):
+    from fastapi.testclient import TestClient
+
+    from ergora.interfaces.web import create_app
+
+    state, _, _ = project
+    client = TestClient(create_app(state.root), base_url="http://127.0.0.1")
+    url = "/api/projects/demo/role-bindings"
+    selector = {"preset": "troubleshoot-loop"}
+    roles = {"inspector", "implementer", "reviewer"}
+    assert {row["role"] for row in client.get(url, params=selector).json()["roles"]} == roles
+    headers = {"x-ergora-request": "1"}
+    request = {**selector, "revision": 1, "tool_models": {"codex": "gpt-5.4"}}
+    preview = client.post(url + "/preview", headers=headers, json=request).json()
+    assert preview["resolved_bindings"].keys() == roles
+    assert client.get(url, params={**selector, "template": "large-change"}).is_client_error
+    body = {**selector, "revision": 1, "bindings": preview["resolved_bindings"], "preview_sha256": preview["preview_sha256"]}
+    assert client.put(url, headers=headers, json={**body, "preset": "engineering-review"}).is_client_error
+    assert state.project("demo")["revision"] == 1
+    assert client.put(url, headers=headers, json=body).status_code == 200
+    assert state.project("demo")["revision"] == 2

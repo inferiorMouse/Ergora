@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -167,11 +168,23 @@ def _apply_tool_overrides(
     return updated
 
 
-def role_matrix(state: State, project_id: str, *, template: str | None = None) -> dict[str, Any]:
+def _selected_roles(template: str | None, allowed_roles: Collection[str] | None) -> tuple[str, ...]:
+    roles = template_roles(template)
+    if allowed_roles is None:
+        return roles
+    if template is not None:
+        raise ValueError("Select a template or preset exclusively")
+    if not allowed_roles or set(allowed_roles) - set(roles):
+        raise ValueError("Preset lacks a complete set of configurable Agent roles")
+    return tuple(role for role in roles if role in allowed_roles)
+
+
+def role_matrix(state: State, project_id: str, *, template: str | None = None,
+                allowed_roles: Collection[str] | None = None) -> dict[str, Any]:
     """Return the project's current per-role backend/model matrix for CLI, TUI, and Web Console."""
     project = state.project(project_id)
     config = projects.effective_configuration(project)
-    selected_roles = template_roles(template)
+    selected_roles = _selected_roles(template, allowed_roles)
     membership = _template_role_index()
     rows = []
     for role in selected_roles:
@@ -237,6 +250,7 @@ class RoleSwitchRequest:
     bindings: dict[str, dict[str, Any]] | None = None
     tool_models: dict[str, str] | None = None
     tool_efforts: dict[str, str] | None = None
+    allowed_roles: Collection[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -265,6 +279,8 @@ def _validate_explicit_role_bindings(
         if role not in components.ROLE_CAPABILITIES:
             raise ValueError(f"Unknown agent role: {role}")
         if allowed_roles is not None and role not in allowed_roles:
+            if template is None:
+                raise ValueError(f"Role {role!r} is outside preset")
             raise ValueError(f"Role {role!r} does not belong to template {template!r}")
         if not isinstance(raw_binding, dict):
             raise ValueError(f"Role binding for {role} must be a JSON object")
@@ -275,20 +291,20 @@ def _validate_explicit_role_bindings(
 
 
 def _resolve_requested_roles(project: dict[str, Any], request: RoleSwitchRequest) -> dict[str, dict[str, Any]]:
-    allowed_roles = set(template_roles(request.template)) if request.template is not None else None
+    selected = _selected_roles(request.template, request.allowed_roles)
     resolved: dict[str, dict[str, Any]] = {}
     if request.bindings is not None:
         resolved.update(
             _validate_explicit_role_bindings(
                 request.bindings,
-                allowed_roles=allowed_roles,
+                allowed_roles=set(selected),
                 template=request.template,
                 tool_models=request.tool_models,
                 tool_efforts=request.tool_efforts,
             )
         )
     if not resolved and (request.tool_models or request.tool_efforts):
-        for role in template_roles(request.template):
+        for role in selected:
             current = components.resolve_binding(project, role)["binding"]
             updated = _apply_tool_overrides(
                 current, tool_models=request.tool_models, tool_efforts=request.tool_efforts

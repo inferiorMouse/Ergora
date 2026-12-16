@@ -361,12 +361,13 @@ def _normalize_budget(raw: Any, *, budget_kind: str | None) -> dict[str, Any]:
         if ttl_raw is None
         else _require_int_range(ttl_raw, "budget.checkpoint_ttl_seconds", 1, 604_800)
     )
+    minimum = _require_int_range(raw.get("min_leaf_start_seconds", 0), "budget.min_leaf_start_seconds", 0, 3600)
     return {
         "defaulted_fields": sorted(_WORKFLOW_BUDGET_FIELDS.difference(raw)),
         "wall_seconds": wall,
         "inactivity_timeout_seconds": inactivity,
         "leaf_timeout_seconds": leaf,
-        "min_leaf_start_seconds": _require_int_range(raw.get("min_leaf_start_seconds", 0), "budget.min_leaf_start_seconds", 0, 3600),
+        **({"min_leaf_start_seconds": minimum} if minimum else {}),
         "max_concurrency": max_concurrency,
         "max_rounds": rounds,
         "max_prompt_bytes": max_prompt,

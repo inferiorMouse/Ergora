@@ -1250,7 +1250,7 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
 
 
 @pytest.mark.parametrize("before_writer", [True, False])
-def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_writer, monkeypatch):
+def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_writer):
     from ergora.autopilot import _admission, _rounds, _scheduler, _views
     from ergora.definitions import graph_contracts
 
@@ -1275,6 +1275,15 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     leaves = _scheduler.extract_leaves(composition)
     assert graph_contracts.resolve_trial_roles(list(reversed(leaves))) == tuple(roles.values())
     assert graph_contracts.compiled_semantic_summary(composition)["trial_slots"] == roles
+    historical = {key: value for key, value in composition.items() if key != "trial_roles"}
+    replay = engine._admission_stub_run({}, leaves, admission={"coverage": {"kind": "custom-unclassified"}})
+    _admission.verify_manifest_roles(historical, replay, leaves)
+    assert _rounds.trial_slots(replay) is None
+    assert not _views.is_round_planner(replay, leaves[0])
+    inferred = engine._admission_stub_run({}, leaves, admission={})
+    engine._admit_topology(inferred, historical, {})
+    assert inferred["admission"]["trial_roles"] == roles
+    _admission.verify_manifest_roles(historical, inferred, leaves)
     run = engine._admission_stub_run({}, leaves, admission={})
     slots, kind = engine._admit_topology(run, composition, {})
     assert slots == _rounds.trial_slots(run) and kind == "optimization-loop"
@@ -1301,7 +1310,23 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
         views = _views.WorkspaceViews(directory, {}, prior)
         stale = {"instance": "root/edit", "run_id": "b" * 16, "uri": "wrong", "round": 1}
         assert _views._resolve_leaf_repo_view(views, run, target, [stale], verify=True) is None
-        monkeypatch.setattr(_views, "verify_workspace_repo_ref", lambda *args, **kw: args[2])
-        views.receipts["valid"] = capture["workspace_receipt"]
+        from ergora.agents import repo_views
+        from ergora.storage.assets import canonical_sha256, write_immutable_record
+
+        commit = "a" * 40
+        root = directory / "artifacts/workspace-repo" / commit
+        root.parent.mkdir(parents=True, mode=0o700)
+        repo = directory / "repository"
+        repo.mkdir()
+        view = repo_views._publish_repo_descriptor(repo, root, lambda _: {
+            "repository": str(repo), "root": str(root), "commit": commit, "paths": None, "files": {},
+        })
+        write_immutable_record(root.with_suffix(".json"), view)
+        views.receipts["valid"] = {"round_end_head": commit, "workspace_repo_view": {
+            "commit": commit, "sha256": canonical_sha256(view),
+        }}
         fresh = {**stale, **capture["workspace_artifact"], "uri": "valid"}
-        assert _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True) == "new"
+        with pytest.raises(ValueError, match="differs from recorded direct producer head"):
+            _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True)
+        capture["workspace_receipt"] = views.receipts["valid"]
+        assert _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True) == view

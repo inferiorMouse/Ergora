@@ -83,7 +83,7 @@ def _retained_rejections(start: str | None, leaves: Sequence[dict], verdicts: li
 def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]], report: dict) -> bool:
     """Return True if the revision scope includes a producer leaf or multi-stage dependency."""
     by_path = {leaf["path"]: leaf for leaf in leaves}
-    start = report.get("revise_target", run.get("admission", {}).get("revise_from"))
+    start = _control_flow.revision_target(run, report)
     target_paths = RoundPlan(leaves).affected(start) if start else set(by_path)
     return any(
         by_path[path]["role"] != "reviewer"
@@ -282,7 +282,7 @@ def build_acceptance_report(
             row.pop("review_observation", None)
     report.update(incumbent_fields(run))
     report.update(verified_revision(ctx, run))
-    start = report.get("revise_target", run.get("admission", {}).get("revise_from"))
+    start = _control_flow.revision_target(run, report)
     if retained := _retained_rejections(start, leaves, review_verdicts):
         report["retained_rejections"] = retained
     if (acc_report := _verify_acceptance_command_report(ctx, run, leaves, preverified_captures=preverified_captures)) is not None:

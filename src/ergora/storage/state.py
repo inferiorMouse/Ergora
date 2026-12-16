@@ -12,10 +12,11 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, TypeVar
+
+_T = TypeVar("_T")
 
 _CONNECTION_LOCK = threading.Lock()
 _ACTIVE_CONNECTIONS: dict[Path, int] = {}
@@ -436,17 +437,14 @@ def resolve_home(root: Path | None = None) -> Path:
     return Path(location).expanduser().resolve()
 
 
-_INSPECTING = ContextVar("inspecting", default=False)
-
-
 @contextmanager
 def inspection_reads():
-    """Avoid creating SQLite sidecars on closed run databases, including nested readers."""
-    token = _INSPECTING.set(True)
-    try:
-        yield
-    finally:
-        _INSPECTING.reset(token)
+    """Read-only connections now select the inspection mode automatically."""
+    yield
+
+
+class InspectionChangedError(ValueError):
+    """A writer invalidated an immutable SQLite read."""
 
 
 def _quiet_database(database: Path):
@@ -544,20 +542,26 @@ class State:
         return db
 
     @contextmanager
-    def connect(self, *, timeout=None):
+    def connect(self, *, timeout=None, allow_quiet: bool = True):
         database = self.root / "ergora.sqlite3"
         base_timeout = 15.0 if timeout is None else float(timeout)
         deadline = time.monotonic() + max(0.0, base_timeout)
         with ExitStack() as stack:
-            quiet = _quiet_database(database) if self._read_only and _INSPECTING.get() else None
+            quiet = None
+
+            def open_checked():
+                nonlocal quiet
+                # tracked_connection must check the original schema and file types before selecting WAL mode.
+                quiet = _quiet_database(database) if self._read_only and allow_quiet else None
+                if quiet is not None:
+                    return self._open_quiet()
+                return self._open() if timeout is None and attempt == 0 else self._open(timeout=remaining)
+
             attempt = 0
             while True:
                 remaining = 0.0 if base_timeout <= 0 else max(0.0, deadline - time.monotonic())
-                opener = self._open if timeout is None and attempt == 0 else lambda r=remaining: self._open(timeout=r)
-                if quiet is not None:
-                    opener = self._open_quiet
                 try:
-                    db = stack.enter_context(tracked_connection(database, opener, precheck_current=True))
+                    db = stack.enter_context(tracked_connection(database, open_checked, precheck_current=True))
                     status, version, _ = inspect_schema(db)
                     break
                 except sqlite3.OperationalError as error:
@@ -577,7 +581,7 @@ class State:
             with db:
                 yield db
             if quiet is not None and quiet != _quiet_database(database):
-                raise ValueError("Database changed during read-only inspection")
+                raise InspectionChangedError("Database changed during read-only inspection")
 
     def _open_quiet(self):
         # SQLite mode=ro alone publishes empty WAL/SHM files even with no writer.
@@ -585,6 +589,14 @@ class State:
         db = open_database(uri, uri=True, timeout=0)
         db.row_factory = sqlite3.Row
         return db
+
+    def read_query(self, reader: Callable[[sqlite3.Connection], _T], *, timeout=None) -> _T:
+        try:
+            with self.connect(timeout=timeout) as db:
+                return reader(db)
+        except InspectionChangedError:
+            with self.connect(timeout=timeout, allow_quiet=False) as db:
+                return reader(db)
 
     @contextmanager
     def transaction(self, *, timeout=None):

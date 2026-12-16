@@ -441,16 +441,14 @@ def _register_project_parser(commands) -> None:
     routing_cli.add_filter(role_matrix)
     bind_roles = operations.add_parser("bind-roles", help="Preview or atomically switch multiple agent role backends and models")
     bind_roles.add_argument("id")
-    routing_cli.add_filter(bind_roles)
+    routing_cli.add_binding_options(bind_roles)
     bind_roles.add_argument("--set", dest="role_specs", action="append", default=[], metavar="ROLE=TOOL[:MODEL[:EFFORT]]",
                             help="Explicit per-role override (repeatable)")
-    bind_roles.add_argument("--bindings-file", type=Path, help="JSON object mapping agent role names to binding objects")
     bind_roles.add_argument("--tool-model", dest="tool_models", action="append", default=[], metavar="TOOL=MODEL",
                             help="Apply a model ID to every updated role using TOOL (repeatable)")
     bind_roles.add_argument("--tool-effort", dest="tool_efforts", action="append", default=[], metavar="TOOL=EFFORT",
                             help="Apply a reasoning effort level to every updated role using TOOL (repeatable)")
     bind_roles.add_argument("--revision", type=int, required=True)
-    bind_roles.add_argument("--dry-run", action="store_true", help="Preview diff and preview_sha256 without modifying project state")
     bind_roles.add_argument("--preview-sha256", help="Optional exact preview_sha256 to verify before committing")
 
 
@@ -1161,24 +1159,6 @@ def _project_import_reference(state: State, args):
     return registrations.preview_import(state, specification, args.revision)
 
 
-def _project_role_bindings(state: State, args):
-    matrix = routing_cli.role_matrix(state, args)
-    agent_backends.enrich_model_catalog(matrix["model_catalog"])
-    return matrix
-
-
-def _project_bind_roles(state: State, args):
-    if args.dry_run and args.preview_sha256 is not None:
-        raise ValueError("--preview-sha256 cannot be combined with --dry-run")
-    explicit_bindings: dict[str, dict] = {}
-    if args.bindings_file is not None:
-        loaded = _read_utf8_json(args.bindings_file)
-        if not isinstance(loaded, dict):
-            raise ValueError("--bindings-file must contain a JSON object mapping agent roles to bindings")
-        explicit_bindings.update(loaded)
-    return routing_cli.bind_roles(state, args, explicit_bindings)
-
-
 def _handle_project(args) -> int:
     state = State(args.home)
     operations = {
@@ -1193,8 +1173,8 @@ def _handle_project(args) -> int:
         "resume-registration": lambda: registrations.resume(state, args.id, args.revision),
         "import-reference": lambda: _project_import_reference(state, args),
         "bind": lambda: projects.bind(state, args.id, args.layer, _read_utf8_json(args.binding), args.revision),
-        "role-bindings": lambda: _project_role_bindings(state, args),
-        "bind-roles": lambda: _project_bind_roles(state, args),
+        "role-bindings": lambda: routing_cli.role_matrix(state, args),
+        "bind-roles": lambda: routing_cli.bind_roles(state, args, _read_utf8_json),
     }
     return _emit(operations[args.operation]())
 

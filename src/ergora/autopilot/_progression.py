@@ -10,6 +10,7 @@ from ergora.autopilot import (
     _acceptance,
     _admission,
     _agent_receipts,
+    _control_flow,
     _receipts,
     _store,
     benchmark,
@@ -85,7 +86,7 @@ def begin_next_round(
     reset = set(leaves)
     preserved = []
     revision = revision or {}
-    start = revision.get("revise_target", run.get("admission", {}).get("revise_from"))
+    start = _control_flow.revision_target(run, revision)
     if start and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
         reset = RoundPlan(run["leaves"]).affected(start)
         preserved = [path for path in leaves if path not in reset]

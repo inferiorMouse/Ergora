@@ -393,6 +393,14 @@ def presets_by_id() -> dict[str, dict]:
     return catalog
 
 
+def preset_roles(preset: str | None) -> set[str] | None:
+    if preset is None:
+        return None
+    if not (entry := presets_by_id().get(preset)):
+        raise ValueError(f"Unknown bundled preset: {preset!r}")
+    return set(entry["roles"])
+
+
 def _preset_root_identity(root: object) -> tuple[str, str, str]:
     if not isinstance(root, dict) or root.get("kind") not in (None, "workflow"):
         raise ValueError("Preset projections require a workflow root reference")
@@ -1249,6 +1257,11 @@ def verify_store(root: Path) -> int:
 class PromptCapacityError(ValueError):
     """A complete composition task or prompt exceeds the original size limit."""
 
+    def __init__(self, message: str, *, measured_bytes: int | None = None, limit_bytes: int | None = None):
+        super().__init__(message)
+        self.measured_bytes = measured_bytes
+        self.limit_bytes = limit_bytes
+
 
 RENDER_POLICY = 3
 LEAF_SCOPE_NOTE = (
@@ -1530,7 +1543,8 @@ def _task_text(task: bytes, instance: str) -> str:
     limit = contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]
     if len(task) > limit:
         raise PromptCapacityError(f"Composition task exceeds the supported input byte limit at {instance} "
-                                  f"({len(task)} > {limit} bytes). Move context to --evidence-file with Task MCP.")
+                                  f"({len(task)} > {limit} bytes). Move context to --evidence-file with Task MCP.",
+                                  measured_bytes=len(task), limit_bytes=limit)
     text = task.decode("utf-8-sig")
     if not text.strip() or "\0" in text:
         raise ValueError("Composition task must be nonempty UTF-8 text without NUL")
@@ -1569,7 +1583,8 @@ def compile_input(composition: dict, instance: str, task: bytes, max_prompt_byte
                                         compact=bool(options.get("compact_sources")))
     if len(prompt) > max_prompt_bytes:
         raise PromptCapacityError(f"Complete composition prompt exceeds the input byte limit: {len(prompt)} > {max_prompt_bytes} "
-                                  f"bytes at {instance}. Move context to --evidence-file with Task MCP.")
+                                  f"bytes at {instance}. Move context to --evidence-file with Task MCP.",
+                                  measured_bytes=len(prompt), limit_bytes=max_prompt_bytes)
     if inlined := options.get("inlined_evidence", ()):
         if document["input_origin"] != "operator-supplied":
             raise ValueError("Inlined evidence requires an operator-supplied task")

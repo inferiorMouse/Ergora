@@ -11,6 +11,7 @@ from ergora.autopilot import (
     _admission,
     _agent_receipts,
     _checkpoints,
+    _control_flow,
     _events,
     _external_wait,
     _pauses,
@@ -340,7 +341,7 @@ def _apply_round_budget_extension(
             raise ValueError("Action 'extend' at final_acceptance requires --note when no reviewer requested changes")
         source = "independent-reviewer"
         effective_note = _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
-        revision = {k: report[k] for k in ("revise_target", "revise_route") if k in report}
+        revision = _control_flow.revision_fields(report)
     _commit_budget_fields(run, request)
     run["pending_decision"] = None
     run["stop_reason"] = None

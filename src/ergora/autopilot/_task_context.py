@@ -450,7 +450,7 @@ def _benchmark_diagnostic_context(run, path, receipts):
     rule = run["config"].get("loop", {})
     if "benchmark" not in rule:
         return {}
-    required = benchmark.diagnostic_producers(run, path)
+    required = benchmark.measurement_producers(run, path)
     if not required:
         return {}
     job, planner, reviewer = benchmark.run_slots(run)

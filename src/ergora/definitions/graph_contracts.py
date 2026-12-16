@@ -112,7 +112,8 @@ def _dependencies(nodes: dict) -> dict:
             edges[path] = [(path,)]
         else:
             edges[path] = before
-    edges.update(children)
+    for parent, members in children.items():
+        edges[parent].extend(members)
     sources, result = {}, {}
     positions = {p: i for i, p in enumerate(nodes)}
     for key in TopologicalSorter(edges).static_order():
@@ -175,39 +176,38 @@ def _bindings(declared, fields: tuple[str, ...], label: str) -> dict:
     return dict(zip(fields, paths, strict=True))
 
 
-def _readonly(leaf: dict) -> bool:
+def is_readonly_agent(leaf: dict) -> bool:
     perms = leaf.get("permissions") or {}
     return bool(leaf.get("readonly_safe") and "capability" not in leaf
                 and not any(perms.get(k) for k in ("write", "shell", "network")))
 
 
-def _required_review(leaf: dict) -> bool:
-    return leaf.get("role") == "reviewer" and leaf.get("review_requirement") == "required" and _readonly(leaf)
+def is_required_reviewer(leaf: dict) -> bool:
+    return leaf.get("role") == "reviewer" and leaf.get("review_requirement") == "required" and is_readonly_agent(leaf)
 
 
-def _independent(producer: dict, reviewer: dict) -> bool:
+def is_independent_reviewer(producer: dict, reviewer: dict) -> bool:
     return bool(producer.get("ref") and reviewer.get("ref") and producer["ref"] != reviewer["ref"])
 
 
-def _trial_candidates(leaves, writer, blind_paths):
-    ancestry = ancestors_map(leaves)
+def _trial_candidates(leaves, writer, blind_paths, ancestry):
     path = writer["path"]
     planners = [item for item in leaves if item["path"] in ancestry[path] and item["path"] not in blind_paths
-                and item.get("role") in PLANNER_ROLES and _readonly(item)
+                and item.get("role") in PLANNER_ROLES and is_readonly_agent(item)
                 and "workspace" in item["permissions"]["read"]]
     reviewers = [item for item in leaves if path in ancestry[item["path"]] and item["path"] not in blind_paths
-                 and _required_review(item) and _independent(writer, item)]
+                 and is_required_reviewer(item) and is_independent_reviewer(writer, item)]
     return planners, reviewers
 
 
-def resolve_trial_roles(leaves, *, declared=None, blind_paths=frozenset(), require_trial=False) -> TrialRoles | None:
+def resolve_trial_roles(leaves, *, declared=None, blind_paths=frozenset(), require_trial=False, ancestry=None) -> TrialRoles | None:
     """Only a unique, ordered trial admits incumbent and ledger privileges."""
     writers = [item for item in leaves if is_workspace_writer_leaf(item)]
     if declared is not None:
         declared = _bindings(declared, TrialRoles._fields, "trial_roles")
     if len(writers) == 1:
         writer, = writers
-        planners, reviewers = _trial_candidates(leaves, writer, blind_paths)
+        planners, reviewers = _trial_candidates(leaves, writer, blind_paths, ancestry if ancestry is not None else ancestors_map(leaves))
         if declared is not None:
             planners = [p for p in planners if p["path"] == declared["planner"]]
             reviewers = [r for r in reviewers if r["path"] == declared["reviewer"]]
@@ -227,8 +227,8 @@ def _benchmark_candidates(leaves, capability, declared):
     if not isinstance(capability, str) or not capability.startswith("job."):
         raise ValueError("Benchmark requires a Job capability")
     jobs = [item for item in leaves if item.get("capability") == capability]
-    planners = [item for item in leaves if item.get("role") == "experiment-planner" and _readonly(item)]
-    reviewers = [item for item in leaves if _required_review(item)]
+    planners = [item for item in leaves if item.get("role") == "experiment-planner" and is_readonly_agent(item)]
+    reviewers = [item for item in leaves if is_required_reviewer(item)]
     if declared is not None:
         bound = BenchmarkRoles(**_bindings(declared, BenchmarkRoles._fields, "benchmark_roles"))
         jobs = [item for item in jobs if item["path"] == bound.job]
@@ -237,11 +237,12 @@ def _benchmark_candidates(leaves, capability, declared):
     return jobs, planners, reviewers
 
 
-def resolve_benchmark_roles(leaves, rule, *, declared=None) -> tuple[dict, dict, dict]:
-    ancestry = ancestors_map(leaves)
+def resolve_benchmark_roles(leaves, rule, *, declared=None, ancestry=None) -> tuple[dict, dict, dict]:
+    if ancestry is None:
+        ancestry = ancestors_map(leaves)
     jobs, planners, reviewers = _benchmark_candidates(leaves, (rule.get("benchmark") or {}).get("capability"), declared)
     chains = ((job, plan, review) for plan in planners for job in jobs if job["path"] in ancestry[plan["path"]]
-              for review in reviewers if plan["path"] in ancestry[review["path"]] and _independent(plan, review))
+              for review in reviewers if plan["path"] in ancestry[review["path"]] and is_independent_reviewer(plan, review))
     result = next(chains, None)
     if result is None or next(chains, None) or rule.get("feedback_node") != result[2]["path"]:
         raise ValueError("Benchmark workflow differs from its Job grant or independent review contract")
@@ -271,11 +272,17 @@ def _verify_stop(policy, by_path):
         raise ValueError("Invalid stop_on declaration")
     _control_ids(policy["dispositions"], "stop_on")
     producer = by_path.get(preset_leaf_path(policy["producer"], "stop_on"))
-    if not producer or not _readonly(producer):
+    if not producer or not is_readonly_agent(producer):
         raise ValueError("stop_on producer must be a compiled read-only Agent")
 
 
-def _verify_control(leaves, bindings, rule, blind_paths, slots):
+class _Topology(NamedTuple):
+    leaves: list[dict]
+    ancestry: dict[str, set[str]]
+
+
+def _verify_control(graph, bindings, rule, blind_paths, slots):
+    leaves, ancestry = graph
     by_path = {leaf["path"]: leaf for leaf in leaves}
     if "stop_on" in bindings:
         _verify_stop(bindings["stop_on"], by_path)
@@ -292,11 +299,10 @@ def _verify_control(leaves, bindings, rule, blind_paths, slots):
     required = {policy["source"], rule.get("feedback_node", policy["source"])}
     if slots:
         required.update((slots.writer, slots.reviewer))
-    _verify_targets(policy, by_path, required, blind_paths)
+    _verify_targets(policy, by_path, required, blind_paths, ancestry)
 
 
-def _verify_targets(policy, by_path, required, blind_paths):
-    ancestry = ancestors_map(list(by_path.values()))
+def _verify_targets(policy, by_path, required, blind_paths, ancestry):
     for target in {policy["default"], *policy["routes"].values()}:
         reset = {path for path, deps in ancestry.items() if path == target or target in deps}
         if not required <= reset or reset & blind_paths:
@@ -305,7 +311,7 @@ def _verify_targets(policy, by_path, required, blind_paths):
             raise ValueError(f"revise_routes target {target} has no revision producer")
 
 
-def verify_compiled_roles(composition: dict) -> None:
+def verify_compiled_roles(composition: dict) -> _Topology:
     """Check root declarations before hashing, without consulting a live run or catalog."""
     if any("stage" in node and (node["kind"] != "agent" or not isinstance(node["stage"], str) or node["stage"] not in VALID_STAGES)
            for node in composition["instances"]):
@@ -313,19 +319,17 @@ def verify_compiled_roles(composition: dict) -> None:
     if any("min_start_seconds" in node and (node["kind"] != "agent" or type(node["min_start_seconds"]) is not int
             or not 0 <= node["min_start_seconds"] <= 3600) for node in composition["instances"]):
         raise ValueError("Invalid Agent min_start_seconds")
-    if composition.keys() & {"revise_routes", "stop_on"}:
-        leaves = flatten_composition_leaves(composition)
-        slots = resolve_trial_roles(leaves, declared=composition.get("trial_roles"))
-        _verify_control(leaves, composition, {}, frozenset(), slots)
-    if "trial_roles" in composition:
-        declared = _bindings(composition["trial_roles"], TrialRoles._fields, "trial_roles")
-        resolve_trial_roles(flatten_composition_leaves(composition), declared=declared)
+    leaves = flatten_composition_leaves(composition)
+    graph = _Topology(leaves, ancestors_map(leaves))
+    if composition.keys() & {"revise_routes", "stop_on", "trial_roles"}:
+        slots = _admit_trial(leaves, None, composition, frozenset(), graph.ancestry)
+        _verify_control(graph, composition, {}, frozenset(), slots)
     if "benchmark_roles" in composition:
         roles = _bindings(composition["benchmark_roles"], BenchmarkRoles._fields, "benchmark_roles")
-        leaves = flatten_composition_leaves(composition)
         capability = next((item.get("capability") for item in leaves if item["path"] == roles["job"]), None)
         resolve_benchmark_roles(leaves, {"benchmark": {"capability": capability}, "feedback_node": roles["reviewer"]},
-                                declared=roles)
+                                declared=roles, ancestry=graph.ancestry)
+    return graph
 
 
 def _verify_workspace_loop(leaves, blind_paths, ancestry) -> None:
@@ -333,7 +337,7 @@ def _verify_workspace_loop(leaves, blind_paths, ancestry) -> None:
     if len(writers) != 1:
         raise ValueError("Workspace loop requires a unique workspace writer")
     writer, = writers
-    if not any(_required_review(r) and _independent(writer, r) and writer["path"] in ancestry[r["path"]]
+    if not any(is_required_reviewer(r) and is_independent_reviewer(writer, r) and writer["path"] in ancestry[r["path"]]
                and r["path"] not in blind_paths for r in leaves):
         raise ValueError("Workspace loop requires an independent required downstream reviewer")
     if not blind_paths <= ancestry[writer["path"]]:
@@ -346,52 +350,55 @@ def _verify_blind(leaves, paths, ancestry):
     # A purely read-only graph may narrow existing read scopes to a blind text projection.
     writers = {item["path"] for item in leaves if is_workspace_writer_leaf(item)}
     for leaf in leaves:
-        if leaf["path"] in paths and (not _readonly(leaf) or writers & ancestry[leaf["path"]]
+        if leaf["path"] in paths and (not is_readonly_agent(leaf) or writers & ancestry[leaf["path"]]
                                      or (writers and has_workspace_permission(leaf["permissions"]["read"]))):
             raise ValueError("blind_problem_brief cannot access a workspace or writer evidence")
 
 
 def admit_workflow_topology(leaves, *, runtime_kind=None, bindings=None, blind_paths=frozenset(), rule=None) -> TrialRoles | None:
     """Verify the effective graph after projection and loop selection."""
-    bindings, rule = bindings or {}, rule or {}
-    ancestry = ancestors_map(leaves)
+    return _admit_graph(_Topology(leaves, ancestors_map(leaves)), runtime_kind, bindings or {}, blind_paths, rule or {})
+
+
+def _admit_graph(graph, runtime_kind, bindings, blind_paths, rule):
+    leaves, ancestry = graph
     _verify_blind(leaves, blind_paths, ancestry)
     if "benchmark" in rule:
         if "benchmark_roles" in bindings and not isinstance(bindings["benchmark_roles"], dict):
             raise ValueError("Invalid benchmark_roles declaration")
         if blind_paths or "trial_roles" in bindings:
             raise ValueError("Blind projections and trial_roles are incompatible with benchmark loops")
-        _verify_control(leaves, bindings, rule, blind_paths, None)
-        resolve_benchmark_roles(leaves, rule, declared=bindings.get("benchmark_roles"))
+        _verify_control(graph, bindings, rule, blind_paths, None)
+        resolve_benchmark_roles(leaves, rule, declared=bindings.get("benchmark_roles"), ancestry=ancestry)
         return None
     if "benchmark_roles" in bindings:
         raise ValueError("benchmark_roles require a benchmark loop")
     if runtime_kind in {"optimization-loop", "workspace-loop"}:
         _verify_workspace_loop(leaves, blind_paths, ancestry)
-    slots = _admit_trial(leaves, runtime_kind, bindings, blind_paths)
-    _verify_control(leaves, bindings, rule, blind_paths, slots)
+    slots = _admit_trial(leaves, runtime_kind, bindings, blind_paths, ancestry)
+    _verify_control(graph, bindings, rule, blind_paths, slots)
     return slots
 
 
-def _admit_trial(leaves, runtime_kind, bindings, blind_paths):
+def _admit_trial(leaves, runtime_kind, bindings, blind_paths, ancestry):
     if runtime_kind == "workspace-loop" and (blind_paths or "trial_roles" in bindings):
         raise ValueError("Blind projections and trial_roles are incompatible with workspace-loop")
     if blind_paths and runtime_kind == "optimization-loop":
         proposals = [item for item in leaves if item["path"] in blind_paths and item["role"] in PLANNER_ROLES]
-        if len(proposals) != 1 or "trial_roles" in bindings or resolve_trial_roles(leaves, blind_paths=blind_paths):
+        if len(proposals) != 1 or "trial_roles" in bindings or resolve_trial_roles(leaves, blind_paths=blind_paths, ancestry=ancestry):
             raise ValueError("Blind optimization forks require a single blind proposal and no trial_roles")
         return None
     if "trial_roles" in bindings and not isinstance(bindings["trial_roles"], dict):
         raise ValueError("Invalid trial_roles declaration")
     return resolve_trial_roles(leaves, declared=bindings.get("trial_roles"), blind_paths=blind_paths,
-                               require_trial=runtime_kind == "optimization-loop")
+                               require_trial=runtime_kind == "optimization-loop", ancestry=ancestry)
 
 
 def compiled_semantic_summary(composition: dict, *, runtime_kind=None, protected_projections=None,
                               revise_from=None, final_accept=None) -> dict:
     """Derive stable comparison fields from compiled instances and host policy."""
-    verify_compiled_roles(composition)
-    leaves = flatten_composition_leaves(composition)
+    graph = verify_compiled_roles(composition)
+    leaves = graph.leaves
     protected = dict(sorted((protected_projections or {}).items()))
     blind = frozenset(p for p, mode in protected.items() if mode == "blind_problem_brief")
     if "benchmark_roles" in composition:
@@ -399,9 +406,9 @@ def compiled_semantic_summary(composition: dict, *, runtime_kind=None, protected
         if blind:
             raise ValueError("Blind projections are incompatible with benchmark loops")
     else:
-        slots = admit_workflow_topology(leaves, runtime_kind=runtime_kind, bindings=composition, blind_paths=blind)
+        slots = _admit_graph(graph, runtime_kind, composition, blind, {})
     writers = [item for item in leaves if is_workspace_writer_leaf(item)]
-    reviews = [item for item in leaves if _required_review(item)]
+    reviews = [item for item in leaves if is_required_reviewer(item)]
     root = next(node for node in composition["instances"] if node["path"] == "root")
     if revise_from is not None and revise_from not in {item["path"] for item in leaves}:
         raise ValueError("revise_from must select a compiled leaf")
@@ -409,7 +416,7 @@ def compiled_semantic_summary(composition: dict, *, runtime_kind=None, protected
         "runtime_kind": runtime_kind or ("optimization-loop" if slots else "custom-unclassified"),
         "workspace_writers": sorted(item["path"] for item in writers),
         "required_reviewers": sorted(item["path"] for item in reviews),
-        "reviewer_independence": {r["path"]: all(_independent(w, r) for w in writers)
+        "reviewer_independence": {r["path"]: all(is_independent_reviewer(w, r) for w in writers)
                                   for r in sorted(reviews, key=lambda item: item["path"])},
         "trial_slots": slots._asdict() if slots else None,
         "revise_from": revise_from if revise_from is not None else slots.planner if slots else None,

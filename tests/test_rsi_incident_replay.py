@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,7 @@ from ergora.autopilot import (
     _sources,
     _store,
     _tasks,
+    _tickets,
     _views,
     engine,
     observer_input,
@@ -33,6 +35,7 @@ from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import skills, workflows
 from ergora.improvement import retrospectives
 from ergora.operations import evidence
+from ergora.storage import assets
 from ergora.storage.state import State, now
 
 
@@ -284,7 +287,8 @@ def test_guard_worked_blind_proposer_isolation_control(tmp_path):
     assert _views.leaf_read_grants(tmp_path, run, leaf, extra_grants=([{"uri": "private-member"}], None)) == (None, None)
 
 
-def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatch):
+@pytest.mark.parametrize("allowance", [140, 8])
+def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatch, allowance):
     state = State(tmp_path / "home")
     project = {"id": "demo", "revision": 1, "schema_version": 1, "repo": str(tmp_path), "created": now(),
                "bindings": DEFAULT_BINDINGS}
@@ -300,7 +304,7 @@ def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatc
     leaf, = preview["leaves"]
     path = leaf["path"]
     plain_bytes = _routing._compiled_prompt_bytes(composition, path, _tasks.build_leaf_task(preview, leaf))
-    run = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": plain_bytes + 140}}, options=opts)
+    run = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": plain_bytes + allowance}}, options=opts)
     seen_tasks = []
 
     def review(ticket):
@@ -312,6 +316,14 @@ def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatc
     rid = run["run_id"]
     failed = engine.advance_run(state, rid, leaf_runner=review)
     support.record_native_failure(state, failed, path, "failed")
+    if allowance == 8:
+        with patch.object(_tickets, "_book_prepared_tickets", wraps=_tickets._book_prepared_tickets) as book:
+            rejected = engine.retry_failed_run(state, rid, leaf_runner=review)
+        assert rejected["status"] == "failed" and "cannot fit" in rejected["stop_reason"]
+        assert not book.called and len(seen_tasks) == 1
+        assert rejected["node_states"][path]["attempts"] == 1
+        assert sum(e["event"] == "leaf_dispatched" for e in support.events(_store.run_dir(state, rid))) == 1
+        return
     resumed = engine.retry_failed_run(state, rid, leaf_runner=review)
     events = support.events(_store.run_dir(state, rid))
     first, second = [e["details"] for e in events if e["event"] == "leaf_dispatched"]
@@ -325,9 +337,32 @@ def test_cbug5_readonly_reviewer_tight_budget_retry_witness(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="retry diagnostic differs"):
         _tasks.verify_leaf_task_prefix(frozen.replace(b"attempt=", b"attempt?"), resumed, leaf, attempt, [])
 
-    node = failed["node_states"][path]
-    retry = _admission.build_retry_state(failed, leaf, node, (first["agent_run_id"], first["input_digest"], None, None, False))
-    tight = {**failed, "node_states": {path: {**node, **retry}}}
-    tight["config"]["budget"]["max_prompt_bytes"] = plain_bytes + 8
-    with pytest.raises(workflows.PromptCapacityError, match="cannot fit"):
-        _tasks._fit_leaf_task(tight, composition, leaf, ([], {}, None))
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX hardlink fallback")
+def test_existing_capture_pending_link_needs_active_recovery(tmp_path, monkeypatch):
+    state = State(tmp_path / "home")
+    directory = _store.run_dir(state, "b" * 16, create=True)
+    run = _interrupted_run(state, directory, tmp_path)
+    path = "root/develop"
+    attempt = run["node_states"][path]["last_run_id"]
+    expected = seal.recover_and_load_round_capture(directory, instance=path, agent_run_id=attempt)
+    sidecar = seal._capture_sidecar(directory, attempt)
+    temporary = sidecar.with_name(assets.make_publish_temp_name(sidecar.name))
+    sidecar.rename(temporary)
+    monkeypatch.setattr(assets, "_linux_renameat2_noreplace", lambda *args, **kwargs: False)
+    monkeypatch.setattr(assets, "_darwin_renameatx_noreplace", lambda *args, **kwargs: False)
+
+    def interrupt():
+        raise InterruptedError("lost after link")
+
+    with assets.fixed_directory(sidecar.parent, "receipt") as fd, pytest.raises(InterruptedError):
+        assets.publish_exclusive_at(fd, temporary.name, sidecar.name, on_linked=interrupt)
+    before = {item: item.read_bytes() for item in sidecar.parent.iterdir() if item.is_file()}
+    assert sidecar.stat().st_nlink == 2
+    with pytest.raises(ValueError):
+        seal.load_verified_round_capture(directory, instance=path, agent_run_id=attempt)
+    assert seal.inspect_round_capture_readonly(directory, instance=path, agent_run_id=attempt)["status"] == "unavailable"
+    assert before == {item: item.read_bytes() for item in sidecar.parent.iterdir() if item.is_file()}
+    assert seal.recover_and_load_round_capture(directory, instance=path, agent_run_id=attempt) == expected
+    assert not temporary.exists() and sidecar.stat().st_nlink == 1
+    assert seal.load_verified_round_capture(directory, instance=path, agent_run_id=attempt) == expected

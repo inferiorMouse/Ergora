@@ -31,7 +31,7 @@ _PRESET_BUNDLE_DIGESTS = {
     'training-optimization-loop': 'c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca',
     'training-optimization-fork': '81a1a15c570cc8ccfd73c58aa05ad0b997fd98d6da3c0d786d29f316492b64bd',
     'dev-loop': 'ba5c4b4e98ba2071ec26e394a9a06ef988156284b407e1c5c43a14b19e50b48a',
-    'troubleshoot-loop': '754635505ddb5c83bd890fd342ce864a7870cf97fce49f4539077fbcce76829c',
+    'troubleshoot-loop': 'a11630a0004506e28e7bd5f309c19320d0595cb62b81aeb20ddaed540abccc04',
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = '63938eddbec77f6fc9d9b1d758f129839a4f4bc7e575f1948bff6f0c2c012891'
@@ -1142,7 +1142,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.6')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.7')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 

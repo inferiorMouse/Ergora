@@ -20,7 +20,7 @@ import ergora.definitions.skills as skill_assets
 import ergora.improvement.memory as memory
 import ergora.operations.backups as backups
 from ergora.configuration import validation as contracts
-from ergora.storage.state import SCHEMA_VERSION, State
+from ergora.storage.state import APPLICATION_ID, SCHEMA_VERSION, State, peek_header_ids
 
 
 @pytest.fixture
@@ -590,8 +590,9 @@ def test_live_wal_rows_and_blob_files_restore_as_one_snapshot(tmp_path):
     backups.restore(state.root, archive, offline=True)
     restored = State(state.root, read_only=True)
     assert get_blob(restored, digest) == data
+    # Check persisted WAL format directly. An immutable reader does not open a journal.
+    assert peek_header_ids(state.root / "ergora.sqlite3") == (SCHEMA_VERSION, APPLICATION_ID, True)
     with restored.connect() as db:
-        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert db.execute("SELECT event FROM autopilot_events WHERE run_id='first'").fetchone()[0] == "started"
     (state.root / "blobs" / digest[:2] / digest).unlink()
     with pytest.raises((ValueError, FileNotFoundError)):

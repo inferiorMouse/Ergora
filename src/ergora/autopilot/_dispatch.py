@@ -28,6 +28,7 @@ from ergora.autopilot import (
     _tasks,
     _tickets,
     _upstream,
+    benchmark,
     tool_nodes,
 )
 from ergora.autopilot._types import DispatchTicket, ExecContext, measure_tick
@@ -62,7 +63,7 @@ def _reconstruct_pending_upstream_lines(
     run: dict[str, Any],
     leaf: dict[str, Any],
 ) -> list[str]:
-    dependencies = list(leaf.get("depends_on", ()))
+    dependencies = benchmark.upstream_paths(run, leaf)
     if not dependencies:
         return []
     by_path = {item["path"]: item for item in run["leaves"]}

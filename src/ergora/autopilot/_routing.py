@@ -91,6 +91,8 @@ def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTas
             composition, path, task.content, _COMPOSITION_PROMPT_CEILING, shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
         )
     except workflow_definitions.PromptCapacityError as error:
+        if error.measured_bytes is not None:
+            return error.measured_bytes
         overflow = _COMPILED_OVERFLOW_RE.fullmatch(str(error))
         if overflow is None:
             raise

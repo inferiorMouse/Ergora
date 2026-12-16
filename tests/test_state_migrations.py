@@ -41,6 +41,18 @@ def test_configured_home_does_not_probe_the_system_user_home(tmp_path, monkeypat
         assert storage.resolve_home() == platform_data / "ergora"
 
 
+@pytest.mark.parametrize("empty_wal", [False, True])
+def test_read_only_closed_database_keeps_sidecars_unchanged(tmp_path, empty_wal):
+    state = State(tmp_path / "home")
+    wal = state.root / "ergora.sqlite3-wal"
+    if empty_wal:
+        wal.touch()
+    before = {item.name: item.stat().st_mtime_ns for item in state.root.iterdir()}
+    with State(state.root, read_only=True).connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
+    assert {item.name: item.stat().st_mtime_ns for item in state.root.iterdir()} == before
+
+
 def test_read_only_state_observes_live_wal_without_writer_access(tmp_path):
     state = State(tmp_path / 'home #read%')
     with state.connect() as writer:
@@ -527,10 +539,12 @@ def test_nested_connect_and_state_init_preserve_begin_immediate_lock(tmp_path):
 def test_wal_connections_and_explicit_transaction_boundaries(tmp_path):
     state = State(tmp_path)
     reader = State(state.root, read_only=True)
+    assert storage.peek_header_ids(state.root / "ergora.sqlite3") == (storage.SCHEMA_VERSION, storage.APPLICATION_ID, True)
     for selected in (state, reader, State(state.root, existing_only=True)):
         with selected.connect() as db:
             assert db.isolation_level is None and not db.in_transaction
-            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            if not selected.read_only:
+                assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
             assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
             strict = {row[1] for row in db.execute("PRAGMA table_list") if row[5]}

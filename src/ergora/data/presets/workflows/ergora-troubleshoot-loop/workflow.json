@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "stop_on": {
     "producer": "root/diagnose",
     "dispositions": [
@@ -15,7 +15,7 @@
       "id": "ergora-troubleshoot-loop-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "695b622007256b91d72a6c11a56d631bf14e327b5bca2306233b1c6fcbd71ab5"
+      "sha256": "bbe1f71c5e8ea970018d251ffc201644452cbe9b4e2ed3e17138a3983552b6be"
     }
   ],
   "permissions": {

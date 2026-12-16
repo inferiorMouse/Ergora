@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Troubleshooting controls](delivery/graph-execution.md#troubleshooting-controls) now verify diagnostic stops and selective revision signals from original results. Insufficient wall time can pause dispatch. The selected source suites passed 380 cases. Another 103 require Git.
+[Graph execution and recovery](delivery/graph-execution.md#troubleshooting-controls) now preserve admitted roles, deliver current Job measurements through indirect dependencies and verify diagnostic stops before cancelling siblings. Local source checks cover compact retries, staged pauses and publication recovery. Git-dependent integration remains open.
 
 [Experiment evidence](delivery/graph-execution.md#experiment-evidence) supports read-only inspection, zero-token hints and workspace lessons with fixed expiry. Local native receipts covered admission and assessment. Integration still needs Git checks and live receipts.
 

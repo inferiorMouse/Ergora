@@ -485,7 +485,7 @@ def publish_exclusive_at(
     on_linked: Callable[[], None] | None = None,
 ) -> None:
     """Atomically publish a synced sibling temporary file inside a pinned POSIX directory without replacing."""
-    sync = sync_dir or (lambda: os.fsync(directory_fd))
+    sync = sync_dir or (lambda: _fsync_dir_fd(directory_fd))
     if (
         _linux_renameat2_noreplace(temporary_name, destination_name, dir_fd=directory_fd)
         or _darwin_renameatx_noreplace(temporary_name, destination_name, dir_fd=directory_fd)

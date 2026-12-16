@@ -1,5 +1,6 @@
 """Whole-head caller evidence, normalized clones and atomic review publication."""
 
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -8,9 +9,11 @@ from textwrap import indent
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
+from ergora.development.review import compaction_index
 from ergora.development.review.compaction_index import build_compaction_index
 from ergora.interfaces import cli
 from ergora.storage.assets import canonical_json_bytes
+from ergora.storage.git import GitMaterials
 
 _FUNCTION = """\
 def accumulate(values):
@@ -187,3 +190,43 @@ def test_incomplete_head_does_not_publish_dead_candidates(tmp_path, source):
     with pytest.raises(ValueError, match="untouched.py"):
         build_compaction_index(repo, base, head, out_dir=out)
     assert not out.exists()
+
+
+def test_clone_preserves_nested_definition_and_literal_values():
+    module = ast.parse("def outer():\n" + indent(_FUNCTION, "    ") + "    return accumulate\n")
+    before = ast.dump(module, include_attributes=True)
+    outer = module.body[0]
+    assert isinstance(outer, ast.FunctionDef)
+    assert compaction_index._clone(outer)
+    assert ast.dump(module, include_attributes=True) == before
+
+
+class _BatchReader(GitMaterials):
+    def __init__(self):
+        self.batches = []
+        self.blob = b"#" * (1024 * 1024)
+
+    def read(self, *args, input_data=None, **kwargs):
+        assert input_data is not None
+        return b"1048576\n" * len(input_data.splitlines())
+
+    def read_blobs(self, expected):
+        self.batches.append(dict(expected))
+        return {oid: self.blob for oid in expected}
+
+
+def test_duplicate_blobs_keep_path_ownership_across_batches():
+    reader = _BatchReader()
+    files = {f"src/{i:02}.py": str(i % 3) * 40 for i in range(17)}
+    sources = list(compaction_index._sources(reader, files, {"src/16.py": "target"}))
+    assert [path for path, _ in sources] == ["src/16.py", *sorted(files)[:-1]]
+    assert [len(batch) for batch in reader.batches] == [3, 3, 1]
+    assert all(blob is reader.blob for _, blob in sources)
+
+
+def test_aggregate_limit_counts_duplicate_blob_per_python_path():
+    reader = _BatchReader()
+    files = {f"{i:03}.py": "a" * 40 for i in range(129)}
+    with pytest.raises(ValueError, match=r"128.py: .*128 MiB total"):
+        list(compaction_index._sources(reader, files, {}))
+    assert len(reader.batches) == 16

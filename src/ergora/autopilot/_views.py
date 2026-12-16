@@ -203,14 +203,24 @@ def _filter_external_grants_for_projection(
 def is_candidate_reviewer(run: dict, leaf: dict) -> bool:
     """Loop reviewers must never fall back to a pre-edit view of the workspace."""
     kind = _rounds.admission_coverage(run).get("kind")
-    return (kind in {"workspace-loop", "optimization-loop"} and leaf.get("role") == "reviewer"
-            and graph_contracts.has_workspace_writer_ancestor(run["leaves"], leaf["path"]))
+    if kind not in {"workspace-loop", "optimization-loop"} or leaf.get("role") != "reviewer":
+        return False
+    ancestors = graph_contracts.ancestors_map(run["leaves"])[leaf["path"]]
+    writers = [item for item in run["leaves"] if item["path"] in ancestors and graph_contracts.is_workspace_writer_leaf(item)]
+    if not writers:
+        return False
+    # Advisory readers also need the candidate view. The bound reviewer must remain independent.
+    if leaf["path"] == run["admission"].get("trial_roles", {}).get("reviewer") and not (
+        graph_contracts.is_required_reviewer(leaf) and graph_contracts.is_independent_reviewer(writers[0], leaf)
+    ):
+        raise ValueError("Trial candidate view requires its independent required reviewer")
+    return True
 
 
 def is_pre_writer_workspace_reader(run: dict, leaf: dict) -> bool:
     slots = _rounds.trial_slots(run)
     return bool(slots and leaf["path"] not in (slots.planner, slots.writer)
-                and leaf.get("readonly_safe") and "capability" not in leaf
+                and graph_contracts.is_readonly_agent(leaf)
                 and "workspace" in leaf["permissions"]["read"]
                 and leaf["path"] not in _rounds.blind_paths(run)
                 and not graph_contracts.has_workspace_writer_ancestor(run["leaves"], leaf["path"]))
@@ -282,7 +292,7 @@ def _resolve_leaf_repo_view(
         return view
     producers = _workspace_producers(run, leaf)
     if producers or workspace_artifacts:
-        return _workspace_artifact_repo_view(views, workspace_artifacts, producers, verify=verify) if leaf.get("readonly_safe") else None
+        return _workspace_artifact_repo_view(views, workspace_artifacts, producers, verify=verify) if graph_contracts.is_readonly_agent(leaf) else None
     if "repo_view" in context:
         view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
                              max_bytes=2 << 20, reject_symlink_ancestors=True))

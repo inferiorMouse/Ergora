@@ -126,7 +126,7 @@ def _compile_leaf_tasks(
             or spilled_upstream
             or workspace_artifacts
         ):
-            if "owner_clock" in run and len(references) != len(leaf.get("depends_on", ())):
+            if "owner_clock" in run and [ref["instance"] for ref in references] != benchmark.upstream_paths(run, leaf):
                 raise _routing.LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
             envelope = {
                 "parent_run_id": run["run_id"],

@@ -14,6 +14,7 @@ from jsonschema import Draft202012Validator
 
 import ergora.storage.artifacts as artifacts
 from ergora._paths import DATA_ROOT
+from ergora.storage import assets
 from ergora.storage.artifacts import (
     DEFAULT_ARTIFACT_BLOCK_BYTES,
     ArtifactStore,
@@ -193,7 +194,9 @@ def test_derived_index_chain_binds_each_source_and_verifies_nested_data(tmp_path
     index = register(tmp_path, "index", derived_index=derived("index", summary))
     with pytest.raises(ValueError, match="source_sha256"):
         register(tmp_path, derived_index=derived("index", index))
-    assert len(list((tmp_path / "tables").iterdir())) == 2
+    assert {p.name for p in (tmp_path / "tables").iterdir()} - {".publish.lock"} == {
+        item["sha256"] + ".blocks" for item in (index, summary)
+    }
 
     handle = register(tmp_path, derived_index=derived("source", index))
     verify(tmp_path, handle, full=True)
@@ -229,7 +232,7 @@ def test_registration_retries_preserve_published_table_and_handle(tmp_path):
     with pytest.raises(ValueError, match="block table"):
         register(tmp_path, block_bytes=4)
     verify(tmp_path, handles[0], full=True)
-    assert [p.suffix for p in (tmp_path / "tables").iterdir()] == [".blocks"]
+    assert {p.name for p in (tmp_path / "tables").iterdir()} - {".publish.lock"} == {handles[0]["sha256"] + ".blocks"}
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -305,15 +308,42 @@ def test_registration_rejects_a_special_file(tmp_path):
 
 def test_registration_checks_the_published_table_before_returning(tmp_path, monkeypatch):
     (tmp_path / "source").write_bytes(b"data")
-    publish = artifacts.rename_exclusive
+    publisher = "publish_exclusive_file" if sys.platform == "win32" else "publish_exclusive_at"
+    publish = getattr(artifacts, publisher)
 
-    def publish_changed(staged, destination, *, dir_fd):
-        publish(staged, destination, dir_fd=dir_fd)
-        (tmp_path / "tables" / destination.name).write_bytes(b"x" * 32)
+    def publish_changed(*args):
+        publish(*args)
+        (tmp_path / "tables" / args[-1]).write_bytes(b"x" * 32)
 
-    monkeypatch.setattr(artifacts, "rename_exclusive", publish_changed)
+    monkeypatch.setattr(artifacts, publisher, publish_changed)
     with pytest.raises(ValueError, match="block table digest"):
         register(tmp_path)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fallback publication")
+def test_interrupted_table_link_recovers_only_with_matching_journal(tmp_path, monkeypatch):
+    (tmp_path / "source").write_bytes(b"data")
+    unlink = os.unlink
+
+    def interrupt_unlink(path, **kwargs):
+        if str(path).startswith(".pending-") and os.stat(path, **kwargs).st_nlink == 2:
+            raise InterruptedError("lost publisher")
+        unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(assets, "_linux_renameat2_noreplace", lambda *a, **kw: False)
+        patch.setattr(assets, "_darwin_renameatx_noreplace", lambda *a, **kw: False)
+        patch.setattr(os, "unlink", interrupt_unlink)
+        with pytest.raises(InterruptedError, match="lost publisher"):
+            register(tmp_path)
+    table, = (tmp_path / "tables").glob("*.blocks")
+    assert table.stat().st_nlink == 2
+    with assets.without_publication_recovery(), pytest.raises(ValueError, match="without hard links"):
+        register(tmp_path)
+    assert table.stat().st_nlink == 2
+    handle = register(tmp_path)
+    assert table.stat().st_nlink == 1
+    verify(tmp_path, handle, full=True)
 
 
 def test_handle_schema_supports_future_stores_and_portable_locators(tmp_path):

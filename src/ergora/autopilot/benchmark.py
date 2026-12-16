@@ -76,13 +76,22 @@ def run_slots(run):
     return slots(run["leaves"], run["config"]["loop"], declared=(run.get("admission") or {}).get("benchmark_roles"))
 
 
-def diagnostic_producers(run, path):
+def measurement_producers(run, path):
+    """Only the bound decision leaves need additional transitive evidence."""
+    if "benchmark" not in run.get("config", {}).get("loop", {}):
+        return ()
     job, planner, reviewer = run_slots(run)
     if path == reviewer["path"]:
         return job, planner
-    if job["path"] in graph_contracts.ancestors_map(run["leaves"])[path]:
-        return (job,)
-    return ()
+    return (job,) if path == planner["path"] else ()
+
+
+def upstream_paths(run, leaf):
+    paths = list(leaf.get("depends_on", ()))
+    for producer in measurement_producers(run, leaf["path"]):
+        if producer["path"] not in paths:
+            paths.append(producer["path"])
+    return paths
 
 
 def validate_grant(rule):

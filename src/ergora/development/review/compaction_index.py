@@ -73,22 +73,23 @@ def _definitions(tree: ast.Module) -> Iterator[tuple[str, _Definition]]:
         stack.extend((prefix, child) for child in reversed(list(ast.iter_child_nodes(node))))
 
 
+def _normalized(value):
+    if isinstance(value, ast.Constant):
+        return ("Constant",)
+    if isinstance(value, ast.AST):
+        return type(value).__name__, [(key, _normalized(field)) for key, field in ast.iter_fields(value)]
+    if isinstance(value, list):
+        return [_normalized(item) for item in value]
+    return "_" if isinstance(value, str) else value
+
+
 def _clone(node: _Function) -> tuple[str, int] | None:
     if (node.end_lineno or node.lineno) - node.lineno < 5:
         return None
     statements = sum(isinstance(child, ast.stmt) for child in ast.walk(node)) - 1
     if statements < 8:
         return None
-    # All locations and targets have been recorded. Re-normalizing a nested function is idempotent.
-    for child in ast.walk(node):
-        if isinstance(child, ast.Constant):
-            child.value, child.kind = 0, None
-        for key, value in ast.iter_fields(child):
-            if isinstance(value, str):
-                setattr(child, key, "_")
-            elif isinstance(value, list) and value and isinstance(value[0], str):
-                setattr(child, key, ["_"] * len(value))
-    return hashlib.sha256(ast.dump(node).encode()).hexdigest(), statements
+    return hashlib.sha256(canonical_json_bytes(_normalized(node))).hexdigest(), statements
 
 
 def _dotted(expr: ast.expr) -> str:

@@ -368,7 +368,7 @@ def recover_and_load_round_capture(
     """Resume interrupted publication only during active attempt recovery."""
     if not os.path.lexists(_capture_sidecar(run_dir, agent_run_id)):
         _resume_capture(run_dir, agent_run_id)
-    return load_verified_round_capture(run_dir, instance=instance, agent_run_id=agent_run_id, members=members, **expected)
+    return _load_round_capture(run_dir, instance=instance, agent_run_id=agent_run_id, members=members, **expected)
 
 
 def inspect_round_capture_readonly(
@@ -393,6 +393,13 @@ def inspect_round_capture_readonly(
 
 @without_publication_recovery()
 def load_verified_round_capture(
+    run_dir: Path, *, instance: str, agent_run_id: str, members: dict | None = None,
+    **expected: Unpack[CaptureExpectations],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    return _load_round_capture(run_dir, instance=instance, agent_run_id=agent_run_id, members=members, **expected)
+
+
+def _load_round_capture(
     run_dir: Path,
     *,
     instance: str,

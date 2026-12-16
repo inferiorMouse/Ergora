@@ -340,7 +340,7 @@ def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str
     ):
         raise ValueError("Autopilot partial revision lacks its original checkpoint")
     target = checkpoint["node"]
-    unaffected = {path for path in active if path != target and target not in leaves[path]["depends_on"]}
+    unaffected = active.keys() - RoundPlan(list(leaves.values())).affected(target)
     if retained.keys() != unaffected:
         raise ValueError("Autopilot partial revision differs from its complete unaffected leaf selection")
     return retained

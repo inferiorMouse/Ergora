@@ -58,16 +58,18 @@ def database(directory: Path, *, write: bool = False) -> State:
 
 def admission(directory: Path, *, timeout: bool = False) -> dict | None:
     column = "timeout_policy" if timeout else "admission_bindings"
-    with database(directory).connect() as db:
-        row = db.execute(f"SELECT {column} FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+    row = database(directory).read_query(
+        lambda db: db.execute(f"SELECT {column} FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+    )
     return json.loads(row[0]) if row and row[0] else None
 
 
 def projection(state: State, run_id: str) -> dict:
-    with state.connect() as db:
-        row = db.execute(
+    row = state.read_query(
+        lambda db: db.execute(
             "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs WHERE run_id=?", (run_id,)
         ).fetchone()
+    )
     if row is None:
         raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
     return decode(row)

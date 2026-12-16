@@ -258,7 +258,7 @@ def finish_round_or_loop(
         notes = carried if metric_loop else _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
         details = _progression.begin_next_round(
             run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes,
-            revision={k: report[k] for k in ("revise_target", "revise_route") if k in report},
+            revision=_control_flow.revision_fields(report),
         )
         return _save_settled(ctx, run, intent_id, ("round_started", details), settled)
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
@@ -277,6 +277,28 @@ def finish_round_or_loop(
     return _save_settled(ctx, run, intent_id, event, settled)
 
 
+def _verified_stop(ctx, run, policy):
+    path = policy["producer"]
+    leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
+    leaf = next(leaf for leaf in leaves if leaf["path"] == path)
+    original = _agent_receipts.verify_agent_leaf(ctx.state, run, leaf)
+    marker = _control_flow.stop_marker(_agent_receipts.response_text(original.document), policy["dispositions"])
+    if marker is not None:
+        return {"producer": path, "result_sha256": original.receipt["result_sha256"], **marker}
+    return None
+
+
+def diagnostic_pending(ctx, run, path):
+    policy = run["admission"].get("stop_on")
+    if not policy or path != policy["producer"]:
+        return False
+    try:
+        return _verified_stop(ctx, run, policy) is not None
+    except (OSError, ValueError, RecursionError):
+        # Drain before recording the verification failure at the round boundary.
+        return True
+
+
 def diagnostic_exit(ctx, run):
     """Called after draining the live window and on recovery before any new reservation."""
     policy = run.get("admission", {}).get("stop_on")
@@ -284,13 +306,10 @@ def diagnostic_exit(ctx, run):
         return None
     path = policy["producer"]
     try:
-        leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
-        leaf = next(leaf for leaf in leaves if leaf["path"] == path)
-        original = _agent_receipts.verify_agent_leaf(ctx.state, run, leaf)
-        marker = _control_flow.stop_marker(_agent_receipts.response_text(original.document), policy["dispositions"])
+        marker = _verified_stop(ctx, run, policy)
     except (OSError, ValueError, RecursionError) as error:
         return _progression._end_failed_round(ctx, run, f"Invalid diagnostic result for {path}: {error}")
     if marker is None:
         return None
-    run["diagnostic_stop"] = {"producer": path, "result_sha256": original.receipt["result_sha256"], **marker}
-    return _progression.finalize_stopped(ctx.run_dir, run, f"diagnostic_stop:{marker['disposition']}", on_event=ctx.on_event)
+    run["diagnostic_stop"] = marker
+    return _progression.finalize_stopped(ctx.run_dir, run, f"diagnostic_stop:{marker['stop_disposition']}", on_event=ctx.on_event)

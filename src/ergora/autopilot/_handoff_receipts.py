@@ -20,6 +20,7 @@ from ergora.autopilot import (
     _store,
     _task_context,
     _tasks,
+    benchmark,
 )
 from ergora.autopilot.workspace import capture as ws_capture
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
@@ -212,7 +213,7 @@ def _verify_dependencies(
     verify_ctx: _LeafVerificationContext, leaf: dict, manifest_leaf: dict, originals: dict[str, _VerifiedLeaf],
 ) -> None:
     original = originals[leaf["path"]]
-    paths = manifest_leaf.get("leaf_depends_on", manifest_leaf["depends_on"])
+    paths = benchmark.upstream_paths(verify_ctx.run, leaf)
     producers = [originals[path] for path in paths]
     if any(producer.dispatch_round > original.dispatch_round for producer in producers):
         raise ValueError(f"Leaf {leaf['path']} cites a producer dispatched in a future round")

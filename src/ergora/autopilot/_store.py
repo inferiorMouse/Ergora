@@ -129,9 +129,14 @@ def driver_is_active(directory: Path) -> bool:
 
 
 def _stop_request(directory: Path) -> dict | None:
-    with _records.database(directory).connect() as db:
-        row = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND event='stop_requested' "
-                         "ORDER BY seq DESC LIMIT 1", (directory.name,)).fetchone()
+    return _read_latest_stop(directory)
+
+
+def _read_latest_stop(directory: Path) -> dict | None:
+    row = _records.database(directory).read_query(
+        lambda db: db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND event='stop_requested' "
+                              "ORDER BY seq DESC LIMIT 1", (directory.name,)).fetchone()
+    )
     return json.loads(row[0])["details"] if row else None
 
 
