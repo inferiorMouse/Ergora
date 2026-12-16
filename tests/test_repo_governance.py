@@ -29,7 +29,7 @@ TESTS_DIR = ROOT / "tests"
 
 # Monotonic debt ratchets — lower these numbers as cleanup lands; never raise them.
 CROSS_TEST_IMPORT_RATCHET = 0
-LEGACY_COMPLEXITY_EXEMPTION_MAX = 61
+LEGACY_COMPLEXITY_EXEMPTION_MAX = 32
 
 # Top-level packages must form a directed acyclic graph.
 ALLOWED_LEGACY_PACKAGE_CYCLE_EDGES = frozenset()
@@ -38,15 +38,11 @@ ALLOWED_LEGACY_SCC_PACKAGES = frozenset()
 LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/agents/active_fixed_check.py",
     "src/ergora/agents/backend_adapters/codex.py",
-    "src/ergora/agents/backend_adapters/deepseek.py",
     "src/ergora/agents/check_operations.py",
     "src/ergora/agents/invocation.py",
-    "src/ergora/agents/job_readback.py",
     "src/ergora/agents/job_tool.py",
-    "src/ergora/agents/packaging_consultation.py",
     "src/ergora/agents/recipient.py",
     "src/ergora/agents/recipient_gate.py",
-    "src/ergora/agents/replay.py",
     "src/ergora/agents/review_requests.py",
     "src/ergora/autopilot/_agent_receipts.py",
     "src/ergora/autopilot/benchmark.py",
@@ -54,49 +50,24 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/autopilot/tool_nodes.py",
     "src/ergora/configuration/registration_files.py",
     "src/ergora/configuration/registrations.py",
-    "src/ergora/configuration/verification.py",
-    "src/ergora/definitions/agents.py",
     "src/ergora/definitions/bundles.py",
-    "src/ergora/definitions/skills.py",
     "src/ergora/definitions/workflows.py",
-    "src/ergora/development/dags.py",
     "src/ergora/development/review/packets.py",
-    "src/ergora/development/review/sources.py",
     "src/ergora/evidence/handoff.py",
-    "src/ergora/evidence/original_jobs.py",
-    "src/ergora/execution/sandbox.py",
     "src/ergora/execution/verification.py",
     "src/ergora/graph/acceptance_projection.py",
     "src/ergora/graph/decision_receipts.py",
     "src/ergora/graph/frozen_plan.py",
-    "src/ergora/graph/receipts.py",
-    "src/ergora/graph/wake_evidence.py",
     "src/ergora/improvement/document_corrections.py",
     "src/ergora/improvement/kernel.py",
-    "src/ergora/improvement/research.py",
-    "src/ergora/improvement/skill_adoption.py",
-    "src/ergora/interfaces/composition_preview.py",
-    "src/ergora/interfaces/definitions_http.py",
-    "src/ergora/interfaces/improvement_http.py",
-    "src/ergora/interfaces/sessions_http.py",
-    "src/ergora/interfaces/tui.py",
     "src/ergora/interfaces/web.py",
     "src/ergora/issues/application.py",
-    "src/ergora/issues/candidates.py",
     "src/ergora/issues/writebacks.py",
     "src/ergora/operations/backups.py",
     "src/ergora/operations/services.py",
-    "src/ergora/operations/tools.py",
-    "src/ergora/runtime/action_observations.py",
-    "src/ergora/runtime/cluster_allocators.py",
     "src/ergora/runtime/gpu_guard.py",
     "src/ergora/runtime/gpu_pool.py",
-    "src/ergora/runtime/jobs/contract.py",
-    "src/ergora/runtime/jobs/k8s.py",
     "src/ergora/runtime/jobs/local.py",
-    "src/ergora/runtime/jobs/local_worker.py",
-    "src/ergora/storage/candidate_exports.py",
-    "src/ergora/storage/git.py",
 })
 
 # Modules importing optional extras (mcp/anyio, temporalio, fastapi/pydantic) that are not

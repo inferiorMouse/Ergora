@@ -80,6 +80,7 @@
     [
       "tests/test_readiness.py",
       "tests/test_research.py",
+      "tests/test_research_egress_and_clustering.py",
       "tests/test_schema_contracts.py",
       "tests/test_skills_evaluation.py",
       "tests/test_rsi_policy.py",

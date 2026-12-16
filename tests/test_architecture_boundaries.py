@@ -630,3 +630,30 @@ def test_sunset_contract(source, blocked):
 ])
 def test_version_contract(statement, blocked):
     assert _writes_version(ast.parse(statement)) is blocked
+
+
+def test_outbound_http_transport_is_centralized_in_storage_urls():
+    """Only storage/urls.py owns outbound HTTP openers/proxies (services.py keeps local Unix socket subclass)."""
+    forbidden_urllib = frozenset({"urlopen", "build_opener", "ProxyHandler"})
+    forbidden_http_client = frozenset({"HTTPConnection", "HTTPSConnection"})
+    root = Path(__file__).resolve().parents[1] / "src" / "ergora"
+    offenders: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("data/") or rel == "storage/urls.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "urllib.request":
+                for alias in node.names:
+                    if alias.name in forbidden_urllib:
+                        offenders.append((rel, f"urllib.request.{alias.name}"))
+            elif isinstance(node, ast.ImportFrom) and node.module == "http.client":
+                for alias in node.names:
+                    if alias.name in forbidden_http_client and not (rel == "operations/services.py" and alias.name == "HTTPConnection"):
+                        offenders.append((rel, f"http.client.{alias.name}"))
+            elif isinstance(node, ast.Attribute) and node.attr in (forbidden_urllib | forbidden_http_client):
+                if rel == "operations/services.py" and node.attr == "HTTPConnection":
+                    continue
+                offenders.append((rel, node.attr))
+    assert not offenders, f"Outbound HTTP transport must route through storage/urls.py: {offenders}"
