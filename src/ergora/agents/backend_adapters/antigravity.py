@@ -89,8 +89,8 @@ tools: ["finish"]
 _AGY_ISOLATED_EXEC_CODE = (
     "import os, shutil, subprocess, sys\n"
     "home, tmp, _mode = sys.argv[1:4]\n"
-    "network = {k: v for k, v in os.environ.items() if k.upper() in "
-    "('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')}\n"
+    "network = {k: v for k, v in os.environ.items() if k in ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', "
+    "'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE')}\n"
     "os.environ.clear()\n"
     "os.environ.update(network, PATH=os.defpath, LANG='C.UTF-8', SHELL='/bin/sh', XDG_RUNTIME_DIR=tmp)\n"
     "os.environ['HOME'] = home\n"
@@ -232,7 +232,7 @@ def _write_exclusive_text(path_or_name: Path | str, content: str, *, dir_fd: int
 
 
 def _agy_hook_config_json(name: str, hook_script: Path) -> str:
-    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(hook_script))}"
+    command = f"{shlex.quote(sys.executable)} -I -B {shlex.quote(str(hook_script))}"
     config = {
         name: {
             "PreToolUse": [
@@ -1503,8 +1503,8 @@ class AntigravityBackend(HeadlessCliBackend):
                 _register_git_proxy(protocol, proxy)
             rollback.pop_all()
         return [
-            sys.executable, "-I", str(Path(landlock.__file__).resolve()), "--policy-json", str(policy_file), "--",
-            sys.executable, "-I", "-c", _AGY_ISOLATED_EXEC_CODE, str(home), str(tmp), request.mode, str(executable),
+            sys.executable, "-I", "-B", str(Path(landlock.__file__).resolve()), "--policy-json", str(policy_file), "--",
+            sys.executable, "-I", "-B", "-c", _AGY_ISOLATED_EXEC_CODE, str(home), str(tmp), request.mode, str(executable),
             *argv[1:],
         ]
 
@@ -1534,7 +1534,7 @@ class AntigravityBackend(HeadlessCliBackend):
             rollback.pop_all()
         argv.extend(("--log-file", str(tmp / "cli.log")))
         return [
-            sys.executable, "-I", "-c", _AGY_WORKSPACE_EXEC_CODE, str(home), str(tmp),
+            sys.executable, "-I", "-B", "-c", _AGY_WORKSPACE_EXEC_CODE, str(home), str(tmp),
             str(executable), *argv[1:],
         ]
 

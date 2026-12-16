@@ -40,13 +40,27 @@ class Inventory(TypedDict, total=False):
     cursor: str | None
 
 
+def _cursor(cursor):
+    if cursor is None:
+        return None, None
+    if not isinstance(cursor, str) or not re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)?/[a-f0-9]{12,64}", cursor):
+        raise ValueError("Invalid inventory cursor")
+    before, last = cursor.split("/")
+    try:
+        datetime.fromisoformat(before)
+    except ValueError:
+        raise ValueError("Invalid inventory cursor") from None
+    return before, last
+
+
 def list_runs(state, **options: Unpack[Inventory]) -> dict:
     limit = _limit(options.get("limit", 20))
     cursor = options.get("cursor")
     since = options.get("since")
     if since:
         datetime.fromisoformat(since)
-    before, last = cursor.split("/", 1) if cursor else (None, None)
+    before, last = _cursor(cursor)
     rows = _reader(state).read_query(lambda db: db.execute("""
             SELECT run_id, project, status, updated_at, fencing_epoch,
                    coalesce(json_extract(document,'$.workflow.preset'),json_extract(document,'$.workflow.id'),
@@ -84,8 +98,24 @@ def _display(state, doc):
         db.execute("BEGIN")
         ops = db.execute("SELECT op_id,leaf_path,attempt_id,provider,state,fencing_epoch,updated_at FROM external_operations "
                          "WHERE run_id=? ORDER BY op_id LIMIT ?", (doc["run_id"], MAX_ROWS + 1))
-        prior = db.execute("SELECT document FROM optimizations WHERE project=? AND id GLOB 'rsi:*' ORDER BY id LIMIT ?",
-                           (doc["project"], MAX_ROWS + 1))
+        keys = [incident_clusters.incident_key(item) for item in doc["incidents"]]
+        refs = [item["ref_id"] for item in doc["evidence_refs"]]
+        # Reservation and NoChange records identify the run only through their sealed packet.
+        prior = db.execute("""
+            SELECT o.document FROM optimizations o LEFT JOIN artifact_blobs b
+            ON b.sha256=json_extract(o.document,'$.packet_blob')
+            WHERE o.project=:project AND o.id GLOB 'rsi:*' AND (
+                json_extract(o.document,'$.milestone_id')=:rid OR
+                json_extract(o.document,'$.cluster_key') IN (SELECT value FROM json_each(:keys)) OR
+                :rid IN (SELECT value FROM json_each(o.document,'$.run_ids')) OR
+                EXISTS (SELECT 1 FROM json_each(o.document,'$.evidence_refs') e
+                        WHERE e.value IN (SELECT value FROM json_each(:refs))
+                           OR CASE WHEN e.type='object' THEN json_extract(e.value,'$.run_id')=:rid END) OR
+                EXISTS (SELECT 1 FROM json_each(CAST(b.inline_blob AS TEXT),'$.runs') r
+                        WHERE json_extract(r.value,'$.run_id')=:rid))
+            ORDER BY o.id LIMIT :limit""",
+            {"project": doc["project"], "rid": doc["run_id"], "keys": json.dumps(keys),
+             "refs": json.dumps(refs), "limit": MAX_ROWS + 1})
         return incident_clusters.bounded_lists({**doc, "external_operations": (dict(op) for op in ops),
                                                 "decisions": (json.loads(value) for value, in prior)})
 
@@ -124,10 +154,25 @@ def _window(state, project, limit):
 def cluster_failures(state, *, project=None, window_runs=30, group_by="signature") -> dict:
     state = _reader(state)
     ids = _window(state, project, window_runs)
-    return incident_clusters.bounded_lists({"clusters": incident_clusters.clusters(_streams(state, ids, project), group_by), "execution_authorized": False})
+    groups = incident_clusters.clusters(_streams(state, ids, project), group_by)
+
+    def annotate(db):
+        projects = dict(db.execute("SELECT run_id, project FROM autopilot_runs WHERE run_id IN (SELECT value FROM json_each(?))",
+                                   (json.dumps(ids),)))
+        for group in groups:
+            owners = {projects[rid] for rid in group["run_ids"]}
+            dismissed = [owner for owner in owners if rsi_custody.is_advisory_dismissed(db, owner, group["cluster_key"])]
+            group["dismissed"] = len(dismissed) == len(owners)
+            if len(owners) > 1:
+                group["dismissed_projects"] = sorted(dismissed)
+        return incident_clusters.bounded_lists({"clusters": groups, "execution_authorized": False})
+
+    return state.read_query(annotate)
 
 
 def dismiss_advisory(state, *, project, cluster_key, reason=None) -> dict:
+    if not isinstance(cluster_key, str) or not re.fullmatch("[a-f0-9]{64}", cluster_key):
+        raise ValueError("Invalid cluster key")
     return rsi_custody.dismiss_advisory(state, project=project, cluster_key=cluster_key, reason=reason)
 
 
@@ -200,29 +245,60 @@ def _track_attempt(attempts, event):
         attempt["prompt_bytes"] = (d.get("resource_meter") or {}).get("prompt_bytes", d.get("prompt_bytes"))
 
 
-def _view(state, rid, options):
-    snap = _run_fence(state, rid, options.get("project"))
+def _projection(state, snap):
     try:
-        projected: dict = dict(observer_input.read_incident_projection(state, rid, project=snap["project"]))
-    except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
-        projected = {"attempts": [], "captures": [], "settlements": [], "completeness": "incomplete"}
-    attempts = {a["attempt"]: a for a in projected["attempts"]}
-    refs, incidents, seen, inputs = [], [], {}, {}
-    for event in _events(state, snap):
+        projected: dict = dict(observer_input.read_incident_projection(state, snap["run_id"], project=snap["project"]))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError) as error:
+        reason = str(error)[:256] if isinstance(error, ValueError) else type(error).__name__
+        projected = {"attempts": [], "captures": [], "settlements": [], "completeness": "incomplete",
+                     "integrity_errors": [f"Run evidence verification failed: {reason}"]}
+    if projected["completeness"] != "verified":
+        errors = projected.setdefault("integrity_errors", [])
+        for capture in projected["captures"]:
+            if capture["status"] != "verified":
+                errors.append(f"Workspace artifact ws-{capture['attempt']}.md: {capture['status']}")
+        for attempt in projected["attempts"]:
+            if not attempt.get("verified"):
+                errors.append(f"Attempt {attempt['attempt']} receipt or result digest unverified")
+        if not errors:
+            errors.append(f"Run {snap['run_id']} manifest or receipts unverified (manifest digest {snap['manifest_digest']})")
+    return projected
+
+
+def _incidents(events, options, attempts, refs, complete):
+    def observe(event, item):
         _track_attempt(attempts, event)
-        item = incident_clusters.failure(event, seen, inputs)
-        if item and _matches(item, options):
+        if not _matches(item or {}, options):
+            return False
+        if item or event["seq"] == 1:
+            refs.append(_reference(event["run_id"], "event", event["seq"], canonical_sha256(event)))
+        if item:
             attempt = attempts.get(item["attempt"], {})
-            verified = attempt.get("verified") and attempt["node"] == item["node"] and attempt.get("status") != "completed"
-            incidents.append({**item, "verified": bool(verified) and not event["details"].get("_truncated")})
-        if (item or event["seq"] == 1) and _matches(item or {}, options):
-            refs.append(_reference(rid, "event", event["seq"], canonical_sha256(event)))
+            verified = complete if item["attempt"] is None else (
+                attempt.get("verified") and attempt["node"] == item["node"] and attempt.get("status") != "completed")
+            item["verified"] = bool(verified) and not event["details"].get("_truncated")
+        return True
+
+    return list(incident_clusters.failures(events, observe=observe))
+
+
+def _view(state, rid, options):
+    number = options.get("round_number")
+    if number is not None and (type(number) is not int or number < 1):
+        raise ValueError("Invalid round number")
+    snap = _run_fence(state, rid, options.get("project"))
+    projected = _projection(state, snap)
+    attempts = {a["attempt"]: a for a in projected["attempts"]}
+    refs = []
+    incidents = _incidents(_events(state, snap), options, attempts, refs, projected["completeness"] == "verified")
     selected = [a for a in attempts.values() if _matches(a, options)]
     refs.extend(_reference(rid, "result", a["attempt"], a["result_sha256"]) for a in selected if a.get("result_sha256"))
     captures = [c for c in projected["captures"] if _matches(c, options)]
     refs.extend(_reference(rid, "workspace", c["attempt"], c["sha256"]) for c in captures if c.get("sha256"))
     rounds = {item["round"] for item in selected}
     settlements = [s for s in projected["settlements"] if s["round"] in rounds]
+    if not (selected or incidents or captures) and any(options.get(k) is not None for k in ("round_number", "leaf", "attempt")):
+        projected["warnings"] = ["No evidence matches the requested round, leaf or attempt"]
     return {"evidence_refs": refs, **snap, **projected, "execution_authorized": False, "attempts": selected,
             "settlements": settlements, "captures": captures, "incidents": incidents}
 
@@ -230,6 +306,8 @@ def _view(state, rid, options):
 def show_run(state, run_id, **options: Unpack[Selection]) -> dict:
     state = _reader(state)
     doc = _view(state, run_id, options)
+    if doc.get("warnings"):
+        raise ValueError(doc["warnings"][0])
     doc["rsi_advisory"] = advisory_hint(state, run_id, project=doc["project"])
     result = _display(state, doc)
     _recheck(state, doc)
@@ -255,8 +333,11 @@ def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
         return {"run_id": rid, "workflow_digest": doc.get("workflow_digest") or doc["manifest_digest"],
                 "skill_digests": skills, "attempt_count": len(doc["attempts"]),
                 "prompt_bytes": sum(a.get("prompt_bytes") or 0 for a in doc["attempts"]),
+                "warnings": doc.get("warnings", []), "integrity_errors": doc.get("integrity_errors", []),
                 "failures": doc["incidents"], "settlements": doc["settlements"], "completeness": doc["completeness"]}
     a, b = side(run_a, options.get("round_a")), side(run_b, options.get("round_b"))
+    if all(view.get("warnings") for view in views):
+        raise ValueError(views[0]["warnings"][0])
     for view in views:
         _recheck(state, view)
     changed = [k for k in a if k != "run_id" and a[k] != b[k]]
@@ -333,6 +414,8 @@ def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
         raise ValueError("Unknown evidence reference")
     raw = _read(state, doc, ref)
     _recheck(state, doc)
+    if offset > len(raw):
+        raise ValueError("Read offset exceeds artifact size")
     data = raw[offset:offset + length]
     if pattern := options.get("grep_pattern"):
         data = _grep(data, pattern)
@@ -343,12 +426,16 @@ def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
 
 
 def _corroborated(group, views):
+    witnesses = {}
     for rid in group["run_ids"]:
         view = views[rid]
-        if view["completeness"] != "verified" or not any(
-                i["verified"] and i["signature"] == group["signature"] and i["taxonomy"] == group["taxonomy"]
-                for i in view["incidents"]):
+        item = next((i for i in view["incidents"] if i["verified"] and
+                     incident_clusters.incident_key(i) == group["cluster_key"]), None)
+        if view["completeness"] != "verified" or item is None:
             return False
+        ref = next(r for r in view["evidence_refs"] if r["kind"] == "event" and r["key"] == item["seq"])
+        witnesses[rid] = {"seq": item["seq"], "ref_id": ref["ref_id"]}
+    group["witnesses"] = witnesses
     return True
 
 
@@ -374,6 +461,9 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     for doc in views.values():
         _recheck(state, doc)
     snapshots = [{k: doc[k] for k in ("run_id", "fencing_epoch", "latest_seq", "completeness")} for doc in views.values()]
+    for snapshot in snapshots:
+        if errors := views[snapshot["run_id"]].get("integrity_errors"):
+            snapshot["integrity_errors"] = errors
     body = {"project": project, "milestone": milestone, "runs": snapshots, "incidents": clusters,
             "evidence_refs": refs, "execution_authorized": False}
     packet = incident_clusters.bounded_lists({**body, "incident_id": canonical_sha256(body)}, MAX_OUTPUT_BYTES - 100)

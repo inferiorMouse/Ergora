@@ -23,6 +23,9 @@ from ergora.configuration import validation as contracts
 ])
 def test_complete_native_identity_and_context_are_shared_without_running_tasks(source, monkeypatch, provider, auth_header, auth_value, path):
     monkeypatch.setenv('ERGORA_FIXTURE_ISSUE_TOKEN', 'fixture-token')
+    monkeypatch.setenv('http_proxy', source.url)
+    monkeypatch.setenv('no_proxy', '')
+    monkeypatch.setenv('NO_PROXY', '')
     bind(source, provider, token_env='ERGORA_FIXTURE_ISSUE_TOKEN')  # noqa: S106
     body = '权限与Skill不受工单文本修改。' * 8000
     document = native(provider, body)

@@ -10,19 +10,20 @@ import uuid
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPException
 from ipaddress import IPv6Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import EllipsisType
 from typing import NamedTuple, Self
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
 
 from ergora.configuration import catalog as components
 from ergora.improvement.case_markdown import split_front_matter
+from ergora.storage import urls
 from ergora.storage.assets import canonical_sha256, decode_record
 from ergora.storage.state import State, WalWithoutShmError, file_lock, now, open_database, tracked_connection
-from ergora.storage.urls import parse_http_url
 
 
 def parse_expiry(value: str | None) -> datetime | None:
@@ -367,11 +368,6 @@ def restore(state: State, project_id: str, memory_id: str, revision: int, expect
                 expires_at=selected.get("expires_at"))
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _job(binding: dict, operation: str, payload: dict) -> dict:
     from ergora.configuration.bindings import validate_binding
 
@@ -385,13 +381,19 @@ def _job(binding: dict, operation: str, payload: dict) -> dict:
         headers["Authorization"] = f"Bearer {token}"
     request = Request(binding["endpoint"].rstrip("/") + "/" + operation,
                       data=json.dumps(payload).encode(), headers=headers)
+    proxy = urls.parse_proxy_policy(binding)
     try:
-        with build_opener(ProxyHandler({}), _NoRedirectHandler()).open(request, timeout=15) as response:
+        with urls.open_http(request, timeout=15, policy=proxy) as response:
             data = response.read(2_000_001)
     except HTTPError as error:
         if 300 <= error.code < 400:
             error.close()
             raise ValueError(f"ReMe {operation} refused HTTP redirect ({error.code})") from None
+        error.close()
+        raise ValueError(f"ReMe {operation} failed (HTTP {error.code})") from None
+    except (OSError, ValueError, HTTPException):
+        if proxy.via_proxy:
+            raise ValueError("ReMe proxy transport failed") from None
         raise
     if len(data) > 2_000_000:
         raise ValueError("ReMe response exceeded 2 MB")
@@ -421,7 +423,7 @@ class _MirrorChange:
             payload.update(name=doc["id"], content=doc["text"], metadata={
                 "ergora_project": row["project"], "ergora_revision": doc["revision"],
                 "source": doc["source"], "expires_at": doc.get("expires_at")})
-        url = parse_http_url(json.loads(row["binding"])["endpoint"])
+        url = urls.parse_http_url(json.loads(row["binding"])["endpoint"])
         host = str(IPv6Address(url.hostname)) if ":" in url.hostname else url.hostname
         port = url.port or (443 if url.scheme == "https" else 80)
         lock_name = canonical_sha256((url.scheme, host, port, url.path.rstrip("/"), path)) + ".lock"

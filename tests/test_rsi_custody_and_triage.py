@@ -14,6 +14,7 @@ from fixtures import workflow_support
 from ergora.autopilot import _sources, engine, observer_input
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import incident_clusters
 from ergora.improvement import rsi_custody as rsi
 from ergora.interfaces import cli
 from ergora.operations import experience
@@ -33,7 +34,7 @@ def _cli(state, capsys, *args):
     return json.loads(result.out)
 
 
-def _seed(state, rid, *, digest=None, failure=None, workflow="review"):
+def _seed(state, rid, *, digest=None, failure=None, workflow="review", retry=True):
     status = "failed" if failure else "completed"
     stamp = now()
     run = {"run_id": rid, "project": "demo", "workflow": {"id": workflow}, "selected_digest": digest,
@@ -41,7 +42,7 @@ def _seed(state, rid, *, digest=None, failure=None, workflow="review"):
     with state.transaction() as db:
         db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
                    (rid, "demo", status, json.dumps(run), stamp))
-        for seq in range(1, 5 if failure else 3):
+        for seq in range(1, 5 if failure and retry else 3):
             kind = "leaf_dispatched" if seq % 2 else ("leaf_failed" if failure else "leaf_completed")
             details = {"agent_run_id": rid + str((seq + 1) // 2), "node": _NODE, "round": 1}
             if kind == "leaf_dispatched":
@@ -317,9 +318,23 @@ def test_no_change_single_layer_and_key_stability(state, packet, replay):
     ("native process cleanup unconfirmed", "infra_host_defect"),
 ])
 def test_production_failure_classes(state, error, expected):
-    _seed(state, "f"*16, failure=error)
+    _seed(state, "f"*16, failure=error, retry=False)
     clusters = experience.cluster_failures(state)["clusters"]
     assert next(g for g in clusters if g["signature"] == error)["taxonomy"] == expected
+
+
+def test_triage_selects_only_the_escalating_retry(state):
+    ids = ["e" * 16, "f" * 16]
+    for rid in ids:
+        _seed(state, rid, failure="invalid tool")
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="one")
+    group, = packet["incidents"]
+    assert group["taxonomy"] == "infra_host_defect" and group["run_ids"] == ids
+    refs = incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
+    assert refs == [ref["ref_id"] for ref in packet["evidence_refs"] if ref["key"] == 4]
+    group.update(taxonomy="infra_agent_caused", cluster_key=canonical_sha256(["infra_agent_caused", _NODE, "signature", "invalid tool"]))
+    with pytest.raises(ValueError, match="Failure absent"):
+        incident_clusters.verify_triage_evidence(state, packet, group["cluster_key"])
 
 
 def test_triage_skill_sync():
@@ -580,3 +595,16 @@ def test_read_only_verification_and_decision_inventory(state, packet):
             verify_blob(state, invalid)
     assert rsi.list_optimizations(state)["decisions"] == [reservation]
     assert files() == before
+
+
+def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(state, packet):
+    digest = "e" * 64
+    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+    for letter, error in zip("bcd", ("guard rejected", "gateway 503", "budget exhausted"), strict=True):
+        _seed(state, letter * 16, digest=digest, failure=error)
+    metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
+    assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["budget_exhausted"]
+    record = rsi.reserve_triage(state, project="demo", packet=packet)
+    assert experience.show_run(state, _FIRST)["decisions"] == [record]
+    assert experience.show_run(state, "b" * 16)["decisions"] == []
