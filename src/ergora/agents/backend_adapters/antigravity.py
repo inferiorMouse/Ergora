@@ -26,7 +26,7 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.quota import has_diagnostic_payload, iter_json_lines, read_bounded_tail
-from ergora.agents.git_proxy import GIT_STORE_AUTH_ENV, GIT_STORE_SOCKET_ENV, GitObjectProxyServer
+from ergora.agents.repository.git_proxy import GIT_STORE_AUTH_ENV, GIT_STORE_SOCKET_ENV, GitObjectProxyServer
 from ergora.configuration import catalog as components
 from ergora.evidence.mcp_cleanup import (
     launch_scope,
@@ -102,7 +102,7 @@ _AGY_ISOLATED_EXEC_CODE = (
     "try:\n"
     "    try:\n"
     "        from importlib.util import find_spec\n"
-    "        available = find_spec('ergora.agents.mcp') is not None\n"
+    "        available = find_spec('ergora.agents.mcp.server') is not None\n"
     "    except (ImportError, OSError):\n"
     "        available = False\n"
     "    if not available:\n"

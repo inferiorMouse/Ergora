@@ -517,11 +517,11 @@ def test_standalone_check_runs_registered_oracle_and_rereads_original_receipt(re
     from fixtures.registrations_support import fixed_checks
     from fixtures.workflow_support import grant
 
-    from ergora.agents import check_operations
+    from ergora.agents.checks import check_operations
     from ergora.configuration.verification import snapshot
     from ergora.definitions import workflows
-    from ergora.development.review import packets
     from ergora.execution.sandbox import container_identity
+    from ergora.review import packets
 
     boundary = container_identity()
     if boundary is None:

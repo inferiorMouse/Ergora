@@ -163,7 +163,7 @@ def test_label_prepare_cli_and_protected_http_use_the_shared_writeback_lifecycle
     pytest.importorskip('fastapi')
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     command = ['--home', str(labelled.state.root), 'project', 'issue', 'writeback-label-prepare', 'demo', 'task',
         '--revision', str(labelled.revision), '--run-id', 'original-run', '--candidate-sha', '6' * 40,

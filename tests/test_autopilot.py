@@ -41,48 +41,31 @@ from fixtures.workflow_support import (
     ref as workflow_ref,
 )
 
+import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.runs as agent_runs
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.skills as skills
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import mcp_scope, run_admission, run_inspection
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission
 from ergora.agents.backend_adapters import headless
-from ergora.agents.flow_map import FlowMapBlocked
-from ergora.autopilot import (
-    _admission,
-    _agent_receipts,
-    _capacity,
-    _completion,
-    _decisions,
-    _dispatch,
-    _events,
-    _feedback,
-    _invocation,
-    _outcomes,
-    _progression,
-    _projections,
-    _provenance,
-    _routing,
-    _scheduler,
-    _settlement,
-    _snapshots,
-    _store,
-    _task_context,
-    _tasks,
-    _tickets,
-    _types,
-    _upstream,
-    _views,
-    engine,
-    handoff,
-    profiles,
-    supervisor,
-)
-from ergora.autopilot.workspace import identity as ws_identity
+from ergora.agents.workflows.flow_map import FlowMapBlocked
+from ergora.autopilot import handoff, supervisor
+from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes, _routing
+from ergora.autopilot.coordination import _scheduler, engine
+from ergora.autopilot.dispatch import _dispatch, _invocation
+from ergora.autopilot.inputs import _admission, _provenance, _snapshots, _views
+from ergora.autopilot.policy import _types, profiles
+from ergora.autopilot.prompts import _capacity, _feedback, _task_context, _tasks, _tickets, _upstream
+from ergora.autopilot.settlement import _decisions, _progression, _settlement
+from ergora.autopilot.state import _events, _projections, _store
+from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.configuration import projects
-from ergora.development.review import findings
 from ergora.evidence import mcp_cleanup
-from ergora.interfaces import _tui_progress, autopilot_cli, cli, tui
+from ergora.interfaces import cli
+from ergora.interfaces.terminal import autopilot_cli
+from ergora.interfaces.tui import _tui_progress, tui
+from ergora.review import findings
 from ergora.runtime import landlock
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -1985,7 +1968,7 @@ def release_native_stop(monkeypatch):
 def test_live_stop_with_corrupt_round(tmp_path, monkeypatch, release_native_stop, number):
     from concurrent.futures import ThreadPoolExecutor
 
-    from ergora.autopilot import _rounds
+    from ergora.autopilot.state import _rounds
 
     state, _ = _make_project(tmp_path, "ap-proj")
     started = tmp_path / "pid"
@@ -6194,7 +6177,7 @@ def _install_mixed_skill_attachment_workflow(state: State, stage: Path, wf_id: s
 
 
 def test_autopilot_admission_text_only_skill_attachment_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from ergora.agents import mcp_scope
+    import ergora.agents.mcp.scope as mcp_scope
 
     state, _ = _make_project(tmp_path)
     wf_id = _install_mixed_skill_attachment_workflow(state, tmp_path / "bundles", "attachment-review")
@@ -7279,7 +7262,7 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
     ],
 )
 def test_start_run_with_review_packet_verifies_and_freezes_candidate_evidence(tmp_path: Path, mode, mismatch):
-    from ergora.development.review import packets as review_packets
+    from ergora.review import packets as review_packets
 
     state, repo = _make_project(tmp_path)
     env = {
@@ -7787,7 +7770,7 @@ def test_after_gate_settled_during_publication_drains_booked_independent_leaf(tm
 def test_shell_free_hotspot_from_selected_review_packet(tmp_path, monkeypatch, inline):
     from fixtures.review_support import make_packet_source
 
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     repo, _, options = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
@@ -7803,7 +7786,7 @@ def test_shell_free_hotspot_from_selected_review_packet(tmp_path, monkeypatch, i
         import tempfile
 
         client = pytest.importorskip("fastapi.testclient")
-        from ergora.interfaces.web import create_app
+        from ergora.interfaces.http.web import create_app
 
         link = tmp_path / "linked-temp"
         link.symlink_to(tmp_path, target_is_directory=True)
@@ -7834,7 +7817,7 @@ def test_shell_free_hotspot_from_selected_review_packet(tmp_path, monkeypatch, i
 def test_hotspot_packets_survive_admission_rollback_and_share_only_identical_snapshots(tmp_path, monkeypatch):
     from fixtures.review_support import make_packet_source
 
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     repo, _, options = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
@@ -7960,8 +7943,10 @@ def test_autopilot_rejects_continue_after_failure_before_publication(tmp_path):
 def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     from fixtures.review_support import make_packet_source, packet_git
 
-    from ergora.agents import mcp_scope, mcp_view, repo_views
-    from ergora.development.review import packets
+    import ergora.agents.mcp.scope as mcp_scope
+    import ergora.agents.mcp.view as mcp_view
+    from ergora.agents.repository import repo_views
+    from ergora.review import packets
 
     repo, anchor, options = make_packet_source(tmp_path)
     directory = tmp_path / "packet"
@@ -8064,8 +8049,9 @@ def test_bundled_workspace_loop_coverage(tmp_path, preset, expected_status):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_path):
-    from ergora.agents import mcp_scope, mcp_view
-    from ergora.autopilot import _store
+    import ergora.agents.mcp.scope as mcp_scope
+    import ergora.agents.mcp.view as mcp_view
+    from ergora.autopilot.state import _store
 
     state, repo = _make_project(tmp_path)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
@@ -8403,7 +8389,7 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
 def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     from fixtures.workflow_support import definition, imported
 
-    from ergora.autopilot import _store
+    from ergora.autopilot.state import _store
 
     state, _ = _make_project(tmp_path)
 
@@ -8658,8 +8644,9 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
 def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(tmp_path):
-    from ergora.agents import mcp_scope, mcp_view
-    from ergora.autopilot import _store
+    import ergora.agents.mcp.scope as mcp_scope
+    import ergora.agents.mcp.view as mcp_view
+    from ergora.autopilot.state import _store
 
     state, repo = _make_project(tmp_path)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
@@ -8794,9 +8781,9 @@ def test_execution_capability_matrix_distinguishes_operations(abi, monkeypatch):
 
 
 def test_denied_blackbox_profile_blocks_before_dispatch(tmp_path, monkeypatch):
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
     from ergora.execution import capabilities as tools
-    from ergora.runtime import isolation
+    from ergora.runtime.jobs import isolation
 
     state, _ = _make_project(tmp_path)
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 0, ""))
@@ -8824,7 +8811,7 @@ def test_denied_blackbox_profile_blocks_before_dispatch(tmp_path, monkeypatch):
 
 
 def test_blackbox_requalification_stop_retains_unsent_terminal(tmp_path, monkeypatch):
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state, _ = _make_project(tmp_path)
     stopped = False
@@ -8847,7 +8834,7 @@ def test_blackbox_requalification_stop_retains_unsent_terminal(tmp_path, monkeyp
 def _packet_review(tmp_path, *, large=False):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     repo, _, options = make_packet_source(tmp_path)
     if large:
@@ -9031,7 +9018,7 @@ def review_candidates(tmp_path, monkeypatch):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     if sys.platform != "linux":
         pytest.skip("Native reviewer receipt replay requires Linux")
@@ -9306,7 +9293,7 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
 def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leaves(tmp_path, capsys):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
-    from ergora.development.review import packets, preflight
+    from ergora.review import packets, preflight
 
     repo, _, options = make_packet_source(tmp_path)
     (repo / "src/auth_api.py").write_text("enabled = True\n")
@@ -9441,7 +9428,7 @@ def test_run_and_event_survive_process_exit_at_commit(tmp_path):
     code = """import os, sys
 from pathlib import Path
 from ergora.storage.state import State
-from ergora.autopilot import _events, _store
+from ergora.autopilot.state import _events, _store
 state = State(Path(sys.argv[1]))
 directory, run = _store.load_run_state(state, sys.argv[2])
 if sys.argv[3] == "rollback":
@@ -9576,7 +9563,7 @@ def test_notes_racing_leaf_and_window_commits(tmp_path, monkeypatch, outcome, st
             races.append("competing")
             writer = """import sys
 from pathlib import Path
-from ergora.autopilot import engine
+from ergora.autopilot.coordination import engine
 from ergora.storage.state import State
 engine.append_note(State(Path(sys.argv[1])), sys.argv[2], "competing")
 """
@@ -9788,7 +9775,8 @@ def test_project_skill_scopes_eager_budget_and_run_opt_out(tmp_path, capsys, mon
 
 def test_isolation_diagnostics_only_for_observed_reductions(tmp_path, monkeypatch, capsys):
     from ergora.agents.backend_adapters.codex import CodexBackend
-    from ergora.autopilot import _isolation_hints, tool_nodes
+    from ergora.autopilot.attempts import tool_nodes
+    from ergora.autopilot.policy import _isolation_hints
 
     state, _ = _make_project(tmp_path)
     admission = {"execution_capabilities": {
@@ -9845,7 +9833,7 @@ def test_isolation_diagnostics_only_for_observed_reductions(tmp_path, monkeypatc
 
 
 def test_review_rotation_uses_remaining_families_when_a_third_destination_is_blocked():
-    from ergora.agents import graph_bindings
+    from ergora.agents.workflows import graph_bindings
 
     bindings = [
         {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
@@ -9943,7 +9931,7 @@ def test_start_stream_format_uses_last_option_on_argument_error(capsys):
 
 def test_http_followup_review_accepts_only_inline_packet(review_candidates):
     client = pytest.importorskip("fastapi.testclient")
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, config, first, packet = review_candidates
     candidate = packet(2)
@@ -10040,8 +10028,8 @@ def test_bundle_capacity_types(tmp_path, strict):
 
 
 def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_path):
-    from ergora.agents import job_tool
-    from ergora.autopilot import tool_nodes
+    from ergora.agents.tools import job_tool
+    from ergora.autopilot.attempts import tool_nodes
     from ergora.runtime.jobs import JobHandle, JobObservation
     from ergora.runtime.jobs.contract import resource_name
     from ergora.storage.assets import write_immutable_record

@@ -369,7 +369,7 @@ def test_blackbox_streams_frozen_input_and_recovers_original_output(tmp_path, mo
     from pathlib import Path
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
     from ergora.runtime.jobs.contract import resource_name
 
     repo = tmp_path / "repo"
@@ -433,7 +433,7 @@ def test_blackbox_rejects_escaped_changed_and_oversize_files(tmp_path, fault):
     import time
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -474,7 +474,7 @@ def test_consumer_stages_only_its_frozen_producer_output(tmp_path, monkeypatch):
     import time
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 1, "repo": str(tmp_path)})
     def run(op, req):

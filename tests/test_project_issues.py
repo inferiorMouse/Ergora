@@ -129,7 +129,7 @@ def test_cli_http_and_descriptors_share_the_actual_read_use_case(source):
     pytest.importorskip('httpx')
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     bind(source, 'gitlab')
     source.raw = json.dumps(native('gitlab', None)).encode()

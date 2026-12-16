@@ -14,13 +14,19 @@ from fixtures import autopilot_support as persistence
 from fixtures.review_support import make_restricted_composition_prepared
 from fixtures.workflow_support import EXAMPLES, child, definition, grant, imported, leaf, ref
 
-from ergora.agents import graph_inspection, run_admission, run_inspection, runs, workflow_tools
-from ergora.autopilot import _events, engine, handoff
+from ergora.agents import run_inspection, runs
+from ergora.agents.attempts import run_admission
+from ergora.agents.tools import workflow_tools
+from ergora.agents.workflows import graph_inspection
+from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.state import _events
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.graph import task_acceptance
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock
+from ergora.runtime.process import processes
 from ergora.storage.state import State
 
 EPOCH = 1_700_000_000

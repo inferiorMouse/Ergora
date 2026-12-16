@@ -15,13 +15,15 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from ergora.autopilot import observer_input
+from ergora.autopilot.coordination import observer_input
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import rsi_artifacts
 from ergora.improvement import rsi_custody as custody
-from ergora.interfaces import cli, exp_cli
+from ergora.interfaces import cli
+from ergora.interfaces.terminal import exp_cli
 from ergora.operations import experience
-from ergora.runtime import landlock, process_identity
+from ergora.runtime import landlock
+from ergora.runtime.process import process_identity
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
 from ergora.storage.state import State, now

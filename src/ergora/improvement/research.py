@@ -165,7 +165,7 @@ def _download(transfer, check, progress):
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(target=_fetch_source, args=(transfer, sender, os.getpid(), gate), daemon=True)
     if os.name == "nt":
-        from ergora.runtime.windows_job import Job
+        from ergora.runtime.process.windows_job import Job
         lifetime = Job()
     else:
         lifetime = nullcontext()

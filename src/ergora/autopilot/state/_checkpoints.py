@@ -1,0 +1,311 @@
+"""Checkpoint gates, deadlines, cursor selection and node release."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ergora.agents.tools import workflow_tools
+from ergora.autopilot.policy import profiles
+from ergora.autopilot.policy._types import ClockFn, DecisionOptions, EventCallback, current_epoch, format_epoch
+from ergora.autopilot.state import _store
+from ergora.autopilot.workspace.execution import rollback as ws_rollback
+from ergora.review import ledger
+from ergora.storage.assets import canonical_sha256
+from ergora.storage.state import now
+
+
+def resolve_checkpoint_target(target: str, leaves: list[dict[str, Any]]) -> str:
+    """Resolve a full leaf path, unique suffix (e.g. ``kernel/assess``), or ``final_accept``."""
+    canonical = profiles.validate_checkpoint_target(target)
+    if canonical == profiles.FINAL_ACCEPT_GATE:
+        return canonical
+    paths = [leaf["path"] for leaf in leaves]
+    if canonical in paths:
+        return canonical
+    exact_short = [leaf["path"] for leaf in leaves if leaf["short_path"] == canonical]
+    if len(exact_short) == 1:
+        return exact_short[0]
+    suffix_matches = [path for path in paths if path.endswith("/" + canonical)]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    if len(suffix_matches) > 1:
+        raise ValueError(f"Ambiguous checkpoint target {target!r}; matches: {', '.join(suffix_matches)}")
+    valid = ", ".join([*(leaf["short_path"] for leaf in leaves), profiles.FINAL_ACCEPT_GATE])
+    raise ValueError(f"Unknown checkpoint target {target!r}; valid targets: {valid}")
+
+
+def resolve_checkpoint_map(
+    raw_checkpoints: dict[str, dict[str, str]],
+    leaves: list[dict[str, Any]],
+) -> dict[str, dict[str, str]]:
+    resolved: dict[str, dict[str, str]] = {}
+    origins: dict[str, str] = {}
+    for target, spec in raw_checkpoints.items():
+        canonical = resolve_checkpoint_target(target, leaves)
+        normalized = dict(spec)
+        if canonical in resolved and resolved[canonical] != normalized:
+            raise ValueError(
+                f"Conflicting checkpoint policies for {canonical!r} from {origins[canonical]!r} and {target!r}"
+            )
+        resolved[canonical] = normalized
+        origins[canonical] = target
+    return resolved
+
+
+def gate_for_leaf(run: dict[str, Any], leaf_path: str) -> dict[str, str]:
+    specific = run["checkpoints"].get(leaf_path)
+    if specific is not None:
+        return specific
+    return {"mode": run["config"]["default_gate"], "when": "before"}
+
+
+def external_action(run: dict, leaf: dict) -> bool:
+    binding = run.get("admission", {}).get("tool_bindings", {}).get(leaf["path"])
+    if not binding or workflow_tools.is_read_only_analyzer(binding["capability"]):
+        return False
+    permissions = leaf["permissions"]
+    return bool(permissions["write"] or permissions["network"] or binding["intent"].get("shared_export"))
+
+
+def action_digest(record: dict) -> str:
+    return canonical_sha256({key: value for key, value in record.items() if key != "operation_id"})
+
+
+def require_action_approval(run: dict, leaf: dict, record: dict) -> None:
+    if external_action(run, leaf) and not any(
+        entry["node"] == leaf["path"] and entry["round"] == run["round"] and entry["action"] == "approve"
+        and entry.get("action_sha256") == action_digest(record) for entry in reversed(run["decision_history"])
+    ):
+        raise ValueError(f"{leaf['path']}: external action differs from the approved request")
+
+
+def needs_before_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: dict[str, Any]) -> bool:
+    gate = gate_for_leaf(run, leaf["path"])
+    return (
+        gate["mode"] == "human"
+        and gate["when"] in ("before", "both")
+        and int(nstate.get("before_approved_round", 0)) < int(run["round"])
+    )
+
+
+def needs_after_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: dict[str, Any]) -> bool:
+    gate = gate_for_leaf(run, leaf["path"])
+    completed_round = int(nstate.get("completed_round") or run["round"])
+    return (
+        nstate["status"] == "completed" and bool(nstate.get("last_run_id"))
+        and gate["mode"] == "human"
+        and gate["when"] in ("after", "both")
+        and int(nstate.get("after_approved_round", 0)) < completed_round
+    )
+
+
+def sync_cursor(run: dict[str, Any]) -> int:
+    """Advance run['cursor'] over the contiguous completed and after-approved prefix."""
+    leaves = run["leaves"]
+    cursor = max(0, int(run.get("cursor", 0)))
+    while cursor < len(leaves):
+        leaf = leaves[cursor]
+        nstate = run["node_states"][leaf["path"]]
+        if nstate["status"] != "completed" or needs_after_checkpoint(run, leaf, nstate):
+            break
+        cursor += 1
+    run["cursor"] = cursor
+    return cursor
+
+
+def checkpoint_expiry(run: dict[str, Any], clock: ClockFn | None) -> tuple[float | None, str | None]:
+    ttl = run["config"]["budget"].get("checkpoint_ttl_seconds")
+    if ttl is None:
+        return None, None
+    deadline = current_epoch(clock) + float(ttl)
+    return deadline, format_epoch(deadline)
+
+
+def new_decision_id(run: dict[str, Any], node: str, phase: str) -> str:
+    seq = len(run["decision_history"]) + 1
+    seed = {"run_id": run["run_id"], "seq": seq, "round": run["round"], "node": node, "phase": phase}
+    return canonical_sha256(seed)[:16]
+
+
+class InvalidCheckpointExpiry(ValueError):
+    """A saved expiry exists but cannot be interpreted as a deadline."""
+
+
+def require_checkpoint_clock(run: dict, clock: ClockFn | None) -> None:
+    if "owner_clock" in run and clock is not None:
+        raise ValueError("Owner-backed Autopilot decisions require the authoritative clock")
+
+
+def checkpoint_is_due(run: dict, clock: ClockFn | None) -> bool:
+    require_checkpoint_clock(run, clock)
+    pending = run.get("pending_decision")
+    deadline = pending.get("expires_at_epoch") if isinstance(pending, dict) else None
+    if deadline is None:
+        return False
+    if type(deadline) is not int and (type(deadline) is not float or not math.isfinite(deadline)):
+        raise InvalidCheckpointExpiry("Saved Autopilot checkpoint expires_at_epoch must be a finite number or null")
+    return current_epoch(clock) > deadline
+
+
+def expire_if_past_deadline(
+    run_dir: Path,
+    run: dict[str, Any],
+    clock: ClockFn | None,
+    *,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any] | None:
+    return expire_checkpoint(run_dir, run, on_event=on_event) if checkpoint_is_due(run, clock) else None
+
+
+def expire_checkpoint(run_dir: Path, run: dict[str, Any], *, on_event: EventCallback | None = None) -> dict[str, Any]:
+    """Settle an overdue decision with its verified round history."""
+    pending = run["pending_decision"]
+    run["status"] = "expired"
+    run["stop_reason"] = f"Checkpoint {pending['short_node']} ({pending['phase']}) expired at {pending['expires_at']}"
+    run["pending_decision"] = None
+    run["finished_at"] = now()
+    details = {key: pending[key] for key in ("decision_id", "node", "short_node")}
+    persisted = _store.save_run_state(run_dir, run, changes=[("run_expired", details)], on_event=on_event)
+    ws_rollback.clear_rollback_intent(run_dir, str(pending["decision_id"]))
+    return persisted
+
+
+def _normalize_fallback_request(
+    action: str,
+    fallback_backend: str | None,
+    fallback_model: str | None,
+) -> tuple[str | None, str | None]:
+    if action != "retry" and (fallback_backend is not None or fallback_model is not None):
+        raise ValueError("fallback_backend and fallback_model overrides are only supported with action='retry'")
+    if fallback_backend is None:
+        if fallback_model is not None:
+            raise ValueError("--fallback-model requires --fallback-backend")
+        return None, None
+    if not isinstance(fallback_backend, str) or not fallback_backend.strip() or "\x00" in fallback_backend:
+        raise ValueError("fallback_backend must be a non-empty backend name")
+    norm_backend = fallback_backend.strip()
+    if len(norm_backend) > 64:
+        raise ValueError("fallback_backend exceeds 64 characters")
+    if fallback_model is None:
+        return norm_backend, None
+    if not isinstance(fallback_model, str) or not fallback_model.strip() or any(ch in fallback_model for ch in ("\r", "\n", "\x00")):
+        raise ValueError("fallback_model must be a non-empty single-line model identifier")
+    norm_model = fallback_model.strip()
+    if len(norm_model) > 256:
+        raise ValueError("fallback_model exceeds 256 characters")
+    return norm_backend, norm_model
+
+
+def _normalize_extend_overrides(
+    action: str, wall_seconds: int | None, max_rounds: int | None,
+) -> tuple[int | None, int | None]:
+    if action != "extend" and (wall_seconds is not None or max_rounds is not None):
+        raise ValueError("wall_seconds and max_rounds overrides are only supported with action='extend'")
+    if action != "extend":
+        return None, None
+    if wall_seconds is None and max_rounds is None:
+        raise ValueError("Action 'extend' requires at least one of --wall-seconds or --max-rounds")
+    norm_wall = (
+        profiles._require_int_range(wall_seconds, "budget.wall_seconds", 10, profiles.MAX_WALL_SECONDS)
+        if wall_seconds is not None
+        else None
+    )
+    norm_rounds = (
+        profiles._require_int_range(max_rounds, "budget.max_rounds", 1, profiles.MAX_ROUNDS)
+        if max_rounds is not None
+        else None
+    )
+    return norm_wall, norm_rounds
+
+
+def _normalize_rollback_target(
+    action: str, to_round: int | None, blockers: Sequence[str] | None,
+) -> int | None:
+    if action != "rollback":
+        if to_round is not None:
+            raise ValueError("to_round is only supported with action='rollback'")
+        return None
+    if type(to_round) is not int or to_round < 1:
+        raise ValueError("Action 'rollback' requires --to-round as an integer >= 1")
+    if blockers:
+        raise ValueError("carryover_blockers is not supported with action='rollback'")
+    return to_round
+
+
+@dataclass(frozen=True)
+class DecisionRequest:
+    action: str
+    note: str | None
+    carryover_blockers: tuple[str, ...]
+    wall_seconds: int | None = None
+    max_rounds: int | None = None
+    to_round: int | None = None
+    fallback_backend: str | None = None
+    fallback_model: str | None = None
+    slice_budget_waiver: str | None = None
+    finding_adjudications: tuple[dict[str, str], ...] = ()
+
+    @classmethod
+    def from_options(
+        cls,
+        action: str,
+        options: DecisionOptions,
+        blockers: Sequence[str] | None = None,
+    ) -> DecisionRequest:
+        if action not in ("approve", "revise", "abort", "extend", "rollback", "retry"):
+            raise ValueError("Decision action must be 'approve', 'revise', 'abort', 'extend', 'rollback', or 'retry'")
+        norm_wall, norm_rounds = _normalize_extend_overrides(action, options.wall_seconds, options.max_rounds)
+        norm_to_round = _normalize_rollback_target(action, options.to_round, blockers)
+        norm_backend, norm_model = _normalize_fallback_request(
+            action, options.fallback_backend, options.fallback_model,
+        )
+        cleaned = (options.note.strip() or None) if isinstance(options.note, str) else None
+        if cleaned and len(cleaned) > 16_384:
+            raise ValueError("Decision note exceeds 16384 characters")
+        ids = tuple(sorted({item.strip() for item in blockers or () if isinstance(item, str) and item.strip()}))
+        if len(ids) > profiles.MAX_CARRYOVER_BLOCKERS or any(len(item) > 256 for item in ids):
+            raise ValueError("Decision carryover blocker IDs exceed their count or length limit")
+        waiver = options.slice_budget_waiver
+        if waiver is not None:
+            if action != "approve" or not isinstance(waiver, str) or not waiver.strip() or len(waiver) > 4096:
+                raise ValueError("--waive-slice-budget requires approve and a nonempty reason up to 4096 characters")
+            waiver = waiver.strip()
+        adjudications = ()
+        if options.finding_adjudications is not None:
+            if action != "approve":
+                raise ValueError("Finding adjudications require action='approve'")
+            adjudications = ledger.normalize_adjudications(options.finding_adjudications)
+        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model, waiver, adjudications)
+
+    def require_match(self, entry: dict) -> None:
+        conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"
+        if entry["action"] == "revise" and "carryover_blockers" not in entry:
+            raise ValueError(f"{conflict}. The original revision has no recorded carryover selection")
+        if (
+            self.action,
+            self.note,
+            list(self.carryover_blockers),
+            self.wall_seconds,
+            self.max_rounds,
+            self.to_round,
+            self.fallback_backend,
+            self.fallback_model,
+            self.slice_budget_waiver,
+            list(self.finding_adjudications) or None,
+        ) != (
+            entry["action"],
+            entry.get("note"),
+            entry.get("carryover_blockers"),
+            entry.get("wall_seconds"),
+            entry.get("max_rounds"),
+            entry.get("to_round"),
+            entry.get("fallback_backend"),
+            entry.get("fallback_model"),
+            entry.get("slice_budget_waiver"),
+            entry.get("finding_adjudications"),
+        ):
+            raise ValueError(conflict)

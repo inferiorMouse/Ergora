@@ -262,7 +262,7 @@ def test_cli_and_http_share_capture_link_and_offline_recovery(mapping_project, m
     pytest.importorskip('httpx')
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     source, _, task = mapping_project
     monkeypatch.setenv('ERGORA_FIXTURE_ISSUE_TOKEN', 'fixture-token')

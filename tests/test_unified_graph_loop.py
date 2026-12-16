@@ -12,8 +12,9 @@ import pytest
 from fixtures.autopilot_support import install_benchmark, install_job_workflow, tool_node
 from fixtures.workflow_support import definition, imported, sha
 
-from ergora.agents import graph_execution, graph_inspection, graphs
-from ergora.autopilot import engine, experiment_cards
+from ergora.agents.workflows import graph_execution, graph_inspection, graphs
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.policy import experiment_cards
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.graph import kernel
@@ -223,7 +224,7 @@ def test_owner_backed_mixed_graph_handoff_requires_original_tool_output(base, mo
     from pathlib import Path
 
     from ergora.autopilot import handoff
-    from ergora.runtime import processes
+    from ergora.runtime.process import processes
 
     state, _, _ = base
     doc = install_job_workflow(base, "local", agents=True)
@@ -315,7 +316,7 @@ def test_new_kubernetes_reader_observes_original_pods_after_cancel_attempt(monke
 
 
 def test_lost_local_result_publication_recovers_the_original_single_job(base, monkeypatch):
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state, _, _ = base
     doc = install_job_workflow(base, "local", agents=False)
@@ -343,7 +344,7 @@ def test_lost_local_result_publication_recovers_the_original_single_job(base, mo
 
 
 def test_lost_parent_stop_retains_draining_handle_and_never_repeats_cancel(base, monkeypatch):
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
     from ergora.runtime.jobs.contract import JobObservation
 
     state, _, _ = base
@@ -383,7 +384,7 @@ def test_lost_parent_stop_retains_draining_handle_and_never_repeats_cancel(base,
 def test_driver_loss_charges_original_job_deadline_before_feedback(base, monkeypatch):
     from datetime import timedelta
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
     from ergora.runtime import budget_clock
 
     state, _, _ = base
@@ -422,7 +423,7 @@ def test_driver_loss_charges_original_job_deadline_before_feedback(base, monkeyp
 
 
 def test_stop_between_job_send_marker_and_submission_prevents_native_launch(base, monkeypatch):
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state, _, _ = base
     install_job_workflow(base, "local", agents=False)
@@ -682,7 +683,7 @@ def test_benchmark_receipt_ratchet(base, monkeypatch, scenario):
     record = handoff.export_execution_handoff(cold, run["run_id"], kind="training-experiment")
     assert handoff.inspect_handoff(cold, run["run_id"], record["handoff_id"])["decision_card"] == run["decision_card"]
     assert len(list((state.root / "graph-jobs").glob("*/submit-attempt.json"))) == len(jobs)
-    from ergora.autopilot import tool_nodes
+    from ergora.autopilot.attempts import tool_nodes
 
     seed_nodes, next_nodes = [snapshot["node_states"] for snapshot in run["round_history"][:2]]
     attempt = next_nodes["root/benchmark"]["tool_attempt"]
@@ -708,7 +709,7 @@ def test_benchmark_receipt_ratchet(base, monkeypatch, scenario):
         engine.advance_run(cold, run["run_id"])
     output.write_bytes(original)
 
-    from ergora.autopilot import _store
+    from ergora.autopilot.state import _store
 
     run.update(status="running", loop_stop_reason="continue")
     run.pop("benchmark_sha256")
@@ -722,7 +723,7 @@ def test_benchmark_receipt_ratchet(base, monkeypatch, scenario):
 
 @pytest.mark.parametrize("fault", [None, "lost-handle", "replaced-pod"])
 def test_kubernetes_benchmark_from_pinned_job(base, monkeypatch, fault):
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
     from ergora.runtime.jobs.k8s import KubernetesJobRunner
 
     state, _, _ = base
@@ -803,8 +804,9 @@ def test_stopped_benchmark_preserves_original_round(base, monkeypatch):
 
 
 def test_stop_uses_sent_benchmark_uid_when_round_archive_is_missing(base, monkeypatch):
-    from ergora.agents import job_tool
-    from ergora.autopilot import _store, tool_nodes
+    from ergora.agents.tools import job_tool
+    from ergora.autopilot.attempts import tool_nodes
+    from ergora.autopilot.state import _store
     from ergora.runtime.jobs.contract import JobObservation
 
     state, _, _ = base
@@ -859,7 +861,7 @@ def test_stop_uses_sent_benchmark_uid_when_round_archive_is_missing(base, monkey
 
 @pytest.mark.parametrize("late", [False, True])
 def test_two_oom_receipts_select_one_diagnostic_and_close_grant(base, monkeypatch, late):
-    from ergora.autopilot import tool_nodes
+    from ergora.autopilot.attempts import tool_nodes
 
     state, _, _ = base
     config = benchmark_config(base)
@@ -894,7 +896,7 @@ def test_two_oom_receipts_select_one_diagnostic_and_close_grant(base, monkeypatc
 @pytest.mark.parametrize("invalid", ["workload", "overlap", "utilization", "unsupported-work", "contradicted",
                                      "candidates", "structure", "review", "missing-hash", "review-evidence"])
 def test_ceiling_requires_corroborated_physical_operands(invalid):
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
     from ergora.storage.assets import canonical_sha256
 
     candidates = ["a"*64, "b"*64]
@@ -958,7 +960,7 @@ def test_ceiling_requires_corroborated_physical_operands(invalid):
 
 
 def test_paired_baseline_drift_and_ungranted_selection_retain_incumbent():
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     first, second = "a"*64, "b"*64
     rule = {"metric": "samples", "comparison": "at_least", "target": 300, "benchmark": {
@@ -1015,7 +1017,7 @@ def test_benchmark_identifies_invalid_design_and_successor(base, monkeypatch, sc
     ("model", None, r"diagnostic\.model"), ("constraint", "unknown", r"diagnostic\.constraint"),
 ])
 def test_diagnostic_grant_reports_invalid_field(base, field, value, message):
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     rule = benchmark_config(base)["loop"]
     diagnostic = rule["benchmark"]["diagnostic"]
@@ -1076,7 +1078,7 @@ def test_benchmark_review_and_handoff_use_committed_evidence(base, monkeypatch):
 def _paired_case(pairs, *, direction="at_least", threshold=.01, foreign_baseline=False):
     from statistics import mean
 
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     first, second = "a"*64, "b"*64
     baseline = "9"*64 if foreign_baseline else first
@@ -1104,7 +1106,7 @@ def _paired_case(pairs, *, direction="at_least", threshold=.01, foreign_baseline
     ("at_most", 3, 0, 8, "no_material_improvement"), ("at_least", 3, .01, 8, "improved"),
 ])
 def test_strict_paired_promotion(direction, delta, threshold, count, reason):
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     rule, old, obs, review = _paired_case([[100, 100+delta]] * count, direction=direction, threshold=threshold)
     result = benchmark.verdict(rule, 2, old, obs, review)
@@ -1121,7 +1123,7 @@ def test_strict_paired_promotion(direction, delta, threshold, count, reason):
 def test_fractional_paired_threshold_uses_fsum(candidate, reason):
     import math
 
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     pairs = [[.1, candidate]] * 8
     rule, old, obs, review = _paired_case(pairs, threshold=.10)
@@ -1134,14 +1136,14 @@ def test_fractional_paired_threshold_uses_fsum(candidate, reason):
 
 
 def test_nonfinite_derived_relative_effect_is_rejected():
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     with pytest.raises(ValueError, match="non-finite relative effect"):
         benchmark.paired_bootstrap([[5e-324, 1.0]] * 8, "at_least", "a" * 64, .10)
 
 
 def test_strict_interleaved_blocks_and_incumbent_comparator():
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
     from ergora.identity import canonical_sha256
 
     pairs = [[x, x+3] for x in [98, 99, 100, 101, 102, 101, 100, 99]]
@@ -1172,7 +1174,7 @@ def test_strict_interleaved_blocks_and_incumbent_comparator():
 
 
 def test_legacy_paired_verdict_serialization_identity():
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
     from ergora.identity import canonical_sha256
 
     rule, _, observed, review = _paired_case([[100, 100.01], [100, 100]])
@@ -1190,8 +1192,9 @@ def test_legacy_paired_verdict_serialization_identity():
 def test_parity_reads_independently_selected_job_output(base, fault):
     import time
 
-    from ergora.agents import job_tool
-    from ergora.autopilot import benchmark, tool_nodes
+    from ergora.agents.tools import job_tool
+    from ergora.autopilot.attempts import tool_nodes
+    from ergora.autopilot.policy import benchmark
     from ergora.identity import canonical_sha256
 
     state, _, _ = base
@@ -1240,7 +1243,8 @@ def test_parity_reads_independently_selected_job_output(base, fault):
 
 @pytest.mark.parametrize("rejection", [None, "window_mismatch", "quality_failed"])
 def test_strict_benchmark_cold_recomputes_original_interval_and_output(base, monkeypatch, rejection):
-    from ergora.autopilot import benchmark, handoff
+    from ergora.autopilot import handoff
+    from ergora.autopilot.policy import benchmark
     from ergora.storage.state import State
 
     state, _, _ = base
@@ -1291,7 +1295,7 @@ print(json.dumps(dict(parameters=p, paired_samples=pairs, quality_passed=rejecti
 def test_local_benchmark_request_bytes(monkeypatch):
     from types import SimpleNamespace
 
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
     from ergora.identity import canonical_sha256
 
     monkeypatch.setattr(benchmark, "sys", SimpleNamespace(executable="/worker/python"))
@@ -1309,7 +1313,7 @@ def test_local_benchmark_request_bytes(monkeypatch):
     ("parity_oracle_sha256", "A"*64), ("parity_oracle_sha256", "0"*63),
 ])
 def test_strict_grant_rejects_invalid_policy_before_sampling(base, field, value):
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     rule = benchmark_config(base, rounds=1)["loop"]
     rule["benchmark"][field] = value
@@ -1318,7 +1322,7 @@ def test_strict_grant_rejects_invalid_policy_before_sampling(base, field, value)
 
 
 def test_strict_challenger_uses_the_new_incumbent_after_promotion():
-    from ergora.autopilot import benchmark
+    from ergora.autopilot.policy import benchmark
 
     rule, old, obs, review = _paired_case([[100, 103]] * 8)
     grant = rule["benchmark"]
@@ -1471,18 +1475,12 @@ def test_nested_join_exports_only_its_declared_evidence():
 def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contracts(base, monkeypatch):
     from fixtures.workflow_support import grant, leaf
 
-    from ergora.autopilot import (
-        _admission,
-        _agent_receipts,
-        _capacity,
-        _handoff_payloads,
-        _routing,
-        _scheduler,
-        _task_context,
-        _tasks,
-        benchmark,
-        tool_nodes,
-    )
+    from ergora.autopilot.attempts import _agent_receipts, _routing, tool_nodes
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.exports import _handoff_payloads
+    from ergora.autopilot.inputs import _admission
+    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.prompts import _capacity, _task_context, _tasks
     from ergora.definitions import graph_contracts
 
     state, extra, _ = base
@@ -1610,7 +1608,8 @@ print(json.dumps(dict(parameters=params, disposition='measured', quality_passed=
 
 
 def test_transitive_measurements_bind_original_job_and_planner(base, monkeypatch):
-    from ergora.autopilot import _receipts, _routing, _upstream
+    from ergora.autopilot.attempts import _receipts, _routing
+    from ergora.autopilot.prompts import _upstream
 
     state, _, _ = base
     config = _transitive_measurement_config(base)

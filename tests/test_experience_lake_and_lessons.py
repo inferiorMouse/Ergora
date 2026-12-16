@@ -8,11 +8,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from ergora.autopilot import _incident_projection, _projections, _rounds, _task_context, engine, observer_input
-from ergora.autopilot.workspace import acceptance, identity, sandbox, seal
+from ergora.autopilot.coordination import _incident_projection, engine, observer_input
+from ergora.autopilot.prompts import _task_context
+from ergora.autopilot.state import _projections, _rounds
+from ergora.autopilot.workspace.execution import sandbox
+from ergora.autopilot.workspace.git import identity
+from ergora.autopilot.workspace.receipts import acceptance, seal
 from ergora.definitions import workflows
 from ergora.improvement import incident_clusters, lessons, memory, rsi_custody, shared_cases
-from ergora.interfaces import cli, exp_cli
+from ergora.interfaces import cli
+from ergora.interfaces.terminal import exp_cli
 from ergora.operations import experience
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import SCHEMA_VERSION, State, now
@@ -416,7 +421,7 @@ def test_verified_admission_and_ref_integrity(lake, monkeypatch, tmp_path, kind)
 
 
 def test_cli_human_hook_and_json_parity(lake, monkeypatch, capsys):
-    from ergora.interfaces import autopilot_cli
+    from ergora.interfaces.terminal import autopilot_cli
 
     run = {"run_id": _HOST, "project": _PROJECT, "status": "failed"}
     monkeypatch.setattr(engine, "inspect_run", lambda *args: run)

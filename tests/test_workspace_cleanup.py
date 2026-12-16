@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from ergora.autopilot.workspace import cleanup as ws_cleanup
+from ergora.autopilot.workspace.execution import cleanup as ws_cleanup
 from ergora.storage import cleanup
 
 

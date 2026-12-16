@@ -17,22 +17,13 @@ from fixtures.workflow_support import canonical as canonical_json_bytes
 from fixtures.workflow_support import definition, imported, leaf
 from fixtures.workflow_support import sha as canonical_sha256
 
-from ergora.autopilot import (
-    _admission,
-    _checkpoints,
-    _decisions,
-    _grants,
-    _owner_receipts,
-    _progression,
-    _projections,
-    _rounds,
-    _snapshots,
-    _store,
-    _tickets,
-    engine,
-    handoff,
-)
-from ergora.autopilot._types import MAX_RUN_STATE_BYTES, ExecContext
+from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.inputs import _admission, _grants, _snapshots
+from ergora.autopilot.policy._types import MAX_RUN_STATE_BYTES, ExecContext
+from ergora.autopilot.prompts import _tickets
+from ergora.autopilot.settlement import _decisions, _progression
+from ergora.autopilot.state import _checkpoints, _owner_receipts, _projections, _rounds, _store
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.storage.state import State
@@ -471,7 +462,7 @@ def test_second_round_recovers_only_the_original_reservation_with_verified_histo
 
 
 def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
-    from ergora.autopilot import profiles
+    from ergora.autopilot.policy import profiles
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -489,7 +480,7 @@ def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
 
 
 def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
-    from ergora.autopilot import profiles
+    from ergora.autopilot.policy import profiles
 
     (tmp_path / "small").write_bytes(b"\xef\xbb\xbfnotes\r\n")
     (tmp_path / "large").write_bytes(b"x" * 65536)
@@ -504,7 +495,8 @@ def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
     assert entries[-1]["handle"]["sha256"] == hashlib.sha256((tmp_path / "small").read_bytes()).hexdigest()
 
 def test_paged_evidence_accounts_for_json_escaping_in_run_state(tmp_path):
-    from ergora.autopilot import _evidence, profiles
+    from ergora.autopilot.policy import profiles
+    from ergora.autopilot.state import _evidence
 
     directory, run = _run(State(tmp_path / "data"))
     report = tmp_path / "report.txt"

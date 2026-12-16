@@ -9,24 +9,21 @@ import pytest
 from fixtures.autopilot_support import mutate_run, native_development_config, workspace_reply
 from fixtures.git_support import init_git_repo
 
-from ergora.agents import mcp_audit, run_delivery, run_inspection, run_records
+import ergora.agents.mcp.audit as mcp_audit
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_delivery, run_records
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import (
-    _agent_receipts,
-    _completion,
-    _dispatch,
-    _scheduler,
-    _store,
-    engine,
-    handoff,
-    profiles,
-    slice_metrics,
-)
-from ergora.autopilot.workspace import capture as ws_capture
-from ergora.autopilot.workspace import identity as ws_identity
-from ergora.autopilot.workspace import seal as ws_seal
+from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _agent_receipts, _completion
+from ergora.autopilot.coordination import _scheduler, engine
+from ergora.autopilot.dispatch import _dispatch
+from ergora.autopilot.policy import profiles, slice_metrics
+from ergora.autopilot.state import _store
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
-from ergora.interfaces import autopilot_cli
+from ergora.interfaces.terminal import autopilot_cli
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State, owner_epoch
 
@@ -359,7 +356,7 @@ def test_readonly_retry_preserves_writer_and_is_bounded(tmp_path, repo, error, p
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux process identity from /proc")
 @pytest.mark.parametrize("cleanup", [True, False])
 def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cleanup):
-    from ergora.runtime import process_identity
+    from ergora.runtime.process import process_identity
 
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)

@@ -9,8 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot import _store, engine, handoff, profiles
-from ergora.autopilot._types import AutopilotNotFoundError
+from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.policy import profiles
+from ergora.autopilot.policy._types import AutopilotNotFoundError
+from ergora.autopilot.state import _store
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -222,8 +225,7 @@ def open_session(state: State, options: OpenSessionOptions | None = None) -> dic
 
 
 def sync_goal_contract(
-    state: State,
-    session_id: str,
+    state: State, session_id: str,
     goal_state_dict: dict[str, Any],
     *,
     project: str | None = None,

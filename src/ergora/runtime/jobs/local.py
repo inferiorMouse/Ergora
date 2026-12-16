@@ -15,8 +15,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from ergora.runtime import gpu_guard, process_identity
-from ergora.runtime.gpu_pool import LocalGpuPool
+from ergora.runtime.gpu import gpu_guard
+from ergora.runtime.gpu.gpu_pool import LocalGpuPool
 from ergora.runtime.jobs.contract import (
     JobArtifacts,
     JobHandle,
@@ -26,6 +26,7 @@ from ergora.runtime.jobs.contract import (
     resource_name,
 )
 from ergora.runtime.jobs.local_worker import BlackboxCommandSpec, blackbox_command, publish, retry_windows_sharing
+from ergora.runtime.process import process_identity
 
 _ARTIFACT_LIMIT = 16 * 1024 * 1024
 

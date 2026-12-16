@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from ergora.interfaces import cli
-from ergora.interfaces.command_completion import (
+from ergora.interfaces.presentation.command_completion import (
     CommandCompletionError,
     CommandExpansion,
     _argparse_strips_double_dash_before_subparser,
@@ -36,7 +36,7 @@ def test_installed_cli_prefixes_use_the_normal_dispatch(tmp_path, capsys):
 
 
 def test_terminal_dispatch_completes_unique_commands_and_aliases(tmp_path):
-    from ergora.interfaces import tui
+    from ergora.interfaces.tui import tui
 
     session = tui.TuiSession(State(tmp_path), tui.TuiLaunchConfig(), color=False)
     assert session.handle_line("/stat").output == session.handle_line("/status").output
@@ -57,7 +57,7 @@ def test_terminal_tab_cycles_and_preserves_arguments(tmp_path):
     from prompt_toolkit.layout.controls import BufferControl
     from prompt_toolkit.output import DummyOutput
 
-    from ergora.interfaces import tui
+    from ergora.interfaces.tui import tui
 
     async def until(condition):
         async with asyncio.timeout(5):

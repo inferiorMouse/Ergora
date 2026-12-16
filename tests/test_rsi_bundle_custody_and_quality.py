@@ -11,10 +11,10 @@ from fixtures import git_support
 from fixtures import workflow_support as wf
 from fixtures.autopilot_support import use_host_acceptance_abi, workspace_reply
 
-from ergora.agents import run_delivery
+from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import _incident_projection, engine, observer_input
-from ergora.autopilot.workspace import identity as ws_identity
+from ergora.autopilot.coordination import _incident_projection, engine, observer_input
+from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import agents, skills, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes

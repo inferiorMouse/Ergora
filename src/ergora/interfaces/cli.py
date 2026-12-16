@@ -12,8 +12,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.configuration.registrations as registrations
@@ -27,26 +27,22 @@ import ergora.improvement.kernel as kernel
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
-import ergora.interfaces.autopilot_cli as autopilot_cli
-import ergora.interfaces.cluster_cli as cluster_cli
-import ergora.interfaces.command_completion as completion
-import ergora.interfaces.exp_cli as exp_cli
-import ergora.interfaces.review_cli as review_cli
-import ergora.interfaces.routing_cli as routing_cli
-import ergora.interfaces.ui_cli as ui_cli
+import ergora.interfaces.presentation.command_completion as completion
+import ergora.interfaces.terminal.autopilot_cli as autopilot_cli
+import ergora.interfaces.terminal.cluster_cli as cluster_cli
+import ergora.interfaces.terminal.exp_cli as exp_cli
+import ergora.interfaces.terminal.review_cli as review_cli
+import ergora.interfaces.terminal.routing_cli as routing_cli
+import ergora.interfaces.tui.ui_cli as ui_cli
 import ergora.issues.application as issues
 import ergora.issues.writebacks as issue_writebacks
 import ergora.operations.services as services
 import ergora.operations.tools as tools
 from ergora import __version__
-from ergora.agents import (
-    check_operations,
-    continuations,
-    run_admission,
-    run_inspection,
-    session_dispatch,
-    session_records,
-)
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission
+from ergora.agents.checks import check_operations
+from ergora.agents.sessions import continuations, session_dispatch, session_records
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
 from ergora.storage.state import State, resolve_home
@@ -904,7 +900,7 @@ def _handle_review(args) -> int:
 
 
 def _handle_resolve(args) -> int:
-    from ergora.autopilot.external_ops import resolve_external_operation
+    from ergora.autopilot.state.external_ops import resolve_external_operation
 
     action = "attach" if args.attach is not None else args.action
     op = resolve_external_operation(State(args.home, existing_only=True), args.op_id, action=action,
@@ -1035,7 +1031,7 @@ def _observer_request(endpoint: str, data: dict) -> dict:
 
 
 def _replay_workflow_case(manifest, case, directory, budget, limits):
-    from ergora.agents import replay
+    from ergora.agents.workflows import replay
 
     return replay.run_case(manifest, case, directory, replay.ReplayRequest(budget, limits),
                            send=lambda data: _observer_request(limits["endpoint"], data))
@@ -1051,7 +1047,7 @@ def _handle_retrospective_trial(args) -> int:
             return _emit({"complete": False, "eligible": False, "verdict": "inconclusive", "reason": str(error)}, 1)
         return _emit(report, 0 if report["complete"] else 1)
 
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import rsi_policy
 
     state = State(args.home, read_only=True)
@@ -1111,7 +1107,7 @@ def _handle_serve(args) -> int:
     try:
         import uvicorn  # pyright: ignore[reportMissingImports]
 
-        from ergora.interfaces.web import create_app, prepare_serve_token
+        from ergora.interfaces.http.web import create_app, prepare_serve_token
     except ModuleNotFoundError as error:
         raise ValueError("Install ergora[web] to start the graphical console") from error
     token, token_path = prepare_serve_token(args.home)
@@ -1243,7 +1239,7 @@ def _handle_services(args) -> int:
 
 
 def _handle_composition_graph(args) -> int:
-    from ergora.agents import graphs
+    from ergora.agents.workflows import graphs
 
     raw = b""
     if args.operation == "run":
@@ -1323,7 +1319,7 @@ def _composition_prepare_input(args):
 
 
 def _composition_preview(args):
-    from ergora.interfaces import composition_preview
+    from ergora.interfaces.presentation import composition_preview
 
     selection = definition_bundles.read_json(args.admission) if args.admission is not None else None
     return composition_preview.preview(
@@ -1365,7 +1361,7 @@ def _handle_graph_history(args) -> int:
         return _emit(history.recheck_notice(state, CampaignFiles(state.root, args.project, args.selection),
                                             args.payload, args.signature, check_operations.candidate_check_status))
     if args.operation == "inspect":
-        from ergora.agents.graph_inspection import inspect_graph
+        from ergora.agents.workflows.graph_inspection import inspect_graph
 
         return _emit(inspect_graph(state, args.project, args.directory, args.manifest_digest))
     return _emit(run_inspection.inspect_run(state, args.project, args.id, max_result_bytes=args.max_result_bytes))

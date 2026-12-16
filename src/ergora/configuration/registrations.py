@@ -14,7 +14,7 @@ from ergora.configuration import catalog as components
 from ergora.configuration import registration_files, role_contracts, verification
 from ergora.configuration import validation as contracts
 from ergora.configuration.bindings import validate_agent_binding, validate_binding
-from ergora.configuration.installation import validate_installation
+from ergora.configuration.registration_files import validate_installation
 from ergora.storage import assets
 from ergora.storage.assets import canonical_sha256, is_link, parse_json, read_regular_bytes, write_atomic_bytes
 from ergora.storage.git import offline_git_command

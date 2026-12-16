@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-import ergora.configuration.installation as native_resources
+import ergora.configuration.registration_files as native_resources
 import ergora.configuration.registrations as registrations
 from ergora._paths import IMPORT_ROOT
 from ergora.storage.assets import decode_record, read_regular_bytes, write_atomic_text

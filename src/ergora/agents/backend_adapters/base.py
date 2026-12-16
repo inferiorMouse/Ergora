@@ -13,7 +13,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.evidence import agent_sources
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json
 
 ProgressKind = Literal["stdout", "stderr", "provider_heartbeat", "provider_progress"]

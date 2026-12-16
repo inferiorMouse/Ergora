@@ -22,21 +22,26 @@ from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import CLEAN_REVIEW
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.agents import run_delivery, run_inspection
-from ergora.autopilot import _completion, _events, _grants, _pauses, _preverify, _scheduler, _store, engine
-from ergora.autopilot.workspace import acceptance as ws_acceptance
-from ergora.autopilot.workspace import capture as ws_capture
-from ergora.autopilot.workspace import cleanup as ws_cleanup
-from ergora.autopilot.workspace import evidence as ws_evidence
-from ergora.autopilot.workspace import helper as ws_helper
-from ergora.autopilot.workspace import identity as ws_identity
-from ergora.autopilot.workspace import objects as ws_objects
-from ergora.autopilot.workspace import recovery as ws_recovery
-from ergora.autopilot.workspace import report as ws_report
-from ergora.autopilot.workspace import repository as ws_repository
-from ergora.autopilot.workspace import sandbox as ws_sandbox
-from ergora.autopilot.workspace import seal as ws_seal
-from ergora.autopilot.workspace import supervision as ws_supervision
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_delivery
+from ergora.autopilot.attempts import _completion
+from ergora.autopilot.coordination import _scheduler, engine
+from ergora.autopilot.inputs import _grants
+from ergora.autopilot.settlement import _pauses, _preverify
+from ergora.autopilot.state import _events, _store
+from ergora.autopilot.workspace.execution import cleanup as ws_cleanup
+from ergora.autopilot.workspace.execution import helper as ws_helper
+from ergora.autopilot.workspace.execution import recovery as ws_recovery
+from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
+from ergora.autopilot.workspace.execution import supervision as ws_supervision
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.git import objects as ws_objects
+from ergora.autopilot.workspace.git import repository as ws_repository
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import evidence as ws_evidence
+from ergora.autopilot.workspace.receipts import report as ws_report
+from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.evidence import agent_sources, handoff
 from ergora.improvement import document_corrections
@@ -447,7 +452,7 @@ class TestAcceptanceCommand:
 
 def test_decide_extend_recovers_budget_exhausted_and_max_rounds(tmp_path: Path) -> None:
     """Explicit operator 'decide extend' rescues both wall-exhausted and max_rounds-exhausted runs."""
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
     from ergora.interfaces import cli
     from ergora.storage.state import State
@@ -557,7 +562,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
     """retry_failed_run must not deadlock on cancelled siblings or pre-dispatch failures."""
     import json
 
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -638,7 +643,7 @@ def test_retry_failed_run_recovers_cancelled_sibling_and_pre_dispatch_failure(tm
         engine.retry_failed_run(state, failed["run_id"], leaf_runner=runner)
 
     # Appending leaf_failed after an already-recorded leaf_completed for the same dispatch MUST fail (conflict)!
-    from ergora.autopilot import _events
+    from ergora.autopilot.state import _events
 
     original_events = persistence.events(run_dir)
     _events.append_event(
@@ -726,7 +731,7 @@ def test_no_git_subprocess_while_holding_state_lock(
     """Neither workspace dispatch reservation nor retry_failed_run may run git subprocesses under the coordinator lock."""
     from contextlib import contextmanager
 
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -782,7 +787,7 @@ def test_observer_input_single_sources_workspace_mcp_and_enforces_capture_bounda
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """observer_input must delegate workspace-task-mcp to runs.verify_task_mcp_receipt and enforce capture caps."""
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
 
     called: list[tuple[str, str]] = []
 
@@ -1019,9 +1024,11 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
 
 def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path: Path) -> None:
     """decide extend enforces checkpoint options, max caps, dispatch-time headers, and CLI retry hint."""
-    from ergora.autopilot import _agent_receipts, engine, profiles
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.policy import profiles
     from ergora.configuration import projects
-    from ergora.interfaces import autopilot_cli
+    from ergora.interfaces.terminal import autopilot_cli
     from ergora.storage.state import State
 
     state = State(tmp_path / "home")
@@ -1076,7 +1083,7 @@ def test_decide_extend_scope_guards_dispatch_budget_and_cli_retry_hint(tmp_path:
     assert "(round 1/3)" in hdr
 
     # 4. CLI retry hint requires durable current-round pre-dispatch leaf_failed event (no false positives without event!).
-    from ergora.autopilot import _events
+    from ergora.autopilot.state import _events
 
     assert autopilot_cli._node_has_retry_hint_attempt(
         paused,
@@ -1157,7 +1164,7 @@ def test_gated_workspace_run_skips_workspace_lock_and_observer_capture_size_prec
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A gated workspace run must not contend on workspace_lock; capture size cap runs before block verify."""
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State
@@ -1247,7 +1254,8 @@ def test_observer_retry_costs_replay_grammar_and_unknown_cancelled_metering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Observer replay supports pre-dispatch and budget_extended boundaries and propagates unknown cancelled metering."""
-    from ergora.autopilot import _agent_receipts, observer_input
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.coordination import observer_input
     from ergora.storage.state import State
 
     state = State(tmp_path / "home")
@@ -1308,7 +1316,8 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
 ) -> None:
     """Opening binding defeats run.json+sidecar strip; base runs stay compat; oversized commands are rejected."""
 
-    from ergora.autopilot import engine, profiles
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.policy import profiles
     from ergora.configuration import projects
     from ergora.storage.state import State
 
@@ -1584,7 +1593,9 @@ def test_dispatch_budget_carryover_atomic_retry_and_observer_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Frozen dispatch budget, carryover rollback, crash-atomic retry event, and observer cost/size caps."""
-    from ergora.autopilot import _agent_receipts, _events, _scheduler, engine, observer_input
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.coordination import _scheduler, engine, observer_input
+    from ergora.autopilot.state import _events
     from ergora.configuration import projects
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State

@@ -11,9 +11,9 @@ from textwrap import indent
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import compaction_index, hygiene, topology
-from ergora.development.review.compaction_index import build_compaction_index
 from ergora.interfaces import cli
+from ergora.review import compaction_index, hygiene, topology
+from ergora.review.compaction_index import build_compaction_index
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.git import GitMaterials
 

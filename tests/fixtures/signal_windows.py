@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 
 root, boundary = Path(sys.argv[1]), sys.argv[2]
 signal.signal(signal.SIGTERM, lambda *_: processes.cancel_supervised())

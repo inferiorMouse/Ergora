@@ -1678,7 +1678,8 @@ def test_role_invariants_reject_invalid_compilation_and_admission(base):
 
 
 def test_frozen_manifest_without_roles_or_stage_replays_unchanged(base):
-    from ergora.autopilot import _admission, _scheduler
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.inputs import _admission
 
     state, agent, directory = base
     doc = definition("unchanged", [leaf("audit", agent)])

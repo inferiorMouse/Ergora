@@ -12,26 +12,16 @@ import pytest
 from fixtures import autopilot_support as support
 from fixtures import workflow_support as workflow
 
-from ergora.agents import mcp_audit, mcp_paging
-from ergora.autopilot import (
-    _admission,
-    _agent_receipts,
-    _completion,
-    _events,
-    _projections,
-    _receipts,
-    _rounds,
-    _routing,
-    _scheduler,
-    _sources,
-    _store,
-    _tasks,
-    _tickets,
-    _views,
-    engine,
-    observer_input,
-)
-from ergora.autopilot.workspace import acceptance, identity, sandbox, seal
+import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.paging as mcp_paging
+from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, _routing
+from ergora.autopilot.coordination import _scheduler, engine, observer_input
+from ergora.autopilot.inputs import _admission, _sources, _views
+from ergora.autopilot.prompts import _tasks, _tickets
+from ergora.autopilot.state import _events, _projections, _rounds, _store
+from ergora.autopilot.workspace.execution import sandbox
+from ergora.autopilot.workspace.git import identity
+from ergora.autopilot.workspace.receipts import acceptance, seal
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import skills, workflows
 from ergora.improvement import retrospectives

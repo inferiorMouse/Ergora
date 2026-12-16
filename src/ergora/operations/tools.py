@@ -12,15 +12,15 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.configuration.projects as projects
 import ergora.improvement.kernel as kernel
 import ergora.issues.backends as issue_backends
-from ergora.agents import workflow_tools
+from ergora.agents.tools import workflow_tools
 from ergora.configuration import catalog as components
 from ergora.execution.capabilities import execution_capability_matrix
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage import urls
 from ergora.storage.state import State
 

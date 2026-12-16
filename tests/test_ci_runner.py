@@ -171,7 +171,7 @@ def ci_runner(tmp_path, monkeypatch):
 
 @pytest.fixture
 def windows_events(ci_runner, monkeypatch):
-    from ergora.runtime import processes
+    from ergora.runtime.process import processes
 
     runner, directory, start, children, monitors, notices = ci_runner
     calls, raw = [], {}

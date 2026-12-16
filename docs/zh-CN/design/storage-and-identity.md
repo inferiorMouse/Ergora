@@ -63,7 +63,7 @@ Ergora 将持久化状态明确拆为两种各司其职的存储形态：
 
 墙钟时间（`time.time()`）会因校时或迁移跳变。Ergora 把预算和属主回执链绑定到**单调时钟域 + 操作系统 boot ID + 时间命名空间**。预算在任务诞生时即不可续期：重启工作进程、重跑或交接都绝不能把已耗尽的时间或尝试配额重置回满。
 
-### 协作式 GPU 池与 subreaper 守卫（`runtime/gpu_pool.py`、`runtime/gpu_guard.py`）
+### 协作式 GPU 池与 subreaper 守卫（`runtime/gpu/gpu_pool.py`、`runtime/gpu/gpu_guard.py`）
 
 在共享多卡机器上，普通锁文件无法保证被杀掉的训练任务真的释放了显存。Ergora 用两层协作机制解决这一问题（见 [ADR 0009](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)）：
 

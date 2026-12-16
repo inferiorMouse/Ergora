@@ -45,7 +45,7 @@ def _collect_packages() -> tuple[dict[str, list[tuple[str, int, str, list[str]]]
         tree = ast.parse(text, filename=rel)
         summary = _first_summary_line(ast.get_docstring(tree))
         symbols = _public_symbols(tree)
-        pkg = rel.split("/", 1)[0] if "/" in rel else "(root)"
+        pkg = rel.rpartition("/")[0] if "/" in rel else "(root)"
         by_pkg.setdefault(pkg, []).append((rel, loc, summary, symbols))
         total_files += 1
         total_lines += loc

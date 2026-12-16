@@ -10,11 +10,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.graphs as graphs
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
+import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.runs as agent_runs
-import ergora.autopilot.profiles as autopilot_profiles
+import ergora.agents.workflows.graphs as graphs
+import ergora.autopilot.policy.profiles as autopilot_profiles
 import ergora.configuration.bindings as layer_bindings
 import ergora.configuration.catalog as components
 import ergora.configuration.projects as projects
@@ -22,13 +23,15 @@ import ergora.configuration.routing as model_routing
 import ergora.definitions.workflows as workflows
 import ergora.interfaces.cli as cli
 import ergora.operations.tools as tools
-from ergora.agents import graph_inspection, mcp_scope, run_admission, run_inspection
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission
 from ergora.agents.backend_adapters.base import Invocation
-from ergora.autopilot import _routing
+from ergora.agents.workflows import graph_inspection
+from ergora.autopilot.attempts import _routing
 from ergora.definitions import agents as agent_definitions
-from ergora.interfaces.tui import TuiLaunchConfig, TuiSession
-from ergora.interfaces.web import create_app
-from ergora.runtime import processes
+from ergora.interfaces.http.web import create_app
+from ergora.interfaces.tui.tui import TuiLaunchConfig, TuiSession
+from ergora.runtime.process import processes
 from ergora.storage.state import State
 
 
@@ -737,7 +740,7 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
     if preset == "nested":
         overrides["*"] = {"tool": "claude-code", "model": "claude-sonnet-4-6", "effort": "max"}
         overrides["role:performance-analyst"] = overrides["role:reviewer"]
-    from ergora.interfaces.composition_preview import preview
+    from ergora.interfaces.presentation.composition_preview import preview
 
     report = preview(state.root, root["id"], root["version"], grant, {
         "route": "standalone-graph", "project": "demo", "inputs": {"task": {"summary": "Audit change"}},

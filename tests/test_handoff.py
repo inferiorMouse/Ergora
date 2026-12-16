@@ -16,8 +16,9 @@ from fixtures.workflow_support import canonical, sha, text_evidence
 
 import ergora.evidence.handoff as handoff
 import ergora.interfaces.cli as cli
-from ergora.autopilot import _handoff_evidence, experiment_cards
 from ergora.autopilot import handoff as autopilot_handoff
+from ergora.autopilot.exports import _handoff_evidence
+from ergora.autopilot.policy import experiment_cards
 
 
 @pytest.mark.parametrize("handoff_id", ["ho-0123456789ab", "handoff-0123456789ab"])

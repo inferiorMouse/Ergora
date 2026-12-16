@@ -399,7 +399,7 @@ def test_api_and_cli_share_status_and_protected_mutations(stack):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
     state, _, _ = stack
     client = TestClient(create_app(state.root), base_url="http://127.0.0.1")
     uri = "/api/projects/demo/services"

@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
+
 [Typed incident custody](delivery/graph-execution.md#typed-incident-custody) binds replay to files and bundles. Assessment checks actual dispatch, reads across attempts and each writer capture. Live provider replay remains open.
 
 Steps 4C, 5A and 5B-1 passed 565, 387 and 378 tests respectively. Step 5A skipped four Windows-only cases. [Incident decisions](delivery/graph-execution.md#incident-decisions) store proposals and packets atomically and preserve retry limits. Experiment commands complete UTF-8 writes.

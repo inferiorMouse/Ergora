@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
 import ergora.configuration.bindings as bindings
 import ergora.configuration.catalog as components
 import ergora.configuration.projects as projects

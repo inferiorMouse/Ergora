@@ -17,10 +17,10 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.gpu_support import _setup, fake_pool
 
-from ergora.runtime import process_identity
 from ergora.runtime.jobs import JobHandle, JobRunner, JobSpec, get_job_runner, local_worker
 from ergora.runtime.jobs.k8s import KubernetesJobRunner, render_manifest
 from ergora.runtime.jobs.local import GpuLease, LocalJobRunner
+from ergora.runtime.process import process_identity
 
 
 def test_public_job_contract_import_is_provider_independent():
@@ -31,7 +31,7 @@ import ergora.runtime.jobs as jobs
 expected = {"JobSpec", "JobHandle", "JobObservation", "JobArtifacts", "JobState", "JobRunner", "get_job_runner"}
 assert set(jobs.__all__) == expected
 assert all(hasattr(jobs, name) for name in expected)
-assert not {"ergora.runtime.jobs.local", "ergora.runtime.jobs.k8s", "ergora.runtime.gpu_guard"} & sys.modules.keys()
+assert not {"ergora.runtime.jobs.local", "ergora.runtime.jobs.k8s", "ergora.runtime.gpu.gpu_guard"} & sys.modules.keys()
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -485,9 +485,11 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from uuid import uuid4
 
-    from ergora.agents import job_tool
-    from ergora.autopilot import _store, benchmark, tool_nodes
-    from ergora.runtime import gpu_pool
+    from ergora.agents.tools import job_tool
+    from ergora.autopilot.attempts import tool_nodes
+    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.state import _store
+    from ergora.runtime.gpu import gpu_pool
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -614,8 +616,8 @@ def test_graph_gpu_probe_queue_stop_release_and_cold_reconciliation(tmp_path):
 def test_graph_gpu_admission_rejects_mig_inventory(tmp_path, pending):
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
-    from ergora.runtime import gpu_pool
+    from ergora.agents.tools import job_tool
+    from ergora.runtime.gpu import gpu_pool
 
     setup = "rows=json.loads(inventory_path.read_text());rows[0]['mig_mode']=" + repr(
         {"status": "available", "current": 1 - pending, "pending": pending}) + ";inventory_path.write_text(json.dumps(rows))"
@@ -651,7 +653,7 @@ def test_kubernetes_declared_output_needs_uid_scoped_export(tmp_path):
 def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ergora.runtime import isolation
+    from ergora.runtime.jobs import isolation
 
     spec = JobSpec("run", "job", (sys.executable, "-c", "pass"), 10, kind="blackbox_node/v1",
                    executable_sha256=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
@@ -683,7 +685,7 @@ def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatc
 def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ergora.runtime import isolation
+    from ergora.runtime.jobs import isolation
 
     digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
     spec = JobSpec("run", "job", (sys.executable, "-I", "-c", "pass"), 10, kind="blackbox_node/v1",
@@ -715,7 +717,7 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
 def test_kubernetes_export_admission_and_recovery_after_original_job_disappears(tmp_path, monkeypatch, interrupted_file):
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     root = tmp_path / "mount"
     state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 1})
@@ -799,7 +801,7 @@ def test_kubernetes_export_admission_and_recovery_after_original_job_disappears(
 def test_kubernetes_blackbox_rejects_unverified_pod(tmp_path, monkeypatch, path, value):
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state = SimpleNamespace(root=tmp_path, project=lambda _: {"revision": 1})
     server = Kubectl()
@@ -837,7 +839,7 @@ def test_kubernetes_blackbox_rejects_unverified_pod(tmp_path, monkeypatch, path,
 def test_explicit_null_contract_does_not_dispatch_an_ordinary_job(tmp_path, key):
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state = SimpleNamespace(project=lambda _: {"revision": 1, "repo": str(tmp_path)})
     with pytest.raises(ValueError, match="black-box"):
@@ -847,7 +849,7 @@ def test_explicit_null_contract_does_not_dispatch_an_ordinary_job(tmp_path, key)
 def test_official_local_job_requires_executable_pin_before_dispatch(tmp_path):
     from types import SimpleNamespace
 
-    from ergora.agents import job_tool
+    from ergora.agents.tools import job_tool
 
     state = SimpleNamespace(project=lambda _: {"repo": str(tmp_path), "revision": 1})
     for options in ({}, {"driver_sha256": "a" * 64}):
@@ -950,7 +952,7 @@ def test_kubernetes_lookup_uses_scoped_operation_label(monkeypatch):
 def test_bwrap_gpu_isolation_binds_only_allocated_device_nodes_and_fails_closed(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ergora.runtime import isolation
+    from ergora.runtime.jobs import isolation
 
     which = isolation.shutil.which
     monkeypatch.setattr(isolation.shutil, "which", lambda cmd, *a, **kw: "/usr/bin/bwrap" if cmd == "bwrap" else which(cmd, *a, **kw))
@@ -992,8 +994,9 @@ def test_exploratory_probe_throttles_reservation_polls_survives_sqlite_errors_an
     import sqlite3
     from uuid import uuid4
 
-    from ergora.agents import job_tool
-    from ergora.autopilot import _store, tool_nodes
+    from ergora.agents.tools import job_tool
+    from ergora.autopilot.attempts import tool_nodes
+    from ergora.autopilot.state import _store
     from ergora.storage.state import State
 
     repo = tmp_path / "repo"

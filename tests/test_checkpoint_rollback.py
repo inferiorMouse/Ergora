@@ -21,27 +21,20 @@ from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag, trial_review
 from fixtures.git_support import init_git_repo
 
-from ergora.agents import mcp_scope
+import ergora.agents.mcp.scope as mcp_scope
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import (
-    _checkpoints,
-    _events,
-    _pauses,
-    _progression,
-    _rollback,
-    _store,
-    _types,
-    engine,
-    handoff,
-    observer_input,
-)
-from ergora.autopilot.workspace import acceptance as ws_acceptance
-from ergora.autopilot.workspace import capture as ws_capture
-from ergora.autopilot.workspace import identity as ws_identity
-from ergora.autopilot.workspace import report as ws_report
-from ergora.autopilot.workspace import rollback as ws_rollback
-from ergora.autopilot.workspace import seal as ws_seal
+from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine, observer_input
+from ergora.autopilot.policy import _types
+from ergora.autopilot.settlement import _pauses, _progression, _rollback
+from ergora.autopilot.state import _checkpoints, _events, _store
+from ergora.autopilot.workspace.execution import rollback as ws_rollback
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import report as ws_report
+from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import workflows as workflow_definitions
 from ergora.interfaces.cli import main as cli_main
@@ -151,7 +144,7 @@ def test_rollback_decision_request_validation_and_cli_surface() -> None:
 
 def test_rollback_http_payload_validation() -> None:
     pytest.importorskip("fastapi")
-    from ergora.interfaces.autopilot_http import DecideRunPayload
+    from ergora.interfaces.http.autopilot_http import DecideRunPayload
 
     payload = DecideRunPayload(action="rollback", decision_id="a" * 16, to_round=2, note="back to r2")
     assert payload.action == "rollback"
@@ -443,7 +436,7 @@ def test_rollback_http_and_idempotent_conflicting_replay(tmp_path: Path, monkeyp
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state_http, repo_http, run_http, heads_http, _ = _run_two_rounds_to_acceptance(tmp_path / "http_case", monkeypatch)
     did_http = run_http["pending_decision"]["decision_id"]
@@ -2846,7 +2839,8 @@ def test_rollback_cannot_reset_head_after_another_process_aborts(tmp_path, monke
     code = """import sys
 from pathlib import Path
 from ergora.storage.state import State
-from ergora.autopilot import engine, _decisions
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.settlement import _decisions
 apply = _decisions.apply_decision
 def pause(*args):
     print("ready", flush=True)

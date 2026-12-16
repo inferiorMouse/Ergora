@@ -25,18 +25,21 @@ from fixtures.review_support import (
     packet_git as git,
 )
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.review_requests as review_requests
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.workflows as workflows
-import ergora.development.review.packets as review_packets
 import ergora.interfaces.cli as cli
-from ergora.agents import graph_execution, graph_recovery, graphs, run_inspection, workflow_tools
-from ergora.autopilot import _patches, _settlement, _snapshots
-from ergora.development.review import findings, ledger
-from ergora.runtime import processes
+import ergora.review.packets as review_packets
+from ergora.agents import run_inspection
+from ergora.agents.tools import workflow_tools
+from ergora.agents.workflows import graph_execution, graph_recovery, graphs
+from ergora.autopilot.inputs import _patches, _snapshots
+from ergora.autopilot.settlement import _settlement
+from ergora.review import findings, ledger
+from ergora.runtime.process import processes
 from ergora.storage.state import State
 
 
@@ -119,7 +122,7 @@ def test_review_packet_reader_rejects_regular_file_replaced_by_fifo(tmp_path, mo
 
 
 def test_hotspots_normalizes_windows_drive_letter_only(monkeypatch):
-    from ergora.development.review import hotspot_tool
+    from ergora.review import hotspot_tool
 
     monkeypatch.setattr(hotspot_tool, "Path", PureWindowsPath)
     for original, canonical in (
@@ -133,7 +136,7 @@ def test_hotspots_normalizes_windows_drive_letter_only(monkeypatch):
 
 
 def test_hotspot_child_requires_an_absolute_packet_selection(monkeypatch):
-    from ergora.development.review import hotspot_tool
+    from ergora.review import hotspot_tool
 
     def unexpected_render(*args, **kwargs):
         pytest.fail("An invalid selection must not reach the packet reader")
@@ -148,7 +151,7 @@ def test_hotspot_child_requires_an_absolute_packet_selection(monkeypatch):
 def test_hotspot_child_environment_keeps_only_required_platform_values(monkeypatch, platform):
     from types import SimpleNamespace
 
-    from ergora.development.review import hotspot_tool
+    from ergora.review import hotspot_tool
 
     monkeypatch.setattr(hotspot_tool, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
@@ -159,7 +162,7 @@ def test_hotspot_child_environment_keeps_only_required_platform_values(monkeypat
 
 
 def test_hotspot_readback_checks_saved_attempt_and_result_shapes(tmp_path):
-    from ergora.development.review import hotspot_tool
+    from ergora.review import hotspot_tool
 
     operation = "a" * 32
     terminal = {"operation_id": operation, "status": "succeeded", "returncode": 0, "output_sha256": "b" * 64}
@@ -323,7 +326,7 @@ def test_review_hotspots_workflow_run_and_original_readback(hotspot_workflow, tm
 
 
 def test_review_hotspots_workflow_keeps_the_original_deadline(hotspot_workflow, tmp_path, monkeypatch, capsys):
-    from ergora.development.review import hotspot_tool
+    from ergora.review import hotspot_tool
 
     state, packet, _, _, _, _, dispatch, inspect = hotspot_workflow
     dispatch.extend(["--allow-tool", "review.hotspots", "--timeout", "2"])
@@ -1491,7 +1494,7 @@ def test_review_prepare_bounded_rename_aware_diff_preserves_canonical_inventory_
 
 
 def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsys):
-    from ergora.development.review import preflight
+    from ergora.review import preflight
 
     repo, _, options = source
     packet = tmp_path / "packet"
@@ -1531,7 +1534,7 @@ def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsy
 
 
 def test_review_preflight_combined_utf8_limit_and_order():
-    from ergora.development.review import preflight
+    from ergora.review import preflight
 
     row = {"check_id": "a", "status": "blocked", "message": "界"}
     available = 16_384 - len(workflow_fixture.canonical({"items": [row], "omitted": 0}))

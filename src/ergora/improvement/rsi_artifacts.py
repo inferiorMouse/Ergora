@@ -10,7 +10,8 @@ from tempfile import TemporaryFile
 from ergora._paths import IMPORT_ROOT
 from ergora.definitions import agents, bundles, packages, skills, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
-from ergora.runtime import landlock, processes
+from ergora.runtime import landlock
+from ergora.runtime.process import processes
 from ergora.storage import assets, blobs
 
 _MARKERS = {"agent": "agent.json", "workflow": "workflow.json", "skill": "SKILL.md"}

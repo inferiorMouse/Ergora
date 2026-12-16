@@ -11,8 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
-import ergora.agents.check_operations as development_native
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.checks.check_operations as development_native
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.improvement.evaluation as evaluation
@@ -282,7 +282,7 @@ import ergora.improvement.memory as memory
 import ergora.definitions.skills as skill_assets
 import ergora.operations.tools as tools
 import ergora.agents.runs as agent_runs
-from ergora.autopilot import _store
+from ergora.autopilot.state import _store
 from ergora.storage.state import State
 root=Path(sys.argv[1]);state=State(root/'data')
 projects.create(state,'demo',root/'repo')

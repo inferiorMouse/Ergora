@@ -82,7 +82,7 @@ async def _authorize(adapter: FileAdapter, payload: dict, project: dict, task_id
         return await _observe(adapter, payload, task_id, existing, mode='status')
     from ergora.agents import review_requests
     from ergora.definitions import graph_contracts, workflows
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     clock = budget_clock.authorize(source['wall_seconds'])
     budget = {**clock, 'sha256': canonical_sha(clock)}
@@ -196,7 +196,7 @@ def _require_completion(status: dict, *, waiting: bool) -> None:
 
 def _review_task_sha256(admission: dict, review: dict, candidate: str) -> str:
     from ergora.agents import review_requests
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     request = admission['request']
     require(isinstance(review, dict) and review.keys() == {'manifest_digest', 'instance', 'task_sha256', 'packet_sha256'},

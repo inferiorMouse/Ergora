@@ -24,7 +24,7 @@ from fixtures.document_corrections_support import (
 import ergora.configuration.projects as projects
 import ergora.definitions.skills as skill_assets
 import ergora.improvement.memory as memory
-from ergora.interfaces.web import create_app
+from ergora.interfaces.http.web import create_app
 from ergora.storage.state import State
 
 
@@ -141,7 +141,8 @@ def test_binding_revisions_and_cli_web_share_durable_state(console):
 
 
 def test_agent_lookup_status_for_missing_and_over_limit_sessions(console, monkeypatch):
-    from ergora.agents import run_records, session_records
+    from ergora.agents.attempts import run_records
+    from ergora.agents.sessions import session_records
 
     client, state, _ = console
     url = "/api/projects/demo/agent-sessions/"
@@ -302,7 +303,7 @@ def test_native_correction_http_first_reply_contains_preview_but_polling_is_ligh
 def test_project_sessions_http_and_cli_preserve_exact_operation_inputs(console, tmp_path, monkeypatch, capsys):
     import ergora.agents.runs as agent_runs
     import ergora.interfaces.cli as cli
-    from ergora.agents import continuations, session_dispatch, session_records
+    from ergora.agents.sessions import continuations, session_dispatch, session_records
 
     client, state, _ = console
     calls = []
@@ -561,7 +562,7 @@ def test_memory_provenance_search_conflict_and_restore(console):
 
 
 def test_template_roles_and_structured_agent_selection(console):
-    import ergora.agents.invocation as agents
+    import ergora.agents.attempts.invocation as agents
     client, state, repo = console
     bootstrap = client.get("/api/bootstrap").json()
     assert bootstrap["layers"]["reviewer"]["requires"] == ["independent-candidate-review"]
@@ -677,7 +678,7 @@ def test_slow_optional_mini_probe_keeps_dashboard_repairable(console, tmp_path):
 def test_loopback_auth_token_protects_console_and_api(tmp_path):
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app, prepare_serve_token
+    from ergora.interfaces.http.web import create_app, prepare_serve_token
 
     token, token_file = prepare_serve_token(tmp_path / "home")
     assert token_file.read_text(encoding="utf-8").strip() == token
@@ -787,7 +788,7 @@ def test_storage_assets_atomic_write_and_nofollow_read(tmp_path):
 def test_web_hardening_blank_token_security_headers_lock_conflict_and_handoff_cleanup(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app, prepare_serve_token
+    from ergora.interfaces.http.web import create_app, prepare_serve_token
 
     for blank in ("", "   "):
         with pytest.raises(ValueError, match="non-empty"):
@@ -810,7 +811,7 @@ def test_web_hardening_blank_token_security_headers_lock_conflict_and_handoff_cl
     assert forbidden.headers["x-frame-options"] == "DENY"
 
     app = create_app(tmp_path / "home2")
-    import ergora.interfaces.web as web_mod
+    import ergora.interfaces.http.web as web_mod
 
     monkeypatch.setattr(web_mod.projects, "list_projects", lambda state: (_ for _ in ()).throw(BlockingIOError("busy")))
     conflict_client = TestClient(app, base_url="http://127.0.0.1")
@@ -911,7 +912,7 @@ def test_search_doctor_dials_only_validated_literal(console, monkeypatch, proxy)
     import socket
     from unittest.mock import Mock
 
-    from ergora.runtime import processes
+    from ergora.runtime.process import processes
 
     client, state, _ = console
     binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
@@ -955,7 +956,7 @@ def test_search_doctor_bounds_slow_dns_and_falls_back_across_validated_addresses
     import socket
     import time
 
-    from ergora.runtime import processes
+    from ergora.runtime.process import processes
 
     client, state, _ = console
     binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}

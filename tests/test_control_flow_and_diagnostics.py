@@ -8,28 +8,20 @@ from pathlib import Path
 import pytest
 from fixtures.workflow_support import definition, grant, imported, leaf
 
-from ergora.agents import mcp_audit
-from ergora.autopilot import (
-    _acceptance,
-    _agent_receipts,
-    _control_flow,
-    _owner_receipts,
-    _provenance,
-    _routing,
-    _scheduler,
-    _settlement,
-    _staging,
-    _tasks,
-    _tickets,
-    _upstream,
-    engine,
-    profiles,
-)
+import ergora.agents.mcp.audit as mcp_audit
+from ergora.autopilot.attempts import _agent_receipts, _routing
+from ergora.autopilot.coordination import _scheduler, engine
+from ergora.autopilot.inputs import _provenance
+from ergora.autopilot.policy import _control_flow, profiles
+from ergora.autopilot.prompts import _staging, _tasks, _tickets, _upstream
+from ergora.autopilot.settlement import _acceptance, _settlement
+from ergora.autopilot.state import _owner_receipts
 from ergora.configuration import catalog, role_contracts
 from ergora.definitions import graph_contracts, workflows
 from ergora.graph import kernel
-from ergora.interfaces import _tui_progress, cli
-from ergora.runtime import processes
+from ergora.interfaces import cli
+from ergora.interfaces.tui import _tui_progress
+from ergora.runtime.process import processes
 from ergora.storage.state import State, now
 
 ROUTES = {"source": "root/check", "default": "root/prepare", "routes": {"local": "root/edit"}}
@@ -313,7 +305,7 @@ def test_minimum_start_rejects_invalid_budget(value):
 
 
 def test_leaf_floor_boundary_and_frozen_grant_options():
-    from ergora.autopilot import _pauses
+    from ergora.autopilot.settlement import _pauses
 
     budget = {"wall_seconds": 600}
     run = {"config": {"budget": budget}}
@@ -523,7 +515,7 @@ def test_preset_http_filters_inspection_preview_and_apply(project):
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, _, _ = project
     client = TestClient(create_app(state.root), base_url="http://127.0.0.1")

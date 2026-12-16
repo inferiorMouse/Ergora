@@ -13,10 +13,11 @@ import pytest
 from fixtures.autopilot_support import install_job_workflow
 from fixtures.workflow_support import make_base
 
-from ergora.agents import mcp_audit
-from ergora.agents.mcp_view import ResourceView
-from ergora.autopilot import _events, _projections, _records, _store, engine, external_ops
-from ergora.autopilot._types import AutopilotConflictError
+import ergora.agents.mcp.audit as mcp_audit
+from ergora.agents.mcp.view import ResourceView
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.policy._types import AutopilotConflictError
+from ergora.autopilot.state import _events, _projections, _records, _store, external_ops
 from ergora.runtime.jobs import JobHandle
 from ergora.storage.git import GitChange, classify_change_path
 from ergora.storage.state import owner_epoch

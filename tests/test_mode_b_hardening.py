@@ -11,27 +11,20 @@ from fixtures import workflow_support
 from fixtures.autopilot_support import install_reader, record_native_failure, trial_review, workspace_reply
 from fixtures.git_support import init_git_repo
 
-from ergora.agents import run_delivery
+from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import (
-    _agent_receipts,
-    _projections,
-    _store,
-    _task_context,
-    _tasks,
-    _tickets,
-    engine,
-    external_ops,
-    handoff,
-    observer_input,
-)
-from ergora.autopilot.workspace import acceptance as ws_acceptance
-from ergora.autopilot.workspace import capture as ws_capture
-from ergora.autopilot.workspace import drops as ws_drops
-from ergora.autopilot.workspace import identity as ws_identity
-from ergora.autopilot.workspace import rollback as ws_rollback
-from ergora.autopilot.workspace import sandbox as ws_sandbox
-from ergora.autopilot.workspace import seal as ws_seal
+from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.coordination import engine, observer_input
+from ergora.autopilot.prompts import _task_context, _tasks, _tickets
+from ergora.autopilot.state import _projections, _store, external_ops
+from ergora.autopilot.workspace.execution import drops as ws_drops
+from ergora.autopilot.workspace.execution import rollback as ws_rollback
+from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.interfaces import cli
@@ -324,7 +317,7 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
     assert ledger["falsified_constraints"][0]["round"] == 1
     assert "launch bound falsified" in plans[-1] and "short sequences" in plans[-1]
     assert [item["round"] for item in ledger["trajectory"]] == [6, 7, 8, 9]
-    from ergora.autopilot import _rounds
+    from ergora.autopilot.state import _rounds
 
     original = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "ledger_window"}}
     full = _rounds.experiment_ledger(original, 10, ledger["contract"])
@@ -462,7 +455,7 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     assert git(repo, "rev-parse", "HEAD") == run["working_incumbent_head"] == baseline
     assert run["acceptance_report"]["candidate_disposition"] == "discard_to_incumbent"
     assert run["acceptance_report"]["acceptance_command"]["checks"][0]["reason"] == "nonzero_exit:1"
-    from ergora.autopilot import _events
+    from ergora.autopilot.state import _events
 
     directory = _store.run_dir(state, run["run_id"])
     events = list(_events._iter_events(directory))
@@ -473,9 +466,9 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
 
 
 def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkeypatch):
-    from ergora.autopilot import _events
-    from ergora.autopilot.workspace import acceptance as ws_acceptance
-    from ergora.autopilot.workspace import sandbox as ws_sandbox
+    from ergora.autopilot.state import _events
+    from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
+    from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 
     state, repo, config = campaign
     config.update(budget={"max_rounds": 2}, acceptance_command={"argv": ["check"]})
@@ -573,7 +566,8 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
     ("discard", "evidence_incomplete"), ("discard", "discard", "invalid"),
 ])
 def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys):
-    from ergora.autopilot import _rounds, supervisor
+    from ergora.autopilot import supervisor
+    from ergora.autopilot.state import _rounds
     from ergora.interfaces.cli import main
 
     state, repo, config = campaign
@@ -1203,7 +1197,7 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
     full_task = _tasks.build_leaf_task(live_fork, cal_leaf, upstream=[], diagnostic={})
     trimmed_run = _tasks._without_retry_diagnostic(live_fork, cal_leaf["path"])
     trimmed_task = _tasks.build_leaf_task(trimmed_run, cal_leaf, upstream=[], diagnostic={})
-    from ergora.autopilot import _routing
+    from ergora.autopilot.attempts import _routing
     with_diag_compiled = _routing._compiled_prompt_bytes(comp, cal_leaf["path"], full_task)
     without_diag_compiled = _routing._compiled_prompt_bytes(comp, cal_leaf["path"], trimmed_task)
     assert with_diag_compiled > without_diag_compiled
@@ -1265,7 +1259,9 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
 
 @pytest.mark.parametrize("before_writer", [True, False])
 def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_writer):
-    from ergora.autopilot import _admission, _rounds, _scheduler, _views
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.inputs import _admission, _views
+    from ergora.autopilot.state import _rounds
     from ergora.definitions import graph_contracts
 
     state, extra, directory = base
@@ -1324,7 +1320,7 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
         views = _views.WorkspaceViews(directory, {}, prior)
         stale = {"instance": "root/edit", "run_id": "b" * 16, "uri": "wrong", "round": 1}
         assert _views._resolve_leaf_repo_view(views, run, target, [stale], verify=True) is None
-        from ergora.agents import repo_views
+        from ergora.agents.repository import repo_views
         from ergora.storage.assets import canonical_sha256, write_immutable_record
 
         commit = "a" * 40

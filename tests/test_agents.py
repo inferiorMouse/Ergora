@@ -11,7 +11,7 @@ from typing import Literal
 
 import pytest
 
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.configuration.role_contracts as native_resources
@@ -19,19 +19,14 @@ import ergora.definitions.agents as agent_definitions
 import ergora.improvement.kernel as kernel
 import ergora.operations.tools as tools
 from ergora._paths import DATA_ROOT
-from ergora.agents import (
-    continuations,
-    run_admission,
-    run_delivery,
-    run_inspection,
-    run_records,
-    session_dispatch,
-    session_records,
-)
-from ergora.agents.recipient_gate import RecipientBlocked, RecipientGate
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission, run_delivery, run_records
+from ergora.agents.sessions import continuations, session_dispatch, session_records
+from ergora.agents.sessions.recipient_gate import RecipientBlocked, RecipientGate
 from ergora.evidence import agent_sources
 from ergora.improvement import document_corrections
-from ergora.runtime import budget_clock, processes
+from ergora.runtime import budget_clock
+from ergora.runtime.process import processes
 from ergora.storage.state import State
 
 
@@ -61,9 +56,9 @@ def test_parent_analysis_monitor_and_original_reaper_record_actual_model_and_esc
     worker = r'''
 import json,os,sys,time
 from pathlib import Path
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
 import ergora.definitions.agents as agent_definitions
-from ergora.runtime import process_tree
+from ergora.runtime.process import process_tree
 root=Path(sys.argv[1]);started=time.monotonic()
 binding={'tool':'command','argv':[sys.executable,str(root/'model.py')],
          'protocol':'stage-json','capabilities':agents.GENERAL_CAPABILITIES}
@@ -561,7 +556,7 @@ def test_real_mini_sdk_driver_and_action_cancellation(tmp_path, action):
     python = os.environ.get("ERGORA_MINI_TEST_PYTHON")
     if not python:
         pytest.skip("Explicit installed mini-swe-agent Python required; deterministic SDK fixture only")
-    from ergora.runtime import processes
+    from ergora.runtime.process import processes
     driver = DATA_ROOT / "drivers/mini.py"
     request = tmp_path / "request.json"
     request.write_text(json.dumps({"binding": {"model": "openai/gpt-4o-mini", "cost_limit": 3, "step_limit": 3},
@@ -681,7 +676,7 @@ def test_native_development_session_restores_exact_uuid_across_application_proce
     assert (repo / 'turn-1.txt').read_text() == 'first change'
     assert session_records.sessions(state, 'demo')['sessions'][0]['sandbox'] == 'workspace-write'
     request = {'home': str(state.root), 'session': first['id'], 'parent': first['id'], 'revision': revision}
-    code = ('import json,sys;from pathlib import Path;from ergora.agents import session_dispatch;from ergora.storage.state import State;'
+    code = ('import json,sys;from pathlib import Path;from ergora.agents.sessions import session_dispatch;from ergora.storage.state import State;'
             'q=json.loads(sys.argv[1]);r=session_dispatch.continue_session(State(Path(q["home"])),"demo",q["session"],q["parent"],'
             '"second change",expected_revision=q["revision"],intent_id="second",timeout=10);print(json.dumps(r))')
     fresh = subprocess.run([sys.executable, '-c', code, json.dumps(request)], capture_output=True, text=True, timeout=20)
@@ -858,7 +853,7 @@ def test_campaign_recipient_requires_original_parent_before_reporting_revocation
                                                                                 altered, message):
     from contextlib import nullcontext
 
-    from ergora.agents import continuations, session_dispatch, session_records
+    from ergora.agents.sessions import continuations, session_dispatch, session_records
 
     gate = object.__new__(RecipientGate)
     gate.native_clock = None
@@ -907,12 +902,7 @@ def test_campaign_recipient_requires_original_parent_before_reporting_revocation
 def test_native_continuation_forwards_original_context_to_inert_reservation(tmp_path, monkeypatch, route):
     from contextlib import nullcontext
 
-    from ergora.agents import (
-        continuations,
-        recipient_gate,
-        session_dispatch,
-        session_records,
-    )
+    from ergora.agents.sessions import continuations, recipient_gate, session_dispatch, session_records
 
     state = State(tmp_path)
     session, parent_id, intent_id = f'{route}-session', f'{route}-parent', 'original-intent'
@@ -1039,7 +1029,7 @@ def test_gated_reaper_freezes_stop_before_cleanup_publication(tmp_path):
     helper = '''
 import json, os, shutil, sys, time
 from pathlib import Path
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 
 working = Path(sys.argv[1])
 program = shutil.which('sleep')
@@ -1073,7 +1063,7 @@ print(json.dumps({'status': outcome['status'], 'late_samples': observed['late_sa
 
 @pytest.mark.parametrize('fault', [None, 'other_boot', 'different_process', 'before_authorization', 'missing_sample'])
 def test_native_payload_timing_joins_the_original_clock_and_process(fault):
-    from ergora.agents.continuations import _payload_timing
+    from ergora.agents.sessions.continuations import _payload_timing
 
     process = {'pid': 72, 'start_ticks': '200', 'boot_id': 'original'}
     clock = {'boot_id': 'other' if fault == 'other_boot' else 'original', 'boottime_ns': 10}
@@ -1319,7 +1309,8 @@ def test_continuation_receipt_identifies_live_native_process_until_original_stop
     gate, witness = tmp_path / 'allow-native-start', tmp_path / 'start-witness.json'
     code = f'''import time
 from pathlib import Path
-from ergora.agents import session_worker, run_records
+from ergora.agents.attempts import run_records
+from ergora.agents.sessions import session_worker
 invoke = session_worker.agents.invoke
 def wait_before_native(*args, **kwargs):
     while not Path({str(gate)!r}).exists() and not kwargs['stop_requested']():
@@ -1392,7 +1383,8 @@ def test_continuation_start_receipt_write_failure_keeps_original_reaper(native_s
                           session_intent='receipt-failure-parent', expected_revision=revision, codex_config=config)
     witnessed = tmp_path / 'start-witness.jsonl'
     code = f'''from pathlib import Path
-from ergora.agents import session_worker, run_records
+from ergora.agents.attempts import run_records
+from ergora.agents.sessions import session_worker
 publish = run_records._publish_session_packet
 def fail_start(path, values):
     if path.name == 'native-start':
@@ -1449,7 +1441,8 @@ def test_native_session_child_exception_publishes_original_unknown_without_repla
     state, repo, config, runs = native_session_case
     marker = repo.parent / 'worker-error.txt'
     worker = f'''from pathlib import Path
-from ergora.agents import session_worker, run_records
+from ergora.agents.attempts import run_records
+from ergora.agents.sessions import session_worker
 invoke = session_worker.agents.invoke
 def lose_outcome(*args, **kwargs):
     invoke(*args, **kwargs)
@@ -1697,7 +1690,7 @@ def test_session_result_fsync_failure_keeps_stopped_execution_and_unknown_outcom
     state, repo, config, runs = native_session_case
     original = subprocess.Popen
     code = '''import os
-from ergora.agents.session_worker import session_main
+from ergora.agents.sessions.session_worker import session_main
 real = os.fsync
 def fail_result(descriptor):
     if os.readlink('/proc/self/fd/' + str(descriptor)).endswith('/result.txt'):
@@ -1730,7 +1723,7 @@ def test_session_turn_capacity_keeps_every_admitted_chain_readable_and_existing_
     import uuid
     from contextlib import contextmanager, nullcontext
 
-    from ergora.agents import session_dispatch, session_records
+    from ergora.agents.sessions import session_dispatch, session_records
     database = sqlite3.connect(':memory:')
     database.execute('CREATE TABLE agent_runs (id TEXT PRIMARY KEY, project TEXT, document TEXT)')
     @contextmanager
@@ -1786,7 +1779,7 @@ def test_published_final_requires_successful_sync_and_stable_readback_before_ter
     marker = repo.parent / 'final-sync-failure.json'
     worker = '''import json
 from pathlib import Path
-from ergora.agents import session_worker
+from ergora.agents.sessions import session_worker
 from ergora.evidence import agent_sources
 original = agent_sources.sync_directory_chain
 def fail_final(directory):
@@ -1846,13 +1839,13 @@ def test_supervised_cleanup_exception_retains_unknown_and_never_claims_the_owned
 import json,os,signal,subprocess,sys
 from pathlib import Path
 import ergora.agents.runs as agent_runs
-from ergora.runtime import process_tree, process_identity
-from ergora.agents import session_records
+from ergora.runtime.process import process_tree, process_identity
+from ergora.agents.sessions import session_records
 from ergora.storage.state import State
 state=State(Path(sys.argv[1]));repo=Path(sys.argv[2]);config=Path(sys.argv[3])
 process_tree.prepare_supervised() # probe-only outer owner for exact final cleanup
 original=subprocess.Popen
-worker="from ergora.agents import session_worker; from ergora.runtime import process_tree\ndef fail():\n raise OSError('fixture original reaper failed before confirmation')\nprocess_tree.reap_children=fail\nsession_worker.session_main()"
+worker="from ergora.agents.sessions import session_worker; from ergora.runtime.process import process_tree\ndef fail():\n raise OSError('fixture original reaper failed before confirmation')\nprocess_tree.reap_children=fail\nsession_worker.session_main()"
 def inject(argv,*args,**kwargs):
     if len(argv)>2 and argv[1]=='-c' and 'session_main' in argv[2]:
         argv=[*argv[:2],worker,*argv[3:]]
@@ -2371,7 +2364,7 @@ def test_native_correction_completion_uses_original_remaining_allowance_without_
 
     state, repo, config, runs, before = native_correction_case
     original_popen = subprocess.Popen
-    worker = '''from ergora.agents import session_worker
+    worker = '''from ergora.agents.sessions import session_worker
 from ergora.improvement import document_corrections as documents
 original = documents.complete_native
 allowances = iter(__ALLOWANCES__)
@@ -2497,7 +2490,7 @@ def test_native_correction_durable_sync_retries_only_same_open_fd(native_session
     marker = repo.parent / ('sync-' + failure + '.json')
     worker = '''import errno,json,os
 from pathlib import Path
-from ergora.agents import session_worker
+from ergora.agents.sessions import session_worker
 original = os.fsync
 seen = []
 def controlled(descriptor):
@@ -2583,7 +2576,7 @@ def test_native_correction_provisional_outcome_never_grants_eligibility(native_c
 
     state, repo, config, runs, before = native_correction_case
     original_popen = subprocess.Popen
-    worker = '''from ergora.agents import session_worker
+    worker = '''from ergora.agents.sessions import session_worker
 from ergora.improvement import document_corrections as documents
 original_publish = documents._publish
 original_complete = documents.complete_native
@@ -2646,7 +2639,7 @@ def test_native_correction_published_eligibility_requires_durable_confirmation(n
     original_popen = subprocess.Popen
     marker = repo / 'eligibility-sync-failure'
     worker = '''from pathlib import Path
-from ergora.agents import session_worker
+from ergora.agents.sessions import session_worker
 from ergora.evidence import agent_sources
 from ergora.improvement import document_corrections as documents
 original_sync = documents._sync_directory
@@ -2742,8 +2735,8 @@ def test_active_fixed_check_reconciles_only_one_exact_original_item(tmp_path, ca
     import uuid
     from types import SimpleNamespace
 
-    from ergora.agents import active_fixed_check as active
-    from ergora.agents import run_records
+    from ergora.agents.attempts import run_records
+    from ergora.agents.checks import active_fixed_check as active
 
     def identity():
         return str(uuid.uuid4())
@@ -2805,8 +2798,8 @@ def test_active_fixed_check_reconciles_only_one_exact_original_item(tmp_path, ca
 def test_active_fixed_check_already_terminal_refuses_before_app_server_spawn(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ergora.agents import active_fixed_check as active
-    from ergora.agents import run_records
+    from ergora.agents.attempts import run_records
+    from ergora.agents.checks import active_fixed_check as active
 
     state = SimpleNamespace(root=tmp_path)
     locator = {'operation_id': 'check-original', 'job_sha256': 'a' * 64,
@@ -2834,7 +2827,7 @@ def test_active_fixed_check_already_terminal_refuses_before_app_server_spawn(tmp
 
 
 def test_codex_restricted_options_preserve_transport_and_context_window_while_stripping_unsafe_keys(tmp_path):
-    from ergora.agents import backends as agent_backends
+    from ergora.agents.backend_adapters import registry as agent_backends
 
     config_file = tmp_path / 'codex.toml'
     config_file.write_text(
@@ -2874,7 +2867,7 @@ def test_codex_restricted_options_preserve_transport_and_context_window_while_st
 def test_codex_composition_policy_inference_routing_exposes_default_vs_explicit_without_leaking_secrets(
     tmp_path, monkeypatch
 ):
-    from ergora.agents import backends as agent_backends
+    from ergora.agents.backend_adapters import registry as agent_backends
 
     ambient_dir = tmp_path / 'ambient-codex'
     ambient_dir.mkdir()
@@ -3068,7 +3061,7 @@ def test_codex_composition_policy_inference_routing_exposes_default_vs_explicit_
     ],
 )
 def test_codex_restricted_config_rejects_invalid_types_and_literal_credentials(tmp_path, toml_body, expected_error):
-    from ergora.agents import backends as agent_backends
+    from ergora.agents.backend_adapters import registry as agent_backends
 
     cfg = tmp_path / 'invalid.toml'
     cfg.write_text(toml_body, encoding='utf-8')
@@ -3079,7 +3072,7 @@ def test_codex_restricted_config_rejects_invalid_types_and_literal_credentials(t
 
 
 def test_codex_invalid_tilde_config_path_raises_value_error(monkeypatch):
-    from ergora.agents import backends as agent_backends
+    from ergora.agents.backend_adapters import registry as agent_backends
 
     def fail_home_expansion(path: Path) -> Path:
         raise RuntimeError(f'Could not expand home directory in {path}')
@@ -3095,7 +3088,7 @@ def test_codex_invalid_tilde_config_path_raises_value_error(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Persistent native sessions require Linux/WSL2')
 def test_codex_session_configuration_admits_context_window_and_supports_websockets(tmp_path):
-    from ergora.agents import backends as agent_backends
+    from ergora.agents.backend_adapters import registry as agent_backends
 
     fake_bin = tmp_path / 'fake-codex'
     fake_bin.write_text('#!/bin/sh\necho "codex-cli 0.172.0"\n', encoding='utf-8')
@@ -3243,8 +3236,10 @@ def _import_skill_attachment_workflow(
 
 
 def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import ergora.agents.mcp.scope as mcp_scope
     import ergora.definitions.workflows as workflow_definitions
-    from ergora.agents import mcp_scope
 
     state, _ = project(tmp_path)
     wf_with = _import_skill_attachment_workflow(state, tmp_path / "stage", workflow_id="wf-with-attach", with_attachments=True)
@@ -3261,7 +3256,7 @@ def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatc
 
     # Cross-platform helper MUST NOT invoke Linux-only check_available() even on win32.
     monkeypatch.setattr(mcp_scope, "check_available", lambda: pytest.fail("must not call check_available"))
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform="win32"))
     assert mcp_scope.uninlined_skill_attachments(state.root, leaf_with) == [
         "skills/demo-skill/assets/template.md",
         "skills/demo-skill/references/guide.md",
@@ -3270,7 +3265,7 @@ def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatc
 
     # Backend x OS remediation matrix: never suggest task-mcp or readonly-tools where unsupported.
     for platform_name in ("win32", "darwin"):
-        monkeypatch.setattr(sys, "platform", platform_name)
+        monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform=platform_name))
         for tool in ("codex", "claude-code", "deepseek-harness", "antigravity-cli"):
             non_linux_rem = mcp_scope.text_only_skill_attachment_remediation(tool)
             assert "task-mcp" not in non_linux_rem
@@ -3286,7 +3281,7 @@ def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatc
             assert "attachment-capable backend" in non_linux_no_mcp
             assert f"{tool} does not expose fixed Skill attachments" in non_linux_no_mcp
 
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform="linux"))
     for tool in ("codex", "claude-code", "deepseek-harness", "antigravity-cli"):
         linux_mcp_rem = mcp_scope.text_only_skill_attachment_remediation(tool)
         assert "task-mcp" in linux_mcp_rem
@@ -3344,8 +3339,8 @@ def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatc
 def test_check_input_text_only_skill_attachment_diagnostic_is_non_blocking_and_portable(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    import ergora.agents.mcp.scope as mcp_scope
     import ergora.definitions.workflows as workflow_definitions
-    from ergora.agents import mcp_scope
 
     state, _ = project(tmp_path)
     wf_with = _import_skill_attachment_workflow(state, tmp_path / "stage", workflow_id="wf-ci-attach", with_attachments=True)
@@ -3421,8 +3416,8 @@ def test_check_input_text_only_skill_attachment_diagnostic_is_non_blocking_and_p
 
 
 def test_optimization_report_template_and_sibling_attachment_visibility(tmp_path):
+    import ergora.agents.mcp.scope as mcp_scope
     import ergora.definitions.workflows as workflow_definitions
-    from ergora.agents import mcp_scope
 
     state, _ = project(tmp_path)
     root = workflow_definitions.install_preset(state, "evidence-report")["root"]
@@ -3493,7 +3488,9 @@ def test_text_only_check_reports_both_uninlined_attachments_with_the_same_path(t
 
 def test_linux_task_mcp_remediation_reflects_optional_dependency(tmp_path, monkeypatch):
     import importlib.util
+    from types import SimpleNamespace
 
+    import ergora.agents.mcp.scope as mcp_scope
     import ergora.definitions.workflows as workflow_definitions
 
     state, _ = project(tmp_path)
@@ -3502,7 +3499,7 @@ def test_linux_task_mcp_remediation_reflects_optional_dependency(tmp_path, monke
     prepared = workflow_definitions.prepare_input(
         state.root, "wf-mcp-dep", "1.0.0", "root/review", grant, b"Check.\n", tmp_path / "in-dep", 65_536,
     )
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform="linux"))
     real_find_spec = importlib.util.find_spec
 
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **kw: None if name == "mcp" else real_find_spec(name, *a, **kw))
@@ -3598,7 +3595,8 @@ def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch)
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
 @pytest.mark.parametrize("shared_inventory", [False, True])
 def test_task_mcp_preflight_readback_from_original_audit(tmp_path, monkeypatch, shared_inventory):
-    from ergora.agents import mcp, mcp_audit
+    import ergora.agents.mcp.audit as mcp_audit
+    import ergora.agents.mcp.server as mcp
     from ergora.definitions import workflows
     from ergora.evidence import mcp_cleanup
 

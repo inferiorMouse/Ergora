@@ -10,11 +10,13 @@ from dataclasses import asdict
 import pytest
 from fixtures.review_support import make_restricted_composition_prepared
 
-from ergora.agents import backends, invocation, run_inspection, run_records, runs
+from ergora.agents import run_inspection, runs
+from ergora.agents.attempts import invocation, run_records
+from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.backend_adapters.base import TokenUsage
-from ergora.autopilot import observer_input
+from ergora.autopilot.coordination import observer_input
 from ergora.evidence import agent_sources
-from ergora.runtime import process_identity, process_streams, processes
+from ergora.runtime.process import process_identity, process_streams, processes
 
 _CODEX = [
     {"type": "turn.started", "model": "served"},

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ergora._paths import DATA_ROOT
 from ergora.agents.backend_adapters.base import AgentBackend, Invocation, ProviderMetrics, fields, unique_model
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json
 
 

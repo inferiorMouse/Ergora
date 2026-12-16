@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
 from ergora.data.drivers import deepseek
 from ergora.definitions import agents as agent_definitions
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 
 
 def binding():
@@ -216,7 +216,7 @@ def test_current_sdk_driver_runs_one_new_input_and_retains_mcp_and_notification_
     expected = {'summary': 'one current input', 'artifacts': {'response': 'observed'}}
     request = {'binding': binding(), 'prompt': 'Read the selected evidence', 'cwd': str(cwd),
                'schema': agent_definitions.result_schema(['response']), 'mode': 'task-mcp' if task_resources else 'text-only',
-               'task_mcp': {'command': sys.executable, 'args': ['-I', '-B', '-m', 'ergora.agents.mcp', 'scope', 'digest', 'audit']}
+               'task_mcp': {'command': sys.executable, 'args': ['-I', '-B', '-m', 'ergora.agents.mcp.server', 'scope', 'digest', 'audit']}
                            if task_resources else None}
     source = protocol / 'request.json'
     source.write_text(json.dumps(request))

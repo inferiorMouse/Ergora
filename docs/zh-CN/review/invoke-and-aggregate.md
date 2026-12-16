@@ -216,4 +216,4 @@ Linux 支持原子目录发布；原生 Windows 实现随同一 CLI 提供，平
 
 继续阅读：[准备并校验精确的审查材料](materials.md) · [从原证据生成报告](evidence-reports.md)。
 
-需要按文件查看结构化发现时，将各行传给 `ergora.interfaces.autopilot_cli.group_review_findings(findings)`。返回值按文件分组，组内按严重程度排序，没有文件位置的发现列入末尾的 `(general)` 组。多名审查者指出同一行时，仍保留独立叶节点与 Agent 运行标识。
+需要按文件查看结构化发现时，将各行传给 `ergora.interfaces.terminal.autopilot_cli.group_review_findings(findings)`。返回值按文件分组，组内按严重程度排序，没有文件位置的发现列入末尾的 `(general)` 组。多名审查者指出同一行时，仍保留独立叶节点与 Agent 运行标识。

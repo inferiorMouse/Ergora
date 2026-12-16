@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from ergora.agents import graphs
+from ergora.agents.workflows import graphs
 from ergora.interfaces import cli
 from ergora.operations import tools
 

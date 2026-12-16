@@ -8,7 +8,7 @@ Choose one of seven presets with `ergora workflow presets`. Installation resolve
 
 ## Dispatch a ready leaf
 
-The standalone runner in `agents.graph_execution` and the Autopilot scheduler both call `graph.kernel.run_round`. The owner first settles finished work, then reserves dependency-ready leaves within the remaining global and ancestor concurrency limits. The original reservation precedes the send. `definitions.workflows.RENDER_POLICY` places shared resources and task context before the dispatch-specific text. `resource_meter` associates byte counts, headroom, elapsed milliseconds and round index with the attempt.
+The standalone runner in `agents.workflows.graph_execution` and the Autopilot scheduler both call `graph.kernel.run_round`. The owner first settles finished work, then reserves dependency-ready leaves within the remaining global and ancestor concurrency limits. The original reservation precedes the send. `definitions.workflows.RENDER_POLICY` places shared resources and task context before the dispatch-specific text. `resource_meter` associates byte counts, headroom, elapsed milliseconds and round index with the attempt.
 
 ## Decide the next round
 

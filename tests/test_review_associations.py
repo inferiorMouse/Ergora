@@ -25,13 +25,13 @@ import ergora.agents.review_requests as review_requests
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.workflows as workflows
-import ergora.development.review.sources as review_sources
 import ergora.interfaces.cli as cli
 import ergora.issues.application as issues
 import ergora.issues.backends as issue_backends
 import ergora.issues.writebacks as issue_writebacks
 import ergora.operations.backups as backups
-from ergora.runtime import processes
+import ergora.review.sources as review_sources
+from ergora.runtime.process import processes
 from ergora.storage import candidate_exports as tasks
 from ergora.storage.state import State
 
@@ -142,7 +142,7 @@ def test_association_preserves_separate_base_facts_and_cannot_acknowledge_an_unk
 
     # Offline load, backup, restore do not require the task runtime, Git or tracker token.
     monkeypatch.delenv('ERGORA_FIXTURE_ISSUE_TOKEN')
-    from ergora.issues import candidates
+    from ergora.issues import snapshots as candidates
     monkeypatch.setattr(candidates, 'exported_source_candidate', lambda *a: pytest.fail('Offline read inspected a task'))
     archive = tmp_path / 'review-backup'
     before = len(review.calls)
@@ -274,7 +274,7 @@ def test_cli_http_save_and_offline_show_share_the_same_record(review, capsys, mo
     pytest.importorskip('fastapi')
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     body = {'revision': review.revision, 'task_id': 'task', 'run_id': 'original-run',
             'candidate_sha': review.exported['candidate_sha'], 'base_branch': review.remote_base_branch,

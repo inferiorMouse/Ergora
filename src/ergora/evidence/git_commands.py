@@ -11,8 +11,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from ergora.runtime import subreaper
-from ergora.runtime.windows_job import Job, SyncIoCanceller, spawn_in_process_job
+from ergora.runtime.process import subreaper
+from ergora.runtime.process.windows_job import Job, SyncIoCanceller, spawn_in_process_job
 from ergora.storage.git import GitLimits, drain_bounded
 
 

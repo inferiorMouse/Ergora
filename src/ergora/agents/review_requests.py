@@ -6,18 +6,18 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.backends as agent_backends
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
-import ergora.development.review.packets as review_packets
-import ergora.development.review.sources as review_sources
+import ergora.review.packets as review_packets
+import ergora.review.sources as review_sources
 from ergora.agents import run_inspection
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, read_json
 from ergora.definitions.graph_contracts import fixed_check_review
-from ergora.development import dags as review_dags
-from ergora.development.review import findings
+from ergora.review import dags as review_dags
+from ergora.review import findings
 from ergora.storage.assets import publish_directory
 from ergora.storage.state import State
 

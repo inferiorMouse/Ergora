@@ -12,7 +12,7 @@ from pathlib import Path
 from ergora._paths import DATA_ROOT
 from ergora.configuration import bindings as layer_bindings
 from ergora.configuration import catalog as components
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json, read_regular_bytes
 from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, file_lock, now

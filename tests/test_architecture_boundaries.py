@@ -8,7 +8,7 @@ import sys
 import tokenize
 from collections import Counter
 from datetime import date
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -281,8 +281,6 @@ def module_paths():
     modules = {}
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
-        if relative.parts[0] == "data":
-            continue
         parts = relative.with_suffix("").parts
         if parts[-1] == "__init__":
             parts = parts[:-1]
@@ -334,6 +332,40 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
     tuple(TopologicalSorter(local_dependencies).static_order())
 
 
+def _check_directory_dag(dependencies, packages):
+    def directory(module):
+        if module == "ergora.__main__":
+            return "<entrypoint>"
+        owner = module if module in packages else module.rpartition(".")[0]
+        return "<root>" if owner == "ergora" else owner
+
+    graph = TopologicalSorter()
+    for module, imports in sorted(dependencies.items()):
+        source = directory(module)
+        targets = {directory(name) for name in imports} - {source}
+        graph.add(source, *sorted(targets))
+    graph.prepare()
+
+
+def test_source_directories_are_acyclic(local_dependencies, module_paths):
+    packages = {module for module, path in module_paths.items() if path.name == "__init__.py"}
+    _check_directory_dag(local_dependencies, packages)
+
+
+def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
+    edges = {
+        "ergora.__main__": {"ergora.app.ui.cli"},
+        "ergora.app.ui.cli": {"ergora.app.core", "ergora.app.ui.render"},
+        "ergora.app.core.worker": {"ergora._paths"},
+    }
+    packages = {"ergora.app.core"}
+    _check_directory_dag(edges, packages)
+    edges["ergora.app.core.worker"].add("ergora.app.ui.render")
+    with pytest.raises(CycleError) as exc:
+        _check_directory_dag(edges, packages)
+    assert set(exc.value.args[1]) == {"ergora.app.core", "ergora.app.ui"}
+
+
 @pytest.mark.parametrize("module,allowed", [
     ("ergora._paths", set()),
     ("ergora.graph.kernel", set()),
@@ -341,28 +373,28 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
     ("ergora.configuration.validation", {"ergora._paths"}),
     ("ergora.storage.state", set()), ("ergora.storage.git_repository", set()),
     ("ergora.storage.git", {"ergora.storage.git_repository"}),
-    ("ergora.runtime.github_actions_notice", set()),
+    ("ergora.graph.signed_notice", {"ergora.storage.assets"}),
     ("ergora.storage.assets", {"ergora.identity"}),
     ("ergora.improvement.case_markdown", {"ergora.storage.assets"}),
     ("ergora.definitions.graph_contracts", set()),
-    ("ergora.development.dags", {"ergora.definitions.graph_contracts"}), ("ergora.issues.identity", {"ergora.storage.urls"}),
-    ("ergora.runtime.action_observations", set()),
+    ("ergora.review.dags", {"ergora.definitions.graph_contracts"}), ("ergora.issues.identity", {"ergora.storage.urls"}),
+    ("ergora.agents.checks.action_observations", set()),
     ("ergora.runtime.budget_clock", set()),
     ("ergora.evidence.handoff", {
         "ergora._paths", "ergora.configuration", "ergora.configuration.validation",
         "ergora.storage.assets", "ergora.storage.candidate_exports", "ergora.issues.identity",
     }),
-    ("ergora.runtime.windows_job", set()),
-    ("ergora.runtime.process_identity", set()),
-    ("ergora.runtime.process_streams", set()),
-    ("ergora.runtime.process_tree", {"ergora.runtime", "ergora.runtime.process_identity"}),
-    ("ergora.runtime.subreaper", {"ergora.runtime", "ergora.runtime.process_identity"}),
-    ("ergora.runtime.subreaper_child", {"ergora.runtime", "ergora.runtime.process_identity", "ergora.runtime.process_tree"}),
-    ("ergora.runtime.detached_spawn", {"ergora.runtime", "ergora.runtime.subreaper"}),
-    ("ergora.runtime.windows_command", {"ergora.runtime", "ergora.runtime.process_streams", "ergora.runtime.windows_job"}),
-    ("ergora.runtime.processes", {
-        "ergora.runtime", "ergora.runtime.process_identity", "ergora.runtime.process_streams", "ergora.runtime.process_tree",
-        "ergora.runtime.subreaper", "ergora.runtime.windows_command",
+    ("ergora.runtime.process.windows_job", set()),
+    ("ergora.runtime.process.process_identity", set()),
+    ("ergora.runtime.process.process_streams", set()),
+    ("ergora.runtime.process.process_tree", {"ergora.runtime.process", "ergora.runtime.process.process_identity"}),
+    ("ergora.runtime.process.subreaper", {"ergora._paths", "ergora.runtime.process", "ergora.runtime.process.process_identity"}),
+    ("ergora.runtime.process.subreaper_child", {"ergora.runtime.process", "ergora.runtime.process.process_identity", "ergora.runtime.process.process_tree"}),
+    ("ergora.runtime.process.detached_spawn", {"ergora.runtime.process", "ergora.runtime.process.subreaper"}),
+    ("ergora.runtime.process.windows_command", {"ergora.runtime.process", "ergora.runtime.process.process_streams", "ergora.runtime.process.windows_job"}),
+    ("ergora.runtime.process.processes", {
+        "ergora.runtime.process", "ergora.runtime.process.process_identity", "ergora.runtime.process.process_streams", "ergora.runtime.process.process_tree",
+        "ergora.runtime.process.subreaper", "ergora.runtime.process.windows_command",
     }),
     ("ergora.configuration.verification", {"ergora.storage.assets"}),
     ("ergora.execution.verification", {
@@ -372,10 +404,10 @@ def test_control_plane_import_graph_is_acyclic(local_dependencies):
 def test_foundations_do_not_depend_on_application_modules(local_dependencies, module_imports, module, allowed):
     assert local_dependencies[module] <= allowed, (module, local_dependencies[module] - allowed)
     if module in {
-        "ergora.runtime.github_actions_notice",
-        "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.development.dags",
+        "ergora.graph.signed_notice",
+        "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.review.dags",
         "ergora.issues.identity",
-        "ergora.runtime.action_observations", "ergora.runtime.budget_clock",
+        "ergora.agents.checks.action_observations", "ergora.runtime.budget_clock",
         "ergora.storage.git", "ergora.storage.git_repository",
         "ergora.execution.verification", "ergora.improvement.case_markdown", "ergora.storage.assets",
     }:
@@ -424,7 +456,7 @@ _AUTHORITATIVE_WRITE_GATES: tuple[tuple[str, frozenset[str], frozenset[str]], ..
         frozenset({"ergora.configuration.registrations"}),
     ),
     (
-        "ergora.agents.check_operations",
+        "ergora.agents.checks.check_operations",
         frozenset({"authorize_candidate_check", "stop_candidate_check"}),
         frozenset({"ergora.interfaces.cli"}),
     ),
@@ -436,7 +468,7 @@ _AUTHORITATIVE_WRITE_GATES: tuple[tuple[str, frozenset[str], frozenset[str]], ..
     (
         "ergora.issues.writebacks",
         frozenset({"send"}),
-        frozenset({"ergora.issues.writebacks", "ergora.interfaces.cli", "ergora.interfaces.web"}),
+        frozenset({"ergora.issues.writebacks", "ergora.interfaces.cli", "ergora.interfaces.http.web"}),
     ),
     (
         "ergora.operations.backups",
@@ -446,7 +478,7 @@ _AUTHORITATIVE_WRITE_GATES: tuple[tuple[str, frozenset[str], frozenset[str]], ..
     (
         "ergora.operations.services",
         frozenset({"control"}),
-        frozenset({"ergora.operations.services", "ergora.interfaces.cli", "ergora.interfaces.web"}),
+        frozenset({"ergora.operations.services", "ergora.interfaces.cli", "ergora.interfaces.http.web"}),
     ),
 )
 
@@ -573,7 +605,7 @@ def test_authoritative_write_entrypoints_allow_only_authorized_callers(module_pa
             False,
         ),
         (
-            "ergora.interfaces.web",
+            "ergora.interfaces.http.web",
             "from ergora.operations import backups\nbackups.info(root)\n",
             False,
         ),
@@ -584,8 +616,8 @@ def test_authoritative_write_entrypoints_allow_only_authorized_callers(module_pa
             True,
         ),
         (
-            "ergora.interfaces.web",
-            "from ..operations.backups import restore as sneaky\nsneaky()\n",
+            "ergora.interfaces.http.web",
+            "from ...operations.backups import restore as sneaky\nsneaky()\n",
             True,
         ),
         (
@@ -625,8 +657,8 @@ def test_authoritative_write_gate_blocks_direct_relative_alias_getattr_and_wildc
     assert bool(hits) is expected_blocked, (module, hits)
 
 
-def test_runtime_action_observations_has_no_dynamic_imports(module_imports, module_paths):
-    target = "ergora.runtime.action_observations"
+def test_action_observations_has_no_dynamic_imports(module_imports, module_paths):
+    target = "ergora.agents.checks.action_observations"
     assert "importlib" not in module_imports[target]
     tree = ast.parse(module_paths[target].read_text(encoding="utf-8"), filename=str(module_paths[target]))
     dynamic_calls = [
@@ -644,7 +676,7 @@ def test_runtime_action_observations_has_no_dynamic_imports(module_imports, modu
 def test_cross_package_callers_use_public_runtime_clock_and_process_apis(module_paths):
     checks = (
         ("ergora.runtime.budget_clock", frozenset({"_clock"})),
-        ("ergora.runtime.processes", frozenset({"_adopt_children", "_reap_children"})),
+        ("ergora.runtime.process.processes", frozenset({"_adopt_children", "_reap_children"})),
     )
     for target_module, forbidden_symbols in checks:
         violations: list[tuple[str, int, str]] = []
@@ -793,7 +825,7 @@ def test_production_boundaries():
         assert not expired, (module, expired)
         if _writes_version(tree):
             writers.add(rel.as_posix())
-        if rel.parts[0] in {"graph", "runtime", "storage", "execution", "autopilot", "development"}:
+        if rel.parts[0] in {"graph", "runtime", "storage", "execution", "autopilot", "review"}:
             violations = _preset_control(tree, literals)
             assert not violations, (module, violations)
     assert writers == {"storage/state.py"}

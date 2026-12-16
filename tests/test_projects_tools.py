@@ -9,12 +9,13 @@ from pathlib import Path
 
 import pytest
 
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.operations.tools as tools
-from ergora.agents import run_inspection, run_records
-from ergora.runtime import processes
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_records
+from ergora.runtime.process import processes
 from ergora.storage.state import State
 
 

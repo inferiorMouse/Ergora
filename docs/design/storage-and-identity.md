@@ -63,7 +63,7 @@ Real hardware breaks assumptions that look harmless in unit tests: NTP jumps wal
 
 Wall-clock timestamps (`time.time()`) can jump forward or backward when NTP adjusts or containers migrate. Ergora binds budgets and owner-receipt chains to **monotonic clock domains paired with the OS boot ID and time namespace**. Budgets are non-renewable at birth: restarting a worker or rolling over a campaign can never reset an expired wall-time or attempt limit.
 
-### Cooperating GPU pool and subreaper guards (`runtime/gpu_pool.py`, `runtime/gpu_guard.py`)
+### Cooperating GPU pool and subreaper guards (`runtime/gpu/gpu_pool.py`, `runtime/gpu/gpu_guard.py`)
 
 On shared multi-GPU hosts, plain lockfiles cannot guarantee that a killed training job actually released GPU memory before the next job starts. Ergora solves this in two cooperating layers (see [ADR 0009](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)):
 

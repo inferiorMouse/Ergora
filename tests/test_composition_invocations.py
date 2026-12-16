@@ -18,8 +18,9 @@ from fixtures.review_support import make_restricted_composition_prepared
 from fixtures.workflow_support import child, ref, sha, write_bundle
 from fixtures.workflow_support import definition as workflow_definition
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
+import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.runs as agent_runs
 import ergora.configuration.bindings as bindings
 import ergora.configuration.projects as projects
@@ -27,18 +28,12 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
 import ergora.evidence.agent_sources as agent_sources
 from ergora._paths import IMPORT_ROOT
-from ergora.agents import (
-    graph_execution,
-    graph_recovery,
-    graph_routes,
-    graphs,
-    mcp_scope,
-    run_admission,
-    run_inspection,
-)
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission
+from ergora.agents.workflows import graph_execution, graph_recovery, graph_routes, graphs
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.interfaces.cli import main
-from ergora.runtime import process_identity, process_tree, processes, subreaper
+from ergora.runtime.process import process_identity, process_tree, processes, subreaper
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import State
 
@@ -103,7 +98,7 @@ def prepared(tmp_path):
 
 @pytest.mark.parametrize('case', ['success', 'failed-first', 'result-budget', 'lost-outcome'])
 def test_standalone_graph_executes_nested_ports_and_keeps_original_attempts(prepared, tmp_path, monkeypatch, capsys, case):
-    from ergora.agents import graph_bindings, graph_inputs
+    from ergora.agents.workflows import graph_bindings, graph_inputs
 
     fail_first = case == 'failed-first'
     original_result = {'summary': 'Review', 'artifacts': {'response': 'Verified output'}, 'decision': 'approve'}
@@ -414,7 +409,7 @@ result.write_text(json.dumps({'summary': task, 'artifacts': {'response': 'review
 
 @pytest.fixture
 def parallel_graph(prepared, tmp_path, monkeypatch):
-    from ergora.agents.graphs import run_graph
+    from ergora.agents.workflows.graphs import run_graph
 
     state, _, _ = prepared()
     base = workflows.get(state, 'structure-review', '1.0.0')
@@ -541,7 +536,7 @@ def test_standalone_graph_runs_ready_leaves_within_every_scope(parallel_graph, p
 
 @pytest.mark.parametrize('case', ['failure', 'cancelled', 'timed_out'])
 def test_standalone_graph_stops_dispatch_and_drains_owned_leaves(parallel_graph, monkeypatch, case):
-    from ergora.agents.graph_execution import _GraphRun
+    from ergora.agents.workflows.graph_execution import _GraphRun
 
     original_save = _GraphRun.save
 
@@ -656,7 +651,8 @@ emit(document)
 import signal
 import sys
 
-from ergora.agents import backends, graph_execution, graph_inputs, graph_routes
+from ergora.agents.backend_adapters import registry as backends
+from ergora.agents.workflows import graph_execution, graph_inputs, graph_routes
 from ergora.interfaces.cli import main
 
 provider, path, fault, mode, cut = sys.argv[1:6]
@@ -998,7 +994,7 @@ def test_branch_completion_recovers_the_original_failure(branch_completion, cut)
 ])
 def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
         parallel_graph, tmp_path, monkeypatch, condition, terminal, error):
-    from ergora.agents import graph_inputs
+    from ergora.agents.workflows import graph_inputs
 
     if condition == 'budget':
         task = {'name': 'a', 'wait_for': 'release-a'}
@@ -1035,7 +1031,7 @@ def test_standalone_graph_rechecks_admission_after_saving_an_attempt(
 
 
 def test_standalone_graph_charges_parallel_results_to_one_budget(parallel_graph, monkeypatch):
-    from ergora.agents import graph_inputs
+    from ergora.agents.workflows import graph_inputs
 
     monkeypatch.setattr(graph_inputs, 'RESULT_LIMIT', 180)
     receipt, witnesses, state = parallel_graph(2, 2, 2, 'over-budget')
@@ -1146,9 +1142,11 @@ from pathlib import Path
 import signal
 import sys
 
-from ergora.agents import backends, graph_execution, graph_inputs, graph_routes
+from ergora.agents.backend_adapters import registry as backends
+from ergora.agents.workflows import graph_execution, graph_inputs, graph_routes
 from ergora.interfaces.cli import main
-from ergora.runtime import budget_clock, process_identity
+from ergora.runtime import budget_clock
+from ergora.runtime.process import process_identity
 
 case, checkpoint, clock_jump, gate, calls = sys.argv[1:6]
 gate = Path(gate)
@@ -1631,9 +1629,9 @@ def test_inspect_graph_joins_original_attempts_after_a_lost_reply(parallel_graph
     ('text-only', ('network', ['https://example.com']), 'requires a read-only leaf'),
 ])
 def test_standalone_graph_rejects_disallowed_leaf_before_reserving_any_effect(prepared, tmp_path, mode, permission, reason):
-    from ergora.agents.graphs import run_graph
+    from ergora.agents.workflows.graphs import run_graph
     from ergora.definitions.graph_contracts import RouteBlocked
-    from ergora.interfaces import composition_preview
+    from ergora.interfaces.presentation import composition_preview
 
     state, _, _ = prepared(permission=permission)
     definition = workflows.get(state, 'structure-review', '1.0.0')['definition']
@@ -1652,7 +1650,7 @@ def test_standalone_graph_rejects_disallowed_leaf_before_reserving_any_effect(pr
 
 
 def test_leaf_route_preview_binds_the_same_prepared_input_and_policy(prepared):
-    from ergora.interfaces import composition_preview
+    from ergora.interfaces.presentation import composition_preview
 
     state, _, bundle = prepared()
     original = workflows.inspect_input(bundle, material=True)
@@ -1674,9 +1672,9 @@ def test_leaf_route_preview_binds_the_same_prepared_input_and_policy(prepared):
 
 @pytest.mark.parametrize('failure', ['leaf-prompt-capacity', 'codex-config', 'codex-provider-table'])
 def test_graph_preview_and_dispatch_share_known_leaf_blockers(prepared, tmp_path, failure):
-    from ergora.agents import graphs
+    from ergora.agents.workflows import graphs
     from ergora.definitions.graph_contracts import RouteBlocked
-    from ergora.interfaces import composition_preview
+    from ergora.interfaces.presentation import composition_preview
 
     state, _, _ = prepared()
     definition = workflows.get(state, 'structure-review', '1.0.0')['definition']
@@ -2089,7 +2087,7 @@ def test_supervised_route_requires_published_decision_after_progress(supervised_
 @pytest.mark.parametrize('case', ['lost-reply', 'wrong-reply', 'wrong-evidence', 'other-structure', 'other-dependency',
                                   'wider-read', 'historical-ceiling', 'recipient-writes', 'sync-request', 'sync-reply'])
 def test_supervised_packaging_consultation_requires_exact_original_reply(tmp_path, monkeypatch, case):
-    from ergora.agents import graph_inputs, graph_inspection, packaging_consultation
+    from ergora.agents.workflows import graph_inputs, graph_inspection, packaging_consultation
 
     state = State(tmp_path / 'state')
     repo = tmp_path / 'repository'
@@ -2274,7 +2272,7 @@ def test_independent_candidate_check_uses_nominated_review_scope(tmp_path, with_
 
 
 def _pinned_review_preview(state, tmp_path, reviewer, child_for, definition, parent, binding, launch):
-    from ergora.interfaces import composition_preview
+    from ergora.interfaces.presentation import composition_preview
 
     _, engineering = _selected_engineering_review(state)
     architecture = next(node['ref'] for node in engineering['definition']['nodes'] if node['id'] == 'architecture')
@@ -2319,8 +2317,8 @@ def _pinned_review_preview(state, tmp_path, reviewer, child_for, definition, par
 
 @pytest.fixture
 def pinned_review(prepared, tmp_path, monkeypatch, cut):
-    from ergora.agents import check_operations, graph_inputs, graph_inspection
-    from ergora.runtime import action_observations
+    from ergora.agents.checks import action_observations, check_operations
+    from ergora.agents.workflows import graph_inputs, graph_inspection
 
     state, _, _ = prepared()
     reviewer = install_fixed_check_reviewer(state, tmp_path)
@@ -2911,7 +2909,7 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
 
 @pytest.mark.parametrize('case', ['validated', 'invalid-evidence', 'cancelled', 'invalid-source', 'agent-source'])
 def test_workflow_verification_read_binds_an_operator_source_before_analysis(prepared, tmp_path, monkeypatch, capsys, case):
-    from ergora.agents import check_operations as application
+    from ergora.agents.checks import check_operations as application
 
     state, _, _ = prepared()
     base = workflows.get(state, 'structure-review', '1.0.0')
@@ -3041,8 +3039,8 @@ Path(sys.argv[1]).write_text(json.dumps({'summary':'Review', 'artifacts':{'respo
 @pytest.mark.skipif(sys.platform != 'linux', reason='Candidate verification uses registered native Linux readers')
 @pytest.mark.parametrize('end', ['complete', 'stop', 'deadline'])
 def test_pending_verification_allows_a_disjoint_branch_and_keeps_its_original_reader(prepared, tmp_path, monkeypatch, end):
-    from ergora.agents import check_operations as application
-    from ergora.agents import graph_inspection
+    from ergora.agents.checks import check_operations as application
+    from ergora.agents.workflows import graph_inspection
 
     state, _, _ = prepared()
     base = workflows.get(state, 'structure-review', '1.0.0')
@@ -3145,7 +3143,7 @@ output.write_text(json.dumps({'summary': 'Review', 'artifacts': {'response': 'Re
 
 
 def test_standalone_graph_rechecks_selected_manifest_at_each_leaf(prepared, tmp_path, monkeypatch):
-    from ergora.agents.graphs import run_graph
+    from ergora.agents.workflows.graphs import run_graph
 
     state, _, _ = prepared()
     original = workflows.get(state, 'structure-review', '1.0.0')
@@ -3187,8 +3185,8 @@ def test_candidate_source_task_mcp_closes_its_actual_original_process(prepared, 
     import asyncio
     import importlib.util
 
-    import ergora.agents.mcp as task_mcp
-    from ergora.agents import mcp_scope
+    import ergora.agents.mcp.scope as mcp_scope
+    import ergora.agents.mcp.server as task_mcp
     from ergora.evidence import mcp_cleanup
 
     if importlib.util.find_spec('mcp') is None:
@@ -3788,8 +3786,8 @@ def test_independent_call_stop_during_snapshot_confirms_preparation_cleanup(prep
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Task MCP fixed-resource descriptors require Linux')
 def test_independent_call_mcp_preparation_stop_fences_native(prepared, monkeypatch):
-    import ergora.agents.mcp as task_mcp
-    from ergora.agents import mcp_scope
+    import ergora.agents.mcp.scope as mcp_scope
+    import ergora.agents.mcp.server as task_mcp
     state, _, source = prepared()
     stopped = False
     monkeypatch.setattr(mcp_scope, 'check_available', lambda: None)
@@ -4102,7 +4100,7 @@ def _assert_response_schema(state, run_id, expected_type):
 
 @pytest.fixture
 def training_proposal(prepared, tmp_path, monkeypatch, case):
-    from ergora.agents import graph_inspection
+    from ergora.agents.workflows import graph_inspection
 
     state, _, _ = prepared()
     selected, _ = _flow_map_proposal(state, tmp_path)
@@ -4303,8 +4301,9 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
 
     from fixtures.workflow_support import imported, leaf
 
-    from ergora.agents import job_tool, replay
-    from ergora.autopilot import engine
+    from ergora.agents.tools import job_tool
+    from ergora.agents.workflows import replay
+    from ergora.autopilot.coordination import engine
     from ergora.graph import kernel
     from ergora.improvement.rsi_policy import ObserverBudget
     from ergora.storage.assets import canonical_sha256

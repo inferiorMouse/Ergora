@@ -4,7 +4,7 @@ English · [简体中文](../zh-CN/architecture/testing.md) · [Documentation](.
 
 ## Source governance
 
-Run `python -m pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py`. These suites check public hygiene, bilingual files and links, CLI parity, write ownership, Ruff/Pyright targets and the absence of directed package cycles. Graph and job tests exercise STOP, bounded rounds, original-ID recovery and executor cleanup. Prompt tests compare the actual shared bytes and per-attempt measurements. [Source map](module-map.md)
+Run `python -m pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py`. These suites check public hygiene, bilingual files and links, CLI parity, write ownership, Ruff/Pyright targets and acyclic imports across modules, directories and top-level packages. Graph and job tests exercise STOP, bounded rounds, original-ID recovery and executor cleanup. Prompt tests compare the actual shared bytes and per-attempt measurements. [Source map](module-map.md)
 
 `tests/architecture/sloc_ratchet.json` lists only production modules above 600 lines. The count includes docstrings and excludes blank and comment-only lines. For decomposed modules, `complexity_ratchet.json` limits inherited Ruff findings by function and rule. Tighten the recorded value on improvement and remove the entry when the function meets the threshold.
 

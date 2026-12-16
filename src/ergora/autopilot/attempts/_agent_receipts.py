@@ -1,0 +1,612 @@
+"""Read original Agent receipts and derive verdicts bound to the frozen leaf input."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypedDict, Unpack
+
+from ergora.agents.attempts import run_delivery
+from ergora.agents.mcp.audit import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
+from ergora.autopilot.inputs import _provenance, _views
+from ergora.autopilot.inputs._receipt_inputs import (
+    _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT as _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT,
+)
+from ergora.autopilot.inputs._receipt_inputs import MAX_RESULT_BYTES as MAX_RESULT_BYTES
+from ergora.autopilot.inputs._receipt_inputs import (
+    ReceiptVerificationError,
+    _inspect_original,
+    _result_document,
+    _verified_input,
+    _verify_backend_evidence,
+    _verify_spilled_upstream_sources,
+    completed_node,
+    effective_leaf_mode,
+    mcp_identity,
+    read_bound_leaf_task,
+    requires_candidate_repo_view,
+    requires_mcp_receipt,
+    response_text,
+)
+from ergora.autopilot.inputs._receipt_inputs import _effective_budget_for_leaf as _effective_budget_for_leaf
+from ergora.autopilot.inputs._receipt_inputs import extended_wall_grant as extended_wall_grant
+from ergora.autopilot.inputs._receipt_inputs import inlined_packet_diff as inlined_packet_diff
+from ergora.autopilot.inputs._receipt_inputs import packet_diff_entries as packet_diff_entries
+from ergora.autopilot.inputs._receipt_inputs import requires_leaf_envelope as requires_leaf_envelope
+from ergora.autopilot.inputs._receipt_inputs import scoped_evidence as scoped_evidence
+from ergora.autopilot.inputs._receipt_inputs import task_header as task_header
+from ergora.autopilot.policy import benchmark
+from ergora.autopilot.policy._types import (
+    APPROVE_TOKENS,
+    MAX_RESPONSE_EXCERPT_CHARS,
+    MAX_SUMMARY_CHARS,
+    REQUEST_CHANGES_TOKENS,
+    DispatchTicket,
+    RunVerificationPolicy,
+)
+from ergora.autopilot.state import external_ops
+from ergora.autopilot.state._rounds import check_review_entry, load_round_history_entry, trial_slots
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.review import findings, ledger
+from ergora.storage.assets import decode_record, parse_json
+from ergora.storage.state import State
+
+
+@dataclass(frozen=True)
+class VerifiedLeafReceipt:
+    receipt: dict[str, Any]
+    document: dict[str, Any]
+    supplied_input: dict[str, Any]
+    task: bytes
+    dispatch_round: int
+
+
+def classify_verdict_token(raw_value: Any) -> str | None:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None
+    token = raw_value.strip().lower()
+    if token in REQUEST_CHANGES_TOKENS:
+        return "request-changes"
+    if token in APPROVE_TOKENS:
+        return "approve"
+    return None
+
+
+def extract_dict_fields(document: dict[str, Any]) -> tuple[str, str | None, str | None]:
+    summary = next(
+        (
+            str(document[k]).strip()[:MAX_SUMMARY_CHARS]
+            for k in ("summary", "response", "message", "conclusion", "report")
+            if isinstance(document.get(k), str) and document[k].strip()
+        ),
+        "",
+    )
+    resp = response_text(document)
+    response_excerpt = resp.strip() if resp is not None else None
+    if response_excerpt is not None and len(response_excerpt) > MAX_RESPONSE_EXCERPT_CHARS:
+        notice = f"\n[Response excerpt. Original length {len(response_excerpt)} characters.]"
+        response_excerpt = response_excerpt[:MAX_RESPONSE_EXCERPT_CHARS - len(notice)] + notice
+    if not summary:
+        summary = (response_excerpt or json.dumps(document, sort_keys=True, ensure_ascii=False))[:MAX_SUMMARY_CHARS]
+    verdict = next(
+        (v for k in ("decision", "verdict", "review_verdict") if (v := classify_verdict_token(document.get(k))) is not None),
+        None,
+    )
+    return summary, verdict, response_excerpt
+
+
+def extract_structured_fields(document: Any, role: str) -> tuple[str, str | None, str | None]:
+    if isinstance(document, dict):
+        summary, verdict, response_excerpt = extract_dict_fields(document)
+    elif isinstance(document, str) and document.strip():
+        summary = document.strip()[:MAX_SUMMARY_CHARS]
+        verdict = None
+        response_excerpt = summary[:MAX_RESPONSE_EXCERPT_CHARS]
+    else:
+        summary, verdict, response_excerpt = "", None, None
+    if verdict is None and role == "reviewer":
+        verdict = "unknown"
+    return summary, verdict, response_excerpt
+
+
+def matches_policy(run_meta: dict[str, Any], policy: RunVerificationPolicy | None) -> bool:
+    if policy is None:
+        return True
+    observed_policy = run_meta.get("policy")
+    if isinstance(observed_policy, dict):
+        return policy.mode is None or observed_policy.get("mode") == policy.mode
+    return True
+
+
+def _verify_provenance(original: dict, run: dict, path: str) -> None:
+    mode = effective_leaf_mode(run["config"], path, run=run)
+    if not isinstance(original.get("policy"), dict) or not matches_policy(original, RunVerificationPolicy(mode=mode)):
+        raise ReceiptVerificationError(path, "original Agent policy differs from the admitted mode")
+    observed = original.get("project_revision")
+    if type(observed) is not int or observed != run.get("project_revision"):
+        raise ReceiptVerificationError(path, "original Agent project revision differs from admission")
+
+
+MAX_MEASURED_DELTA_SUMMARY_CHARS = 2048
+INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
+HOST_VALIDATION_FAILURE_KINDS = frozenset({INVALID_TRIAL_FEEDBACK, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT})
+VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
+_HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
+_MAX_TRIAL_JSON_BYTES = 32_768
+_MAX_FALSIFIED_CONSTRAINT_BYTES = 2048
+
+
+class InvalidTrialFeedbackError(ValueError):
+    """Typed validation error for malformed or mismatched optimization trial review feedback."""
+
+    def __init__(
+        self, message: str, *, field: str, reason: str, limit: int | None = None, actual: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.field = field
+        self.reason = reason
+        self.limit = limit
+        self.actual = actual
+
+    def diagnostic(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"field": self.field, "reason": self.reason}
+        if self.limit is not None:
+            payload["limit"] = self.limit
+        if self.actual is not None:
+            payload["actual"] = self.actual
+        return payload
+
+
+def trial_payload(document: dict) -> dict:
+    """Only compact, unambiguous JSON can carry host-actionable experiment claims."""
+    text = response_text(document)
+    try:
+        if text and len(text.encode()) <= _MAX_TRIAL_JSON_BYTES:
+            payload = parse_json(text, "Experiment response", bounded=True, finite=True)
+            if isinstance(payload, dict):
+                # Reject escaped lone surrogates before copying any strings into durable state.
+                json.dumps(payload, ensure_ascii=False).encode()
+                return payload
+    except (ValueError, RecursionError):
+        return {}
+    return {}
+
+
+def evidence_exclusion(payload: dict) -> dict:
+    if (payload.get("confounded") or payload.get("incomplete") or payload.get("evidence_incomplete")
+            or payload.get("evidence_complete") is False
+            or payload.get("evidence_status") in ("incomplete", "confounded", "unverified")):
+        return {"evidence_incomplete": True}
+    return {}
+
+
+def _trial_review_payload(document: dict) -> dict:
+    text = response_text(document)
+    if not isinstance(text, str) or not text.strip():
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response must contain one compact JSON object",
+            field="artifacts.response",
+            reason="missing_or_empty",
+        )
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response is not valid UTF-8",
+            field="artifacts.response",
+            reason="invalid_utf8",
+        ) from error
+    if len(encoded) > _MAX_TRIAL_JSON_BYTES:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: artifacts.response exceeds {_MAX_TRIAL_JSON_BYTES} bytes (got {len(encoded)})",
+            field="artifacts.response",
+            reason="exceeds_max_bytes",
+            limit=_MAX_TRIAL_JSON_BYTES,
+            actual=len(encoded),
+        )
+    try:
+        payload = parse_json(text, "Experiment response", bounded=True, finite=True)
+    except (ValueError, RecursionError) as error:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: artifacts.response is not valid compact JSON ({error})",
+            field="artifacts.response",
+            reason="invalid_json",
+        ) from error
+    if not isinstance(payload, dict):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response must decode to a JSON object",
+            field="artifacts.response",
+            reason="not_a_json_object",
+        )
+    try:
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, TypeError, ValueError) as error:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: artifacts.response contains non-UTF-8 or unencodable characters",
+            field="artifacts.response",
+            reason="invalid_utf8",
+        ) from error
+    return payload
+
+
+def _reviewed_commit(payload: dict, field: str, expected: str | None, label: str) -> str:
+    commit = payload.get(field)
+    if not isinstance(commit, str) or _HEX_COMMIT.fullmatch(commit) is None:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: {field} must be a full lowercase hex commit SHA, got {commit!r}",
+            field=field, reason="invalid_commit_sha",
+        )
+    if expected is not None and commit != expected:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: {field} {commit!r} does not match {label} {expected!r}",
+            field=field, reason="commit_mismatch",
+        )
+    return commit
+
+
+def validate_trial_review_document(
+    document: dict[str, Any],
+    *,
+    expected_candidate: str | None = None,
+    expected_comparator: str | None = None,
+) -> dict[str, Any]:
+    """Validate the independent measurement review against the captured commits."""
+    _, verdict, _ = extract_structured_fields(document, "reviewer")
+    if verdict not in ("approve", "request-changes"):
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial review decision: expected 'approve' or 'request-changes', got {verdict!r}",
+            field="decision",
+            reason="invalid_verdict",
+        )
+    payload = _trial_review_payload(document)
+    disposition = payload.get("candidate_disposition")
+    if not isinstance(disposition, str) or disposition not in VALID_CANDIDATE_DISPOSITIONS:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: candidate_disposition must be one of "
+            f"{sorted(VALID_CANDIDATE_DISPOSITIONS)}, got {disposition!r}",
+            field="candidate_disposition",
+            reason="invalid_value",
+        )
+    measured_candidate = _reviewed_commit(payload, "measured_candidate", expected_candidate, "captured candidate")
+    comparator_commit = _reviewed_commit(payload, "comparator_commit", expected_comparator, "incumbent")
+    if disposition == "diagnostic_only" and measured_candidate != comparator_commit:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: candidate_disposition='diagnostic_only' requires measured_candidate == comparator_commit",
+            field="candidate_disposition",
+            reason="diagnostic_only_requires_unchanged_commit",
+        )
+    delta = payload.get("measured_delta_summary")
+    if not isinstance(delta, str):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: measured_delta_summary must be a string",
+            field="measured_delta_summary",
+            reason="invalid_type",
+        )
+    if len(delta) > MAX_MEASURED_DELTA_SUMMARY_CHARS:
+        raise InvalidTrialFeedbackError(
+            f"Invalid trial feedback: measured_delta_summary exceeds {MAX_MEASURED_DELTA_SUMMARY_CHARS} "
+            f"characters (got {len(delta)})",
+            field="measured_delta_summary",
+            reason="exceeds_max_chars",
+            limit=MAX_MEASURED_DELTA_SUMMARY_CHARS,
+            actual=len(delta),
+        )
+    constraints = payload.get("falsified_constraints")
+    if not isinstance(constraints, list):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: falsified_constraints must be a JSON array",
+            field="falsified_constraints",
+            reason="invalid_type",
+        )
+    for item in constraints:
+        if not isinstance(item, str | dict):
+            raise InvalidTrialFeedbackError(
+                "Invalid trial feedback: each falsified_constraints entry must be a string or object",
+                field="falsified_constraints",
+                reason="invalid_item_type",
+            )
+        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        if item_bytes > _MAX_FALSIFIED_CONSTRAINT_BYTES:
+            raise InvalidTrialFeedbackError(
+                f"Invalid trial feedback: falsified_constraints entry exceeds {_MAX_FALSIFIED_CONSTRAINT_BYTES} "
+                f"bytes (got {item_bytes})",
+                field="falsified_constraints",
+                reason="item_exceeds_max_bytes",
+                limit=_MAX_FALSIFIED_CONSTRAINT_BYTES,
+                actual=item_bytes,
+            )
+    return {
+        **evidence_exclusion(payload),
+        "candidate_disposition": disposition,
+        "measured_candidate": measured_candidate,
+        "comparator_commit": comparator_commit,
+        "measured_delta_summary": delta,
+        "falsified_constraints": constraints,
+    }
+
+
+def expected_trial_review_commits(run: dict, leaf: dict) -> tuple[bool, str | None, str | None]:
+    if not (slots := trial_slots(run)) or leaf["path"] != slots.reviewer:
+        return False, None, None
+    receipt = run["node_states"][slots.writer].get("workspace_receipt") or {}
+    return True, receipt.get("round_end_head"), receipt.get("round_start_head") or run.get("working_incumbent_head")
+
+
+def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerificationPolicy:
+    number = dispatch["round"]
+    view = next(({**run, **row} for row in run.get("round_history", ()) if row["round"] == number), run)
+    reviewing, candidate, comparator = expected_trial_review_commits(view, leaf)
+    return RunVerificationPolicy(
+        mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
+        mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
+        required_coverage=compaction_coverage(run, leaf), trial_review=reviewing,
+        expected_trial_candidate=candidate, expected_trial_comparator=comparator,
+        allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
+    )
+
+
+def _trial_rejection(state: State | None, record: dict, result: dict, policy: RunVerificationPolicy) -> tuple[str, dict]:
+    if not policy.trial_review or not policy.expected_trial_candidate or not policy.expected_trial_comparator:
+        raise ValueError("Missing original trial review identities")
+    if policy.mode == "task-mcp":
+        if state is None or not policy.mcp_identity:
+            raise ValueError("Missing original trial review reservation")
+        run_delivery.verify_rejected_task_mcp_delivery(
+            state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
+        )
+    try:
+        validate_trial_review_document(result["document"], expected_candidate=policy.expected_trial_candidate,
+                                       expected_comparator=policy.expected_trial_comparator)
+    except InvalidTrialFeedbackError as error:
+        return str(error), error.diagnostic()
+    raise ValueError("Valid trial feedback contradicts recorded failure")
+
+
+def verify_host_validation_receipt(
+    state: State | None, observed: dict, policy: RunVerificationPolicy | None,
+) -> str | None:
+    """Reproduce a host rejection from the completed provider result or original scoped audit."""
+    record = observed["run"]
+    timing = observed.get("stage_timing") or {}
+    kind = record.get("failure_kind")
+    host = record.get("host_validation")
+    if "host_validation" not in record and kind not in HOST_VALIDATION_FAILURE_KINDS and timing.get("status") != "succeeded":
+        return None
+    result = observed.get("result") or {}
+    if (
+        record.get("status") != "failed" or not isinstance(host, dict)
+        or kind not in HOST_VALIDATION_FAILURE_KINDS or policy is None
+        or not matches_policy(record, policy)
+        or not timing.get("available") or timing.get("state") != "available" or timing.get("status") != "succeeded"
+        or not timing.get("sha256") or timing["sha256"] != record.get("stage_timing_sha256")
+        or not result.get("available") or not isinstance(result.get("document"), dict)
+        or not result.get("sha256") or result["sha256"] != record.get("result_sha256")
+        or not (observed.get("input") or {}).get("available") or not (observed.get("prompt") or {}).get("available")
+    ):
+        raise ValueError("Inconsistent host-validation failure receipt")
+    if kind == INVALID_TRIAL_FEEDBACK:
+        message, diagnostic = _trial_rejection(state, record, result, policy)
+    elif kind == external_ops.INVALID_EXTERNAL_WAIT:
+        message, diagnostic = external_ops.verify_agent_external_wait_rejection(result["document"], allow_external_wait=policy.allow_external_wait)
+    else:
+        if state is None or not policy.mcp_identity or policy.mode != "task-mcp":
+            raise ValueError("Missing read-only Task MCP reservation")
+        artifacts = (observed["input"].get("leaf_envelope") or {}).get("workspace_artifacts")
+        receipt = run_delivery.verify_task_mcp_incomplete_delivery_receipt(
+            state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
+            verify_external=lambda reads: validate_review_delivery(
+                result["document"], record["role"], policy, {"workspace_artifacts": artifacts, "external_reads": reads}))
+        message, diagnostic = receipt["error"], {"missing_resources": receipt["missing_resources"]}
+    expected_host = {"status": "failed", "provider_status": "succeeded", "failure_kind": kind, "error": message, "diagnostic": diagnostic}
+    if record.get("error") != message or record.get("failure_diagnostic") != diagnostic or host != expected_host:
+        raise ValueError("Host-validation failure differs from original result or audit")
+    return kind
+
+
+def trial_observations(document: dict) -> dict:
+    observations = trial_payload(document).get("advisory_observations")
+    if isinstance(observations, list):
+        return {"advisory_observations": [v[:256] for v in observations[:2] if isinstance(v, str)]}
+    return {}
+
+
+def compaction_coverage(run: dict, leaf: dict) -> bool:
+    selectors = run["config"].get("leaf_skills", {}).get(leaf["path"], ())
+    return any(s.removeprefix("project:").partition("@")[0] == "ergora-mr-compaction" for s in selectors)
+
+
+def validate_review_delivery(result: dict, role: str, policy: DispatchTicket | RunVerificationPolicy, delivery: dict) -> None:
+    trial = validate_trial_review_document(result, expected_candidate=policy.expected_trial_candidate,
+        expected_comparator=policy.expected_trial_comparator) if policy.trial_review else None
+    if delivery:
+        verify_workspace_artifact_reads(delivery, delivery["workspace_artifacts"], role=role,
+            verdict=extract_dict_fields(result)[1], required_coverage=policy.required_coverage, trial=trial)
+
+
+class _ReadRequirements(TypedDict, total=False):
+    require_repo_view: bool
+    repo_view_granted: bool | None
+    trial: dict | None
+    required_coverage: bool
+
+
+def verify_workspace_artifact_reads(
+    verified_mcp: dict | None, workspace_artifacts: list[dict] | None, *, role: str, verdict: str | None,
+    **requirements: Unpack[_ReadRequirements],
+) -> None:
+    """Bind approvals and actionable experiment findings to the original workspace reads."""
+    trial = requirements.get("trial")
+    required_coverage = requirements.get("required_coverage", False)
+    require_repo_view = requirements.get("require_repo_view", False)
+    actionable = trial and (
+        trial.get("candidate_disposition") == "advance_incumbent"
+        or trial.get("falsified_constraints") or trial.get("measured_delta_summary")
+    )
+    if not (required_coverage or actionable or (role == "reviewer" and verdict == "approve")):
+        return
+    subject = ("Reviewer reported experiment findings" if actionable else
+               "Compaction leaf responded" if required_coverage else "Reviewer approved")
+    if actionable and not workspace_artifacts:
+        raise ValueError("Experiment claims require a verified workspace read receipt")
+    if (workspace_artifacts or require_repo_view) and verified_mcp is None:
+        raise ValueError(f"{subject} without a verified task-mcp receipt")
+    if require_repo_view and requirements.get("repo_view_granted") is not True:
+        raise ValueError(f"{subject} without an available read-only candidate repo/ snapshot")
+    reads = (verified_mcp or {}).get("external_reads")
+    for item in workspace_artifacts or ():
+        if not item["uri"].startswith("workspace/evidence-"):
+            if not isinstance(reads, dict):
+                raise ValueError("Missing verified external read receipts")
+            require_external_read(reads.get(item["uri"]), item, subject)
+
+
+def _verify_leaf_provenance(
+    run_dir: Path, run: dict[str, Any], path: str, binding: dict[str, Any], dispatch_round: int,
+) -> dict:
+    try:
+        return _provenance.build_leaf_provenance_entry(
+            run_dir, run, path, (binding.get("tool"), binding.get("model")), target_round=dispatch_round,
+        )
+    except (OSError, ValueError) as error:
+        raise ReceiptVerificationError(path, str(error)) from error
+
+
+def _leaf_result(state: State, node: dict, leaf: dict) -> tuple[int, dict, str, str | None]:
+    path, run_id = leaf["path"], node["last_run_id"]
+    try:
+        size, document = _result_document(state, run_id, node["output_sha256"], path)
+    except ReceiptVerificationError:
+        raise
+    except (ValueError, RecursionError, FileNotFoundError) as error:
+        raise ReceiptVerificationError(path, f"original Agent receipt could not be verified: {error}") from error
+    summary, verdict, _ = extract_structured_fields(document, leaf["role"])
+    if node.get("verdict") != verdict:
+        raise ReceiptVerificationError(path, f"recorded verdict {node.get('verdict')!r} differs from on-disk result verdict {verdict!r}")
+    return size, document, summary, verdict
+
+
+def _verified_trial(run: dict, leaf: dict, document: dict) -> dict | None:
+    reviewing, candidate, comparator = expected_trial_review_commits(run, leaf)
+    if not reviewing:
+        return None
+    try:
+        return validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
+    except InvalidTrialFeedbackError as error:
+        raise ReceiptVerificationError(leaf["path"], str(error)) from error
+
+
+def _bind_review(run: dict, receipt: dict, response: str | None, binding: dict, provenance: dict) -> None:
+    path, verdict = receipt["node"], receipt["verdict"]
+    receipt.update(findings.contract_fields(run, path, response, verdict))
+    if (response and verdict and findings.engineering(run.get("workflow")) and not receipt.get("review_contract_gap")
+            and (packet := run["initial_context"].get("review_packet"))):
+        observation = ledger.observation(response, {
+            "source_digest": packet["packet_sha256"], "manifest_digest": run["manifest_digest"],
+            "reviewer_instance": path, "run_id": receipt["agent_run_id"], "result_sha256": receipt["result_sha256"],
+        }, verdict)
+        observation["effort"] = binding.get("reasoning_effort", binding.get("effort"))
+        observation["provenance"] = _provenance.review_route(run, provenance)
+        try:
+            check_review_entry(observation)
+        except ValueError:
+            receipt["review_contract_gap"] = True
+        else:
+            receipt["review_observation"] = observation
+
+
+def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceipt:
+    path = leaf["path"]
+    if "capability" in leaf:
+        raise ReceiptVerificationError(path, "declares a tool capability where an Agent receipt is required")
+    node = completed_node(run, path)
+    run_id = node["last_run_id"]
+    size, document, summary, verdict = _leaf_result(state, node, leaf)
+    observed = _inspect_original(state, run["project"], run_id, path)
+    supplied = _verified_input(observed, run, leaf, node)
+    _verify_provenance(observed["run"], run, path)
+    control = state.root
+    if Path(observed["run"].get("inventory_root") or "").is_absolute():
+        # Absolute receipts bind to the control directory that issued them.
+        control = Path(observed["run"].get("input_path") or supplied["path"]).parent.parent
+    run_dir = control / "autopilot" / "runs" / run["run_id"]
+    _verify_backend_evidence(state, observed, (run_id, path))
+    dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
+    scope = {}
+    trial = _verified_trial(run, leaf, document)
+    spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
+    workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
+    if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
+        _verify_spilled_upstream_sources(state, path, spilled_upstream)
+        try:
+            external, repo = _views.leaf_read_grants(
+                run_dir,
+                run,
+                leaf,
+                extra_grants=(spilled_upstream, workspace_artifacts),
+                verify=bool(spilled_upstream or workspace_artifacts),
+            )
+        except (OSError, ValueError) as error:
+            raise ReceiptVerificationError(path, str(error)) from error
+        grant = run_delivery.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
+        if grant != node.get("grant_sha256"):
+            raise ReceiptVerificationError(path, "Task MCP grant differs from the reservation")
+        try:
+            verified = run_delivery.verify_task_mcp_receipt(state, run["project"], run_id, input_digest=supplied["digest"],
+                parent_run_id=run["run_id"], instance=path, dispatch_round=dispatch_round, grant_sha256=grant)
+            verify_workspace_artifact_reads(
+                verified,
+                workspace_artifacts,
+                role=leaf["role"],
+                verdict=verdict,
+                require_repo_view=requires_candidate_repo_view(run, leaf),
+                repo_view_granted=repo is not None,
+                required_coverage=compaction_coverage(run, leaf),
+                trial=trial,
+            )
+        except (OSError, ValueError) as error:
+            raise ReceiptVerificationError(path, str(error)) from error
+        scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}
+        if reads := verified["coverage"].get("optional_references_read"):
+            scope["optional_references_read"] = reads
+    binding = observed["run"].get("binding") or {}
+    provenance = _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round)
+    receipt = {
+        "node": path, "short_node": leaf["short_path"], "role": leaf["role"], "agent_ref": dict(leaf["ref"]),
+        "agent_run_id": run_id, "input_digest": supplied["digest"], "prompt_sha256": observed["prompt"]["sha256"],
+        "result_sha256": observed["result"]["sha256"], "result_bytes": size, "result_relpath": f"runs/{run_id}/result.json",
+        "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
+        "verified": True, **scope,
+    }
+    _bind_review(run, receipt, response_text(document), binding, provenance)
+    if trial is not None:
+        receipt["trial"] = trial
+    elif (slots := trial_slots(run)) and path == slots.writer:
+        receipt.update(trial_observations(document))
+    return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
+
+
+def benchmark_response(original: VerifiedLeafReceipt) -> dict:
+    text = response_text(original.document)
+    if not isinstance(text, str) or len(text.encode()) > 32_768:
+        raise ValueError("Benchmark requires a bounded structured response")
+    return decode_record(text.encode())
+
+
+def verify_benchmark_successor(state, run, previous):
+    """Authenticate both selections again before preparing or reconciling their successor."""
+    number = previous["round"]
+    history = run["round_history"][number - 1]
+    # STOP can carry a compact projection until the sent Job has been cancelled.
+    if "storage" in history:
+        directory = state.root / "autopilot" / "runs" / run["run_id"]
+        history = load_round_history_entry(directory, history)
+    prior = {**run, "round": number, "node_states": history["node_states"]}
+    _, design, review = benchmark.run_slots(run)
+    for leaf in (design, review):
+        original = verify_agent_leaf(state, prior, leaf)
+        if (original.dispatch_round != number or original.receipt["result_sha256"] != previous["sources"][leaf["path"]]
+                or benchmark_response(original).get("candidate") != previous["next_candidate"]
+                or (leaf is review and original.receipt["verdict"] != "approve")):
+            raise ValueError("Benchmark successor differs from its original design or required review")

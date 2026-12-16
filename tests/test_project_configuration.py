@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.improvement.memory as memory
@@ -170,7 +170,7 @@ def test_cli_and_api_return_the_same_readonly_effective_configuration(legacy_pro
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, project = legacy_project
     result = subprocess.run([sys.executable, "-m", "ergora", "--home", str(state.root), "project", "config", "demo"],
@@ -197,7 +197,8 @@ def test_proxy_inspection_parity_and_digest(legacy_project, capsys, proxy, expec
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces import cli, web
+    from ergora.interfaces import cli
+    from ergora.interfaces.http import web
 
     state, project = legacy_project
     project["bindings"]["research"] = {"tool": "urls", "proxy_mode": "explicit", "proxy_url": proxy}
@@ -253,7 +254,7 @@ def test_registration_preview_redacts_both_proxy_values():
 
 
 def test_terminal_project_results_redact_proxy_on_apply_and_noop(legacy_project):
-    from ergora.interfaces import tui
+    from ergora.interfaces.tui import tui
 
     state, project = legacy_project
     project["bindings"]["research"] = {"tool": "urls", "proxy_mode": "explicit",

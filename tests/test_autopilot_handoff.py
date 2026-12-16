@@ -23,32 +23,22 @@ from fixtures.workflow_support import sha as canonical_sha256
 
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
-from ergora.agents import invocation
-from ergora.autopilot import (
-    _admission,
-    _completion,
-    _dispatch,
-    _events,
-    _evidence,
-    _handoff_evidence,
-    _handoff_files,
-    _invocation,
-    _owner_receipts,
-    _scheduler,
-    _settlement,
-    _store,
-    _task_context,
-    _tickets,
-    _types,
-    engine,
-    handoff,
-    observer_input,
-    profiles,
-)
+from ergora.agents.attempts import invocation
+from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _completion
+from ergora.autopilot.coordination import _scheduler, engine, observer_input
+from ergora.autopilot.dispatch import _dispatch, _invocation
+from ergora.autopilot.exports import _handoff_evidence, _handoff_files
+from ergora.autopilot.inputs import _admission
+from ergora.autopilot.policy import _types, profiles
+from ergora.autopilot.prompts import _task_context, _tickets
+from ergora.autopilot.settlement import _settlement
+from ergora.autopilot.state import _events, _evidence, _owner_receipts, _store
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.evidence import agent_sources
-from ergora.interfaces import autopilot_cli, cli
+from ergora.interfaces import cli
+from ergora.interfaces.terminal import autopilot_cli
 from ergora.storage import assets
 from ergora.storage.state import State
 
@@ -2222,8 +2212,10 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
     pytest.importorskip("mcp")
     from fixtures import workflow_support as ws
 
-    from ergora.agents import mcp_audit, mcp_view
-    from ergora.autopilot import _receipts, observer_input
+    import ergora.agents.mcp.audit as mcp_audit
+    import ergora.agents.mcp.view as mcp_view
+    from ergora.autopilot.attempts import _receipts
+    from ergora.autopilot.coordination import observer_input
     from ergora.definitions import agents
 
     state, _ = _training_project(tmp_path)
@@ -2307,7 +2299,7 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    from ergora.agents import invocation
+    from ergora.agents.attempts import invocation
 
     state, _ = _training_project(tmp_path)
     _install_stub_backends(tmp_path, monkeypatch)
@@ -2876,7 +2868,7 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
     from fixtures import workflow_support as ws
 
     from ergora.agents.backend_adapters.codex import CodexBackend
-    from ergora.autopilot import _receipts
+    from ergora.autopilot.attempts import _receipts
     from ergora.definitions import agents
 
     state, _ = _training_project(tmp_path)
@@ -2914,7 +2906,7 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native owner receipts require Linux")
 def test_selective_revision_retains_original_receipts_through_handoff_and_observation(tmp_path, monkeypatch):
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
 
     state, _ = _training_project(tmp_path)
     prompts = _install_stub_backends(tmp_path, monkeypatch, request_first_revision=True)
@@ -2986,8 +2978,8 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
     pytest.importorskip("mcp")
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
-    from ergora.autopilot import _receipts
-    from ergora.development.review import packets
+    from ergora.autopilot.attempts import _receipts
+    from ergora.review import packets
 
     repo, _, options = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
@@ -3048,7 +3040,7 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
 def review_ledger_candidates(tmp_path, monkeypatch):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     repo, _, options = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
@@ -3646,7 +3638,7 @@ def test_engineering_review_ledger_rejects_unreadable_projection_before_commit(r
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
 def test_engineering_review_ledger_rejects_first_round_prior_adjudications(review_ledger_candidates):
-    from ergora.development.review import ledger
+    from ergora.review import ledger
 
     state, _, _, start = review_ledger_candidates
     first = start(1, None, "open")
@@ -3751,7 +3743,7 @@ def test_interrupted_stop_fences_final_approval(owner_at_final_gate, monkeypatch
 
 
 def test_declared_handoff_stage_precedes_role_and_name_without_changing_receipts():
-    from ergora.autopilot import _handoff_payloads
+    from ergora.autopilot.exports import _handoff_payloads
 
     leaves = [{"path": "root/review-spec", "stage": "execution"}, {"path": "root/plan", "stage": "contract"},
               {"path": "root/review-design", "stage": "planning"}, {"path": "root/assess"}]

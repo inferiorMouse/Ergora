@@ -6,10 +6,10 @@ import time
 
 import pytest
 
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
 import ergora.configuration.projects as projects
 import ergora.operations.tools as tools
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.state import State
 
 
@@ -149,7 +149,7 @@ def test_http_probe_requires_local_write_header_and_uses_same_contract(project, 
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
     state, _ = project
     monkeypatch.setattr(agents, "available", lambda *args: False)
     client = TestClient(create_app(state.root), base_url="http://127.0.0.1")

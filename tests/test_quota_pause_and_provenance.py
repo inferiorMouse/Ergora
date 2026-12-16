@@ -16,30 +16,22 @@ from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 from fixtures.git_support import init_git_repo
 
-from ergora.agents import backends as agent_backends
-from ergora.agents import invocation as agent_invocation
+from ergora.agents.attempts import invocation as agent_invocation
 from ergora.agents.backend_adapters import quota as quota_module
+from ergora.agents.backend_adapters import registry as agent_backends
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.agents.backend_adapters.quota import (
     PROVIDER_QUOTA_EXHAUSTED,
     classify_provider_quota_failure,
 )
-from ergora.autopilot import (
-    _acceptance,
-    _agent_receipts,
-    _checkpoints,
-    _decisions,
-    _pauses,
-    _preverify,
-    _provenance,
-    _routing,
-    _store,
-    _tasks,
-    engine,
-    handoff,
-    observer_input,
-)
-from ergora.autopilot._types import AutopilotConflictError, DecisionOptions, ExecContext, StartOptions
+from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _agent_receipts, _routing
+from ergora.autopilot.coordination import engine, observer_input
+from ergora.autopilot.inputs import _provenance
+from ergora.autopilot.policy._types import AutopilotConflictError, DecisionOptions, ExecContext, StartOptions
+from ergora.autopilot.prompts import _tasks
+from ergora.autopilot.settlement import _acceptance, _decisions, _pauses, _preverify
+from ergora.autopilot.state import _checkpoints, _store
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import workflows as workflow_definitions
@@ -1099,7 +1091,7 @@ class TestQuotaDecisionCliAndHttp:
         del fastapi
         from fastapi.testclient import TestClient
 
-        from ergora.interfaces.web import create_app
+        from ergora.interfaces.http.web import create_app
 
         state, _ = _make_git_project(tmp_path, "http-quota")
         workflow = _install_plan_review_workflow(state, tmp_path, workflow_id="http-quota")

@@ -143,7 +143,7 @@ selected_context = '"selected_context": {' in prompt
 if selected_context or preparation_mcp or review_mcp or work_mcp:
     import asyncio
 
-    import ergora.agents.mcp as task_mcp
+    import ergora.agents.mcp.server as task_mcp
 
     settings = {sys.argv[index + 1].split('=', 1)[0]: json.loads(sys.argv[index + 1].split('=', 1)[1])
                 for index, value in enumerate(sys.argv) if value == '-c'}

@@ -13,9 +13,14 @@ from pathlib import Path
 import pytest
 from fixtures.git_support import init_git_repo
 
-from ergora.agents import mcp as task_mcp
-from ergora.agents import mcp_audit, mcp_resources, mcp_scope, mcp_view, run_delivery
-from ergora.autopilot import _agent_receipts, engine, observer_input
+import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.resources as mcp_resources
+import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.server as task_mcp
+import ergora.agents.mcp.view as mcp_view
+from ergora.agents.attempts import run_delivery
+from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.coordination import engine, observer_input
 from ergora.configuration import projects
 from ergora.configuration import validation as contracts
 from ergora.definitions import skills, workflows
@@ -431,7 +436,9 @@ def _report_run(state, **overrides):
 
 @requires_task_mcp
 def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_a_read(tmp_path):
-    from ergora.autopilot import _admission, _incident_projection, _store
+    from ergora.autopilot.coordination import _incident_projection
+    from ergora.autopilot.inputs import _admission
+    from ergora.autopilot.state import _store
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -499,7 +506,7 @@ def test_default_project_skill_catalog_is_frozen_optional_and_exposure_requires_
 @pytest.mark.parametrize("description", ["Short", "字" * 255])
 @requires_task_mcp
 def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_path, description):
-    from ergora.autopilot import _store
+    from ergora.autopilot.state import _store
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -684,7 +691,7 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
     from fixtures.autopilot_support import trial_review, workspace_reply
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-    from ergora.autopilot import external_ops
+    from ergora.autopilot.state import external_ops
 
     state, repo = State(tmp_path / "state"), tmp_path / "repo"
     init_git_repo(repo, {"model.py": "VALUE = 0\n"}, message="Baseline")

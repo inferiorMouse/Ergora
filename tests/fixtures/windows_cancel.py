@@ -13,7 +13,7 @@ from pathlib import Path
 def controller(root):
     if sys.platform != "win32":
         raise RuntimeError("Console control events require Windows")
-    from ergora.runtime import processes
+    from ergora.runtime.process import processes
 
     # CREATE_NEW_PROCESS_GROUP disables Ctrl+C initially; explicitly enable it.
     if not ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False):

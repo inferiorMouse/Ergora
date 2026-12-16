@@ -17,7 +17,7 @@ import pytest
 
 from ergora._paths import IMPORT_ROOT
 from ergora.runtime import budget_clock
-from ergora.runtime import gpu_pool as local_gpu_pool
+from ergora.runtime.gpu import gpu_pool as local_gpu_pool
 
 _OWNER = Path(__file__).resolve().parent / "local_gpu_owner.py"
 
@@ -60,7 +60,7 @@ def _start_session(tmp_path: Path, configuration: dict, *, recover=None, setup: 
     if not inventory_path.exists():
         _write(inventory_path, _inventory(configuration))
     script = (
-        "import json,sys;from pathlib import Path;from ergora.runtime import gpu_pool as local_gpu_pool\n"
+        "import json,sys;from pathlib import Path;from ergora.runtime.gpu import gpu_pool as local_gpu_pool\n"
         "configuration=json.loads(Path(sys.argv[1]).read_text())\n"
         "inventory_path=Path(sys.argv[2])\n"
         + setup
@@ -261,8 +261,8 @@ def _owner(setup: Path, *, transport_fault: str | None = None):
     if transport_fault is not None:
         script = '''import importlib.util,json,sys,time
 from pathlib import Path
-from ergora.runtime import gpu_guard as guard
-from ergora.runtime import gpu_pool as pool
+from ergora.runtime.gpu import gpu_guard as guard
+from ergora.runtime.gpu import gpu_pool as pool
 spec=importlib.util.spec_from_file_location('original_fixture_owner',sys.argv[1])
 fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
 setup=Path(sys.argv[2]);fault=sys.argv[3];value=json.loads(setup.read_text())

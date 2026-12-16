@@ -14,12 +14,17 @@ import pytest
 from fixtures.git_support import init_git_repo
 from fixtures.workflow_support import sha
 
-from ergora.agents import flow_map, mcp_audit, mcp_scope, mcp_view
-from ergora.autopilot import _scheduler, _store, _views
+import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.view as mcp_view
+from ergora.agents.workflows import flow_map
+from ergora.autopilot.coordination import _scheduler
+from ergora.autopilot.inputs import _views
+from ergora.autopilot.state import _store
 from ergora.definitions import agents, skills, workflows
-from ergora.development.dags import ReviewDAG
 from ergora.improvement import retrospectives
 from ergora.interfaces.cli import main
+from ergora.review.dags import ReviewDAG
 from ergora.storage.assets import canonical_sha256, digest_tree, inventory_tree
 from ergora.storage.state import State
 
@@ -960,7 +965,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
 
 
 def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(tmp_path):
-    from ergora.autopilot import _projections
+    from ergora.autopilot.state import _projections
 
     assert workflows.LEAF_PROJECTION_MODES == _projections.PROJECTION_MODES
     listed = workflows.presets_by_id()
@@ -1146,7 +1151,7 @@ def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, 
 
 
 def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_repo_view(tmp_path):
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
 
     state = State(tmp_path / 'troubleshoot-state')

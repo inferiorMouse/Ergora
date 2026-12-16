@@ -12,8 +12,8 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
-from ergora.agents import artifact_query as query_worker
-from ergora.agents.artifact_query import query_artifact
+import ergora.agents.mcp.artifact_query as query_worker
+from ergora.agents.mcp.artifact_query import query_artifact
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage import artifact_query, artifacts
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore

@@ -9,7 +9,7 @@ import pytest
 from fixtures.workflow_support import child, definition, grant, imported, leaf, ref
 
 import ergora.definitions.workflows as workflows
-from ergora.development.dags import ReviewDAG
+from ergora.review.dags import ReviewDAG
 
 
 def compile_graph(base, document):
@@ -99,7 +99,7 @@ def test_shared_join_dag_is_bounded_by_unique_port_addresses(base):
 
     def count(frame, event, argument):
         nonlocal calls
-        if event == 'call' and Path(frame.f_code.co_filename).parts[-2:] == ('development', 'dags.py'):
+        if event == 'call' and Path(frame.f_code.co_filename).parts[-2:] == ('review', 'dags.py'):
             calls += 1
 
     previous = sys.getprofile()

@@ -21,9 +21,9 @@ from fixtures.gpu_support import (
     fake_pool,
 )
 
-from ergora.runtime import gpu_guard as local_gpu_guard
-from ergora.runtime import gpu_pool as local_gpu_pool
-from ergora.runtime import process_identity
+from ergora.runtime.gpu import gpu_guard as local_gpu_guard
+from ergora.runtime.gpu import gpu_pool as local_gpu_pool
+from ergora.runtime.process import process_identity
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Dedicated Linux local resource guardians')
 

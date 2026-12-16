@@ -10,10 +10,11 @@ import pytest
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.review_support import packet_commit, packet_git
 
-from ergora.autopilot.workspace import capture, identity
-from ergora.development.review import hotspots, hygiene, module_shape, packets, topology
-from ergora.development.review.compaction_index import build_compaction_index
+from ergora.autopilot.workspace.git import identity
+from ergora.autopilot.workspace.receipts import capture
 from ergora.interfaces import cli
+from ergora.review import hotspots, hygiene, module_shape, packets, topology
+from ergora.review.compaction_index import build_compaction_index
 from ergora.storage.git import GitMaterials, GitMaterialSizeError
 
 

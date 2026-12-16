@@ -28,34 +28,31 @@ import pytest
 from fixtures.workflow_support import canonical as _canonical_bytes
 from fixtures.workflow_support import sha as _json_digest
 
-import ergora.agents.invocation as agents
-import ergora.agents.mcp as task_mcp
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.resources as mcp_resources
+import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.search as mcp_search
+import ergora.agents.mcp.server as task_mcp
+import ergora.agents.mcp.view as mcp_view
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
-from ergora.agents import (
-    git_blobs,
-    git_object_store,
-    git_proxy,
-    git_worker,
-    mcp_audit,
-    mcp_resources,
-    mcp_scope,
-    mcp_search,
-    mcp_view,
-    repo_views,
-    run_admission,
-    run_delivery,
-    run_inspection,
-)
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission, run_delivery
 from ergora.agents.backend_adapters import antigravity
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
-from ergora.autopilot import _capacity, _grants, _snapshots, _store, _task_context, _upstream, _views, handoff
+from ergora.agents.repository import git_blobs, git_object_store, git_proxy, git_worker, repo_views
+from ergora.autopilot import handoff
+from ergora.autopilot.inputs import _grants, _snapshots, _views
+from ergora.autopilot.prompts import _capacity, _task_context, _upstream
+from ergora.autopilot.state import _store
 from ergora.evidence import git_commands, mcp_cleanup
 from ergora.interfaces.cli import main
-from ergora.runtime import landlock, process_identity, processes
+from ergora.runtime import landlock
+from ergora.runtime.process import process_identity, processes
 from ergora.storage.assets import digest_tree
 from ergora.storage.git import GitLimits
 from ergora.storage.state import State
@@ -69,7 +66,7 @@ def test_task_mcp_isolated_launcher_disables_bytecode(tmp_path):
     scope = {"path": str(tmp_path / "scope"), "sha256": "a" * 64}
     audit = tmp_path / "audit"
     config = task_mcp.launch(scope, audit)
-    assert config["args"][:4] == ["-I", "-B", "-m", "ergora.agents.mcp"]
+    assert config["args"][:4] == ["-I", "-B", "-m", "ergora.agents.mcp.server"]
     assert mcp_cleanup.launch_scope(config) == (Path(scope["path"]), scope["sha256"], audit)
     config["args"].remove("-B")
     with pytest.raises(ValueError, match="launcher"):
@@ -653,7 +650,7 @@ def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(sc
         run = json.loads(capsys.readouterr().out)
     else:
         client_module = pytest.importorskip("fastapi.testclient")
-        from ergora.interfaces.web import create_app
+        from ergora.interfaces.http.web import create_app
 
         with client_module.TestClient(create_app(state.root), base_url="http://127.0.0.1",
                                       headers={"X-Ergora-Request": "1"}) as client:
@@ -789,7 +786,7 @@ def test_replaced_scope_links_and_fifo_fail_without_blocking(scoped, tmp_path, k
         os.mkfifo(target)
     # A process deadline also catches the old blocking FIFO open. The native
     # service uses this same installed module under isolated Python execution.
-    program = ("from pathlib import Path;import sys;from ergora.agents.mcp_view import ResourceView\n"
+    program = ("from pathlib import Path;import sys;from ergora.agents.mcp.view import ResourceView\n"
                "try: ResourceView.load(Path(sys.argv[1]),sys.argv[2])\n"
                "except (OSError,ValueError): print('refused')\n"
                "else: print('accepted')\n")
@@ -924,7 +921,7 @@ def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verif
 def test_check_input_cli_and_http_distinguish_omitted_vs_explicit_codex_config(scoped, tmp_path, monkeypatch, capsys):
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, prepared, _ = scoped
     ambient = tmp_path / "ambient-codex"
@@ -1862,7 +1859,7 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path)
     audit = tmp_path / "audit.jsonl"
     config = task_mcp.launch(scope, audit)
     # Exercise this checkout even when the isolated interpreter has a different installed wheel.
-    entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp',run_name='__main__')"
+    entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp.server',run_name='__main__')"
     config["args"] = ["-I", "-B", "-c", entry, str(IMPORT_ROOT), *config["args"][-3:]]
 
     async def read(stderr):
@@ -1924,7 +1921,7 @@ def test_external_scope_slice_query_and_audit_over_stdio(scoped, tmp_path):
     scope = mcp_scope.freeze(prepared, "b" * 32, path, external_artifacts=grants)
     document = json.loads(path.read_bytes())
     config = task_mcp.launch(scope, tmp_path / "audit")
-    entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp',run_name='__main__')"
+    entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp.server',run_name='__main__')"
     config["args"] = ["-I", "-B", "-c", entry, str(IMPORT_ROOT), *config["args"][-3:]]
     sql = "SELECT max(us) AS slowest FROM durations"
 
@@ -2222,7 +2219,7 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
     scope = mcp_scope.freeze(prepared, "b" * 32, tmp_path / "grep.scope.json", repo_view=repo)
     audit = tmp_path / "grep.jsonl"
     # Reduce the ceiling in this child so a few real pages reach the terminal boundary.
-    script = ("import sys; from pathlib import Path; from ergora.agents import mcp; from ergora.evidence import mcp_cleanup; "
+    script = ("import sys; from pathlib import Path; import ergora.agents.mcp.server as mcp; from ergora.evidence import mcp_cleanup; "
               "mcp_cleanup.MAX_AUDIT_BYTES=3200; mcp.serve(Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]))")
     import select
 
@@ -2261,7 +2258,7 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
         "type": "server_tool_use", "name": "web_search", "id": "2"}}}),
 ])
 def test_restricted_transcript_requires_granted_tools(scoped, tmp_path, backend, event):
-    from ergora.agents.backends import for_binding
+    from ergora.agents.backend_adapters.registry import for_binding
 
     _, _, scope = scoped
     config = task_mcp.launch(scope, tmp_path / "audit")
@@ -2286,7 +2283,7 @@ def test_restricted_transcript_requires_granted_tools(scoped, tmp_path, backend,
 
 @pytest.mark.parametrize(("external", "repository"), [(False, False), (True, False), (False, True), (True, True)])
 def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resources, tmp_path, monkeypatch, external, repository):
-    from ergora.agents.backends import for_binding
+    from ergora.agents.backend_adapters.registry import for_binding
     from ergora.data.drivers.deepseek import verify_mcp_tools
 
     _, prepared, _ = scoped
@@ -2377,7 +2374,7 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
     from mcp.client.stdio import stdio_client
     from mcp.types import TextContent
 
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.evidence.mcp_cleanup import parse_audit_events
 
     state, prepared, inline = scoped
@@ -2523,7 +2520,7 @@ def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
 
     state, _, _ = scoped
     repository = Path(state.project("demo")["repo"])
@@ -2615,7 +2612,7 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
             import json, os, subprocess, sys
 
             mcp_python, scope_path, scope_sha, audit_path = sys.argv[1:5]
-            mcp_cmd = [mcp_python, "-I", "-B", "-m", "ergora.agents.mcp", scope_path, scope_sha, audit_path]
+            mcp_cmd = [mcp_python, "-I", "-B", "-m", "ergora.agents.mcp.server", scope_path, scope_sha, audit_path]
             child = subprocess.Popen(mcp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             assert child.stdin is not None and child.stdout is not None
             def send(msg):
@@ -2653,7 +2650,7 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
         import sys
         from pathlib import Path
         sys.path.insert(0, sys.argv[6])
-        from ergora.runtime import processes
+        from ergora.runtime.process import processes
         res = processes.run(
             [sys.executable, sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],
             Path(sys.argv[7]), Path(sys.argv[8]), None, supervised=True,
@@ -2691,8 +2688,8 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot import engine
-    from ergora.development.review import packets as review_packets
+    from ergora.autopilot.coordination import engine
+    from ergora.review import packets as review_packets
 
     state, _, _ = scoped
     repo = Path(state.project("demo")["repo"])
@@ -2871,7 +2868,8 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot import _agent_receipts, engine, observer_input
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.coordination import engine, observer_input
 
     state, _, _ = scoped
     wf_id, wf_digest = _install_fan_in_workflow(state, tmp_path, f"fanin-{'owner' if owner_receipts else 'std'}")
@@ -3009,7 +3007,7 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
 
     state, _, _ = scoped
     wf_id, _ = _install_fan_in_workflow(state, tmp_path, "fanin-failclosed")
@@ -3081,7 +3079,7 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
     assert not (state.root / "autopilot/runs" / tight_run["run_id"] / "artifacts/upstream").exists()
 
     # 3. Spill candidate filter excludes tool leaves, net-negative tiny responses, and >16 MiB cumulative spills.
-    from ergora.autopilot import _agent_receipts
+    from ergora.autopilot.attempts import _agent_receipts
 
     def _entry(path: str, run_id: str, text: str, *, capability: str | None = None):
         ref = {"instance": path, "run_id": run_id, "input_digest": "a" * 64, "result_sha256": "b" * 64}
@@ -3902,7 +3900,7 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
 
     state, direct, _ = scoped
     request = direct["request"]
@@ -6485,7 +6483,7 @@ def test_git_worker_never_signals_reaped_process_group(monkeypatch):
 
 @_requires_task_mcp
 def test_git_job_cleanup_failure_propagates_after_success(monkeypatch):
-    from ergora.runtime.windows_job import Job
+    from ergora.runtime.process.windows_job import Job
 
     class FailingCloseJob(Job):
         def __init__(self):
@@ -6515,7 +6513,7 @@ def inventory_store(inventory):
 
 @pytest.fixture
 def unconfirmed_stop(monkeypatch):
-    from ergora.runtime import subreaper
+    from ergora.runtime.process import subreaper
 
     stop = subreaper.stop_linux_subreaper_process
 
@@ -6920,7 +6918,7 @@ def test_outline_pages_and_compact_list_are_bounded_and_lossless(tmp_path):
 
 
 def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(scoped, tmp_path, capsys):
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
 
     state, _, _ = scoped
     repo = Path(state.project("demo")["repo"])
@@ -6962,8 +6960,8 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
 def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_bytes(scoped, tmp_path):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
-    from ergora.autopilot import _projections
-    from ergora.development.review import packets
+    from ergora.autopilot.state import _projections
+    from ergora.review import packets
 
     _, prepared, _ = scoped
     directory = tmp_path / "checkout"

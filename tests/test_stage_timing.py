@@ -14,16 +14,17 @@ from types import SimpleNamespace
 import pytest
 from fixtures import autopilot_support as support
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import run_inspection
-from ergora.autopilot import _invocation, _store
-from ergora.autopilot._types import DispatchTicket, ExecContext
-from ergora.runtime import process_streams, processes
+from ergora.autopilot.dispatch import _invocation
+from ergora.autopilot.policy._types import DispatchTicket, ExecContext
+from ergora.autopilot.state import _store
+from ergora.runtime.process import process_streams, processes
 from ergora.storage.state import State
 
 
@@ -157,7 +158,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         run = json.loads(capsys.readouterr().out)
     else:
         client_module = pytest.importorskip("fastapi.testclient")
-        from ergora.interfaces.web import create_app
+        from ergora.interfaces.http.web import create_app
 
         with client_module.TestClient(create_app(state.root), base_url="http://127.0.0.1",
                                       headers={"X-Ergora-Request": "1"}) as client:
@@ -1078,7 +1079,7 @@ def test_supervised_stdout_writing_grandchild_is_reaped_before_final_drain(tmp_p
     controller = (
         "import json, sys\n"
         "from pathlib import Path\n"
-        "from ergora.runtime import processes\n"
+        "from ergora.runtime.process import processes\n"
         "class Obs:\n"
         "    def __init__(self):\n"
         "        self.exited = False\n"

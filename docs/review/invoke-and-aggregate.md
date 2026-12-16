@@ -216,4 +216,4 @@ Linux supports atomic directory publication; the native Windows implementation s
 
 Continue: [Prepare and verify exact review material](materials.md) · [Write reports from original evidence](evidence-reports.md).
 
-For a file-grouped view of structured findings, pass the finding rows to `ergora.interfaces.autopilot_cli.group_review_findings(findings)`. It returns one group per file, ordered by severity within each group, with unlocated findings in `(general)` last. It retains independent leaf and Agent Run IDs even when reviewers flag the same line.
+For a file-grouped view of structured findings, pass the finding rows to `ergora.interfaces.terminal.autopilot_cli.group_review_findings(findings)`. It returns one group per file, ordered by severity within each group, with unlocated findings in `(general)` last. It retains independent leaf and Agent Run IDs even when reviewers flag the same line.

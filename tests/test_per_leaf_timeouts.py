@@ -14,8 +14,13 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 
-from ergora.agents import job_tool
-from ergora.autopilot import _dispatch, _invocation, _outcomes, _store, _tickets, engine, profiles
+from ergora.agents.tools import job_tool
+from ergora.autopilot.attempts import _outcomes
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.dispatch import _dispatch, _invocation
+from ergora.autopilot.policy import profiles
+from ergora.autopilot.prompts import _tickets
+from ergora.autopilot.state import _store
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.runtime.jobs import JobHandle, JobObservation

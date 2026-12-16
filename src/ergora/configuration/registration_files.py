@@ -9,6 +9,13 @@ from ergora.storage import assets
 from ergora.storage.assets import canonical_sha256, read_regular_bytes
 
 
+def validate_installation(installation: Path) -> Path:
+    root = installation.expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("Execution installation must be a directory")
+    return root
+
+
 def registration_paths(project_id: str) -> tuple[str, ...]:
     # Project ID is validated by the project owner before crossing this boundary.
     return (f"ergora/registrations/{project_id}.json", f"policies/{project_id}/scope.json",

@@ -4,6 +4,14 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Step 6 directory reorganization
+
+Review code now lives in the top-level `review` package. Runtime, Agent, Autopilot and interface modules are grouped by responsibility. The directory check separates the command entry point from root library modules and catches cycles that an acyclic module graph can hide.
+
+Initial checks found imports spanning newly separated directories in test subprocesses and a stale variable in a governance fixture. The attachment tests also simulated Windows across the entire interpreter, making Linux storage reads import `msvcrt`. This failure reproduced on the unmodified `77f419cd` archive. The corrected fixtures import each module from its owner and limit platform simulation to the MCP scope module. Complexity diagnostics for the merged modules stayed unchanged. The `engine.py` SLOC cap fell from 1,684 to 1,624.
+
+All six Linux source groups covered 94 files. Groups 1–2, 3–4 and 5–6 passed 1,506, 1,894 and 2,015 cases and skipped 134, 5 and 7 respectively. These counts include the 404 cases in the separate governance and related checks. Ruff, preset synchronization, both code maps and the strict MkDocs build passed. Skipped platforms and optional integrations still need separate qualification.
+
 ## Automatic test hygiene
 
 The [test advisory](../review/materials.md#plan-a-large-review) accompanies packet summaries, reviewer inputs and sealed round metrics. An initial projection test failed on a packet missing `blobs`. Missing metadata now yields unavailable coverage. Reviewers omit stale packet hints when the workspace candidate changes. Hotspot reports reserve space for ranked entries first. The compaction index handles deep branches iteratively and counts tests without text hunks as omitted.

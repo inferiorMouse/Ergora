@@ -14,17 +14,21 @@ from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag
 from fixtures.console import CONSOLE_DIR, run_console
 
-from ergora.autopilot import _handoff_receipts, _store, handoff
+from ergora.autopilot import handoff
+from ergora.autopilot.exports import _handoff_receipts
+from ergora.autopilot.state import _store
 
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient
 
-from ergora.agents import invocation
-from ergora.autopilot import _events, engine, profiles
+from ergora.agents.attempts import invocation
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.policy import profiles
+from ergora.autopilot.state import _events
 from ergora.configuration import projects
 from ergora.interfaces import cli
-from ergora.interfaces.web import create_app
+from ergora.interfaces.http.web import create_app
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
 
@@ -195,7 +199,7 @@ def test_invalid_yaml_boolean_is_a_profile_validation_error(autopilot_console):
 
 
 def test_http_omitted_mode_uses_capability_default(autopilot_console, monkeypatch):
-    from ergora.agents import mcp_scope
+    import ergora.agents.mcp.scope as mcp_scope
 
     client, _, _ = autopilot_console
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)

@@ -291,7 +291,7 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 2. **挂载实测执行证据并回流下一轮（`attach_execution_evidence` / `verify_evidence_packet`）**：
    - 当操作者通过相应的训练流程或项目自身的开发流程执行并验证工作后，构造 `EvidenceSubmission(evidence_files=..., correctness_passed=..., metrics=..., summary=...)` 并调用 `attach_execution_evidence(state, run_id, handoff_id, submission)`，挂载真实产出的普通证据文件（整条祖先路径均禁止符号链接、单文件 `<= 4 MiB`、数量有上限）与有限 JSON `metrics`。
    - 每个证据回传包及其 `next_round_inputs["extra"]` 均显式标注 `"evidence_trust_level": "operator_attestation"` 与 `"operator_attestation": {"correctness_passed": ..., "verified_by_training_readback": false, ...}`，诚实标明 `correctness_passed` 属于调用方人工声明，SHA-256 仅保证文件完整性而非独立训练执行器回读认证。
-   - 在运行交接目录下原子写入不可变证据回传包 `evidence-<id>.json`，并产出可直接喂给 `ergora.autopilot.profiles.normalize_config(...)` 与下一轮 Autopilot 的 `next_round_inputs`（其中 `context_files` 仅纳入仓内 UTF-8 相对路径，`extra` 精确绑定 `handoff_id`、`handoff_sha256`、`evidence_sha256`、`correctness_passed`、`evidence_trust_level`、`operator_attestation` 与 `metrics`）。
+   - 在运行交接目录下原子写入不可变证据回传包 `evidence-<id>.json`，并产出可直接喂给 `ergora.autopilot.policy.profiles.normalize_config(...)` 与下一轮 Autopilot 的 `next_round_inputs`（其中 `context_files` 仅纳入仓内 UTF-8 相对路径，`extra` 精确绑定 `handoff_id`、`handoff_sha256`、`evidence_sha256`、`correctness_passed`、`evidence_trust_level`、`operator_attestation` 与 `metrics`）。
    - `verify_evidence_packet(packet_path)` 可独立复核证据包摘要、`next_round_inputs` 绑定关系，以及每个引用证据文件的磁盘 SHA-256 与非符号链接状态。
 
 ## 7. 安全与权限边界

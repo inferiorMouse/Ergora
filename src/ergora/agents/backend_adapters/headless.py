@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ergora.agents.backend_adapters.base import AgentBackend, provider_events
 from ergora.identity import sha256_bytes
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import read_regular_bytes
 
 

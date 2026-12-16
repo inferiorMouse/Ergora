@@ -13,26 +13,22 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.backends as agent_backends
-import ergora.agents.invocation as agents
-import ergora.agents.mcp as task_mcp
+import ergora.agents.attempts.invocation as agents
+import ergora.agents.backend_adapters.registry as agent_backends
+import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.server as task_mcp
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
-from ergora.agents import (
-    mcp_audit,
-    mcp_scope,
-    run_admission,
-    run_delivery,
-    run_inspection,
-    run_records,
-    session_dispatch,
-)
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission, run_delivery, run_records
 from ergora.agents.backend_adapters.base import ProgressEvent
+from ergora.agents.sessions import session_dispatch
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import mcp_cleanup
-from ergora.runtime import process_identity, process_tree
+from ergora.runtime.process import process_identity, process_tree
 from ergora.storage.state import State, now
 
 
@@ -43,7 +39,7 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
               active_fixed_check: Path | None = None) -> dict:
     active_locator = None
     if active_fixed_check is not None:
-        from ergora.agents import active_fixed_check as active
+        from ergora.agents.checks import active_fixed_check as active
         if session_intent is None or codex_config is None or role != 'reviewer' or template is not None:
             raise ValueError('Active fixed-check delivery requires a persistent plain reviewer session and explicit Codex configuration')
         active_locator = active.read_locator(active_fixed_check)

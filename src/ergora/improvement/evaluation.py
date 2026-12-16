@@ -18,7 +18,7 @@ import ergora.definitions.skills as skill_assets
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import agent_sources
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import check_input_path, read_raw, write_immutable_record
 from ergora.storage.state import State, now
 

@@ -14,10 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from ergora.agents import backends as agent_backends
-from ergora.agents import invocation as agents
+from ergora.agents.attempts import invocation as agents
 from ergora.agents.backend_adapters import antigravity
-from ergora.agents.backends import Invocation
+from ergora.agents.backend_adapters import registry as agent_backends
+from ergora.agents.backend_adapters.registry import Invocation
 from ergora.configuration import catalog as components
 from ergora.definitions import agents as agent_definitions
 from ergora.interfaces import cli
@@ -514,7 +514,7 @@ def test_cli_prompt_and_task_reject_inline_text_missing_and_directory_cleanly(tm
 def _minimal_task_mcp_server(root: Path, tag: str = "run-1") -> dict:
     import hashlib
 
-    from ergora.agents import mcp as task_mcp
+    import ergora.agents.mcp.server as task_mcp
     from ergora.identity import canonical_json_bytes, canonical_sha256
 
     run_id = hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
@@ -1353,7 +1353,7 @@ def test_antigravity_checkpoint_step_allowed_in_task_mcp_only_without_tool_metad
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity task-mcp requires Linux Landlock LSM")
 def test_antigravity_task_mcp_rejects_oversized_scope_response_limit(tmp_path, monkeypatch):
-    from ergora.agents import mcp as task_mcp
+    import ergora.agents.mcp.server as task_mcp
     from ergora.identity import canonical_json_bytes, canonical_sha256
 
     monkeypatch.setattr(

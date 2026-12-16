@@ -14,13 +14,13 @@ import pytest
 from fixtures.review_support import make_packet_source, make_restricted_composition_prepared
 from fixtures.workflow_support import sha
 
-from ergora.agents import graph_execution
+from ergora.agents.workflows import graph_execution
 from ergora.configuration import projects
 from ergora.definitions import workflows
-from ergora.development.review import packets
 from ergora.improvement import kernel
 from ergora.interfaces import cli
-from ergora.runtime import processes
+from ergora.review import packets
+from ergora.runtime.process import processes
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Native ForgeKernel and workflow STOP require Linux")
 

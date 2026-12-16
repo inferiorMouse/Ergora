@@ -12,7 +12,7 @@ import subprocess
 from fractions import Fraction
 from pathlib import Path
 
-import ergora.development.review.packets as review_packets
+import ergora.review.packets as review_packets
 
 
 def git(repository: Path, *arguments: str) -> str:

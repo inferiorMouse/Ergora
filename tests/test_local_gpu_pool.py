@@ -25,8 +25,9 @@ from fixtures.gpu_support import (
     fake_pool,
 )
 
-from ergora.runtime import budget_clock, process_identity
-from ergora.runtime import gpu_pool as local_gpu_pool
+from ergora.runtime import budget_clock
+from ergora.runtime.gpu import gpu_pool as local_gpu_pool
+from ergora.runtime.process import process_identity
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Linux local GPU resource-owner contract')
 

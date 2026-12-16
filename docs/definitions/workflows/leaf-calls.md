@@ -121,7 +121,7 @@ An attachment locator of `control:<relative-path>` resolves under the control di
 
 ### Query a declared external artifact
 
-A caller of `ergora.agents.mcp_scope.freeze` can pass `external_artifacts`, a mapping from virtual URI to `handle`, `grant_root` and `block_table_dir`. Supply absolute directories for an already registered local artifact. The frozen scope accepts 32 external entries and 256 KiB of descriptors independently of the inline resource budget. Only scopes with external entries advertise the additional `query` tool. Use the returned URI in tool calls. `list` reports content identity, media type and index availability. `read` verifies each requested page of up to 64 KiB. Register external handles with blocks of at most 16 MiB.
+A caller of `ergora.agents.mcp.scope.freeze` can pass `external_artifacts`, a mapping from virtual URI to `handle`, `grant_root` and `block_table_dir`. Supply absolute directories for an already registered local artifact. The frozen scope accepts 32 external entries and 256 KiB of descriptors independently of the inline resource budget. Only scopes with external entries advertise the additional `query` tool. Use the returned URI in tool calls. `list` reports content identity, media type and index availability. `read` verifies each requested page of up to 64 KiB. Register external handles with blocks of at most 16 MiB.
 
 SDK clients of this explicitly mounted scope can submit the following arguments to `query`. The plain prepared-leaf CLI grants `list` and `read`. Autopilot can also mount spilled context for `query` and a frozen repository view for `grep` and `outline` on an admitted Task MCP leaf.
 

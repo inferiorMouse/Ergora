@@ -225,7 +225,7 @@ def test_cli_and_protected_http_share_the_same_saved_intent(candidate, capsys):
     pytest.importorskip('fastapi')
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     command = ['--home', str(candidate.state.root), 'project', 'issue', 'writeback-prepare', 'demo', 'task',
                '--revision', str(candidate.revision), '--run-id', 'original-run', '--candidate-sha', '6' * 40]

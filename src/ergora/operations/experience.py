@@ -13,7 +13,7 @@ from time import monotonic
 from typing import TypedDict, Unpack
 
 from ergora import __version__
-from ergora.autopilot import engine, observer_input
+from ergora.autopilot.coordination import engine, observer_input
 from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
 from ergora.storage import assets, blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS

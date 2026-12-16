@@ -768,7 +768,8 @@ def test_connect_transient_retries_honor_timeout_zero_and_exhaustion(tmp_path, m
 
 
 def test_make_stop_poll_threshold_throttle_and_prelaunch_check(tmp_path, monkeypatch):
-    from ergora.autopilot import _store, engine
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.state import _store
 
     fresh = State(tmp_path / "stop-home")
     repo = tmp_path / "stop-repo"

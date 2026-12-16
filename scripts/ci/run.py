@@ -130,7 +130,7 @@ def _windows_crash_events(directory, binding, executable):
                   .replace('__END__', str(binding['reaped_filetime'])).replace('__PID_FILTER__', predicate))
         argv = [tool, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]
         (directory / 'windows-crash-events-request.json').write_text(json.dumps({'binding': binding, 'argv': argv}, indent=2) + '\n')
-        from ergora.runtime import processes
+        from ergora.runtime.process import processes
         observation['owner_invoked'], observation['cleanup_confirmed'] = True, False
         owner = processes.run(argv, directory, directory / 'windows-crash-query', 5,
                               deadline=deadline, command_record=directory / 'windows-crash-query/command.json')

@@ -8,13 +8,13 @@
 
 | 变更内容 | 首先阅读的所有者与真实消费方 | 章节 |
 | --- | --- | --- |
-| 角色调用哪个模型或 CLI | `configuration.catalog`、`configuration.bindings`、`agents.backends`；消费方 `agents.run_admission` / `agents.runs` / `agents.invocation` | [Agent 与外部来源](#agent-与外部来源) |
-| 工单平台与原始 PR/MR 关联 | `issues.backends`、`issues.identity`；消费方 `issues.application`、`issues.writebacks`、`development.review.sources` | [Agent 与外部来源](#agent-与外部来源) |
-| 角色、专长、嵌套模板、Skill/MCP/上下文 | `definitions.agents`、`definitions.workflows`、`definitions.bundles`、`agents.mcp_scope` / `agents.mcp_view` / `agents.mcp_audit` | [定义与完整资源](#定义与完整资源) |
+| 角色调用哪个模型或 CLI | `configuration.catalog`、`configuration.bindings`、`agents.backend_adapters.registry`；消费方 `agents.attempts.run_admission` / `agents.runs` / `agents.attempts.invocation` | [Agent 与外部来源](#agent-与外部来源) |
+| 工单平台与原始 PR/MR 关联 | `issues.backends`、`issues.identity`；消费方 `issues.application`、`issues.writebacks`、`review.sources` | [Agent 与外部来源](#agent-与外部来源) |
+| 角色、专长、嵌套模板、Skill/MCP/上下文 | `definitions.agents`、`definitions.workflows`、`definitions.bundles`、`agents.mcp.scope` / `agents.mcp.view` / `agents.mcp.audit` | [定义与完整资源](#定义与完整资源) |
 | 项目配置、持久化格式或数据库迁移 | `configuration.projects`、`configuration.registrations`、`configuration.validation`、`storage.state` 及对应领域消费方 | [配置与持久化格式](#配置与持久化格式) |
-|图执行、取消与恢复|`graph.kernel`、`agents.workflow_tools`、`execution` 与 `runtime.jobs`|[执行与证据](#执行与证据)|
+|图执行、取消与恢复|`graph.kernel`、`agents.tools.workflow_tools`、`execution` 与 `runtime.jobs`|[执行与证据](#执行与证据)|
 | 项目记忆、Skill、评测、调研或复盘 | `improvement` 领域所有者、`definitions.skills` 与 `definitions.workflows` | [改进与可选工具](#改进与可选工具) |
-| CLI、HTTP 或页面交互 | `interfaces.cli`、`interfaces.web`、`data/console`，均调用同一套领域用例 | [交互入口](#交互入口) |
+| CLI、HTTP 或页面交互 | `interfaces.cli`、`interfaces.http.web`、`data/console`，均调用同一套领域用例 | [交互入口](#交互入口) |
 | 安装、升级、平台脚本或校验门禁 | `scripts`、`tests` 以及显式 CI 分组 | [脚本与检查](#脚本与检查) |
 
 在新增、修改或删除任何实现之前，先沿一条真实的“配置 → 构造 → 调用 → 结果 → 恢复”链路梳理代码，记录可观测行为、调用方与既有替代接口。特定实现的配置、初始化与行为保留在其所有者内。既有共享契约已足够时直接实现即可；仅当存在真实可互换实现且尚无契约时，才为该家族设计构造或执行接口。普通数据分支、数学分支或单一实际扩展函数并不因此需要引入抽象基类（ABC）。新建文件应封装具体的调用义务，而不应只是把单个调用包一层转发。
@@ -23,13 +23,13 @@
 
 ## Agent 与外部来源
 
-共享的 Agent 后端接口为 [AgentBackend](../../../src/ergora/agents/backend_adapters/base.py)，`agents/backends.py` 中的后端注册表负责选择。`agents.invocation` 调用此接口并解析进程结果。Agent 结果的 schema 定义与校验由 [definitions.agents](../../../src/ergora/definitions/agents.py) 负责。扩展真实后端时：
+共享的 Agent 后端接口为 [AgentBackend](../../../src/ergora/agents/backend_adapters/base.py)，`agents/backend_adapters/registry.py` 中的后端注册表负责选择。`agents.attempts.invocation` 调用此接口并解析进程结果。Agent 结果的 schema 定义与校验由 [definitions.agents](../../../src/ergora/definitions/agents.py) 负责。扩展真实后端时：
 
 1. 实现原生命令拼装、stdin 投递、结果提取、诊断信息以及实际支持的模式。若支持归档或会话续接，应在接口下补充原始会话身份与资源恢复。当 [CommandBackend](../../../src/ergora/agents/backend_adapters/command.py) 的 `stage-json` 已能满足需求时，优先复用既有的可配置命令入口。
 2. 在家族工厂中注册，并在需要时于[组件目录](../../../src/ergora/data/components.json)中声明配置字段、角色能力与平台支持；可选 SDK 仍保留在 extras 或独立工具环境中。`agents`、任务调度、CLI 与页面继续通过共享接口调用，不按新后端名称新增第二条分发分支。
 3. 在既有 [Agent 测试](../../../tests/test_agents.py) 的真实构造与协议接缝处验证变更模式，覆盖真实故障路径而非仅做字面 `argv` 断言。将 `available`、凭据存在性、模式准入、实际调用与业务验收分别记录；不支持的模式必须显式失败。跨后端审查属于偏好策略，回退时必须保留真实原因。
 
-工单来源使用 [IssueBackend](../../../src/ergora/issues/backends.py) 及其家族工厂；[来源身份模块](../../../src/ergora/issues/identity.py)负责 API 基址、仓库命名空间与编号/`iid` 的规范化。原生 ID、仓库局部编号与完整正文不得互换或截断。通过[工单测试接缝](../../../tests/test_project_issues.py)校验分页、漂移、原生响应与可达错误；显式同仓 PR/MR 采集由[审查来源所有者](../../../src/ergora/development/review/sources.py)负责，用法见[审查材料指南](../review/materials.md)。该路径只读取原生仓库/请求观测与完整本地 Git 对象；分叉仓库（fork）、远端源码搜索、自动评论以及已合并 GitHub PR 采集仍不支持，既有候选关联也不能替代来源采集。
+工单来源使用 [IssueBackend](../../../src/ergora/issues/backends.py) 及其家族工厂；[来源身份模块](../../../src/ergora/issues/identity.py)负责 API 基址、仓库命名空间与编号/`iid` 的规范化。原生 ID、仓库局部编号与完整正文不得互换或截断。通过[工单测试接缝](../../../tests/test_project_issues.py)校验分页、漂移、原生响应与可达错误；显式同仓 PR/MR 采集由[审查来源所有者](../../../src/ergora/review/sources.py)负责，用法见[审查材料指南](../review/materials.md)。该路径只读取原生仓库/请求观测与完整本地 Git 对象；分叉仓库（fork）、远端源码搜索、自动评论以及已合并 GitHub PR 采集仍不支持，既有候选关联也不能替代来源采集。
 
 只读采集与外部写入必须分离处理。新增评论或标签操作属于 [issue_writebacks](../../../src/ergora/issues/writebacks.py) 的领域动作契约，必须保留原始 intent/attempt/receipt 与未知状态对账；平台协议细节留在 `IssueBackend`。在缺乏明确写入需求与既有授权时，仅实现本地报告，默认不发评论、不审批、不合并。
 
@@ -53,7 +53,7 @@ SQLite 仅通过 [State](../../../src/ergora/storage/state.py) 与所属领域�
 
 ## 执行与证据
 
-就绪节点调度见 `graph.kernel`，工具准入见 `agents.workflow_tools`，后端句柄见 `runtime.jobs`。登记检查使用 `execution.fixed_check_jobs` 和 `execution.process_monitor`。
+就绪节点调度见 `graph.kernel`，工具准入见 `agents.tools.workflow_tools`，后端句柄见 `runtime.jobs`。登记检查使用 `execution.fixed_check_jobs` 和 `execution.process_monitor`。
 
 发送作业前持久化尝试记录和原操作标识。应答丢失后，通过原句柄与产物核对状态。取消或恢复时保留原截止时间，确认后代进程已清理。提出性能结论前应核验确切的候选、基线、负载、配对测量与质量结果。[有界轮次](../training/controllers.md)
 
@@ -69,7 +69,7 @@ SQLite 仅通过 [State](../../../src/ergora/storage/state.py) 与所属领域�
 
 ## 交互入口
 
-[CLI](../../../src/ergora/interfaces/cli.py) 与 [HTTP](../../../src/ergora/interfaces/web.py) 仅负责解析传输输入并调用同一套应用用例。领域身份、权限、评分、发布与恢复留在各自所有者内，页面不得复制这些状态机。`data/console` 遵循既有视图接口；已由 schema 或组件目录驱动的字段应直接复用元数据，不要再硬编码第二份选项表。
+[CLI](../../../src/ergora/interfaces/cli.py) 与 [HTTP](../../../src/ergora/interfaces/http/web.py) 仅负责解析传输输入并调用同一套应用用例。领域身份、权限、评分、发布与恢复留在各自所有者内，页面不得复制这些状态机。`data/console` 遵循既有视图接口；已由 schema 或组件目录驱动的字段应直接复用元数据，不要再硬编码第二份选项表。
 
 页面的异步读取必须保留项目、控制目录、视图生命周期与选择代际；迟到响应不得覆盖更新的选择。写操作请求必须显式提交，失败或未知状态不得自动重试；同源策略与请求头契约必须保持完整。索引读取、完整正文读取、下载与真实运行各自如实标明覆盖范围。界面协议变更通过既有 HTTP/DOM 测试接缝验证；实际布局或交互问题使用浏览器核查，无需为文案微调增加模型测试。
 

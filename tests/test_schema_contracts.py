@@ -322,7 +322,7 @@ def test_cli_and_web_share_binding_and_evaluation_decisions_with_utf8_bom(contra
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, manifest = contract_project
     headers = {"Origin": "http://127.0.0.1:8977", "X-Ergora-Request": "1"}

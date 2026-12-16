@@ -102,7 +102,7 @@ def test_cli_and_protected_http_use_the_same_read_only_observation(remote, capsy
     pytest.importorskip('fastapi')
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     before = logical_state(remote.state)
     argv = ['--home', str(remote.state.root), 'project', 'issue', 'candidate-observe', 'demo', 'task',

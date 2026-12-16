@@ -18,7 +18,7 @@ from ergora.agents.backend_adapters.base import (
 )
 from ergora.agents.backend_adapters.headless import read_events
 from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_file, read_bounded_tail
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json
 
 

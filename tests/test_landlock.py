@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from ergora.autopilot.workspace import recovery as ws_recovery
-from ergora.autopilot.workspace import supervision as ws_supervision
+from ergora.autopilot.workspace.execution import recovery as ws_recovery
+from ergora.autopilot.workspace.execution import supervision as ws_supervision
 from ergora.runtime import landlock
 
 _CHILD_PROBE_SCRIPT = """

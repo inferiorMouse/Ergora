@@ -19,7 +19,7 @@ import ergora.configuration.projects as projects
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
 import ergora.interfaces.cli as cli
-from ergora.interfaces.web import create_app
+from ergora.interfaces.http.web import create_app
 from ergora.storage.assets import digest_tree, inventory_tree
 from ergora.storage.state import State
 

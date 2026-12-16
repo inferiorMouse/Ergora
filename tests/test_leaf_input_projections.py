@@ -19,43 +19,25 @@ from fixtures import workflow_support
 from fixtures.autopilot_support import install_reader, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.agents import mcp_audit, mcp_scope, mcp_view, repo_views
+import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.view as mcp_view
 from ergora.agents.backend_adapters import antigravity as antigravity_adapter
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-from ergora.autopilot import (
-    _admission,
-    _agent_receipts,
-    _checkpoints,
-    _completion,
-    _decisions,
-    _dispatch,
-    _feedback,
-    _handoff_acceptance,
-    _handoff_receipts,
-    _patches,
-    _progression,
-    _projections,
-    _provenance,
-    _receipts,
-    _rounds,
-    _routing,
-    _scheduler,
-    _snapshots,
-    _sources,
-    _store,
-    _task_context,
-    _tasks,
-    _tickets,
-    _types,
-    _upstream,
-    _views,
-    engine,
-    handoff,
-    observer_input,
-)
-from ergora.autopilot.workspace import capture as ws_capture
-from ergora.autopilot.workspace import identity as worktree
-from ergora.autopilot.workspace import seal as ws_seal
+from ergora.agents.repository import repo_views
+from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, _routing
+from ergora.autopilot.coordination import _scheduler, engine, observer_input
+from ergora.autopilot.dispatch import _dispatch
+from ergora.autopilot.exports import _handoff_acceptance, _handoff_receipts
+from ergora.autopilot.inputs import _admission, _patches, _provenance, _snapshots, _sources, _views
+from ergora.autopilot.policy import _types
+from ergora.autopilot.prompts import _feedback, _task_context, _tasks, _tickets, _upstream
+from ergora.autopilot.settlement import _decisions, _progression
+from ergora.autopilot.state import _checkpoints, _projections, _rounds, _store
+from ergora.autopilot.workspace.git import identity as worktree
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import workflows as workflow_definitions
@@ -2756,7 +2738,7 @@ def _set_review_extra(run, extra):
 def test_packet_summary_and_diff_exclusions_bind_to_original_sources(
     scoped_evidence_review, projection_repo, committed_subject, tmp_path, monkeypatch,
 ):
-    from ergora.development.review import packets as review_packets
+    from ergora.review import packets as review_packets
 
     _, _, base_head = projection_repo
     new_head = committed_subject

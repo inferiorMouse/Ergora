@@ -13,8 +13,8 @@ from fixtures.review_support import packet_git as git
 from jsonschema import Draft202012Validator
 
 from ergora._paths import DATA_ROOT
-from ergora.development.review import packets, partitions, topology
 from ergora.interfaces import cli
+from ergora.review import packets, partitions, topology
 
 
 def _repository(tmp_path, fmt="sha1"):

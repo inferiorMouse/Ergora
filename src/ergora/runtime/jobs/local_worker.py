@@ -12,9 +12,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ergora.runtime import process_identity, processes
-from ergora.runtime.isolation import IsolationPaths, isolation_command
 from ergora.runtime.jobs.contract import JobPreparationStopped, JobSpec
+from ergora.runtime.jobs.isolation import IsolationPaths, isolation_command
+from ergora.runtime.process import process_identity, processes
 
 
 def retry_windows_sharing(operation):

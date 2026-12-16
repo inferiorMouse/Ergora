@@ -52,6 +52,6 @@ ergora tools native forgekernel run my-project CAMPAIGN_ID --timeout 3600
 
 原生 campaign 固定任务及 models.toml、loop.toml、backends.toml 的摘要。一起保留工具源码、配置和 campaign。先核对保存的报告、状态和生成的内核，再独立测量确切候选。
 
-后端扩展实现共享的 `AgentBackend` 合同，并在 `agents/backends.py` 中注册。各实现负责自身命令、结果提取、专用配置与诊断；公开配置 schema 与能力仍只在 `components.json` 中声明。`agents`、正式阶段与 doctor 复用这些实现，`processes` 负责进程监控与取消。集成与调用路径见[源码所有权地图](../architecture/module-map.md)。新增专长定义、模板成员与嵌套资源继承遵循[继承与权限指南](../definitions/workflows/permissions.md#完整继承与冲突)。
+后端扩展实现共享的 `AgentBackend` 合同，并在 `agents/backend_adapters/registry.py` 中注册。各实现负责自身命令、结果提取、专用配置与诊断；公开配置 schema 与能力仍只在 `components.json` 中声明。`agents`、正式阶段与 doctor 复用这些实现，`processes` 负责进程监控与取消。集成与调用路径见[源码所有权地图](../architecture/module-map.md)。新增专长定义、模板成员与嵌套资源继承遵循[继承与权限指南](../definitions/workflows/permissions.md#完整继承与冲突)。
 
 [专家提案](../training/proposals.md) · [基准作业](../operations/autopilot.md)

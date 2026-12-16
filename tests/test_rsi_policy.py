@@ -10,7 +10,9 @@ import sys
 import pytest
 from fixtures import autopilot_support as persistence
 
-from ergora.autopilot import _sources, _task_context, _tasks, handoff
+from ergora.autopilot import handoff
+from ergora.autopilot.inputs import _sources
+from ergora.autopilot.prompts import _task_context, _tasks
 from ergora.improvement.rsi_policy import (
     RsiCadencePolicy,
     check_milestone_rsi_admission,
@@ -355,7 +357,7 @@ def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, e
 
     from fixtures.workflow_support import definition, imported, leaf
 
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
 
     state, reviewer, workspace = base
@@ -404,7 +406,7 @@ def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, e
 def test_terminal_lesson_reader_reopens_original_rounds_and_native_attempts(base, monkeypatch, failed, owner):
     import json
 
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import lessons
 
     state, run, snapshot = _terminal_review(base, monkeypatch, failed=failed, owner=owner)
@@ -454,7 +456,7 @@ def test_terminal_lesson_reader_reopens_original_rounds_and_native_attempts(base
 
 
 def test_benchmark_lesson_requires_an_official_comparative_win_or_measured_falsification():
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
 
     rule = {"metric": "rate", "benchmark": {"parity_oracle_sha256": "e" * 64}}
     previous = {"current_best": {"candidate": "a" * 64}}
@@ -483,7 +485,7 @@ def test_observer_authenticates_combined_task_scope_above_inline_limit(tmp_path)
     import hashlib
     import json
 
-    from ergora.agents import mcp_audit
+    import ergora.agents.mcp.audit as mcp_audit
     from ergora.evidence import mcp_cleanup
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
     from ergora.storage.state import State
@@ -551,7 +553,7 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
     from fixtures.autopilot_support import install_benchmark
 
     from ergora.agents.backend_adapters.codex import CodexBackend
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.configuration import projects
     from ergora.definitions import workflows
     from ergora.improvement import lessons
@@ -632,7 +634,7 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 @pytest.mark.parametrize("configured", [False, True])
 def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monkeypatch, configured):
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.improvement import lessons
 
     state, run, _ = _terminal_review(base, monkeypatch, failed=True, distill=configured)
@@ -652,7 +654,7 @@ def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monk
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 def test_same_round_retry_meters_both_failures_and_distills_only_current_receipt(base, monkeypatch):
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import lessons
 
     state, run, snapshot = _terminal_review(base, monkeypatch, failed=True, excerpts=False)
@@ -704,8 +706,10 @@ def test_restricted_observer_rejects_changed_artifact_and_issued_tool_list(base,
 
     from fixtures.workflow_support import definition, grant, imported, leaf
 
-    from ergora.agents import invocation, mcp, run_inspection, runs
-    from ergora.autopilot import observer_input
+    import ergora.agents.mcp.server as mcp
+    from ergora.agents import run_inspection, runs
+    from ergora.agents.attempts import invocation
+    from ergora.autopilot.coordination import observer_input
     from ergora.configuration import projects
     from ergora.definitions import workflows
     from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -755,7 +759,7 @@ def test_restricted_observer_rejects_changed_artifact_and_issued_tool_list(base,
 def test_retry_committed_after_recheck_fences_lesson_writes(base, monkeypatch, boundary):
     import json
 
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import memory
     from ergora.improvement.rsi_policy import ObserverBudget
 
@@ -809,9 +813,9 @@ def test_observer_verifies_hotspot_sibling_with_native_leaf_receipt(base, monkey
     from fixtures.review_support import make_packet_source
     from fixtures.workflow_support import definition, imported, leaf
 
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.configuration import projects
-    from ergora.development.review import packets
+    from ergora.review import packets
 
     state, reviewer, workspace = base
     repo, _, options = make_packet_source(workspace)
@@ -847,7 +851,7 @@ def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkey
     from fixtures.review_support import make_packet_source
     from fixtures.workflow_support import definition, imported, leaf
 
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
     from ergora.improvement import memory
 
@@ -886,7 +890,7 @@ def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstrea
     from fixtures.workflow_support import definition, imported, leaf
 
     from ergora.agents import run_inspection
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
     from ergora.improvement import memory
 
@@ -932,7 +936,7 @@ def test_observer_budget_remaining_never_exceeds_wall_cap_from_float_rounding(mo
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, monkeypatch):
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import lessons, memory
 
     state, _, workspace = base
@@ -1013,7 +1017,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
 
 def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_path):
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import lessons
 
     attempt_id = "attempt-zero-token-1"
@@ -1102,8 +1106,8 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
 def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, monkeypatch, capsys):
     import json
 
-    from ergora.agents import invocation
-    from ergora.autopilot import engine
+    from ergora.agents.attempts import invocation
+    from ergora.autopilot.coordination import engine
     from ergora.improvement import memory
     from ergora.interfaces import cli
 
@@ -1170,7 +1174,10 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
 
 
 def _workspace_provider(monkeypatch, respond):
-    from ergora.agents import mcp, mcp_audit, mcp_scope, mcp_view
+    import ergora.agents.mcp.audit as mcp_audit
+    import ergora.agents.mcp.scope as mcp_scope
+    import ergora.agents.mcp.server as mcp
+    import ergora.agents.mcp.view as mcp_view
     from ergora.agents.backend_adapters.codex import CodexBackend
     from ergora.evidence import mcp_cleanup
 
@@ -1222,8 +1229,8 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
 
     from fixtures.git_support import commit_files, init_git_repo
 
-    from ergora.autopilot import engine
-    from ergora.autopilot.workspace import identity
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.workspace.git import identity
     from ergora.configuration import projects
     from ergora.definitions import workflows
 
@@ -1333,7 +1340,7 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
 def test_distill_workspace_resolution_from_original_review(base, monkeypatch, workflow, diagnosis):
     import hashlib
 
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import lessons, memory
 
     state, run, baseline, head = _workspace_run(base, monkeypatch, workflow, incomplete=diagnosis is None)
@@ -1384,7 +1391,7 @@ def test_distill_workspace_resolution_from_original_review(base, monkeypatch, wo
 
 
 def _resolution_evidence(state, run):
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
 
     evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
     assert evidence["verified"]
@@ -1395,7 +1402,7 @@ def _resolution_evidence(state, run):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
 def test_verified_resolution_rejects_shadow_reviewer_dependencies(base, monkeypatch):
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import memory
 
     state, run, _, _ = _workspace_run(base, monkeypatch, "dual-review", incomplete=True)
@@ -1468,7 +1475,7 @@ def test_verified_resolution_skips_incomplete_diagnosis(base, monkeypatch):
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 @pytest.mark.parametrize("failed", [True, False])
 def test_missing_provider_metering_has_a_specific_reason(base, monkeypatch, failed):
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
 
     state, run, snapshot = _terminal_review(base, monkeypatch, failed=failed, metered=False)
     evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
@@ -1481,7 +1488,7 @@ def test_missing_provider_metering_has_a_specific_reason(base, monkeypatch, fail
 def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatch, capsys, log):
     import subprocess
 
-    from ergora.autopilot import engine, observer_input
+    from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import memory
     from ergora.interfaces import cli
 
@@ -1507,7 +1514,7 @@ def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatc
     ({"change": None}, "no-change"), ({"change": "empty"}, "no-change"), ({"change": "revert"}, "no-change"),
 ])
 def test_resolution_requires_both_approvals_and_a_committed_change(base, monkeypatch, options, reason):
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
     from ergora.improvement import memory
 
     state, run, baseline, head = _workspace_run(base, monkeypatch, "dev-loop", **options)
@@ -1532,7 +1539,8 @@ def test_verified_resolution_accepts_binary_only_change(base, monkeypatch):
 def test_resolution_requires_matching_host_acceptance(base, monkeypatch):
     from copy import deepcopy
 
-    from ergora.autopilot import _resolution_signals, observer_input
+    from ergora.autopilot.coordination import observer_input
+    from ergora.autopilot.settlement import _resolution_signals
 
     state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop")
     completed = observer_input.read(state, "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])

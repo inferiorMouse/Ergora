@@ -5,7 +5,7 @@ from pathlib import Path
 import uvicorn
 from fastapi.staticfiles import StaticFiles
 
-from ergora.interfaces.web import create_app
+from ergora.interfaces.http.web import create_app
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--home', type=Path, required=True)

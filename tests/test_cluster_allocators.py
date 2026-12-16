@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from ergora.issues.remote_readonly import DEFAULT_GITHUB_TOKEN_ENV, GitHubReadOnlyTool, build_readonly_binding
-from ergora.runtime import cluster_allocators
+from ergora.runtime.gpu import cluster_allocators
 
 
 def _completed(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
@@ -324,7 +324,7 @@ class TestOutOfTreePluginDiscovery:
                 plugin_dir,
                 "custom_cluster.py",
                 """
-from ergora.runtime.cluster_allocators import ClusterAllocator, JobReleaseObservation, QuotaSnapshot
+from ergora.runtime.gpu.cluster_allocators import ClusterAllocator, JobReleaseObservation, QuotaSnapshot
 
 class _CustomAllocator(ClusterAllocator):
     name = "custom-site"

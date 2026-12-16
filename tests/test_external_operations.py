@@ -11,7 +11,8 @@ from dataclasses import asdict
 import pytest
 from fixtures.autopilot_support import document, events, install_job_workflow, mutate_run, seed_run
 
-from ergora.autopilot import _rounds, engine, external_ops
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.state import _rounds, external_ops
 from ergora.identity import canonical_json_bytes
 from ergora.interfaces import cli
 from ergora.runtime.jobs import JobHandle, JobObservation
@@ -52,7 +53,7 @@ class Provider:
 _CRASH = """
 import json, os, sys
 from pathlib import Path
-from ergora.autopilot.external_ops import job_submit
+from ergora.autopilot.state.external_ops import job_submit
 from ergora.runtime.jobs import JobHandle
 from ergora.storage.state import State
 
@@ -317,13 +318,13 @@ def test_stop_cancels_original_detached_job_during_corrupt_advance(base, monkeyp
 _KILL_DRIVER = """
 import os, signal, subprocess, sys
 from pathlib import Path
-from ergora.autopilot import engine
+from ergora.autopilot.coordination import engine
 from ergora.storage.state import State
 
 launch = subprocess.Popen
 
 def pause_owner(argv, *args, **kwargs):
-    if argv[1:3] != ["-m", "ergora.autopilot.gpu_job_owner"]:
+    if argv[1:3] != ["-m", "ergora.autopilot.attempts.gpu_job_owner"]:
         return launch(argv, *args, **kwargs)
     gate = ("import os,signal,runpy,sys; os.kill(os.getpid(), signal.SIGSTOP); "
             "sys.argv.pop(0); runpy.run_module(sys.argv[0], run_name='__main__')")
@@ -365,7 +366,7 @@ def _interrupt_gpu_submission(state, run):
 def test_detached_guard_retains_its_original_owner_and_release(base, tmp_path, kill_driver):
     from fixtures.gpu_support import fake_pool
 
-    from ergora.runtime import gpu_pool
+    from ergora.runtime.gpu import gpu_pool
 
     state = base[0]
     repo, config = _workflow(base, agents=False)
@@ -518,8 +519,9 @@ def test_resolve_complete_rejects_provider_owned_local_job(storage, capsys):
 def test_gpu_job_owner_throttles_monitoring_survives_io_error_and_fences_submit(base, monkeypatch):
     import sqlite3
 
-    from ergora.agents import job_tool
-    from ergora.autopilot import _store, gpu_job_owner, tool_nodes
+    from ergora.agents.tools import job_tool
+    from ergora.autopilot.attempts import gpu_job_owner, tool_nodes
+    from ergora.autopilot.state import _store
 
     state = base[0]
     repo = base[2] / "gpu-demo-repo"

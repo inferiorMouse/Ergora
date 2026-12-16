@@ -11,10 +11,10 @@ Training experiments on shared multi-GPU hosts must prevent overlapping jobs fro
 
 ## Decision
 
-1. **Cooperating local GPU Session daemon (`runtime/gpu_pool.py`)**:
+1. **Cooperating local GPU Session daemon (`runtime/gpu/gpu_pool.py`)**:
    - One pool owner per session coordinates exclusive **GPU Leases** over a Unix domain socket with `SO_PEERCRED` peer checks, lifetime `flock`, atomic `O_EXCL`/`O_NOFOLLOW` journal & legacy sentinel files, and uncertain-write readback recovery.
    - `runtime/` stays completely decoupled from `storage/` and upper domain packages; journal persistence uses self-contained stdlib atomic primitives.
-2. **Subreaper process guard (`runtime/gpu_guard.py`, `runtime/processes.py`)**:
+2. **Subreaper process guard (`runtime/gpu/gpu_guard.py`, `runtime/process/processes.py`)**:
    - Bounded training jobs run under a dedicated **GPU Guard** enforcing monotonic deadlines, enumerating descendants across all `/proc/{pid}/task/*/children` threads, checking PID identity before signaling, and verifying actual GPU release (NVML / process-free checks) before clearing a lease.
    - Cleanup receipts (`process-cleanup.json`) are written atomically (`mkstemp` + `0o600` `fchmod` + `fsync` + `os.link` + parent `fsync`) so crashed guardians never leave half-written cleanup proof.
 

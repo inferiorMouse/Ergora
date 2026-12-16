@@ -34,7 +34,7 @@ from ergora.execution.registered import (
     settings,
     write,
 )
-from ergora.runtime import processes
+from ergora.runtime.process import processes
 from ergora.storage.assets import canonical_sha256 as canonical_sha
 from ergora.storage.file_exchange import MAX_RECEIPT_BYTES, FileAdapter, publish, read_raw
 

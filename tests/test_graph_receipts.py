@@ -20,7 +20,7 @@ from ergora.graph.wake_evidence import readback_grant as receipt_readback_grant
 from ergora.graph.wake_evidence import readback_id as receipt_readback_id
 from ergora.graph.wake_evidence import receipt_recovery_activity as receipt_receipt_recovery_activity
 from ergora.graph.wake_evidence import receipt_recovery_id as receipt_receipt_recovery_id
-from ergora.runtime import process_identity
+from ergora.runtime.process import process_identity
 from ergora.storage.state import State
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Linux CI for the Unix local operator entry')
@@ -256,7 +256,7 @@ def test_campaign_assignment_rejects_two_registrations_for_one_native_thread():
 @pytest.mark.parametrize('history', ('absent', 'contradictory', 'different', 'exact'))
 def test_assignment_recipient_requires_its_original_wait_and_schedule_before_reservation(monkeypatch, history):
     pytest.importorskip('temporalio')
-    from ergora.agents import recipient
+    from ergora.agents.sessions import recipient
 
     first = {'task_id': 'waiting', 'source': {'pending': True}, 'readback': {}, 'recipient': {}}
     next_task = {'task_id': 'independent'}
@@ -289,7 +289,7 @@ def test_assignment_recipient_requires_its_original_wait_and_schedule_before_res
 
 
 def test_recipient_gate_obeys_the_same_native_cutoff_during_campaign_lock_contention(tmp_path, monkeypatch):
-    from ergora.agents.recipient_gate import RecipientBlocked, RecipientGate
+    from ergora.agents.sessions.recipient_gate import RecipientBlocked, RecipientGate
     from ergora.runtime import budget_clock
     from ergora.storage.state import file_lock
 
@@ -321,7 +321,7 @@ def test_assignment_launch_refuses_authority_changed_during_executable_preparati
     import fcntl
     from contextlib import contextmanager
 
-    from ergora.agents import recipient_gate
+    from ergora.agents.sessions import recipient_gate
     from ergora.runtime import budget_clock
     from ergora.storage.state import file_lock
 
@@ -404,7 +404,7 @@ def test_recipient_write_open_breaks_the_lease_and_kills_its_original_gate(tmp_p
                'device': metadata.st_dev, 'inode': metadata.st_ino, 'size': len(approved)}
     helper = '''
 import json, sys
-from ergora.agents.recipient_gate import RecipientGate
+from ergora.agents.sessions.recipient_gate import RecipientGate
 gate = RecipientGate.__new__(RecipientGate)
 gate.binding = json.loads(sys.argv[1])
 gate.require_open = lambda **kwargs: None
@@ -449,9 +449,9 @@ def test_campaign_recipient_reports_revocation_only_before_native_reservation(mo
     from contextlib import nullcontext
 
     pytest.importorskip('temporalio')
-    from ergora.agents import continuations, session_dispatch, session_records
-    from ergora.agents import recipient as delivery
-    from ergora.agents.recipient_gate import assignment_refusal
+    from ergora.agents.sessions import continuations, session_dispatch, session_records
+    from ergora.agents.sessions import recipient as delivery
+    from ergora.agents.sessions.recipient_gate import assignment_refusal
     from ergora.graph.receipt_fields import ASSIGNMENT_ATTEMPT, ASSIGNMENT_REFUSAL
     from ergora.storage.assets import canonical_sha256 as identity
 
@@ -898,7 +898,7 @@ def test_receipt_recovery_only_accepts_original_receipt_and_reaped_processes(tmp
 
     from temporalio.testing import ActivityEnvironment
 
-    from ergora.agents import job_readback as readback
+    from ergora.agents.sessions import job_readback as readback
 
     task = {'task_id': 'result', 'depends_on': [], 'readback': {'due_at': 20, 'deadline_at': 40},
             'recipient': {'session_id': 'session', 'parent_run_id': 'parent', 'intent_id': 'notice',
@@ -1005,7 +1005,7 @@ def test_receipt_recovery_only_accepts_original_receipt_and_reaped_processes(tmp
 
 def test_fixed_check_guard_refuses_a_saved_screen_notice(tmp_path):
     pytest.importorskip('temporalio')
-    from ergora.agents import job_readback
+    from ergora.agents.sessions import job_readback
 
     state = State(tmp_path)
     saved = job_readback.CampaignFiles(state.root, 'demo', 'original')
@@ -1023,7 +1023,7 @@ def test_guarded_result_publication_waits_only_for_its_original_lock_and_window(
     from contextlib import contextmanager
 
     pytest.importorskip('temporalio')
-    from ergora.agents import job_readback as readback
+    from ergora.agents.sessions import job_readback as readback
 
     clock = [0.]
     accesses, published = [], []
@@ -1082,7 +1082,7 @@ def test_guarded_result_publication_waits_only_for_its_original_lock_and_window(
 @pytest.mark.parametrize('kind', ('training_full_result', 'training_screen_result', 'training_gpu_release'))
 def test_training_recipient_refuses_before_history_or_claim(kind):
     pytest.importorskip('temporalio')
-    from ergora.agents.recipient import CodexRecipient
+    from ergora.agents.sessions.recipient import CodexRecipient
 
     task = {'task_id': 'original', 'source': {'kind': kind}, 'readback': {}, 'recipient': {}}
     opening = {'plan': {'tasks': [task], 'assignment': {'next_task': {'task_id': 'next', 'successor': {}}}}}
@@ -1095,7 +1095,7 @@ def test_training_recipient_refuses_before_history_or_claim(kind):
                                                {'waiting_accepted_event_id': 9, 'waiting_completed_event_id': 10}))
 def test_fixed_receipt_recovery_recipient_requires_the_verified_wait(monkeypatch, waiting_events):
     pytest.importorskip('temporalio')
-    from ergora.agents.recipient import CodexRecipient
+    from ergora.agents.sessions.recipient import CodexRecipient
 
     task = {'source': {'pending': True}, 'readback': {}, 'recipient': {}, 'recover_fixed_check_receipt': True}
     opening = {'plan': {'tasks': [task]}}

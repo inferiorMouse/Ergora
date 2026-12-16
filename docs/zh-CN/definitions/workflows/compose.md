@@ -129,7 +129,7 @@ ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST
 
 回复丢失后先检查原目录。只要原图仍可恢复，`awaiting` 检查点接受相同的动作、分支（若选中）与摘要。`decided` 检查点携带已保存的动作与摘要；若原图仍可恢复，普通 `run graph recover` 可继续恢复该动作。终态图继续通过 `run graph inspect` 读取。
 
-对于有界的 Python 跟进，先从 `ergora.agents.graph_inputs` 导入 `PinnedFixedReview`，再在初次准入时向 `ergora.agents.graphs.run_graph` 传入 `fixed_follow_up=PinnedFixedReview(branch, manifest, manifest_digest, inputs)`，并配合 `recoverable=True` 与原 `pause_before_route` 实例。选择一个预声明分支、一个精确的固定检查审查 manifest 及其匹配的 `task` 与 `check` 输入；该检查必须已有通过的原回执。同一监督者决定在原授权、截止时间与停止权威下选择该子图。恢复原父图即可找回经佐证的终态子图及其具名输出；用 `run graph inspect` 读取子回执、编译后的输出投影与原 Agent 尝试。已核验的终态失败保留状态，未完成子图保持未决。
+对于有界的 Python 跟进，先从 `ergora.agents.workflows.graph_inputs` 导入 `PinnedFixedReview`，再在初次准入时向 `ergora.agents.workflows.graphs.run_graph` 传入 `fixed_follow_up=PinnedFixedReview(branch, manifest, manifest_digest, inputs)`，并配合 `recoverable=True` 与原 `pause_before_route` 实例。选择一个预声明分支、一个精确的固定检查审查 manifest 及其匹配的 `task` 与 `check` 输入；该检查必须已有通过的原回执。同一监督者决定在原授权、截止时间与停止权威下选择该子图。恢复原父图即可找回经佐证的终态子图及其具名输出；用 `run graph inspect` 读取子回执、编译后的输出投影与原 Agent 尝试。已核验的终态失败保留状态，未完成子图保持未决。
 
 #### 确认一次打包咨询
 

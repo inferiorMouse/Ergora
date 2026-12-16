@@ -12,9 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ergora.autopilot.workspace import helper as ws_helper
-from ergora.autopilot.workspace import recovery as ws_recovery
-from ergora.runtime import (
+from ergora.autopilot.workspace.execution import helper as ws_helper
+from ergora.autopilot.workspace.execution import recovery as ws_recovery
+from ergora.runtime.process import (
     detached_spawn,
     process_identity,
     process_streams,
@@ -53,7 +53,7 @@ def test_notification_binds_the_original_identity_before_signalling(monkeypatch,
 def test_slow_supervised_reader_receives_complete_large_utf8_input(tmp_path):
     reader = 'import sys,time,hashlib;time.sleep(.35);print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
     controller = (
-        'import sys,time,json;from pathlib import Path;from ergora.runtime import processes;'
+        'import sys,time,json;from pathlib import Path;from ergora.runtime.process import processes;'
         "payload='漢字\\r\\nline\\n'*32768;started=time.monotonic();"
         f'result=processes.run([sys.executable,"-c",{reader!r}],Path({str(tmp_path)!r}),'
         f'Path({str(tmp_path / "output")!r}),5,payload,supervised=True,'
@@ -287,7 +287,7 @@ def test_windows_deadline_is_not_renewed_at_the_command_gate(
             else:
                 assert closed, 'The original job must close before final pipe collection'
 
-    monkeypatch.setitem(sys.modules, 'ergora.runtime.windows_job', SimpleNamespace(Job=Job))
+    monkeypatch.setitem(sys.modules, 'ergora.runtime.process.windows_job', SimpleNamespace(Job=Job))
     monkeypatch.setattr(processes.subprocess, 'Popen', lambda *args, **kwargs: Process())
     monkeypatch.setattr(processes.subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, raising=False)
     output = tmp_path / 'output'
@@ -307,7 +307,7 @@ def test_windows_stop_during_wait_keeps_cancellation_at_the_deadline(tmp_path, m
     for owner in (processes, process_streams, process_tree, windows_command):
         monkeypatch.setattr(owner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     job = SimpleNamespace(assign=lambda pid: None)
-    monkeypatch.setitem(sys.modules, 'ergora.runtime.windows_job', SimpleNamespace(Job=lambda: nullcontext(job)))
+    monkeypatch.setitem(sys.modules, 'ergora.runtime.process.windows_job', SimpleNamespace(Job=lambda: nullcontext(job)))
 
     def communicate(payload=None, timeout=None):
         if payload is not None:
@@ -372,7 +372,7 @@ def test_cross_process_file_lock_exclusion_and_recovery(tmp_path):
 def test_controller_death_kills_job_before_delayed_write(tmp_path):
     ready, late = tmp_path / 'ready', tmp_path / 'late'
     target = f'import time;from pathlib import Path;Path({str(ready)!r}).touch();time.sleep(3);Path({str(late)!r}).touch()'
-    controller = ('from pathlib import Path;import sys;from ergora.runtime import processes;'
+    controller = ('from pathlib import Path;import sys;from ergora.runtime.process import processes;'
                   f'processes.run([sys.executable,"-c",{target!r}],Path({str(tmp_path)!r}),Path({str(tmp_path / "output")!r}),20)')
     process = subprocess.Popen([sys.executable, '-c', controller], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -402,7 +402,7 @@ def test_native_console_event_cancels_and_stops_descendants(tmp_path):
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows job assignment gate')
 def test_job_assignment_failure_never_launches_command(tmp_path, monkeypatch):
-    from ergora.runtime.windows_job import Job
+    from ergora.runtime.process.windows_job import Job
 
     def refuse(self, pid):
         raise OSError('fixture assignment denied')
@@ -613,7 +613,7 @@ def test_linux_subreaper_reaps_grandchild_when_parent_is_sigkilled(tmp_path):
     pid_file = tmp_path / "grandchild.json"
     child = _spawn_setsid_child(pid_file, scrub_env=True) + "time.sleep(30)"
     driver = (
-        "import sys; from pathlib import Path; from ergora.runtime import processes; "
+        "import sys; from pathlib import Path; from ergora.runtime.process import processes; "
         f"processes.run([sys.executable, '-c', {child!r}], Path({str(tmp_path)!r}), Path({str(tmp_path / 'out')!r}), 30)"
     )
     env = dict(os.environ)
@@ -672,7 +672,7 @@ def test_linux_subreaper_terminate_and_confirm_leader_reaps_setsid_grandchild(tm
     out_dir = tmp_path / "out"
     child = _spawn_setsid_child(pid_file, scrub_env=True) + "time.sleep(30)"
     driver = (
-        "import sys; from pathlib import Path; from ergora.runtime import processes; "
+        "import sys; from pathlib import Path; from ergora.runtime.process import processes; "
         f"processes.run([sys.executable, '-c', {child!r}], Path({str(tmp_path)!r}), Path({str(out_dir)!r}), 30, record_leader=True)"
     )
     env = dict(os.environ)
@@ -697,8 +697,9 @@ def test_linux_subreaper_terminate_and_confirm_leader_reaps_setsid_grandchild(tm
 
 
 def _install_decoy(root, marker):
-    package = root / "ergora" / "runtime"
+    package = root / "ergora" / "runtime" / "process"
     package.mkdir(parents=True)
+    (package.parent.parent / "__init__.py").touch()
     (package.parent / "__init__.py").touch()
     (package / "__init__.py").touch()
     for module in ("processes.py", "subreaper_child.py"):
@@ -1231,7 +1232,7 @@ def test_linux_subreaper_interrupted_stop_does_not_close_transferred_fds_again(t
 @_linux_subreaper
 def test_linux_subreaper_preserves_exit_codes_with_sigchld_ignored(tmp_path):
     script = (
-        "import json, signal, sys; from pathlib import Path; from ergora.runtime import processes\n"
+        "import json, signal, sys; from pathlib import Path; from ergora.runtime.process import processes\n"
         "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
         "root = Path(sys.argv[1])\n"
         "for name, code in [('out-sigchld', 'print(42)'), ('out-sigchld-fail', 'raise SystemExit(7)')]:\n"

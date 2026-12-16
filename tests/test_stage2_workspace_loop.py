@@ -20,32 +20,31 @@ import pytest
 from fixtures.autopilot_support import record_native_failure, trial_review
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.agents import backends, mcp, mcp_resources, mcp_scope, mcp_view, run_admission, run_inspection, runs
+import ergora.agents.mcp.resources as mcp_resources
+import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.server as mcp
+import ergora.agents.mcp.view as mcp_view
+from ergora.agents import run_inspection, runs
+from ergora.agents.attempts import run_admission
+from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
-from ergora.autopilot import (
-    _admission,
-    _agent_receipts,
-    _grants,
-    _outcomes,
-    _scheduler,
-    _store,
-    _tasks,
-    _tickets,
-    _views,
-    engine,
-    profiles,
-    supervisor,
-)
-from ergora.autopilot.workspace import capture as ws_capture
-from ergora.autopilot.workspace import drops as ws_drops
-from ergora.autopilot.workspace import evidence as ws_evidence
-from ergora.autopilot.workspace import helper as ws_helper
-from ergora.autopilot.workspace import identity as ws_identity
-from ergora.autopilot.workspace import recovery as ws_recovery
-from ergora.autopilot.workspace import report as ws_report
-from ergora.autopilot.workspace import repository as ws_repository
-from ergora.autopilot.workspace import seal as ws_seal
+from ergora.autopilot import supervisor
+from ergora.autopilot.attempts import _agent_receipts, _outcomes
+from ergora.autopilot.coordination import _scheduler, engine
+from ergora.autopilot.inputs import _admission, _grants, _views
+from ergora.autopilot.policy import profiles
+from ergora.autopilot.prompts import _tasks, _tickets
+from ergora.autopilot.state import _store
+from ergora.autopilot.workspace.execution import drops as ws_drops
+from ergora.autopilot.workspace.execution import helper as ws_helper
+from ergora.autopilot.workspace.execution import recovery as ws_recovery
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.git import repository as ws_repository
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import evidence as ws_evidence
+from ergora.autopilot.workspace.receipts import report as ws_report
+from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import workflows as workflow_definitions
@@ -754,7 +753,7 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
         alt_tmp.mkdir()
         child_code = (
             "import sys; from pathlib import Path; "
-            "from ergora.autopilot.workspace import identity\n"
+            "from ergora.autopilot.workspace.git import identity\n"
             "try:\n"
             "    with identity.workspace_lock(Path(sys.argv[1])):\n"
             "        raise SystemExit(0)\n"
@@ -983,7 +982,7 @@ def test_reconcile_requires_capture_and_stop_terminates_lost_writer(
     # P1 #5: STOP terminates a live orphan writer process via durable process-leader.json and cleans scratch.
     sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     try:
-        from ergora.runtime import process_identity
+        from ergora.runtime.process import process_identity
 
         leader = process_identity.identity(sleeper.pid)
         # Reject missing or mismatched pgid in lifecycle recovery.
@@ -1205,8 +1204,9 @@ def test_workspace_loop_default_leaf_timeout_is_resolved_and_rendered(tmp_path: 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Frozen repository views require Linux")
 def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path: Path) -> None:
-    from ergora.agents import run_delivery
-    from ergora.autopilot import _agent_receipts, _store
+    from ergora.agents.attempts import run_delivery
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.state import _store
 
     state = State(tmp_path / "state")
     main_repo = tmp_path / "main-repo"
@@ -1276,7 +1276,7 @@ def test_linked_git_worktree_repo_view_binds_and_recovers_orphan_cache(tmp_path:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedback_trims(tmp_path: Path) -> None:
-    from ergora.autopilot import _store
+    from ergora.autopilot.state import _store
     from ergora.definitions import workflows as workflow_definitions
 
     state = State(tmp_path / "state")
@@ -1463,7 +1463,7 @@ def test_workspace_approval_requires_verified_reads(receipt, grants, reason) -> 
 
 @_LINUX_WORKSPACE
 def test_successful_review_without_mcp_receipt_requires_reconciliation() -> None:
-    from ergora.autopilot._types import RunVerificationPolicy
+    from ergora.autopilot.policy._types import RunVerificationPolicy
 
     result = {"summary": "Looks good", "verdict": "approve", "artifacts": {"response": "ok"}}
     observed = {
@@ -1713,7 +1713,7 @@ def test_stdout_overflow_confirms_live_subreaper_cleanup() -> None:
 def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_path: Path) -> None:
     import shutil
 
-    from ergora.interfaces import autopilot_cli
+    from ergora.interfaces.terminal import autopilot_cli
 
     # Case A: Stage-2 workspace writer times out leaving uncommitted WIP; retry preserves WIP & injects [Retry Context].
     state_a = State(tmp_path / "home-a")
@@ -2040,7 +2040,7 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
 def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_interrupted_retry_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ergora.autopilot import _events
+    from ergora.autopilot.state import _events
 
     # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=28800, leaf=7200 defaulted) dispatches natively.
     state_opt = State(tmp_path / "home-opt")
@@ -3692,7 +3692,8 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: str,
 ) -> None:
     """Oversized review feedback fails pre-persistence without silent rollback, survives crash recovery, and retries review only."""
-    from ergora.autopilot import _events, observer_input
+    from ergora.autopilot.coordination import observer_input
+    from ergora.autopilot.state import _events
 
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
@@ -3900,7 +3901,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Legitimate host override from advance_incumbent persists downgrade_reason and emits trial_disposition_downgraded."""
-    from ergora.autopilot import _events
+    from ergora.autopilot.state import _events
 
     # End-to-end host override when workspace_repo_view is unavailable during capture.
     monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, "snapshot_too_large"))

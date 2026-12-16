@@ -9,14 +9,14 @@
 | 输入 / 结果 | 结构来源与版本 | 业务职责 |
 | --- | --- | --- |
 | 内置分层与组件目录 | `data/components.json`，目录 `schema_version: 1`；配置按 Draft 2020-12 解释 | `configuration.catalog` 拥有内置目录与展示投影；不运行外部插件 |
-| 角色与受支持工具绑定 | 上述配置；项目 v1 中的绑定沿用既有独立无版本 `{tool, ...}` 格式 | `configuration.bindings` 委托给实际所有者：`agents.invocation` 校验角色/能力，`improvement.kernel` 校验原生路径，`issues.backends` 校验 tracker 连通性；其他支持层校验 schema 与 ReMe URL/环境变量名；共享结构校验 |
+| 角色与受支持工具绑定 | 上述配置；项目 v1 中的绑定沿用既有独立无版本 `{tool, ...}` 格式 | `configuration.bindings` 委托给实际所有者：`agents.attempts.invocation` 校验角色/能力，`improvement.kernel` 校验原生路径，`issues.backends` 校验 tracker 连通性；其他支持层校验 schema 与 ReMe URL/环境变量名；共享结构校验 |
 | 指定工单观测 | `data/schemas/issue-observation.json`，独立于任务与请求版本 | `issues.backends` 校验原生响应与完整原始字节摘要；`issues.application.show` 附加固定项目修订号、配置摘要与观测时间。`source` 包含完整 API 基址、命名空间与编号或 `iid`，原生 ID 单独存入 `issue`；正文属于 `context_only`，`show` 既不写入表行也不派发工作。`ETag` 与更新时间不构成写入 CAS |
 | 工单快照与显式上下文关联 | `issues.identity.validate_snapshot`、`issues.snapshots` 所有者与 `issues.application._LINK` 在统一 SQLite 基线表上校验严格领域记录 | 快照 SHA 对不含 `observed_at` 的完整观测及其对应 tracker 绑定的 UTF-8 规范 JSON 计算摘要；首次观测时间单独存储。关联记录固定快照 SHA、任务 ID 与原始创建意图/编译 SHA；`created_revision` 为项目修订号，`operator_asserted_context` 不授予执行权。离线备份在不解析当前凭据或原执行目录的前提下校验记录、列、摘要与引用 |
 | 显式候选评论 | `issues.writebacks` 中的严格领域 v1 意图/尝试/结果与观测契约；统一 SQLite schema 2 包含其两张专用表 | 固定正文与范围绑定原始工单来源、任务/创建/运行/候选/导出；意图 SHA 还包含准备行为者与项目历史。逻辑范围全局唯一；重新准备或新请求 ID 不会重发，已提交尝试不再留出新 POST 槽位。只有完整原始 201 响应中受支持的目标、作者、完整正文及已保存结果才构成已确认（acknowledged）；后续观测绝不能证明原始尝试 |
 | Agent 结构化结果 | `definitions.agents.result_schema` 生成所选模板角色的必需产物与审查结论；命令信封沿用 `stage-json` | `definitions.agents.validate_result` 用同一 schema 校验实际输出，保留非空摘要/产物并拒绝多余字段；进程成功不等于正式验收通过 |
 | 静态 Agent 定义包 | `data/schemas/agent-definition.json`，严格整数版本 `1`；定义库所有者校验索引 | `definitions.agents` 校验功能/后端、包内资源与精确版本；离线备份按索引→对象→资源链路核验，不增设新数据库表，也不授予运行时准入 |
 | 静态工作流定义包与预览 | `data/schemas/workflow-definition.json`，严格整数版本 `1`；预览与授权均为严格整数 `1` | 支持在 `reviewer` 节点上可选声明 `required`/`advisory` `review_requirement`、独立操作节点与根 `completion`；`definitions.workflows` 校验精确引用、端口/有界 DAG、完整祖先材料/权限与预算。预览保持 `executable: false`；`definitions.bundles` 逐包发布且不附带执行权限 |
-| 完整静态清单、叶输入与 MCP 作用域 | `composition-manifest.json` / `composition-input.json` / `task-mcp-scope.json` | 固定完整包目录树与已接受预览，包含精确材料与来源；`definitions.workflows` 拥有冻结与核验，`agents.run_admission` 拥有调用准入，`agents.mcp_view` 仅投递本次调用的固定资源；导出包不会改变静态 `execution_authorized: false` |
+| 完整静态清单、叶输入与 MCP 作用域 | `composition-manifest.json` / `composition-input.json` / `task-mcp-scope.json` | 固定完整包目录树与已接受预览，包含精确材料与来源；`definitions.workflows` 拥有冻结与核验，`agents.attempts.run_admission` 拥有调用准入，`agents.mcp.view` 仅投递本次调用的固定资源；导出包不会改变静态 `execution_authorized: false` |
 | 离线任务交接包 | `task-handoff` ZIP、清单与去重 blob；`evidence.handoff` 校验完整原始契约 | 组合交接包包含完整 `contract.original_input` 及其规范 SHA。清单容量遵循经校验的原始契约：组合正式准入允许 4 MiB，直接原生交接包允许 1 MiB；blob、总载荷、成员数与包体上限各自独立。核验仅证明内部字节与声明关系一致，不证明来源认证或执行成功，也不能替代执行/控制/Git 备份 |
 | 评测输入 | `data/schemas/evaluation-manifest.json`，严格整数版本 `1` | `improvement.evaluation.register` 拥有严格整数版本 `1`、安全/唯一用例 ID、三划分、可信文件解析与指纹；禁止顶层与用例中出现多余字段 |
 | 评测器响应 | `data/schemas/evaluation-result.json` 校验计分与无分两种信封 | 计分结果提供有限数值的 `score` 与 `cost`、布尔值 `passed` 与字符串 `feedback`。不可评测结果提供 `outcome: "unevaluable"`、`cost`（有限非负数或 `null`）与字符串 `feedback`。若套件固定了 `execution_identity`，两种响应均会识别该字段，接受分数前先核验并在冻结单位下汇总成本。[评测器协议](../../improvement/skills-and-evaluation.md#skill-候选评价与采用) |

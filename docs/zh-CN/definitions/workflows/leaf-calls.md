@@ -121,7 +121,7 @@ MCP 配置仅为本次调用生成。Codex 仅选用该服务冻结的只读工�
 
 ### 查询已声明的外部制品
 
-调用 `ergora.agents.mcp_scope.freeze` 时，可通过 `external_artifacts` 将虚拟 URI 映射到 `handle`、`grant_root` 和 `block_table_dir`。已登记本地制品的两个目录均使用绝对路径。冻结范围可独立容纳 32 个外部条目及 256 KiB 的描述信息。存在外部条目时，服务会公布额外的 `query` 工具。工具调用使用返回的 URI。`list` 提供内容身份、媒体类型和索引可用状态。`read` 对每次读取的分页进行校验，每页最多 64 KiB。登记外部制品时，分块大小最多为 16 MiB。
+调用 `ergora.agents.mcp.scope.freeze` 时，可通过 `external_artifacts` 将虚拟 URI 映射到 `handle`、`grant_root` 和 `block_table_dir`。已登记本地制品的两个目录均使用绝对路径。冻结范围可独立容纳 32 个外部条目及 256 KiB 的描述信息。存在外部条目时，服务会公布额外的 `query` 工具。工具调用使用返回的 URI。`list` 提供内容身份、媒体类型和索引可用状态。`read` 对每次读取的分页进行校验，每页最多 64 KiB。登记外部制品时，分块大小最多为 16 MiB。
 
 连接此显式挂载范围的 SDK 客户端可以向 `query` 提交以下参数对象。直接运行已准备叶节点的命令行授予 `list` 和 `read`。自动驾驶还可为准入的任务 MCP 叶节点挂载溢出上下文以使用 `query`，或挂载冻结的仓库视图以使用 `grep` 和 `outline`。
 

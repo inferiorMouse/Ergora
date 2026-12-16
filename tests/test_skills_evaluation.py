@@ -17,7 +17,8 @@ import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
 import ergora.improvement.skill_adoption as skills
-from ergora.agents import run_admission, run_inspection
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_admission
 from ergora.storage.state import State
 
 
@@ -1222,9 +1223,9 @@ def _install_observer_workflow(state, tmp_path, variant):
 def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     import hashlib
 
-    from ergora.agents import backends as agent_backends
-    from ergora.agents import invocation
-    from ergora.autopilot import engine
+    from ergora.agents.attempts import invocation
+    from ergora.agents.backend_adapters import registry as agent_backends
+    from ergora.autopilot.coordination import engine
     from ergora.definitions import workflows
     from ergora.interfaces import cli
 
@@ -1494,7 +1495,7 @@ def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monke
     ledger, = state.root.rglob("observer-results.jsonl")
     assert [json.loads(line) for line in ledger.read_bytes().splitlines()] == [decided]
     if change == "delete" and verdict == "promote":
-        from ergora.autopilot import engine, observer_input
+        from ergora.autopilot.coordination import engine, observer_input
         from ergora.improvement import rsi_policy
 
         next_run = engine.start_run(state, raw_config={"project": "demo", "workflow": decided["workflow"],
@@ -1528,7 +1529,7 @@ def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monke
 def test_observe_single_leaf_spends_no_requests(observer_run):
     from unittest.mock import Mock
 
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import rsi_policy
 
     state, run, digest, suite, _ = observer_run
@@ -1542,7 +1543,8 @@ def test_observe_single_leaf_spends_no_requests(observer_run):
 
 @pytest.mark.parametrize("damage", ["terminal", "truncated", "excerpt", "receipt", "cost", "timing"])
 def test_incomplete_original_telemetry_never_dispatches(observer_run, damage, monkeypatch):
-    from ergora.autopilot import _store, observer_input
+    from ergora.autopilot.coordination import observer_input
+    from ergora.autopilot.state import _store
     from ergora.improvement import rsi_policy
 
     state, run, digest, suite, _ = observer_run
@@ -1582,7 +1584,7 @@ def test_lost_observer_reply_cannot_be_dispatched_again(observer_run):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import rsi_policy
 
     state, run, digest, suite, _ = observer_run
@@ -1614,7 +1616,7 @@ def test_lost_observer_reply_cannot_be_dispatched_again(observer_run):
 
 @pytest.mark.parametrize("observer_run", ["job"], indirect=True)
 def test_observer_reopens_original_job_without_provider_access(observer_run):
-    from ergora.autopilot import observer_input
+    from ergora.autopilot.coordination import observer_input
 
     state, run, digest, _, _ = observer_run
     telemetry = observer_input.read(state, "demo", run["run_id"], digest)
@@ -1631,7 +1633,8 @@ def test_observer_reopens_original_job_without_provider_access(observer_run):
     ("job", "missing"), ("job", "foreign"), ("job", "command"),
 ], indirect=["observer_run"])
 def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change, monkeypatch, capsys):
-    from ergora.agents import graph_execution, job_tool
+    from ergora.agents.tools import job_tool
+    from ergora.agents.workflows import graph_execution
 
     state, run, digest, suite, cli = observer_run
     spec = json.loads(suite.read_bytes())
@@ -1703,7 +1706,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
         assert sorted(calls) == sorted(agents * 6)
         ledger, = state.root.rglob("observer-results.jsonl")
         if change == "selected":
-            from ergora.autopilot import observer_input
+            from ergora.autopilot.coordination import observer_input
             from ergora.definitions import workflows
 
             selected = workflows.inspect_manifest(ledger.parent / decided["replay_selection"]["path"])
@@ -1991,13 +1994,14 @@ def test_replay_and_preview_use_public_agent_interfaces():
     import ast
     import inspect
 
-    from ergora.interfaces import cli, composition_preview
+    from ergora.interfaces import cli
+    from ergora.interfaces.presentation import composition_preview
 
     for module in (cli, composition_preview):
         tree = ast.parse(inspect.getsource(module))
         assert not any(isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                        and node.value.id == "graphs" and node.attr.startswith("_") for node in ast.walk(tree))
-        assert not any(isinstance(node, ast.ImportFrom) and node.module == "ergora.agents.graphs"
+        assert not any(isinstance(node, ast.ImportFrom) and node.module == "ergora.agents.workflows.graphs"
                        and any(name.name.startswith("_") for name in node.names) for node in ast.walk(tree))
 
 
@@ -2006,7 +2010,7 @@ def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
 
     from fixtures.workflow_support import definition, grant, imported, leaf
 
-    from ergora.agents import replay
+    from ergora.agents.workflows import replay
     from ergora.definitions import workflows
     from ergora.graph import kernel
     from ergora.improvement.rsi_policy import ObserverBudget
@@ -2045,7 +2049,7 @@ def test_compaction_rejection_requires_complete_workspace_delivery(tmp_path, mon
     from fixtures.review_support import make_packet_source
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
 
     repo, _, _ = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
@@ -2144,7 +2148,7 @@ def test_import_hint_matches_activation(skill_project, activation, capsys):
 
 
 def test_unmigrated_skill_head_defaults_to_index_on_admission(skill_project):
-    from ergora.autopilot import engine
+    from ergora.autopilot.coordination import engine
 
     state, _, _, baseline, _ = skill_project
     legacy = dict(baseline)

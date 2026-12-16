@@ -11,9 +11,10 @@ import signal
 import sys
 from pathlib import Path
 
-from ergora.runtime import budget_clock, process_identity
-from ergora.runtime import gpu_guard as guard
-from ergora.runtime import gpu_pool as pool
+from ergora.runtime import budget_clock
+from ergora.runtime.gpu import gpu_guard as guard
+from ergora.runtime.gpu import gpu_pool as pool
+from ergora.runtime.process import process_identity
 
 _SETUP_FIELDS = {'schema_version', 'pool_config', 'origin', 'command', 'device_uuids',
                  'source_refs', 'config_ref', 'guard_source_refs', 'intent_ref'}

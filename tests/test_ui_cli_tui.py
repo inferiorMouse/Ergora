@@ -13,10 +13,16 @@ from pathlib import Path
 import pytest
 from fixtures.agents_support import create_agent_project
 
-from ergora.agents import run_inspection, run_records, session_records
-from ergora.autopilot import engine, handoff, profiles, supervisor
+from ergora.agents import run_inspection
+from ergora.agents.attempts import run_records
+from ergora.agents.sessions import session_records
+from ergora.autopilot import handoff, supervisor
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.policy import profiles
 from ergora.evidence import agent_sources
-from ergora.interfaces import _tui_input, _tui_progress, brand, cli, keybindings, tui, ui_cli
+from ergora.interfaces import cli
+from ergora.interfaces.presentation import brand, keybindings
+from ergora.interfaces.tui import _tui_input, _tui_progress, tui, ui_cli
 from ergora.storage.state import State
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -555,7 +561,7 @@ def test_web_ui_metadata_brand_assets_and_auth_boundaries(tmp_path: Path):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     token = secrets.token_hex(16)
     client = TestClient(create_app(tmp_path, auth_token=token), base_url="http://127.0.0.1")

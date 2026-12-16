@@ -9,7 +9,7 @@ import ergora.issues.backends as issue_backends
 import ergora.issues.snapshots as issue_snapshots
 from ergora.configuration import validation as contracts
 from ergora.issues import identity as issue_sources
-from ergora.issues.candidates import ExportCandidate, exported_source_candidate
+from ergora.issues.snapshots import ExportCandidate, exported_source_candidate
 from ergora.storage.assets import canonical_sha256 as identity
 from ergora.storage.state import State, now
 

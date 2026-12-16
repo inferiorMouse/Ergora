@@ -706,7 +706,7 @@ def test_cli_and_api_register_equivalent_projects_and_reject_coerced_revisions(r
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, definition = registration
     path = tmp_path / "definition.json"
@@ -986,7 +986,7 @@ def test_cli_api_import_preview_agree_and_only_explicit_approved_apply_writes(le
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from ergora.interfaces.web import create_app
+    from ergora.interfaces.http.web import create_app
 
     state, specification, _ = legacy_registration
     path = tmp_path / "import.json"

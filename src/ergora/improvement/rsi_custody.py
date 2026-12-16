@@ -18,7 +18,7 @@ from ergora import __version__
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import incident_clusters, rsi_artifacts
 from ergora.improvement.rsi_policy import ObserverBudget
-from ergora.runtime import process_identity
+from ergora.runtime.process import process_identity
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import check_document_tree, fixed_directory, is_link

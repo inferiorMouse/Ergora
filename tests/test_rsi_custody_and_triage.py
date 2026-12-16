@@ -11,7 +11,7 @@ from threading import Event
 import pytest
 from fixtures import workflow_support
 
-from ergora.autopilot import engine, observer_input
+from ergora.autopilot.coordination import engine, observer_input
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
@@ -19,7 +19,8 @@ from ergora.improvement import incident_clusters, rsi_feedback
 from ergora.improvement import rsi_custody as rsi
 from ergora.interfaces import cli
 from ergora.operations import experience
-from ergora.runtime import landlock, processes
+from ergora.runtime import landlock
+from ergora.runtime.process import processes
 from ergora.storage.blobs import get_blob, put_blob, verify_blob
 from ergora.storage.state import SCHEMA_VERSION, State, now
 
@@ -149,7 +150,9 @@ def _fit_leaf_task(run, composition, leaf, context):
 """)
     replay.verifier.write_text(f"""import hashlib, runpy, sys
 sys.path.insert(0, {str(_ROOT / 'src')!r})
-from ergora.autopilot import _projections, _routing, _task_context
+from ergora.autopilot.attempts import _routing
+from ergora.autopilot.prompts import _task_context
+from ergora.autopilot.state import _projections
 from ergora.definitions.workflows import PromptCapacityError
 
 def capacity(run, composition, path, sizing, **kwargs):
@@ -181,7 +184,7 @@ valid = (task.content.startswith(b"review") and len(task.content) <= 150
          and hashlib.sha256(diagnostic).hexdigest() == task.retry_diagnostic_sha256)
 sys.exit(0 if valid else 2)
 """)
-    return replace(replay, after=_ROOT / "src/ergora/autopilot/_tasks.py")
+    return replace(replay, after=_ROOT / "src/ergora/autopilot/prompts/_tasks.py")
 
 
 @requires_landlock

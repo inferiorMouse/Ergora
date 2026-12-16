@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ergora.execution.sandbox import Sandbox
 from ergora.runtime import landlock
-from ergora.runtime.isolation import probe_blackbox_isolation, supports_blackbox_landlock
+from ergora.runtime.jobs.isolation import probe_blackbox_isolation, supports_blackbox_landlock
 
 
 def _cgroup_delegation() -> dict[str, bool]:

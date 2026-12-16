@@ -17,7 +17,7 @@ from ergora.configuration import validation as contracts
 from ergora.definitions import workflows
 from ergora.evidence import git_commands
 from ergora.identity import canonical_json_bytes, canonical_sha256
-from ergora.runtime import process_identity
+from ergora.runtime.process import process_identity
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_SECONDS
 from ergora.storage.assets import (
     fixed_file,
@@ -75,7 +75,7 @@ def read_scope(path: Path, expected: str) -> dict:
 def launch_scope(configuration: dict | None) -> tuple[Path, str, Path]:
     """Validate the exact owner launcher before any client starts its stdio transport."""
     match configuration:
-        case {"command": command, "args": ["-I", "-B", "-m", "ergora.agents.mcp", str(path), str(digest), str(receipt)]} if (
+        case {"command": command, "args": ["-I", "-B", "-m", "ergora.agents.mcp.server", str(path), str(digest), str(receipt)]} if (
             command == sys.executable and len(configuration) == 2 and isinstance(configuration["args"], list)
         ):
             scope, audit = Path(path), Path(receipt)

@@ -8,13 +8,13 @@ This page is for Agents and maintainers changing the Ergora repository. First re
 
 |What changes|Owners and actual consumers to read first|Section|
 |---|---|---|
-|Which model/CLI a role invokes|`configuration.catalog`, `configuration.bindings`, `agents.backends`; consumers `agents.run_admission` / `agents.runs` / `agents.invocation`|[Agents and external sources](#agents-and-external-sources)|
-|Issue platforms and original PR/MR associations|`issues.backends`, `issues.identity`; consumers `issues.application`, `issues.writebacks`, `development.review.sources`|[Agents and external sources](#agents-and-external-sources)|
-|Roles, specialties, nested templates, Skills/MCP/context|`definitions.agents`, `definitions.workflows`, `definitions.bundles`, `agents.mcp_scope` / `agents.mcp_view` / `agents.mcp_audit`|[Definitions and complete resources](#definitions-and-complete-resources)|
+|Which model/CLI a role invokes|`configuration.catalog`, `configuration.bindings`, `agents.backend_adapters.registry`; consumers `agents.attempts.run_admission` / `agents.runs` / `agents.attempts.invocation`|[Agents and external sources](#agents-and-external-sources)|
+|Issue platforms and original PR/MR associations|`issues.backends`, `issues.identity`; consumers `issues.application`, `issues.writebacks`, `review.sources`|[Agents and external sources](#agents-and-external-sources)|
+|Roles, specialties, nested templates, Skills/MCP/context|`definitions.agents`, `definitions.workflows`, `definitions.bundles`, `agents.mcp.scope` / `agents.mcp.view` / `agents.mcp.audit`|[Definitions and complete resources](#definitions-and-complete-resources)|
 |Project configuration, persistent formats or migrations|`configuration.projects`, `configuration.registrations`, `configuration.validation`, `storage.state`; corresponding domain consumers|[Configuration and persistent formats](#configuration-and-persistent-formats)|
-|Graph execution, cancellation and recovery|`graph.kernel`, `agents.workflow_tools`, `execution` and `runtime.jobs`|[Execution and evidence](#execution-and-evidence)|
+|Graph execution, cancellation and recovery|`graph.kernel`, `agents.tools.workflow_tools`, `execution` and `runtime.jobs`|[Execution and evidence](#execution-and-evidence)|
 |Memory, Skills, evaluation, search or retrospectives|`improvement` domain owners, `definitions.skills` and `definitions.workflows`|[Improvement and optional tools](#improvement-and-optional-tools)|
-|CLI, HTTP or page interaction|`interfaces.cli`, `interfaces.web`, `data/console`, calling the same domain use cases|[Interaction entry points](#interaction-entry-points)|
+|CLI, HTTP or page interaction|`interfaces.cli`, `interfaces.http.web`, `data/console`, calling the same domain use cases|[Interaction entry points](#interaction-entry-points)|
 |Installation, upgrades, platform scripts or validation|`scripts`, `tests` and explicit CI groups|[Scripts and checks](#scripts-and-checks)|
 
 Before adding/changing/removing anything, find an actual “configuration → construction → invocation → result → recovery” path; record observable behavior, callers, and existing alternative interfaces. Keep implementation-specific configuration, initialization, and behavior with their owner. Implement an existing shared contract directly when sufficient; design family-specific construction/execution interfaces only when real interchangeable implementations exist without a contract. Ordinary data branches, mathematical branches, and one actual extension function do not thereby require an ABC. New files should hide concrete invocation obligations rather than merely wrap one call in forwarding.
@@ -23,13 +23,13 @@ For behavior-preserving reorganization, retain configuration, persistent formats
 
 ## Agents and external sources
 
-The shared Agent backend interface is [AgentBackend](../../src/ergora/agents/backend_adapters/base.py). The backend registry in `agents/backends.py` owns selection. `agents.invocation` calls this interface and reads process results. Agent result schemas and their validation belong to [definitions.agents](../../src/ergora/definitions/agents.py). To extend an actual backend:
+The shared Agent backend interface is [AgentBackend](../../src/ergora/agents/backend_adapters/base.py). The backend registry in `agents/backend_adapters/registry.py` owns selection. `agents.attempts.invocation` calls this interface and reads process results. Agent result schemas and their validation belong to [definitions.agents](../../src/ergora/definitions/agents.py). To extend an actual backend:
 
 1. Implement native commands, stdin, result extraction, diagnostics, and actually supported modes. If archiving or continuation is supported, add original session identity and resource recovery under the interface. When [CommandBackend](../../src/ergora/agents/backend_adapters/command.py)'s `stage-json` already satisfies the requirement, use the existing configurable command entry first.
 2. Register in the family factory and, where needed, declare configuration/role capabilities and platform support in the [component catalog](../../src/ergora/data/components.json); optional SDKs still belong in extras or separate tool environments. `agents`, task scheduling, CLI, and pages continue to call the shared interface, without adding another dispatch path by new backend name.
 3. Validate changed modes at the actual construction/protocol seams of existing [Agent tests](../../tests/test_agents.py), covering real failures rather than only literal argv assertions. Record `available`, credential presence, mode admission, actual invocation, and business acceptance separately; unsupported modes fail explicitly. Different-backend review is a preference, and fallbacks retain actual reasons.
 
-Issue sources use [IssueBackend](../../src/ergora/issues/backends.py) and its family factory; [source identity](../../src/ergora/issues/identity.py) owns normalization of API bases, repository namespaces, and number/iid. Original IDs, repository-local numbers, and complete text cannot be interchanged or truncated. Validate pagination, drift, native responses, and reachable errors through the [issue seams](../../tests/test_project_issues.py); explicit same-repository PR/MR collection uses the [review-source owner](../../src/ergora/development/review/sources.py) and [material guide](../review/materials.md). It reads native repository/request observations and complete local Git objects. Forks, remote source search, automatic comments and merged GitHub PR collection remain unsupported; existing candidate associations cannot replace source collection.
+Issue sources use [IssueBackend](../../src/ergora/issues/backends.py) and its family factory; [source identity](../../src/ergora/issues/identity.py) owns normalization of API bases, repository namespaces, and number/iid. Original IDs, repository-local numbers, and complete text cannot be interchanged or truncated. Validate pagination, drift, native responses, and reachable errors through the [issue seams](../../tests/test_project_issues.py); explicit same-repository PR/MR collection uses the [review-source owner](../../src/ergora/review/sources.py) and [material guide](../review/materials.md). It reads native repository/request observations and complete local Git objects. Forks, remote source search, automatic comments and merged GitHub PR collection remain unsupported; existing candidate associations cannot replace source collection.
 
 Handle read-only collection separately from external writes. New comment/label actions belong to [issue_writebacks](../../src/ergora/issues/writebacks.py)'s domain action contract, preserving original intent/attempt/receipt and unknown reconciliation; platform protocols remain in IssueBackend. Without explicit write requirements and existing authorization, implement local reports only, without posting comments, approving, or merging by default.
 
@@ -53,7 +53,7 @@ SQLite is accessed only through [State](../../src/ergora/storage/state.py) and d
 
 ## Execution and evidence
 
-Follow `graph.kernel` for ready-node scheduling, `agents.workflow_tools` for tool admission and `runtime.jobs` for provider handles. Registered checks use `execution.fixed_check_jobs` and `execution.process_monitor`.
+Follow `graph.kernel` for ready-node scheduling, `agents.tools.workflow_tools` for tool admission and `runtime.jobs` for provider handles. Registered checks use `execution.fixed_check_jobs` and `execution.process_monitor`.
 
 Persist the attempt and original operation ID before sending a Job. After a lost reply, reconcile the original handle and artifacts. Preserve the deadline and confirm descendant cleanup across cancellation and recovery. For a performance claim, check the exact candidate and baseline, workload, paired measurements and quality result. [Bounded rounds](../training/controllers.md)
 
@@ -69,7 +69,7 @@ Research sources, mirrored memory, and native kernel tools have actual selection
 
 ## Interaction entry points
 
-[CLI](../../src/ergora/interfaces/cli.py) and [HTTP](../../src/ergora/interfaces/web.py) only parse transport inputs and call the same use cases. Domain identity/permissions/scoring/publishing/recovery remain with owners, and pages do not copy those state machines. `data/console` follows existing view interfaces; reuse metadata for fields already driven by schemas/component catalogs rather than hardcoding another option table.
+[CLI](../../src/ergora/interfaces/cli.py) and [HTTP](../../src/ergora/interfaces/http/web.py) only parse transport inputs and call the same use cases. Domain identity/permissions/scoring/publishing/recovery remain with owners, and pages do not copy those state machines. `data/console` follows existing view interfaces; reuse metadata for fields already driven by schemas/component catalogs rather than hardcoding another option table.
 
 Asynchronous page reads preserve project, control directory, view lifecycle, and selection generation; late responses cannot overwrite newer selections. Mutation requests are submitted explicitly, with no automatic retries for failure/unknown; same-origin and request-header contracts remain intact. Index reads, complete-body reads, downloads, and actual runs each show their true coverage. UI protocol changes use original HTTP/DOM seams; use browsers for actual layout/interaction issues, without adding model tests for wording changes.
 

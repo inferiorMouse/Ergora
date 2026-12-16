@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import compaction_signals, hotspots, hygiene, packets
+from ergora.review import compaction_signals, hotspots, hygiene, packets
 
 
 def _make_blob(text: str) -> tuple[str, dict[str, Any]]:
@@ -317,9 +317,9 @@ def test_real_review_packet_integration_preserves_packet_and_sha256(tmp_path: Pa
     assert hit["branch_count"] == 3
     assert hit["max_nesting"] == 2
 
-    from ergora.agents import workflow_tools
+    from ergora.agents.tools import workflow_tools
     from ergora.configuration import projects
-    from ergora.development.review import hotspot_tool
+    from ergora.review import hotspot_tool
     from ergora.storage.state import State
 
     state = State(tmp_path / "state")
@@ -886,7 +886,7 @@ def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(modul
             if node.module == "ergora.storage.git":
                 classifiers = ["classify_change_path", "is_non_python_test"] if module is hygiene else ["classify_change_path"]
                 assert [alias.name for alias in node.names] == classifiers
-            elif module in (hotspots, compaction_signals) and node.module == "ergora.development.review":
+            elif module in (hotspots, compaction_signals) and node.module == "ergora.review":
                 assert [alias.name for alias in node.names] == ["hygiene"]
             elif node.module:
                 imported_roots.add(node.module.split(".")[0])
@@ -1114,7 +1114,8 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
 
 
 def test_reviewer_tail_only_projects_hygiene_for_the_visible_clean_candidate():
-    from ergora.autopilot import _projections, _task_context
+    from ergora.autopilot.prompts import _task_context
+    from ergora.autopilot.state import _projections
 
     head = "a" * 40
     hints = {"authority_effect": "none", "new_defs": 2}
@@ -1142,8 +1143,11 @@ def test_reviewer_tail_only_projects_hygiene_for_the_visible_clean_candidate():
 
 def test_automatic_hints_reach_reviewers_and_round_only_without_changing_material(tmp_path):
     from ergora.agents import review_requests
-    from ergora.autopilot import _projections, _snapshots, slice_metrics
-    from ergora.autopilot.workspace import capture, identity
+    from ergora.autopilot.inputs import _snapshots
+    from ergora.autopilot.policy import slice_metrics
+    from ergora.autopilot.state import _projections
+    from ergora.autopilot.workspace.git import identity
+    from ergora.autopilot.workspace.receipts import capture
 
     repo = tmp_path / "repo"
     base = init_git_repo(repo, {"test_api.py": "def test_old(): pass\n"})
