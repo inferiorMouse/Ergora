@@ -18,6 +18,7 @@ from ergora.autopilot import (
     _events,
     _external_wait,
     _grants,
+    _incident_projection,
     _outcomes,
     _owner_receipts,
     _progression,
@@ -35,9 +36,10 @@ from ergora.definitions import workflows
 from ergora.evidence import agent_sources, mcp_cleanup
 from ergora.graph import kernel
 from ergora.improvement import lessons, memory
+from ergora.storage import assets
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
-from ergora.storage.state import State
+from ergora.storage.state import State, inspection_reads
 
 _MAX_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -225,6 +227,10 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     local = State(state.root, read_only=True)
     directory, run = _store.load_run_state(local, run_id)
     return _completed(local, directory, run, project, snapshot)
+
+
+def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
+    return _incident_projection.read(state, run_id, project, _completed, _failed_lesson)
 
 
 def _completed(state, directory, run, project, snapshot, *, verified_excerpts=False):
@@ -835,6 +841,8 @@ def _failed_lesson(state, directory, run):
     return tokens, signals
 
 
+@inspection_reads()
+@assets.without_publication_recovery()
 def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> dict:
     """Read a stable terminal snapshot. Unverified returns contain no source text or diagnostics."""
     local = State(state.root, read_only=True)
@@ -857,11 +865,10 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         if run["status"] == "completed":
             completed = _completed(local, directory, run, project, snapshot, verified_excerpts=True)
             tokens = completed.get("agent_tokens", completed["tokens"])
-            signals = _benchmark_signals(directory, run)
+            signals = _benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
         else:
             tokens, signals = _failed_lesson(local, directory, run)
-            backend = signals[0]["backend"]
-            facts = scope["applicability"]
+            backend, facts = signals[0]["backend"], scope["applicability"]
             if facts.get("backend", backend) != backend:
                 raise ValueError("Diagnostic differs from the frozen backend")
             scope = {**scope, "applicability": {**facts, "backend": backend}}
@@ -869,11 +876,8 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         if _store.load_run_state(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
             return {**result, "reason": "snapshot-drift"}
         zero_token_failure = lessons.allows_zero_token_failure(run["status"], signals)
-        valid_tokens = (
-            (tokens is None or (type(tokens) is int and tokens >= 0))
-            if zero_token_failure
-            else (type(tokens) is int and tokens > 0)
-        )
+        valid_tokens = ((tokens is None or (type(tokens) is int and tokens >= 0)) if zero_token_failure
+                        else (type(tokens) is int and tokens > 0))
         if not valid_tokens or seconds <= 0:
             return {**result, "reason": "insufficient-evidence"}
         result.update(verified=True, repo_scope=scope, metered_tokens=tokens, wall_seconds=seconds, signals=signals,

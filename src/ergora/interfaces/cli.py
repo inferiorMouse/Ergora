@@ -29,6 +29,7 @@ import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
 import ergora.interfaces.autopilot_cli as autopilot_cli
 import ergora.interfaces.cluster_cli as cluster_cli
+import ergora.interfaces.exp_cli as exp_cli
 import ergora.interfaces.review_cli as review_cli
 import ergora.interfaces.ui_cli as ui_cli
 import ergora.issues.application as issues
@@ -872,13 +873,12 @@ def parser() -> argparse.ArgumentParser:
         _register_handoff_parser, _register_evaluation_parser, _register_retrospective_parser,
     ))
     _register_tools_parser(commands)
-    _command_group(commands, "ui", "Open the console and manage its appearance", (
-        _register_web_parser, ui_cli.register_ui_parsers,
-    ))
+    _command_group(commands, "ui", "Open the console and manage its appearance", (_register_web_parser, ui_cli.register_ui_parsers))
     _command_group(commands, "ops", "Manage services, state, and resources", (
         _register_state_parser, _register_services_parser, _register_gpu_pool_parser,
         cluster_cli.register_cluster_parser, _register_aggregate_evidence,
     ))
+    exp_cli.register_exp_parser(commands)
     ui_cli.register_doctor_parser(commands)
     return result
 
@@ -1632,6 +1632,7 @@ _COMMAND_HANDLERS = {
     "aggregate-evidence": _handle_aggregate_evidence,
     "autopilot": autopilot_cli.handle_autopilot,
     "cluster": cluster_cli.handle_cluster,
+    "exp": exp_cli.handle_exp,
     "remote-github": cluster_cli.handle_remote_github,
     "gpu-pool": _handle_gpu_pool,
     "review": _handle_review,

@@ -14,6 +14,7 @@ from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.definitions.workflows import presets_by_id
 from ergora.development.review import findings as review_findings
 from ergora.development.review import ledger
+from ergora.interfaces.exp_cli import maybe_emit_advisory
 from ergora.storage.assets import parse_json, read_raw, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
@@ -691,7 +692,10 @@ def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
 
 def _emit_run(args: Any, run: dict[str, Any], code: int = 0) -> int:
     if getattr(args, "output_format", "json") == "human":
-        print(format_run_human(run, state=State(getattr(args, "home", None), read_only=True)))
+        state = State(getattr(args, "home", None), read_only=True)
+        print(format_run_human(run, state=state))
+        if getattr(args, "operation", None) in {"start", "advance", "decide", "status"}:
+            maybe_emit_advisory(state, run)
         return code
     return _emit_json(_compact_run(run) if getattr(args, "compact", False) else run, code)
 
@@ -1095,12 +1099,10 @@ def _handle_handoff(args: Any) -> int:
 
     state = State(getattr(args, "home", None), read_only=op in ("inspect", "list"), existing_only=True)
     if op == "export":
-        return _emit_handoff(
-            args,
-            handoff.export_execution_handoff(
-                state, args.run_id, kind=args.kind, output_dir=args.output_dir, notes=args.notes
-            )
-        )
+        result = handoff.export_execution_handoff(state, args.run_id, kind=args.kind, output_dir=args.output_dir, notes=args.notes)
+        if getattr(args, "output_format", "json") == "human":
+            maybe_emit_advisory(state, {"run_id": args.run_id})
+        return _emit_handoff(args, result)
     if op == "list":
         return _emit_handoff(args, {"schema_version": 1, "handoffs": handoff.list_handoffs(state, args.run_id)})
     if op == "inspect":
@@ -1212,12 +1214,9 @@ def _handle_status(state: State, args: Any) -> int:
         events_doc = engine.read_run_events(state, args.run_id, after_seq=0, limit=int(args.events_limit))
         if human:
             print(format_run_human(run, state=state, events=events_doc["events"], latest_event_seq=events_doc["latest_seq"]))
+            maybe_emit_advisory(state, run)
             return 0
-        run = {
-            **run,
-            "events": events_doc["events"],
-            "latest_event_seq": events_doc["latest_seq"],
-        }
+        run = {**run, "events": events_doc["events"], "latest_event_seq": events_doc["latest_seq"]}
     return _emit_run(args, run)
 
 

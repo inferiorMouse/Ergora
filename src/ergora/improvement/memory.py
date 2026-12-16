@@ -203,15 +203,45 @@ def valid_lesson_scope(scope) -> bool:
             and type(scope.get("verified_across_commits", False)) is bool)
 
 
+def _environment(scope, facts):
+    family = scope.get("workflow_family", facts["workflow"].partition("@")[0])
+    platform = facts.get("platform")
+    dimensions = scope.get("causal_dimensions", {k: v for k, v in facts.items() if k not in {"workflow", "platform"}})
+    if (not _line(family, 128) or not _line(platform, 128) or not isinstance(dimensions, dict)
+            or not 1 <= len(dimensions) <= 16
+            or not all(_line(k, 64) and _line(v, 128) for k, v in dimensions.items())
+            or any(dimensions.get(k) != v for k, v in facts.items() if k not in {"workflow", "platform"})):
+        return None
+    return {"workflow_family": family, "platform": platform, "causal_dimensions": dimensions}
+
+
+def _witnessed(scope, target, facts):
+    witness = scope.get("applicability_witness")
+    environment = _environment(scope, scope["applicability"])
+    if not environment or environment != _environment(target, facts) or not isinstance(witness, dict):
+        return False
+    # Trust the independently supplied target attestation, never a card's self-declared verification flag.
+    trusted = target.get("applicability_witness")
+    digest = witness.get("witness_digest")
+    return (isinstance(trusted, dict) and trusted == witness and set(witness) == {*environment, "kind", "witness_digest"}
+            and _line(witness.get("kind"), 128) and isinstance(digest, str)
+            and re.fullmatch("[0-9a-f]{64}", digest) is not None and environment.items() <= witness.items())
+
+
 def lesson_applies(scope: dict, target: dict, *, backends: frozenset[str] = frozenset()) -> bool:
-    """The source proves one commit. All its causal facts must also match."""
+    """Only a matching, independently supplied environment attestation can cross revisions."""
     if not valid_lesson_scope(scope) or not valid_lesson_scope(target):
         return False
     facts = target["applicability"]
     backend = scope["applicability"].get("backend")
     if "backend" not in facts and backend in backends:
         facts = {**facts, "backend": backend}
-    return (all(scope[k] == target[k] for k in ("project", "repo_identity", "commit"))
+    if scope["project"] != target["project"] or scope["repo_identity"] != target["repo_identity"]:
+        return False
+    binding = scope.get("applicability_class", "revision_bound")
+    if binding == "environment_bound":
+        return _witnessed(scope, target, facts)
+    return (binding == "revision_bound" and scope["commit"] == target["commit"]
             and scope["applicability"].items() <= facts.items())
 
 
@@ -231,7 +261,8 @@ def _validate_card(card: dict, source: dict) -> None:
             <= {"category", "run_id", "repo_scope", "evidence_sha256", "statement", "terminal_at", "error_signature"}
             or card["category"] not in LESSON_CATEGORIES or not _line(card["statement"], 4096)
             or not _line(card["run_id"], 128) or not valid_lesson_scope(card["repo_scope"])
-            or card["repo_scope"].keys() - {"project", "repo_identity", "commit", "applicability", "verified_across_commits"}
+            or card["repo_scope"].keys() - {"project", "repo_identity", "commit", "applicability", "verified_across_commits",
+                                          "applicability_class", "applicability_witness", "workflow_family", "causal_dimensions"}
             or not _line(source["uri"], 2048) or not re.fullmatch("[0-9a-f]{64}", source["revision"])
             or source["revision"] != card["evidence_sha256"] or parse_expiry(card["terminal_at"]) is None
             or ("error_signature" in card and not _line(card["error_signature"], 512))):

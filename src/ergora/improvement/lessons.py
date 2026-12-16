@@ -101,14 +101,64 @@ def _win(signal: dict) -> str | None:
             f"(95% paired interval {low:.3%} to {high:.3%}, parity {signal['parity']}).")
 
 
+def _constraints(payload):
+    rows = payload.get("falsified_constraints", [])
+    if not isinstance(rows, list) or len(rows) > 16:
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _contradiction(row):
+    hypothesis = row.get("hypothesis", row.get("assumption"))
+    observation = row.get("observed_contradiction", row.get("observation"))
+    if (_text(hypothesis) and _text(observation) and hypothesis.strip().casefold() != observation.strip().casefold()
+            and not any(row.get(key) for key in ("incomplete", "evidence_incomplete", "confounded"))
+            and row.get("evidence_complete") is not False and row.get("evidence_status") not in ("incomplete", "confounded", "unverified")):
+        return hypothesis, observation
+    return None
+
+
+def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settlement):
+    """Accept structured contradictions only from authenticated, independent leaf results."""
+    receipt, artifact = node["workspace_receipt"], node["workspace_artifact"]
+    uri, digest = artifact["uri"], artifact["sha256"]
+    commit = receipt.get("round_end_head")
+    if (not _digest(review_sha256) or not _digest(digest) or not _text(uri, 2048)
+            or receipt.get("artifact_uri") != uri or receipt.get("artifact_sha256") != digest
+            or not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", commit)
+            or receipt.get("truncated_evidence_files") or receipt.get("diff_truncated")):
+        return []
+    if settlement and (settlement["artifact_sha256"] != digest or settlement["review_sha256"] != review_sha256
+                       or settlement["measured_candidate"] != commit or settlement.get("evidence_incomplete")):
+        return []
+    claims = {_contradiction(row) for row in _constraints(producer)
+              if row.get("evidence_uri", uri) == uri and row.get("evidence_sha256", digest) == digest
+              and row.get("commit", commit) == commit}
+    for row in _constraints(settlement or reviewer):
+        pair = _contradiction(row)
+        if (not pair or row.get("commit", commit) != commit or row.get("applicability_class", "revision_bound") != "revision_bound"
+                or row.get("evidence_uri", uri) != uri or row.get("evidence_sha256", digest if settlement else None) != digest):
+            continue
+        if not settlement and pair not in claims:
+            continue
+        return [{"category": "falsified_constraints", "assumption": pair[0], "observation": pair[1],
+                 "source": {"uri": uri, "revision": digest}, "review_sha256": review_sha256,
+                 "commit": commit, "applicability_class": "revision_bound"}]
+    return []
+
+
 def _claim(signal: dict, status: str) -> str | None:
     if (signal["category"] == "failure_signature" and status == "failed" and _digest(signal["error_sha256"])
             and _text(signal["attempt"], 64) and _text(signal["signature"]) and _text(signal["conditions"])):
         return f"{signal['signature']} occurred under {signal['conditions']}."
     if status == "completed" and signal["category"] == "verified_win":
         return _win(signal)
-    if (status == "completed" and signal["category"] == "falsified_constraints"
-            and _text(signal["assumption"]) and _text(signal["observation"])):
+    if status == "completed" and signal["category"] == "falsified_constraints" and _contradiction(signal):
+        if signal["source"]["uri"].startswith("workspace/"):
+            if (not _digest(signal.get("review_sha256")) or signal.get("applicability_class") != "revision_bound"
+                    or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", signal.get("commit", ""))):
+                return None
+            return f"The probe contradicted the hypothesis “{signal['assumption']}”. Observed {signal['observation']}."
         return f"The trial falsified {signal['assumption']}. Observed {signal['observation']}."
     return None
 
@@ -132,6 +182,8 @@ def _save(state, evidence, selected):
     signal = selected["signal"]
     card = {**{k: evidence[k] for k in ("run_id", "repo_scope", "evidence_sha256", "terminal_at")},
             "category": signal["category"], "statement": selected["statement"]}
+    if "review_sha256" in signal:
+        card["repo_scope"] = {**card["repo_scope"], "commit": signal["commit"], "applicability_class": "revision_bound"}
     if card["category"] == "failure_signature":
         card["error_signature"] = signal["signature"]
     doc = memory.record_lesson_card(state, evidence["project"], card, signal["source"],
@@ -248,15 +300,23 @@ def distill_lessons(state: State, evidence: dict, *, send: Callable[[dict], dict
     return saved
 
 
+def _within_lifetime(card, instant):
+    terminal = memory.parse_expiry(card["terminal_at"])
+    return terminal is not None and timedelta(0) <= instant - terminal < timedelta(days=30)
+
+
 def _local_candidates(state, project, scope, instant, backends) -> Iterator[tuple]:
     for doc in memory.list_active_local(state, project, now=instant):
         card = memory.lesson_from_markdown(doc["text"], doc["source"])
-        if (card and doc.get("expires_at") and memory.lesson_applies(card["repo_scope"], scope, backends=backends)
+        if (card and doc.get("expires_at") and _within_lifetime(card, instant)
+                and memory.lesson_applies(card["repo_scope"], scope, backends=backends)
                 and memory.lesson_id(project, card) == doc["id"]):
             uri = f"memory://{project}/{doc['id']}/{doc['revision']}"
             yield card, uri, doc["revision"], canonical_sha256(doc), doc["source"]["uri"]
     library = Path(scope.get("shared_library", state.root))
     for card, record in shared_cases.applicable_lesson_cards(library, scope, instant, backends=backends):
+        if not _within_lifetime(card, instant):
+            continue
         uri = f"shared-case://{record['id']}/{record['revision']}"
         yield card, uri, record["revision"], record["sha256"], record["sources"][0]["uri"]
 

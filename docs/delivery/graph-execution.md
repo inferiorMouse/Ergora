@@ -4,6 +4,18 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Experiment evidence
+
+Use `ergora exp list` to locate a run, `show` to inspect a snapshot, `read` with a returned reference to page through evidence, and `diff` to compare attempts and settlements. The reader rechecks run and event identities after inspection. Incomplete evidence cannot authorize execution. Closed databases stay free of new WAL sidecars. An existing live WAL requires its shared index.
+
+`ergora exp failures` groups failures from the first event forward. Human summaries suggest inspection for a deterministic host defect or a recurring behavioral or agent-caused failure. `ergora exp inspect` verifies receipts and optionally publishes a sealed packet. `ergora exp dismiss` records a project, cluster and version decision in the existing optimization table. Automated triage and current-source reproduction remain separate work.
+
+Workspace lessons require a structured hypothesis and contradiction under `falsified_constraints`. The required independent reviewer must confirm the producer’s observation and identify the captured artifact by digest, or supply the original verified trial constraint. The captured end commit scopes the lesson. Cross-commit recall requires matching environment facts and an independent target witness matching the stored witness. A correction cannot extend recall beyond 30 days from the recorded terminal time.
+
+Source checks exercised missing sidecars, early failures, dismissal, snapshot drift, evidence integrity and blind recall isolation. A local synthetic replay of 13,800 events across 30 runs took 12 ms for one hint, 274 ms for clustering and 395 ms for inspection. These measurements exclude live receipt verification and provider calls. Git-dependent checks and production measurements remain open.
+
+An empty WAL left by an earlier reader caused an intermittent missed hint. The reader now checks that the database and empty WAL stayed unchanged and uses the live index for populated WALs. The six selected source suites passed 173 cases, including 29 focused checks. The local runner blocked Git before execution, skipping 135 cases. The existing tight-budget retry remains an expected failure. Migration, memory, shared case and policy checks passed 302 cases with 75 skips. All 11 command completion tests passed. Both code maps, public hygiene, Ruff and targeted Pyright passed. Extended Ruff found no new complexity violations. External confidentiality patterns were unavailable.
+
 ## Incident replay and progress
 
 Observer candidates retain the original project Skill bindings. Capture inspection leaves interrupted publication and acceptance journals intact. Only active dispatch recovery may resume an unpublished capture. Forward event readers start at the oldest event and pass the returned snapshot sequence to later pages. The lower and upper cursors are exclusive. The snapshot sequence itself is inclusive.

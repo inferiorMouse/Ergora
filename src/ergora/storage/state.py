@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -435,6 +436,37 @@ def resolve_home(root: Path | None = None) -> Path:
     return Path(location).expanduser().resolve()
 
 
+_INSPECTING = ContextVar("inspecting", default=False)
+
+
+@contextmanager
+def inspection_reads():
+    """Avoid creating SQLite sidecars on closed run databases, including nested readers."""
+    token = _INSPECTING.set(True)
+    try:
+        yield
+    finally:
+        _INSPECTING.reset(token)
+
+
+def _quiet_database(database: Path):
+    info = database.stat()
+    wal = database.with_name(database.name + "-wal")
+    try:
+        wal_info = wal.stat()
+    except FileNotFoundError:
+        wal_info = None
+    # An empty WAL has no committed frames. Check its identity again after the read.
+    if wal_info and wal_info.st_size:
+        if not database.with_name(database.name + "-shm").is_file():
+            raise ValueError("Cannot inspect a WAL without its shared index")
+        return None
+    if database.with_name(database.name + "-journal").exists():
+        raise ValueError("Pending SQLite recovery")
+    wal_stamp = (wal_info.st_ino, wal_info.st_mtime_ns, wal_info.st_ctime_ns) if wal_info else None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, wal_stamp
+
+
 class State:
     def __init__(self, root: Path | None = None, *, read_only: bool = False, existing_only: bool = False):
         self.root = resolve_home(root)
@@ -517,10 +549,13 @@ class State:
         base_timeout = 15.0 if timeout is None else float(timeout)
         deadline = time.monotonic() + max(0.0, base_timeout)
         with ExitStack() as stack:
+            quiet = _quiet_database(database) if self._read_only and _INSPECTING.get() else None
             attempt = 0
             while True:
                 remaining = 0.0 if base_timeout <= 0 else max(0.0, deadline - time.monotonic())
                 opener = self._open if timeout is None and attempt == 0 else lambda r=remaining: self._open(timeout=r)
+                if quiet is not None:
+                    opener = self._open_quiet
                 try:
                     db = stack.enter_context(tracked_connection(database, opener, precheck_current=True))
                     status, version, _ = inspect_schema(db)
@@ -541,6 +576,15 @@ class State:
                 raise ValueError(unsupported_schema_message(version))
             with db:
                 yield db
+            if quiet is not None and quiet != _quiet_database(database):
+                raise ValueError("Database changed during read-only inspection")
+
+    def _open_quiet(self):
+        # SQLite mode=ro alone publishes empty WAL/SHM files even with no writer.
+        uri = (self.root / "ergora.sqlite3").as_uri() + "?mode=ro&immutable=1"
+        db = open_database(uri, uri=True, timeout=0)
+        db.row_factory = sqlite3.Row
+        return db
 
     @contextmanager
     def transaction(self, *, timeout=None):
