@@ -8,6 +8,8 @@ import signal
 import stat
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from ergora.runtime import process_identity, processes
@@ -104,29 +106,33 @@ def _verify_pin(path, digest, check, destination=None, *, executable=False):
         raise ValueError("Pinned job executable or driver digest changed")
 
 
-def blackbox_command(spec: JobSpec, root: Path, source_cwd: Path, devices: tuple[str, ...], deadline: float,
-                     stop_requested=None) -> tuple[tuple[str, ...], Path, dict]:
-    """Prepare the same private payload and filesystem profile for CPU and leased launches."""
-    def check():
-        if time.monotonic() >= deadline or (stop_requested and stop_requested()):
+@dataclass(frozen=True)
+class BlackboxCommandSpec:
+    root: Path
+    source_cwd: Path
+    devices: tuple[str, ...]
+    deadline: float
+    stop_requested: Callable[[], bool] | None = None
+
+    def check(self) -> None:
+        if time.monotonic() >= self.deadline or (self.stop_requested and self.stop_requested()):
             raise JobPreparationStopped("Black-box payload was stopped during preparation")
 
-    check()
-    output = root / "declared-outputs"
-    output.mkdir(mode=0o700)
-    inputs = root.parent / "inputs"
-    env = {name: os.environ[name] for name in spec.env_allowlist or () if name in os.environ}
-    env["ERGORA_OUTPUT_DIR"] = str(output)
-    env.pop("ERGORA_INPUT_DIR", None)
-    if spec.staged_inputs:
-        if not inputs.is_dir():
-            raise ValueError("Missing staged Job inputs")
-        env["ERGORA_INPUT_DIR"] = str(inputs)
-    argv = list(spec.command)
-    argv[0] = processes.resolve_program(argv[0], source_cwd)
-    readonly = [Path(argv[0]).resolve()]
-    if spec.staged_inputs:
-        readonly.append(inputs)
+    def stage_driver(self, source_arg: str, digest: str) -> Path:
+        source = self.source_cwd / source_arg
+        if not source.is_file():
+            raise ValueError("Pinned job driver must be a regular file")
+        pinned = self.root / "driver" / source.name
+        pinned.parent.mkdir(mode=0o700)
+        with pinned.open("xb") as dest:
+            _verify_pin(source, digest, self.check, dest)
+        pinned.chmod(0o555 if source.stat().st_mode & 0o111 else 0o444)
+        return pinned
+
+
+def _pin_command(
+    spec: JobSpec, launch: BlackboxCommandSpec, argv: list[str], readonly: list[Path],
+) -> tuple[str | None, tuple[str, ...]]:
     executable_digest = spec.executable_sha256
     if spec.driver_sha256 is not None and spec.driver_arg == 0:
         if executable_digest is not None and executable_digest != spec.driver_sha256:
@@ -140,37 +146,59 @@ def blackbox_command(spec: JobSpec, root: Path, source_cwd: Path, devices: tuple
         verifier = None
         if (executable_digest and spec.driver_arg == 2 and argv[1] == "-I"
                 and host_python and not argv[2].startswith("-")):
-            _verify_pin(sys.executable, executable_digest, check)
+            _verify_pin(sys.executable, executable_digest, launch.check)
             verifier = hashlib.sha256(
                 json.dumps(
                     {"executable_sha256": executable_digest, "driver_arg": 2, "driver_sha256": spec.driver_sha256},
                     sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
                 ).encode("utf-8")
             ).hexdigest()
-        source = source_cwd / argv[spec.driver_arg]
-        if not source.is_file():
-            raise ValueError("Pinned job driver must be a regular file")
-        pinned = root / "driver" / source.name
-        pinned.parent.mkdir(mode=0o700)
-        with pinned.open("xb") as dest:
-            _verify_pin(source, spec.driver_sha256, check, dest)
-        pinned.chmod(0o555 if source.stat().st_mode & 0o111 else 0o444)
+        pinned = launch.stage_driver(argv[spec.driver_arg], spec.driver_sha256)
         argv[spec.driver_arg] = str(pinned)
         readonly.append(pinned)
-    probe_argv: tuple[str, ...] = ("/bin/true",)
+    probe: tuple[str, ...] = ("/bin/true",)
     if executable_digest:
-        _verify_pin(argv[0], executable_digest, check, executable=True)
+        _verify_pin(argv[0], executable_digest, launch.check, executable=True)
+        probe = _launcher_probe(spec.isolation, executable_digest, host_python)
         launcher = _PINNED_WINDOWS if os.name == "nt" else _PINNED_LINUX
-        if os.name != "nt" and spec.isolation != "isolated_env":
-            # Probe sealed-memfd execution under each confinement backend so hosts where
-            # bwrap/AppArmor restricts memfd exec fall back to Landlock cleanly.
-            probe_digest = (executable_digest if host_python
-                            else hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
-            probe_argv = (sys.executable, "-I", "-c", _PINNED_LINUX, probe_digest, sys.executable, "-I", "-c", "pass")
-        argv = [sys.executable, "-I", "-c", launcher, executable_digest, *argv]
-    controls, prefix = isolation_command(spec.isolation, IsolationPaths(output, tuple(readonly), devices), env, deadline, probe_argv=probe_argv)
-    check()
-    publish(root / "isolation.json", {**controls, "verifier_sha256": verifier})
+        argv[:0] = [sys.executable, "-I", "-c", launcher, executable_digest]
+    return verifier, probe
+
+
+def _launcher_probe(isolation: str | None, digest: str, host_python: bool) -> tuple[str, ...]:
+    if os.name == "nt" or isolation == "isolated_env":
+        return ("/bin/true",)
+    # Probe sealed-memfd execution under each backend before selecting confinement.
+    probe_digest = digest if host_python else hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+    return (sys.executable, "-I", "-c", _PINNED_LINUX, probe_digest, sys.executable, "-I", "-c", "pass")
+
+
+def blackbox_command(
+    spec: JobSpec,
+    launch: BlackboxCommandSpec,
+) -> tuple[tuple[str, ...], Path, dict]:
+    """Prepare the same private payload and filesystem profile for CPU and leased launches."""
+    launch.check()
+    output = launch.root / "declared-outputs"
+    output.mkdir(mode=0o700)
+    inputs = launch.root.parent / "inputs"
+    env = {name: os.environ[name] for name in spec.env_allowlist or () if name in os.environ}
+    env["ERGORA_OUTPUT_DIR"] = str(output)
+    env.pop("ERGORA_INPUT_DIR", None)
+    if spec.staged_inputs:
+        if not inputs.is_dir():
+            raise ValueError("Missing staged Job inputs")
+        env["ERGORA_INPUT_DIR"] = str(inputs)
+    argv = list(spec.command)
+    argv[0] = processes.resolve_program(argv[0], launch.source_cwd)
+    readonly = [Path(argv[0]).resolve()]
+    if spec.staged_inputs:
+        readonly.append(inputs)
+    verifier, probe_argv = _pin_command(spec, launch, argv, readonly)
+    paths = IsolationPaths(output, tuple(readonly), launch.devices)
+    controls, prefix = isolation_command(spec.isolation, paths, env, launch.deadline, probe_argv=probe_argv)
+    launch.check()
+    publish(launch.root / "isolation.json", {**controls, "verifier_sha256": verifier})
     return tuple([*prefix, *argv]), output, env
 
 

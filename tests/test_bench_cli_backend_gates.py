@@ -196,6 +196,7 @@ def test_antigravity_text_only_enforces_pre_tool_hook_and_prefixes_transport_pro
     hook_cmd = hooks_doc["ergora-text-only-deny"]["PreToolUse"][0]["hooks"][0]["command"]
     assert hooks_doc["ergora-text-only-deny"]["PreToolUse"][0]["matcher"] == "*"
     hook_argv = shlex.split(hook_cmd)
+    assert hook_argv[:3] == [sys.executable, "-I", "-B"]
     for tool_name, expected in (
         ("finish", "allow"),
         ("search_web", "deny"),
@@ -534,9 +535,8 @@ def _minimal_task_mcp_server(root: Path, tag: str = "run-1") -> dict:
     return task_mcp.launch(scope, audit)
 
 
-def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path, monkeypatch):
-    assert not agent_backends.supports_mode("antigravity-cli", "readonly-tools")
-    assert agent_backends.supports_mode("antigravity-cli", "task-mcp")
+@pytest.fixture
+def antigravity_task(tmp_path, monkeypatch):
     fake_home = tmp_path / "fake-home"
     host_local_bin = fake_home / ".local" / "bin"
     host_local_share = fake_home / ".local" / "share" / "ergora"
@@ -553,6 +553,17 @@ def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path,
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     adapter = agent_backends.for_binding({"tool": "antigravity-cli", "executable": str(fake_agy), "effort": "high"})
 
+    cwd = tmp_path / "empty-cwd"
+    cwd.mkdir()
+    scope_dir = tmp_path / "scopes"
+    scope_dir.mkdir()
+    return adapter, cwd, scope_dir, fake_agy
+
+
+def test_antigravity_task_mcp_refuses_unsupported_host(tmp_path, monkeypatch, antigravity_task):
+    adapter, cwd, scope_dir, _ = antigravity_task
+    assert not agent_backends.supports_mode("antigravity-cli", "readonly-tools")
+    assert agent_backends.supports_mode("antigravity-cli", "task-mcp")
     with pytest.raises(ValueError, match="does not support readonly-tools"):
         adapter.check_mode("readonly-tools")
 
@@ -578,23 +589,28 @@ def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path,
         adapter.check_mode("task-mcp")
     proto_fail = tmp_path / "proto-fail"
     proto_fail.mkdir()
-    cwd = tmp_path / "empty-cwd"
-    cwd.mkdir()
-    scope_dir = tmp_path / "scopes"
-    scope_dir.mkdir()
     server = _minimal_task_mcp_server(scope_dir, "fail-1")
     with pytest.raises(ValueError, match=unsupported_host):
         adapter.command(Invocation("reviewer", "Inspect.", cwd, proto_fail, 30, None, mode="task-mcp", task_mcp=server))
     assert not (proto_fail / "landlock-readonly.json").exists()
-    if sys.platform != "linux":
-        return
 
-    # Supported Landlock: verify isolated launcher (-I), narrow allowlists, isolated HOME, and zero cwd pollution.
+
+@pytest.fixture
+def supported_antigravity_task(antigravity_task, monkeypatch):
+    if sys.platform != "linux":
+        pytest.skip("Task MCP with Landlock requires Linux")
     monkeypatch.setattr(
         landlock,
         "probe_landlock",
         lambda: landlock.LandlockProbe(True, 1, "linux", "x86_64", 0x1FFF, "simulated abi v1"),
     )
+    return antigravity_task
+
+
+def test_antigravity_task_mcp_isolated_launcher_and_settings(tmp_path, supported_antigravity_task):
+    adapter, cwd, scope_dir, fake_agy = supported_antigravity_task
+    host_local_bin = fake_agy.parent
+    fake_home = Path.home()
     adapter.check_mode("task-mcp")
     policy_ok = adapter.composition_policy("task-mcp")
     assert policy_ok["capabilities"]["backend_sandbox"]["status"] == "enforced"
@@ -612,8 +628,10 @@ def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path,
     assert separator and task == "Inspect frozen materials."
     assert "mcp_ergora_task_list" in notice
     assert list(cwd.iterdir()) == []
-    assert argv[:3] == [sys.executable, "-I", str(Path(landlock.__file__).resolve())]
-    assert "-m" not in argv[:5]
+    assert argv[:4] == [sys.executable, "-I", "-B", str(Path(landlock.__file__).resolve())]
+    nested = argv.index("--") + 1
+    assert argv[nested:nested + 4] == [sys.executable, "-I", "-B", "-c"]
+    assert "-m" not in argv[:6]
     assert "--sandbox" not in argv
     assert "--mode" not in argv
     assert "--disable-slash-commands" in argv
@@ -645,14 +663,31 @@ def test_antigravity_task_mcp_contract_settings_and_fail_closed_guards(tmp_path,
     assert (iso_cli / "antigravity-oauth-token").read_bytes() == b"tok-secret\n"
     assert not (iso_cli / "antigravity-oauth-token").is_symlink()
     assert stat.S_IMODE((iso_cli / "antigravity-oauth-token").stat().st_mode) == 0o400
-    assert "PreToolUse" in json.loads((iso_config / "hooks.json").read_text(encoding="utf-8"))[
-        "ergora-task-mcp-allowlist"
-    ]
+    hooks = json.loads((iso_config / "hooks.json").read_text(encoding="utf-8"))
+    command = hooks["ergora-task-mcp-allowlist"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert shlex.split(command)[:3] == [sys.executable, "-I", "-B"]
     assert sorted(p.name for p in proto_ok.iterdir()) == ["landlock-readonly.json"]
     adapter.cleanup_invocation(req_ok)
     assert not scratch_dir.exists()
 
-    # Reject symlinked cwd, non-empty cwd, cwd/protocol bidirectional overlap, cwd == HOME, non-exec exe, TMPDIR overlap, FIFO auth.
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace MCP requires Linux")
+def test_antigravity_workspace_launcher_disables_bytecode(tmp_path, antigravity_task):
+    adapter, cwd, scope_dir, _ = antigravity_task
+    protocol = tmp_path / "workspace-protocol"
+    protocol.mkdir()
+    request = Invocation("reviewer", "Inspect.", cwd, protocol, 30, None, mode="workspace-task-mcp",
+                         task_mcp=_minimal_task_mcp_server(scope_dir))
+    argv, _ = adapter.command(request)
+    try:
+        assert argv[:4] == [sys.executable, "-I", "-B", "-c"]
+    finally:
+        adapter.cleanup_invocation(request)
+
+
+def test_antigravity_task_mcp_rejects_unsafe_paths_and_auth(tmp_path, monkeypatch, supported_antigravity_task):
+    adapter, cwd, scope_dir, _ = supported_antigravity_task
+    fake_home = Path.home()
     cwd_link = tmp_path / "cwd-link"
     cwd_link.symlink_to(cwd)
     proto_link = tmp_path / "proto-link"
@@ -1378,3 +1413,17 @@ def test_antigravity_task_mcp_rejects_oversized_scope_response_limit(tmp_path, m
         adapter.command(req_ok)
     finally:
         adapter.cleanup_invocation(req_ok)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The isolated Antigravity launcher targets Linux")
+def test_antigravity_isolated_launcher_forwards_proxy_case_variants(tmp_path):
+    names = ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
+    proxies = {key: key for name in names for key in (name, name.upper())}
+    result = subprocess.run(
+        [sys.executable, "-c", antigravity._AGY_ISOLATED_EXEC_CODE, str(tmp_path / "home"), str(tmp_path / "tmp"),
+         "task-mcp", sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+        env={**os.environ, **proxies, "UNRELATED_TEST_VARIABLE": "omitted"},
+        check=True, capture_output=True, timeout=15,
+    )
+    observed = json.loads(result.stdout)
+    assert proxies.items() <= observed.items() and "UNRELATED_TEST_VARIABLE" not in observed

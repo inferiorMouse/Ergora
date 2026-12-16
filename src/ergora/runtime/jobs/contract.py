@@ -108,6 +108,9 @@ class JobSpec:
             not isinstance(self.working_directory, str) or not self.working_directory or "\0" in self.working_directory
         ):
             raise ValueError("Invalid job working directory")
+        self._validate_blackbox()
+
+    def _validate_blackbox(self) -> None:
         if self.kind not in (None, BLACKBOX_KIND) or self.authority not in (None, "official", "exploratory"):
             raise ValueError("Invalid black-box contract or authority")
         for digest in (self.executable_sha256, self.driver_sha256):

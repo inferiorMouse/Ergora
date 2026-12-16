@@ -25,7 +25,7 @@ from ergora.runtime.jobs.contract import (
     JobState,
     resource_name,
 )
-from ergora.runtime.jobs.local_worker import blackbox_command, publish, retry_windows_sharing
+from ergora.runtime.jobs.local_worker import BlackboxCommandSpec, blackbox_command, publish, retry_windows_sharing
 
 _ARTIFACT_LIMIT = 16 * 1024 * 1024
 
@@ -180,7 +180,7 @@ class LocalJobRunner:
         env = None
         if spec.blackbox:
             devices = lease.device_uuids if lease else ()
-            command, cwd, env = blackbox_command(spec, root, cwd, devices, deadline, self.stop_requested)
+            command, cwd, env = blackbox_command(spec, BlackboxCommandSpec(root, cwd, devices, deadline, self.stop_requested))
             if lease is not None:
                 env["CUDA_VISIBLE_DEVICES"] = ",".join(lease.device_uuids)
                 lease = replace(lease, command=command, working_directory=cwd, environment=env)

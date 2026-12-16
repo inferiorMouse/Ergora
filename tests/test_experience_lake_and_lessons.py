@@ -187,6 +187,8 @@ def test_non_completed_missing_capture_is_read_only(tmp_path, status):
     view = observer_input.read_incident_projection(state, _HOST)
     assert view["status"] == status and view["captures"][0]["status"] == "missing_receipt"
     assert view["completeness"] == "incomplete"
+    errors = experience.show_run(state, _HOST)["integrity_errors"]
+    assert any(f"ws-{_FIRST*2}.md" in error and "missing_receipt" in error for error in errors)
     assert before == _files(state.root)
 
 
@@ -354,8 +356,11 @@ def test_identical_retry_and_agent_clusters(tmp_path):
     events = []
     for aid in (_FIRST, _SECOND):
         events.extend([("leaf_dispatched", {**same, "agent_run_id": aid}),
-                       ("leaf_failed", {"node": _NODE, "agent_run_id": aid, "error": "unrecognized failure"})])
+                       ("leaf_failed", {"node": _NODE, "agent_run_id": aid, "error": "invalid tool"})])
     _seed(state, _HOST, "failed", events)
+    for grouping in ("node", "failure_kind", "signature"):
+        group, = experience.cluster_failures(state, group_by=grouping)["clusters"]
+        assert group["taxonomy"] == "infra_host_defect" and group["run_ids"] == [_HOST]
     hint = experience.advisory_hint(state, _HOST)
     assert hint and hint["taxonomy"] == "infra_host_defect"
     for rid in (_FIRST, _SECOND):
@@ -523,3 +528,151 @@ def test_terminal_identity_survives_correction_and_shared_publication(lake, tmp_
     handles = lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=12))["handles"]
     assert len(handles) == 1 and handles[0]["uri"].startswith("shared-case://")
     assert not lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=32))["handles"]
+
+
+def test_wall_budget_requires_distinct_runs(tmp_path):
+    state = State(tmp_path / "home")
+    event = ("run_failed", {"error": "wall_seconds budget timeout (budget.wall_seconds)"})
+    for count, rid in enumerate((_FIRST, _SECOND), 1):
+        _seed(state, rid, "failed", [event, event])
+        group, = experience.cluster_failures(state)["clusters"]
+        assert group["taxonomy"] == "budget_exhausted"
+        assert group["distinct_runs"] == count and group["actionable"] == (count == 2)
+
+
+@pytest.mark.parametrize(("name", "details", "expected"), [
+    ("leaf_failed", {"status": "budget_exhausted", "error": "gateway"}, "budget_exhausted"),
+    ("leaf_failed", {"timeout_reason": "wall_timeout", "error": "guard rejected"}, "budget_exhausted"),
+    ("leaf_failed", {"failure_kind": "budget_exhausted"}, "budget_exhausted"),
+    ("checkpoint_waiting", {"kind": "budget_exhausted"}, "budget_exhausted"),
+    ("budget_exhausted", {}, "budget_exhausted"),
+    ("run_failed", {"error": "InsufficientHeadroom"}, "budget_exhausted"),
+    ("run_failed", {"failure_kind": "PromptCapacityError"}, "budget_exhausted"),
+    ("run_failed", {"timeout_reason": "wall_timeout", "subtree_cleanup_confirmed": False}, "infra_host_defect"),
+    ("run_failed", {"error": "Traceback gateway DNS guard rejected"}, "infra_host_defect"),
+    ("leaf_failed", {"failure_kind": "provider_quota_exhausted", "error": "budget exhausted"}, "infra_external"),
+    ("guard_rejected", {"error": "invalid tool"}, "guard_worked"),
+    ("leaf_failed", {"error": "DNS gateway outage"}, "infra_external"),
+])
+def test_structured_incidents_and_retry_taxonomy(name, details, expected):
+    events = [{"event": name, "seq": seq, "run_id": _HOST,
+               "details": {**details, "input_digest": "same", "agent_run_id": aid, "node": _NODE}}
+              for seq, aid in enumerate((_FIRST, _SECOND), 1)]
+    item, = incident_clusters.failures(events)
+    assert item["taxonomy"] == expected
+
+
+@pytest.mark.parametrize("reason", ["wall_timeout", "guard_rejected", "network_outage"])
+def test_passive_or_budget_event_cannot_seed_host_defect(reason):
+    common = {"node": _NODE, "input_digest": "same", "signature": "shared timeout"}
+    events = [{"event": "leaf_failed", "seq": seq, "run_id": _HOST,
+               "details": {**common, "agent_run_id": aid, "timeout_reason": timeout}}
+              for seq, (aid, timeout) in enumerate(((_FIRST, reason), (_SECOND, "inactivity")), 1)]
+    item, = incident_clusters.failures(events)
+    assert item["taxonomy"] == {"wall_timeout": "budget_exhausted", "guard_rejected": "guard_worked",
+                                "network_outage": "infra_external"}[reason]
+
+
+def test_distinct_nodes_keep_separate_episodes_and_dismissals(lake):
+    rid = "9" * 16
+    events = [("run_failed", {"node": node, "error": f"RuntimeError workspace/ws-{aid}.md"})
+              for node in ("alpha", "beta") for aid in (_FIRST, _SECOND)]
+    _seed(lake, rid, "failed", events)
+    view = experience.show_run(lake, rid)
+    assert [(i["node"], i["signature"]) for i in view["incidents"]] == [
+        ("alpha", "runtimeerror workspace/ws-<id>.md"), ("beta", "runtimeerror workspace/ws-<id>.md")]
+    key = view["rsi_advisory"]["cluster_key"]
+    decision = experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=key)
+    groups = experience.cluster_failures(lake, project=_PROJECT)["clusters"]
+    assert [g["node"] for g in groups if g["dismissed"]] == ["alpha"]
+    assert experience.advisory_hint(lake, rid)["cluster_key"] != key
+    assert experience.show_run(lake, rid)["decisions"] == [decision]
+    assert not experience.show_run(lake, _HOST)["decisions"]
+
+
+def test_experiment_invalid_selectors_and_bounds(lake):
+    for cursor in ("", "garbage", "z/x", "2026-02-30T15:04:05/" + _FIRST, now() + "/../other", now() + "/invalid"):
+        with pytest.raises(ValueError, match="Invalid inventory cursor"):
+            experience.list_runs(lake, cursor=cursor)
+    for value in (True, 0, -1, 1.5, "2"):
+        with pytest.raises(ValueError, match="round"):
+            experience.show_run(lake, _FIRST, round_number=value)
+        with pytest.raises(ValueError, match="round"):
+            experience.diff_runs(lake, _FIRST, _SECOND, round_b=value)
+    for match in ({"attempt": "absent"}, {"leaf": "missing"}):
+        with pytest.raises(ValueError, match="No evidence"):
+            experience.show_run(lake, _FIRST, **match)
+    with pytest.raises(ValueError, match="No evidence"):
+        experience.diff_runs(lake, _FIRST, _SECOND, leaf="absent")
+    assert experience.diff_runs(lake, _FIRST, _HEALTHY, leaf=_NODE)["b"]["warnings"]
+    ref = experience.show_run(lake, _HOST)["evidence_refs"][0]["ref_id"]
+    end = experience.read_ref(lake, _HOST, ref)["total_bytes"]
+    empty = experience.read_ref(lake, _HOST, ref, offset=end)
+    assert empty["content"] == "" and empty["size"] == 0 and not empty["truncated"]
+    with pytest.raises(ValueError, match="Read offset exceeds artifact size"):
+        experience.read_ref(lake, _HOST, ref, offset=end + 1)
+    for key in ("0" * 63, "z" * 64, None):
+        with pytest.raises(ValueError, match="Invalid cluster key"):
+            experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=key)
+    assert not experience.cluster_failures(lake, project="unknown")["clusters"]
+
+
+def test_exact_attemptless_witness_and_tampered_digest(tmp_path, monkeypatch):
+    state = State(tmp_path / "data")
+    details = {"error": "RuntimeError in gateway", "node": _NODE}
+    _seed(state, _HOST, "failed", [
+        ("leaf_failed", {**details, "_truncated": True}),
+        ("leaf_failed", {**details, "agent_run_id": _FIRST}),
+        ("run_failed", details),
+    ])
+    monkeypatch.setattr(observer_input, "read_incident_projection", lambda *args, **kwargs: {
+        "attempts": [], "captures": [], "settlements": [], "completeness": "verified"})
+    packet = experience.inspect_incidents(state, project=_PROJECT, run_ids=[_HOST], milestone="example")
+    group, = packet["incidents"]
+    assert group["decision"] == "admitted" and group["witnesses"][_HOST]["seq"] == 3
+    ref = next(item for item in packet["evidence_refs"] if item["key"] == 3)
+    assert incident_clusters.verify_triage_evidence(
+        state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection) == [ref["ref_id"]]
+    witness = group["witnesses"][_HOST]
+    witness["seq"] = 2
+    with pytest.raises(ValueError, match="Failure absent"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
+    witness["ref_id"] = next(item["ref_id"] for item in packet["evidence_refs"] if item["key"] == 2)
+    with pytest.raises(ValueError, match="Failure absent"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
+    witness.update(seq=3, ref_id=ref["ref_id"])
+    original_sha = ref["sha256"]
+    ref["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="sealed event"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
+    ref["sha256"] = original_sha
+    ref_1 = next(item for item in packet["evidence_refs"] if item["key"] == 1)
+    witness.update(seq=1, ref_id=ref_1["ref_id"])
+    with pytest.raises(ValueError, match="Failure absent"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
+    witness.update(seq=3, ref_id=ref["ref_id"])
+    with pytest.raises(ValueError, match="Incident snapshot changed"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"],
+            read_projection=lambda *a, **kw: {"attempts": [], "completeness": "incomplete"},
+        )
+
+
+def test_verified_budget_checkpoint_observes_operator_tightening(tmp_path, monkeypatch):
+    state = State(tmp_path / "data")
+    monkeypatch.setattr(observer_input, "read_incident_projection", lambda *args, **kwargs: {
+        "attempts": [], "captures": [], "settlements": [], "completeness": "verified"})
+    for rid in (_FIRST, _SECOND):
+        _seed(state, rid, "failed", [
+            ("budget_exhausted", {}),
+            ("checkpoint_waiting", {"kind": "budget_exhausted", "operator_timeout_seconds": 5,
+                                    "default_timeout_seconds": 60}),
+        ])
+    packet = experience.inspect_incidents(state, project=_PROJECT, run_ids=[_FIRST, _SECOND], milestone="example")
+    group, = packet["incidents"]
+    assert group["distinct_runs"] == 2 and group["decision"] == "observing"
+    assert not experience.advisory_hint(state, _FIRST)

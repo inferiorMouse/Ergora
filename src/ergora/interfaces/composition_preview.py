@@ -16,6 +16,18 @@ def _path(value, name):
     return Path(value)
 
 
+def _manifest_digest(composition, selection):
+    manifest_digest = selection.get('manifest_digest')
+    manifest = selection.get('manifest')
+    if manifest is not None or manifest_digest is not None:
+        if manifest is None or manifest_digest is None:
+            raise ValueError('Select both the standalone manifest and its original digest')
+        frozen = workflows.inspect_manifest(_path(manifest, 'manifest'), material=True)
+        if frozen['digest'] != manifest_digest or frozen['composition'] != composition:
+            raise ValueError('Selected standalone manifest differs from the definition preview or its original digest')
+    return manifest_digest
+
+
 def _standalone(state, project, composition, selection, result):
     from ergora.agents import graph_bindings, graph_inputs
     from ergora.evidence import agent_sources
@@ -26,14 +38,7 @@ def _standalone(state, project, composition, selection, result):
     override = selection.get('codex_config')
     config = _path(override, 'codex_config') if override is not None else None
     capacity = selection['max_prompt_bytes']
-    manifest_digest = selection.get('manifest_digest')
-    manifest = selection.get('manifest')
-    if manifest is not None or manifest_digest is not None:
-        if manifest is None or manifest_digest is None:
-            raise ValueError('Select both the standalone manifest and its original digest')
-        frozen = workflows.inspect_manifest(_path(manifest, 'manifest'), material=True)
-        if frozen['digest'] != manifest_digest or frozen['composition'] != composition:
-            raise ValueError('Selected standalone manifest differs from the definition preview or its original digest')
+    manifest_digest = _manifest_digest(composition, selection)
     follow_up = selection.get('fixed_follow_up')
     if follow_up is not None:
         if not isinstance(follow_up, dict) or follow_up.keys() != {'branch', 'manifest', 'manifest_digest', 'inputs'}:
@@ -92,10 +97,7 @@ def _leaf(state, composition, selection, result):
                              **{key: admitted['binding'][key] for key in ('tool', 'model') if key in admitted['binding']}}])
 
 
-def preview(home: Path, identity: str, version: str, grant: dict, admission: dict | None = None) -> dict:
-    composition = workflows.preview(home, identity, version, grant)
-    if admission is None:
-        return composition
+def _route_requirements(admission):
     if not isinstance(admission, dict):
         raise ValueError('Select a structured execution route for the definition preview')
     route = admission.get('route')
@@ -111,6 +113,14 @@ def preview(home: Path, identity: str, version: str, grant: dict, admission: dic
     extra = admission.keys() - {'route', *required} - optional
     if extra:
         raise ValueError('Unexpected execution preview fields: ' + ', '.join(sorted(extra)))
+    return route, required
+
+
+def preview(home: Path, identity: str, version: str, grant: dict, admission: dict | None = None) -> dict:
+    composition = workflows.preview(home, identity, version, grant)
+    if admission is None:
+        return composition
+    route, required = _route_requirements(admission)
     missing = [key for key in required if admission.get(key) is None]
     result = {'preview_sha256': composition['preview_sha256'], 'project': admission.get('project'),
               'selection': route, 'capability': {'route': route, 'status': 'not_checked'},

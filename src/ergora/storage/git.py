@@ -171,25 +171,14 @@ def _apply_git_config_env(env: dict[str, str], entries: Sequence[tuple[str, str]
 
 
 def _local_helper_overrides(
-    repository: Path | str,
-    *,
-    git: str,
-    env: dict[str, str],
-    deadline: float | None = None,
-    stop_check: Callable[[], bool] | None = None,
+    repository: Path | str, *, git: str, env: dict[str, str],
 ) -> list[tuple[str, str]]:
     """Read repo-local/worktree Git config with bounded streaming and neutralize every external helper key."""
     repo_path = Path(repository)
     if not repo_path.exists():
         return []
     probe_cmd = [git, "--no-pager", "--no-replace-objects", "-C", str(repo_path), "config", "--includes", "--list", "--null"]
-    def check() -> None:
-        if stop_check is not None and stop_check():
-            raise ValueError("Git configuration probe stopped by operator")
-        if deadline is not None and time.monotonic() >= deadline:
-            raise ValueError("Timed out inspecting local git configuration safely")
-
-    limits = GitLimits(_MAX_LOCAL_CONFIG_BYTES, 5, _MAX_LOCAL_CONFIG_STDERR_BYTES, strict_stderr=True, check=check)
+    limits = GitLimits(_MAX_LOCAL_CONFIG_BYTES, 5, _MAX_LOCAL_CONFIG_STDERR_BYTES, strict_stderr=True)
     try:
         result = run_bounded(probe_cmd, env, limits)
     except OSError as exc:
@@ -281,8 +270,6 @@ def offline_git_command(
     git: str = "git",
     allow_file_transport: bool = False,
     sanitized_env: bool = True,
-    deadline: float | None = None,
-    stop_check: Callable[[], bool] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Prepare a hardened local Git command with credential stripping and local helper neutralization."""
     repo_path = Path(repository)
@@ -298,12 +285,7 @@ def offline_git_command(
     # Only commands reading repository config need to override a local external diff.
     command.extend(("-c", "diff.external="))
     if arguments[:1] != ("--version",):
-        _apply_git_config_env(
-            env,
-            _local_helper_overrides(
-                repository, git=resolved_git, env=env, deadline=deadline, stop_check=stop_check,
-            ),
-        )
+        _apply_git_config_env(env, _local_helper_overrides(repository, git=resolved_git, env=env))
     if allow_file_transport:
         command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))
@@ -506,6 +488,12 @@ class GitMaterials:
         mixed = skipped_symlinks & ordinary_files
         if mixed:
             raise ValueError("Review source must be an ordinary Git file: " + sorted(mixed)[0])
+        expected = self._checked_blob_sizes(objects)
+        repository["blobs"] = {oid: text_blob(content) for oid, content in self.read_blobs(expected).items()}
+        repository["scope"] = paths
+        return repository
+
+    def _checked_blob_sizes(self, objects: set[str]) -> dict[str, int]:
         ordered = sorted(objects)
         requests = "".join(oid + "\n" for oid in ordered).encode("ascii")
         sizes = self.read("cat-file", "--batch-check", input_data=requests).splitlines()
@@ -526,9 +514,7 @@ class GitMaterials:
                 limit_bytes=self.max_bytes,
                 is_lower_bound=False,
             )
-        repository["blobs"] = {oid: text_blob(content) for oid, content in self.read_blobs(expected).items()}
-        repository["scope"] = paths
-        return repository
+        return expected
 
     def read_blobs(self, expected: dict[str, int]) -> dict[str, bytes]:
         if not expected:

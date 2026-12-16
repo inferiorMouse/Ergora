@@ -190,6 +190,16 @@ Workspace resolution uses the frozen graph, sealed workspace capture and origina
 
 Lesson scope uses the linked worktree’s starting commit. Stagnation and repair lessons share the capture completeness check. Distillation checks structured responses up to the Agent result limit. Incomplete writer or reviewer evidence prevents a card. An excluded diagnosis can fall back to an eligible writer summary.
 
+## Incident and research checks
+
+Incident packets retain run counters and event references. A proposal requires a fresh projection of the receipts on disk. Altering a receipt after reservation blocked the proposal even with unchanged SQLite counters.
+
+Research admission now selects each route once and passes it to the download worker. Redirects receive a new check. Saving explicit policy defaults preserves the request digest. Public search probes use the validated address even when a proxy bypass takes effect. The console retains observation history for query-only tools. Tracker snapshots check proxy settings, and role changes redact stored proxy credentials without changing configuration digests.
+
+The first redaction test tried to display a proxy object that the constructor already rejects. Separate checks now cover the rejection message and the representation of a valid proxy. The probe fixture retained its required implementer binding after an initial configuration failure.
+
+Local source checks passed 586 cases in 13 suites, 22 selected replay and packaging cases, and 19 additional readiness and routing cases. Both code maps, preset synchronization, Ruff, complexity checks and targeted Pyright passed. Pyright used the optional Temporal package. The repository hygiene scan passed. External confidentiality rules and live providers were outside this run.
+
 ## Live reads and event replay
 
 Read-only queries now wait 10, 25 and 50 ms for a missing WAL index before raising `WalWithoutShmError`. Project lookup and blob verification leave the original index absent. Local recall checks the database and WAL again after reading a private copy. A concurrent write forced two reads of the same exposure and the metrics counted it once.

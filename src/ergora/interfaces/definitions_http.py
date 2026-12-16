@@ -54,9 +54,7 @@ class CompositionFreezePayload(CompositionSelectionPayload):
     preview_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
-def build_definitions_router(state: State) -> APIRouter:
-    router = APIRouter()
-
+def _register_agent_routes(router: APIRouter, state: State) -> None:
     @router.get("/api/agent-definitions")
     def agent_library(role: str | None = None, specialty: str | None = None):
         return agent_definitions.definitions(state, role=role, specialty=specialty)
@@ -85,6 +83,8 @@ def build_definitions_router(state: State) -> APIRouter:
     def read_agent_file(identity: str, version: str, body: DefinitionFilePayload):
         return agent_definitions.read_file(state, identity, version, **body.model_dump())
 
+
+def _register_workflow_routes(router: APIRouter, state: State) -> None:
     @router.get("/api/workflow-definitions")
     def workflow_library():
         return workflow_definitions.definitions(state)
@@ -113,6 +113,8 @@ def build_definitions_router(state: State) -> APIRouter:
     def read_workflow_file(identity: str, version: str, body: DefinitionFilePayload):
         return workflow_definitions.read_file(state, identity, version, **body.model_dump())
 
+
+def _register_composition_routes(router: APIRouter, state: State) -> None:
     @router.get("/api/composition/presets")
     def composition_presets():
         return workflow_definitions.presets()
@@ -135,4 +137,10 @@ def build_definitions_router(state: State) -> APIRouter:
     def frozen_composition(preview_sha256: str, material: bool = False):
         return workflow_definitions.frozen_manifest(state.root, preview_sha256, material=material)
 
+
+def build_definitions_router(state: State) -> APIRouter:
+    router = APIRouter()
+    _register_agent_routes(router, state)
+    _register_workflow_routes(router, state)
+    _register_composition_routes(router, state)
     return router

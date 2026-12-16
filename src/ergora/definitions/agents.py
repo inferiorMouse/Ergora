@@ -1,6 +1,7 @@
 """Static specialist recipes: verified bundles and an immutable-version library."""
 
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 import ergora.definitions.bundles as definition_bundles
 from ergora.configuration import bindings
@@ -58,16 +59,29 @@ def import_bundle(state: State, source: Path) -> dict:
     return library(state.root).import_bundle(source)
 
 
-def revise(state: State, identity: str, version: str, base_digest: str, definition: dict, *, publish: bool = False,
-           resource_changes: dict | None = None, accepted_candidate: dict | None = None,
-           preview_resources: bool = False) -> dict:
-    return library(state.root).revise(identity, version, base_digest, definition, publish=publish,
-        resource_changes=resource_changes, accepted_candidate=accepted_candidate, preview_resources=preview_resources)
+class _RevisionOptions(TypedDict, total=False):
+    publish: bool
+    resource_changes: dict | None
+    accepted_candidate: dict | None
+    preview_resources: bool
 
 
-def read_file(state: State, identity: str, version: str, base_digest: str, path: str, *, offset: int = 0,
-              limit: int = 65_536) -> dict:
-    return library(state.root).read_file(identity, version, base_digest, path, offset=offset, limit=limit)
+class _FileWindow(TypedDict, total=False):
+    offset: int
+    limit: int
+
+
+def revise(state: State, identity: str, version: str, base_digest: str, definition: dict,
+           **options: Unpack[_RevisionOptions]) -> dict:
+    allowed = _RevisionOptions.__required_keys__ | _RevisionOptions.__optional_keys__
+    if not _RevisionOptions.__required_keys__ <= options.keys() <= allowed:
+        raise TypeError("Unsupported agent revision options")
+    return library(state.root).revise(identity, version, base_digest, definition, **options)
+
+
+def read_file(state: State, identity: str, version: str, base_digest: str, path: str,
+              **window: Unpack[_FileWindow]) -> dict:
+    return library(state.root).read_file(identity, version, base_digest, path, **window)
 
 
 def get(state: State, identity: str, version: str, *, material: bool = False) -> dict:

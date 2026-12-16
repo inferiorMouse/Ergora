@@ -1,5 +1,7 @@
 """The original supervised packaging question and the reply it can consume."""
 
+from dataclasses import dataclass
+
 from ergora.definitions import bundles, workflows
 from ergora.evidence import agent_sources
 
@@ -62,17 +64,28 @@ def requester_task(task, selected):
     }}
 
 
-def request(receipt, route, checkpoint_sha, recovery, result, recipient_run_id):
+@dataclass(frozen=True)
+class PackagingHandoff:
+    result: dict
+    recipient_run_id: str
+
+    def checked_evidence(self, inputs: dict) -> dict:
+        evidence = _evidence(inputs)
+        if _answer(self.result) != {**evidence, 'question': _QUESTION}:
+            raise ValueError('Packaging request differs from the original approved question or evidence')
+        return evidence
+
+
+def request(receipt, route, checkpoint_sha, recovery, handoff: PackagingHandoff):
+    """Bind the requester's result and the selected recipient run to their original route."""
     selected = receipt['packaging_consultation']
-    evidence = _evidence(receipt['inputs'])
-    if _answer(result) != {**evidence, 'question': _QUESTION}:
-        raise ValueError('Packaging request differs from the original approved question or evidence')
+    evidence = handoff.checked_evidence(receipt['inputs'])
     if route['selected'] != selected['recipient'] or route['source']['instance'] != selected['requester']:
         raise ValueError('Packaging request differs from its original reviewer and recipient')
     authority = {'recovery_sha256': receipt['recovery_sha256'], 'checkpoint_sha256': checkpoint_sha,
                  'decision_sha256': route['operator_decision_sha256'], 'original_requester': route['source'],
                  'recipient': selected['recipient'], 'recipient_ref': selected['recipient_ref'],
-                 'recipient_run_id': recipient_run_id, 'deadline_monotonic_ns': recovery['deadline_monotonic_ns']}
+                 'recipient_run_id': handoff.recipient_run_id, 'deadline_monotonic_ns': recovery['deadline_monotonic_ns']}
     payload = {'action': selected['action'], 'question': _QUESTION, **evidence}
     return {'request_id': agent_sources.sha([authority, payload]), 'authority': authority, 'payload': payload}
 

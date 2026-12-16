@@ -23,6 +23,9 @@ from ergora.configuration import validation as contracts
 ])
 def test_complete_native_identity_and_context_are_shared_without_running_tasks(source, monkeypatch, provider, auth_header, auth_value, path):
     monkeypatch.setenv('ERGORA_FIXTURE_ISSUE_TOKEN', 'fixture-token')
+    monkeypatch.setenv('http_proxy', source.url)
+    monkeypatch.setenv('no_proxy', '')
+    monkeypatch.setenv('NO_PROXY', '')
     bind(source, provider, token_env='ERGORA_FIXTURE_ISSUE_TOKEN')  # noqa: S106
     body = '权限与Skill不受工单文本修改。' * 8000
     document = native(provider, body)
@@ -192,3 +195,44 @@ def test_tracker_identity_rejects_whitespace_and_control_characters(provider, pr
 def test_tracker_identity_accepts_clean_https_and_loopback_http_urls(binding, expected_api_url):
     resolved = issue_identity.tracker_identity(binding)
     assert resolved == {'provider': binding['tool'], 'api_url': expected_api_url, 'project': binding['project']}
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize("mode", ["direct", "env", "explicit"])
+def test_tracker_transport_is_preserved_outside_identity(source, provider, mode):
+    from ergora.configuration import bindings
+    from ergora.issues import backends
+
+    original = bind(source, provider)
+    binding = {**original, "proxy_mode": mode, "no_proxy": ["127.0.0.1"]}
+    if mode == "explicit":
+        binding["proxy_url"] = "http://proxy.example/"
+    bindings.validate_binding("tracker", binding)
+    assert backends.for_binding(binding).binding == binding
+    assert issue_identity.tracker_identity(binding) == issue_identity.tracker_identity(original)
+    projects.bind(source.state, "demo", "tracker", binding, 2)
+    source.raw = json.dumps(native(provider)).encode()
+    snapshot = issues.capture(source.state, "demo", "7", 3)["snapshot"]
+    issue_identity.validate_snapshot(snapshot)
+    assert snapshot["payload"]["tracker_binding"] == binding
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_tracker_rejects_invalid_transport_in_live_and_frozen_bindings(source, provider):
+    from ergora.identity import canonical_sha256
+    from ergora.issues import backends
+
+    original = bind(source, provider)
+    source.raw = json.dumps(native(provider)).encode()
+    snapshot = issues.capture(source.state, "demo", "7", 2)["snapshot"]
+    for fields in ({"proxy_mode": "explicit", "proxy_url": "http://user:fixture@proxy.example"},
+                   {"proxy_mode": "explicit"}, {"proxy_url": "http://proxy.example"},
+                   {"no_proxy": ["invalid,entry"]}):
+        binding = {**original, **fields}
+        snapshot["payload"]["tracker_binding"] = binding
+        snapshot["sha256"] = canonical_sha256(snapshot["payload"])
+        for validate, value in ((issue_identity.tracker_identity, binding), (backends.for_binding, binding),
+                                (issue_identity.validate_snapshot, snapshot)):
+            with pytest.raises(ValueError, match="proxy") as exc:
+                validate(value)
+            assert "fixture" not in str(exc.value)

@@ -12,6 +12,7 @@ import pytest
 
 import ergora.configuration.projects as projects
 import ergora.improvement.research as research
+from ergora.storage import urls
 from ergora.storage.state import State
 
 
@@ -110,15 +111,18 @@ def source_project(tmp_path):
 
 def test_sources_are_snapshotted_deduplicated_scoped_and_reviewed(source_project):
     state, base, source, _, _ = source_project
-    initial = research.run(state, "demo", [base + "/page"], allow_private=True, run_id="first")
+    initial = research.run(state, "demo", [base + "/page"], research.ObservationOptions(allow_private=True, run_id="first"))
     assert initial["status"] == "succeeded" and initial["results"][0]["changed"]
-    assert research.run(state, "demo", [base + "/page"], allow_private=True, run_id="first") == initial
+    assert research.run(state, "demo", [base + "/page"], research.ObservationOptions(allow_private=True, run_id="first")) == initial
     with pytest.raises(ValueError, match="different frozen request"):
-        research.run(state, "demo", [base + "/big"], allow_private=True, run_id="first")
-    unchanged = research.run(state, "demo", [base + "/page"], allow_private=True)
+        research.run(state, "demo", [base + "/big"], research.ObservationOptions(allow_private=True, run_id="first"))
+    snapshot = state.root / "sources" / "demo" / (initial["results"][0]["sha"] + ".raw")
+    published = snapshot.stat()
+    unchanged = research.run(state, "demo", [base + "/page"], research.ObservationOptions(allow_private=True))
     assert not unchanged["results"][0]["changed"]
+    assert os.path.samestat(published, snapshot.stat())
     source["text"] = "<p>Version two</p>"
-    changed = research.run(state, "demo", [base + "/page"], allow_private=True)
+    changed = research.run(state, "demo", [base + "/page"], research.ObservationOptions(allow_private=True))
     assert changed["results"][0]["sha"] != initial["results"][0]["sha"]
     pid = initial["results"][0]["proposal"]
     item = research.proposal(State(state.root), "demo", pid)
@@ -126,9 +130,9 @@ def test_sources_are_snapshotted_deduplicated_scoped_and_reviewed(source_project
     assert research.listing(state, "other")["proposals"] == []
     with pytest.raises(ValueError, match="Unknown research proposal"):
         research.proposal(state, "other", pid)
-    research.review(state, "demo", pid, "reviewed", 1, "Checked against official release")
+    research.review(state, "demo", pid, research.ReviewDecision("reviewed", 1, "Checked against official release"))
     with pytest.raises(ValueError, match="revision changed"):
-        research.review(state, "demo", pid, "dismissed", 1, "stale")
+        research.review(state, "demo", pid, research.ReviewDecision("dismissed", 1, "stale"))
     (state.root / "sources" / "demo" / f"{item['sha']}.raw").write_text("tampered")
     with pytest.raises(ValueError, match="snapshot changed"):
         research.proposal(state, "demo", pid)
@@ -138,14 +142,14 @@ def test_url_and_byte_boundaries_fail_visibly(source_project):
     state, base, _, _, _ = source_project
     blocked = research.run(state, "demo", [base + "/page"])
     assert blocked["status"] == "failed" and "Private" in blocked["error"]
-    oversized = research.run(state, "demo", [base + "/big"], max_bytes=10, allow_private=True)
+    oversized = research.run(state, "demo", [base + "/big"], research.ObservationOptions(max_bytes=10, allow_private=True))
     assert oversized["status"] == "failed" and "byte budget" in oversized["error"]
     assert oversized["bytes"] == 11
     assert research.listing(state, "demo")["proposals"] == []
-    redirected = research.run(state, "demo", [base + "/redirect"], allow_private=True)
+    redirected = research.run(state, "demo", [base + "/redirect"], research.ObservationOptions(allow_private=True))
     assert redirected["status"] == "succeeded" and redirected["results"][0]["final_url"].endswith("/page")
-    invalid = research.run(state, "demo", ["file:///etc/passwd"])
-    assert invalid["status"] == "failed"
+    with pytest.raises(ValueError, match="HTTP"):
+        research.run(state, "demo", ["file:///etc/passwd"])
 
 
 def test_fetch_source_pins_validated_ip_without_second_dns_lookup(source_project, tmp_path, monkeypatch):
@@ -174,16 +178,11 @@ def test_fetch_source_pins_validated_ip_without_second_dns_lookup(source_project
     target_file = tmp_path / "pinned.raw"
     start_gate = threading.Event()
     start_gate.set()
-    research._fetch_source(
-        f"http://rebind.example:{port}/page",
-        True,
-        4096,
-        str(target_file),
-        FakeSender(),
-        time.monotonic() + 10,
-        os.getppid(),
-        gate=start_gate,
-    )
+    url = f"http://rebind.example:{port}/page"
+    policy = {"allow_private": True}
+    transfer = research._Transfer(url, target_file, 4096, time.monotonic() + 10, policy,
+                                  research.research_gate.validate_target(url, policy))
+    research._fetch_source(transfer, FakeSender(), os.getppid(), gate=start_gate)
     assert messages and messages[0]["status"] == "succeeded", messages
     assert lookups == [("rebind.example", port)]
     assert b"Version one" in target_file.read_bytes()
@@ -192,7 +191,7 @@ def test_fetch_source_pins_validated_ip_without_second_dns_lookup(source_project
 def test_cancellation_is_a_request_until_worker_acknowledges(source_project):
     state, base, _, started, release = source_project
     with ThreadPoolExecutor() as executor:
-        future = executor.submit(research.run, state, "demo", [base + "/slow"], 1000, 10, True, "cancel-test")
+        future = executor.submit(research.run, state, "demo", [base + "/slow"], research.ObservationOptions(1000, 10, True, "cancel-test"))
         assert started.wait(timeout=3)
         requested = research.cancel(state, "demo", "cancel-test")
         assert requested["cancel_requested"] and requested["status"] == "running"
@@ -204,10 +203,10 @@ def test_cancellation_is_a_request_until_worker_acknowledges(source_project):
 
 def test_protocol_failure_has_a_persisted_terminal_outcome(source_project):
     state, base, _, _, _ = source_project
-    result = research.run(state, "demo", [base + "/broken"], allow_private=True)
+    result = research.run(state, "demo", [base + "/broken"], research.ObservationOptions(allow_private=True))
     assert result["status"] == "failed" and result["finished"]
     assert research.get(State(state.root), "demo", result["id"])["status"] == "failed"
-    short = research.run(state, "demo", [base + "/short-body"], allow_private=True)
+    short = research.run(state, "demo", [base + "/short-body"], research.ObservationOptions(allow_private=True))
     assert short["status"] == "failed" and "Incomplete source" in short["error"]
     assert short["bytes"] == 5 and not short["results"]
 
@@ -221,7 +220,7 @@ def test_wall_deadline_covers_response_headers(source_project, monkeypatch):
     with ThreadPoolExecutor(max_workers=1) as executor:
         try:
             slow = executor.submit(research.run, state, "demo", [base + "/slow-headers"],
-                                   timeout=30, allow_private=True)
+                                   research.ObservationOptions(timeout=30, allow_private=True))
             assert started.wait(timeout=10)
             clock.value += 30
             result = slow.result(timeout=10)
@@ -238,7 +237,7 @@ def test_redirect_body_is_not_drained(source_project):
             # A draining client cannot reach /tiny while the redirect body is
             # withheld. Process startup and persistence need no speed threshold.
             redirected = executor.submit(research.run, state, "demo", [base + "/large-redirect"],
-                                         max_bytes=10, timeout=10, allow_private=True).result(timeout=15)
+                                         research.ObservationOptions(max_bytes=10, timeout=10, allow_private=True)).result(timeout=15)
             assert redirected["status"] == "succeeded" and redirected["bytes"] == 2
             assert redirected["results"][0]["final_url"] == base + "/tiny"
             assert source["redirect_followed_before_release"] is True
@@ -249,7 +248,7 @@ def test_redirect_body_is_not_drained(source_project):
 def test_cancellation_interrupts_response_headers(source_project):
     state, base, _, started, _ = source_project
     with ThreadPoolExecutor() as executor:
-        future = executor.submit(research.run, state, "demo", [base + "/slow-headers"], 1000, 10, True, "cancel-headers")
+        future = executor.submit(research.run, state, "demo", [base + "/slow-headers"], research.ObservationOptions(1000, 10, True, "cancel-headers"))
         assert started.wait(timeout=3)
         requested_at = time.monotonic()
         research.cancel(state, "demo", "cancel-headers")
@@ -259,7 +258,7 @@ def test_cancellation_interrupts_response_headers(source_project):
 
 def test_controller_crash_before_body_retains_uncertain_time_budget(source_project):
     state, base, _, started, _ = source_project
-    code = 'import ergora.improvement.research as research; from ergora.storage.state import State; import sys; research.run(State(sys.argv[1]),"demo",[sys.argv[2]],timeout=1,allow_private=True,run_id="header-crash")'
+    code = 'import ergora.improvement.research as research; from ergora.storage.state import State; import sys; research.run(State(sys.argv[1]),"demo",[sys.argv[2]],research.ObservationOptions(timeout=1,allow_private=True,run_id="header-crash"))'
     child = subprocess.Popen([sys.executable, "-c", code, str(state.root), base + "/slow-headers"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert started.wait(timeout=3)
@@ -267,13 +266,13 @@ def test_controller_crash_before_body_retains_uncertain_time_budget(source_proje
         child.kill()
         child.communicate(timeout=3)
     time.sleep(1.1)
-    resumed = research.run(State(state.root), "demo", [base + "/slow-headers"], timeout=1, allow_private=True, run_id="header-crash")
+    resumed = research.run(State(state.root), "demo", [base + "/slow-headers"], research.ObservationOptions(timeout=1, allow_private=True, run_id="header-crash"))
     assert resumed["status"] == "timed_out" and resumed["elapsed_seconds"] >= 1
 
 
 def test_controller_crash_does_not_spend_unconfirmed_transfer_budget_twice(source_project):
     state, base, source, started, release = source_project
-    code = 'import ergora.improvement.research as research; from ergora.storage.state import State; import sys; research.run(State(sys.argv[1]),"demo",[sys.argv[2]],max_bytes=100,timeout=10,allow_private=True,run_id="body-crash")'
+    code = 'import ergora.improvement.research as research; from ergora.storage.state import State; import sys; research.run(State(sys.argv[1]),"demo",[sys.argv[2]],research.ObservationOptions(max_bytes=100,timeout=10,allow_private=True,run_id="body-crash"))'
     child = subprocess.Popen([sys.executable, "-c", code, str(state.root), base + "/slow"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert started.wait(timeout=3)
@@ -282,7 +281,7 @@ def test_controller_crash_does_not_spend_unconfirmed_transfer_budget_twice(sourc
         child.communicate(timeout=3)
     release.set()
     requests = source["requests"]
-    resumed = research.run(State(state.root), "demo", [base + "/slow"], max_bytes=100, timeout=10, allow_private=True, run_id="body-crash")
+    resumed = research.run(State(state.root), "demo", [base + "/slow"], research.ObservationOptions(max_bytes=100, timeout=10, allow_private=True, run_id="body-crash"))
     assert resumed["status"] == "failed" and resumed["reserved_bytes"] > 0
     assert resumed["bytes"] + resumed["reserved_bytes"] >= 100
     assert source["requests"] == requests and not resumed["results"]
@@ -291,7 +290,7 @@ def test_controller_crash_does_not_spend_unconfirmed_transfer_budget_twice(sourc
 def test_snapshot_parent_sync_failure_keeps_the_previous_source_head(source_project, monkeypatch):
     state, base, source, _, _ = source_project
     url = base + "/page"
-    first = research.run(state, "demo", [url], allow_private=True)
+    first = research.run(state, "demo", [url], research.ObservationOptions(allow_private=True))
     assert first["status"] == "succeeded"
     source["text"] = "<p>Second observation</p>"
     original = research.fsync_directory
@@ -302,7 +301,7 @@ def test_snapshot_parent_sync_failure_keeps_the_previous_source_head(source_proj
         original(directory)
 
     monkeypatch.setattr(research, "fsync_directory", fail_source_parent)
-    failed = research.run(state, "demo", [url], allow_private=True)
+    failed = research.run(state, "demo", [url], research.ObservationOptions(allow_private=True))
     assert failed["status"] == "failed" and failed["results"] == []
     with state.connect() as db:
         head = db.execute("SELECT sha FROM source_heads WHERE project=? AND url=?", ("demo", url)).fetchone()
@@ -313,9 +312,9 @@ def test_snapshot_parent_sync_failure_keeps_the_previous_source_head(source_proj
 
 def test_pinned_https_handler_preserves_default_certificate_and_hostname_checks(monkeypatch):
     import ssl
-    from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request
+    from urllib.request import HTTPSHandler, Request
 
-    opener = research.pinned_opener([], HTTPRedirectHandler())
+    opener = urls.pinned_opener([])
     handler = next(item for item in vars(opener)["handlers"] if isinstance(item, HTTPSHandler))
     observed = []
 
@@ -333,7 +332,7 @@ def test_pinned_https_handler_preserves_default_certificate_and_hostname_checks(
 
 def test_pinned_opener_disables_environment_proxies_by_default(source_project, monkeypatch):
     import socket
-    from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
+    from urllib.request import HTTPSHandler, ProxyHandler, Request
 
     _, base, _, _, _ = source_project
     port = int(base.rsplit(":", 1)[1])
@@ -343,15 +342,15 @@ def test_pinned_opener_disables_environment_proxies_by_default(source_project, m
         monkeypatch.setenv(key, "")
 
     captured_proxies: list[ProxyHandler] = []
-    real_build_opener = research.build_opener
+    real_build_opener = urls.build_opener
 
     def spy_build_opener(*args):
         captured_proxies.extend(item for item in args if isinstance(item, ProxyHandler))
         return real_build_opener(*args)
 
-    monkeypatch.setattr(research, "build_opener", spy_build_opener)
+    monkeypatch.setattr(urls, "build_opener", spy_build_opener)
     addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
-    opener = research.pinned_opener(addresses, HTTPRedirectHandler())
+    opener = urls.pinned_opener(addresses)
     assert len(captured_proxies) == 1
     assert captured_proxies[0].proxies == {}  # pyright: ignore[reportAttributeAccessIssue]
     handlers = opener.handlers  # pyright: ignore[reportAttributeAccessIssue]
@@ -373,14 +372,6 @@ def test_pinned_opener_disables_environment_proxies_by_default(source_project, m
     monkeypatch.setattr(https_handler, "do_open", fake_do_open)
     opener.open(Request("https://example.test/resource"), timeout=5)
     assert seen_https == [("example.test", "https", "/resource")]
-
-    explicit_proxy = ProxyHandler({"http": "http://127.0.0.1:9"})
-    proxied = research.pinned_opener([], HTTPRedirectHandler(), proxy_handler=explicit_proxy)
-    proxied_handlers = [
-        item for item in proxied.handlers if isinstance(item, ProxyHandler)  # pyright: ignore[reportAttributeAccessIssue]
-    ]
-    assert proxied_handlers == [explicit_proxy]
-    assert explicit_proxy.proxies == {"http": "http://127.0.0.1:9"}  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_is_public_unicast_ip_and_resolve_target_reject_non_public_addresses(monkeypatch):
@@ -411,8 +402,8 @@ def test_is_public_unicast_ip_and_resolve_target_reject_non_public_addresses(mon
         "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
     )
     for addr in rejected:
-        assert research.is_public_unicast_ip(addr) is False, addr
-        assert research.is_public_unicast_ip(ipaddress.ip_address(addr)) is False, addr
+        assert urls.is_public_unicast_ip(addr) is False, addr
+        assert urls.is_public_unicast_ip(ipaddress.ip_address(addr)) is False, addr
         family = socket.AF_INET6 if ":" in addr else socket.AF_INET
         sockaddr = (addr, 443, 0, 0) if family == socket.AF_INET6 else (addr, 443)
         monkeypatch.setattr(
@@ -424,11 +415,11 @@ def test_is_public_unicast_ip_and_resolve_target_reject_non_public_addresses(mon
             research._resolve_target("https://example.test/page")
 
     for invalid in ("", "not-an-ip", "8.8.8.8/24"):
-        assert research.is_public_unicast_ip(invalid) is False, invalid
+        assert urls.is_public_unicast_ip(invalid) is False, invalid
 
     for allowed in ("8.8.8.8", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"):
-        assert research.is_public_unicast_ip(allowed) is True, allowed
-        assert research.is_public_unicast_ip(ipaddress.ip_address(allowed)) is True, allowed
+        assert urls.is_public_unicast_ip(allowed) is True, allowed
+        assert urls.is_public_unicast_ip(ipaddress.ip_address(allowed)) is True, allowed
         family = socket.AF_INET6 if ":" in allowed else socket.AF_INET
         sockaddr = (allowed, 443, 0, 0) if family == socket.AF_INET6 else (allowed, 443)
         expected = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
@@ -466,39 +457,56 @@ def test_resolve_target_rejects_control_characters_and_whitespace(monkeypatch):
         "https://@example.test/path",
         "https://:@example.test/path",
     ):
-        with pytest.raises(ValueError, match="control characters"):
+        with pytest.raises(ValueError, match="control characters|embedded credentials"):
             research._resolve_target(bad_url)
-    with pytest.raises(ValueError, match="control characters"):
+    with pytest.raises(ValueError, match="control characters|embedded credentials"):
         research._resolve_target(None)  # type: ignore[arg-type]
 
 
-def test_next_observation_repairs_an_incomplete_snapshot(source_project):
+def test_next_observation_rejects_an_incomplete_snapshot(source_project):
     state, base, _, _, _ = source_project
-    first = research.run(state, "demo", [base + "/page"], allow_private=True)
+    first = research.run(state, "demo", [base + "/page"], research.ObservationOptions(allow_private=True))
     snapshot = state.root / "sources" / "demo" / (first["results"][0]["sha"] + ".raw")
     snapshot.write_bytes(b"part")
-    observed = research.run(State(state.root), "demo", [base + "/page"], allow_private=True)
-    assert observed["status"] == "succeeded" and not observed["results"][0]["changed"]
-    assert "Version one" in research.proposal(state, "demo", first["results"][0]["proposal"])["text"]
+    observed = research.run(State(state.root), "demo", [base + "/page"], research.ObservationOptions(allow_private=True))
+    assert observed["status"] == "failed" and "snapshot changed" in observed["error"]
+    assert not observed["results"] and snapshot.read_bytes() == b"part"
 
 
-def test_controller_crash_at_atomic_snapshot_rename_can_resume(source_project):
+def test_controller_crash_after_exclusive_snapshot_publication_can_resume(source_project):
     state, base, _, _, _ = source_project
     code = '''import os,sys
 from pathlib import Path
 import ergora.improvement.research as research
 from ergora.storage.state import State
-original=Path.replace
-def crash_after_rename(path,target):
- result=original(path,target)
- if path.suffix==".part": os._exit(19)
- return result
-Path.replace=crash_after_rename
-research.run(State(Path(sys.argv[1])),"demo",[sys.argv[2]],allow_private=True,run_id="rename-crash")
+original=research.write_atomic_bytes
+def crash_after_publish(path,data,*,exclusive):
+ original(path,data,exclusive=exclusive)
+ if path.suffix==".raw": os._exit(19)
+research.write_atomic_bytes=crash_after_publish
+research.run(State(Path(sys.argv[1])),"demo",[sys.argv[2]],research.ObservationOptions(allow_private=True,run_id="rename-crash"))
 '''
     child = subprocess.run([sys.executable, "-c", code, str(state.root), base + "/page"], capture_output=True, text=True, timeout=10)
     assert child.returncode == 19, child.stderr
     assert research.get(state, "demo", "rename-crash")["status"] == "running"
-    resumed = research.run(state, "demo", [base + "/page"], allow_private=True, run_id="rename-crash")
+    resumed = research.run(state, "demo", [base + "/page"], research.ObservationOptions(allow_private=True, run_id="rename-crash"))
     assert resumed["status"] == "succeeded"
     assert "Version one" in research.proposal(state, "demo", resumed["results"][0]["proposal"])["text"]
+
+
+def test_project_identifiers_block_before_observation_but_preserve_public_commit_urls(source_project):
+    from ergora.improvement import research_gate
+
+    state, _, _, _, _ = source_project
+    project = state.project("demo")
+    repo = project["repo"]
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/team/example-source.git"],
+                   capture_output=True, check=True)
+    (state.root.parent / "repo" / "local_module.py").touch()
+    policy = {"project_terms": research_gate.project_terms(project)}
+    for term in ("example_source", "local module", "re-po", "demo"):
+        with pytest.raises(ValueError, match="sensitive"):
+            research_gate.admit_research_request({"queries": [term]}, policy=policy)
+    target = "https://api.github.com/repos/pytorch/pytorch/commits/" + "abcdef1234" * 4
+    request = {"queries": ["github.com/pytorch/pytorch"], "urls": [target]}
+    assert research_gate.admit_research_request(request, policy=policy)[0]["urls"] == [target]

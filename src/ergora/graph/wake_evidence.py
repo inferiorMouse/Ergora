@@ -322,8 +322,6 @@ def checked_readback(opening, run_id, waits, observation):
         raise ValueError('Campaign readback requires its declared task')
     waiting = None if waits is None else waits.get(task['task_id'])
     training = training_readback_task(task)
-    screen = training_screen_task(task)
-    release = training_gpu_release_task(task)
     grant = readback_grant(opening, run_id, task, waiting)
     reference = readback_reference(grant)
     fields = {'status', 'activity_id', *reference}
@@ -332,29 +330,7 @@ def checked_readback(opening, run_id, waits, observation):
         raise ValueError('Campaign readback differs from its original training grant and window' if training else
                          'Campaign readback differs from its original wait and window')
     if status == 'available':
-        source_digests = (() if release else TRAINING_SCREEN_DIGESTS if screen else
-                          TRAINING_RESULT_DIGESTS if training else FIXED_CHECK_TERMINAL)
-        digests = {*source_digests, 'observation_sha256', 'reader_cleanup_sha256'}
-        proof = digests | {'local_gpu_lease'} if training else digests
-        if screen:
-            proof = proof.union(TRAINING_SCREEN_PROOF)
-        if 'recovery_activity_id' in observation:
-            if (receipt_recovery_activity(task) is None
-                    or observation['recovery_activity_id'] != receipt_recovery_id(grant)):
-                raise ValueError('Campaign receipt recovery differs from the original read grant')
-            fields.add('recovery_activity_id')
-            digests.add('recovery_receipt_sha256')
-            proof.add('recovery_receipt_sha256')
-        if 'reobservation_activity_id' in observation:
-            if (not reobservation_task(task) or observation['reobservation_activity_id'] != reobservation_id(grant)):
-                raise ValueError('Campaign re-observation differs from the original read grant')
-            fields.add('reobservation_activity_id')
-            digests.add('reobservation_interruption_sha256')
-            proof.add('reobservation_interruption_sha256')
-        if (observation.keys() == fields | proof and all(sha256(observation[key]) for key in digests)
-                and (not screen or _screen_decision_matches(observation, task['source']['locator']))
-                and (not release or _training_gpu_release_matches(observation, task['source']['locator']))
-                and (not training or release or _training_lease_matches(observation, task['source']['locator']['attempt_sha256']))):
+        if _available_readback_matches(task, grant, observation, fields):
             return observation
     elif status == 'unknown':
         if observation.keys() == fields | {'reason'} and observation['reason'] in (
@@ -364,3 +340,32 @@ def checked_readback(opening, run_id, waits, observation):
     elif status in ('armed', 'scheduled') and observation.keys() == fields:
         return observation
     raise ValueError('Campaign readback state differs from its original evidence')
+
+
+def _available_readback_matches(task, grant, observation, fields):
+    training = training_readback_task(task)
+    screen = training_screen_task(task)
+    release = training_gpu_release_task(task)
+    source_digests = (() if release else TRAINING_SCREEN_DIGESTS if screen else
+                      TRAINING_RESULT_DIGESTS if training else FIXED_CHECK_TERMINAL)
+    digests = {*source_digests, 'observation_sha256', 'reader_cleanup_sha256'}
+    fields = set(fields)
+    if training:
+        fields.add('local_gpu_lease')
+    if screen:
+        fields.update(TRAINING_SCREEN_PROOF)
+    if 'recovery_activity_id' in observation:
+        if (receipt_recovery_activity(task) is None
+                or observation['recovery_activity_id'] != receipt_recovery_id(grant)):
+            raise ValueError('Campaign receipt recovery differs from the original read grant')
+        fields.add('recovery_activity_id')
+        digests.add('recovery_receipt_sha256')
+    if 'reobservation_activity_id' in observation:
+        if (not reobservation_task(task) or observation['reobservation_activity_id'] != reobservation_id(grant)):
+            raise ValueError('Campaign re-observation differs from the original read grant')
+        fields.add('reobservation_activity_id')
+        digests.add('reobservation_interruption_sha256')
+    return (observation.keys() == fields | digests and all(sha256(observation[key]) for key in digests)
+            and (not screen or _screen_decision_matches(observation, task['source']['locator']))
+            and (not release or _training_gpu_release_matches(observation, task['source']['locator']))
+            and (not training or release or _training_lease_matches(observation, task['source']['locator']['attempt_sha256'])))

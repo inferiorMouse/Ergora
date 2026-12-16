@@ -246,7 +246,8 @@ def _proposal(packet, proposal):
             "causal_discriminator": proposal.get("causal_discriminator")}
 
 
-def record_triage_decision(state, *, optimization_id, expected_revision, decision_kind, **decision):
+def record_triage_decision(state, *, optimization_id, expected_revision, decision_kind, read_projection, **decision):
+    incident_clusters.require_projection_reader(read_projection)
     if decision_kind == "NoChange" and decision.get("reason") in NO_CHANGE_REASONS and set(decision) == {"reason"}:
         return _transition(state, optimization_id, expected_revision, {"reserved", "diagnosing"}, "no_change",
                            decision_kind=decision_kind, **decision)
@@ -256,8 +257,11 @@ def record_triage_decision(state, *, optimization_id, expected_revision, decisio
         doc = _load(db, optimization_id, expected_revision)
     packet = json.loads(blobs.get_blob(state, doc["packet_blob"]))
     fields = _proposal(packet, decision["proposal"])
-    fields["evidence_refs"] = incident_clusters.verify_triage_evidence(state, packet, fields["cluster_key"])
-    fields["failure_classes"] = sorted({item["taxonomy"] for item in packet["incidents"]})
+    fields.update(
+        evidence_refs=incident_clusters.verify_triage_evidence(
+            state, packet, fields["cluster_key"], read_projection=read_projection),
+        failure_classes=sorted({item["taxonomy"] for item in packet["incidents"]}),
+    )
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] not in {"reserved", "diagnosing"}:
@@ -268,10 +272,9 @@ def record_triage_decision(state, *, optimization_id, expected_revision, decisio
         return _save(db, current, "proposed", decision_kind=decision_kind, **fields)
 
 
-def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None):
+def triage_packet(state, *, packet, read_projection, project=None, policy=None):
+    incident_clusters.require_projection_reader(read_projection)
     policy = dict(policy or {})
-    if budget_ratio is not None:
-        policy["budget_ratio"] = budget_ratio
     decision = policy.pop("decision", None)
     doc = reserve_triage(state, project=project or packet.get("project"), packet=packet, policy=policy)
     if doc["status"] != "reserved":
@@ -284,7 +287,8 @@ def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None
         decision = {"decision_kind": "NoChange", "reason": reason}
     if not isinstance(decision, dict) or "decision_kind" not in decision:
         raise ValueError("Invalid triage decision")
-    return record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"], **decision)
+    return record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"],
+                                  read_projection=read_projection, **decision)
 
 
 def list_optimizations(state, *, project=None):
@@ -471,8 +475,7 @@ def record_verification_and_adopt(state, *, optimization_id, expected_revision, 
 
 
 def assess_adoption(state, *, optimization_id, read_projection, after_runs=None):
-    if not callable(read_projection):
-        raise TypeError("Expected an incident projection reader")
+    incident_clusters.require_projection_reader(read_projection)
     with state.connect() as db:
         doc = _load(db, optimization_id)
         _require_head(db, doc)

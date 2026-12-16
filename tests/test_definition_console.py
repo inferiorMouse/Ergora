@@ -423,3 +423,29 @@ def test_document_conversion_bounds_parser_work_before_publication(library_conso
     client, _ = library_console
     response = client.post('/api/definition-documents/convert', json={'text': text, 'format': format})
     assert response.status_code == 400 and '64 levels / 100000 values' in response.json()['error']
+
+
+def test_console_research_forms_use_packaged_schema_and_typed_fields(library_console):
+    from ergora._paths import DATA_ROOT
+
+    client, _ = library_console
+    tools = client.get("/api/bootstrap").json()["tools"]
+    manifest = json.loads((DATA_ROOT / "components.json").read_bytes())["components"]
+    for layer, tool in (("research", "urls"), ("research", "search-endpoint"), ("memory", "reme"),
+                        ("tracker", "github"), ("tracker", "gitlab")):
+        entry = next(item for item in tools[layer] if item["tool"] == tool)
+        schema = entry["configuration"]
+        fields = schema["properties"]
+        assert schema == manifest[tool]["configuration"]
+        assert fields["proxy_mode"]["enum"] == ["direct", "env", "explicit"]
+        assert fields["proxy_mode"]["type"] == fields["proxy_url"]["type"] == "string"
+        assert fields["no_proxy"]["type"] == "array"
+        assert all(fields[key]["title"] for key in ("proxy_mode", "proxy_url", "no_proxy"))
+        if layer == "research":
+            assert "research.readonly" in entry["operations"]
+            assert all(fields[key]["title"] for key in fields if key != "tool")
+            assert fields["trust_proxy_egress"]["type"] == fields["allow_private"]["type"] == "boolean"
+            assert fields["allowed_hosts"]["type"] == fields["deny_terms"]["type"] == "array"
+        if tool == "search-endpoint":
+            assert "endpoint" in schema["required"] and fields["endpoint"]["format"] == "uri"
+            assert entry["installed"] is None and entry["operations"] == ["research.readonly"]

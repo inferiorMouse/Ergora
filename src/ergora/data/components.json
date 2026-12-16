@@ -527,6 +527,30 @@
             "type": "string",
             "title": "凭据环境变量名（可选）",
             "minLength": 1
+          },
+          "proxy_mode": {
+            "type": "string",
+            "title": "代理模式",
+            "enum": [
+              "direct",
+              "env",
+              "explicit"
+            ],
+            "default": "direct"
+          },
+          "no_proxy": {
+            "type": "array",
+            "title": "不使用代理的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "proxy_url": {
+            "type": "string",
+            "title": "HTTP 代理地址",
+            "format": "uri",
+            "minLength": 1
           }
         },
         "required": [
@@ -584,7 +608,8 @@
       "capabilities": [],
       "operations": {
         "research": [
-          "research.run"
+          "research.run",
+          "research.readonly"
         ]
       },
       "platforms": [],
@@ -594,10 +619,141 @@
         "properties": {
           "tool": {
             "const": "urls"
+          },
+          "proxy_mode": {
+            "type": "string",
+            "title": "代理模式",
+            "enum": [
+              "direct",
+              "env",
+              "explicit"
+            ],
+            "default": "direct"
+          },
+          "no_proxy": {
+            "type": "array",
+            "title": "不使用代理的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "proxy_url": {
+            "type": "string",
+            "title": "HTTP 代理地址",
+            "format": "uri",
+            "minLength": 1
+          },
+          "trust_proxy_egress": {
+            "type": "boolean",
+            "title": "信任代理解析目标地址"
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "title": "允许访问的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "allow_private": {
+            "type": "boolean",
+            "title": "允许访问私有地址"
+          },
+          "deny_terms": {
+            "type": "array",
+            "title": "禁止发送的关键词",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         },
         "required": [
           "tool"
+        ],
+        "additionalProperties": false
+      },
+      "note": "",
+      "installation": null
+    },
+    "search-endpoint": {
+      "kind": "support",
+      "implementation": "search-endpoint",
+      "layers": [
+        "research"
+      ],
+      "capabilities": [],
+      "operations": {
+        "research": [
+          "research.readonly"
+        ]
+      },
+      "platforms": [],
+      "probe": "remote",
+      "configuration": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "const": "search-endpoint"
+          },
+          "proxy_mode": {
+            "type": "string",
+            "title": "代理模式",
+            "enum": [
+              "direct",
+              "env",
+              "explicit"
+            ],
+            "default": "direct"
+          },
+          "no_proxy": {
+            "type": "array",
+            "title": "不使用代理的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "proxy_url": {
+            "type": "string",
+            "title": "HTTP 代理地址",
+            "format": "uri",
+            "minLength": 1
+          },
+          "trust_proxy_egress": {
+            "type": "boolean",
+            "title": "信任代理解析目标地址"
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "title": "允许访问的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "allow_private": {
+            "type": "boolean",
+            "title": "允许访问私有地址"
+          },
+          "deny_terms": {
+            "type": "array",
+            "title": "禁止发送的关键词",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "搜索服务地址",
+            "format": "uri"
+          }
+        },
+        "required": [
+          "tool",
+          "endpoint"
         ],
         "additionalProperties": false
       },
@@ -750,6 +906,30 @@
               "pattern": "\\s"
             },
             "default": "2022-11-28"
+          },
+          "proxy_mode": {
+            "type": "string",
+            "title": "代理模式",
+            "enum": [
+              "direct",
+              "env",
+              "explicit"
+            ],
+            "default": "direct"
+          },
+          "no_proxy": {
+            "type": "array",
+            "title": "不使用代理的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "proxy_url": {
+            "type": "string",
+            "title": "HTTP 代理地址",
+            "format": "uri",
+            "minLength": 1
           }
         },
         "required": [
@@ -817,6 +997,30 @@
               "pattern": "\\s"
             },
             "description": "Optional environment variable name; omit for anonymous public reads"
+          },
+          "proxy_mode": {
+            "type": "string",
+            "title": "代理模式",
+            "enum": [
+              "direct",
+              "env",
+              "explicit"
+            ],
+            "default": "direct"
+          },
+          "no_proxy": {
+            "type": "array",
+            "title": "不使用代理的主机",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "proxy_url": {
+            "type": "string",
+            "title": "HTTP 代理地址",
+            "format": "uri",
+            "minLength": 1
           }
         },
         "required": [

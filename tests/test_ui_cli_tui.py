@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
@@ -13,9 +14,9 @@ import pytest
 from fixtures.agents_support import create_agent_project
 
 from ergora.agents import run_inspection, run_records, session_records
-from ergora.autopilot import engine, handoff, profiles
+from ergora.autopilot import engine, handoff, profiles, supervisor
 from ergora.evidence import agent_sources
-from ergora.interfaces import brand, cli, keybindings, tui, ui_cli
+from ergora.interfaces import _tui_input, _tui_progress, brand, cli, keybindings, tui, ui_cli
 from ergora.storage.state import State
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -170,9 +171,98 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
     monkeypatch.setattr(subprocess, "run", _raise_timeout)
     timeout_res = shell_session.handle_line("!sleep 60")
     assert timeout_res.status == "error" and "timed out" in timeout_res.output
-    assert len(tui._truncate_output("x" * 10_000, limit=100)) < 160
+    assert len(_tui_input.truncate_output("x" * 10_000, limit=100)) < 160
 
     assert session.handle_line("/exit").should_exit is True
+
+
+@pytest.mark.parametrize("command", ["/goal confirm", "/goal replacement --yes", "/goal pause", "/goal resume", "/stop"])
+def test_failed_goal_save_preserves_contract_mode_and_checkpoints(tmp_path, monkeypatch, command):
+    session = tui.TuiSession(State(tmp_path))
+    assert session.handle_line("/goal original --yes").status == "ok"
+    if command == "/goal resume":
+        assert session.handle_line("/goal pause").status == "ok"
+    session.handle_line("/goal amend pending")
+    session.handle_line("/plan")
+    previous = session.goal_state.to_dict()
+    checkpoints = list(session.checkpoints)
+
+    def fail_save(state, session_id, contract, *, project):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(supervisor, "sync_goal_contract", fail_save)
+    result = session.handle_line(command)
+    assert result.status == "error" and "write failed" in result.output
+    assert result.data["goal"] == session.goal_state.to_dict() == previous
+    assert session.mode == "plan" and session.checkpoints == checkpoints
+
+
+@pytest.mark.parametrize("command", ["/status", "/autopilot panel"])
+def test_idle_progress_is_read_once(tmp_path, monkeypatch, command):
+    session = tui.TuiSession(State(tmp_path))
+    calls = []
+
+    def read_session(state, session_id):
+        calls.append(session_id)
+        return {"active_run_id": None}
+
+    monkeypatch.setattr(supervisor, "load_session", read_session)
+    class App:
+        def create_background_task(self, coroutine):
+            return asyncio.create_task(coroutine)
+
+    reads = []
+    original = session.autopilot_progress_snapshot
+
+    def snapshot(*, events_limit):
+        reads.append(events_limit)
+        return original(events_limit=events_limit)
+
+    monkeypatch.setattr(session, "autopilot_progress_snapshot", snapshot)
+    assert session.handle_line(command).status == "ok"
+    assert calls == [session.supervisor_session_id]
+    reads.clear()
+    session.cached_autopilot_progress = {"run_id": "stale"}
+    result = asyncio.run(tui._execute_terminal_line(session, command, lambda *a, **kw: None, App()))
+    assert result == (False, "Ready")
+    assert len(reads) == 1 and session.cached_autopilot_progress is None
+
+
+def test_poll_retains_heartbeats_across_read_errors_and_resets_on_run_change(
+    tmp_path, monkeypatch, multi_leaf_autopilot_run,
+):
+    state = State(tmp_path)
+    cursor = _tui_progress.AutopilotPollCursor()
+    runs = iter(["first", "first", "first", "second", None])
+    monkeypatch.setattr(supervisor, "load_session", lambda *_: {"active_run_id": next(runs)})
+    run = {
+        **multi_leaf_autopilot_run, "config": {"budget": {"max_rounds": 3}},
+        "in_flight": {"agent_run_id": "worker", "node": "root/author"},
+    }
+    monkeypatch.setattr(engine, "inspect_run", lambda _, run_id: {**run, "run_id": run_id})
+    reads = []
+
+    def read_events(state, run_id, *, after_seq, limit):
+        reads.append((run_id, after_seq))
+        if len(reads) == 2:
+            raise OSError("busy")
+        if len(reads) == 1:
+            event = {"event": "leaf_heartbeat", "details": {"agent_run_id": "worker", "elapsed_seconds": 4.2}}
+            return {"events": [event], "last_seq": 7, "latest_seq": 7}
+        return {"events": [], "last_seq": after_seq, "latest_seq": after_seq}
+
+    monkeypatch.setattr(engine, "read_run_events", read_events)
+    poll = _tui_progress.fetch_live_autopilot_update
+    events, _ = poll(state, "session", cursor)
+    assert len(events) == 1
+    assert poll(state, "session", cursor) == ([], {"error": "busy"})
+    events, snapshot = poll(state, "session", cursor)
+    assert not events and snapshot and snapshot["active_leaves"][0]["elapsed_seconds"] == 4.2
+    _, snapshot = poll(state, "session", cursor)
+    assert snapshot and snapshot["recent_events"] == [] and snapshot["active_leaves"][0]["elapsed_seconds"] == 0
+    assert reads == [("first", 0), ("first", 7), ("first", 7), ("second", 0)]
+    assert poll(state, "session", cursor) == ([], None)
+    assert cursor == _tui_progress.AutopilotPollCursor()
 
 
 def test_run_tui_non_tty_scripted_loop_and_ci_banner(tmp_path: Path):
@@ -334,7 +424,7 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
         "round": 1, "max_rounds": 1, "mode": "text-only", "max_concurrency": 1, "completed_leaves": 12,
         "total_leaves": 12, "elapsed_seconds": 1.0, "pending_checkpoint": decision,
     }
-    assert f"decision={decision_id}" in tui._format_autopilot_panel_text(snapshot)
+    assert f"decision={decision_id}" in _tui_progress.format_autopilot_panel_text(snapshot)
 
     def decide(_state, _run_id, _action, options, **_kwargs):
         assert options.expected_decision_id == decision_id

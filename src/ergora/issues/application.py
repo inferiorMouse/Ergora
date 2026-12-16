@@ -59,14 +59,14 @@ def show(state: State, project_id: str, issue_id: str) -> dict:
 def remote_candidate(state: State, project_id: str, task_id: str, expected_revision: int, *,
                      run_id: str, candidate_sha: str, base_branch: str) -> dict:
     """Compare original exported content with current local and remote refs; persist nothing."""
-    from ergora.issues.candidates import exported_source_candidate
+    from ergora.issues.candidates import ExportCandidate, exported_source_candidate
     from ergora.storage import candidate_exports as tasks
 
     project = state.project(project_id)
     _revision(project, expected_revision)
     configuration = projects.effective_configuration(project)
     binding = configuration['layers']['tracker']['binding']
-    saved, task = exported_source_candidate(state, project, binding, task_id, run_id, candidate_sha)
+    saved, task = exported_source_candidate(state, project, binding, ExportCandidate(task_id, run_id, candidate_sha))
     local = tasks.inspect_export(state, project_id, task_id, run_id=run_id,
                                 candidate_sha=candidate_sha, base_branch=base_branch)
     if local['export']['intent_sha256'] != task['export_intent_sha256']:
@@ -152,13 +152,13 @@ def review_link(state: State, project_id: str, digest: str) -> dict:
 def link_review(state: State, project_id: str, task_id: str, expected_revision: int, *,
                 run_id: str, candidate_sha: str, base_branch: str, review_number: str, reason: str) -> dict:
     """Associate one existing native review with the original candidate; never mutate the provider."""
-    from ergora.issues.candidates import exported_source_candidate
+    from ergora.issues.candidates import ExportCandidate, exported_source_candidate
 
     project = state.project(project_id)
     _revision(project, expected_revision)
     contracts.validate(reason, contracts.CANDIDATE_REVIEW_CONTEXT['properties']['reason'], 'Review context reason')
     binding = projects.effective_configuration(project)['layers']['tracker']['binding']
-    saved, task = exported_source_candidate(state, project, binding, task_id, run_id, candidate_sha)
+    saved, task = exported_source_candidate(state, project, binding, ExportCandidate(task_id, run_id, candidate_sha))
     scope = _review_scope(project_id, task)
     query = 'SELECT * FROM candidate_review_links WHERE project=? AND scope=?'
 

@@ -6,6 +6,9 @@ import re
 import pytest
 from fixtures.console import CONSOLE_DIR, run_console
 
+from ergora.configuration import bindings
+from ergora.operations import tools
+
 FORBIDDEN_DOM_SINK_PATTERNS = (
     r"\.\s*innerHTML\b",
     r"\.\s*outerHTML\b",
@@ -412,3 +415,51 @@ def test_studio_palette_and_tools_view_wire_role_matrix():
     assert 'import { roleMatrixPanel, summarizeBinding } from "./role-matrix.js";' in tools_text
     assert "roleMatrixPanel(data, base, { refresh })" in tools_text
     assert "modelCatalog: app.bootstrap?.model_catalog || null" in tools_text
+
+
+def test_research_binding_fields_round_trip_catalog_booleans():
+    result = run_console("const components = " + json.dumps(tools.catalog()["research"]) + ";", """
+const { bindingFields } = await import('./binding-fields.js');
+const saved = [];
+for (const component of components) {
+  const initial = {allow_private: true, trust_proxy_egress: false, endpoint: 'https://search.example/query'};
+  const fields = bindingFields(component, initial);
+  for (const name of ['allow_private', 'trust_proxy_egress']) {
+    const control = fields.element.querySelector('[name="' + name + '"]');
+    assert.equal(control.tagName, 'INPUT');
+    assert.equal(control.getAttribute('type'), 'checkbox');
+    assert.equal(control.required, false);
+    assert.equal(control.checked, initial[name]);
+    assert.equal(fields.read()[name], initial[name]);
+    control.checked = !control.checked;
+    assert.equal(fields.read()[name], !initial[name]);
+  }
+  saved.push(fields.read());
+}
+console.log(JSON.stringify(saved));
+""")
+    saved = json.loads(result)
+    assert {item["tool"] for item in saved} == {"urls", "search-endpoint"}
+    for item in saved:
+        bindings.validate_binding("research", item)
+
+
+def test_research_view_uses_catalog_operations_and_preserves_history():
+    run_console("const components = " + json.dumps(tools.catalog()["research"]) + ";", """
+const { app } = await import('./state.js');
+const { researchView } = await import('./research.js');
+app.bootstrap = {tools: {research: components}};
+function render(tool) {
+  const data = {project: {id: 'demo'}, configuration: {layers: {research: {binding: {tool}}}},
+    research: {proposals: [], runs: [{id: 'prior-run', status: 'succeeded', bytes: 5}]}};
+  body.replaceChildren(...researchView(data, '/demo', {}));
+  assert.ok(body.textContent.includes('prior-run'));
+  return body.querySelector('[name="urls"]');
+}
+assert.equal(render('urls').tagName, 'TEXTAREA');
+assert.equal(render('search-endpoint'), null);
+assert.equal(body.querySelector('form'), null);
+assert.ok(body.textContent.includes('ergora project research query demo'));
+components.find(c => c.tool === 'urls').operations = [];
+assert.equal(render('urls'), null);
+""")

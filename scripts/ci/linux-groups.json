@@ -76,6 +76,7 @@
       "tests/test_issue_tasks.py",
       "tests/test_processes.py",
       "tests/test_project_configuration.py",
+      "tests/test_research_egress_and_clustering.py",
       "tests/test_rsi_incident_replay.py",
       "tests/test_skills_evaluation.py",
       "tests/test_stage2_workspace_loop.py",

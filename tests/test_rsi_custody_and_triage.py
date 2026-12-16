@@ -14,6 +14,7 @@ from fixtures import workflow_support
 from ergora.autopilot import _sources, engine, observer_input
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import incident_clusters
 from ergora.improvement import rsi_custody as rsi
 from ergora.interfaces import cli
 from ergora.operations import experience
@@ -33,7 +34,7 @@ def _cli(state, capsys, *args):
     return json.loads(result.out)
 
 
-def _seed(state, rid, *, digest=None, failure=None, workflow="review"):
+def _seed(state, rid, *, digest=None, failure=None, workflow="review", retry=True):
     status = "failed" if failure else "completed"
     stamp = now()
     run = {"run_id": rid, "project": "demo", "workflow": {"id": workflow}, "selected_digest": digest,
@@ -41,7 +42,7 @@ def _seed(state, rid, *, digest=None, failure=None, workflow="review"):
     with state.transaction() as db:
         db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
                    (rid, "demo", status, json.dumps(run), stamp))
-        for seq in range(1, 5 if failure else 3):
+        for seq in range(1, 5 if failure and retry else 3):
             kind = "leaf_dispatched" if seq % 2 else ("leaf_failed" if failure else "leaf_completed")
             details = {"agent_run_id": rid + str((seq + 1) // 2), "node": _NODE, "round": 1}
             if kind == "leaf_dispatched":
@@ -103,7 +104,8 @@ def _stage(state, packet, replay, **updates):
     proposal = {**_proposal(packet, replay), **updates}
     doc = rsi.reserve_triage(state, project="demo", packet=packet)
     return rsi.record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"],
-                                      decision_kind="RsiProposal", proposal=proposal)
+                                      decision_kind="RsiProposal", proposal=proposal,
+                                      read_projection=observer_input.read_incident_projection)
 
 
 def _verify(state, doc, replay):
@@ -298,7 +300,8 @@ def test_no_change_single_layer_and_key_stability(state, packet, replay):
             _stage(state, packet, replay, layer=layer)
     doc = rsi.reserve_triage(state, project="demo", packet=packet)
     args = {"optimization_id": doc["id"], "expected_revision": doc["revision"], "decision_kind": "NoChange"}
-    with pytest.raises(ValueError):
+    args["read_projection"] = observer_input.read_incident_projection
+    with pytest.raises(ValueError, match="Expected NoChange"):
         rsi.record_triage_decision(state, **args, reason="skip")
     result = rsi.record_triage_decision(state, **args, reason="not_reproduced")
     assert result["status"] == "no_change" and "builder" not in result
@@ -317,9 +320,25 @@ def test_no_change_single_layer_and_key_stability(state, packet, replay):
     ("native process cleanup unconfirmed", "infra_host_defect"),
 ])
 def test_production_failure_classes(state, error, expected):
-    _seed(state, "f"*16, failure=error)
+    _seed(state, "f"*16, failure=error, retry=False)
     clusters = experience.cluster_failures(state)["clusters"]
     assert next(g for g in clusters if g["signature"] == error)["taxonomy"] == expected
+
+
+def test_triage_selects_only_the_escalating_retry(state):
+    ids = ["e" * 16, "f" * 16]
+    for rid in ids:
+        _seed(state, rid, failure="invalid tool")
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="one")
+    group, = packet["incidents"]
+    assert group["taxonomy"] == "infra_host_defect" and group["run_ids"] == ids
+    refs = incident_clusters.verify_triage_evidence(
+        state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
+    assert refs == [ref["ref_id"] for ref in packet["evidence_refs"] if ref["key"] == 4]
+    group.update(taxonomy="infra_agent_caused", cluster_key=canonical_sha256(["infra_agent_caused", _NODE, "signature", "invalid tool"]))
+    with pytest.raises(ValueError, match="Failure absent"):
+        incident_clusters.verify_triage_evidence(
+            state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
 
 
 def test_triage_skill_sync():
@@ -462,6 +481,29 @@ def _native_run(state, digest=None):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+def test_reservation_rechecks_disk_receipt_without_sqlite_drift(base, monkeypatch, replay):
+    state = _native_project(base, monkeypatch)
+    failed = [_native_run(state) for _ in range(2)]
+    ids = [run["run_id"] for run in failed]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="receipt")
+    assert all("verified_attempts" not in item for item in packet["runs"])
+    reserved = experience.triage_packet(state, packet=packet)
+    assert reserved["status"] == "reserved"
+    path = state.root / "runs" / failed[0]["node_states"][_NODE]["last_run_id"] / "stage-timing.json"
+    path.chmod(0o600)
+    path.write_bytes(b"{}")
+    assert observer_input.read_incident_projection(state, ids[0], project="demo")["completeness"] == "incomplete"
+    with state.connect() as db:
+        for run in packet["runs"]:
+            row = db.execute("""SELECT fencing_epoch, (SELECT max(seq) FROM autopilot_events WHERE run_id=?)
+                                FROM autopilot_runs WHERE run_id=?""", (run["run_id"], run["run_id"])).fetchone()
+            assert tuple(row) == (run["fencing_epoch"], run["latest_seq"])
+    with pytest.raises(ValueError, match="Incident snapshot changed"):
+        experience.record_triage_decision(state, optimization_id=reserved["id"], expected_revision=reserved["revision"],
+                                          decision_kind="RsiProposal", proposal=_proposal(packet, replay))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 def test_native_receipts_bind_incidents_and_downstream_completion(base, monkeypatch, replay):
     state = _native_project(base, monkeypatch)
     failed = [_native_run(state) for _ in range(2)]
@@ -580,3 +622,45 @@ def test_read_only_verification_and_decision_inventory(state, packet):
             verify_blob(state, invalid)
     assert rsi.list_optimizations(state)["decisions"] == [reservation]
     assert files() == before
+
+
+def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(state, packet):
+    digest = "e" * 64
+    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+    for letter, error in zip("bcd", ("guard rejected", "gateway 503", "budget exhausted"), strict=True):
+        _seed(state, letter * 16, digest=digest, failure=error)
+    metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
+    assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["budget_exhausted"]
+    record = rsi.reserve_triage(state, project="demo", packet=packet)
+    assert experience.show_run(state, _FIRST)["decisions"] == [record]
+    assert experience.show_run(state, "b" * 16)["decisions"] == []
+
+
+def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, packet):
+    rid, digest = "c" * 16, "f" * 64
+    doc = {"project": "demo", "adopted_at": now(), "selected_digest": digest, "applicability_scope": {},
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+    _seed(state, rid, digest=digest)
+    with state.transaction() as db:
+        db.execute("DELETE FROM autopilot_events WHERE run_id=? AND seq=2", (rid,))
+        for seq, kind in enumerate(("leaf_failed", "transport_retry", "leaf_dispatched", "leaf_completed"), 2):
+            details = {"agent_run_id": rid + ("1" if seq <= 3 else "2"), "node": _NODE, "round": 1}
+            if kind == "leaf_failed":
+                details["error"] = "connection reset"
+            event = {"event": kind, "details": details, "timestamp": now(), "seq": seq, "run_id": rid}
+            db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, seq, kind, now(), json.dumps(event)))
+    metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
+    assert metrics["eligible_exposures"] == 1 and metrics["verified_completion_rate"] == 1
+    assert metrics["new_failure_classes"] == []
+
+
+def test_triage_rejects_missing_reader_before_reservation_or_decision(state, packet):
+    with pytest.raises(TypeError, match="Expected an incident projection reader"):
+        rsi.triage_packet(state, packet=packet, read_projection=None)
+    with pytest.raises(TypeError, match="Expected an incident projection reader"):
+        rsi.record_triage_decision(state, optimization_id="unused", expected_revision=1, decision_kind="NoChange",
+                                   reason="not_reproduced", read_projection=None)
+    with pytest.raises(TypeError, match="Expected an incident projection reader"):
+        incident_clusters.verify_triage_evidence(state, packet, packet["incidents"][0]["cluster_key"], read_projection=None)
+    assert not rsi.list_optimizations(state)["decisions"]

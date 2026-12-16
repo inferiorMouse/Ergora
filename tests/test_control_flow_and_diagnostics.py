@@ -28,7 +28,7 @@ from ergora.autopilot import (
 from ergora.configuration import catalog, role_contracts
 from ergora.definitions import graph_contracts, workflows
 from ergora.graph import kernel
-from ergora.interfaces import cli, tui
+from ergora.interfaces import _tui_progress, cli
 from ergora.runtime import processes
 from ergora.storage.state import State, now
 
@@ -160,9 +160,9 @@ def test_budget_before_first_attempt_and_concurrency(project):
     events = engine.read_run_events(state, run["run_id"])
     for record in (run["admission"], events["events"][0]["details"]):
         assert record["effective_max_concurrency"] == 1 and record["configured_max_concurrency"] == 3
-    snapshot = tui._snapshot_from_run_and_events(run, events)
-    assert "max_concurrency=1" in tui._format_autopilot_panel_text(snapshot)
-    assert tui._snapshot_from_run_and_events({**run, "admission": {}}, events)["max_concurrency"] == 3
+    snapshot = _tui_progress.snapshot_from_run_and_events(run, events)
+    assert "max_concurrency=1" in _tui_progress.format_autopilot_panel_text(snapshot)
+    assert _tui_progress.snapshot_from_run_and_events({**run, "admission": {}}, events)["max_concurrency"] == 3
     resumed = engine.decide_run(state, run["run_id"], "extend", options=engine.DecisionOptions(
         expected_decision_id=pending["decision_id"], wall_seconds=60, leaf_runner=runner))
     assert resumed["status"] == "awaiting_acceptance", resumed["stop_reason"]

@@ -713,9 +713,13 @@ def test_http_execution_budgets_require_json_integers(console, monkeypatch, rout
     client, state, _ = console
     accepted = []
 
-    def observe_call(application_state, project_id, *args):
+    def observe_call(application_state, project_id, *args, public_binding=None):
         assert application_state.root == state.root and project_id == "demo"
-        accepted.append(args[budget_offset:budget_offset + len(limits)])
+        if route == "research-runs":
+            assert public_binding["tool"] == "urls"
+            accepted.append((args[1].max_bytes, args[1].timeout))
+        else:
+            accepted.append(args[budget_offset:budget_offset + len(limits)])
         return {"status": "fixture"}
 
     monkeypatch.setattr(service, observe_call)
@@ -814,3 +818,181 @@ def test_web_hardening_blank_token_security_headers_lock_conflict_and_handoff_cl
     assert conflict.status_code == 409
     assert "busy" in conflict.json()["error"]
     assert conflict.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.parametrize("policy", [
+    {"allow_private": True},
+    {"proxy_mode": "explicit", "proxy_url": "http://127.0.0.1:8080"},
+    {"proxy_mode": "explicit", "proxy_url": "http://[::1]/"},
+    {"proxy_mode": "explicit", "proxy_url": "http://gateway.internal/"},
+])
+def test_http_research_rejects_private_binding_on_write_and_run(console, policy):
+    client, state, _ = console
+    binding = {"tool": "urls", **policy}
+    response = client.put("/api/projects/demo/bindings/research", json={"binding": binding, "revision": 1})
+    assert response.status_code == 400 and "opt-in" in response.json()["error"]
+    assert state.project("demo")["revision"] == 1
+    projects.bind(state, "demo", "research", binding, 1)
+    response = client.post("/api/projects/demo/research-runs", json={"urls": ["https://public.invalid/"]})
+    assert response.status_code == 400 and "opt-in" in response.json()["error"]
+    with state.connect() as db:
+        assert db.execute("SELECT count(*) FROM research_runs").fetchone()[0] == 0
+
+
+def test_http_research_proxy_requires_only_public_dns_answers(console, monkeypatch):
+    import socket
+
+    client, state, _ = console
+    binding = {"tool": "urls", "proxy_mode": "explicit", "proxy_url": "http://proxy.example/",
+               "allowed_hosts": ["public.invalid"]}
+    answers = ["8.8.8.8", "10.0.0.5"]
+    original = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host != "proxy.example":
+            return original(host, port, *args, **kwargs)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in answers]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    path = "/api/projects/demo/bindings/research"
+    payload = {"binding": binding, "revision": 1}
+    resp = client.put(path, json=payload)
+    assert resp.status_code == 400 and "opt-in" in resp.json()["error"]
+    answers.pop()
+    assert client.put(path, json=payload).status_code == 200
+    assert state.project("demo")["bindings"]["research"] == binding
+    answers.append("192.168.1.1")
+    resp = client.post("/api/projects/demo/research-runs", json={"urls": ["https://public.invalid/"]})
+    assert resp.status_code == 400 and "opt-in" in resp.json()["error"]
+    resp = client.post("/api/projects/demo/doctor", json={})
+    assert resp.status_code == 400 and "opt-in" in resp.json()["error"]
+
+
+def test_http_private_research_registration_requires_server_opt_in(console):
+    client, state, _ = console
+    binding = {"tool": "urls", "allow_private": True}
+    body = {"definition": {"bindings": {"research": binding}}, "revision": 1}
+    for path, extra in (("project-registrations", {}), ("project-registration-imports", {"preview_sha256": "a" * 64})):
+        response = client.post(f"/api/{path}", json={**body, **extra})
+        assert response.status_code == 400 and "opt-in" in response.json()["error"]
+    headers = {"Origin": "http://127.0.0.1:8977", "X-Ergora-Request": "1"}
+    with TestClient(create_app(state.root, allow_private_research=True), base_url=headers["Origin"], headers=headers) as enabled:
+        result = enabled.put("/api/projects/demo/bindings/research", json={"binding": binding, "revision": 1})
+        assert result.status_code == 200 and result.json()["bindings"]["research"] == binding
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_search_endpoint_private_dns_rejected_on_binding_and_probe(console, monkeypatch, bypass):
+    import socket
+
+    client, state, _ = console
+    binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
+    if bypass:
+        binding.update(proxy_mode="explicit", proxy_url="http://proxy.example", no_proxy=["search.example"])
+    lookups = []
+
+    def resolve(host, port, **kwargs):
+        lookups.append((host, port))
+        ip = "8.8.8.8" if host == "proxy.example" else "169.254.1.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    resp = client.put("/api/projects/demo/bindings/research", json={"binding": binding, "revision": 1})
+    assert resp.status_code == 400 and "opt-in" in resp.json()["error"]
+    projects.bind(state, "demo", "research", binding, 1)
+    resp = client.post("/api/projects/demo/doctor", json={})
+    assert resp.status_code == 400 and "opt-in" in resp.json()["error"]
+    expected = [("proxy.example", 80)] if bypass else []
+    assert lookups == [*expected, ("search.example", 443)] * 2
+
+
+@pytest.mark.parametrize("proxy", [False, True])
+def test_search_doctor_dials_only_validated_literal(console, monkeypatch, proxy):
+    import socket
+    from unittest.mock import Mock
+
+    from ergora.runtime import processes
+
+    client, state, _ = console
+    binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
+    if proxy:
+        binding.update(proxy_mode="explicit", proxy_url="http://proxy.example:8080")
+    projects.bind(state, "demo", "research", binding, 1)
+    host, port = ("proxy.example", 8080) if proxy else ("search.example", 443)
+    lookup = Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))])
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    commands = []
+
+    def probe(argv, repo, output, timeout):
+        if argv[:2] == [sys.executable, "-c"]:
+            commands.append(argv)
+            harness = """
+import socket
+def deny_lookup(*args, **kwargs):
+    raise AssertionError("unexpected DNS lookup")
+def connect(sock, address):
+    assert sock.family == socket.AF_INET
+    print(*address)
+socket.getaddrinfo = deny_lookup
+socket.socket.connect = connect
+"""
+            child = subprocess.run([*argv[:2], harness + argv[2], *argv[3:]], check=True, text=True,
+                                   capture_output=True, timeout=5)
+            assert child.stdout.strip() == f"8.8.8.8 {port}"
+            return {"status": "succeeded"}
+        return {"status": "failed"}
+
+    monkeypatch.setattr(processes, "run", probe)
+    resp = client.post("/api/projects/demo/doctor", json={})
+    assert resp.status_code == 200
+    lookup.assert_called_once_with(host, port, type=socket.SOCK_STREAM)
+    assert len(commands) == 1
+    check = next(row for row in resp.json()["checks"] if row["layer"] == "research")
+    assert check["connectivity"] == "tcp_reachable"
+
+
+def test_search_doctor_bounds_slow_dns_and_falls_back_across_validated_addresses(console, monkeypatch):
+    import socket
+    import time
+
+    from ergora.runtime import processes
+
+    client, state, _ = console
+    binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
+    projects.bind(state, "demo", "research", binding, 1)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: (time.sleep(1.6), [])[1])
+    started = time.monotonic()
+    resp = client.post("/api/projects/demo/doctor", json={"timeout": 1})
+    elapsed = time.monotonic() - started
+    assert resp.status_code == 200 and elapsed < 1.35
+    check = next(row for row in resp.json()["checks"] if row["layer"] == "research")
+    assert check["probe_status"] == "timed_out" and check["connectivity"] == "timed_out"
+
+    answers = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:4860:4860::8888", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443)),
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: answers)
+
+    def probe_dual_stack(argv, repo, output, timeout):
+        if argv[:2] == [sys.executable, "-c"]:
+            harness = """
+import socket
+def deny_lookup(*args, **kwargs):
+    raise AssertionError("unexpected DNS lookup")
+def connect(sock, address):
+    if sock.family == socket.AF_INET6:
+        raise OSError("network unreachable")
+    assert sock.family == socket.AF_INET and address == ("8.8.8.8", 443)
+socket.getaddrinfo = deny_lookup
+socket.socket.connect = connect
+"""
+            subprocess.run([*argv[:2], harness + argv[2], *argv[3:]], check=True, text=True, capture_output=True, timeout=5)
+            return {"status": "succeeded"}
+        return {"status": "failed"}
+
+    monkeypatch.setattr(processes, "run", probe_dual_stack)
+    dual = client.post("/api/projects/demo/doctor", json={"timeout": 5})
+    assert dual.status_code == 200
+    dual_check = next(row for row in dual.json()["checks"] if row["layer"] == "research")
+    assert dual_check["connectivity"] == "tcp_reachable"

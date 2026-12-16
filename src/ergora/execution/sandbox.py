@@ -9,6 +9,7 @@ import subprocess
 import time
 from functools import cached_property
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 from ergora.execution.registered import PYTHON, STATE, Blocked, environment, read, require, settings, write
 
@@ -51,6 +52,13 @@ def process_deadline(deadline: dict | None, binding: dict | None = None) -> floa
     return cutoff
 
 
+class _ProcessOptions(TypedDict, total=False):
+    fence: Path | None
+    timeout: int
+    binding: dict | None
+    deadline: dict | None
+
+
 class Sandbox:
     """Trusted native processes inside the operator's existing Docker container."""
 
@@ -82,12 +90,16 @@ class Sandbox:
         command: list[str],
         *,
         writable: bool,
-        fence: Path | None = None,
-        timeout: int = 1800,
-        binding: dict | None = None,
-        deadline: dict | None = None,
+        **options: Unpack[_ProcessOptions],
     ) -> dict:
         """Construct the original complete frame for capacity admission and execution."""
+        allowed = _ProcessOptions.__required_keys__ | _ProcessOptions.__optional_keys__
+        if not _ProcessOptions.__required_keys__ <= options.keys() <= allowed:
+            raise TypeError('Unsupported process options')
+        fence = options.get('fence')
+        timeout = options.get('timeout', 1800)
+        binding = options.get('binding')
+        deadline = options.get('deadline')
         require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,159}', name), 'Invalid process job name')
         require(1 <= timeout <= 86400, 'Invalid process walltime')
         process_deadline(deadline, binding)
@@ -118,26 +130,16 @@ class Sandbox:
         command: list[str],
         *,
         writable: bool,
-        fence: Path | None = None,
-        timeout: int = 1800,
-        binding: dict | None = None,
-        deadline: dict | None = None,
+        **options: Unpack[_ProcessOptions],
     ) -> int:
         require(
             self.probe()['available'],
             'Current-container execution requires a detected container and acknowledgment bound to its current namespaces',
         )
-        request = self.request(
-            name,
-            checkout,
-            output,
-            command,
-            writable=writable,
-            fence=fence,
-            timeout=timeout,
-            binding=binding,
-            deadline=deadline,
-        )
+        request = self.request(name, checkout, output, command, writable=writable, **options)
+        binding = request.get('binding')
+        deadline = request.get('deadline')
+        timeout = request['timeout']
         folder = STATE / 'processes' / name
         write(folder / 'request.json', request)
         terminal = folder / 'terminal.json'

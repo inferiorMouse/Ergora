@@ -34,7 +34,7 @@ from ergora.evidence.agent_sources import RunNotFound
 from ergora.interfaces.autopilot_http import build_autopilot_router
 from ergora.interfaces.definitions_http import build_definitions_router
 from ergora.interfaces.http_models import Payload, RevisionPayload
-from ergora.interfaces.improvement_http import build_improvement_router
+from ergora.interfaces.improvement_http import build_improvement_router, probe_project_tools, require_public_research
 from ergora.interfaces.routing_http import build_routing_router, enriched_model_catalog
 from ergora.interfaces.sessions_http import build_sessions_router
 from ergora.interfaces.ui_http import build_ui_router
@@ -228,7 +228,7 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
 
     @application.get("/api/bootstrap")
     def bootstrap():
-        return {"version": __version__, "projects": projects.list_projects(state), "tools": tools.catalog(),
+        return {"version": __version__, "projects": projects.project_output(projects.list_projects(state)), "tools": tools.catalog(),
                 "layers": components.LAYERS,
                 "templates": list(role_contracts.TEMPLATES),
                 "agent_contracts": {kind: role_contracts.agent_contract(kind) for kind in role_contracts.TEMPLATES},
@@ -244,17 +244,24 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     def add_project(body: ProjectPayload):
         return projects.create(state, body.id, Path(body.repo))
 
+    def check_registration(definition: dict) -> None:
+        bindings = definition.get("bindings")
+        if not allow_private_research and isinstance(bindings, dict) and isinstance(bindings.get("research"), dict):
+            require_public_research(bindings["research"])
+
     @application.post("/api/project-registrations")
     def register_project(body: RegistrationPayload):
-        return registrations.register(state, body.definition, body.revision)
+        check_registration(body.definition)
+        return projects.project_output(registrations.register(state, body.definition, body.revision))
 
     @application.post("/api/project-registration-imports/preview")
     def preview_registration_import(body: RegistrationPayload):
-        return registrations.preview_import(state, body.definition, body.revision)
+        return projects.project_output(registrations.preview_import(state, body.definition, body.revision))
 
     @application.post("/api/project-registration-imports")
     def apply_registration_import(body: RegistrationImportPayload):
-        return registrations.apply_import(state, body.definition, body.revision, body.preview_sha256)
+        check_registration(body.definition)
+        return projects.project_output(registrations.apply_import(state, body.definition, body.revision, body.preview_sha256))
 
     @application.get("/api/projects/{project_id}/registration")
     def project_registration(project_id: str):
@@ -262,29 +269,32 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
 
     @application.post("/api/projects/{project_id}/registration/resume")
     def resume_registration(project_id: str, body: RegistrationRevisionPayload):
-        return registrations.resume(state, project_id, body.revision)
+        return projects.project_output(registrations.resume(state, project_id, body.revision))
 
     @application.get("/api/projects/{project_id}/dashboard")
     def dashboard(project_id: str):
         project = state.project(project_id)
-        return {"project": project, "configuration": projects.effective_configuration(project),
-                "tools": tools.doctor(state, project_id, project=project),
-                "agent_runs": run_inspection.runs(state, project_id), "memories": memory.records(state, project_id),
-                "skills": skill_assets.versions(state, project_id), "evaluations": evaluation.listing(state, project_id),
-                "research": research.listing(state, project_id),
-                "kernel_runs": kernel.listing(state, project_id)}
+        return projects.project_output({
+            "project": project, "configuration": projects.effective_configuration(project),
+            "tools": tools.doctor(state, project),
+            "agent_runs": run_inspection.runs(state, project_id), "memories": memory.records(state, project_id),
+            "skills": skill_assets.versions(state, project_id), "evaluations": evaluation.listing(state, project_id),
+            "research": research.listing(state, project_id),
+            "kernel_runs": kernel.listing(state, project_id),
+        })
 
     @application.get("/api/projects/{project_id}/configuration")
     def project_configuration(project_id: str):
-        return projects.effective_configuration(state.project(project_id))
+        return projects.project_output(projects.effective_configuration(state.project(project_id)))
 
     @application.put("/api/projects/{project_id}/correction-suggestions")
     def set_correction_suggestions(project_id: str, body: CorrectionSuggestionsPayload):
-        return projects.set_correction_suggestions(state, project_id, body.enabled, body.revision)
+        return projects.project_output(projects.set_correction_suggestions(state, project_id, body.enabled, body.revision))
 
     @application.post("/api/projects/{project_id}/doctor")
     def probe_tools(project_id: str, body: DoctorPayload):
-        return tools.doctor(state, project_id, probe=True, timeout=body.timeout)
+        return probe_project_tools(state, state.project(project_id), body.timeout,
+                                   allow_private_research=allow_private_research)
 
     @application.get("/api/projects/{project_id}/issues/{issue_id}")
     def project_issue(project_id: str, issue_id: str):
@@ -368,7 +378,9 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
 
     @application.put("/api/projects/{project_id}/bindings/{layer}")
     def bind(project_id: str, layer: str, body: BindingPayload):
-        return projects.bind(state, project_id, layer, body.binding, body.revision)
+        if layer == "research" and not allow_private_research:
+            require_public_research(body.binding)
+        return projects.project_output(projects.bind(state, project_id, layer, body.binding, body.revision))
 
     application.include_router(build_definitions_router(state))
     application.include_router(build_sessions_router(state))

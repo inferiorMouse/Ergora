@@ -240,3 +240,41 @@ def test_cli_serve_wires_loopback_auth_token(tmp_path, monkeypatch, capsys):
     assert client.get("/").status_code == 401
     assert client.get("/api/bootstrap").status_code == 401
     assert client.get("/api/bootstrap", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+
+@pytest.mark.parametrize("mode", ["explicit", "env"])
+def test_doctor_probes_proxy_without_claiming_search_or_memory_availability(state_project, monkeypatch, mode):
+    import socket
+
+    state, _ = state_project
+    project = state.project("demo")
+    project["bindings"] = {"implementer": {"tool": "command", "argv": [sys.executable]}}
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        proxy = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        route = {"proxy_mode": mode, "endpoint": "https://unresolvable.invalid/search"}
+        if mode == "env":
+            monkeypatch.setenv("https_proxy", proxy)
+            monkeypatch.setenv("no_proxy", "")
+            monkeypatch.setenv("NO_PROXY", "")
+        else:
+            route["proxy_url"] = proxy
+        project["bindings"]["research"] = {"tool": "search-endpoint", "allowed_hosts": ["unresolvable.invalid"], **route}
+        local = tools.doctor(state, project)
+        search = next(row for row in local["checks"] if row["layer"] == "research")
+        assert search["installed"] is None and search["authentication"] == "not_required"
+        assert search["connectivity"] == search["task_availability"] == "not_checked"
+        refused = tools.doctor(state, project, probe=True)
+        blocked = next(row for row in refused["checks"] if row["layer"] == "research")
+        assert blocked["connectivity"] == "invalid_endpoint" and blocked["task_availability"] == "blocked"
+        project["bindings"]["memory"] = {"tool": "reme", **route}
+        project["bindings"]["research"]["allow_private"] = True
+        result = tools.doctor(state, project, probe=True)
+        for layer in ("research", "memory"):
+            row = next(item for item in result["checks"] if item["layer"] == layer)
+            assert row["probe_status"] == "succeeded" and row["connectivity"] == "tcp_reachable"
+            assert row["task_availability"] == "not_checked"
+            with listener.accept()[0] as connection:
+                assert connection.recv(1) == b""

@@ -9,6 +9,7 @@ from pydantic import Field
 
 import ergora.agents.backends as agent_backends
 import ergora.configuration.routing as routing
+from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.interfaces.http_models import Payload
 from ergora.storage.state import State
@@ -73,12 +74,12 @@ def build_routing_router(state: State) -> APIRouter:
             routing.preview_role_bindings(state, project_id, routing.RoleSwitchRequest(
                 expected_revision=body.revision, bindings=body.bindings, allowed_roles=workflows.preset_roles(body.preset),
             ))
-        return routing.apply_role_bindings(
+        return projects.project_output(routing.apply_role_bindings(
             state,
             project_id,
             expected_revision=body.revision,
             bindings=body.bindings,
             preview_sha256=body.preview_sha256,
-        )
+        ))
 
     return router

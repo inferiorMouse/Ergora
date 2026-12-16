@@ -4408,11 +4408,12 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
 
     budget = ObserverBudget(time.monotonic() + 60, 256)
     checked = workflows.inspect_manifest(manifest, material=True)
+    replay_request = replay.ReplayRequest(budget, limits)
     if fail_review:
-        with pytest.raises(ValueError):
-            replay.run_case(checked, {"ports": inputs}, directory / "replay", budget, limits, send=send)
+        with pytest.raises(ValueError, match="summary"):
+            replay.run_case(checked, {"ports": inputs}, directory / "replay", replay_request, send=send)
     else:
-        replayed = replay.run_case(checked, {"ports": inputs}, directory / "replay", budget, limits, send=send)
+        replayed = replay.run_case(checked, {"ports": inputs}, directory / "replay", replay_request, send=send)
         assert replayed["outputs"] == standalone["outputs"] == {"result": result, "original": inputs["task"]}
         assert replayed["tools"]["root/measure"]["attempt"] == original_id
         final_id = autopilot["node_states"]["root/finish"]["last_run_id"]

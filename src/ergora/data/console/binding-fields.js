@@ -1,4 +1,4 @@
-import { node, field, selectField } from "./ui.js";
+import { node, field, selectField, checkbox } from "./ui.js";
 
 // The component catalog owns field structure; callers own selection and saving.
 export function bindingFields(component, current = {}, { projectId = "", prefix = "", modelCatalog = null } = {}) {
@@ -20,6 +20,8 @@ export function bindingFields(component, current = {}, { projectId = "", prefix 
       const entries = property.enum.map((item) => [item, labels[item] || item]);
       if (!required) entries.unshift(["", property["x-ergora-empty-label"] || "使用默认值"]);
       label = selectField(property.title, entries, value, key);
+    } else if (property.type === "boolean") {
+      label = checkbox(property.title, key, value === true);
     } else if (property.type === "array") {
       label = field(property.title, key, JSON.stringify(value === "" ? [] : value), "textarea");
     } else if (["number", "integer"].includes(property.type)) {
@@ -44,7 +46,7 @@ export function bindingFields(component, current = {}, { projectId = "", prefix 
       throw new Error(`不支持的配置字段类型：${property.type}`);
     }
     const control = label.querySelector("input,textarea,select");
-    control.required = required;
+    control.required = required && property.type !== "boolean";
     controls.set(name, control);
     return extraNode ? [label, extraNode] : [label];
   }), component.note ? node("p", {}, component.note) : null);
@@ -53,6 +55,10 @@ export function bindingFields(component, current = {}, { projectId = "", prefix 
     read() {
       const binding = { tool: component.tool };
       for (const [name, control] of controls) {
+        if (schema.properties[name].type === "boolean") {
+          binding[name] = control.checked;
+          continue;
+        }
         const value = control.value;
         if (value === "" && !schema.required.includes(name)) continue;
         const property = schema.properties[name];

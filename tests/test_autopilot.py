@@ -81,7 +81,7 @@ from ergora.autopilot.workspace import identity as ws_identity
 from ergora.configuration import projects
 from ergora.development.review import findings
 from ergora.evidence import mcp_cleanup
-from ergora.interfaces import autopilot_cli, cli, tui
+from ergora.interfaces import _tui_progress, autopilot_cli, cli, tui
 from ergora.runtime import landlock
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -3742,11 +3742,11 @@ print(json.dumps({{"type": "turn.completed"}}))
         def invalidate(self) -> None:
             invalidations[0] += 1
 
-    cursor: dict[str, Any] = {"run_id": run["run_id"], "seq": 0}
+    cursor = _tui_progress.AutopilotPollCursor(run_id=run["run_id"])
     asyncio.run(tui._poll_autopilot_events_once(tui_sess, cursor, appended.append, _FakeApp()))
     assert len(appended) == 1
     assert "checkpoint_waiting" in appended[0]
-    assert cursor["seq"] > 0
+    assert cursor.seq > 0
     assert invalidations[0] == 1
     # Second poll with no new events appends nothing
     asyncio.run(tui._poll_autopilot_events_once(tui_sess, cursor, appended.append, _FakeApp()))
@@ -4020,17 +4020,17 @@ def test_event_journal_bounds_sanitization_and_tui_cache(tmp_path: Path):
     stale_events = [
         {"event": "leaf_heartbeat", "details": {"node": "root/author", "agent_run_id": "run-r1", "elapsed_seconds": 99.9}},
     ]
-    active_r2 = tui._active_leaves_from_run(fake_run, stale_events)
+    active_r2 = _tui_progress._active_leaves_from_run(fake_run, stale_events)
     assert active_r2[0]["elapsed_seconds"] == 0.0
     fresh_events = [
         *stale_events,
         {"event": "leaf_heartbeat", "details": {"node": "root/author", "agent_run_id": "run-r2", "elapsed_seconds": 4.2}},
     ]
-    assert tui._active_leaves_from_run(fake_run, fresh_events)[0]["elapsed_seconds"] == 4.2
+    assert _tui_progress._active_leaves_from_run(fake_run, fresh_events)[0]["elapsed_seconds"] == 4.2
 
     # _terminal_status_line reads cached snapshot cleanly without disk I/O
     tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="ap-proj"), color=False)
-    tui_sess._cached_autopilot_progress = {
+    tui_sess.cached_autopilot_progress = {
         "phase": "running",
         "round": 1,
         "max_rounds": 3,
@@ -4280,9 +4280,9 @@ def _check_admission_panel(state, run_with_admission, legacy_run, current_run_re
     sample_admission = run_with_admission["admission"]
     run_id = run_with_admission["run_id"]
     events_doc = {"events": [], "latest_seq": 1}
-    snap_with = tui._snapshot_from_run_and_events(run_with_admission, events_doc)
+    snap_with = _tui_progress.snapshot_from_run_and_events(run_with_admission, events_doc)
     assert snap_with["admission"] == sample_admission
-    panel_with = tui._format_autopilot_panel_text(snap_with)
+    panel_with = _tui_progress.format_autopilot_panel_text(snap_with)
     assert "Admission:" in panel_with
     assert "mode=text-only | access=frozen-prompt" in panel_with
     assert "Evidence (1):" in panel_with
@@ -4292,9 +4292,9 @@ def _check_admission_panel(state, run_with_admission, legacy_run, current_run_re
     assert "remediation: Pass routing.codex_config to opt in explicitly." in panel_with
     assert "\x1b" not in panel_with
 
-    snap_legacy = tui._snapshot_from_run_and_events(legacy_run, events_doc)
+    snap_legacy = _tui_progress.snapshot_from_run_and_events(legacy_run, events_doc)
     assert snap_legacy["admission"] is None
-    panel_legacy = tui._format_autopilot_panel_text(snap_legacy)
+    panel_legacy = _tui_progress.format_autopilot_panel_text(snap_legacy)
     assert "Admission:" not in panel_legacy
 
     # Live TuiSession commands (`/autopilot panel`, `/autopilot status`, `/autopilot start`, `/status`)
@@ -7491,7 +7491,13 @@ def test_project_leaf_skill_cli_freezes_selected_version_across_registry_changes
     tree = _store.run_dir(state, started["run_id"]) / local["relative_path"]
     assert skills.digest_tree(tree)[0] == first["digest"]
     second = _import_project_skill(state, tmp_path, note="Replacement reference")
-    skills.move_head(state, "demo-proj", second["name"], second["digest"], 1, "adopt", "Update guidance")
+    skills.move_head(
+        state,
+        "demo-proj",
+        second["name"],
+        second["digest"],
+        skills.HeadChange(1, "adopt", "Update guidance"),
+    )
     Path(first["path"]).rename(tmp_path / "removed")
     prompts = {}
 
