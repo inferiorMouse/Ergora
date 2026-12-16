@@ -24,14 +24,13 @@ MAX_MYERS_EDIT_DISTANCE = 600
 MAX_AST_NODES = 50_000
 MAX_AST_DEPTH = 256
 MAX_PATH_CHARS = 240
+INVALID_SOURCE_REASONS = frozenset({"syntax-error", "invalid-source", "nul-byte", "binary"})
 _UNSAFE_PATH_CHARS_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]+"
 )
 _PARSE_ERROR_REASONS: tuple[tuple[type[BaseException], str], ...] = (
     (SyntaxError, "syntax-error"),
     (RecursionError, "ast-depth-limit"),
-    (ValueError, "invalid-source"),
-    (OverflowError, "invalid-source"),
     (MemoryError, "memory-limit"),
 )
 
@@ -54,12 +53,8 @@ def normalize_newlines(text: str) -> str:
 
 def _split_physical_lines(text: str) -> list[str]:
     """Split physical lines matching Python AST line numbering (never splitting on \\x0c/\\u2028)."""
-    if not text:
-        return []
     lines = normalize_newlines(text).split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return lines
+    return lines[:-1] if lines[-1] == "" else lines
 
 
 def _bounded_physical_lines(text: str) -> list[str] | None:
@@ -165,16 +160,8 @@ def parse_python(source_text: str, path: str) -> ast.Module:
         return ast.parse(source_text.removeprefix("\ufeff"), filename=path)
 
 
-def _parse_python_module(source_text: str, path: str) -> tuple[ast.Module | None, str | None]:
-    if "\x00" in source_text:
-        return None, "nul-byte"
-    try:
-        return parse_python(source_text, path), None
-    except (SyntaxError, RecursionError, ValueError, OverflowError, MemoryError) as error:
-        reason = next(
-            (label for exc_type, label in _PARSE_ERROR_REASONS if isinstance(error, exc_type)), "invalid-source"
-        )
-        return None, reason
+def parse_error(error: BaseException) -> str:
+    return next((label for kind, label in _PARSE_ERROR_REASONS if isinstance(error, kind)), "invalid-source")
 
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -198,10 +185,13 @@ class Signals:
             pointers.append(line)
 
 
-def _bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, str | None]:
-    tree, error = _parse_python_module(text, path)
-    if tree is None:
-        return None, error
+def bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, str | None]:
+    if "\x00" in text:
+        return None, "nul-byte"
+    try:
+        tree = parse_python(text, path)
+    except (SyntaxError, RecursionError, ValueError, OverflowError, MemoryError) as error:
+        return None, parse_error(error)
     stack: list[tuple[ast.AST, int]] = [(tree, 0)]
     while stack:
         node, depth = stack.pop()
@@ -537,21 +527,21 @@ def analyze_file(before: str | None, after: str, *, path: str, is_test: bool) ->
     """Share the bounded diff and validated head AST with the branch scorer."""
     removed: set[int] = set()
     changed, error = _changed_after_lines(before, after, removed)
-    if changed is None:
+    if changed is None or (not is_test and not changed):
         return None, error
-    if not changed and not (is_test and removed):
-        return None, None
-    tree, error = _bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES, path)
+    tree, error = bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES, path)
     if tree is None:
         return None, error
     if not is_test:
         return (tree, changed, Signals()), None
-    old = set()
-    if before:
-        base, error = _bounded_tree(before, MAX_TEST_NODES, path)
+    base = None
+    if before is not None:
+        base, error = bounded_tree(before, MAX_TEST_NODES, path)
         if base is None:
             return None, error
-        old = {key for fn, key, _ in _scopes(base) if isinstance(fn, _Function)}
+    if not changed and not removed:
+        return None, None
+    old = {key for fn, key, _ in _scopes(base) if isinstance(fn, _Function)} if base else set()
     return (tree, changed, test_signals(tree, old, changed, removed)), None
 
 
@@ -571,7 +561,7 @@ def compact(report: dict, limit: int) -> dict:
         if _size(result) > limit:
             result.pop("analyzed_paths")
             result.pop("omitted_paths")
-        for key in ("omitted_paths", "analyzed_paths", "language_scope", "skipped_non_python_test_paths", "limitations", *_FIELDS):
+        for key in ("omitted_paths", "analyzed_paths", "language_scope", "non_python_code_paths", "eligible_paths", "skipped_non_python_test_paths", "limitations", *_FIELDS):
             if report.get(key) and _size({**result, key: report[key]}) <= limit:
                 result[key] = report[key]
         return result
@@ -584,6 +574,14 @@ def compact(report: dict, limit: int) -> dict:
                 if _size({**result, "pointers": trial}) <= limit:
                     selected = trial
     return {**result, "pointers": selected} if selected else result
+
+
+def coverage_status(analyzed: int, omitted: bool, invalid: bool) -> str:
+    if analyzed:
+        return "partial" if omitted else "ok"
+    if invalid:
+        return "error"
+    return "unavailable" if omitted else "not-applicable"
 
 
 class Change(NamedTuple):
@@ -599,12 +597,15 @@ class Summary:
     analyzed: int = 0
     omitted: int = 0
     non_python: int = 0
+    non_python_code: int = 0
     limitations: set[str] = field(default_factory=set)
     counts: Counter[str] = field(default_factory=Counter)
     pointers: dict[str, list[str]] = field(default_factory=dict)
 
     def note_non_python(self, paths: Iterable[str]) -> None:
         for path in paths:
+            if not path.endswith(".py") and classify_change_path(path) in ("prod_code", "test"):
+                self.non_python_code += 1
             if is_non_python_test(path):
                 self.non_python += 1
                 self.skip("non-python-test-files")
@@ -632,14 +633,14 @@ class Summary:
         self.record(change.path, analysis[2] if analysis else Signals(), error)
 
     def totals(self) -> dict[str, Any]:
-        status = "ok"
-        if self.limitations:
-            status = "partial" if self.analyzed else "unavailable"
+        invalid = not self.limitations.isdisjoint(INVALID_SOURCE_REASONS)
+        status = coverage_status(self.analyzed, bool(self.limitations), invalid)
         data = dict(authority_effect="none", status=status, analyzed_paths=self.analyzed,
                     language_scope="python-only", skipped_non_python_test_paths=self.non_python,
+                    eligible_paths=self.analyzed + self.omitted, non_python_code_paths=self.non_python_code,
                     omitted_paths=self.omitted, limitations=sorted(self.limitations),
-                    truncated=bool(self.omitted), pointers=self.pointers)
-        if status != "unavailable":
+                    truncated=False, pointers=self.pointers)
+        if self.analyzed:
             data.update({key: self.counts[key] for key in _FIELDS})
         return data
 

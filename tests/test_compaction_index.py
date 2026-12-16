@@ -11,7 +11,7 @@ from textwrap import indent
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import compaction_index, hygiene
+from ergora.development.review import compaction_index, hygiene, topology
 from ergora.development.review.compaction_index import build_compaction_index
 from ergora.interfaces import cli
 from ergora.storage.assets import canonical_json_bytes
@@ -211,7 +211,7 @@ def test_incomplete_python_coverage_is_bounded_and_preserves_valid_peers(tmp_pat
     symbols = {item["name"]: item for item in result["symbols"]}
     assert symbols["live"]["callers"] == ["client.py"]
     assert symbols["fixed"]["diff_provenance"] == "unknown_base"
-    assert result["test_hygiene"]["status"] == "unavailable"
+    assert result["test_hygiene"]["status"] == "error"
     assert result["test_hygiene"]["analyzed_paths"] == 0
     assert result["test_hygiene"]["omitted_paths"] == 1
 
@@ -253,7 +253,7 @@ def test_non_regular_test_paths_are_counted_without_reading_their_targets(tmp_pa
     head = commit_files(repo, "links", {"app.py": "pass\n"})
     hints = build_compaction_index(repo, base, head)["test_hygiene"]
     assert (hints["status"], hints["analyzed_paths"], hints["omitted_paths"]) == ("unavailable", 0, 2)
-    assert hints["limitations"] == ["non-regular-test-file"]
+    assert hints["limitations"] == ["non-regular"]
 
 
 def test_blank_context_without_git_prefix_preserves_added_test_coordinates(tmp_path):
@@ -349,7 +349,7 @@ class _BatchReader(GitMaterials):
 def test_duplicate_blobs_keep_path_ownership_across_batches():
     reader = _BatchReader()
     files = {f"src/{i:02}.py": str(i % 3) * 40 for i in range(17)}
-    sources = list(compaction_index._sources(reader, files, {"src/16.py": "target"}))
+    sources = list(topology.sources(reader, files, {"src/16.py": "target"}))
     assert [path for path, _ in sources] == ["src/16.py", *sorted(files)[:-1]]
     assert [len(batch) for batch in reader.batches] == [3, 3, 1]
     assert all(blob is reader.blob for _, blob in sources)
@@ -358,7 +358,7 @@ def test_duplicate_blobs_keep_path_ownership_across_batches():
 def test_aggregate_limit_counts_duplicate_blob_per_python_path():
     reader = _BatchReader()
     files = {f"{i:03}.py": "a" * 40 for i in range(129)}
-    sources = list(compaction_index._sources(reader, files, {}))
+    sources = list(topology.sources(reader, files, {}))
     assert sources[-1] == ("128.py", "128 MiB total limit")
     assert len(reader.batches) == 16
 
@@ -375,6 +375,26 @@ def test_clone_scopes_include_unchanged_test_peers_once(tmp_path):
         "test_only": {"tests/old.py", "tests/new.py"}, "mixed": {"pkg/test_existing.py", "pkg/new.py"},
     }
     assert [item["path"] for item in result["dead_candidates"]] == ["pkg/new.py"]
+
+
+def test_override_uses_module_runtime_guards(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    head = commit_files(repo, "methods", {"app.py": """from typing import TYPE_CHECKING, TYPE_CHECKING as tc
+class Worker(External):
+    def finish(self):
+        if tc: super().finish()
+    def literal(self):
+        if TYPE_CHECKING: super().literal()
+    def local(self):
+        import typing as t
+        if t.TYPE_CHECKING: super().local()
+    def active(self):
+        super().active()
+"""})
+    symbols = build_compaction_index(repo, base, head)["symbols"]
+    assert {s["name"]: s["override_candidate"] for s in symbols if s["qualname"].startswith("Worker.")} == {
+        "finish": False, "literal": False, "local": False, "active": True}
 
 
 def test_runtime_reachability_provenance_and_overrides(tmp_path):

@@ -553,7 +553,9 @@ def test_output_byte_budget_strictly_bounded_preserves_hotspots_and_no_false_tru
     full_len = len(hotspots.format_hotspots_json(full_report).encode("utf-8"))
     tight_by_one = hotspots.analyze_review_packet(small, max_output_bytes=full_len - 1)
     assert tight_by_one["truncated"] is True
-    assert len(tight_by_one["hotspots"]) == 0
+    assert tight_by_one["hotspots"] == full_report["hotspots"]
+    assert tight_by_one["test_hygiene"]["truncated"] is True
+    assert tight_by_one["test_hygiene"].keys() < full_report["test_hygiene"].keys()
     assert len(hotspots.format_hotspots_json(tight_by_one).encode("utf-8")) <= full_len - 1
 
     with pytest.raises(ValueError, match="must be a mapping"):
@@ -1092,7 +1094,7 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     packet = _make_packet([(f"tests/{i}.py", "M", before, after) for i in (3, 2, 1)])
     hints = hygiene.analyze_packet(packet)
     assert (hints["analyzed_paths"], hints["omitted_paths"], hints["new_defs"]) == (2, 1, 2)
-    assert hints["truncated"] and hints["limitations"] == ["total-byte-limit"]
+    assert not hints["truncated"] and hints["limitations"] == ["total-byte-limit"]
     assert hotspots.analyze_review_packet(packet)["test_hygiene"] == hints
     assert hints["pointers"]["new_defs"] == ["tests/1.py:1", "tests/2.py:1"]
     tiny = hygiene.analyze_packet(packet, max_output_bytes=256)
@@ -1107,7 +1109,7 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     projected = hygiene.analyze_packet(_make_packet(wide))
     assert projected["bare_raises"] == 3 and len(json.dumps(projected, ensure_ascii=False).encode()) <= 2048
     unavailable = hygiene.analyze_packet(_make_packet([("test_bad.py", "A", None, "def (:")]))
-    assert unavailable["status"] == "unavailable" and unavailable["limitations"] == ["syntax-error"]
+    assert unavailable["status"] == "error" and unavailable["limitations"] == ["syntax-error"]
     assert "bare_raises" not in unavailable
 
 
@@ -1293,8 +1295,8 @@ def test_test_named_docs_and_metadata_do_not_reduce_python_coverage():
              "tests/api_tests.rst", "config/test_api.yml", "tests/test_data.yaml", "tests/fixtures.toml"]
     packet = _make_packet([(path, "A", None, "") for path in paths])
     hints = hygiene.analyze_packet(packet)
-    assert hints["status"] == "ok" and hints["skipped_non_python_test_paths"] == hints["omitted_paths"] == 0
-    assert "test_hygiene" not in hotspots.analyze_review_packet(packet)
+    assert hints["status"] == "not-applicable" and hints["skipped_non_python_test_paths"] == hints["omitted_paths"] == 0
+    assert hotspots.analyze_review_packet(packet)["test_hygiene"] == hints
 
 
 def test_non_python_tests_are_disclosed_in_both_reports():

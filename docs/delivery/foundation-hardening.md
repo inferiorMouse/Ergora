@@ -51,6 +51,24 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 ## Offline review plans
 
+The [whole-revision audit](../review/materials.md#audit-one-revision) and diff planner exclude only recognized type guards from runtime cycles. A conflicting binding anywhere in the file disqualifies the name even after a fresh import. Structural analysis retains call targets that agree across branches and distinguishes definition-time expressions from deferred bodies. The compaction index counts changed non-regular Python tests as omissions. Comment-only edits still require valid Python at both endpoints.
+
+Two regression tests reproduced a missing lazy import under `__class__` and a false module entry for `src.typing.py`. Guard aliases starting with `__` now retain runtime edges. The index checks path components before joining module names, so `import typing` creates no edge to that dotted filename.
+
+All 457 local source tests passed across topology (97), compaction (20), partitioning (30), hotspots (37), review packets (103), slice metrics and recovery (50), governance (44) and architecture boundaries (76). Ruff, extended complexity, Pyright and both code maps passed. The topology suite passed again with clean shutdown after the test runner waited for the fork server to exit on shared storage.
+
+R7 checks both spellings of class-private bindings. For example, assigning to `__check` inside class `C` can change a guard named `_C__check`. The audit, planner and compaction index check the same four local `typing` paths, so a file named `src.typing.py` leaves standard guard handling intact. Later `except*` handlers ignore aliases that earlier handlers may have rebound. Ordinary `except` handlers remain independent.
+
+R7 local source verification passed 455 tests across eight suites, covering topology (97), compaction (20), partitioning (28), hotspots (37), review packets (103), slice metrics and recovery (50), governance (44) and architecture boundaries (76).
+
+R6 keeps runtime edges for class-private aliases and first-party `typing` modules in the audit, planner and compaction index. The index checks the diff base and head separately. On entry to `except` or `except*`, structural analysis masks aliases that the `try` body may have rebound and retains unaffected aliases.
+
+R6 local source verification passed 448 tests across eight suites, covering topology (90), compaction (20), partitioning (28), hotspots (37), review packets (103), slice metrics and recovery (50), governance (44) and architecture boundaries (76). The first topology run exceeded the socket path limit. A shorter path exposed a cleanup error on shared storage. The full suite passed and cleaned up normally in a system temporary directory. Ruff, extended complexity, Pyright and both code maps passed.
+
+R5 local source verification passed 441 tests across eight suites, including 83 topology tests and 50 slice and recovery tests. Ruff, extended complexity, Pyright and both code maps passed. Two 90-day audits of the same commit produced byte-identical summaries and details with empty standard error. Each summary was under 64 KiB and reported three directory cycles.
+
+Five read-only comparisons across two mixed-language repositories exercised the [bounded Python index](../review/materials.md#plan-a-large-review). Both previously failing heads disclosed 456 skipped files each. A ten-file change with no Python sources skipped the repository scan in under one second. Two larger indexes shrank from 9,094,154 and 51,489,372 bytes to 431,480 and 1,869,067 bytes. All 2,896 symbol classifications and caller counts matched the complete baseline lists. A packet over the byte ceiling still failed with a 301-byte diagnostic and split instructions.
+
 The [bounded Python index](../review/materials.md#plan-a-large-review) skips the repository scan when no Python files change. It reports skipped files and counts callers independently of the displayed path samples.
 
 The planner stages each file’s declarations before publishing them and reports an unresolved import only once per file even when both top-level and lazy imports reference it.

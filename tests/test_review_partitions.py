@@ -13,7 +13,7 @@ from fixtures.review_support import packet_git as git
 from jsonschema import Draft202012Validator
 
 from ergora._paths import DATA_ROOT
-from ergora.development.review import packets, partitions
+from ergora.development.review import packets, partitions, topology
 from ergora.interfaces import cli
 
 
@@ -278,6 +278,26 @@ def test_rename_limit_warning_preserves_inventory_and_reports_limitation(tmp_pat
     invalid = _snapshot(repo, {"other.py": "pass\n"})
     with pytest.raises(ValueError, match="Git material read failed"):
         _plan(repo, base, invalid, tmp_path / "invalid")
+
+
+def test_dunder_guard_in_method_keeps_lazy_import(tmp_path):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"README": "start"})
+    head = _snapshot(repo, {"dep.py": "", "a.py": """class C:
+    def run(self):
+        from typing import TYPE_CHECKING as __class__
+        if __class__: import dep
+"""})
+    edge, = _plan(repo, base, head, tmp_path / "plan")["interface_edges"]
+    assert (edge["source"], edge["target"], edge["scope"]) == ("a.py", "dep.py", "lazy")
+
+
+def test_dotted_root_filename_is_not_an_import_target(tmp_path):
+    repo = _repository(tmp_path)
+    files = {"src.typing.py": "", "a.py": "import typing\n"}
+    _snapshot(repo, files)
+    assert {"typing", "src.typing"}.isdisjoint(topology.module_index(files))
+    assert topology.repo_health(repo)["dependency_edges"] == []
 
 
 def test_type_guards_preserve_else_and_real_lazy_cycle_edges(tmp_path):

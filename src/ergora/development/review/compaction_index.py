@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.development.review import compaction_signals as signals
-from ergora.development.review import hygiene, partitions
+from ergora.development.review import hygiene, module_shape, partitions, topology
 from ergora.storage.assets import canonical_json_bytes, publish_directory
 from ergora.storage.git import GitMaterials, classify_change_path
 
@@ -20,6 +20,7 @@ _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _Definition = _Function | ast.ClassDef
 _MIB = 1024 * 1024
 _CALLER_SAMPLE = 3
+_REGULAR_MODES = {"100644", "100755"}
 
 
 def _python_files(reader: GitMaterials, head: str) -> dict[str, str]:
@@ -29,37 +30,9 @@ def _python_files(reader: GitMaterials, head: str) -> dict[str, str]:
         if entry[0].endswith(b".py"):
             header, name = entry[0].split(b"\t", 1)
             mode, kind, oid = header.decode("ascii").split()
-            if kind == "blob" and mode in {"100644", "100755"}:
+            if kind == "blob" and mode in _REGULAR_MODES:
                 files[name.decode("utf-8")] = oid
     return files
-
-
-def _sources(reader: GitMaterials, files: dict[str, str], owners: dict) -> Iterator[tuple[str, bytes | str]]:
-    """Yield source bytes or a budget reason for each path, charging even duplicate blobs."""
-    if not files:
-        return
-    # Register every target before filtering references in the untouched part of the tree.
-    paths = sorted(files, key=lambda path: (path not in owners, path))
-    query = "".join(files[p] + "\n" for p in paths).encode("ascii")
-    sizes = reader.read("cat-file", "--batch-check=%(objectsize)", input_data=query).splitlines()
-    remaining = 128 * _MIB
-    batch: dict[str, int] = {}
-    pending: list[str] = []
-    total = 0
-    for path, raw in zip(paths, sizes, strict=True):
-        size = int(raw)
-        if size > min(_MIB, remaining):
-            yield path, "1 MiB file limit" if size > _MIB else "128 MiB total limit"
-        else:
-            batch[files[path]] = size
-            pending.append(path)
-            total += size
-            remaining -= size
-        if pending and (total >= 8 * _MIB or path == paths[-1]):
-            blobs = reader.read_blobs(batch)
-            for item in pending:
-                yield item, blobs[files[item]]
-            batch, pending, total = {}, [], 0
 
 
 def _package(path: str) -> str:
@@ -114,35 +87,6 @@ def _clone(node: _Function) -> tuple[str, int] | None:
     if statements < 8:
         return None
     return hashlib.sha256(_normalized(node)).hexdigest(), statements
-
-
-def _forwards(args: ast.arguments, call: ast.Call) -> bool:
-    positional = [a.arg for a in (*args.posonlyargs, *args.args)]
-    if positional[:1] in (["self"], ["cls"]):
-        positional.pop(0)
-    values = list(call.args)
-    if args.vararg:
-        if not values or not isinstance(values[-1], ast.Starred) or hygiene.dotted_name(values[-1].value) != args.vararg.arg:
-            return False
-        values.pop()
-    if [hygiene.dotted_name(value) for value in values] != positional[:len(values)]:
-        return False
-    remaining = positional[len(values):] + [a.arg for a in args.kwonlyargs]
-    expected: dict[str | None, str] = {name: name for name in remaining}
-    if args.kwarg:
-        expected[None] = args.kwarg.arg
-    return len(call.keywords) == len(expected) and all(
-        expected.get(kw.arg) == hygiene.dotted_name(kw.value) for kw in call.keywords)
-
-
-def _wrapper(node: _Function) -> str | None:
-    body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
-    if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call):
-        call = body[0].value
-        target = hygiene.dotted_name(call.func)
-        if target and target not in {node.name, f"self.{node.name}", f"cls.{node.name}"} and _forwards(node.args, call):
-            return target
-    return None
 
 
 def _exports(node: ast.AST) -> Iterator[str]:
@@ -237,17 +181,18 @@ def _outside(lines: list[int], node: _Definition) -> bool:
 
 class _Before:
     def __init__(self) -> None:
-        self.unknown: set[str] = set()
+        self.unknown: dict[str, str] = {}
         self.spans: dict[tuple[str, str], bytes] = {}
         self.fields: dict[tuple[str, str], set[str]] = {}
         self.functions: dict[str, set[tuple[str, ...]]] = defaultdict(set)
         self.callers: set[str] = set()
 
-    def add(self, old_path: str, path: str, text: str, tree: ast.Module) -> None:
+    def add(self, old_path: str, path: str, text: str, *, local_typing: bool) -> None:
+        tree = hygiene.parse_python(text, old_path)
         lines = text.split("\n")
         refs: dict[str, list[int]] = defaultdict(list)
         if classify_change_path(old_path) != "test":
-            for child, _ in partitions.runtime_nodes(tree):
+            for child, _ in topology.runtime_nodes(tree, local_typing=local_typing):
                 for name, line in _references(child):
                     refs[name].append(line)
         for qualname, node in _definitions(tree):
@@ -276,16 +221,22 @@ def _bases(node: ast.ClassDef) -> list[str]:
     return [hygiene.dotted_name(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
 
 
-def _override(node: _Function, bases: list[str]) -> bool:
+@dataclass
+class _ModuleFacts:
+    refs: dict[str, list[int]]
+    exports: set[str]
+    super_calls: set[ast.Attribute]
+
+
+def _override(node: _Function, bases: list[str], calls: set[ast.Attribute]) -> bool:
     if node.name.startswith("pytest_"):
         return True
     if not bases:
         return False
     if node.name in _HOOKS or node.name.startswith("visit_"):
         return True
-    return any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-               and child.func.attr == node.name and isinstance(child.func.value, ast.Call)
-               and hygiene.dotted_name(child.func.value.func) == "super" for child, _ in partitions.runtime_nodes(node))
+    return any(isinstance(child, ast.Attribute) and child.attr == node.name and child in calls
+               for child in ast.walk(node))
 
 
 def _bindings(node: ast.AST, lookups: ChainMap[str, list[str]]) -> None:
@@ -347,13 +298,26 @@ class _Index:
         self.examples: dict[str, list[str]] = defaultdict(list)
         self.offenders: dict[str, list[tuple[int, str]]] = defaultdict(list)
 
+    def skip_source(self, path: str, reason: str, omission: str, *, base_path: str | None = None) -> None:
+        if base_path is not None:
+            self.before.unknown[path] = omission
+        elif path in self.owners and classify_change_path(path) == "test":
+            # Both endpoints can fail, but they describe one changed test.
+            self.hints.skip(omission)
+            if path in self.before.unknown:
+                self.hints.limitations.add(self.before.unknown[path])
+        label = ("base" if base_path is not None else "head") + " " + reason
+        self.skipped[label] += 1
+        if len(self.examples[label]) < 3:
+            self.examples[label].append(hygiene.sanitize_path(base_path or path))
+
     def _test(self, path: str, tree: ast.Module) -> None:
         self.fakes.add(path, self.owners[path], tree)
         if not (patch := self.patches.get(path)):
             self.hints.skip("missing-text-hunks")
             return
         if path in self.before.unknown:
-            self.hints.skip("unknown-base")
+            self.hints.skip(self.before.unknown[path])
             return
         changed, removed = signals.edits(patch)
         hints = hygiene.test_signals(tree, self.before.functions[path], changed, removed)
@@ -361,13 +325,14 @@ class _Index:
         for key, lines in hints.lines.items():
             self.offenders[key].append((-hints.counts[key], f"{hygiene.sanitize_path(path)}:{min(lines)}"))
 
-    def scan(self, path: str, text: str, tree: ast.Module) -> None:
+    def scan(self, path: str, text: str, *, local_typing: bool) -> None:
+        tree = hygiene.parse_python(text, path)
         test = classify_change_path(path) == "test"
         if test:
             self.tests.add(path)
             if path in self.owners:
                 self._test(path, tree)
-        nodes = [n for n, _ in partitions.runtime_nodes(tree)]
+        nodes = [n for n, _ in topology.runtime_nodes(tree, local_typing=local_typing)]
         refs: dict[str, list[int]] = defaultdict(list)
         self.flags.observe(path, test, nodes)
         exports = _scan_dynamic(nodes, self.dynamic)
@@ -382,10 +347,11 @@ class _Index:
             if path in self.owners or name in self.callers:
                 self.callers[name].add(path)
         if _package(path) in self.packages:
-            self._record(path, tree, text, (refs, exports))
+            calls = {n.func for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                     and isinstance(n.func.value, ast.Call) and hygiene.dotted_name(n.func.value.func) == "super"}
+            self._record(path, tree, text, _ModuleFacts(refs, exports, calls))
 
-    def _record(self, path: str, tree: ast.Module, text: str, facts: tuple[dict, set[str]]) -> None:
-        refs, exports = facts
+    def _record(self, path: str, tree: ast.Module, text: str, facts: _ModuleFacts) -> None:
         owner = self.owners.get(path)
         lines = text.split("\n")
         definitions = []
@@ -407,20 +373,19 @@ class _Index:
             location["diff_provenance"] = ("unknown_base" if path in self.before.unknown else
                                            "added_in_diff" if prior is None else
                                            "preexisting_base" if prior == _span(lines, node) else "modified_in_diff")
-            self._symbol(node, location, bases.get(qualname.rpartition(".")[0], []), (refs, exports))
+            self._symbol(node, location, bases.get(qualname.rpartition(".")[0], []), facts)
         if owner:
             self.near.add(path, owner, text, definitions)
 
-    def _symbol(self, node: _Definition, location: dict, bases: list[str], facts: tuple[dict, set[str]]) -> None:
-        refs, exports = facts
-        target = _wrapper(node) if isinstance(node, _Function) else None
+    def _symbol(self, node: _Definition, location: dict, bases: list[str], facts: _ModuleFacts) -> None:
+        target = module_shape.wrapper(node) if isinstance(node, _Function) else None
         candidate = location["path"] not in self.tests and "<locals>" not in location["qualname"]
         if candidate or target:
             self.callers.setdefault(node.name, set())
-            reasons = _reasons(node, exports)
-            if isinstance(node, _Function) and _override(node, bases):
+            reasons = _reasons(node, facts.exports)
+            if isinstance(node, _Function) and _override(node, bases, facts.super_calls):
                 reasons.add("override")
-            local = _outside(refs[node.name], node)
+            local = _outside(facts.refs[node.name], node)
             self.symbols.append(_Symbol(location, node.name, local, reasons, target, candidate, bases))
 
     def _inherited(self, symbol: _Symbol) -> bool:
@@ -515,30 +480,47 @@ def _slices(plan: dict, dead: list, clusters: list, wrappers: list) -> list[dict
             for g in plan["slices"]]
 
 
-def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *, base: dict | None = None) -> None:
-    for path, blob in _sources(reader, files, index.owners):
+def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], revision: str, *, base: dict | None = None) -> None:
+    local_typing = bool(files) and topology.has_local_typing(reader, revision)
+    for path, blob in topology.sources(reader, files, index.owners):
         if isinstance(blob, bytes):
             try:
                 text = hygiene.normalize_newlines(blob.decode("utf-8-sig"))
-                tree = hygiene.parse_python(text, path)
+                if base is None:
+                    index.scan(path, text, local_typing=local_typing)
+                else:
+                    index.before.add(path, base[path]["new_path"] or path, text, local_typing=local_typing)
+                continue
             except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as error:
                 reason = type(error).__name__
-            else:
-                if base is None:
-                    index.scan(path, text, tree)
-                else:
-                    index.before.add(path, base[path]["new_path"] or path, text, tree)
-                continue
+                omission = hygiene.parse_error(error)
         else:
             reason = blob
-        if base is not None:
-            index.before.unknown.add(base[path]["new_path"] or path)
-        elif path in index.owners and classify_change_path(path) == "test":
-            index.hints.skip("unavailable-source")
-        label = ("base" if base is not None else "head") + " " + reason
-        index.skipped[label] += 1
-        if len(index.examples[label]) < 3:
-            index.examples[label].append(hygiene.sanitize_path(path))
+            omission = "unknown-base" if base is not None else "unavailable-source"
+        if base is None:
+            index.skip_source(path, reason, omission)
+        else:
+            index.skip_source(base[path]["new_path"] or path, reason, omission, base_path=path)
+
+
+def _scan_changes(index: _Index, reader: GitMaterials, changes: list[dict], diff_base: str, head: str) -> int:
+    before = {}
+    for change in changes:
+        old, new = change["old_path"], change["new_path"]
+        if old and old.endswith(".py"):
+            mode = change["before_mode"]
+            if mode in _REGULAR_MODES:
+                before[old] = change
+            else:
+                index.skip_source(new or old, f"non-regular mode {mode}", "non-regular", base_path=old)
+    _scan_sources(index, reader, {p: c["before_oid"] for p, c in before.items()}, diff_base, base=before)
+    for change in changes:
+        path, mode = change["new_path"], change["after_mode"]
+        if path and path.endswith(".py") and mode not in _REGULAR_MODES:
+            index.skip_source(path, f"non-regular mode {mode}", "non-regular")
+    files = _python_files(reader, head)
+    _scan_sources(index, reader, files, head)
+    return len(files)
 
 
 def _analyze(repo: Path, raw: bytes, patches: dict[str, bytes]) -> dict:
@@ -547,26 +529,17 @@ def _analyze(repo: Path, raw: bytes, patches: dict[str, bytes]) -> dict:
     owners = {i: g["id"] for g in plan["slices"] for i in g["primary_change_ids"]}
     index = _Index({c["new_path"]: owners[c["change_id"]] for c in changes if c["new_path"]}, patches)
     changed = sum(any((c[key] or "").endswith(".py") for key in ("old_path", "new_path")) for c in changes)
-    files = {}
+    files = 0
     if changed:
-        for change in changes:
-            path = change["new_path"]
-            if (path and path.endswith(".py") and change["after_mode"] not in {"100644", "100755"}
-                    and classify_change_path(path) == "test"):
-                index.hints.skip("non-regular-test-file")
         reader = GitMaterials(repo, max_bytes=16 * _MIB)
-        before = {c["old_path"]: c for c in changes if (c["old_path"] or "").endswith(".py")
-                  and c["before_mode"] in {"100644", "100755"}}
-        _scan_sources(index, reader, {p: c["before_oid"] for p, c in before.items()}, base=before)
-        files = _python_files(reader, plan["head"])
-        _scan_sources(index, reader, files)
+        files = _scan_changes(index, reader, changes, plan["diff_base"], plan["head"])
         limitations = [f"Skipped {count} Python files ({reason}), examples: {', '.join(index.examples[reason])}"
                        for reason, count in sorted(index.skipped.items())]
     else:
         limitations = ["No changed Python files in diff; Python-only compaction index skipped repository scan."]
     return dict(schema_version=1, base=plan["base"], head=plan["head"], plan_sha256=hashlib.sha256(raw).hexdigest(),
                 language_scope="python-only", changed_python_files=changed, non_python_changed_files=len(changes) - changed,
-                limitations=limitations, slice_count=len(plan["slices"]), **index.report(plan, len(files)))
+                limitations=limitations, slice_count=len(plan["slices"]), **index.report(plan, files))
 
 
 def build_compaction_index(repo: Path, base: str, head: str, *, out_dir: Path | None = None,

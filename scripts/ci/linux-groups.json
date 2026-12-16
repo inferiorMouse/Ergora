@@ -9,6 +9,7 @@
       "tests/test_local_gpu_guard.py",
       "tests/test_mode_b_hardening.py",
       "tests/test_optional_references.py",
+      "tests/test_repo_topology.py",
       "tests/test_review_hotspots.py",
       "tests/test_rsi_custody_and_triage.py",
       "tests/test_slice_metrics_and_recovery.py",

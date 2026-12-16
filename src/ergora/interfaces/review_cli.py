@@ -76,6 +76,12 @@ def register_review_parser(commands) -> None:
     indexing.add_argument("--repo", type=Path, required=True)
     indexing.add_argument("--out", type=Path, help="New directory for the index, review plan and exact slices")
     indexing.add_argument("--json", action="store_true", help="Print the complete index as JSON")
+    health = operations.add_parser("repo-health", help="Audit a local Git revision without checking it out")
+    health.add_argument("--repo", type=Path, required=True)
+    health.add_argument("--rev", default="HEAD", help="Commit ID, unique abbreviation or local ref (default HEAD)")
+    health.add_argument("--churn-days", type=int, help="Include path touches in the preceding N days at the revision")
+    health.add_argument("--out", type=Path, help="New directory for the summary and optional details")
+    health.add_argument("--json", action="store_true", help="Print the bounded summary as JSON")
     collecting = operations.add_parser("collect", help="Read one pull or merge request and its local objects using provider GET only")
     for operation in (preparing, collecting, planning):
         operation.add_argument("repository", type=Path)
@@ -144,13 +150,23 @@ def _handle_review_request(args) -> dict | str:
 def _interactive_ref(reader: GitMaterials, value: str) -> str:
     if re.fullmatch(r"[a-fA-F0-9]{4,64}", value):
         return value
-    if not value.strip():
-        raise ValueError("Expected a local commit reference")
-    raw = reader.read("-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options",
-                      value + "^{commit}", reject_stderr=True)
-    if not re.fullmatch(rb"[a-f0-9]{40}([a-f0-9]{24})?\n", raw):
-        raise ValueError("Expected one full local commit ID")
-    return raw.decode("ascii").strip()
+    from ergora.development.review.topology import resolve_revision
+
+    return resolve_revision(reader, value)
+
+
+def _repo_health(args) -> str:
+    from ergora.development.review.topology import repo_health
+    from ergora.identity import canonical_json_bytes
+
+    report = repo_health(args.repo, args.rev, churn_days=args.churn_days, out_dir=args.out)
+    if args.json:
+        return canonical_json_bytes(report).decode()
+    counts = report["counts"]
+    return (f"{report['revision']} ({counts['files']} files, Python coverage {report['coverage']['status']})\n"
+            f"{counts['dependency_components']['directory']} directory cycles, "
+            f"{counts['micro_modules']} micro modules, {counts['large_modules']} large modules, "
+            f"{counts['parameter_bundles']} parameter bundles\n")
 
 
 def _review_plan(args) -> dict | str:
@@ -182,8 +198,8 @@ def handle_review(args) -> dict | str:
 
         return preflight.import_preflight(args.packet, args.output, sarif=args.sarif, checks=args.checks,
                                           selection=(args.subject, args.review_scope))
-    if args.operation in ("plan", "compaction-index"):
-        return _review_plan(args)
+    if args.operation in ("plan", "compaction-index", "repo-health"):
+        return _repo_health(args) if args.operation == "repo-health" else _review_plan(args)
     if args.operation == "hotspots":
         from ergora.development.review.hotspot_tool import render
 

@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-Step 4C passed 565 integration checks. [Incident decisions](delivery/graph-execution.md#incident-decisions) store proposals and packets atomically, preserve retry limits and complete UTF-8 experiment output.
+Step 4C passed 565 tests. Step 5A passed 387 with four Windows-only skips. [Incident decisions](delivery/graph-execution.md#incident-decisions) store proposals and packets atomically, preserve retry limits and complete UTF-8 experiment output.
 
 [Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) checks sealed transcripts across waits and retries, preserves verified reads after STOP and isolates packet snapshots and oversized Skills.
 
@@ -45,6 +45,8 @@ Review planning, offline preflight and workspace recovery passed [integrated sou
 After an interruption, Autopilot can seal surviving writer evidence and retry a transient read-only stream failure once. [Recovery checks](delivery/graph-execution.md) passed locally.
 
 Autopilot seals [committed changes and review coverage](delivery/graph-execution.md) and requires an audited decision to waive a binding slice budget.
+
+Reviewers can [audit a pinned revision](review/materials.md#audit-one-revision) for dependency cycles, module structure and optional commit-relative churn. The audit retains runtime edges for ambiguous type guards, including aliases starting with `__` and imports from a local `typing` module. Dotted filenames cannot shadow imports. Diff advisories disclose skipped test links and invalid Python after comment edits. [Source checks, 457 passed](delivery/foundation-hardening.md#offline-review-plans)
 
 Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect runtime cycles, candidate provenance, test hygiene, near clones and configuration use. Mixed-language diffs disclose Python coverage limits and retain caller counts alongside bounded samples. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
 
