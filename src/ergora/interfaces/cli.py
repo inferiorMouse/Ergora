@@ -1618,12 +1618,24 @@ _COMMAND_HANDLERS = {
 }
 
 
+class _InteractivePipeClosed(Exception):
+    """Stop before reading another command when the operator cannot see output."""
+
+
+def _interactive(args: argparse.Namespace) -> bool:
+    return args.command == "terminal" or (
+        args.command == "autopilot" and args.operation == "chat"
+        and args.message is None and args.output_format == "human"
+    )
+
+
 class _GuardedStdout:
-    """Discard output after a pipe closes so the handler still returns its exit status."""
+    """Stop interactive sessions on pipe closure while preserving one-shot exit codes."""
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
         self._broken = False
+        self.interactive = False
 
     def _is_broken_pipe(self, error: OSError) -> bool:
         if isinstance(error, BrokenPipeError):
@@ -1639,12 +1651,18 @@ class _GuardedStdout:
             raise error
         self._broken = True
         _silence_broken_stream(self._stream, sys.__stdout__)
+        if self.interactive:
+            raise _InteractivePipeClosed from error
 
     def write(self, data: str) -> int:
         if self._broken:
             return len(data)
         try:
-            return self._stream.write(data)
+            written = self._stream.write(data)
+            # A piped chat greeting can otherwise stay buffered across readline().
+            if self.interactive:
+                self._stream.flush()
+            return written
         except OSError as error:
             self._handle_error(error)
             return len(data)
@@ -1654,6 +1672,8 @@ class _GuardedStdout:
             return
         try:
             self._stream.writelines(lines)
+            if self.interactive:
+                self._stream.flush()
         except OSError as error:
             self._handle_error(error)
 
@@ -1727,13 +1747,17 @@ def _resolve_argv(command_parser: argparse.ArgumentParser, argv: list[str]) -> t
 
 def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tuple[str, ...]) -> int:
     original_stdout = sys.stdout
-    if original_stdout is not None:
-        sys.stdout = cast(Any, _GuardedStdout(original_stdout))
+    guard = _GuardedStdout(original_stdout) if original_stdout is not None else None
+    sys.stdout = cast(Any, guard)
     try:
         args = command_parser.parse_args(resolved_argv)
+        if guard is not None:
+            guard.interactive = _interactive(args)
         code = _COMMAND_HANDLERS[args.command](args)
         _flush_stdout()
         return code
+    except _InteractivePipeClosed:
+        return 0
     except SystemExit:
         _flush_stdout()
         _flush_stderr_safely()

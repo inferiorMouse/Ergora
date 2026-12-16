@@ -42,7 +42,7 @@ from ergora.evidence import agent_sources, handoff
 from ergora.improvement import document_corrections
 from ergora.operations import backups
 from ergora.runtime import landlock
-from ergora.storage import assets
+from ergora.storage import assets, cleanup
 from ergora.storage.git import isolated_git_context, offline_git_command
 from ergora.storage.state import State
 
@@ -2143,7 +2143,7 @@ def test_cleanup_deep_materialization(tmp_path, monkeypatch, depth, prefix, fd_l
         (root / "d0").chmod(0)
     else:
         (leaf / "end.txt").write_bytes(b"ok")
-        monkeypatch.setattr(ws_cleanup, "_MAX_OPEN_CLEANUP_FDS", fd_limit)
+        monkeypatch.setattr(cleanup, "MAX_OPEN_CLEANUP_FDS", fd_limit)
     st = root.lstat()
     assert ws_cleanup._remove_materialized_dir_at(tmp_path, root.name, expected_dev=st.st_dev, expected_ino=st.st_ino)
     assert not root.exists()

@@ -22,6 +22,7 @@ from ergora.runtime import process_identity, processes
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import check_document_tree, fixed_directory, is_link, read_regular_bytes
+from ergora.storage.cleanup import remove_tree_at
 from ergora.storage.state import State, now
 
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
@@ -210,13 +211,18 @@ def _lease(timeout):
             "verification_lease_expires_at": (started + timedelta(seconds=3 * timeout + 60)).isoformat()}
 
 
+def _local_linux_owner(owner):
+    return (sys.platform == "linux" and owner is not None and owner.get("host") == socket.gethostname()
+            and {"start_ticks", "boot_id"} <= owner.keys())
+
+
 def _interrupted(doc):
     if doc["status"] not in {"building", "verifying"} or "verification_blob" in doc:
         return False
     owner = doc.get("verification_owner")
     if not owner:
         return True
-    if owner["host"] != socket.gethostname() or sys.platform != "linux":
+    if not _local_linux_owner(owner):
         return datetime.fromisoformat(doc["verification_lease_expires_at"]) <= datetime.now(UTC)
     try:
         live = process_identity.identity(owner["pid"])
@@ -234,26 +240,24 @@ def _scratch_path(state, doc):
 
 def _remove_scratch(path, directory_fd):
     if directory_fd is None:
-        def retry_readonly(remove, name, info):
+        def retry_readonly(remove, name, error):
             target = Path(name)
-            if (not isinstance(info[1], PermissionError) or remove not in (os.unlink, os.rmdir)
+            if (not isinstance(error, PermissionError) or remove not in (os.unlink, os.rmdir)
                     or not target.is_relative_to(path) or ".." in target.parts):
-                raise info[1]
+                raise error
             with fixed_directory(target.parent, "Replay scratch"):
                 if is_link(target) or target.stat().st_nlink > 1:
-                    raise info[1]
+                    raise error
                 target.chmod(0o700 if target.is_dir() else 0o600)
                 remove(target)
 
-        shutil.rmtree(path, onerror=retry_readonly)
-        return
-    try:
-        shutil.rmtree(path.name, dir_fd=directory_fd)
-    except PermissionError:
-        # POSIX unlink needs write access to the parent only. Never chmod a linked file.
-        for _, _, _, fd in os.fwalk(path.name, dir_fd=directory_fd, follow_symlinks=False):
-            os.fchmod(fd, 0o700)
-        shutil.rmtree(path.name, dir_fd=directory_fd)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=retry_readonly)
+        else:
+            # Python 3.11 supplies exc_info to the third argument instead of the exception.
+            shutil.rmtree(path, False, lambda remove, name, info: retry_readonly(remove, name, info[1]))
+    elif not remove_tree_at(directory_fd, path.name):
+        raise OSError("Could not safely remove replay scratch directory")
 
 
 @contextmanager
@@ -268,8 +272,7 @@ def _scratch(state, doc):
 
 
 def _cleanup_interrupted(state, doc):
-    owner = doc.get("verification_owner")
-    if not owner or owner.get("host") != socket.gethostname() or sys.platform != "linux":
+    if not _local_linux_owner(doc.get("verification_owner")):
         return
     path = _scratch_path(state, doc)
     with suppress(FileNotFoundError), fixed_directory(path.parent, "Replay scratch") as fd:
@@ -525,10 +528,13 @@ def _verdict(receipt):
     return "eligible" if delta <= 0 or _valid_tradeoff(receipt, delta) else "rejected"
 
 
-def _authenticate(state, doc, verification, selected):
-    if doc["status"] not in {"verifying", "eligible"} or canonical_sha256(verification) != doc.get("verification_blob"):
+def _authenticate(state, doc, selected):
+    if doc["status"] not in {"verifying", "eligible"} or "verification_blob" not in doc:
         raise ValueError("Invalid verification receipt or state")
-    receipt = json.loads(blobs.get_blob(state, doc["verification_blob"]))
+    signed = json.loads(blobs.get_blob(state, doc["verification_blob"]))
+    if canonical_sha256(signed) != doc["verification_blob"]:
+        raise ValueError("Invalid verification receipt or state")
+    receipt = signed.copy()
     signature = _digest(receipt.pop("signature", None))
     if not hmac.compare_digest(_sign(blobs.get_blob(state, doc["key_blob"]), receipt), signature):
         raise ValueError("Invalid verification signature")
@@ -540,7 +546,7 @@ def _authenticate(state, doc, verification, selected):
     verdict = _verdict(receipt)
     if receipt.get("verdict") != verdict:
         raise ValueError("Verification verdict mismatch")
-    return verdict
+    return verdict, signed
 
 
 def verification_receipt(state, *, optimization_id, expected_revision):
@@ -548,8 +554,7 @@ def verification_receipt(state, *, optimization_id, expected_revision):
     doc = state.read_query(lambda db: _load(db, optimization_id, expected_revision))
     if "verification_blob" not in doc:
         raise ValueError("No sealed verification receipt")
-    signed = json.loads(blobs.get_blob(state, doc["verification_blob"]))
-    _authenticate(state, doc, signed, doc["candidate_digest"])
+    _, signed = _authenticate(state, doc, doc["candidate_digest"])
     return signed
 
 
@@ -592,7 +597,9 @@ class Promotion:
 def record_verification_and_adopt(state, *, optimization_id, expected_revision, promotion: Promotion):
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
-    status = _authenticate(state, doc, promotion.verification_receipt, _digest(promotion.selected_digest))
+    if canonical_sha256(promotion.verification_receipt) != doc.get("verification_blob"):
+        raise ValueError("Invalid verification receipt or state")
+    status, _ = _authenticate(state, doc, _digest(promotion.selected_digest))
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] == "verifying":

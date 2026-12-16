@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -226,7 +227,9 @@ def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_pa
         assert path.stat().st_mode & 0o777 == 0o600
     binding = ["--id", doc["id"], "--expected-revision", signed["revision"]]
     recover = ["receipt", *binding, "--out", path]
-    assert _cli(state, capsys, *recover) == signed
+    with patch.object(blobs, "get_blob", wraps=blobs.get_blob) as read:
+        assert _cli(state, capsys, *recover) == signed
+    assert [call.args[1] for call in read.call_args_list].count(current["verification_blob"]) == 1
     adopt = ["adopt", *binding, "--verification", path, "--selected-digest", signed["selected_digest"], "--approve", "--json"]
     path.write_bytes(canonical_json_bytes({**signed, "verdict": "changed"}))
     assert "verification" in _cli(state, capsys, *adopt, code=2)
@@ -312,11 +315,38 @@ def test_live_local_verifier_outlasts_lease(staged, incident):
         assert custody._interrupted({**active, "verification_owner": {**owner, key: "different"}})
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux observer sharing a non-Linux hostname")
+def test_same_hostname_without_process_generation_uses_lease_only(staged):
+    state, doc, _ = staged
+    owner = {"pid": os.getpid(), "host": socket.gethostname(), "nonce": "other"}
+    scratch = state.root / "tmp" / ("rsi-" + canonical_sha256([doc["id"], owner]))
+    scratch.mkdir(parents=True)
+    args = {"optimization_id": doc["id"], "expected_revision": doc["revision"], "resolution": "abort"}
+    for year in (2099, 2000):
+        active = {**doc, "status": "verifying", "verification_owner": owner,
+                  "verification_lease_expires_at": f"{year}-01-01T00:00:00+00:00"}
+        with state.transaction() as db:
+            db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(active), doc["id"]))
+        if year == 2099:
+            with pytest.raises(ValueError, match="interrupted"):
+                custody.reconcile_optimization(state, **args)
+        else:
+            assert custody.reconcile_optimization(state, **args)["status"] == "rejected"
+        assert scratch.is_dir()
+
+
 _READONLY_CACHE = (
+    "import sys\n"
     "from pathlib import Path\n"
     "cache = Path('cache')\n"
     "cache.mkdir()\n"
     "(cache / 'item').touch(mode=0o444)\n"
+    "if sys.platform == 'linux':\n"
+    "    for mode in (0o111, 0o000):\n"
+    "        nested = cache / oct(mode)\n"
+    "        nested.mkdir()\n"
+    "        (nested / 'item').touch(mode=mode)\n"
+    "        nested.chmod(mode)\n"
     "cache.chmod(0o555)\n"
 )
 

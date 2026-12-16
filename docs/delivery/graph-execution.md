@@ -78,7 +78,7 @@ The inspection, triage and dismissal hints retain the selected state directory. 
 
 Triage checks the complete decision and stores the incident packet in one transaction. Verification rejects malformed cost ledgers before replay so the same revision remains available for retry. On Linux, a live local verifier retains ownership past lease expiry when its start time and boot ID match. Both normal cleanup and recovery remove read-only child directories. Strict adoption preserves the failure exit code if the stdout pipe closes.
 
-The current Linux source run covered 12 test files with 939 passed and 4 Windows-only process tests skipped. Task MCP passed 253 cases, custody and triage 37, verification and recovery 28, experiment evidence and lessons 35, and governance and architecture 120. The remaining 6 files passed 466 cases covering artifact queries, backend execution, Job runners, processes, workspaces and unified graph loops.
+The current Linux source run covered 12 test files with 940 passed and 4 Windows-only process tests skipped. Task MCP passed 253 cases, custody and triage 37, verification and recovery 29, experiment evidence and lessons 35, and governance and architecture 120. The remaining 6 files passed 466 cases covering artifact queries, backend execution, Job runners, processes, workspaces and unified graph loops.
 
 ### Earlier pilots and validation
 
