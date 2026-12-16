@@ -100,31 +100,7 @@ class CampaignReadback:
                 activity.heartbeat(info.activity_id)
                 await asyncio.wait((waiter,), timeout=.15)
         except asyncio.CancelledError:
-            write_error = None
-            try:
-                self.files.write('readback-cancel', {'activity_id': info.activity_id})
-            except OSError as error:
-                write_error = error
-            if waiter is None:
-                async def wait_for_guard():
-                    guard = await spawning
-                    return await guard.wait()
-
-                waiter = asyncio.create_task(wait_for_guard())
-            # A failed record write or later cancellation cannot transfer guard ownership.
-            try:
-                while not waiter.done():
-                    try:
-                        await asyncio.shield(waiter)
-                    except asyncio.CancelledError:
-                        continue
-                waiter.result()
-            except (Exception, asyncio.CancelledError) as error:
-                if write_error is not None:
-                    raise write_error from error
-                raise
-            if write_error is not None:
-                raise write_error from None
+            await self._cancel_guard(info.activity_id, spawning, waiter)
             raise
         result = self.files._read('readback-result')
         cleanup = self.files._read('readback-cleanup')
@@ -133,6 +109,33 @@ class CampaignReadback:
                 or result['reader_cleanup_sha256'] != identity(cleanup)):
             raise ApplicationError('Original fixed-check readback result is unavailable', non_retryable=True)
         return result
+
+    async def _cancel_guard(self, activity_id, spawning, waiter):
+        write_error = None
+        try:
+            self.files.write('readback-cancel', {'activity_id': activity_id})
+        except OSError as error:
+            write_error = error
+        if waiter is None:
+            async def wait_for_guard():
+                guard = await spawning
+                return await guard.wait()
+
+            waiter = asyncio.create_task(wait_for_guard())
+        # A failed record write or later cancellation cannot transfer guard ownership.
+        try:
+            while not waiter.done():
+                try:
+                    await asyncio.shield(waiter)
+                except asyncio.CancelledError:
+                    continue
+            waiter.result()
+        except (Exception, asyncio.CancelledError) as error:
+            if write_error is not None:
+                raise write_error from error
+            raise
+        if write_error is not None:
+            raise write_error from None
 
 
 def _require_original_read_exits(guard, model):
@@ -159,11 +162,7 @@ def _require_original_read_exits(guard, model):
             raise ValueError('Campaign receipt recovery requires the original processes to have exited')
 
 
-def _guard(home, project, campaign):
-    from ergora.configuration.installation import validate_installation
-
-    state = State(Path(home), read_only=True)
-    files = CampaignFiles(state.root, project, campaign)
+def _guard_attempt(files):
     request = files._read('readback-attempt')
     if request is None:
         raise ValueError('Campaign guard requires an original read attempt')
@@ -172,23 +171,46 @@ def _guard(home, project, campaign):
     grant, worker, activity_id = request['grant'], request['worker'], request['activity_id']
     if process_identity.identity(os.getppid()) != worker:
         raise ValueError('Original Campaign Worker is unavailable before guard admission')
-    sampled = time.monotonic()
-    remaining = grant['deadline_at'] - time.time()
-    deadline = sampled + remaining
-    work_cutoff = deadline - READBACK_CLEANUP_SECONDS
-    guard = process_identity.identity(os.getpid())
-    opening, attempt, result = files.load()
+    return grant, worker, activity_id
+
+
+def _guard_task(files, grant, activity_id, start):
+    opening, attempt, result = start
     task = readback_task(opening)
     run_id = grant['run_id']
     if result is not None and result['run_id'] != run_id:
         raise ValueError('Readback guard does not bind the original start')
     if training_readback_task(task):
         raise ValueError('Training readback is unavailable')
-    fenced_publication = receipt_recovery_activity(task) == FIXED_CHECK_RECOVERY_ACTIVITY
     waiting = files.load_check(opening, attempt, run_id, task, waiting=True)
     if (waiting is None or grant != readback_grant(opening, run_id, task, check_receipt(waiting))
             or activity_id != readback_id(grant)):
         raise ValueError('Readback guard does not bind the original wait')
+    return task
+
+
+def _worker_available(worker):
+    try:
+        return process_identity.identity(worker['pid']) == worker
+    except (OSError, ValueError):
+        return False
+
+
+def _guard(home, project, campaign):
+    from ergora.configuration.installation import validate_installation
+
+    state = State(Path(home), read_only=True)
+    files = CampaignFiles(state.root, project, campaign)
+    grant, worker, activity_id = _guard_attempt(files)
+    sampled = time.monotonic()
+    remaining = grant['deadline_at'] - time.time()
+    deadline = sampled + remaining
+    work_cutoff = deadline - READBACK_CLEANUP_SECONDS
+    guard = process_identity.identity(os.getpid())
+    start = files.load()
+    opening, attempt, result = start
+    task = _guard_task(files, grant, activity_id, start)
+    fenced_publication = receipt_recovery_activity(task) == FIXED_CHECK_RECOVERY_ACTIVITY
     files.write('readback-guard', {'activity_id': activity_id, 'worker': worker, 'guard': guard,
                                    'deadline_monotonic': deadline, 'work_cutoff_monotonic': work_cutoff})
     verify_registration(state, opening)
@@ -196,12 +218,7 @@ def _guard(home, project, campaign):
     validate_installation(Path(selected['registration']['definition']['execution']['installation']))
 
     def stopped():
-        if time.time() >= grant['deadline_at'] - READBACK_CLEANUP_SECONDS:
-            return True
-        try:
-            if process_identity.identity(worker['pid']) != worker:
-                return True
-        except (OSError, ValueError):
+        if time.time() >= grant['deadline_at'] - READBACK_CLEANUP_SECONDS or not _worker_available(worker):
             return True
         cancel = files._read('readback-cancel')
         if cancel == {'activity_id': activity_id}:

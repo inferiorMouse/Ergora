@@ -83,6 +83,64 @@ def runtime_identity(executable: Path) -> dict:
     return {'executable': str(executable), 'resolved': str(target), 'sha256': digest}
 
 
+def _validate_source(source: dict, entrypoint: str) -> int:
+    total = 0
+    require_fields(source, ('files', 'digest'), 'Fixed source')
+    if not isinstance(source['files'], dict) or not 1 <= len(source['files']) <= 64:
+        raise ValueError('Fixed verification source requires 1–64 ordinary files')
+    inventory = {}
+    for name, item in source['files'].items():
+        relative(name)
+        if '.git' in PurePosixPath(name).parts or any(parent.as_posix() in source['files'] for parent in PurePosixPath(name).parents):
+            raise ValueError('Fixed source paths conflict or contain .git')
+        require_fields(item, ('text', 'sha256', 'executable_bits'), 'Fixed source file')
+        if not isinstance(item['text'], str):
+            raise ValueError('Fixed source must retain complete UTF-8 text')
+        raw = item['text'].encode('utf-8')
+        total += len(raw)
+        if (hashlib.sha256(raw).hexdigest() != item['sha256'] or type(item['executable_bits']) is not int
+                or item['executable_bits'] & ~0o111):
+            raise ValueError('Fixed source bytes or executable bits differ from their identity')
+        inventory[name] = {key: item[key] for key in ('sha256', 'executable_bits')}
+    if source['digest'] != manifest_digest(inventory):
+        raise ValueError('Fixed source inventory digest mismatch')
+    if relative(entrypoint) not in source['files'] or not entrypoint.endswith('.py'):
+        raise ValueError('Fixed verification requires one frozen Python entrypoint')
+    return total
+
+
+def _validate_runtime(runtime: dict, installation: Path | None, live: bool) -> None:
+    require_fields(runtime, ('executable', 'resolved', 'sha256'), 'Fixed runtime')
+    require_digest(runtime['sha256'])
+    for key in ('executable', 'resolved'):
+        value = runtime[key]
+        if not isinstance(value, str) or '\0' in value:
+            raise ValueError('Fixed runtime paths must be canonical absolute paths')
+        posix, windows = PurePosixPath(value), PureWindowsPath(value)
+        if not ((posix.is_absolute() and str(posix) == value and '..' not in posix.parts)
+                or (windows.is_absolute() and str(windows) == value and '..' not in windows.parts)):
+            raise ValueError('Fixed runtime paths must be canonical absolute paths')
+    if installation is not None and runtime['executable'] != str(installation / '.venv/bin/python'):
+        raise ValueError('Fixed runtime differs from the selected installation Python')
+    if live and runtime_identity(Path(runtime['executable'])) != runtime:
+        raise ValueError('Fixed verification runtime identity changed')
+
+
+def _validate_cases(cases: list) -> int:
+    total = 0
+    if not isinstance(cases, list) or not cases:
+        raise ValueError('Fixed verification requires named cases')
+    ids = set()
+    for case in cases:
+        require_fields(case, ('id', 'input', 'expected'), 'Fixed case')
+        require_check_id(case['id'])
+        if case['id'] in ids:
+            raise ValueError('Duplicate fixed verification case')
+        ids.add(case['id'])
+        total += len(value_bytes(case['input'])) + len(value_bytes(case['expected']))
+    return total
+
+
 def validate_checks(checks: dict, *, installation: Path | None = None, live: bool = False) -> dict:
     if not isinstance(checks, dict) or not 1 <= len(checks) <= 4:
         raise ValueError('Fixed verification requires 1–4 mandatory checks')
@@ -96,61 +154,16 @@ def validate_checks(checks: dict, *, installation: Path | None = None, live: boo
             raise ValueError('Fixed verification requires an explicit bounded coverage obligation')
         if type(check['wall_seconds']) is not int or not 1 <= check['wall_seconds'] <= 60:
             raise ValueError('Fixed verification wall cap must be 1–60 seconds')
-        source = check['source']
-        require_fields(source, ('files', 'digest'), 'Fixed source')
-        if not isinstance(source['files'], dict) or not 1 <= len(source['files']) <= 64:
-            raise ValueError('Fixed verification source requires 1–64 ordinary files')
-        inventory = {}
-        for name, item in source['files'].items():
-            relative(name)
-            if '.git' in PurePosixPath(name).parts or any(parent.as_posix() in source['files'] for parent in PurePosixPath(name).parents):
-                raise ValueError('Fixed source paths conflict or contain .git')
-            require_fields(item, ('text', 'sha256', 'executable_bits'), 'Fixed source file')
-            if not isinstance(item['text'], str):
-                raise ValueError('Fixed source must retain complete UTF-8 text')
-            raw = item['text'].encode('utf-8')
-            total += len(raw)
-            if (hashlib.sha256(raw).hexdigest() != item['sha256'] or type(item['executable_bits']) is not int
-                    or item['executable_bits'] & ~0o111):
-                raise ValueError('Fixed source bytes or executable bits differ from their identity')
-            inventory[name] = {key: item[key] for key in ('sha256', 'executable_bits')}
-        if source['digest'] != manifest_digest(inventory):
-            raise ValueError('Fixed source inventory digest mismatch')
-        if relative(check['entrypoint']) not in source['files'] or not check['entrypoint'].endswith('.py'):
-            raise ValueError('Fixed verification requires one frozen Python entrypoint')
-        runtime = check['runtime']
-        require_fields(runtime, ('executable', 'resolved', 'sha256'), 'Fixed runtime')
-        require_digest(runtime['sha256'])
-        for key in ('executable', 'resolved'):
-            value = runtime[key]
-            if not isinstance(value, str) or '\0' in value:
-                raise ValueError('Fixed runtime paths must be canonical absolute paths')
-            posix, windows = PurePosixPath(value), PureWindowsPath(value)
-            if not ((posix.is_absolute() and str(posix) == value and '..' not in posix.parts)
-                    or (windows.is_absolute() and str(windows) == value and '..' not in windows.parts)):
-                raise ValueError('Fixed runtime paths must be canonical absolute paths')
-        if installation is not None and runtime['executable'] != str(installation / '.venv/bin/python'):
-            raise ValueError('Fixed runtime differs from the selected installation Python')
-        if live and runtime_identity(Path(runtime['executable'])) != runtime:
-            raise ValueError('Fixed verification runtime identity changed')
+        total += _validate_source(check['source'], check['entrypoint'])
+        _validate_runtime(check['runtime'], installation, live)
         paths = check['candidate_paths']
         if (not isinstance(paths, list) or not 1 <= len(paths) <= 64
                 or not all(isinstance(name, str) for name in paths) or len(set(paths)) != len(paths)):
             raise ValueError('Fixed verification requires unique exact candidate paths')
         for name in paths:
             relative(name)
-        cases = check['cases']
-        if not isinstance(cases, list) or not cases:
-            raise ValueError('Fixed verification requires named cases')
-        ids = set()
-        for case in cases:
-            require_fields(case, ('id', 'input', 'expected'), 'Fixed case')
-            require_check_id(case['id'])
-            if case['id'] in ids:
-                raise ValueError('Duplicate fixed verification case')
-            ids.add(case['id'])
-            total += len(value_bytes(case['input'])) + len(value_bytes(case['expected']))
-        cases_count += len(cases)
+        total += _validate_cases(check['cases'])
+        cases_count += len(check['cases'])
     if total > SOURCE_BYTES or cases_count > 32:
         raise ValueError('Fixed verification exceeds aggregate source/case bytes or 32 cases')
     capacity(checks, ARTIFACT_BYTES, 'Fixed verification declaration', reserve=RESULT_RESERVE)

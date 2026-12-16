@@ -38,6 +38,13 @@ class ReviewDAG:
                         if item['kind'] == 'agent' and path.startswith(selected + '/')}
         if not self.members:
             raise RouteBlocked(selected, 'Review DAG requires reviewer leaves')
+        self._validate_reviewers()
+        self._validate_task_input(root)
+        completed = self._completed_reviewers()
+        self.predecessors = {path: tuple(sorted(completed[path] - {path})) for path in self.members}
+        self.terminal = self._terminal_join(root, completed)
+
+    def _validate_reviewers(self) -> None:
         for leaf in self.members.values():
             if leaf['role'] != 'reviewer':
                 raise RouteBlocked(leaf['path'], 'Stage DAG leaf has the wrong role')
@@ -50,6 +57,8 @@ class ReviewDAG:
                 if (not isinstance(scope['path'], str) or type(scope['limit']) is not int or scope['limit'] < 1
                         or scopes.setdefault(scope['path'], scope['limit']) != scope['limit']):
                     raise ValueError('Review DAG concurrency scopes must have consistent positive limits')
+
+    def _validate_task_input(self, root: dict) -> None:
         # Ancestors outside the selected subtree supply only the original task;
         # their other children are not part of this formal review stage.
         node, port = root, 'task'
@@ -63,9 +72,11 @@ class ReviewDAG:
             if node['parent'] is None:
                 if port != 'task':
                     raise RouteBlocked(node['path'], 'Selected review DAG must resolve to the root task')
-                break
+                return
             node = self._instances[node['parent']]
 
+    def _completed_reviewers(self) -> dict[str, frozenset[str]]:
+        selected = self._selected
         nodes = {path: item for path, item in self._instances.items()
                  if path == selected or path.startswith(selected + '/')}
         children = {path: set() for path in nodes}
@@ -90,16 +101,19 @@ class ReviewDAG:
             for dependency in dependencies[path]:
                 leaves.update(completed[dependency])
             completed[path] = frozenset(leaves)
-        self.predecessors = {path: tuple(sorted(completed[path] - {path})) for path in self.members}
+        return completed
+
+    def _terminal_join(self, root: dict, completed: dict[str, frozenset[str]]) -> str:
+        selected = self._selected
         output = next(iter(root['outputs']))
         terminal = self._resolve(selected, output, 'output')
-        self.terminal = terminal
         if terminal == 'task' or self._instances[terminal.rsplit('#', 1)[0]]['kind'] != 'join':
             raise RouteBlocked(selected, 'Review DAG terminal output must project an explicit all-join')
         origin = root['outputs'][output]
         if ('node' not in origin
                 or completed[selected + '/' + origin['node']] != self.members.keys()):
             raise RouteBlocked(selected, 'Review DAG all-join must cover every reviewer, including serial predecessors')
+        return terminal
 
     def _inside(self, path):
         if path != self._selected and not path.startswith(self._selected + '/'):

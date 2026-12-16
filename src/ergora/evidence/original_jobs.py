@@ -29,12 +29,7 @@ async def _read(project: dict, home: Path, source: dict) -> dict:
         raise ValueError("Run does not match its original submission receipt")
     document = records.files["task.spec.json"]
     composed = "legacy_spec" in document
-    config = decode_record(read_raw(Path(records.execution["config_directory"]) / "adapter.json"))
-    if any(Path(config[key]) != records.root / key for key in ("artifacts", "receipts", "requests", "approvals", "fences")):
-        raise ValueError("Evidence adapter differs from the registered directories")
-    if composed:
-        config["requests"] += "-composition"
-    adapter = FileAdapter(config)
+    adapter = _registered_adapter(records, composed)
     event_id = 0
     async for event in handle.fetch_history_events(page_size=100, rpc_timeout=timeout):
         event_id += 1
@@ -50,23 +45,41 @@ async def _read(project: dict, home: Path, source: dict) -> dict:
         if scheduled.activity_type.name != ("ergora_work_delivery_submit" if composed else "dev_submit"):
             continue
         context, = await client.data_converter.decode(scheduled.input.payloads, [dict])
-        if (context["task_id"] != records.task_id or context["request_sha256"] != records.spec["request_sha256"]
-                or context["profile_sha256"] != records.spec["profile_sha256"] or sha(context["spec"]) != sha(records.spec)
-                or (composed and sha(context.get("admission")) != sha(document))):
-            raise ValueError("Scheduled job differs from its original input")
-        job_id = identifier(context["job_id"])
-        envelope = {"schema_version": 1, "job_id": job_id, "job_sha256": sha(context), "context": context}
+        envelope = _scheduled_request(records, document, context)
         if event_id != source["event_id"]:
             continue
-        relative = f"{records.task_id}/{job_id}.json"
-        if sha(decode_record(read_raw(adapter.path("requests", relative), 4 * 1_048_576))) != sha(envelope):
-            raise ValueError("Original request differs from the scheduled job")
-        receipt = await adapter.poll({**envelope, "task_id": records.task_id})
-        if receipt is None:
-            raise ValueError("Original job receipt is unavailable")
-
-        return _verified_result(source, records, context, receipt, adapter)
+        return await _read_receipt(source, records, envelope, adapter)
     raise ValueError("Selected verification event is absent from the original history")
+
+
+def _registered_adapter(records: CandidateRecords, composed: bool) -> FileAdapter:
+    config = decode_record(read_raw(Path(records.execution["config_directory"]) / "adapter.json"))
+    if any(Path(config[key]) != records.root / key for key in ("artifacts", "receipts", "requests", "approvals", "fences")):
+        raise ValueError("Evidence adapter differs from the registered directories")
+    if composed:
+        config["requests"] += "-composition"
+    return FileAdapter(config)
+
+
+def _scheduled_request(records: CandidateRecords, document: dict, context: dict) -> dict:
+    if (context["task_id"] != records.task_id or context["request_sha256"] != records.spec["request_sha256"]
+            or context["profile_sha256"] != records.spec["profile_sha256"] or sha(context["spec"]) != sha(records.spec)
+            or ("legacy_spec" in document and sha(context.get("admission")) != sha(document))):
+        raise ValueError("Scheduled job differs from its original input")
+    job_id = identifier(context["job_id"])
+    return {"schema_version": 1, "job_id": job_id, "job_sha256": sha(context), "context": context}
+
+
+async def _read_receipt(source, records, envelope, adapter):
+    job_id = envelope["job_id"]
+    relative = f"{records.task_id}/{job_id}.json"
+    if sha(decode_record(read_raw(adapter.path("requests", relative), 4 * 1_048_576))) != sha(envelope):
+        raise ValueError("Original request differs from the scheduled job")
+    receipt = await adapter.poll({**envelope, "task_id": records.task_id})
+    if receipt is None:
+        raise ValueError("Original job receipt is unavailable")
+
+    return _verified_result(source, records, envelope["context"], receipt, adapter)
 
 
 def _verified_result(source, records, context, receipt, adapter):

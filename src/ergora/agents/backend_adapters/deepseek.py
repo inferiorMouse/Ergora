@@ -166,6 +166,29 @@ def _step_samples(events: Iterator[dict], samples: list[dict]) -> Iterator[dict]
         raise ValueError("Incomplete DeepSeek CLI step")
 
 
+def _assistant_usage(events: list, digest: str) -> dict:
+    assistant_events = [(index, event) for index, event in enumerate(events)
+                        if isinstance(event, dict) and event.get("type") == "assistant/message"]
+    if len(assistant_events) != 1 or not isinstance(assistant_events[0][1].get("data"), dict):
+        raise ValueError("DeepSeek Harness usage requires one completed native assistant message")
+    index, event = assistant_events[0]
+    source = {"source_sha256": digest, "event_index": index}
+    usage = event["data"].get("usage")
+    if usage is None:
+        return {"available": False, "state": "unreported", **source}
+    required = ("inputTokens", "outputTokens", "totalTokens")
+    optional = ("cacheReadTokens", "cacheWriteTokens")
+    if not isinstance(usage, dict) or not set(required) <= usage.keys():
+        raise ValueError("DeepSeek Harness native usage lacks required token counters")
+    tokens = {field: usage[field] for field in (*required, *optional) if field in usage}
+    if any(type(value) is not int or value < 0 for value in tokens.values()):
+        raise ValueError("DeepSeek Harness native usage has invalid token counters")
+    if not any(tokens.values()):
+        # This SDK emits the same all-zero counters when the provider omitted usage.
+        return {"available": False, "state": "zero_or_unreported", **source}
+    return {"available": True, "state": "observed", **source, "sdk_tokens": tokens}
+
+
 class DeepSeekHarnessBackend(AgentBackend):
     """Optional SDK environment, admitted only for fixed-resource read-only calls."""
 
@@ -269,26 +292,7 @@ class DeepSeekHarnessBackend(AgentBackend):
             raise ValueError("Invalid DeepSeek Harness native result for usage observation")
         if native["finish_reason"] != "completed":
             return {"available": False, "state": "incomplete", "source_sha256": digest}
-        assistant_events = [(index, event) for index, event in enumerate(native["events"])
-                            if isinstance(event, dict) and event.get("type") == "assistant/message"]
-        if len(assistant_events) != 1 or not isinstance(assistant_events[0][1].get("data"), dict):
-            raise ValueError("DeepSeek Harness usage requires one completed native assistant message")
-        index, event = assistant_events[0]
-        source = {"source_sha256": digest, "event_index": index}
-        usage = event["data"].get("usage")
-        if usage is None:
-            return {"available": False, "state": "unreported", **source}
-        required = ("inputTokens", "outputTokens", "totalTokens")
-        optional = ("cacheReadTokens", "cacheWriteTokens")
-        if not isinstance(usage, dict) or not set(required) <= usage.keys():
-            raise ValueError("DeepSeek Harness native usage lacks required token counters")
-        tokens = {field: usage[field] for field in (*required, *optional) if field in usage}
-        if any(type(value) is not int or value < 0 for value in tokens.values()):
-            raise ValueError("DeepSeek Harness native usage has invalid token counters")
-        if not any(tokens.values()):
-            # This SDK emits the same all-zero counters when the provider omitted usage.
-            return {"available": False, "state": "zero_or_unreported", **source}
-        return {"available": True, "state": "observed", **source, "sdk_tokens": tokens}
+        return _assistant_usage(native["events"], digest)
 
     def archived_history(self, protocol: Path, *, cwd: Path, offset: int,
                          limit: int, revision: str | None) -> dict:

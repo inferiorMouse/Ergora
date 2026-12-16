@@ -366,19 +366,7 @@ class CampaignFiles:
                 or opening['workflow_id'] != workflow_id(self.project, self.campaign)):
             raise ValueError('Campaign intent differs from its original project, control home or operator')
         validate_plan(opening['plan'])
-        recipient = recipient_task(opening)
-        if recipient is None:
-            if opening['mode'] != 'record_only' or 'recipient_binding' in opening:
-                raise ValueError('Record-only Campaign cannot contain recipient execution authority')
-        else:
-            if opening['mode'] != 'codex_recipient':
-                raise ValueError('Campaign opening does not authorize its frozen Codex recipient')
-            require_recipient_binding(opening.get('recipient_binding'))
-        if assignment_task(opening) is not None:
-            role = opening['plan']['assignment']['assignee']['role']
-            require_assignment_bindings(opening['recipient_binding'], opening.get('assignment_binding'), role)
-        elif 'assignment_binding' in opening:
-            raise ValueError('Campaign lacks an original assignment for the frozen independent recipient')
+        self._validate_recipient_bindings(opening)
         if opening['plan_document_sha256'] != identity(opening['plan']):
             raise ValueError('Campaign intent does not bind its saved plan document')
         scheduler = opening['scheduler']
@@ -397,3 +385,19 @@ class CampaignFiles:
             require_training_assignment_wait(opening, opening.get('training_wait'))
         elif 'training_wait' in opening:
             raise ValueError('Campaign intent cannot carry an unselected managed training assignment wait')
+
+    @staticmethod
+    def _validate_recipient_bindings(opening):
+        recipient = recipient_task(opening)
+        if recipient is None:
+            if opening['mode'] != 'record_only' or 'recipient_binding' in opening:
+                raise ValueError('Record-only Campaign cannot contain recipient execution authority')
+        else:
+            if opening['mode'] != 'codex_recipient':
+                raise ValueError('Campaign opening does not authorize its frozen Codex recipient')
+            require_recipient_binding(opening.get('recipient_binding'))
+        if assignment_task(opening) is not None:
+            role = opening['plan']['assignment']['assignee']['role']
+            require_assignment_bindings(opening['recipient_binding'], opening.get('assignment_binding'), role)
+        elif 'assignment_binding' in opening:
+            raise ValueError('Campaign lacks an original assignment for the frozen independent recipient')

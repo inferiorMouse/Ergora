@@ -114,6 +114,30 @@ def _local_check(binding: dict, repo: Path) -> dict:
     return check
 
 
+def _connectivity_probe(address: str) -> tuple[str, list[str]]:
+    endpoint = urlsplit(address if "://" in address else "//" + address)
+    if endpoint.scheme not in ("", "http", "https"):
+        raise ValueError("Unsupported endpoint scheme")
+    port = endpoint.port
+    if port is None:
+        port = 443 if endpoint.scheme == "https" else 80
+    if not endpoint.hostname or not port:
+        raise ValueError("Missing endpoint host/port")
+    # DNS and TCP both run in the bounded child. No credentials or application data are sent.
+    return ("connectivity", [sys.executable, "-c",
+        "import socket,sys; socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=30).close()",
+        endpoint.hostname, str(port)])
+
+
+def _probe_value(dimension: str, output: Path) -> str:
+    if dimension != "version":
+        return "credentials_present" if dimension == "authentication" else "tcp_reachable"
+    with (output / "stdout.txt").open("rb") as stream:
+        content = stream.read(4096).decode("utf-8", errors="replace")
+    match = re.search(r"\b[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?(?:[-+][A-Za-z0-9.-]+)?\b", content)
+    return match.group() if match else "not_confirmed"
+
+
 def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> None:
     tool = binding["tool"]
     commands = []
@@ -125,22 +149,10 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> Non
             return
     elif tool == "reme":
         try:
-            address = binding["endpoint"]
-            endpoint = urlsplit(address if "://" in address else "//" + address)
-            if endpoint.scheme not in ("", "http", "https"):
-                raise ValueError("Unsupported endpoint scheme")
-            port = endpoint.port
-            if port is None:
-                port = 443 if endpoint.scheme == "https" else 80
-            if not endpoint.hostname or not port:
-                raise ValueError("Missing endpoint host/port")
+            commands.append(_connectivity_probe(binding["endpoint"]))
         except ValueError:
             check.update(connectivity="invalid_endpoint", probe_status="failed", task_availability="blocked")
             return
-        # DNS and TCP both run in the bounded child; no credentials or application data are sent.
-        commands.append(("connectivity", [sys.executable, "-c",
-            "import socket,sys; socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=30).close()",
-            endpoint.hostname, str(port)]))
     if not commands:
         check["probe_status"] = "unsupported" if not check["supported"] else "not_applicable"
         return
@@ -157,13 +169,7 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float) -> Non
                 if result["status"] != "succeeded":
                     check[dimension] = "timed_out" if result["status"] == "timed_out" else "not_confirmed"
                     continue
-                if dimension == "version":
-                    with (output / "stdout.txt").open("rb") as stream:
-                        content = stream.read(4096).decode("utf-8", errors="replace")
-                    match = re.search(r"\b[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?(?:[-+][A-Za-z0-9.-]+)?\b", content)
-                    check[dimension] = match.group() if match else "not_confirmed"
-                else:
-                    check[dimension] = "credentials_present" if dimension == "authentication" else "tcp_reachable"
+                check[dimension] = _probe_value(dimension, output)
             except (OSError, ValueError):
                 check.update(probe_status="failed")
                 check[dimension] = "not_confirmed"
