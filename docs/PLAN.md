@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Troubleshooting controls](delivery/graph-execution.md#troubleshooting-controls) now verify diagnostic stops and selective revision signals from original results. Insufficient wall time can pause dispatch. The selected source suites passed 380 cases. Another 103 require Git.
+
 [Experiment evidence](delivery/graph-execution.md#experiment-evidence) now covers read-only inspection across run states, zero-token failure hints and corroborated workspace lessons. Local checks used synthetic runs. Integration still needs Git-dependent verification and representative live receipts.
 
 [Incident replay and progress](delivery/graph-execution.md#incident-replay-and-progress) now cover frozen leaf Skills, read-only capture checks and forward event paging. Six local replays passed. A strict expected failure records the tight-budget reviewer retry for follow-up.

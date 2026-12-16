@@ -302,7 +302,7 @@ def _snapshot_from_run_and_events(
         "round": run["round"],
         "max_rounds": run["config"]["budget"]["max_rounds"],
         "mode": run["config"].get("mode", "text-only"),
-        "max_concurrency": run["config"]["budget"].get("max_concurrency", 1),
+        "max_concurrency": (raw_admission or {}).get("effective_max_concurrency", run["config"]["budget"].get("max_concurrency", 1)),
         "completed_leaves": completed,
         "total_leaves": len(run["leaves"]),
         "active_leaves": active_leaves,

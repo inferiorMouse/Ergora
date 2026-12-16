@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot import _records
+from ergora.autopilot import _control_flow, _records
 from ergora.autopilot._rounds import resolve_round_history
 from ergora.autopilot._types import StartOptions
 from ergora.autopilot.profiles import FINAL_ACCEPT_GATE
@@ -163,10 +163,9 @@ def _opening_scope(run: dict[str, Any]) -> dict[str, Any]:
         name: run[name] for name in ("project", "project_revision", "manifest_digest", "preview_sha256", "owner_clock")
     }
     scope.update(render_policy=run.get("render_policy"), projection_policy=run.get("projection_policy"))
-    if "revise_from" in run.get("admission", {}):
-        scope["revise_from"] = run["admission"]["revise_from"]
-    if "preset_leaf_projections" in run.get("admission", {}):
-        scope["preset_leaf_projections"] = run["admission"]["preset_leaf_projections"]
+    for key in ("revise_from", "revise_routes", "stop_on", "preset_leaf_projections"):
+        if key in run.get("admission", {}):
+            scope[key] = run["admission"][key]
     return scope
 
 
@@ -206,6 +205,10 @@ def _change(before: dict[str, Any] | None, run: dict[str, Any]) -> tuple[str, di
             and run["decision_history"][-1].get("action") == "rollback"
             else {}
         )
+        if checkpoint is None and "revise_routes" in run["admission"]:
+            note = run["feedback_notes"][-1]
+            extra.update(revise_route=note["revise_route"], revise_target=note["revise_target"])
+            _revision_target(run["admission"], extra)
         return "revision", {
             "checkpoint": checkpoint, "from_round": before["round"], "retained": _completed(run), **extra,
         }
@@ -300,7 +303,17 @@ def _retained_attempts(active: dict[str, dict], selected: Any) -> dict[str, dict
     return retained
 
 
-def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str, dict], revise_from: str | None) -> dict[str, dict]:
+def _revision_target(opening, original):
+    if "revise_routes" not in opening or original.get("checkpoint") is not None:
+        return opening.get("revise_from")
+    choice = _control_flow.revision_choice(opening["revise_routes"], original.get("revise_route"))
+    if "revise_route" not in original or original.get("revise_target") != choice["revise_target"]:
+        raise ValueError("Owner revision differs from admitted revise_routes")
+    return choice["revise_target"]
+
+
+def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str, dict], opening: dict) -> dict[str, dict]:
+    revise_from = _revision_target(opening, original)
     retained = _retained_attempts(active, original.get("retained"))
     checkpoint = original.get("checkpoint")
     if original.get("action") == "rollback":
@@ -339,7 +352,7 @@ def _original_reservations(receipts: list[dict[str, Any]], leaves: dict[str, dic
     for step in receipts:
         original = step["original"]
         if step["change"] == "revision":
-            active = _revision_attempts(active, original, leaves, receipts[0]["original"].get("revise_from"))
+            active = _revision_attempts(active, original, leaves, receipts[0]["original"])
         elif step["change"] == "reservation":
             for item in _leaf_records(original.get("attempts")):
                 node, agent_id = item["node"], item["agent_run_id"]

@@ -16,7 +16,6 @@ import ergora.agents.invocation as agents
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.configuration.registrations as registrations
-import ergora.configuration.routing as model_routing
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.bundles as definition_bundles
 import ergora.definitions.packages as workflow_packages
@@ -31,6 +30,7 @@ import ergora.interfaces.autopilot_cli as autopilot_cli
 import ergora.interfaces.cluster_cli as cluster_cli
 import ergora.interfaces.exp_cli as exp_cli
 import ergora.interfaces.review_cli as review_cli
+import ergora.interfaces.routing_cli as routing_cli
 import ergora.interfaces.ui_cli as ui_cli
 import ergora.issues.application as issues
 import ergora.issues.writebacks as issue_writebacks
@@ -438,12 +438,10 @@ def _register_project_parser(commands) -> None:
     bind.add_argument("--revision", type=int, required=True)
     role_matrix = operations.add_parser("role-bindings", help="Inspect agent role backend/model matrix")
     role_matrix.add_argument("id")
-    role_matrix.add_argument("--template", choices=role_contracts.TEMPLATES,
-                             help="Optional template filter (repository-governance, large-change, training-optimization)")
+    routing_cli.add_filter(role_matrix)
     bind_roles = operations.add_parser("bind-roles", help="Preview or atomically switch multiple agent role backends and models")
     bind_roles.add_argument("id")
-    bind_roles.add_argument("--template", choices=role_contracts.TEMPLATES,
-                            help="Limit bindings or tool overrides to roles used by one template")
+    routing_cli.add_filter(bind_roles)
     bind_roles.add_argument("--set", dest="role_specs", action="append", default=[], metavar="ROLE=TOOL[:MODEL[:EFFORT]]",
                             help="Explicit per-role override (repeatable)")
     bind_roles.add_argument("--bindings-file", type=Path, help="JSON object mapping agent role names to binding objects")
@@ -1164,7 +1162,7 @@ def _project_import_reference(state: State, args):
 
 
 def _project_role_bindings(state: State, args):
-    matrix = model_routing.role_matrix(state, args.id, template=args.template)
+    matrix = routing_cli.role_matrix(state, args)
     agent_backends.enrich_model_catalog(matrix["model_catalog"])
     return matrix
 
@@ -1178,31 +1176,7 @@ def _project_bind_roles(state: State, args):
         if not isinstance(loaded, dict):
             raise ValueError("--bindings-file must contain a JSON object mapping agent roles to bindings")
         explicit_bindings.update(loaded)
-    for spec in args.role_specs:
-        role, binding = model_routing.parse_role_spec(spec)
-        explicit_bindings[role] = binding
-    tool_models = dict(model_routing.parse_tool_kv(item, label="tool-model") for item in args.tool_models) or None
-    tool_efforts = dict(model_routing.parse_tool_kv(item, label="tool-effort") for item in args.tool_efforts) or None
-    preview = model_routing.preview_role_bindings(
-        state,
-        args.id,
-        model_routing.RoleSwitchRequest(
-            expected_revision=args.revision,
-            template=args.template,
-            bindings=explicit_bindings or None,
-            tool_models=tool_models,
-            tool_efforts=tool_efforts,
-        ),
-    )
-    if args.dry_run:
-        return preview
-    return model_routing.apply_role_bindings(
-        state,
-        args.id,
-        expected_revision=args.revision,
-        bindings=preview["resolved_bindings"],
-        preview_sha256=args.preview_sha256,
-    )
+    return routing_cli.bind_roles(state, args, explicit_bindings)
 
 
 def _handle_project(args) -> int:

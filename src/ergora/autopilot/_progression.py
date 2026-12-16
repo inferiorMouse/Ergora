@@ -79,24 +79,28 @@ def begin_next_round(
     source: str,
     note: str,
     carryover_blockers: Sequence[str] | None = None,
+    revision: dict | None = None,
 ) -> dict[str, Any]:
     leaves = [leaf["path"] for leaf in run["leaves"]]
     reset = set(leaves)
     preserved = []
-    if (start := run.get("admission", {}).get("revise_from")) and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
+    revision = revision or {}
+    start = revision.get("revise_target", run.get("admission", {}).get("revise_from"))
+    if start and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
         reset = RoundPlan(run["leaves"]).affected(start)
         preserved = [path for path in leaves if path not in reset]
         if any(run["node_states"][path]["status"] != "completed" for path in preserved):
             raise ValueError("Selective revision requires an admitted target and completed preserved leaves")
     carried = _select_carryover_blockers(run, carryover_blockers)
     _archive_round(run)
+    run["round_history"][-1].update(revision)
     run["round"] += 1
     run["cursor"] = next(index for index, path in enumerate(leaves) if path in reset)
     run["acceptance_report"] = None
     run["advisory_blocker_handoffs"] = carried
     if "host_check_receipts" in run:
         run["host_check_receipts"] = []
-    run["feedback_notes"].append({"round": run["round"], "source": source, "note": note})
+    run["feedback_notes"].append({"round": run["round"], "source": source, "note": note, **revision})
     overrides = run.get("leaf_backend_overrides")
     for path in reset:
         node = run["node_states"][path]
@@ -104,7 +108,7 @@ def begin_next_round(
         node.pop("timeout_grant", None)
         if isinstance(overrides, dict):
             overrides.pop(path, None)
-    return {**_round_started_details(run, source, note), "preserved_leaves": preserved,
+    return {**_round_started_details(run, source, note), **revision, "preserved_leaves": preserved,
             "reset_leaves": [path for path in leaves if path in reset]}
 
 

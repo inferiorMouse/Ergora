@@ -462,7 +462,7 @@ def _initial_admission_meta(
 
 def _admit_topology(stub_run, previewed, bundled):
     leaves, meta, config = stub_run["leaves"], stub_run["admission"], stub_run["config"]
-    for key in ("trial_roles", "benchmark_roles"):
+    for key in ("trial_roles", "benchmark_roles", "stop_on", "revise_routes"):
         if key in previewed or key in bundled:
             if key in bundled and bundled[key] != previewed.get(key, bundled[key]):
                 raise ValueError(f"Preset {key} differs from the compiled workflow")
@@ -471,6 +471,8 @@ def _admit_topology(stub_run, previewed, bundled):
         leaves, runtime_kind=bundled.get("runtime"), bindings=meta,
         blind_paths=blind_paths(stub_run), rule=config.get("loop"),
     )
+    if "revise_routes" in config.get("loop", {}):
+        meta["revise_routes"] = config["loop"]["revise_routes"]
     if slots:
         meta["trial_roles"] = slots._asdict()
     if "benchmark" in config.get("loop", {}):
@@ -763,6 +765,8 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
 
 def _bind_revision_target(admission, config, default_revision, leaves):
     rule = config.get("loop", {})
+    if "revise_routes" in admission:
+        return
     revise_from = rule.get("revise_from", None if "benchmark" in rule else default_revision)
     if revise_from is not None:
         reset = RoundPlan(leaves).affected(revise_from)
@@ -965,6 +969,7 @@ def _prepare_start_admission(
     )
     _admission.record_skill_attachments(admission, mandatory_skills, optional_skills)
     _bind_revision_target(admission, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
+    admission.update(configured_max_concurrency=config["budget"]["max_concurrency"], effective_max_concurrency=bound.concurrency)
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _admission.attach_workspace_admission(state, config, initial_context, admission,
                                 workspace_authorized=bool(slots and config.get("workspace_dir")))
@@ -1147,6 +1152,8 @@ def start_run(
             acc_record_sha = _write_admitted_acceptance_record(run_dir, run_id, checked["digest"], admission)
             bindings: dict[str, Any] = {"run_id": run_id, "manifest_digest": checked["digest"],
                                         "leaves": admitted["leaf_bindings"]}
+            if controls := _provenance.control_bindings(config):
+                bindings["controls"] = controls
             if acc_record_sha is not None:
                 bindings["acceptance_command_record_sha256"] = acc_record_sha
             timeout_record = {

@@ -42,7 +42,10 @@ def task_mcp_parts(files: list[dict]) -> tuple[OperatorEvidence, ...]:
             parts.extend(OperatorEvidence(f"{item.name[:120]}-part{number:02d}", part)
                          for number, part in enumerate(split_attachment(item.content), 1))
     if len(parts) > MAX_EVIDENCE_FILES:
-        raise ValueError(f"Operator evidence exceeds {MAX_EVIDENCE_FILES} Task MCP attachments after splitting")
+        total = sum(len(part.content) for part in parts)
+        raise ValueError(f"Operator evidence exceeds {MAX_EVIDENCE_FILES} Task MCP attachments after splitting "
+                         f"({len(parts)} parts through {parts[-1].name}, {total} bytes, "
+                         f"capacity {MAX_EVIDENCE_FILES * MAX_CONTEXT_FILE_BYTES} bytes at {MAX_CONTEXT_FILE_BYTES} bytes per part)")
     return tuple(parts)
 
 

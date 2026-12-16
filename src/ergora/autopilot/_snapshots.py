@@ -69,7 +69,12 @@ def _snapshot_evidence_file(
 ) -> dict[str, Any]:
     selected = path.expanduser()
     name = SAFE_SLUG_RE.sub("_", selected.name).strip("._-")[:128] or "evidence"
-    raw = read_regular_bytes(selected, max_bytes=max_bytes, reject_symlink_ancestors=True)
+    try:
+        raw = read_regular_bytes(selected, max_bytes=max_bytes, reject_symlink_ancestors=True)
+    except ValueError as error:
+        if "byte limit" not in str(error):
+            raise
+        raise ValueError(f"Operator evidence {name} exceeds {max_bytes} byte limit ({selected.stat().st_size} bytes)") from error
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -95,7 +100,7 @@ def _make_frozen_evidence_entry(
 ) -> dict[str, Any]:
     raw = text.encode("utf-8")
     if len(raw) > max_bytes or "\x00" in text:
-        raise ValueError(f"Review packet attachment {name} exceeds {max_bytes} byte limit or is invalid")
+        raise ValueError(f"Review packet attachment {name} exceeds {max_bytes} byte limit or is invalid ({len(raw)} bytes)")
     entry: dict[str, Any] = {"name": name, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
     if source_paths:
         entry["source_paths"] = list(dict.fromkeys(source_paths))
@@ -290,7 +295,7 @@ def _partition_evidence_entries(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     total_bytes = sum(item["size"] for item in entries)
     if total_bytes > _grants.MAX_SPILLED_EVIDENCE_BYTES:
-        raise ValueError(f"Combined operator evidence exceeds {_grants.MAX_SPILLED_EVIDENCE_BYTES} byte spilled artifact limit")
+        raise ValueError(f"Combined operator evidence exceeds {_grants.MAX_SPILLED_EVIDENCE_BYTES} byte spilled artifact limit ({total_bytes} bytes through {entries[-1]['name']})")
     part_counts = [_evidence_part_count(item) for item in entries]
     order = sorted(
         range(len(entries)),
@@ -381,16 +386,19 @@ def _collect_evidence_snapshots(
             raise ValueError(f"Combined operator evidence exceeds {max_items} files")
         used += item["size"]
         if used > total_limit:
-            raise ValueError(f"Combined operator evidence exceeds {total_limit} byte limit")
+            raise ValueError(f"Combined operator evidence exceeds {total_limit} byte limit ({used} bytes through {item['name']})")
         snapshots.append(item)
     return snapshots
 
 
 def _validate_inline_evidence(files: list[dict], combined_bytes: int) -> None:
-    if any(item["size"] > MAX_CONTEXT_FILE_BYTES for item in files):
-        raise ValueError(f"Inline operator evidence exceeds {MAX_CONTEXT_FILE_BYTES} byte limit per file")
+    for item in files:
+        if item["size"] > MAX_CONTEXT_FILE_BYTES:
+            raise ValueError(f"Inline operator evidence exceeds {MAX_CONTEXT_FILE_BYTES} byte limit per file "
+                             f"({item['name']}, {item['size']} bytes). Use --evidence-file with Task MCP for all readers.")
     if combined_bytes > MAX_TOTAL_CONTEXT_BYTES:
-        raise ValueError(f"Combined operator evidence and context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
+        raise ValueError(f"Combined operator evidence and context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit "
+                         f"({combined_bytes} bytes including {[item['name'] for item in files]}). Use --evidence-file with Task MCP.")
 
 
 def _context_file(repo: Path, source: str, remaining: int, staging: Path | None, index: int) -> tuple[dict[str, Any], int]:
@@ -398,7 +406,7 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
     before = path.stat()
     entry: dict[str, Any]
     if before.st_size > mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES:
-        raise ValueError(f"Context file {source} exceeds the 8 MiB limit")
+        raise ValueError(f"Context file {source} exceeds the 8 MiB limit ({before.st_size} > {mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES} bytes). Use --evidence-file with Task MCP.")
     if before.st_size <= min(remaining, MAX_CONTEXT_FILE_BYTES):
         raw = read_regular_bytes(path, max_bytes=min(remaining, MAX_CONTEXT_FILE_BYTES), reject_symlink_ancestors=True)
         text = raw.decode("utf-8")
@@ -407,7 +415,7 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
         entry, used = {"source": source, "text": text}, len(raw)
     else:
         if staging is None:
-            raise ValueError(f"Context file {source} needs run-owned artifact storage")
+            raise ValueError(f"Context file {source} needs run-owned artifact storage. Inline context exceeds its budget ({before.st_size} > {min(remaining, MAX_CONTEXT_FILE_BYTES)} bytes). Use --evidence-file with Task MCP.")
         staging.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name == "posix":
             staging.chmod(0o700)
@@ -505,8 +513,9 @@ def _resolve_evidence_snapshots(
                 else "Combined context_files and --evidence-file"
             )
             raise ValueError(f"{label} exceed {profiles.MAX_CONTEXT_FILES} files")
-        if sum(item["size"] for item in expanded) > MAX_EVIDENCE_FILE_BYTES:
-            raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit")
+        if (size := sum(item["size"] for item in expanded)) > MAX_EVIDENCE_FILE_BYTES:
+            raise ValueError(f"Combined operator evidence exceeds {MAX_EVIDENCE_FILE_BYTES} byte limit "
+                             f"({size} bytes through {expanded[-1]['name']}). Use Task MCP for spilled evidence.")
         return _validate_expanded_inline_evidence(expanded, inline_ctx, plan)
     if partition_error is not None:
         raise partition_error
@@ -575,7 +584,7 @@ def snapshot_initial_context(
     total_bytes += task_file_size
     excerpt_snapshots, total_bytes = _sources._snapshot_source_excerpts(source_excerpt_specs, repo, total_bytes)
     if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
-        raise ValueError(f"Inline task and source context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit")
+        raise ValueError(f"Inline task and source context exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit ({total_bytes} bytes, task {inputs['task_file'] or 'text'}). Use --evidence-file with Task MCP.")
     raw_evidence = _collect_evidence_snapshots(
         packet_entries,
         options.evidence_files,

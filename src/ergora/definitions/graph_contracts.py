@@ -51,6 +51,8 @@ def has_context_resource(doc: dict[str, Any] | None) -> bool:
 def workflow_identity(reference: dict, definition: dict, path: str, lineage: tuple) -> tuple:
     if path != "root" and definition.keys() & {"trial_roles", "benchmark_roles"}:
         raise ValueError(f"Only the root workflow can declare trial_roles or benchmark_roles: {path}")
+    if path != "root" and definition.keys() & {"revise_routes", "stop_on"}:
+        raise ValueError(f"Only the root workflow can declare revise_routes or stop_on: {path}")
     if path != "root" and "completion" in definition:
         raise ValueError(f"Only the root workflow can declare a completion policy: {path}")
     schema_version = definition.get("schema_version")
@@ -139,8 +141,7 @@ def flatten_composition_leaves(composition: dict) -> list[dict]:
             leaf["capability"] = item["capability"]
         else:
             leaf["ref"] = dict(item["ref"])
-            if "stage" in item:
-                leaf["stage"] = item["stage"]
+            leaf.update({key: item[key] for key in ("stage", "min_start_seconds") if key in item})
             if leaf["role"] == "reviewer":
                 leaf["review_requirement"] = item.get("review_requirement", "required")
         leaves.append(leaf)
@@ -247,11 +248,75 @@ def resolve_benchmark_roles(leaves, rule, *, declared=None) -> tuple[dict, dict,
     return result
 
 
+def _control_ids(values, label):
+    if (not 1 <= len(values) <= 8
+            or any(not isinstance(v, str) or not re.fullmatch("[a-z0-9_-]{1,32}", v) for v in values)
+            or len(set(values)) != len(values)):
+        raise ValueError(f"Invalid or duplicate {label} identifiers")
+
+
+def validate_revise_routes(policy: dict) -> None:
+    if (not isinstance(policy, dict) or policy.keys() != {"source", "default", "routes"}
+            or not isinstance(policy["routes"], dict)):
+        raise ValueError("Invalid revise_routes declaration")
+    _control_ids(policy["routes"], "revise_routes")
+    for path in (policy["source"], policy["default"], *policy["routes"].values()):
+        if len(preset_leaf_path(path, "revise_routes")) > 256:
+            raise ValueError("Invalid revise_routes path length")
+
+
+def _verify_stop(policy, by_path):
+    if (not isinstance(policy, dict) or policy.keys() != {"producer", "dispositions"}
+            or not isinstance(policy["dispositions"], list)):
+        raise ValueError("Invalid stop_on declaration")
+    _control_ids(policy["dispositions"], "stop_on")
+    producer = by_path.get(preset_leaf_path(policy["producer"], "stop_on"))
+    if not producer or not _readonly(producer):
+        raise ValueError("stop_on producer must be a compiled read-only Agent")
+
+
+def _verify_control(leaves, bindings, rule, blind_paths, slots):
+    by_path = {leaf["path"]: leaf for leaf in leaves}
+    if "stop_on" in bindings:
+        _verify_stop(bindings["stop_on"], by_path)
+    if "revise_routes" not in bindings and "revise_routes" not in rule:
+        return
+    policy = bindings.get("revise_routes", rule.get("revise_routes"))
+    validate_revise_routes(policy)
+    if ("benchmark" in rule or "benchmark_roles" in bindings or "revise_from" in rule
+            or rule.get("revise_routes", policy) != policy):
+        raise ValueError("Conflicting revise_routes and loop policy")
+    source = by_path.get(policy["source"])
+    if not source or "capability" in source:
+        raise ValueError("revise_routes source must be a compiled Agent")
+    required = {policy["source"], rule.get("feedback_node", policy["source"])}
+    if slots:
+        required.update((slots.writer, slots.reviewer))
+    _verify_targets(policy, by_path, required, blind_paths)
+
+
+def _verify_targets(policy, by_path, required, blind_paths):
+    ancestry = ancestors_map(list(by_path.values()))
+    for target in {policy["default"], *policy["routes"].values()}:
+        reset = {path for path, deps in ancestry.items() if path == target or target in deps}
+        if not required <= reset or reset & blind_paths:
+            raise ValueError(f"revise_routes target {target} misses required leaves or resets a blind leaf")
+        if not any(by_path[p]["role"] != "reviewer" or ancestry[p] & reset for p in reset):
+            raise ValueError(f"revise_routes target {target} has no revision producer")
+
+
 def verify_compiled_roles(composition: dict) -> None:
     """Check root declarations before hashing, without consulting a live run or catalog."""
     if any("stage" in node and (node["kind"] != "agent" or not isinstance(node["stage"], str) or node["stage"] not in VALID_STAGES)
            for node in composition["instances"]):
         raise ValueError("Invalid agent stage")
+    if any("min_start_seconds" in node and (node["kind"] != "agent" or type(node["min_start_seconds"]) is not int
+            or not 0 <= node["min_start_seconds"] <= 3600) for node in composition["instances"]):
+        raise ValueError("Invalid Agent min_start_seconds")
+    if composition.keys() & {"revise_routes", "stop_on"}:
+        leaves = flatten_composition_leaves(composition)
+        slots = resolve_trial_roles(leaves, declared=composition.get("trial_roles"))
+        _verify_control(leaves, composition, {}, frozenset(), slots)
     if "trial_roles" in composition:
         declared = _bindings(composition["trial_roles"], TrialRoles._fields, "trial_roles")
         resolve_trial_roles(flatten_composition_leaves(composition), declared=declared)
@@ -296,13 +361,16 @@ def admit_workflow_topology(leaves, *, runtime_kind=None, bindings=None, blind_p
             raise ValueError("Invalid benchmark_roles declaration")
         if blind_paths or "trial_roles" in bindings:
             raise ValueError("Blind projections and trial_roles are incompatible with benchmark loops")
+        _verify_control(leaves, bindings, rule, blind_paths, None)
         resolve_benchmark_roles(leaves, rule, declared=bindings.get("benchmark_roles"))
         return None
     if "benchmark_roles" in bindings:
         raise ValueError("benchmark_roles require a benchmark loop")
     if runtime_kind in {"optimization-loop", "workspace-loop"}:
         _verify_workspace_loop(leaves, blind_paths, ancestry)
-    return _admit_trial(leaves, runtime_kind, bindings, blind_paths)
+    slots = _admit_trial(leaves, runtime_kind, bindings, blind_paths)
+    _verify_control(leaves, bindings, rule, blind_paths, slots)
+    return slots
 
 
 def _admit_trial(leaves, runtime_kind, bindings, blind_paths):

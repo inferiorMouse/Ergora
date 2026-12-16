@@ -21,6 +21,16 @@ FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 
 
+def control_bindings(config: dict) -> dict:
+    """Pin operator controls that are absent from the immutable composition."""
+    result = {}
+    if routes := config.get("loop", {}).get("revise_routes"):
+        result["revise_routes"] = routes
+    if floor := config.get("budget", {}).get("min_leaf_start_seconds"):
+        result["min_leaf_start_seconds"] = floor
+    return result
+
+
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
     record = _records.admission(run_dir)
     admission = run.get("admission")
@@ -33,6 +43,7 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
         or record.get("run_id") != run["run_id"]
         or record.get("manifest_digest") != run["manifest_digest"]
         or not isinstance(record.get("leaves"), dict)
+        or record.get("controls", {}) != control_bindings(run.get("config", {}))
     ):
         raise ValueError("Autopilot leaf bindings differ from the original admission")
     if verify_context and "owner_clock" in run and record.get("context_sha256") != canonical_sha256(run["initial_context"]):

@@ -1,14 +1,21 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.5",
+  "version": "1.0.6",
+  "stop_on": {
+    "producer": "root/diagnose",
+    "dispositions": [
+      "diagnosis_only",
+      "infra_blocked"
+    ]
+  },
   "description": "Closed-loop troubleshooting pairing an upfront read-only diagnostician/planner with a workspace executor and an independent host-evidence-bound read-only reviewer.",
   "resources": [
     {
       "id": "ergora-troubleshoot-loop-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "7b283b686ce7f7007dcda1c57cf1236af51bde12079a67a6f00c619893c6b3a8"
+      "sha256": "695b622007256b91d72a6c11a56d631bf14e327b5bca2306233b1c6fcbd71ab5"
     }
   ],
   "permissions": {
@@ -51,8 +58,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-root-cause-diagnostician",
-        "version": "1.0.4",
-        "digest": "5d577de1c81bfa7e312d4b57f3b5c04a1520a872a24148915fb81f7cec36d830"
+        "version": "1.0.5",
+        "digest": "dee83c4280ad02a443819c8117246db3f8b8f2acfaffb9ed361a8b68f5079c52"
       },
       "role": "inspector",
       "depends_on": [],
@@ -118,6 +125,7 @@
       },
       "role": "reviewer",
       "review_requirement": "required",
+      "min_start_seconds": 600,
       "depends_on": [
         "diagnose",
         "develop"

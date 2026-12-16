@@ -253,6 +253,7 @@ def _invoke_agent_backend(
                 ctx.state,
                 ticket.project,
                 ticket.input_dir,
+                result_schema=ticket.result_schema,
                 timeout=ticket.timeout,
                 inactivity_timeout=ticket.inactivity_timeout,
                 max_timeout_seconds=effective_max_timeout,

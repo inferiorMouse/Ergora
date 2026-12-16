@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from ergora.autopilot import slice_metrics
+from ergora.autopilot import _control_flow, slice_metrics
 from ergora.autopilot._types import AutopilotConflictError, AutopilotNotFoundError
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
@@ -132,6 +132,7 @@ _BUDGET_KEYS = frozenset({
     "wall_seconds",
     "inactivity_timeout_seconds",
     "leaf_timeout_seconds",
+    "min_leaf_start_seconds",
     "max_concurrency",
     "max_rounds",
     "max_prompt_bytes",
@@ -365,6 +366,7 @@ def _normalize_budget(raw: Any, *, budget_kind: str | None) -> dict[str, Any]:
         "wall_seconds": wall,
         "inactivity_timeout_seconds": inactivity,
         "leaf_timeout_seconds": leaf,
+        "min_leaf_start_seconds": _require_int_range(raw.get("min_leaf_start_seconds", 0), "budget.min_leaf_start_seconds", 0, 3600),
         "max_concurrency": max_concurrency,
         "max_rounds": rounds,
         "max_prompt_bytes": max_prompt,
@@ -914,26 +916,6 @@ def _validate_config_header(raw: dict[str, Any]) -> tuple[str | None, str, str, 
     return validated_name, project, workflow, mode, default_gate
 
 
-def _normalize_loop(rule, max_rounds):
-    from ergora.graph.loop import LoopNode
-
-    metric_fields = {"feedback_node", "metric", "comparison", "target"}
-    if not isinstance(rule, dict) or (rule.keys() != {"revise_from"} and rule.keys() - {"benchmark", "revise_from"} != metric_fields):
-        raise ValueError("Loop requires feedback_node, metric, comparison and target, or revise_from")
-    if "revise_from" in rule:
-        validate_checkpoint_target(rule["revise_from"])
-        if "benchmark" in rule:
-            raise ValueError("Benchmark rounds require fresh job receipts and do not support revise_from")
-    if "feedback_node" in rule:
-        validate_checkpoint_target(rule["feedback_node"])
-        LoopNode(max_rounds, rule["metric"], rule["comparison"], rule["target"])
-    if "benchmark" in rule:
-        from ergora.autopilot.benchmark import validate_grant
-
-        validate_grant(rule)
-    return dict(rule)
-
-
 MAX_ACCEPTANCE_COMMAND_BYTES = 32_768
 
 
@@ -983,7 +965,7 @@ def _apply_optional_config_fields(
         result["mode_defaulted"] = True
         result["mode"] = "text-only"  # Portable placeholder until the selected routes are admitted.
     if "loop" in raw:
-        result["loop"] = _normalize_loop(raw["loop"], result["budget"]["max_rounds"])
+        result["loop"] = _control_flow.normalize_loop_rule(raw["loop"], result["budget"]["max_rounds"], validate_checkpoint_target)
     if "leaf_skills" in raw:
         result["leaf_skills"] = normalize_leaf_skills(raw["leaf_skills"])
 

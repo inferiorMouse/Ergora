@@ -10,6 +10,7 @@ from ergora.autopilot import (
     _acceptance,
     _admission,
     _agent_receipts,
+    _control_flow,
     _pauses,
     _preverify,
     _progression,
@@ -228,15 +229,15 @@ def finish_round_or_loop(
     """Persist a new auto-revision round or the final acceptance state."""
     leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
     evidence_trust = _admission.evaluate_run_evidence_trust(run)
-    report = _acceptance.build_acceptance_report(
-        ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
-    )
-    rejected = {row["node"] for row in report["review_verdicts"]
-                if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
-    stop = _store.read_stop_reason(ctx.run_dir, run)
-    if stop is not None:
-        return _progression.finalize_stopped(ctx.run_dir, run, stop, on_event=ctx.on_event)
     try:
+        report = _acceptance.build_acceptance_report(
+            ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
+        )
+        rejected = {row["node"] for row in report["review_verdicts"]
+                    if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
+        stop = _store.read_stop_reason(ctx.run_dir, run)
+        if stop is not None:
+            return _progression.finalize_stopped(ctx.run_dir, run, stop, on_event=ctx.on_event)
         decision, carried = _progression._round_decision(ctx, run, leaves, report, bool(rejected))
     except (OSError, ValueError, RecursionError) as error:
         return _progression._end_failed_round(ctx, run, f"Invalid loop feedback: {error}")
@@ -252,10 +253,13 @@ def finish_round_or_loop(
         except (OSError, ValueError) as error:
             return record_reconciliation(ctx, run, slots.writer, str(error))
     metric_loop = "feedback_node" in run["config"].get("loop", {})
-    review_only_no_producer = not metric_loop and bool(rejected) and not _acceptance._has_revision_producer(run, leaves)
+    review_only_no_producer = not metric_loop and bool(rejected) and not _acceptance._has_revision_producer(run, leaves, report)
     if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
         notes = carried if metric_loop else _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
-        details = _progression.begin_next_round(run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes)
+        details = _progression.begin_next_round(
+            run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes,
+            revision={k: report[k] for k in ("revise_target", "revise_route") if k in report},
+        )
         return _save_settled(ctx, run, intent_id, ("round_started", details), settled)
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
     run["acceptance_report"] = report
@@ -271,3 +275,22 @@ def finish_round_or_loop(
         run["finished_at"] = now()
         event = ("run_completed", {"round": run["round"], "auto_accepted": True})
     return _save_settled(ctx, run, intent_id, event, settled)
+
+
+def diagnostic_exit(ctx, run):
+    """Called after draining the live window and on recovery before any new reservation."""
+    policy = run.get("admission", {}).get("stop_on")
+    if not policy or run["node_states"][policy["producer"]]["status"] != "completed":
+        return None
+    path = policy["producer"]
+    try:
+        leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
+        leaf = next(leaf for leaf in leaves if leaf["path"] == path)
+        original = _agent_receipts.verify_agent_leaf(ctx.state, run, leaf)
+        marker = _control_flow.stop_marker(_agent_receipts.response_text(original.document), policy["dispositions"])
+    except (OSError, ValueError, RecursionError) as error:
+        return _progression._end_failed_round(ctx, run, f"Invalid diagnostic result for {path}: {error}")
+    if marker is None:
+        return None
+    run["diagnostic_stop"] = {"producer": path, "result_sha256": original.receipt["result_sha256"], **marker}
+    return _progression.finalize_stopped(ctx.run_dir, run, f"diagnostic_stop:{marker['disposition']}", on_event=ctx.on_event)

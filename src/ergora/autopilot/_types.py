@@ -178,6 +178,7 @@ class DispatchTicket:
     round_start_head: str | None = None
     require_repo_view: bool = False
     required_coverage: bool = False
+    result_schema: dict | None = None
     trial_review: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None

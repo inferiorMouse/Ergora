@@ -47,11 +47,11 @@ def _read_committed_blob(
     rel: str,
 ) -> tuple[str, str]:
     size_error = (f"inputs.source_excerpts[{rel}] exceeds the {MAX_CONTEXT_FILE_BYTES:,} B full-blob cap. "
-                  "Requesting fewer lines still checks the complete blob.")
+                  "Requesting fewer lines still checks the complete blob. Use --evidence-file with Task MCP.")
     try:
         loaded = materials.repository_sources({"target": commit}, [rel], authorize=lambda path: path == rel)
     except GitMaterialSizeError as error:
-        raise ValueError(size_error) from error
+        raise ValueError(f"{size_error} {error}") from error
     except UnicodeDecodeError as error:
         raise ValueError(f"inputs.source_excerpts[{rel}] must be UTF-8 text") from error
     except ValueError as error:
@@ -61,8 +61,8 @@ def _read_committed_blob(
         raise ValueError(f"inputs.source_excerpts[{rel}] does not exist as an ordinary file at commit {commit[:12]}")
     blob = loaded["blobs"][files[rel]["git_object"]]
     full_text = str(blob["text"])
-    if len(full_text.encode("utf-8")) > MAX_CONTEXT_FILE_BYTES:
-        raise ValueError(size_error)
+    if (size := len(full_text.encode("utf-8"))) > MAX_CONTEXT_FILE_BYTES:
+        raise ValueError(f"{size_error} Full blob is {size} bytes.")
     return full_text, str(blob["sha256"])
 
 
@@ -129,7 +129,8 @@ def _snapshot_source_excerpts(
         total_bytes += size
         if total_bytes > MAX_TOTAL_CONTEXT_BYTES:
             raise ValueError(
-                f"Combined task_file, context_files, source_excerpts and --evidence-file exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit"
+                f"Combined task_file, context_files, source_excerpts and --evidence-file exceed {MAX_TOTAL_CONTEXT_BYTES} byte limit "
+                f"({total_bytes} bytes through {snapshot['path']}). Use --evidence-file with Task MCP."
             )
         snapshots.append(snapshot)
     return snapshots, total_bytes
@@ -141,6 +142,9 @@ def read_repo_text(
     rel = relative_input_path(path_text)
     candidate = project_repo / rel
     check_input_path(candidate, project_repo)
+    if (size := candidate.stat().st_size) > MAX_CONTEXT_FILE_BYTES:
+        raise ValueError(f"{label} {rel} exceeds {MAX_CONTEXT_FILE_BYTES} byte limit ({size} bytes). "
+                         "Move context to --evidence-file with Task MCP.")
     raw = read_regular_bytes(candidate, max_bytes=MAX_CONTEXT_FILE_BYTES)
     text = raw.decode("utf-8" if preserve_bom else "utf-8-sig")
     if "\x00" in text:

@@ -359,8 +359,11 @@ def save_run_state_with_tx(directory: Path, run: dict[str, Any], write_db: Calla
 
 def _opening_events(db, run):
     config, admission = run["config"], run["admission"]
+    configured = config["budget"]["max_concurrency"]
+    effective = admission.get("effective_max_concurrency", configured)
     details = {"project": run["project"], "workflow": run["workflow"], "manifest_digest": run["manifest_digest"],
-               "mode": config["mode"], "max_concurrency": config["budget"]["max_concurrency"],
+               "mode": config["mode"], "max_concurrency": effective,
+               "configured_max_concurrency": configured, "effective_max_concurrency": effective,
                "diagnostics": admission["diagnostics"]}
     if "acceptance_command_record_sha256" in admission:
         details["acceptance_command_record_sha256"] = admission["acceptance_command_record_sha256"]

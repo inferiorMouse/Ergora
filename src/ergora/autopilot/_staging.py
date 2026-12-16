@@ -11,6 +11,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
+    _control_flow,
     _receipts,
     _routing,
     _store,
@@ -158,7 +159,9 @@ def _stage_prepared_inputs(
     ] = []
     try:
         for leaf, task, envelope, attempt_id, drop_binding in tasks:
-            if _tickets.remaining_wall_seconds(run, ctx, window_started) < 1.0:
+            remaining = _tickets.remaining_wall_seconds(run, ctx, window_started)
+            _control_flow.check_headroom(run, [leaf], remaining)
+            if remaining < 1.0:
                 _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
                 return None
             input_dir = _store.allocate_input_dir(ctx.run_dir, run, leaf)
@@ -195,6 +198,7 @@ def _stage_prepared_inputs(
             prepared_items.append((leaf, input_dir, task, prepared, attempt_id, spilled, ws_artifacts, drop_binding))
         sampled_at = measure_tick(ctx.clock)
         remaining = _tickets.remaining_wall_seconds(run, ctx, window_started)
+        _control_flow.check_headroom(run, (item[0] for item in tasks), remaining)
         if remaining < 1.0:
             _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
             return None

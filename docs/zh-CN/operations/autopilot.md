@@ -146,12 +146,16 @@ ergora resolve OP_ID --complete --note "外部训练作业已完成"
 
 - 所有只读 DAG 叶节点默认自动流转（`default_gate: auto`），底层通过冻结清单（`prepare-manifest`）与逐叶冻结输入包（`prepare-from-manifest`）执行，并通过 `agent_runs.inspect_run` 校验原结构化结果与 SHA-256 回执后，将上游正文证据传递给后继叶节点。
 - 彼此无依赖且已就绪的 DAG 分支可在 `budget.max_concurrency` 上限内并行推进（同时受冻结图依赖边与祖先并发配额约束）。
+- 准入记录和启动事件同时列出配置上限 `configured_max_concurrency` 与生效上限 `effective_max_concurrency`。终端界面显示生效上限。依赖关系仍可能进一步限制并行度。
+- `budget.min_leaf_start_seconds` 取值为 0 至 3,600 秒，默认 0。叶节点可声明 `min_start_seconds`，仅当总时长超过该值时生效。两者取生效值中的较大值。剩余时间不足时，叶节点保持待执行状态，运行在预留尝试前暂停。若允许延期，可选 `extend --wall-seconds N`，也可以中止。延期不会重置已预留尝试的截止时间。
 - 省略模式时，若主机、SDK 与所选后端均支持 `task-mcp`，只读叶会优先使用该模式。否则准入报告会说明回退到 `text-only` 的原因。两种模式都不可用、显式模式不兼容或无法交付必需的冻结资料时，准入失败。盲提案固定使用 `text-only`，获授权的工作区写入叶使用 `workspace-task-mcp`。在 `task-mcp` 模式下，超出提示词容量的上游叶输出会自动溢出到只读外部制品中，下游综合与审查叶可通过 `ergora_task` 分页读取或检索，避免触发 `PromptCapacityError`。
 - 叶节点输出会重置空闲计时器。叶节点默认空闲超时为 1,200 秒；工程审查叶节点同时默认 3,600 秒硬时限。按已安装工作流标识启动或将其嵌为子模板时同样生效。
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
 - 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。恢复仍在执行的尝试时沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
 - 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
+- 在根工作流或 `loop` 中声明 `revise_routes`，可按结果选择重跑起点。例如，配置 `{"source":"root/check","default":"root/plan","routes":{"local":"root/edit"}}` 后，若检查节点的原始结果给出 `artifacts.revise_route = "local"`，则重跑编辑节点及其下游。JSON 空值选择默认起点，未知路由会导致运行失败。每个起点都必须覆盖信号源和反馈生产者，保留盲节点，并覆盖已绑定试验的写入和审查节点。
+- 根工作流可通过 `stop_on` 声明只读 Agent 生产者 `producer` 和处置列表 `dispositions`。`troubleshoot-loop` 的诊断节点可在 `artifacts.response` 中返回 JSON 对象，指定 `stop_disposition` 为 `diagnosis_only` 或 `infra_blocked`，并附非空的 `evidence_refs` 列表。主机核验原始结果后停止运行，不启动写入节点，也不产生批准或验收交接。继续执行时，审查节点的启动门槛为 600 秒。
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。交接时仍须核验冻结清单中每位审查者的回执，包括建议性审查者。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
 

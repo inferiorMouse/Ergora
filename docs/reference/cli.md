@@ -67,8 +67,8 @@ Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-them
 | `ergora project list` | List projects | — |
 | `ergora project show` | Inspect bindings and revision | PROJECT |
 | `ergora project bind` | Save a typed tool or issue-tracker binding for one revision | `--binding`, `--revision` |
-| `ergora project role-bindings` | Show per-role backend, model, and effort matrix for a project | `--template` |
-| `ergora project bind-roles` | Preview or atomically apply multi-role bindings by revision and digest | `--bindings-file`, `--template`, `--set`, `--tool-model`, `--tool-effort`, `--revision`, `--dry-run`, `--preview-sha256` |
+| `ergora project role-bindings` | Show per-role backend, model, and effort matrix for a project | `--template` or `--preset` |
+| `ergora project bind-roles` | Preview or atomically apply multi-role bindings by revision and digest | `--bindings-file`, `--template` or `--preset`, `--set`, `--tool-model`, `--tool-effort`, `--revision`, `--dry-run`, `--preview-sha256` |
 | `ergora project issue show` | Read one GitHub or GitLab issue as read-only context | Project ID, issue number |
 | `ergora project issue capture` | Save one immutable content-addressed issue snapshot | `--revision` |
 | `ergora project issue snapshots` | Page through saved snapshots | `--limit`, `--after` |

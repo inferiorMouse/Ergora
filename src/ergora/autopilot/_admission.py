@@ -326,9 +326,14 @@ def verify_manifest_roles(composition: dict, run: dict, resolved: list[dict]) ->
         expected = _manifest_binding(composition, run, key)
         if not isinstance(expected, dict) or admission.get(key) != expected:
             raise ValueError(f"Autopilot {key} differs from the frozen manifest")
-    stages = {leaf["path"]: leaf["stage"] for leaf in resolved if "stage" in leaf}
-    if stages != {leaf["path"]: leaf["stage"] for leaf in run["leaves"] if "stage" in leaf}:
-        raise ValueError("Autopilot leaf stage differs from the frozen manifest")
+    for key in ("revise_routes", "stop_on"):
+        configured = run.get("config", {}).get("loop", {}).get(key) if key == "revise_routes" else None
+        if admission.get(key) != composition.get(key, configured):
+            raise ValueError(f"Autopilot {key} differs from the frozen manifest")
+    for field in ("stage", "min_start_seconds"):
+        expected = {leaf["path"]: leaf[field] for leaf in resolved if field in leaf}
+        if expected != {leaf["path"]: leaf[field] for leaf in run["leaves"] if field in leaf}:
+            raise ValueError(f"Autopilot leaf {field} differs from the frozen manifest")
 
 
 def validate_manifest_leaf_permissions(
@@ -353,6 +358,7 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
         instance is None
         or instance.get("role", "tool") != leaf["role"]
         or instance.get("stage") != leaf.get("stage")
+        or instance.get("min_start_seconds") != leaf.get("min_start_seconds")
         or instance.get("capability") != leaf.get("capability")
         or instance.get("ref") != leaf.get("ref")
         or ("short_path" in leaf and leaf["short_path"] != leaf["path"].removeprefix("root/"))

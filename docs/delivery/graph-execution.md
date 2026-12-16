@@ -4,6 +4,14 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Troubleshooting controls
+
+The troubleshooting preset can stop on an evidence-backed diagnosis without launching the writer or granting acceptance. Its reviewer requires 600 seconds of remaining wall time when the total grant exceeds that floor. Conditional revisions use the original Agent result and preserve unaffected attempts. The startup event and TUI report the effective concurrency limit. Project role inspection and binding accept a bundled preset filter.
+
+The initial source checks exposed an import cycle, a missing configuration fallback during manifest replay and an ambiguous scheduler return path. The corrected dependency and type checks passed. A local provider substitute exercised native receipt storage, digest checks and recovery. Four mandatory attachments reconstructed the 261,120-byte JSON input. The audit rejected incomplete coverage.
+
+The six selected suites passed 380 cases, including 23 new regressions. A local guard prevented Git execution and skipped 103 cases. Separate probes confirmed a pause during staging with zero bookings and a default-route revision with cold owner receipt verification. Both code maps, preset synchronization against a pre-edit snapshot, Ruff and Pyright passed. Extended complexity checks found 19 existing diagnostics outside changed functions. Public hygiene passed. External confidentiality patterns, Git-dependent cases and live providers remain unverified.
+
 ## Experiment evidence
 
 Use `ergora exp list` to locate a run, `show` to inspect a snapshot, `read` with a returned reference to page through evidence, and `diff` to compare attempts and settlements. The reader rechecks run and event identities after inspection. Incomplete evidence cannot authorize execution. Closed databases stay free of new WAL sidecars. An existing live WAL requires its shared index.

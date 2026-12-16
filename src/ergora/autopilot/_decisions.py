@@ -326,6 +326,7 @@ def _apply_round_budget_extension(
     _progression._select_carryover_blockers(run, request.carryover_blockers)
     if request.note is not None:
         source, effective_note = "operator-extend", request.note
+        revision = _acceptance.verified_revision(ctx, run)
     else:
         evidence_trust = _admission.evaluate_run_evidence_trust(run)
         report = _acceptance.build_acceptance_report(
@@ -339,6 +340,7 @@ def _apply_round_budget_extension(
             raise ValueError("Action 'extend' at final_acceptance requires --note when no reviewer requested changes")
         source = "independent-reviewer"
         effective_note = _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
+        revision = {k: report[k] for k in ("revise_target", "revise_route") if k in report}
     _commit_budget_fields(run, request)
     run["pending_decision"] = None
     run["stop_reason"] = None
@@ -348,6 +350,7 @@ def _apply_round_budget_extension(
         run,
         source=source,
         note=effective_note,
+        revision=revision,
         carryover_blockers=request.carryover_blockers,
     )
     return "round_started", {**details, "previous_budget": previous_budget, "updated_budget": updated_budget}

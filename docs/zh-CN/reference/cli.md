@@ -67,8 +67,8 @@ ergora --help
 | `ergora project list` | 列出项目 | — |
 | `ergora project show` | 查看绑定与修订 | PROJECT |
 | `ergora project bind` | 为指定项目修订号保存类型化工具或工单来源绑定 | `--binding`、`--revision` |
-| `ergora project role-bindings` | 查看项目逐角色后端、模型与推理强度矩阵 | `--template` |
-| `ergora project bind-roles` | 按修订号与预览摘要原子预览或应用多角色绑定 | `--bindings-file`、`--template`、`--set`、`--tool-model`、`--tool-effort`、`--revision`、`--dry-run`、`--preview-sha256` |
+| `ergora project role-bindings` | 查看项目逐角色后端、模型与推理强度矩阵 | `--template` 或 `--preset` |
+| `ergora project bind-roles` | 按修订号与预览摘要原子预览或应用多角色绑定 | `--bindings-file`、`--template` 或 `--preset`、`--set`、`--tool-model`、`--tool-effort`、`--revision`、`--dry-run`、`--preview-sha256` |
 | `ergora project issue show` | 以只读上下文方式读取单条 GitHub 或 GitLab 工单 | 项目 ID、工单编号 |
 | `ergora project issue capture` | 保存一条不可变的内容寻址工单快照 | `--revision` |
 | `ergora project issue snapshots` | 分页查看已保存的快照 | `--limit`, `--after` |

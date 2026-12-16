@@ -6,14 +6,14 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from ergora.autopilot import _acceptance, _checkpoints, _provenance, profiles, slice_metrics, tool_nodes
+from ergora.autopilot import _acceptance, _checkpoints, _provenance, _store, profiles, slice_metrics, tool_nodes
 from ergora.autopilot._types import ExecContext
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.storage.assets import canonical_sha256
 
 
-def _rejected_acceptance_reason(run: dict[str, Any], at_max: bool) -> str:
-    if "feedback_node" not in run["config"].get("loop", {}) and not _acceptance._has_revision_producer(run, run["leaves"]):
+def _rejected_acceptance_reason(run: dict[str, Any], report: dict, at_max: bool) -> str:
+    if "feedback_node" not in run["config"].get("loop", {}) and not _acceptance._has_revision_producer(run, run["leaves"], report):
         return (
             "Independent review requested changes on a review-only workflow "
             "(no producer leaf to revise the candidate). Operator decision required."
@@ -120,7 +120,7 @@ def _acceptance_gate_reason(
     if retained := report.get("retained_rejections"):
         return f"Required review requested changes outside the revision scope: {', '.join(retained)}. Operator decision required."
     if rejected:
-        return _rejected_acceptance_reason(run, at_max)
+        return _rejected_acceptance_reason(run, report, at_max)
     if isinstance(acc, dict) and not acc.get("passed"):
         details = "; ".join(f"{item['node']}={item['reason']}" for item in acc.get("checks", ()) if not item.get("passed"))
         return f"Host acceptance_command did not pass ({details or 'failed'}). Operator decision required."
@@ -362,3 +362,11 @@ def pause_at_leaf(
         },
     ))
     return changes
+
+
+def pause_for_headroom(ctx, run, error):
+    run["stop_reason"] = str(error)
+    changes = pause_at_leaf(ctx, run, error.leaf, kind="budget_exhausted", phase="before")
+    run["pending_decision"].update(error.details)
+    changes[-1][1].update(error.details)
+    return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)

@@ -15,6 +15,7 @@ from ergora.autopilot import (
     _admission,
     _agent_receipts,
     _checkpoints,
+    _control_flow,
     _feedback,
     _invocation,
     _owner_receipts,
@@ -211,7 +212,10 @@ def prepare_tickets_locked(
 ) -> list[DispatchTicket] | None:
     """Persist durable pre-dispatch identity under the coordinator lock for one or more independent leaves."""
     tool_nodes.verify_open_round(ctx.run_dir, run)
-    if _tickets.remaining_wall_seconds(run, ctx, window_started) < 1.0:
+    remaining = _tickets.remaining_wall_seconds(run, ctx, window_started)
+    if not run.get("prepared_reservation"):
+        _control_flow.check_headroom(run, leaves, remaining)
+    if remaining < 1.0:
         return None
     owner_recorded = "owner_clock" in run
     if owner_recorded:
@@ -237,6 +241,7 @@ def prepare_tickets_locked(
     if owner_recorded and run.get("prepared_reservation"):
         return _recover_reservation_locked(ctx, run, leaves)
     bindings = _tickets.bind_tickets(run, ctx.run_dir, leaves, manifest)
+    _control_flow.check_headroom(run, leaves, _tickets.remaining_wall_seconds(run, ctx, window_started))
     tasks = _staging._compile_leaf_tasks(ctx, run, leaves, (composition, bindings), window_started)
     staged = _staging._stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:

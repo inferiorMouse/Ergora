@@ -17,6 +17,7 @@ from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
     _completion,
+    _control_flow,
     _dispatch,
     _events,
     _external_wait,
@@ -98,7 +99,7 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
         entry: dict[str, Any] = {
             "path": path,
             "short_path": path.removeprefix("root/"),
-            **({"stage": item["stage"]} if "stage" in item else {}),
+            **{key: item[key] for key in ("stage", "min_start_seconds") if key in item},
             "role": str(item.get("role", "tool")),
             **({"capability": item["capability"]} if item["kind"] == "tool" else {"ref": dict(item["ref"])}),
             "depends_on": resolved_deps.get(path, []),
@@ -828,6 +829,7 @@ class _BackfillRejection:
     error: str
     timeout_reason: str | None = None
     flow_map_block: dict[str, Any] | None = None
+    headroom: _control_flow.InsufficientHeadroom | None = None
 
 
 def _flow_map_block_record(error: BaseException) -> dict[str, Any] | None:
@@ -860,10 +862,12 @@ def _match_rejected_leaf(candidates: list[dict[str, Any]], error_text: str) -> d
     return candidates[0]
 
 
-_LEAF_REJECTIONS = (FlowMapBlockError, PromptCapacityError, LeafAdmissionRejectionError)
+_LEAF_REJECTIONS = (FlowMapBlockError, PromptCapacityError, LeafAdmissionRejectionError, _control_flow.InsufficientHeadroom)
 
 
 def _admission_rejection(candidates: list[dict], error: ValueError) -> _BackfillRejection:
+    if isinstance(error, _control_flow.InsufficientHeadroom):
+        return _BackfillRejection(error.leaf, "budget_exhausted", str(error), headroom=error)
     if isinstance(error, LeafAdmissionRejectionError):
         leaf = next(item for item in candidates if item["path"] == error.leaf_path)
     else:
@@ -876,6 +880,8 @@ def _record_pre_dispatch_failure_locked(
     run: dict[str, Any],
     rejection: _BackfillRejection,
 ) -> dict[str, Any]:
+    if rejection.headroom:
+        return _pauses.pause_for_headroom(ctx, run, rejection.headroom)
     leaf = rejection.leaf
     err = rejection.error[:MAX_SUMMARY_CHARS]
     if rejection.status == "needs_reconciliation":
@@ -888,11 +894,8 @@ def _record_pre_dispatch_failure_locked(
         nstate["flow_map_block"] = dict(rejection.flow_map_block)
     run["stop_reason"] = f"Leaf {leaf['short_path']} {rejection.status}: {err}"
     event_details: dict[str, Any] = {
-        "node": leaf["path"],
-        "short_node": leaf["short_path"],
-        "round": run["round"],
-        "status": rejection.status,
-        "error": err,
+        "node": leaf["path"], "short_node": leaf["short_path"], "round": run["round"],
+        "status": rejection.status, "error": err,
     }
     if rejection.timeout_reason is not None:
         event_details["timeout_reason"] = rejection.timeout_reason
@@ -921,6 +924,8 @@ def _finish_settled_locked(ctx, run, stop_reason, window=None, *, unresolved=Fal
         return False
     _store.set_in_flight_leaves(run, [])
     if _expire_run_if_due_locked(ctx, run):
+        return False
+    if _settlement.diagnostic_exit(ctx, run):
         return False
     if window and window.backfill_rejection:
         _record_pre_dispatch_failure_locked(ctx, run, window.backfill_rejection)
@@ -1032,11 +1037,7 @@ def _prepare_batch_locked(
     dispatch_ctx = replace(ctx, workspace_snapshot=workspace_snapshot) if workspace_snapshot is not None else ctx
     try:
         tickets = _dispatch.prepare_tickets_locked(
-            dispatch_ctx,
-            run,
-            batch,
-            verify_leaves=verify_dispatch_leaves,
-            window_started=window_started,
+            dispatch_ctx, run, batch, verify_leaves=verify_dispatch_leaves, window_started=window_started,
         )
     except _LEAF_REJECTIONS as error:
         return [], _admission_rejection(batch, error)
@@ -1048,6 +1049,8 @@ def _prepare_batch_locked(
 
 def _advance_round_boundary(ctx, run, *, preverified_captures=None):
     while run["status"] == "running":
+        if terminal := _settlement.diagnostic_exit(ctx, run):
+            return terminal
         cursor = _checkpoints.sync_cursor(run)
         if cursor >= len(run["leaves"]):
             run = _settlement.finish_round_or_loop(ctx, run, preverified_captures=preverified_captures)
@@ -1275,6 +1278,16 @@ def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:
     )
 
 
+def _commit_effects(run, path, outcome):
+    if outcome.status != "succeeded" or outcome.needs_reconciliation:
+        if _isolated_review_failure(run, outcome):
+            return kernel.NodeEffects(blocked=[path])
+        return kernel.NodeEffects(blocked=[path], control=kernel.RoundControl("failed", outcome.summary, path))
+    if path == run["admission"].get("stop_on", {}).get("producer"):
+        return kernel.NodeEffects(control=kernel.RoundControl("paused"))
+    return kernel.NodeEffects({path: {}})
+
+
 class _RoundWindow:
     def __init__(
         self,
@@ -1374,33 +1387,22 @@ class _RoundWindow:
             elapsed = 0.0
         try:
             leaf = ticket.payload.leaf
-            for attempt_idx in range(3):
+            for _ in range(3):
                 pre_cap = self._preverify_settlement_capture(leaf, outcome)
                 settle_ctx = replace(self.ctx, preverified_captures={"settlement_capture": pre_cap}) if pre_cap is not None else self.ctx
                 try:
                     with _store.state_lock(self.ctx.run_dir):
                         latest, committed = self._commit(settle_ctx, ticket, outcome, elapsed)
                         self.outcomes[ticket.path] = committed
-                        if committed.status != "succeeded" or committed.needs_reconciliation:
-                            if _isolated_review_failure(latest, committed):
-                                return kernel.NodeEffects(blocked=[ticket.path])
-                            return kernel.NodeEffects(
-                                blocked=[ticket.path],
-                                control=kernel.RoundControl("failed", committed.summary, ticket.path),
-                            )
-                    break
+                    return _commit_effects(latest, ticket.path, committed)
                 except _preverify.PreverifyStaleError:
-                    if attempt_idx == 2:
-                        msg = f"Workspace capture changed repeatedly during settlement for {ticket.path}"
-                        stale = _needs_capture_reconcile_outcome(msg)
-                        self.outcomes[ticket.path] = stale
-                        return kernel.NodeEffects(
-                            blocked=[ticket.path], control=kernel.RoundControl("failed", msg, ticket.path),
-                        )
+                    continue
+            msg = f"Workspace capture changed repeatedly during settlement for {ticket.path}"
+            self.outcomes[ticket.path] = _needs_capture_reconcile_outcome(msg)
+            return kernel.NodeEffects(blocked=[ticket.path], control=kernel.RoundControl("failed", msg, ticket.path))
         finally:
             if stack := self._workspace_locks.pop(ticket.path, None):
                 stack.close()
-        return kernel.NodeEffects({ticket.path: {}})
 
     def _bind_workspace_lock(
         self,
@@ -1491,7 +1493,7 @@ class _RoundWindow:
         ws_leaf, ws_stack, ws_fd, ws_snapshot = ws_claim if ws_claim is not None else (None, None, None, None)
         tickets = self._prepare_reserved_batch(run, batch, ws_stack, workspace_snapshot=ws_snapshot)
         if not tickets:
-            signal = kernel.RoundControl("failed" if self.rejection else "paused")
+            signal = kernel.RoundControl("failed" if self.rejection and not self.rejection.headroom else "paused")
             return kernel.Reservation(effects=kernel.NodeEffects(control=signal))
         tickets = self._bind_workspace_lock(ws_leaf, ws_stack, ws_fd, tickets)
         if self.started is None:

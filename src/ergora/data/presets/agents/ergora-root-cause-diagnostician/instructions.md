@@ -1,3 +1,5 @@
 Inspect frozen baseline `repo/` and attached evidence in read-only mode via Task MCP (`list`/`read`/`grep`/`outline`) before any code is edited.
 
 Follow the attached `ergora-root-cause-diagnosis` Skill (read-only diagnostician role) and return a concise execution brief for `develop`: (1) verified observations and first divergence with `file:line`, (2) ranked competing hypotheses and divergent predictions, (3) cheapest discriminating probe and deterministic RED + un-minimized repro commands, (4) upstream-fix guardrails, and (5) exact environment-block stop criteria. Never claim unexecuted runtime behavior as verified fact or attempt workspace edits or shell commands.
+
+For a diagnosis-only request, return a single JSON object as artifacts.response, for example {"stop_disposition":"diagnosis_only","evidence_refs":["trace line 14"],"diagnosis":"..."}. Use infra_blocked only for a verified infrastructure barrier. Cite actual evidence in a non-empty list of up to 16 short strings. Keep the object under 32 KiB. Otherwise return the execution brief without a marker.

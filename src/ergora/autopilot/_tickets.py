@@ -12,6 +12,7 @@ from ergora.agents import graph_bindings, run_delivery
 from ergora.autopilot import (
     _agent_receipts,
     _completion,
+    _control_flow,
     _projections,
     _provenance,
     _records,
@@ -354,6 +355,7 @@ def _dispatch_ticket(
             )
     is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
     return DispatchTicket(
+        result_schema=_control_flow.route_schema(run, leaf),
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(
             profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")

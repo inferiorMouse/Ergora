@@ -279,14 +279,14 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
             }
+            leaf_nodes = _preset_workflow_leaf_nodes(
+                {doc["definition"]["id"]: doc for doc in agent_docs},
+                {doc["definition"]["id"]: doc for doc in wf_docs}, root,
+            )
+            item["roles"] = sorted({node["role"] for node, _ in leaf_nodes.values()})
             if "revise_from" in entry:
                 item["revise_from"] = entry["revise_from"]
             if "leaf_projections" in entry:
-                leaf_nodes = _preset_workflow_leaf_nodes(
-                    {doc["definition"]["id"]: doc for doc in agent_docs},
-                    {doc["definition"]["id"]: doc for doc in wf_docs},
-                    root,
-                )
                 item["leaf_projections"] = _validate_preset_leaf_projections(
                     identity, entry["leaf_projections"], leaf_nodes=leaf_nodes,
                 )
@@ -721,7 +721,8 @@ def _render_resource(item: dict) -> str:
 
 class _MaterialLimitExceeded(ValueError):
     def __init__(self, leaf: dict, scope: dict):
-        super().__init__(f"Composition material_bytes budget exceeded at {leaf['path']} (scope {scope['path']})")
+        super().__init__(f"Composition material_bytes budget exceeded at {leaf['path']} (scope {scope['path']}): "
+                         f"{scope['material_bytes']} > {scope['limits']['material_bytes']} bytes. Move context to --evidence-file.")
         self.leaf, self.scope = leaf, scope
 
 
@@ -940,7 +941,7 @@ class _Compilation:
                                "role": node["role"], "backend_request": child["definition"]["backend"],
                                **({"invocation_minimum": child["definition"]["invocation_minimum"]}
                                   if "invocation_minimum" in child["definition"] else {}),
-                               **{key: node[key] for key in ("stage", "review_requirement", "required_flow_map") if key in node},
+                               **{key: node[key] for key in ("stage", "review_requirement", "required_flow_map", "min_start_seconds") if key in node},
                                **({"route_choices": route_choices[name]} if name in route_choices else {}),
                                "depends_on": dependencies, "inputs": node["inputs"], "outputs": ["result"],
                                "permissions": node["permissions"], "resources": selected, "prompt": prompt,
@@ -972,7 +973,7 @@ class _Compilation:
                         **({"selector": item["selector"]} if "selector" in item else {})}
                        for item in resources] for path, resources in self.attached.items()
             }
-        result.update({k: v for k, v in document["definition"].items() if k in {"trial_roles", "benchmark_roles"}})
+        result.update({k: v for k, v in document["definition"].items() if k in {"trial_roles", "benchmark_roles", "revise_routes", "stop_on"}})
         graph_contracts.verify_compiled_roles(result)
         graph_contracts.fixed_check_review(result)
         return {**result, "preview_sha256": hashlib.sha256(_encoded(result)).hexdigest()}
@@ -1525,6 +1526,17 @@ def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size:
     return "\n\n".join([*root, label + "\n" + shared, *local, tail]).encode("utf-8")
 
 
+def _task_text(task: bytes, instance: str) -> str:
+    limit = contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]
+    if len(task) > limit:
+        raise PromptCapacityError(f"Composition task exceeds the supported input byte limit at {instance} "
+                                  f"({len(task)} > {limit} bytes). Move context to --evidence-file with Task MCP.")
+    text = task.decode("utf-8-sig")
+    if not text.strip() or "\0" in text:
+        raise ValueError("Composition task must be nonempty UTF-8 text without NUL")
+    return text
+
+
 def compile_input(composition: dict, instance: str, task: bytes, max_prompt_bytes: int,
                   **options: Unpack[_InputOptions]) -> tuple[dict, bytes]:
     """Compile complete leaf prompt bytes without writing or authorizing a call."""
@@ -1534,11 +1546,7 @@ def compile_input(composition: dict, instance: str, task: bytes, max_prompt_byte
     contracts.validate(input_origin, contracts.COMPOSITION_INPUT["properties"]["input_origin"], "Input origin")
     if input_origin == "operator-supplied" and graph_contracts.fixed_check_review(composition) is not None:
         raise ValueError("A fixed-check review leaf must receive its task from the original gated graph")
-    if len(task) > contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]:
-        raise PromptCapacityError("Composition task exceeds the supported input byte limit")
-    text = task.decode("utf-8-sig")
-    if not text.strip() or "\0" in text:
-        raise ValueError("Composition task must be nonempty UTF-8 text without NUL")
+    text = _task_text(task, instance)
     selected = next((item for item in composition["instances"] if item["path"] == instance and item["kind"] == "agent"), None)
     if selected is None:
         raise ValueError(f"Select an Agent leaf instance: {instance}")
@@ -1560,7 +1568,8 @@ def compile_input(composition: dict, instance: str, task: bytes, max_prompt_byte
         prompt = _prefix_ordered_prompt(selected, label, task, shared_task_bytes, port=input_origin == "workflow-port",
                                         compact=bool(options.get("compact_sources")))
     if len(prompt) > max_prompt_bytes:
-        raise PromptCapacityError(f"Complete composition prompt exceeds the input byte limit: {len(prompt)} > {max_prompt_bytes}")
+        raise PromptCapacityError(f"Complete composition prompt exceeds the input byte limit: {len(prompt)} > {max_prompt_bytes} "
+                                  f"bytes at {instance}. Move context to --evidence-file with Task MCP.")
     if inlined := options.get("inlined_evidence", ()):
         if document["input_origin"] != "operator-supplied":
             raise ValueError("Inlined evidence requires an operator-supplied task")
@@ -1949,8 +1958,8 @@ def _attachment_files(manifest: dict, request: dict, evidence: tuple[OperatorEvi
             read_attachment(root, handle)
         source = {key: entry[key] for key in ("ordinal", "name", "sha256", "size")}
         files[entry["uri"]] = {**handle, "sources": [{"kind": "operator_evidence", **source}]}
-    if sum(row["size"] for row in files.values()) > MAX_TREE_BYTES:
-        raise ValueError("Leaf attachment inventory exceeds 10 MB")
+    if (size := sum(row["size"] for row in files.values())) > MAX_TREE_BYTES:
+        raise ValueError(f"Leaf attachment inventory exceeds 10 MB at {request['instance']} ({size} > {MAX_TREE_BYTES} bytes)")
     return files
 
 

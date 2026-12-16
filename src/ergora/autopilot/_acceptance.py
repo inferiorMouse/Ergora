@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from ergora.autopilot import _agent_receipts, _completion, _preverify, _provenance, _store
+from ergora.autopilot import _agent_receipts, _completion, _control_flow, _preverify, _provenance, _store
 from ergora.autopilot._rounds import trial_slots
 from ergora.autopilot._types import ExecContext
 from ergora.autopilot.workspace import identity as ws_identity
@@ -72,8 +72,7 @@ def _receipt_failure(report: dict) -> str | None:
     return None
 
 
-def _retained_rejections(run: dict, leaves: Sequence[dict], verdicts: list[dict]) -> list[str]:
-    start = run.get("admission", {}).get("revise_from")
+def _retained_rejections(start: str | None, leaves: Sequence[dict], verdicts: list[dict]) -> list[str]:
     rejected = {row["node"] for row in verdicts if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
     if not start or not rejected:
         return []
@@ -81,10 +80,10 @@ def _retained_rejections(run: dict, leaves: Sequence[dict], verdicts: list[dict]
     return [leaf["path"] for leaf in leaves if leaf["short_path"] in rejected and leaf["path"] not in reset]
 
 
-def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]]) -> bool:
+def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]], report: dict) -> bool:
     """Return True if the revision scope includes a producer leaf or multi-stage dependency."""
     by_path = {leaf["path"]: leaf for leaf in leaves}
-    start = run.get("admission", {}).get("revise_from")
+    start = report.get("revise_target", run.get("admission", {}).get("revise_from"))
     target_paths = RoundPlan(leaves).affected(start) if start else set(by_path)
     return any(
         by_path[path]["role"] != "reviewer"
@@ -282,7 +281,9 @@ def build_acceptance_report(
         for row in leaf_rows:
             row.pop("review_observation", None)
     report.update(incumbent_fields(run))
-    if retained := _retained_rejections(run, leaves, review_verdicts):
+    report.update(verified_revision(ctx, run))
+    start = report.get("revise_target", run.get("admission", {}).get("revise_from"))
+    if retained := _retained_rejections(start, leaves, review_verdicts):
         report["retained_rejections"] = retained
     if (acc_report := _verify_acceptance_command_report(ctx, run, leaves, preverified_captures=preverified_captures)) is not None:
         report["acceptance_command"] = acc_report
@@ -301,3 +302,15 @@ def incumbent_fields(run: dict) -> dict:
         return {}
     return {"working_incumbent_head": run["working_incumbent_head"],
             "candidate_disposition": run["settlement"]["candidate_disposition"]}
+
+
+def verified_revision(ctx, run):
+    policy = run.get("admission", {}).get("revise_routes")
+    if not policy:
+        return {}
+    leaf = next(leaf for leaf in run["leaves"] if leaf["path"] == policy["source"])
+    original = _agent_receipts.verify_agent_leaf(ctx.state, run, leaf)
+    artifacts = original.document.get("artifacts")
+    if not isinstance(artifacts, dict) or "revise_route" not in artifacts:
+        raise ValueError("Missing revise_route in original Agent result")
+    return _control_flow.revision_choice(policy, artifacts["revise_route"])
