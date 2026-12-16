@@ -170,6 +170,18 @@ def test_unavailable_landlock_preserves_custody(staged, capsys, monkeypatch):
         assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
 
 
+@requires_landlock
+def test_rejected_replay_leaves_no_artifact_blobs(staged, capsys):
+    state, doc, args = staged
+    with state.connect() as db:
+        count = db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0]
+        assert "dependencies" in _cli(state, capsys, *args, "--delta-cost=0", "--dep", args[-1], code=2)
+        Path(args[args.index("--before") + 1]).write_bytes(b"wrong incumbent")
+        assert "incumbent" in _cli(state, capsys, *args, "--delta-cost=0", code=2)
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == count
+    assert custody.list_optimizations(state)["decisions"] == [doc]
+
+
 def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
     state, doc, args = staged
     ledger = tmp_path / "ledger.json"

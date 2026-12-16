@@ -322,8 +322,10 @@ def test_live_wal_and_failed_snapshot_are_distinct(lake):
         db.execute("UPDATE autopilot_runs SET fencing_epoch=7 WHERE run_id=?", (_HOST,))
         assert experience.show_run(lake, _HOST)["fencing_epoch"] == 7
         assert db.execute("SELECT COUNT(*) FROM optimizations").fetchone()[0] == 0
-    with pytest.raises(ValueError, match="Completed runs"):
-        _incident_projection.project_non_completed_incident(lake, lake.root, {"status": "completed"})
+    completed = "1" * 16
+    _seed(lake, completed, "completed", [])
+    with pytest.raises((ValueError, OSError), match="manifest|Manifest"):
+        observer_input.read_incident_projection(lake, completed)
 
 
 def test_identical_retry_and_agent_clusters(tmp_path):

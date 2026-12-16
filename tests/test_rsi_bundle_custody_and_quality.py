@@ -104,21 +104,21 @@ def _bundles(lab):
     return {"workflow": (folder / "review-1.0.0", updated), "agent": (old, new), "skill": (old / skill, new / skill)}
 
 
-def _propose(state, packet, kind, digest, ratio):
+def _propose(state, packet, kind, digest, ratio, *, node=_LEAF):
     proposal = {"cluster_key": packet["incidents"][0]["cluster_key"], "layer": "L2" if kind == "skill" else "L1",
                 "causal_signature": "review delivery", "target": {"kind": kind, "id": packet["runs"][0]["artifact_ids"][digest]},
                 "intervention_class": "skill" if kind == "skill" else "constraint", "canonical_intervention": "require checks",
-                "applicability_scope": {"workflow": packet["runs"][0]["artifact_ids"][packet["runs"][0]["workflow_digest"]], "node": _LEAF}, "incumbent_digest": digest,
+                "applicability_scope": {"workflow": packet["runs"][0]["artifact_ids"][packet["runs"][0]["workflow_digest"]], "node": node}, "incumbent_digest": digest,
                 "sibling_sweep": "Checked inherited and embedded instructions"}
     decision = {"decision_kind": "RsiProposal", "proposal": proposal}
     return experience.triage_packet(state, packet=packet, policy={"budget_ratio": ratio, "decision": decision})
 
 
-def _adopt(state, capsys, packet, pair, options):
+def _adopt(state, capsys, packet, pair, options, *, node=_LEAF):
     kind, deps, ratio = options
     before, after = pair
     old = assets.digest_tree(before)[0]
-    proposal = _propose(state, packet, kind, old, ratio)
+    proposal = _propose(state, packet, kind, old, ratio, node=node)
     verifier = state.root.parent / "oracle.py"
     verifier.write_text("""import os, sys, pathlib
 path = pathlib.Path(sys.argv[1])
@@ -152,7 +152,9 @@ sys.exit(int((path / 'SKILL.md').exists() and 'Check all callers.' not in (path 
 def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
     state, _, _ = lab
     pairs = _bundles(lab)
-    failed = [_run(state, "Invalid reply") for _ in range(2)]
+    skill = skills.import_bundle(state, "demo", pairs["skill"][0])
+    selection = {_LEAF: ["project:architecture-evidence@" + skill["digest"]]}
+    failed = [_run(state, "Invalid reply", leaf_skills=selection) for _ in range(2)]
     assert all(run["status"] == "failed" for run in failed)
     packet = experience.inspect_incidents(state, project="demo", run_ids=[run["run_id"] for run in failed], milestone="repair")
     timing = next(ref for ref in packet["evidence_refs"] if ref["kind"] == "timing")
@@ -187,7 +189,15 @@ def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
 
 
 def test_indexed_body_requires_verified_positive_coverage(monkeypatch):
-    index = {_LEAF: [{"name": "guide", "uri_prefix": "skills/guide/", "digest": "1" * 64}]}
+    prefix = "definitions/shared-skills/guide/" + "1" * 64
+    index = {_LEAF: [{"name": "guide", "uri_prefix": prefix, "digest": "1" * 64}]}
+    resource = {"kind": "skill", "indexed_skill": True, "skill": {"name": "guide"}, "content_digest": "1" * 64,
+                "shared_uri": prefix, "sources": [{"uri": prefix}]}
+    leaf = {"kind": "agent", "path": _LEAF, "ref": {"id": "review", "digest": "2" * 64}, "resources": [resource]}
+    checked = {"manifest": {"root": {"id": "loop", "digest": "3" * 64}}, "composition": {"instances": [leaf]}}
+    declared = {"outcome": {}, "artifact_ids": {}, "agent_digests": {}, "skill_digests": {}, "skill_sources": {}}
+    _incident_projection._artifacts(declared, checked)
+    assert not declared["skill_digests"] and not declared["skill_sources"]
     run = {"run_id": "review", "project": "demo", "round": 1, "admission": {"project_skill_index": index},
            "node_states": {_LEAF: {"last_run_id": "audit"}}}
     receipt = {"node": _LEAF, "scope_sha256": "scope", "agent_run_id": "audit", "input_digest": "input", "grant_sha256": "grant"}
@@ -198,13 +208,14 @@ def test_indexed_body_requires_verified_positive_coverage(monkeypatch):
         return delivery
 
     monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", verify)
-    body = "skills/guide/SKILL.md"
-    for reads, exposed in (({}, False), ({"skills/guide/index": 1}, False), ({body: 0}, False), ({body: 1}, True)):
+    body = prefix + "/SKILL.md"
+    for reads, exposed in (({}, False), ({prefix + "/index": 1}, False), ({body: 0}, False), ({body: 1}, True)):
         delivery["coverage"] = {"optional_references_read": {key: {"read_bytes": size} for key, size in reads.items()}}
-        result = {"skill_digests": {_LEAF: {"guide": "1" * 64}}, "indexed_skills_unread": {}, "dispatched_leaves": [_LEAF]}
+        result = {"skill_digests": {_LEAF: {"guide": "1" * 64}}, "skill_sources": {}, "indexed_skills_unread": {}, "dispatched_leaves": [_LEAF]}
         _incident_projection.project_indexed_skills(result, None, run, {"audit": receipt})
         assert incident_clusters.witnessed(result, "skill", "1" * 64, _LEAF) is exposed
         assert bool(result["indexed_skills_unread"]) is not exposed
+        assert result["skill_sources"] == ({_LEAF: {"guide": "project"}} if exposed else {})
     delivery["scope_sha256"] = "other"
     with pytest.raises(ValueError, match="scope changed"):
         _incident_projection.project_indexed_skills(result, None, run, {"audit": receipt})
@@ -221,23 +232,29 @@ def test_snapshot_inventory_pins_modes_directories_and_dependencies(lab):
 
     doc = {"artifact_kind": "workflow", "target": {"id": "review"}, "incumbent_digest": assets.digest_tree(before)[0]}
     replay = CandidateReplay(verifier, before, after, True, 0, deps=(dep,))
-    frozen = rsi_artifacts.freeze(state, doc, replay)
+
+    def capture():
+        with rsi_artifacts.freeze(state, doc, replay) as (result, pending), state.transaction() as db:
+            pending.publish(state, db)
+            return result
+
+    frozen = capture()
     helper = dep / "helper"
     helper.chmod(0o644)
     with pytest.raises(ValueError, match="Unknown|dependency|reference"):
-        rsi_artifacts.freeze(state, doc, replay)
+        capture()
     helper.chmod(0o755)
     (dep / "empty").rmdir()
-    other = rsi_artifacts.freeze(state, doc, replay)
+    other = capture()
     assert frozen.after["digest"] == other.after["digest"] and frozen.bindings["snapshot_blob"] != other.bindings["snapshot_blob"]
     helper.write_text("changed")
     with pytest.raises(ValueError, match="Unknown|dependency|reference"):
-        rsi_artifacts.freeze(state, doc, replay)
+        capture()
     raw = json.loads((after / "workflow.json").read_bytes())
     raw["nodes"][0]["ref"]["digest"] = "0" * 64
     (after / "workflow.json").write_bytes(canonical_json_bytes(raw))
     with pytest.raises(ValueError, match="Unknown|dependency|reference"):
-        rsi_artifacts.freeze(state, doc, replay)
+        capture()
     with state.transaction() as db:
         db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (sha256_bytes(b"fixture"),))
     with pytest.raises(ValueError, match="digest"):
@@ -293,7 +310,8 @@ def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
 
 
 @requires_landlock
-def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, capsys):
+@pytest.mark.parametrize("node", [_LEAF, "root/write"])
+def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, capsys, node):
     state, _, folder = lab
     _loop(lab)
     before, after = folder / "old/local-guide", folder / "new/local-guide"
@@ -306,7 +324,7 @@ def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, caps
 
     def start(selector):
         assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config),
-                         "--leaf-skill", f"{_LEAF}={selector}"]) == 0
+                         "--leaf-skill", f"{node}={selector}"]) == 0
         run = json.loads(capsys.readouterr().out)
         assert run["status"] == "awaiting_acceptance"
         return run
@@ -322,8 +340,11 @@ def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, caps
     packet = experience.inspect_incidents(state, project="demo", run_ids=ids, milestone="repair")
     group, = packet["incidents"]
     assert group["decision"] == "admitted" and group["taxonomy"] == "quality_escape"
-    doc = _adopt(state, capsys, packet, (before, after), ("skill", [], 0.01))
+    doc = _adopt(state, capsys, packet, (before, after), ("skill", [], 0.01), node=node)
     assert doc["activation"]["commands"] and doc["skill_source"] == "project"
+    misnamed = shutil.copytree(after, folder / "candidate-v2")
+    guidance = rsi_artifacts.activation(state, {**doc, "source_paths": {doc["selected_digest"]: str(misnamed)}})["activation"]
+    assert not guidance["imports"] and "Rename" in guidance["next"] and "local-guide" in guidance["next"]
     new = skills.import_bundle(state, "demo", after)
     assert doc["activation"]["leaf_skill"] == "project:local-guide@" + new["digest"]
     pending = start(doc["activation"]["leaf_skill"])
@@ -331,14 +352,21 @@ def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, caps
     assess = ("assess", "--id", doc["id"])
     clean = _exp(state, capsys, *assess)
     assert clean["pending_exposures"] == 1 and clean["eligible_exposures"] == clean["target_evaluable"] == 0
-    feedback(rid)
+    pending_feedback = feedback(rid)
+    engine.append_note(state, rid, "Keep checking")
+    assert feedback(rid) == pending_feedback
+    change = engine.set_checkpoint(state, rid, _LEAF, mode="human")
+    assert not change["checkpoint_changes"][-1]["released_paused_checkpoint"]
+    assert experience.show_run(state, rid)["quality_feedback"] == [pending_feedback]
+    engine.record_host_check_receipt(state, rid, _host_check(), expected_round=1)
     recurrence = _exp(state, capsys, *assess)
     assert recurrence["target_evaluable"] == recurrence["target_recurrences"] == recurrence["pending_exposures"] == 1
     assert recurrence["status"] == "demotion_recommended" and recurrence["assessment"] == "recurrence"
     assert recurrence["eligible_exposures"] == recurrence["new_quality_escapes"] == 0
     feedback(rid, "unrelated")
     other = _exp(state, capsys, *assess)
-    assert other["new_quality_escapes"] == 1 and other["new_failure_classes"] == ["quality_escape"]
+    assert other["new_quality_escapes"] == int(node == _LEAF)
+    assert other["new_failure_classes"] == (["quality_escape"] if node == _LEAF else [])
     options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
     engine.decide_run(state, rid, "approve", options)
     assert not experience.show_run(state, rid)["quality_feedback"]
@@ -351,7 +379,8 @@ def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, caps
 def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
     state, reviewer, folder = lab
     targets = [_run(state)["run_id"] for _ in range(3)]
-    oracle = _run(state, "Reject patch", accept=False)["run_id"]
+    pending = _run(state, "Reject patch", accept=False)
+    oracle = pending["run_id"]
     regression = folder / "regression.txt"
     regression.write_text("failure 证据")
     commit = git_support.commit_files(folder / "repo", "reproduce", {"case.py": "assert False\n"})
@@ -390,6 +419,13 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
     verify = incident_clusters.verify_triage_evidence
     reader = observer_input.read_incident_projection
     assert set(verify(state, packet, group["cluster_key"], read_projection=reader)) == {r["ref_id"] for r in refs}
+    engine.append_note(state, oracle, "Investigate")
+    assert record(targets[0], "run", oracle) == first
+    options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
+    engine.decide_run(state, oracle, "abort", options)
+    assert not experience.show_run(state, targets[0])["quality_feedback"]
+    replacement = record(targets[0], "commit", commit)
+    assert experience.show_run(state, targets[0])["quality_feedback"] == [replacement]
     record(targets[2], "run", oracle, kind="escaped_defect")
     with pytest.raises(ValueError, match="inventory"):
         verify(state, packet, group["cluster_key"], read_projection=reader)
@@ -397,6 +433,10 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
         db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (file["evidence"]["blob"],))
     with pytest.raises(ValueError, match="digest"):
         experience.cluster_failures(state)
+
+
+def _host_check():
+    return {"check_id": "pytest-unit", "status": "passed", "subject_digest": "a" * 40}
 
 
 def _failed_refs(state, capsys, rid, aid):
@@ -453,8 +493,15 @@ def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsy
     oracle = _run(state)["run_id"]
     args = ["--project", "demo", "--kind", "false_approval", "--leaf", _LEAF, "--defect-class", "missing_check",
             "--summary", "Independent check failed"]
-    _exp(state, capsys, "feedback", rid, *args, "--evidence-file", evidence)
-    _exp(state, capsys, "feedback", oracle, *args, "--evidence-run", rid)
+    target_feedback = _exp(state, capsys, "feedback", rid, *args, "--evidence-file", evidence)
+    original = _exp(state, capsys, "feedback", oracle, *args, "--evidence-run", rid)
+    engine.append_note(state, rid, "Retry after review")
+    with pytest.raises(engine.AutopilotConflictError, match="Cannot modify checkpoints"):
+        engine.set_checkpoint(state, rid, _LEAF, mode="human")
+    with pytest.raises(engine.AutopilotConflictError, match="Cannot record host check"):
+        engine.record_host_check_receipt(state, rid, _host_check(), expected_round=1)
+    observed = _exp(state, capsys, "diff", rid, oracle)
+    assert observed["a"]["quality_feedback"] == [target_feedback] and observed["b"]["quality_feedback"] == [original]
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", rid, "--retry-failed"]) == 0
     recovered = json.loads(capsys.readouterr().out)
     assert len(calls) == 3 and recovered["status"] == "awaiting_acceptance"
@@ -467,6 +514,8 @@ def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsy
     assert all(g["taxonomy"] != "quality_escape" for g in _exp(state, capsys, "failures")["clusters"])
     metrics = _exp(state, capsys, "assess", "--id", adopted["id"])
     assert metrics["eligible_exposures"] == 1 and not metrics["new_quality_escapes"]
+    fresh = _exp(state, capsys, "feedback", oracle, *args, "--evidence-run", rid)
+    assert fresh != original and experience.show_run(state, oracle)["quality_feedback"] == [fresh]
     output = state.root / "runs" / aid / "result.json"
     raw = output.read_bytes()
     pos = raw.index("验".encode())
@@ -561,6 +610,41 @@ time.sleep(10)
         assert projection["dispatched_leaves"] == [_LEAF, "root/sibling"]
         group = experience.cluster_failures(state)["clusters"][0]
         assert _metrics(state, [rid], reviewer["digest"], group)["eligible_exposures"] == 1
+        if status == "awaiting_decision":
+            options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
+            engine.decide_run(state, rid, "abort", options)
+
+
+@requires_landlock
+def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, capsys):
+    state, _, _ = lab
+    pair = _bundles(lab)["agent"]
+    seeds = [_run(state, "Invalid reply")["run_id"] for _ in range(2)]
+    packet = experience.inspect_incidents(state, project="demo", run_ids=seeds, milestone="timeout")
+    adopted = _adopt(state, capsys, packet, pair, ("agent", [], 0.01))
+    reviewer = wf.ref(agents.import_bundle(state, pair[1]), "agent")
+    second = {**wf.leaf("second", reviewer), "depends_on": ["audit"]}
+    workflow = wf.definition("review", [wf.leaf("audit", reviewer), second])
+    wf.imported(lab, {**workflow, "version": "2.0.0"})
+    tick = 1000.0
+
+    def exhaust(event):
+        nonlocal tick
+        if event["event"] == "leaf_dispatched" and event["details"]["node"] == "root/second":
+            tick += 61
+
+    config = {"project": "demo", "workflow": "review", "workflow_version": "2.0.0", "goal": "Review", "mode": "text-only",
+              "budget": {"wall_seconds": 60}, "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(clock=lambda: tick, on_event=exhaust))
+    rid = run["run_id"]
+    assert run["status"] == "awaiting_decision" and "exhausted before leaf launch" in run["stop_reason"]
+    for status in ("awaiting_decision", "aborted"):
+        projection = observer_input.read_incident_projection(state, rid)
+        assert projection["status"] == status and projection["completeness"] == "verified"
+        assert projection["dispatched_leaves"] == [_LEAF]
+        assert not incident_clusters.witnessed(projection, "agent", reviewer["digest"], "root/second")
+        metrics = _exp(state, capsys, "assess", "--id", adopted["id"])
+        assert metrics["eligible_exposures"] == 1 and not metrics["verified_completions"]
         if status == "awaiting_decision":
             options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
             engine.decide_run(state, rid, "abort", options)

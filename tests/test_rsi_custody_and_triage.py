@@ -705,6 +705,34 @@ def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, pac
     assert metrics["new_failure_classes"] == []
 
 
+def test_recovered_cross_leaf_event_still_counts_during_acceptance_and_after_completion(state):
+    rid, digest = "b" * 16, sha256_bytes(b"writer")
+    key = incident_clusters.incident_key({"taxonomy": "behavioral", "node": _NODE, "signature": "invalid response"})
+    doc = {"project": "demo", "adopted_at": now(), "artifact_kind": "agent", "selected_digest": digest,
+           "applicability_scope": {"node": "root/write"}, "cluster_key": key, "failure_classes": ["behavioral"]}
+    _seed(state, rid)
+    with state.transaction() as db:
+        db.execute("DELETE FROM autopilot_events WHERE run_id=?", (rid,))
+        for seq, kind in enumerate(("leaf_dispatched", "leaf_completed", "leaf_dispatched", "leaf_failed",
+                                    "leaf_dispatched", "leaf_completed"), 1):
+            details = {"node": "root/write" if seq <= 2 else _NODE, "agent_run_id": str((seq + 1) // 2)}
+            if kind == "leaf_failed":
+                details["error"] = "invalid response"
+            event = {"event": kind, "run_id": rid, "seq": seq, "details": details}
+            db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, seq, kind, now(), json.dumps(event)))
+
+    def reader(*args, **kwargs):
+        return {"outcome": {"has_revision_producer": True}, "completeness": "verified", "agent_digests": {"root/write": digest},
+                "dispatched_leaves": ["root/write", _NODE], "attempts": [{"node": _NODE, "attempt": "2", "verified": True, "status": "failed"}]}
+
+    for status in ("awaiting_acceptance", "completed"):
+        with state.transaction() as db:
+            db.execute("UPDATE autopilot_runs SET status=? WHERE run_id=?", (status, rid))
+        metrics = incident_clusters.adoption_metrics(state, doc, [rid], reader)
+        assert metrics["target_recurrences"] == metrics["target_evaluable"] == metrics["target_failure_rate"] == 1
+        assert metrics["pending_exposures"] == int(status == "awaiting_acceptance")
+
+
 def test_triage_rejects_missing_reader_before_reservation_or_decision(state, packet):
     with pytest.raises(TypeError, match="Expected an incident projection reader"):
         rsi.triage_packet(state, packet=packet, read_projection=None)

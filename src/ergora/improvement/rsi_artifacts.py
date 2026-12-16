@@ -3,8 +3,10 @@
 import json
 import os
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from ergora._paths import IMPORT_ROOT
 from ergora.definitions import agents, bundles, packages, skills, workflows
@@ -31,10 +33,33 @@ def _kind(files):
     return kinds[0]
 
 
-def _capture(state, path):
+class _PendingBlobs:
+    """Spool distinct members outside the database until the entire replay is admitted."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.entries = {}
+
+    def add(self, raw, media_type="application/octet-stream"):
+        digest = sha256_bytes(raw)
+        if digest not in self.entries:
+            self.stream.write(raw)
+            self.entries[digest] = len(raw), media_type
+        return digest
+
+    def publish(self, state, db):
+        self.stream.seek(0)
+        for digest, (size, media_type) in self.entries.items():
+            raw = self.stream.read(size)
+            if sha256_bytes(raw) != digest:
+                raise ValueError("Staged artifact changed")
+            blobs.put_blob(state, raw, media_type, db=db)
+
+
+def _capture(pending, path):
     if not path.is_dir():
         raw, info = assets.read_regular_with_stat(path, max_bytes=8_388_608, reject_symlink_ancestors=True)
-        digest = blobs.put_blob(state, raw)
+        digest = pending.add(raw)
         name = "candidate" + path.suffix
         assets.relative_path(name)
         return {"artifact_kind": "file", "digest": digest, "bundle_meta": {},
@@ -53,9 +78,8 @@ def _capture(state, path):
         meta = {k: document["definition"][k] for k in ("id", "version")}
     for name, item in files.items():
         raw = assets.read_regular_bytes(path / name, max_bytes=assets.MAX_TREE_BYTES, reject_symlink_ancestors=True)
-        if sha256_bytes(raw) != item["sha256"]:
+        if pending.add(raw) != item["sha256"]:
             raise ValueError("Bundle member digest changed")
-        blobs.put_blob(state, raw)
     if _inventory(path) != before:
         raise ValueError("Bundle inventory changed during capture")
     return {"artifact_kind": kind, "digest": digest, "bundle_meta": meta,
@@ -67,13 +91,14 @@ def _ref(snapshot):
 
 
 class _Closure:
-    def __init__(self, state, deps):
+    def __init__(self, state, deps, pending):
+        self.pending = pending
         self.state = state
         self.sources = {}
         self.paths = {}
         self.used = set()
         for path in deps:
-            snapshot, document = _capture(state, path)
+            snapshot, document = _capture(pending, path)
             if snapshot["artifact_kind"] not in _OWNERS or snapshot["digest"] in self.sources:
                 raise ValueError("Expected distinct agent or workflow dependencies")
             self.sources[snapshot["digest"]] = snapshot, document
@@ -87,7 +112,7 @@ class _Closure:
         else:
             owner = _OWNERS[ref["kind"]].library(self.state.root)
             selected = owner.get(ref["id"], ref["version"])
-            snapshot, document = _capture(self.state, Path(selected["path"]))
+            snapshot, document = _capture(self.pending, Path(selected["path"]))
         if _ref(snapshot) != ref:
             raise ValueError("Workflow dependency pin mismatch")
         return snapshot, document
@@ -98,10 +123,10 @@ class _Closure:
         return [self.resolve(ref)[0] for ref in refs]
 
     def freeze(self, path):
-        snapshot, document = _capture(self.state, path)
+        snapshot, document = _capture(self.pending, path)
         self.paths[snapshot["digest"]] = str(path.absolute())
         snapshot["dependencies"] = self.dependencies(document) if snapshot["artifact_kind"] == "workflow" else []
-        return snapshot, blobs.put_blob(self.state, canonical_json_bytes(snapshot), "application/json")
+        return snapshot, self.pending.add(canonical_json_bytes(snapshot), "application/json")
 
 
 @dataclass(frozen=True)
@@ -112,8 +137,15 @@ class FrozenReplay:
     bindings: dict
 
 
+@contextmanager
 def freeze(state, doc, replay):
-    closure = _Closure(state, replay.deps)
+    with TemporaryFile() as stream:
+        pending = _PendingBlobs(stream)
+        yield _freeze(state, doc, replay, pending), pending
+
+
+def _freeze(state, doc, replay, pending):
+    closure = _Closure(state, replay.deps, pending)
     before, incumbent = closure.freeze(replay.before)
     after, candidate = closure.freeze(replay.after)
     if (closure.used != closure.sources.keys() or before["artifact_kind"] != doc["artifact_kind"]
@@ -123,7 +155,7 @@ def freeze(state, doc, replay):
         raise ValueError("Invalid proposal, dependency, identity or incumbent binding")
     verifier = read_file(replay.verifier)
     bindings = {"source_paths": closure.paths, "candidate_digest": after["digest"], "snapshot_blob": candidate, "bundle_meta": after["bundle_meta"],
-                "incumbent_snapshot_blob": incumbent, "verifier_digest": blobs.put_blob(state, verifier)}
+                "incumbent_snapshot_blob": incumbent, "verifier_digest": pending.add(verifier)}
     return FrozenReplay(before, after, verifier, bindings)
 
 
@@ -201,8 +233,7 @@ def require_confinement():
 def _command(script, candidate, mode, output):
     argv = [sys.executable, "-I", "-B", str(script), str(candidate), mode]
     policy = landlock.build_policy("landlock-workspace", workspace=output, extra_readonly_paths=[script.parent, IMPORT_ROOT])
-    python, *launcher = landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
-    return [python, "-B", *launcher]
+    return landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
 
 
 def replay_phase(state, work, phase, frozen, timeout):
@@ -262,6 +293,14 @@ def _matches_source(source, member):
         return False
 
 
+def _import_problem(source, member, item):
+    if not source or not _matches_source(source, member):
+        return "Restore the verified source before import"
+    if item["kind"] == "skill" and Path(source).name != item["id"]:
+        return f"Rename the verified directory to {item['id']} before import."
+    return None
+
+
 def activation(state, doc, *, revert=False):
     key = "incumbent_snapshot_blob" if revert else "snapshot_blob"
     snapshot = json.loads(blobs.get_blob(state, doc[key]))
@@ -282,10 +321,10 @@ def activation(state, doc, *, revert=False):
         source = doc["source_paths"].get(item["digest"])
         if installed is None:
             unavailable.append({"ref": item, "reason": "Version occupied by another digest. Publish a new version."})
-        elif source and _matches_source(source, member):
-            imports.append({"kind": item["kind"], "source": source})
+        elif reason := _import_problem(source, member, item):
+            unavailable.append({"ref": item, "reason": reason})
         else:
-            unavailable.append({"ref": item, "reason": "Restore the verified source before import"})
+            imports.append({"kind": item["kind"], "source": source})
     guidance = {"bundle_ref": ref, "unavailable": unavailable, "installed": bool(installed),
                 "imports": [] if unavailable else imports}
     if ref["kind"] == "workflow":

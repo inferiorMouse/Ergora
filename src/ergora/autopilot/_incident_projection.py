@@ -150,6 +150,7 @@ def _artifacts(result, checked):
     root = checked["manifest"]["root"]
     result["workflow_digest"] = root["digest"]
     result["outcome"]["workflow_id"] = root["id"]
+    bindings = _admission.leaf_skill_bindings(checked)
     for instance in checked["composition"]["instances"]:
         path = instance["path"]
         if instance["kind"] in ("agent", "workflow"):
@@ -158,9 +159,14 @@ def _artifacts(result, checked):
             result["workflow_digests"][path] = instance["ref"]["digest"]
         if instance["kind"] == "agent":
             result["agent_digests"][path] = instance["ref"]["digest"]
-            resources = {r["skill"]["name"]: r["content_digest"] for r in instance["resources"] if r["kind"] == "skill"}
-            if resources:
-                result["skill_digests"][path] = resources
+            sources = {item["tree_digest"]: item.get("source_kind", "bundled") for item in bindings.get(path, [])}
+            for resource in instance["resources"]:
+                if resource["kind"] != "skill" or resource.get("indexed_skill"):
+                    continue
+                name, digest = resource["skill"]["name"], resource["content_digest"]
+                embedded = any(source["uri"] != resource.get("shared_uri") for source in resource["sources"])
+                result["skill_digests"].setdefault(path, {})[name] = digest
+                result["skill_sources"].setdefault(path, {})[name] = "embedded" if embedded else sources[digest]
 
 
 def _optional_reads(state, run, receipts, path):
@@ -191,8 +197,10 @@ def project_indexed_skills(result, state, run, receipts):
             name = entry["name"]
             if body in delivered:
                 result["skill_digests"].setdefault(path, {})[name] = entry["digest"]
+                result["skill_sources"].setdefault(path, {}).setdefault(name, "project")
             else:
                 result["skill_digests"].get(path, {}).pop(name, None)
+                result["skill_sources"].get(path, {}).pop(name, None)
                 result["indexed_skills_unread"].setdefault(path, {})[name] = entry["digest"]
 
 
@@ -255,25 +263,23 @@ def _verify_attempts(state, directory, run, result, readers):
         receipts = {key: item["receipt"] for key, item in completed["attempts"].items()}
         failures = completed.get("failed_attempts", {})
     else:
-        receipts = {attempt: _receipts.verify_leaf(state, view, leaf).receipt
+        verified = {attempt: _receipts.verify_leaf(state, view, leaf)
                     for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(run, leaves)
                     if node["status"] == "completed"}
-        if readers and run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
-            failures = readers[1](state, directory, run, checked, leaves)
+        if run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
+            failures = readers[1](state, directory, run, leaves, verified)
+        receipts = {attempt: original.receipt for attempt, original in verified.items()}
     result["settlements"] = list(_settlements(run, receipts))
     _attempts(result, receipts, failures)
     project_indexed_skills(result, state, run, receipts)
-    bindings = _admission.leaf_skill_bindings(checked)
-    for path, row in result["skill_digests"].items():
-        sources = {item["tree_digest"]: item.get("source_kind", "bundled") for item in bindings.get(path, [])}
-        result["skill_sources"][path] = {name: sources.get(digest, "embedded") for name, digest in row.items()}
+    for row in result["skill_digests"].values():
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
     if result["attempts"] and all(item.get("verified") for item in result["attempts"]):
         _outcome(directory, run, leaves, receipts, result)
         result["completeness"] = "verified"
 
 
-def _project(state, directory, run, readers=None):
+def _project(state, directory, run, readers):
     result: IncidentProjection = {
         "run_id": run["run_id"], "status": run["status"], "project": run["project"],
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
@@ -289,14 +295,6 @@ def _project(state, directory, run, readers=None):
             raise
         result["outcome"] = {}
     return result
-
-
-def project_non_completed_incident(state: State, run_dir: Path, run: dict) -> IncidentProjection:
-    if run["status"] == "completed":
-        raise ValueError("Completed runs require full observer verification")
-    if not state.read_only or run_dir != _store.run_dir(state, run["run_id"]):
-        raise ValueError("Incident directory differs from original run")
-    return _project(state, run_dir, run)
 
 
 @assets.without_publication_recovery()

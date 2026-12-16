@@ -2,6 +2,7 @@
 
 import json
 import re
+from functools import cache
 from pathlib import Path
 
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
@@ -27,27 +28,42 @@ def inventory(db, rid):
     return canonical_sha256(_rows(db, rid))
 
 
-def _fence(db, project, rid):
-    row = db.execute("""SELECT status, fencing_epoch, document,
-        coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?), 0)
+def _execution(db, project, rid):
+    row = db.execute("""SELECT status, fencing_epoch, json_extract(document,'$.round'),
+        json_extract(document,'$.node_states'),
+        coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=? AND
+            (event IN ('failed_leaves_retried','round_started','leaf_dispatched','leaf_completed','leaf_failed',
+                       'decision_recorded','run_completed','run_aborted','run_stopped','run_expired','run_failed')
+             OR (event='checkpoint_updated' AND json_extract(document,'$.details.released_paused_checkpoint')=1))), 0)
         FROM autopilot_runs WHERE project=? AND run_id=?""", (rid, project, rid)).fetchone()
-    if not row or row[0] not in _SETTLED:
+    if not row:
         raise ValueError("Feedback requires a settled run in the selected project")
-    return {"run_id": rid, "project": project, "status": row[0], "fencing_epoch": row[1],
-            "document_sha256": canonical_sha256(json.loads(row[2])), "latest_seq": row[3]}
+    status, epoch, number, nodes, seq = row
+    attempts = {path: node.get("last_run_id") for path, node in json.loads(nodes or "{}").items()}
+    return {"run_id": rid, "project": project, "status": status, "round": number or 0,
+            "attempts_sha256": canonical_sha256(attempts), "latest_seq": seq}, epoch
+
+
+def _fence(db, project, rid):
+    fence, epoch = _execution(db, project, rid)
+    if fence["status"] not in _SETTLED:
+        raise ValueError("Feedback requires a settled run in the selected project")
+    return fence, epoch
 
 
 def _snapshot(state, project, rid, reader, projection=None):
-    fence = state.read_query(lambda db: _fence(db, project, rid))
+    fence, epoch = state.read_query(lambda db: _fence(db, project, rid))
     if projection is None:
         projection = reader(state, rid, project=project)
     if (projection["completeness"] != "verified" or projection.get("status") != fence["status"]
-            or projection.get("fencing_epoch") != fence["fencing_epoch"]
+            or projection.get("fencing_epoch") != epoch
             or projection.get("project") != project or projection.get("run_id") != rid):
         raise ValueError("Feedback requires verified original receipts")
-    if state.read_query(lambda db: _fence(db, project, rid)) != fence:
+    if state.read_query(lambda db: _fence(db, project, rid))[0] != fence:
         raise ValueError("Feedback run snapshot changed")
-    return {"fence": fence, "projection_sha256": canonical_sha256(projection)}, projection
+    # Epoch guards this read. Operator metadata changes it without changing the evidence.
+    original = {k: v for k, v in projection.items() if k != "fencing_epoch"}
+    return {"fence": fence, "projection_sha256": canonical_sha256(original)}, original
 
 
 def _guard(projection, kind, leaf):
@@ -107,7 +123,7 @@ def check_fences(db, doc):
     for snapshot in (doc["snapshot"], doc["evidence"].get("snapshot")):
         if snapshot:
             fence = snapshot["fence"]
-            if _fence(db, doc["project"], fence["run_id"]) != fence:
+            if _fence(db, doc["project"], fence["run_id"])[0] != fence:
                 raise ValueError("Feedback run snapshot changed")
 
 
@@ -126,8 +142,7 @@ def record(state, *, read_projection, **options):
     with state.transaction() as db:
         check_fences(db, body)
         rows = _rows(db, rid)
-        for key, _, encoded in rows:
-            current = _decode(key, encoded)
+        for _, current in _current(db, rows):
             if _identity(current) == _identity(body):
                 if any(current[k] != v for k, v in body.items()):
                     raise ValueError("Conflicting feedback for the same observation")
@@ -166,28 +181,29 @@ def _verify_evidence(state, doc, reader):
         raise ValueError("Invalid feedback evidence")
 
 
-def _advanced(db, snapshot):
+def _advanced(execution, snapshot):
     old = snapshot["fence"]
     if old["status"] not in {"awaiting_acceptance", "failed"}:
         return False
-    # Failed observations expire only on a recorded retry, never on incidental epoch drift.
-    row = db.execute("""SELECT fencing_epoch,
-        coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=:run_id
-                  AND (:status='awaiting_acceptance' OR event='failed_leaves_retried')), 0)
-        FROM autopilot_runs WHERE project=:project AND run_id=:run_id""", old).fetchone()
-    return bool(row and row[0] > old["fencing_epoch"] and row[1] > old["latest_seq"])
+    current = execution(old["project"], old["run_id"])
+    return (current["status"] != old["status"] or current["round"] > old["round"]
+            or current["latest_seq"] > old["latest_seq"] or current["attempts_sha256"] != old["attempts_sha256"])
 
 
-def _current(db, rid):
-    for key, project, encoded in _rows(db, rid):
+def _current(db, rows):
+    @cache
+    def execution(project, rid):
+        return _execution(db, project, rid)[0]
+
+    for key, project, encoded in rows:
         doc = _decode(key, encoded)
         oracle = doc["evidence"].get("snapshot")
-        if not _advanced(db, doc["snapshot"]) and not (oracle and _advanced(db, oracle)):
+        if not _advanced(execution, doc["snapshot"]) and not (oracle and _advanced(execution, oracle)):
             yield project, doc
 
 
 def verified(state, rid, reader, *, projection=None):
-    rows = state.read_query(lambda db: list(_current(db, rid)))
+    rows = state.read_query(lambda db: list(_current(db, _rows(db, rid))))
     if not rows:
         return []
     result = []

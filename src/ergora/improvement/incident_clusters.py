@@ -335,9 +335,7 @@ def _exposed(doc, projection):
         projection, doc["artifact_kind"], doc["selected_digest"], doc["applicability_scope"].get("node"))
 
 
-def _outcome(db, rid, doc, deadline, projection):
-    node = doc["applicability_scope"].get("node")
-
+def _outcome(db, rid, deadline, projection):
     attempts = {a["attempt"]: a for a in projection["attempts"]}
 
     def observe(event, item):
@@ -346,7 +344,7 @@ def _outcome(db, rid, doc, deadline, projection):
         return True if item and corroborated(item, attempts, True) else None
 
     _, stream = next(indexed(db, [rid], deadline, observe=observe))
-    return [item for item in stream if node is None or item["node"] in (None, node)]
+    return list(stream)
 
 
 def _projection(state, rid, run, doc, read_projection):
@@ -402,11 +400,13 @@ def _evaluate(local, snapshot, doc, read_projection, deadline):
             raise ValueError("Run changed during exposure inspection")
         for item in feedback:
             rsi_feedback.check_fences(db, item)
-        return _outcome(db, rid, doc, deadline, projection)
+        return _outcome(db, rid, deadline, projection)
 
     incidents = local.read_query(query)
-    node = doc["applicability_scope"].get("node")
-    incidents.extend(i for i in rsi_feedback.incidents(feedback) if node is None or i["node"] in (None, node))
+    incidents.extend(rsi_feedback.incidents(feedback))
+    # The intervention leaf can be upstream of the targeted failure.
+    if node := doc["applicability_scope"].get("node"):
+        incidents = [i for i in incidents if i["node"] in (None, node) or incident_key(i) == doc["cluster_key"]]
     return _eligibility(status, run, projection.get("outcome", {}), incidents), incidents
 
 
@@ -416,29 +416,27 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
     observed, escapes = set(), set()
-    count = pending = completed = hits = 0
-    target = doc["cluster_key"]
+    count = pending = completed = hits = pending_hits = 0
     for snapshot in _inventory(local, doc, after_runs):
         if monotonic() >= deadline:
             raise TimeoutError("Exposure inspection timed out")
-        evaluated = _evaluate(local, snapshot, doc, read_projection, deadline)
-        if evaluated is None:
+        if (evaluated := _evaluate(local, snapshot, doc, read_projection, deadline)) is None:
             continue
         success, incidents = evaluated
-        quality = {incident_key(i) for i in incidents if i["taxonomy"] == "quality_escape"}
-        escapes.update(quality - {target})
+        escapes.update({incident_key(i) for i in incidents if i["taxonomy"] == "quality_escape"} - {doc["cluster_key"]})
+        recurred = any(incident_key(i) == doc["cluster_key"] for i in incidents)
+        hits += recurred
         if success is None:
             pending += 1
-            hits += target in quality
+            pending_hits += recurred
             continue
         count += 1
         completed += success
-        hits += any(incident_key(i) == target for i in incidents)
         observed.update(i["taxonomy"] for i in incidents)
     new = observed - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
     if escapes:
         new.add("quality_escape")
-    evaluable = hits if doc.get("target_taxonomy") == "quality_escape" else count
+    evaluable = hits if doc.get("target_taxonomy") == "quality_escape" else count + pending_hits
     return {"new_quality_escapes": len(escapes), "exposure_unverifiable": doc["artifact_kind"] == "file" and not count and not pending,
             "eligible_exposures": count, "pending_exposures": pending, "verified_completions": completed,
             "target_evaluable": evaluable, "target_recurrences": hits,

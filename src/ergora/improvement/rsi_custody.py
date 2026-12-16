@@ -468,14 +468,15 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
     if doc["status"] != "proposed":
         raise ValueError("Invalid proposal or incumbent binding")
     rsi_artifacts.require_confinement()
-    frozen = rsi_artifacts.freeze(state, doc, replay)
-    planned = {**doc, **frozen.bindings, "revision": expected_revision + 2}
-    receipt = _receipt(planned, replay, dict.fromkeys(("before", "after", "control"), -2147483648), False)
-    if len(canonical_json_bytes({**receipt, "verdict": "inconclusive", "signature": "0" * 64})) > MAX_OUTPUT_BYTES:
-        raise ValueError("Bindings exceed the signed receipt size limit")
-    with state.transaction() as db:
-        building = _save(db, doc, "building")
-        verifying = _save(db, building, "verifying", **frozen.bindings, **lease)
+    with rsi_artifacts.freeze(state, doc, replay) as (frozen, pending):
+        planned = {**doc, **frozen.bindings, "revision": expected_revision + 2}
+        receipt = _receipt(planned, replay, dict.fromkeys(("before", "after", "control"), -2147483648), False)
+        if len(canonical_json_bytes({**receipt, "verdict": "inconclusive", "signature": "0" * 64})) > MAX_OUTPUT_BYTES:
+            raise ValueError("Bindings exceed the signed receipt size limit")
+        with state.transaction() as db:
+            building = _save(db, doc, "building")
+            verifying = _save(db, building, "verifying", **frozen.bindings, **lease)
+            pending.publish(state, db)
     try:
         return _verify(state, verifying, replay, frozen, timeout)
     except BaseException:

@@ -238,10 +238,10 @@ def read_incident_projection(state: State, run_id: str, *, project: str | None =
     return _incident_projection.read(state, run_id, project, _completed, _incident_failures)
 
 
-def _incident_failures(state, directory, run, checked, leaves):
+def _incident_failures(state, directory, run, leaves, verified):
     if any(node["status"] in {"failed", "cancelled"} for node in run["node_states"].values()):
         failures = {}
-        _failed_lesson(state, directory, run, checked, failures)
+        _failed_lesson(state, directory, run, leaves, (failures, verified))
         return failures
     events = _raw_events(directory, run)
     return _retry_costs(state, directory, run, leaves, events)[2]
@@ -601,22 +601,23 @@ def _failure_details(observed, end, sealed, dispatch, kind):
     return stage, event, error_text, ambiguous
 
 
-def _failed_attempt(ctx, node, events):
-    state, directory, view, leaf, _ = ctx
+def _failed_attempt(ctx, node, events, verified):
+    state, view, leaf = ctx.state, ctx.run, ctx.leaf
     path, attempt = leaf["path"], node["last_run_id"]
     (opening, dispatch), (closing, end) = events
     if (opening != "leaf_dispatched" or dispatch["input_digest"] != node["last_input_digest"]
             or end["round"] != dispatch["round"] or dispatch["node"] != path or end["node"] != path
             or node["used_custom_runner"] is not False or _seconds(end["elapsed_seconds"]) != _seconds(node["elapsed_seconds"])):
         raise ValueError("Terminal leaf differs from its dispatch")
-    if node["status"] == "cancelled":
-        if closing != "leaf_failed" or end["status"] != "cancelled" or dispatch["round"] != view["round"]:
-            raise ValueError("Unsettled cancelled attempt")
+    if node["status"] == "cancelled" or (node["status"] == "failed" and end.get("launched") is False):
+        expected = "cancelled" if node["status"] == "cancelled" else "timed_out"
+        if closing != "leaf_failed" or end["status"] != expected or dispatch["round"] != view["round"]:
+            raise ValueError("Unsettled cancelled or unlaunched attempt")
         count, _ = _verify_dispatched_failure(ctx, dispatch, end)
         return count, None
     receipt = None
     if node["status"] == "completed":
-        receipt = _completed_sibling(ctx, node, closing, dispatch, end)
+        receipt = _completed_sibling(ctx, node, events, verified.get(attempt))
         if "capability" in leaf:
             if leaf["capability"] in {"job.local", "job.k8s"}:
                 _job_receipt(state, attempt, node)
@@ -652,9 +653,10 @@ def _sibling_tokens(ctx, observed, receipt, tokens):
     return tokens
 
 
-def _completed_sibling(ctx, node, closing, dispatch, end):
+def _completed_sibling(ctx, node, events, original):
+    (_, dispatch), (closing, end) = events
     state, directory, view, leaf, _ = ctx
-    original = _receipts.verify_leaf(state, view, leaf)
+    original = original or _receipts.verify_leaf(state, view, leaf)
     if (closing != "leaf_completed" or end["output_sha256"] != node["output_sha256"]
             or dispatch["round"] != original.dispatch_round):
         raise ValueError("Completed sibling differs from original receipt")
@@ -732,6 +734,8 @@ def _verify_dispatched_failure(ctx, dispatch, end, reopen_name: str | None = Non
             ctx.failures[attempt] = {"node": leaf["path"], "status": end["status"], "launched": False}
             return 0, None
         raise ValueError("Reopened retry attempt lacks a readable native run record")
+    if end.get("launched") is False:
+        raise ValueError("Unlaunched attempt has a native run record")
     observed = run_inspection.inspect_run(state, run["project"], attempt)
     if end.get("status") == "cancelled":
         _incident_projection.verify_cancelled(ctx, observed, dispatch, _dispatch_budget(dispatch))
@@ -757,11 +761,6 @@ def _check_transport_retry(ctx, steps, offset, next_event):
                 or any(_seconds(replacement.get(k)) > _seconds(grant.get(k)) for k in ("deadline", "deadline_epoch"))
                 or not (_outcomes.transport_drop(end["error"]) or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
             raise ValueError("Invalid transport retry or extended original deadline")
-
-
-def _check_optional_elapsed(end):
-    if end.get("elapsed_seconds") is not None:
-        _seconds(end["elapsed_seconds"])
 
 
 def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool, dict[str, dict]]:
@@ -792,7 +791,8 @@ def _verify_retry_steps(ctx, steps, costs):
             end = steps[offset][1]
             if end.get("agent_run_id") is not None:
                 raise ValueError("Missing original dispatch before leaf failure")
-            _check_optional_elapsed(end)
+            if end.get("elapsed_seconds") is not None:
+                _seconds(end["elapsed_seconds"])
             offset += 2
             continue
         wait_verifier = _external_wait.ObserverWaitVerifier(
@@ -818,8 +818,10 @@ def _verify_retry_steps(ctx, steps, costs):
     return metered
 
 
-def _failed_lesson(state, directory, run, checked=None, failures=None):
-    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
+def _failed_lesson(state, directory, run, leaves=None, incident=None):
+    if leaves is None:
+        leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
+    failures, verified = incident if incident is not None else ({}, {})
     raw = _raw_events(directory, run)
     events = _incident_projection.failure_events(raw, run)
     _incident_projection.verify_failure_reservations(directory, run, events)
@@ -832,16 +834,16 @@ def _failed_lesson(state, directory, run, checked=None, failures=None):
         if [name for name, _ in events.pop(attempt)] != _external_wait.expected_retried_events(failed_attempts.get(attempt)):
             raise ValueError("Duplicate or unresolved retried attempt")
     tokens: int | None = sum(count for count in retried.values() if type(count) is int)
-    if failures is not None:
-        failures.update(failed_attempts)
-    failures = {} if failures is None else failures
+    failures.update(failed_attempts)
     for view, leaf, node, attempt in _unique_attempts(directory, run, leaves):
         ctx = _Attempt(state, directory, view, leaf, failures)
-        count, signal = _failed_attempt(ctx, node, events.pop(attempt))
+        count, signal = _failed_attempt(ctx, node, events.pop(attempt), verified)
         tokens = None if count is None or tokens is None else tokens + count
         if signal and view["round"] == run["round"]:
             signals.append(signal)
-    if events or (not signals and run["status"] == "failed") or _raw_events(directory, run) != raw:
+    unsent = incident is not None and any(item.get("launched") is False and item["status"] == "timed_out"
+                                          for item in failures.values())
+    if events or (not signals and not unsent and run["status"] == "failed") or _raw_events(directory, run) != raw:
         raise ValueError("Incomplete original terminal evidence")
     return tokens, signals
 
@@ -890,11 +892,12 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
             tokens = completed.get("agent_tokens", completed["tokens"])
             signals = _benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
         else:
-            tokens, signals = _failed_lesson(local, directory, run, checked)
-            backend, facts = signals[0]["backend"], scope["applicability"]
-            if facts.get("backend", backend) != backend:
+            leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
+            tokens, signals = _failed_lesson(local, directory, run, leaves)
+            backend = signals[0]["backend"]
+            if scope["applicability"].get("backend", backend) != backend:
                 raise ValueError("Diagnostic differs from the frozen backend")
-            scope = {**scope, "applicability": {**facts, "backend": backend}}
+            scope = {**scope, "applicability": {**scope["applicability"], "backend": backend}}
         seconds = _seconds(run["execution_elapsed_seconds"])
         if _store.load_run_state(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
             return {**result, "reason": "snapshot-drift"}
