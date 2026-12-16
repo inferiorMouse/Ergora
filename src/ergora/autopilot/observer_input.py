@@ -39,7 +39,7 @@ from ergora.improvement import lessons, memory
 from ergora.storage import assets
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
-from ergora.storage.state import State, inspection_reads
+from ergora.storage.state import State
 
 _MAX_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -222,7 +222,6 @@ def _job_receipt(state, attempt, node):
 
 
 @assets.without_publication_recovery()
-@inspection_reads()
 def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     local = State(state.root, read_only=True)
     directory, run = _store.load_run_state(local, run_id)
@@ -841,7 +840,6 @@ def _failed_lesson(state, directory, run):
     return tokens, signals
 
 
-@inspection_reads()
 @assets.without_publication_recovery()
 def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> dict:
     """Read a stable terminal snapshot. Unverified returns contain no source text or diagnostics."""

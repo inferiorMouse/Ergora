@@ -97,9 +97,7 @@ def _local_documents(state: State, project: str) -> list[dict]:
     before = _file_version(database), _file_version(wal)
     header = peek_header_ids(database) if before[1] is None else None
     if (header is not None and not header[2]) or journal.exists() or (before[1] is not None and shm.exists()):
-        with State(state.root, read_only=True).connect() as db:
-            db.execute("BEGIN")
-            return _project_memories(db, project)
+        return State(state.root, read_only=True).read_query(lambda db: _project_memories(db, project))
 
     # A checkpointed database still has a WAL-mode header. A normal mode=ro
     # schema read would create an empty WAL and shared-memory index beside it.
@@ -118,7 +116,7 @@ def _local_documents(state: State, project: str) -> list[dict]:
                 with closing(open_database(private, writable=True)) as copy:
                     db.backup(copy)
                 shutil.copyfile(wal, private.with_name(wal.name))
-                with State(private.parent, read_only=True).connect() as copy:
+                with State(private.parent, read_only=True).connect(allow_quiet=False) as copy:
                     documents = _project_memories(copy, project)
     if before != (_file_version(database), _file_version(wal)) or journal.exists():
         raise ValueError("Project database changed during local recall")
@@ -126,6 +124,7 @@ def _local_documents(state: State, project: str) -> list[dict]:
 
 
 def _project_memories(db: sqlite3.Connection, project: str) -> list[dict]:
+    db.execute("BEGIN")
     if db.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone() is None:
         raise ValueError(f"Unknown project: {project}")
     return _latest_documents(db, project)
@@ -283,9 +282,11 @@ def lesson_deadline(card: dict) -> datetime:
 
 
 def lesson_recorded(state: State, project: str, card: dict) -> bool:
-    with State(state.root, read_only=True).connect() as db:
-        return db.execute("SELECT 1 FROM memories WHERE project=? AND id=? LIMIT 1",
-                          (project, lesson_id(project, card))).fetchone() is not None
+    key = project, lesson_id(project, card)
+    row = State(state.root, read_only=True).read_query(
+        lambda db: db.execute("SELECT 1 FROM memories WHERE project=? AND id=? LIMIT 1", key).fetchone()
+    )
+    return row is not None
 
 
 def _validate_card(card: dict, source: dict) -> None:

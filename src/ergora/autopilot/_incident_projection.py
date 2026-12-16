@@ -8,7 +8,7 @@ from ergora.autopilot.workspace import identity, seal
 from ergora.definitions import graph_contracts, workflows
 from ergora.improvement import lessons
 from ergora.storage import assets
-from ergora.storage.state import State, inspection_reads
+from ergora.storage.state import State
 
 _INVALID = (ValueError, OSError, KeyError, TypeError, IndexError, RecursionError)
 
@@ -143,7 +143,6 @@ def project_non_completed_incident(state: State, run_dir: Path, run: dict) -> In
 
 
 @assets.without_publication_recovery()
-@inspection_reads()
 def read(state, run_id, project, verify_completed, verify_failure) -> IncidentProjection:
     local = State(state.root, read_only=True)
     directory, run = _store.load_run_state(local, run_id)

@@ -21,7 +21,7 @@ from ergora.runtime import process_identity, processes
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import read_regular_bytes
-from ergora.storage.state import State, inspection_reads, now
+from ergora.storage.state import State, now
 
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
                                "insufficient_budget", "no_material_benefit", "outside_authority", "inconclusive"})
@@ -51,8 +51,9 @@ def dismiss_advisory(state, *, project, cluster_key, reason=None) -> dict:
 
 def is_advisory_dismissed(db_or_state, project, cluster_key):
     if isinstance(db_or_state, State):
-        with inspection_reads(), State(db_or_state.root, read_only=True).connect() as db:
-            return is_advisory_dismissed(db, project, cluster_key)
+        return State(db_or_state.root, read_only=True).read_query(
+            lambda db: is_advisory_dismissed(db, project, cluster_key)
+        )
     return db_or_state.execute("SELECT 1 FROM optimizations WHERE id=? AND project=?",
                                (_dismiss_id(project, cluster_key), project)).fetchone() is not None
 
@@ -286,12 +287,13 @@ def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None
     return record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"], **decision)
 
 
-@inspection_reads()
 def list_optimizations(state, *, project=None):
-    with State(state.root, read_only=True).connect() as db:
+    def query(db):
         rows = db.execute("""SELECT document FROM optimizations WHERE id GLOB 'rsi:v1:*'
             AND (? IS NULL OR project=?) ORDER BY rowid DESC LIMIT ?""", (project, project, MAX_ROWS + 1))
         return incident_clusters.bounded_lists({"decisions": (json.loads(row) for row, in rows), "truncated": False})
+
+    return State(state.root, read_only=True).read_query(query)
 
 
 @dataclass(frozen=True)

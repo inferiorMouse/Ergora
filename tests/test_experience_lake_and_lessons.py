@@ -15,7 +15,7 @@ from ergora.improvement import incident_clusters, lessons, memory, rsi_custody, 
 from ergora.interfaces import cli, exp_cli
 from ergora.operations import experience
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
-from ergora.storage.state import SCHEMA_VERSION, State, inspection_reads, now
+from ergora.storage.state import SCHEMA_VERSION, State, now
 
 _HOST, _GUARD, _REMOTE, _FIRST, _SECOND, _HEALTHY = (letter * 16 for letter in "abcdef")
 _PROJECT = "lake"
@@ -97,7 +97,7 @@ def test_authorized_event_slices_and_packet(lake, capsys, tmp_path):
     data = experience.read_ref(lake, _HOST, ref, offset=2, length=12)
     assert data == _cli(lake, capsys, "read", _HOST, "--ref", ref, "--offset", "2", "--length", "12")
     assert data["truncated"] and data["size"] == 12
-    with inspection_reads(), State(lake.root, read_only=True).connect() as db:
+    with State(lake.root, read_only=True).connect() as db:
         raw = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=2", (_HOST,)).fetchone()[0]
     expected = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()[2:14]
     assert data["content"].encode() == expected and hashlib.sha256(expected).hexdigest() == data["slice_sha256"]

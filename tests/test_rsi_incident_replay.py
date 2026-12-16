@@ -16,6 +16,7 @@ from ergora.agents import mcp_audit, mcp_paging
 from ergora.autopilot import (
     _admission,
     _agent_receipts,
+    _completion,
     _events,
     _projections,
     _receipts,
@@ -184,6 +185,46 @@ def test_cbug2_readonly_capture_verification_zero_mutation(tmp_path, monkeypatch
     unavailable = seal.inspect_round_capture_readonly(directory, instance=path, agent_run_id=attempt)
     assert unavailable["status"] == "unavailable" and unavailable["reason"]
     assert snapshot() == corrupt
+
+
+def test_opening_witness_reads_one_row_and_event_stream_pins_first_page(tmp_path, monkeypatch):
+    state = State(tmp_path)
+    rid = "d" * 16
+    directory = _store.run_dir(state, rid, create=True)
+    witness = {"acceptance_command_record_sha256": "a" * 64}
+    run = support.seed_run(directory, bindings={"run_id": rid, **witness})
+    assert _events.first_event(directory) is None
+    with state.transaction() as db:
+        _events.insert(db, rid, "run_started", witness)
+        for i in range(512):
+            _events.insert(db, rid, "sample", {"i": i})
+
+    fetched = []
+    read = State.read_query
+
+    def counted(self, reader, **kwargs):
+        def query(db):
+            factory = db.row_factory
+
+            def count(cursor, row):
+                if any(column[0] == "document" for column in cursor.description):
+                    fetched.append(row)
+                return factory(cursor, row)
+
+            db.row_factory = count
+            return reader(db)
+
+        return read(self, query, **kwargs)
+
+    monkeypatch.setattr(State, "read_query", counted)
+    assert _completion._opening_acceptance_record_digest(directory, run) == witness["acceptance_command_record_sha256"]
+    assert len(fetched) == 1
+    fetched.clear()
+    stream = _events._iter_events(directory)
+    assert next(stream)["seq"] == 1 and len(fetched) == 256
+    _events.append_event(directory, "late", {})
+    assert [event["seq"] for event in stream] == list(range(2, 514))
+    assert len(fetched) == 513
 
 
 def test_cbug4_forward_event_pagination_retains_early_events(tmp_path):

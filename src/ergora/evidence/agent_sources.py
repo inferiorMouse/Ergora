@@ -59,8 +59,9 @@ def sync_descriptor(descriptor: int) -> None:
 
 def record(state: State, project_id: str, run_id: str) -> dict:
     state.project(project_id)
-    with state.connect() as db:
-        row = db.execute("SELECT document FROM agent_runs WHERE project=? AND id=?", (project_id, run_id)).fetchone()
+    row = state.read_query(
+        lambda db: db.execute("SELECT document FROM agent_runs WHERE project=? AND id=?", (project_id, run_id)).fetchone()
+    )
     if row is None:
         raise RunNotFound("Unknown agent run in this project")
     document = parse_json(row[0], "Agent run record", finite=True, bounded=True)
@@ -165,8 +166,9 @@ def session_folder(state, ident):
 
 
 def find_run(state, project, ident):
-    with state.connect() as db:
-        row = db.execute('SELECT document FROM agent_runs WHERE project=? AND id=?', (project, ident)).fetchone()
+    row = state.read_query(
+        lambda db: db.execute('SELECT document FROM agent_runs WHERE project=? AND id=?', (project, ident)).fetchone()
+    )
     if row is None:
         return None
     document = parse_json(row[0], 'Native session run', finite=True, bounded=True)
@@ -177,8 +179,9 @@ def find_run(state, project, ident):
 
 def run_id_exists(state, ident):
     """Check the global allocation without reading any project's run document."""
-    with state.connect() as db:
-        return db.execute('SELECT 1 FROM agent_runs WHERE id=?', (ident,)).fetchone() is not None
+    return state.read_query(
+        lambda db: db.execute('SELECT 1 FROM agent_runs WHERE id=?', (ident,)).fetchone()
+    ) is not None
 
 
 def directory_identity(path):

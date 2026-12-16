@@ -54,9 +54,9 @@ def _read(db, op_id: str) -> dict:
 
 
 def operation_for_attempt(state: State, run_id: str, attempt_id: str) -> dict | None:
-    with state.connect() as db:
-        rows = db.execute("SELECT * FROM external_operations WHERE run_id=? AND attempt_id=? LIMIT 2",
-                          (run_id, attempt_id)).fetchall()
+    rows = state.read_query(lambda db: db.execute(
+        "SELECT * FROM external_operations WHERE run_id=? AND attempt_id=? LIMIT 2", (run_id, attempt_id),
+    ).fetchall())
     if len(rows) > 1:
         raise ValueError("Ambiguous external operation for this attempt")
     return _operation(rows[0]) if rows else None
@@ -428,13 +428,14 @@ def operation_state_key(state: State, run_id: str, attempt_id: str) -> tuple[str
 
 def has_completed_resolution_event(state: State, run_id: str, op_id: str) -> bool:
     """Confirm a durable external_operation_resolved(complete/succeeded) audit event exists for op_id."""
-    with state.connect() as db:
-        row = db.execute(
+    row = state.read_query(
+        lambda db: db.execute(
             "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='external_operation_resolved' "
             "AND json_extract(document,'$.details.op_id')=? AND json_extract(document,'$.details.action')='complete' "
             "AND json_extract(document,'$.details.state')='succeeded' LIMIT 1",
             (run_id, op_id),
         ).fetchone()
+    )
     return row is not None
 
 

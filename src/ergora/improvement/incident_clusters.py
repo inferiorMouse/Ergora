@@ -8,7 +8,7 @@ from time import monotonic
 
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
-from ergora.storage.state import State, inspection_reads
+from ergora.storage.state import State
 
 _FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired")
 _RULES = (
@@ -115,7 +115,6 @@ def _read_failure(db, packet, group, run, deadline):
     return canonical_sha256([rid, "event", seq, canonical_sha256(json.loads(raw))])
 
 
-@inspection_reads()
 def verify_triage_evidence(state, packet, cluster_key):
     """Recheck admission and read raw evidence in one short, read-only snapshot."""
     group = next((g for g in packet["incidents"] if g["cluster_key"] == cluster_key), None)
@@ -187,7 +186,6 @@ def _inventory(state, doc, after_runs):
             yield rid, status, run, stamp, epoch
 
 
-@inspection_reads()
 def adoption_metrics(state, doc, after_runs, read_projection):
     """Count only settled, candidate-bound exposures with at most one hit per run."""
     local = State(state.root, read_only=True)

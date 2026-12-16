@@ -18,7 +18,7 @@ from ergora.improvement import incident_clusters, rsi_custody
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
-from ergora.storage.state import State, inspection_reads
+from ergora.storage.state import State
 
 
 def _reader(state):
@@ -40,7 +40,6 @@ class Inventory(TypedDict, total=False):
     cursor: str | None
 
 
-@inspection_reads()
 def list_runs(state, **options: Unpack[Inventory]) -> dict:
     limit = _limit(options.get("limit", 20))
     cursor = options.get("cursor")
@@ -120,7 +119,6 @@ def _window(state, project, limit):
                                             "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, project, _limit(limit)))]
 
 
-@inspection_reads()
 def cluster_failures(state, *, project=None, window_runs=30, group_by="signature") -> dict:
     state = _reader(state)
     ids = _window(state, project, window_runs)
@@ -141,7 +139,6 @@ def _hint(group, project, rid):
                         "triage": {"project": project}, "dismiss": {"project": project, "cluster_key": key}}}
 
 
-@inspection_reads()
 def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None:
     deadline = monotonic() + 0.085
     try:
@@ -228,7 +225,6 @@ def _view(state, rid, options):
             "settlements": settlements, "captures": captures, "incidents": incidents}
 
 
-@inspection_reads()
 def show_run(state, run_id, **options: Unpack[Selection]) -> dict:
     state = _reader(state)
     doc = _view(state, run_id, options)
@@ -245,7 +241,6 @@ class Comparison(TypedDict, total=False):
     leaf: str | None
 
 
-@inspection_reads()
 def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
     state = _reader(state)
     views = []
@@ -324,7 +319,6 @@ def _slice(data):
         data = data[:len(data) * 3 // 4]
 
 
-@inspection_reads()
 def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
     offset, length = options.get("offset", 0), options.get("length", 16384)
     if type(offset) is not int or type(length) is not int or offset < 0 or not 1 <= length <= MAX_OUTPUT_BYTES:
@@ -364,7 +358,6 @@ def _decision(group, verified):
     return "admitted" if group["actionable"] else "observing"
 
 
-@inspection_reads()
 def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> dict:
     if not project or not milestone or not isinstance(run_ids, tuple | list | set):
         raise ValueError("Incident inspection requires a project, runs and milestone")

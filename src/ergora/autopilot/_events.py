@@ -132,12 +132,36 @@ def append_retry_event(run_dir: Path, details: dict, *, retry_id: str, on_event:
     return _append(run_dir, "failed_leaves_retried", details, on_event, retry_id=retry_id)
 
 
+def first_event(directory: Path) -> dict[str, Any] | None:
+    row = _records.database(directory).read_query(lambda db: db.execute(
+        "SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq ASC LIMIT 1", (directory.name,),
+    ).fetchone())
+    return json.loads(row[0]) if row else None
+
+
 def _iter_events(directory: Path) -> Iterator[dict[str, Any]]:
-    return iter(_records.database(directory).read_query(
-        lambda db: [json.loads(row[0]) for row in db.execute(
-            "SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq", (directory.name,)
-        )]
-    ))
+    """Pin the append-only sequence once, releasing each read before yielding."""
+    state = _records.database(directory)
+    page_size = 256
+    after_seq = 0
+    snapshot_seq: int | None = None
+
+    def page(db: sqlite3.Connection) -> tuple[int, list[sqlite3.Row]]:
+        db.execute("BEGIN")
+        end = _latest(db, directory.name) if snapshot_seq is None else snapshot_seq
+        rows = db.execute(
+            "SELECT seq, document FROM autopilot_events WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq ASC LIMIT ?",
+            (directory.name, after_seq, end, page_size),
+        ).fetchall()
+        return end, rows
+
+    while snapshot_seq is None or after_seq < snapshot_seq:
+        snapshot_seq, rows = state.read_query(page)
+        if not rows:
+            return
+        after_seq = rows[-1][0]
+        for _, document in rows:
+            yield json.loads(document)
 
 
 def settled_leaf_times(directory: Path) -> dict[tuple[str, str], int]:

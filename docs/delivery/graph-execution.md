@@ -4,6 +4,14 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Live reads and event replay
+
+Live SQLite queries retry once through a read-only connection when a writer invalidates the immutable read. Strict inspection rejects a populated WAL without its index. Local recall rebuilds the missing index on a private copy. Tests covered schema and query errors with changed and unchanged database stamps. On a filesystem with coarse timestamps, a writer that closes and checkpoints within one tick can leave the same stamp. The concurrent test keeps the committed WAL visible until the read completes.
+
+Opening acceptance reads one event. Replay read 513 events in pages of up to 256 and excluded an append after the first page. Nested workflows preserve entry prerequisites without exporting them as additional evidence. Benchmark prompt estimates now include indirect Job and planner inputs. The retry pilot reproduced the dropped diagnostic, retained the original attempt within 150 bytes and rejected both an oversized candidate and a missing attempt ID.
+
+With Git execution blocked, the six incident, control and artifact suites passed 156 cases with six skips. The seven memory, state, architecture, governance, preset and graph suites passed 483 with 169 skips. The profile test passed and eight Autopilot cases skipped. Separate checks with projects registered directly in SQLite passed all 259 memory cases and all eight upstream failure cases. These counts overlap the source runs. Both code maps, preset synchronization against the local tree, public hygiene, Ruff, changed-function complexity and targeted Pyright passed. The integration owner still needs Git-dependent checks and external confidentiality rules.
+
 ## Troubleshooting controls
 
 Replaying an older multi-leaf graph preserves its admitted classification. Benchmark planners and reviewers receive the original Job measurement through indirect dependencies. Reviewers also receive the planner’s selection. A local driver produced scores of 119 and 201 with a substitute model command. The reviewer tasks included both original result digests and rejected a stale or altered Job receipt.

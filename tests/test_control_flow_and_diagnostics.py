@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -336,8 +337,11 @@ def test_invalid_stop_marker(marker):
     with pytest.raises(ValueError):
         _control_flow.stop_marker(marker, STOP["dispositions"])
     assert _control_flow.stop_marker("Proceed with the repro", STOP["dispositions"]) is None
+    report = json.dumps({"evidence": ["trace"], "summary": "Continue"})
+    assert _control_flow.stop_marker(report, STOP["dispositions"]) is None
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native owner receipts require Linux")
 def test_null_revision_route_retains_original_owner_attempt(project, monkeypatch):
     state, _, _ = project
     calls = _provider(monkeypatch, route=None)
@@ -425,6 +429,7 @@ def test_post_staging_headroom_cleans_before_booking_and_resumes(project, monkey
     pending = run["pending_decision"]
     assert pending["reason"] == "insufficient_leaf_headroom" and 0 < pending["remaining_wall_seconds"] < 30
     assert booked == calls == ["root/prepare"] and not staged[0].exists()
+    assert run["input_seq"] == 1
     node = run["node_states"]["root/edit"]
     assert node["status"] == "pending" and node["attempts"] == 0 and node["last_run_id"] is None
     prior = run["node_states"]["root/prepare"]["last_run_id"]
@@ -432,6 +437,7 @@ def test_post_staging_headroom_cleans_before_booking_and_resumes(project, monkey
         expected_decision_id=pending["decision_id"], wall_seconds=120, clock=clock, leaf_runner=runner))
     assert done["status"] == "awaiting_acceptance", done["stop_reason"]
     assert booked == calls == ["root/prepare", "root/edit", "root/check"]
+    assert done["input_seq"] == 3
     assert done["node_states"]["root/prepare"]["last_run_id"] == prior
 
 
@@ -480,6 +486,7 @@ def test_factual_retry_with_dependency_fits_exact_compact_boundary(project, monk
 
 
 def test_compiled_overflow_spills_verified_response(project):
+    pytest.importorskip("mcp")
     state, _, _ = project
     config = {**_config(project), "mode": "task-mcp"}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
@@ -510,6 +517,8 @@ def test_compiled_overflow_spills_verified_response(project):
 
 
 def test_preset_http_filters_inspection_preview_and_apply(project):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
     from ergora.interfaces.web import create_app

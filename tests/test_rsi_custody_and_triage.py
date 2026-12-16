@@ -117,12 +117,22 @@ def _submit(state, receipt, approve=True):
 
 
 def _retry_replay(replay):
-    # Reconstruct the prior fallback from the real task builder. Only overflow drops retry context.
-    source = (_ROOT / "src/ergora/autopilot/_tasks.py").read_text()
-    start = source.index("        compact = _compose_leaf_task")
-    end = source.index("        upstream, diagnostic, round_evidence_dir = context", start)
-    incumbent = source[:start] + source[end:]
-    replay.before.write_text(incumbent.replace('node["retry_context"] = cleaned', 'node.pop("retry_context")'))
+    # The original reviewer omitted the entire diagnostic when the full retry overflowed.
+    replay.before.write_text(r"""import hashlib
+from types import SimpleNamespace
+
+def _fit_leaf_task(run, composition, leaf, context):
+    opening = b"review"
+    retry = run["node_states"].get(leaf["path"], {}).get("retry_context")
+    diagnostic = b""
+    if retry:
+        diagnostic = (f"\nRetry Failure Diagnostic:\n- Retry Diagnostic: retrying round {run['round']} "
+                      f"after failed attempt {retry['previous_run_id']} ({retry['reason']})\n").encode()
+        if len(opening + diagnostic) > run["config"]["budget"]["max_prompt_bytes"]:
+            diagnostic = b""
+    digest = hashlib.sha256(diagnostic).hexdigest() if diagnostic else None
+    return SimpleNamespace(content=opening + diagnostic, retry_diagnostic_sha256=digest)
+""")
     replay.verifier.write_text(f"""import hashlib, runpy, sys
 sys.path.insert(0, {str(_ROOT / 'src')!r})
 from ergora.autopilot import _projections, _routing, _task_context
@@ -133,6 +143,7 @@ def capacity(run, composition, path, sizing, **kwargs):
         raise PromptCapacityError("tight")
 
 _routing._check_compiled_prompt_capacity = capacity
+_routing._compiled_prompt_bytes = lambda composition, path, task: len(task.content)
 _task_context._opening_task = lambda *args, **kwargs: _routing.LeafTask(b"review", None)
 leaf = dict(path="audit", role="reviewer", depends_on=[])
 ctx = dict(round=1, previous_run_id="0123456789abcdef"*2, reason="x"*180)

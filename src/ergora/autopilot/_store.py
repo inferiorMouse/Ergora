@@ -129,10 +129,6 @@ def driver_is_active(directory: Path) -> bool:
 
 
 def _stop_request(directory: Path) -> dict | None:
-    return _read_latest_stop(directory)
-
-
-def _read_latest_stop(directory: Path) -> dict | None:
     row = _records.database(directory).read_query(
         lambda db: db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND event='stop_requested' "
                               "ORDER BY seq DESC LIMIT 1", (directory.name,)).fetchone()
@@ -433,15 +429,17 @@ def _expand_projection(directory: Path, record: dict) -> dict:
 
 def list_runs(state: State, project: str | None) -> Iterable[dict]:
     """Read the index and run projections at a single WAL snapshot."""
-    with state.connect() as db:
-        for row in db.execute("SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs "
-                              "WHERE ? IS NULL OR project=? ORDER BY updated_at DESC, run_id DESC", (project, project)):
-            try:
-                directory = run_dir(state, row["run_id"])
-                record = _checked_projection(directory, _records.decode(row))
-                yield _expand_projection(directory, record)
-            except (OSError, ValueError):
-                continue
+    rows = state.read_query(lambda db: db.execute(
+        "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs "
+        "WHERE ? IS NULL OR project=? ORDER BY updated_at DESC, run_id DESC", (project, project),
+    ).fetchall())
+    for row in rows:
+        try:
+            directory = run_dir(state, row["run_id"])
+            record = _checked_projection(directory, _records.decode(row))
+            yield _expand_projection(directory, record)
+        except (OSError, ValueError):
+            continue
 
 
 def allocate_input_dir(directory: Path, run: dict[str, Any], leaf: dict[str, Any]) -> Path:

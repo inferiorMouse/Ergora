@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,7 +15,6 @@ from ergora.configuration import validation as contracts
 from ergora.storage.state import State
 
 _COMPOSITION_PROMPT_CEILING = contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]
-_COMPILED_OVERFLOW_RE = re.compile(r"Complete composition prompt exceeds the input byte limit: (\d+) > \d+")
 _CODEX_CONFIG_REMEDIATION = (
     "Pass --codex-config <path> or set routing.codex_config or routing.backend_configs.codex in the profile or config. "
     'To use the built-in provider, pass a minimal TOML file containing model_provider = "openai".'
@@ -91,12 +89,9 @@ def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTas
             composition, path, task.content, _COMPOSITION_PROMPT_CEILING, shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
         )
     except workflow_definitions.PromptCapacityError as error:
-        if error.measured_bytes is not None:
-            return error.measured_bytes
-        overflow = _COMPILED_OVERFLOW_RE.fullmatch(str(error))
-        if overflow is None:
+        if error.measured_bytes is None:
             raise
-        return int(overflow[1])
+        return error.measured_bytes
     return request["prompt_bytes"]
 
 

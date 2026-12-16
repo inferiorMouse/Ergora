@@ -55,7 +55,7 @@ def _opening_acceptance_record_digest(run_dir: Path, run: dict[str, Any]) -> str
             or bindings.get("manifest_digest") != run.get("manifest_digest")):
         raise ValueError("Immutable admission bindings do not match run identity")
     key = "acceptance_command_record_sha256"
-    opening = next(_events._iter_events(run_dir), {})
+    opening = _events.first_event(run_dir) or {}
     details = opening.get("details") if opening.get("event") == "run_started" else {}
     digest = bindings.get(key)
     if (key in bindings or key in (details or {})) and (

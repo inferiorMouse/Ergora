@@ -88,7 +88,7 @@ def stop_marker(response, dispositions):
     if len(raw) > 32768:
         raise ValueError("Diagnostic marker exceeds 32768 bytes")
     marker = decode_record(raw)
-    if "disposition" in marker or "evidence" in marker:
+    if "disposition" in marker or ("stop_disposition" in marker and "evidence" in marker):
         raise ValueError("Use stop_disposition and evidence_refs for diagnostic stops")
     if "stop_disposition" not in marker:
         return None

@@ -1453,14 +1453,18 @@ def test_invalid_prerequisites_cannot_release_a_consumer_or_keep_a_stale_result(
 
 
 def test_nested_join_exports_only_its_declared_evidence():
+    from ergora.definitions.graph_contracts import flatten_composition_leaves
+
     plan = kernel.RoundPlan([
-        {"path": "seed", "kind": "agent"},
+        {"path": "seed", "kind": "agent", "permissions": {}, "ref": {}},
         {"path": "study", "kind": "workflow", "depends_on": ["seed"], "limits": {"concurrency": 1}},
-        {"path": "study/sample", "parent": "study", "kind": "tool"},
+        {"path": "study/sample", "parent": "study", "kind": "tool", "permissions": {}, "capability": "job.local"},
         {"path": "study/join", "parent": "study", "kind": "join", "depends_on": ["study/sample"]},
-        {"path": "audit", "kind": "agent", "depends_on": ["study"]},
+        {"path": "audit", "kind": "agent", "depends_on": ["study"], "permissions": {}, "ref": {}},
     ])
     assert plan.leaf_dependencies() == {"seed": [], "study/sample": ["seed"], "audit": ["study/sample"]}
+    leaves = flatten_composition_leaves({"instances": plan.instances})
+    assert {item["path"]: item["depends_on"] for item in leaves} == plan.leaf_dependencies()
 
 
 def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contracts(base, monkeypatch):
@@ -1469,6 +1473,7 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
     from ergora.autopilot import (
         _admission,
         _agent_receipts,
+        _capacity,
         _handoff_payloads,
         _routing,
         _scheduler,
@@ -1533,6 +1538,10 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
     result = _task_context._benchmark_diagnostic_context(run, review["path"], receipts)
     assert result["diagnostic_stdout_sha256"] == observed["receipt"]
     assert benchmark.upstream_paths(run, review) == [aux["path"], job["path"], plan["path"]]
+    run["config"]["budget"] = {"max_prompt_bytes": 100_000}
+    budget = _capacity.compute_leaf_prompt_budget(run, compiled, review)
+    assert budget["upstream_count"] == 3
+    assert budget["estimated_per_upstream_headroom_bytes"] == budget["base_headroom_bytes"] // 3
     run["round"] = 2
     receipts[plan["path"]] = receipt({"candidate": candidate}, 2)
     with pytest.raises(_routing.LeafAdmissionRejectionError, match="current round"):

@@ -66,6 +66,71 @@ def test_read_only_state_observes_live_wal_without_writer_access(tmp_path):
             db.execute('CREATE TABLE invalid_write (test TEXT)')
 
 
+def test_read_query_discards_immutable_result_after_writer_commit(tmp_path):
+    writer = State(tmp_path)
+    reader = State(tmp_path, read_only=True)
+    observed = []
+
+    def count(db):
+        observed.append(db.execute("SELECT count(*) FROM projects").fetchone()[0])
+        if len(observed) == 1:
+            other.execute("INSERT INTO projects VALUES ('demo', '{}')")
+        return observed[-1]
+
+    with writer.connect() as other:
+        assert reader.read_query(count) == 1
+    assert observed == [0, 1]
+
+
+@pytest.mark.parametrize("phase", ["schema", "query"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_read_query_retries_torn_database_only_when_changed(tmp_path, monkeypatch, phase, changed):
+    writer = State(tmp_path)
+    reader = State(tmp_path, read_only=True)
+    inspect = storage.inspect_schema
+    failure = sqlite3.DatabaseError("torn page")
+    attempts = []
+
+    def interrupt(db):
+        attempts.append(db)
+        if len(attempts) == 1:
+            if changed:
+                other.execute("INSERT INTO projects VALUES ('demo', '{}')")
+            raise failure
+        return inspect(db)
+
+    def count(db):
+        if phase == "query":
+            interrupt(db)
+        return db.execute("SELECT count(*) FROM projects").fetchone()[0]
+
+    with writer.connect() as other:
+        if phase == "schema":
+            monkeypatch.setattr(storage, "inspect_schema", interrupt)
+        if changed:
+            assert reader.read_query(count) == 1
+        else:
+            with pytest.raises(sqlite3.DatabaseError) as caught:
+                reader.read_query(count)
+            assert caught.value is failure and len(attempts) == 1
+
+
+def test_missing_wal_index_is_strict_for_inspection_but_recoverable_for_live_queries(tmp_path):
+    writer = State(tmp_path / "writer")
+    home = tmp_path / "copy"
+    home.mkdir()
+    with writer.connect() as db:
+        db.execute("INSERT INTO projects VALUES ('demo', '{}')")
+        db.commit()
+        for name in ("ergora.sqlite3", "ergora.sqlite3-wal"):
+            (home / name).write_bytes((writer.root / name).read_bytes())
+    reader = State(home, read_only=True)
+    with pytest.raises(storage.InspectionChangedError, match="Cannot inspect a WAL without its shared index"), reader.connect():
+        pytest.fail("Forensic inspection must leave the missing index untouched")
+    assert not (home / "ergora.sqlite3-shm").exists()
+    assert reader.project("demo") == {}
+
+
 @pytest.fixture
 def uninitialized_home(tmp_path):
     root = tmp_path / "data"

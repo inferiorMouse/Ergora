@@ -341,6 +341,12 @@ def test_interrupted_table_link_recovers_only_with_matching_journal(tmp_path, mo
     with assets.without_publication_recovery(), pytest.raises(ValueError, match="without hard links"):
         register(tmp_path)
     assert table.stat().st_nlink == 2
+    journal, = table.parent.glob(".pending-j-*")
+    saved = journal.rename(tmp_path / "saved-journal")
+    with pytest.raises(ValueError, match="without hard links"):
+        register(tmp_path)
+    assert table.stat().st_nlink == 2
+    saved.rename(journal)
     handle = register(tmp_path)
     assert table.stat().st_nlink == 1
     verify(tmp_path, handle, full=True)

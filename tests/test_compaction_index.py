@@ -181,7 +181,7 @@ def test_cli_publishes_exact_plan_slices_and_index_once(history, tmp_path, capsy
     assert (out / "compaction-index.json").read_bytes() == payload
 
 
-@pytest.mark.parametrize("source", ["def broken(:", "#" * (1024 * 1024 + 1)])
+@pytest.mark.parametrize("source", ["def broken(:", "#" * (1024 * 1024 + 1)], ids=["syntax", "oversize"])
 def test_incomplete_head_does_not_publish_dead_candidates(tmp_path, source):
     repo = tmp_path / "repo"
     base = init_git_repo(repo, {"untouched.py": source})

@@ -437,12 +437,6 @@ def resolve_home(root: Path | None = None) -> Path:
     return Path(location).expanduser().resolve()
 
 
-@contextmanager
-def inspection_reads():
-    """Read-only connections now select the inspection mode automatically."""
-    yield
-
-
 class InspectionChangedError(ValueError):
     """A writer invalidated an immutable SQLite read."""
 
@@ -457,12 +451,17 @@ def _quiet_database(database: Path):
     # An empty WAL has no committed frames. Check its identity again after the read.
     if wal_info and wal_info.st_size:
         if not database.with_name(database.name + "-shm").is_file():
-            raise ValueError("Cannot inspect a WAL without its shared index")
+            raise InspectionChangedError("Cannot inspect a WAL without its shared index")
         return None
     if database.with_name(database.name + "-journal").exists():
         raise ValueError("Pending SQLite recovery")
     wal_stamp = (wal_info.st_ino, wal_info.st_mtime_ns, wal_info.st_ctime_ns) if wal_info else None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, wal_stamp
+
+
+def _check_inspection(database: Path, quiet, error: sqlite3.DatabaseError | None = None) -> None:
+    if quiet is not None and quiet != _quiet_database(database):
+        raise InspectionChangedError("Database changed during read-only inspection") from error
 
 
 class State:
@@ -564,11 +563,13 @@ class State:
                     db = stack.enter_context(tracked_connection(database, open_checked, precheck_current=True))
                     status, version, _ = inspect_schema(db)
                     break
-                except sqlite3.OperationalError as error:
+                except sqlite3.DatabaseError as error:
+                    _check_inspection(database, quiet, error)
                     stack.close()
                     left = deadline - time.monotonic()
                     if (
-                        base_timeout <= 0
+                        not isinstance(error, sqlite3.OperationalError)
+                        or base_timeout <= 0
                         or attempt >= len(_TRANSIENT_RETRY_DELAYS)
                         or left <= 0
                         or not is_transient_sqlite_error(error, allow_locked=True)
@@ -578,10 +579,13 @@ class State:
                     attempt += 1
             if status != "current":
                 raise ValueError(unsupported_schema_message(version))
-            with db:
-                yield db
-            if quiet is not None and quiet != _quiet_database(database):
-                raise InspectionChangedError("Database changed during read-only inspection")
+            try:
+                with db:
+                    yield db
+            except sqlite3.DatabaseError as error:
+                _check_inspection(database, quiet, error)
+                raise
+            _check_inspection(database, quiet)
 
     def _open_quiet(self):
         # SQLite mode=ro alone publishes empty WAL/SHM files even with no writer.
@@ -614,8 +618,7 @@ class State:
                 raise
 
     def project(self, project_id: str) -> dict:
-        with self.connect() as db:
-            row = db.execute("SELECT document FROM projects WHERE id=?", (project_id,)).fetchone()
+        row = self.read_query(lambda db: db.execute("SELECT document FROM projects WHERE id=?", (project_id,)).fetchone())
         if row is None:
             raise ValueError(f"Unknown project: {project_id}")
         return json.loads(row[0])

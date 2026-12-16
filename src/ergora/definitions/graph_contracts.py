@@ -117,7 +117,9 @@ def _dependencies(nodes: dict) -> dict:
     sources, result = {}, {}
     positions = {p: i for i, p in enumerate(nodes)}
     for key in TopologicalSorter(edges).static_order():
-        paths = {p for dependency in edges[key] for p in sources[dependency]}
+        # A populated workflow exports its children, excluding its entry gate.
+        before = children.get(key, edges[key])
+        paths = {p for dependency in before for p in sources[dependency]}
         if nodes.get(key, {}).get("kind") in {"agent", "tool"}:
             result[key] = sorted(paths, key=positions.__getitem__)
             paths = {key}

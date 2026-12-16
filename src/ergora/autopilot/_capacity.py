@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
-from ergora.autopilot import _agent_receipts, _routing, _tasks
+from ergora.autopilot import _agent_receipts, _routing, _tasks, benchmark
 from ergora.autopilot._types import MAX_SUMMARY_CHARS
 from ergora.autopilot.workspace import identity as ws_identity
 
@@ -28,7 +28,7 @@ def compute_leaf_prompt_budget(
         "exact_base_bytes": base_bytes,
         "base_headroom_bytes": headroom,
     }
-    upstream_count = len(leaf.get("depends_on", ()))
+    upstream_count = len(benchmark.upstream_paths(run, leaf))
     if upstream_count > 1:
         budget.update(
             upstream_count=upstream_count,
@@ -62,7 +62,7 @@ def freeze_packet_diff_delivery_plan(run: dict[str, Any], composition: dict[str,
         probe_run = {**run, "admission": {**admission, "packet_diff_delivery": {path: candidate}}}
         compiled = _routing._compiled_prompt_bytes(composition, path, _tasks.build_leaf_task(probe_run, leaf))
         limit = _routing._effective_compiled_limit(probe_run, path)
-        reserve = _DEPENDENCY_RESERVE * len(leaf.get("depends_on", ()))
+        reserve = _DEPENDENCY_RESERVE * len(benchmark.upstream_paths(run, leaf))
         if mode == "workspace-task-mcp":
             reserve += _WORKSPACE_TAIL_RESERVE
         delivery[path] = candidate if compiled + reserve <= limit else found.plan("paged")
