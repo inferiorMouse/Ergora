@@ -55,6 +55,8 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 The example shows the default limits. Use `--comparison base` for a direct comparison. `plan.json` counts each change once, including both names of a rename. It packs changed Python dependencies and shared configuration first, keeps cycles together and favors nearby files and test pairs. Check `oversize_indivisible` and `exceeded_limits` for files or cycles that cannot fit. The planner accepts up to 20,000 changes and 128 MiB of combined Git output. When Git skips exhaustive rename detection, `limitations` includes `rename_detection_truncated`. Unmatched deletions and additions remain separate inventory entries.
 
+Interactive `plan` and `compaction-index` resolve local refs such as `HEAD` to full commit IDs. Ambiguous refs fail. Frozen `prepare` accepts only hexadecimal IDs and unique hexadecimal prefixes. Runtime imports exclude positive `TYPE_CHECKING` guards and retain their `else` branches. For oversized cycles, inspect up to 100 sorted `cycle_edges` for module or class imports (`top_level`) and function imports (`lazy`).
+
 `interface_index.json` lists paths, public Python declarations and analysis limits. Check unresolved imports and omitted syntax. Python analysis covers up to 256 KiB per changed head file and 32 MiB total. Each proposed slice needs its own build and tests.
 
 `--emit-slices` adds `slices/*.json` and exact `.patch` files. Check `patch_sha256` and `evidence_attachable` before supplying a NUL-free UTF-8 patch with `--evidence-file` and `--repo-view HEAD_OID`. The flag checks a 4 MiB per-file budget. The selected workflow can impose tighter limits. A slice provides partial review evidence only.
@@ -66,6 +68,10 @@ Pass a packet directory or its `packet.json` to `ergora run review hotspots`. Th
 Automatic analysis selects up to 20 changed Python test paths in path order, charging both endpoints against 2 MiB. Each file is limited to 512 KiB and 80,000 AST nodes for tests or 50,000 for production. Check `status`, `omitted_paths`, `limitations` and `truncated` before interpreting a count. Unavailable analysis cannot establish zero findings. The compact advisory fits in 2,048 bytes and can omit details at smaller limits.
 
 `ergora run review compaction-index` scans the full Python head and reports clone clusters anchored to changed files in affected packages. Each `clone_clusters` entry has one `scope`. Use `prod` for non-test occurrences, `test_only` for tests and `mixed` for both. Unchanged peers contribute to the scope. Tests stay out of `dead_candidates`.
+
+Run `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`. In `compaction-index.json`, prioritize `added_in_diff` and `orphaned_by_diff` candidates. The latter lost their last visible production reference in changed or deleted files. Check `modified_in_diff` separately and leave `preexisting_base` debt outside the change. Verify simple-name matches manually, especially `generic_name_collision`, overrides and `dynamic_test_only` hooks.
+
+The index uses Git hunks for `test_hygiene`, including uncaptured raises, three-statement or longer raises blocks and `not hasattr`. It groups duplicate fake classes across changed test files. `near_clone_clusters` matches normalized 80-token windows in changed Python files, up to two million tokens, 256 groups and 32 examples per group. Check `near_clones_truncated`. For new fields, `zero_config_activation` means no visible non-default setting in Python config or recipe paths. Reads and same-name forwarding count as references. These hints cannot establish runtime behavior.
 
 ## Verify and read offline
 

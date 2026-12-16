@@ -46,7 +46,7 @@ After an interruption, Autopilot can seal surviving writer evidence and retry a 
 
 Autopilot seals [committed changes and review coverage](delivery/graph-execution.md) and requires an audited decision to waive a binding slice budget.
 
-Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect test hygiene hints. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
+Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect runtime cycles, candidate provenance, test hygiene, near clones and configuration use. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
 
 [Architecture checks](delivery/foundation-hardening.md#architecture-boundaries) now enforce package privacy, core dispatch isolation, module size limits, sunset dates and SQLite version ownership.
 

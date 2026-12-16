@@ -55,6 +55,8 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 示例使用默认上限。直接比较两个提交时改用 `--comparison base`。`plan.json` 将每项变更计入一个主分片，重命名保留新旧路径。规划器优先安排 Python 依赖和共享配置，将循环依赖放在一起，并尽量合并相邻文件及配套测试。检查 `oversize_indivisible` 和 `exceeded_limits` 以定位超限的单文件或循环依赖。最多处理 20,000 项变更，Git 合并输出上限为 128 MiB。 若 Git 因候选过多而跳过穷举式重命名检测，`limitations` 会记录 `rename_detection_truncated`。未配对的删除和新增仍各自计入清单。
 
+交互式 `plan` 和 `compaction-index` 将 `HEAD` 等本地引用解析成完整提交 ID，拒绝歧义引用。冻结材料的 `prepare` 仅接受十六进制提交 ID 或唯一的十六进制前缀。运行时导入跳过 `TYPE_CHECKING` 正向条件块，保留 `else` 分支。超限循环的 `cycle_edges` 按顺序列出最多 100 条边，区分模块或类中的导入（`top_level`）和函数内的导入（`lazy`）。
+
 `interface_index.json` 列出路径、公开 Python 声明和分析限制。请核对未解析的导入和跳过的语法。仅分析候选提交中的变更文件，单文件上限为 256 KiB，总计 32 MiB。每个分片仍需单独构建和测试。
 
 `--emit-slices` 额外生成 `slices/*.json` 和原始 `.patch`。先核对 `patch_sha256` 和 `evidence_attachable`，再用 `--evidence-file` 配合 `--repo-view HEAD_OID` 提交不含 NUL 的 UTF-8 补丁。标志按单文件 4 MiB 检查，具体工作流可能更严格。分片仅覆盖部分审查材料。
@@ -66,6 +68,10 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 自动分析按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。
 
 `ergora run review compaction-index` 扫描候选提交的全部 Python 文件，在受影响的包中报告涉及变更文件的克隆组。每个 `clone_clusters` 条目只记录一个 `scope`。`prod` 表示全部来自非测试文件，`test_only` 表示全部来自测试文件，`mixed` 表示两类都有。未变更的同组文件也参与分类。测试文件仍排除在 `dead_candidates` 之外。
+
+运行 `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`。在 `compaction-index.json` 中优先核对 `added_in_diff` 和 `orphaned_by_diff`。后者在变更或删除的文件里失去了最后可见的生产引用。单独核对 `modified_in_diff`，避免顺带改写 `preexisting_base`。按短名称匹配的结果需要人工确认，尤其是 `generic_name_collision`、重写方法和 `dynamic_test_only` 钩子。
+
+索引根据 Git 差异块计算 `test_hygiene`，包括未捕获异常信息的 raises、包含至少三条语句的 raises 块和 `not hasattr`，并汇总变更测试文件中的同名替身类。`near_clone_clusters` 在变更的 Python 文件中匹配 80 个归一化 token 的窗口，最多分析 200 万个 token，列出 256 组、每组 32 个位置。请检查 `near_clones_truncated`。新字段的 `zero_config_activation` 表示在 Python 配置或配方路径中未发现非默认设置。读取和同名透传均计入引用。这些提示无法证明运行时行为。
 
 ## 离线校验与读取
 

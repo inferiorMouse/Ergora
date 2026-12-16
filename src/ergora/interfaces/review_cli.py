@@ -1,8 +1,10 @@
 """Offline review preparation and reporting commands."""
 
+import re
 from pathlib import Path
 
 from ergora.definitions import bundles as definition_bundles
+from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
 
 
@@ -83,8 +85,9 @@ def register_review_parser(commands) -> None:
         operation.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
         operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
     for operation in (preparing, planning, indexing):
-        operation.add_argument("--base", required=True, help="Target commit ID or unique abbreviation")
-        operation.add_argument("--head", required=True, help="Candidate commit ID or unique abbreviation")
+        ref = "commit ID or unique abbreviation" + ("" if operation is preparing else " or local ref")
+        operation.add_argument("--base", required=True, help="Target " + ref)
+        operation.add_argument("--head", required=True, help="Candidate " + ref)
     for operation in (preparing, collecting):
         operation.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
         operation.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
@@ -138,19 +141,35 @@ def _handle_review_request(args) -> dict | str:
     return output
 
 
+def _interactive_ref(reader: GitMaterials, value: str) -> str:
+    if re.fullmatch(r"[a-fA-F0-9]{4,64}", value):
+        return value
+    if not value.strip():
+        raise ValueError("Expected a local commit reference")
+    raw = reader.read("-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options",
+                      value + "^{commit}", reject_stderr=True)
+    if not re.fullmatch(rb"[a-f0-9]{40}([a-f0-9]{24})?\n", raw):
+        raise ValueError("Expected one full local commit ID")
+    return raw.decode("ascii").strip()
+
+
 def _review_plan(args) -> dict | str:
     from ergora.development.review import partitions
     from ergora.development.review.compaction_index import build_compaction_index
 
     limits = {key: getattr(args, key) for key in partitions.DEFAULT_LIMITS}
+    repo = args.repository if args.operation == "plan" else args.repo
+    reader = GitMaterials(repo.expanduser().absolute())
+    base, head = _interactive_ref(reader, args.base), _interactive_ref(reader, args.head)
     if args.operation == "plan":
-        selection = partitions.ReviewRange(args.repository_id, args.base, args.head, args.comparison)
+        selection = partitions.ReviewRange(args.repository_id, base, head, args.comparison)
         return partitions.plan(args.repository, selection, destination=args.directory,
                                emit_slices=args.emit_slices, **limits)
-    index = build_compaction_index(args.repo, args.base, args.head, out_dir=args.out, limits=limits)
+    index = build_compaction_index(repo, base, head, out_dir=args.out, limits=limits)
     if args.json:
         return index
-    return (f"{index['slice_count']} slices, {index['stats']['python_files']} Python files, "
+    return (f"{index['base']}..{index['head']}\n"
+            f"{index['slice_count']} slices, {index['stats']['python_files']} Python files, "
             f"{len(index['dead_candidates'])} dead candidates, {len(index['clone_clusters'])} clone clusters, "
             f"{len(index['shallow_wrappers'])} shallow wrappers\n")
 
@@ -173,7 +192,7 @@ def handle_review(args) -> dict | str:
     if args.operation in ("prepare-input", "prepare-graph-task", "prepare-finding", "verify-input", "report"):
         return _handle_review_request(args)
     if args.operation in ("collect", "prepare"):
-        material = dict(requirements=args.requirements, destination=args.directory, context_paths=args.context,
+        material = packets.Material(requirements=args.requirements, destination=args.directory, context_paths=args.context,
                         evidence=args.evidence, max_source_bytes=args.max_source_bytes)
         if args.operation == "collect":
             output = sources.collect(definition_bundles.read_json(args.binding), args.number, args.repository, **material)

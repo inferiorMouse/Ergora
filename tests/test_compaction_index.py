@@ -160,7 +160,7 @@ def test_same_slice_calls_nested_clone_ranking_and_test_wrapper(tmp_path):
 def test_cli_publishes_exact_plan_slices_and_index_once(history, tmp_path, capsys):
     repo, base, head = history
     out = tmp_path / "reports" / "review"
-    args = ["run", "review", "compaction-index", "--repo", str(repo), "--base", base[:12], "--head", head[:12],
+    args = ["run", "review", "compaction-index", "--repo", str(repo), "--base", base[:12], "--head", "HEAD",
             "--out", str(out), "--max-files", "1", "--json"]
     assert cli.main(args) == 0
     result = json.loads(capsys.readouterr().out)
@@ -245,3 +245,176 @@ def test_clone_scopes_include_unchanged_test_peers_once(tmp_path):
         "test_only": {"tests/old.py", "tests/new.py"}, "mixed": {"pkg/test_existing.py", "pkg/new.py"},
     }
     assert [item["path"] for item in result["dead_candidates"]] == ["pkg/new.py"]
+
+
+def test_runtime_reachability_provenance_and_overrides(tmp_path):
+    repo = tmp_path / "repo"
+    baseline = """def stable(): pass
+def stranded(): return 1
+def changed(): return 2
+"""
+    base = init_git_repo(repo, {
+        "api.py": baseline,
+        "client.py": "from api import stranded\nstranded()\n",
+        "base.py": "class Base:\n    def execute(self): pass\nclass Middle(Base): pass\n",
+        "tests/test_hooks.py": "api.install()\napi.ordinary()\n",
+        "hooks.py": """getattr(api, 'install', None)
+for key in ('activate', 'register'):
+    getattr(api, key)()
+fields: tuple[str, ...] = ('toggle',)
+for name in fields:
+    getattr(api, name)
+[getattr(api, attr) for attr in ('dispatch_hook',)]
+lookup = {'start': 'launch'}
+getattr(api, lookup.get(key))
+if api.boot() and TYPE_CHECKING:
+    api.typed()
+hasattr(api, 'feature')
+setattr(api, 'tune', new)
+delattr(api, 'drop')
+monkeypatch.setattr(api, 'inspector', new)
+if typing.TYPE_CHECKING:
+    from api import typed
+    getattr(api, 'typed')
+else:
+    api.production()
+if TYPE_CHECKING and enabled:
+    api.stable()
+""",
+    })
+    head = commit_files(repo, "change hooks", {
+        "api.py": baseline.replace("return 2", "return 3") + """def inspector(obj): return getattr(obj, 'field')
+def install(): pass
+def ordinary(): pass
+def activate(): pass
+def boot(): pass
+def toggle(): pass
+def dispatch_hook(): pass
+def launch(): pass
+def register(): pass
+def feature(): pass
+def drop(): pass
+def tune(): pass
+def typed(): pass
+def production(): pass
+class Child(Middle):
+    def execute(self): pass
+    def finalize(self): super().finalize()
+    def forward(self): pass
+    def visit_Call(self): pass
+    def unused(self): pass
+""",
+        "client.py": "pass\n",
+    })
+    result = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    dead = {s["qualname"]: s["diff_provenance"] for s in result["dead_candidates"]}
+    assert dead == {"stable": "preexisting_base", "stranded": "orphaned_by_diff", "changed": "modified_in_diff",
+                    "inspector": "added_in_diff", "typed": "added_in_diff", "Child": "added_in_diff",
+                    "Child.unused": "added_in_diff"}
+    symbols = {s["qualname"]: s for s in result["symbols"]}
+    assert symbols["production"]["classification"] == symbols["boot"]["classification"] == "live_external"
+    assert symbols["ordinary"]["classification"] == "test_only_callers"
+    assert symbols["install"]["classification"] == "dynamic_test_only"
+    assert {s["name"] for s in result["dynamic_entrypoint_warnings"] if "getattr" in s["dynamic_reasons"]} == {
+        "install", "activate", "register", "feature", "tune", "drop", "toggle", "dispatch_hook", "launch"}
+    assert {s["name"] for s in result["symbols"] if s["override_candidate"]} == {
+        "execute", "finalize", "forward", "visit_Call"}
+
+
+def test_hygiene_uses_exact_test_hunks_beyond_packet_edit_and_path_limits(tmp_path):
+    repo = tmp_path / "repo"
+    old = "class Buffer: pass\ndef test_untouched():\n    assert not hasattr(api, 'old')\n"
+    base = init_git_repo(repo, {"tests/test_a.py": old})
+    new = """def test_large():
+    def local():
+        return 42
+    patch('pkg._value')
+    assert not hasattr(api, 'obsolete')
+    with pytest.raises((TypeError, ValueError)):
+        prepare()
+        local()
+        fail()
+"""
+    head = commit_files(repo, "test additions", {
+        "tests/test_a.py": old + new + "    assert True\n" * 601,
+        "tests/test_b.py": "class TestData: pass\nclass Buffer:\n    pass\n",
+        **{f"tests/test_{n}.py": "class TestData: pass\n" for n in range(20)},
+    })
+    result = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    hints = result["test_hygiene"]
+    assert hints["analyzed_paths"] == 22 and hints["omitted_paths"] == 0
+    for key in ("mega_test_defs", "nested_helpers", "literal_private_patches", "not_hasattr",
+                "bare_raises", "multi_statement_raises"):
+        assert hints[key] == 1
+        assert hints["pointers"][key][0].startswith("tests/test_a.py:")
+    assert hints["nested_helper_loc"] == 2
+    fake, = result["duplicate_test_fakes"]
+    assert (fake["name"], fake["count"], fake["total_loc"]) == ("Buffer", 2, 3)
+    assert [(item["path"], item["line"]) for item in fake["occurrences"]] == [
+        ("tests/test_a.py", 1), ("tests/test_b.py", 2)]
+    assert len({item["slice_id"] for item in fake["occurrences"]}) == 2
+
+
+@pytest.mark.parametrize(("peer", "scope"), [("pkg", "prod"), ("tests", "mixed"), ("both", "test_only")])
+def test_near_clones_merge_overlapping_windows_and_exclude_unchanged_files(tmp_path, peer, scope):
+    repo = tmp_path / "repo"
+    body = "def combine(x):\n" + "    x = (x + 10) * x\n" * 18 + "    return x\n"
+    base = init_git_repo(repo, {"pkg/old.py": body})
+    first = "tests" if peer == "both" else "pkg"
+    second = "tests" if peer == "both" else peer
+    head = commit_files(repo, "add similar blocks", {
+        first + "/a.py": body, second + "/b.py": body.replace("combine", "scale").replace("x", "y").replace("10", "7"),
+    })
+    result = build_compaction_index(repo, base, head)
+    longest = result["near_clone_clusters"][0]
+    assert longest["scope"] == scope and longest["token_count"] > 140
+    assert [(o["symbol"], o["start_line"], o["end_line"]) for o in longest["occurrences"]] == [
+        ("combine", 1, 20), ("scale", 1, 20)]
+
+
+def test_config_fields_distinguish_refs_from_non_default_settings(tmp_path):
+    repo = tmp_path / "repo"
+    old = "@dataclass(frozen=True)\nclass Params:\n    old: int = 4\n"
+    base = init_git_repo(repo, {
+        "src/params.py": old,
+        "recipes/first.py": "Params(quiet=None, active=True)\nOptions(offset=-2, mode=Mode.ON)\n",
+        "configs/x.py": "def make(silent=False): return Options(silent=silent)\n",
+        "src/main.py": "print(opts.quiet)\n",
+        "tests/test_new.py": "Params(quiet=4)\n",
+    })
+    head = commit_files(repo, "options", {"src/params.py": old + """    quiet: int | None = None
+    active: bool = False
+class Options:
+    silent = False
+    offset: int = -1
+    mode: Mode = Mode.OFF
+class Mapping(typing.TypedDict):
+    extra: int
+"""})
+    flags = {f["field_name"]: f for f in build_compaction_index(repo, base, head)["new_config_flags"]}
+    assert set(flags) == {"quiet", "active", "silent", "extra", "offset", "mode"}
+    assert {key for key, value in flags.items() if value["zero_config_activation"]} == {"quiet", "silent", "extra"}
+    assert flags["quiet"] == dict(path="src/params.py", line=4, class_name="Params", field_name="quiet",
+                                  default="None", src_refs=1, config_refs=1, test_refs=1, zero_config_activation=True)
+
+
+def test_generic_names_and_frequent_definitions_flag_cross_slice_and_wrapper_collisions(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"caller.py": "obj.forward(1)\nobj.shared(1)\n",
+                                **{f"other/{i}.py": "def shared(): pass\n" for i in range(50)}})
+    head = commit_files(repo, "wrappers", {"lib.py": "def forward(x): return send(x)\ndef shared(x): return send(x)\n"})
+    result = build_compaction_index(repo, base, head)
+    for key in ("cross_slice_callers", "shallow_wrappers"):
+        assert len(result[key]) == 2
+        assert all(item["generic_name_collision"] for item in result[key])
+
+
+def test_near_clone_scope_includes_peers_beyond_display_limit(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    body = "def combine(x):\n" + "    x += 1\n" * 27
+    head = commit_files(repo, "many peers", {**{f"pkg/p{i}.py": body for i in range(32)}, "tests/test_last.py": body})
+    result = build_compaction_index(repo, base, head)
+    cluster, = result["near_clone_clusters"]
+    assert result["near_clones_truncated"] and len(cluster["occurrences"]) == 32
+    assert cluster["scope"] == "mixed"

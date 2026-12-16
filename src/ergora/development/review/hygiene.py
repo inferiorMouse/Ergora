@@ -175,8 +175,8 @@ _Scope = ast.Module | ast.ClassDef | _Function
 _ScopeInfo = tuple[_Scope, tuple[str, ...], list[ast.AST]]
 _BROAD = {"ValueError", "TypeError", "RuntimeError", "OSError", "Exception", "BaseException"}
 _CATCH_ALL = {"", ".*", ".+", "^.*$", "^.+$"}
-_FIELDS = ("literal_private_patches", "imported_private_calls", "bare_raises", "mega_test_defs",
-           "nested_helpers", "nested_helper_loc", "missing_visible_assert", "new_defs", "param_rows")
+_FIELDS = ("literal_private_patches", "imported_private_calls", "bare_raises", "uncaptured_raises", "mega_test_defs",
+           "nested_helpers", "nested_helper_loc", "multi_statement_raises", "not_hasattr", "missing_visible_assert", "new_defs", "param_rows")
 
 
 @dataclass
@@ -335,13 +335,28 @@ def _bare(call: ast.Call, captured: set[ast.expr]) -> bool:
     return any(_dotted(cls).removeprefix("builtins.") in _BROAD for cls in classes)
 
 
-def _touches(lines: list[int], node: ast.expr | _Function) -> bool:
+def _touches(lines: list[int], node: ast.expr | ast.stmt) -> bool:
     return bisect.bisect_left(lines, node.lineno) < bisect.bisect_right(lines, node.end_lineno or node.lineno)
+
+
+def _hazards(node: ast.AST, bindings: Mapping[str, str], lines: list[int], signals: Signals) -> None:
+    if isinstance(node, ast.With) and len(node.body) >= 3 and _touches(lines, node):
+        for item in node.items:
+            if isinstance(item.context_expr, ast.Call):
+                name = _dotted(item.context_expr.func)
+                if (_resolve(name, bindings) or name) == "pytest.raises":
+                    signals.hit("multi_statement_raises", node.lineno)
+                    break
+    if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+            and isinstance(node.operand, ast.Call) and _dotted(node.operand.func) in {"hasattr", "builtins.hasattr"}
+            and _touches(lines, node)):
+        signals.hit("not_hasattr", node.lineno)
 
 
 def _sites(nodes: list[ast.AST], bindings: Mapping[str, str], lines: list[int], signals: Signals) -> None:
     aliases, captured = _captures(nodes)
     for node in nodes:
+        _hazards(node, bindings, lines, signals)
         if not isinstance(node, ast.Call) or not _touches(lines, node):
             continue
         name = _dotted(node.func)
@@ -350,8 +365,12 @@ def _sites(nodes: list[ast.AST], bindings: Mapping[str, str], lines: list[int], 
             signals.hit("literal_private_patches", node.lineno)
         if _production(resolved):
             signals.hit("imported_private_calls", node.lineno)
-        if (resolved or name) == "pytest.raises" and _bare(node, captured):
-            signals.hit("bare_raises", node.lineno)
+        if (resolved or name) == "pytest.raises":
+            if _bare(node, captured):
+                signals.hit("bare_raises", node.lineno)
+            if (node not in captured and len(node.args) <= 1 and _argument(node, 0, "expected_exception")
+                    and not any(kw.arg in {"match", "check"} for kw in node.keywords)):
+                signals.hit("uncaptured_raises", node.lineno)
 
 
 def _span(node: _Function) -> int:
@@ -369,10 +388,7 @@ def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], sig
     visible = False
     span = _span(fn)
     for node in nodes:
-        if isinstance(node, _Function):
-            signals.hit("nested_helpers", node.lineno)
-            signals.counts["nested_helper_loc"] += _span(node)
-        elif isinstance(node, ast.Assert):
+        if isinstance(node, ast.Assert):
             visible = True
         elif isinstance(node, ast.Call):
             name = _dotted(node.func)
@@ -404,11 +420,14 @@ def _scan_sites(scopes: list[_ScopeInfo], lines: list[int], signals: Signals) ->
         bindings = parent.new_child(_bindings(nodes))
         _sites(nodes, bindings, lines, signals)
         for node in nodes:
+            if isinstance(owner, _Function) and isinstance(node, _Function) and _touches(lines, node):
+                signals.hit("nested_helpers", node.lineno)
+                signals.counts["nested_helper_loc"] += _span(node)
             if isinstance(node, _Function | ast.ClassDef):
                 enclosing[node] = parent if isinstance(owner, ast.ClassDef) else bindings
 
 
-def _signals(tree: ast.Module, old: set[tuple[str, ...]], changed: set[int], removed: set[int]) -> Signals:
+def test_signals(tree: ast.Module, old: set[tuple[str, ...]], changed: set[int], removed: set[int]) -> Signals:
     signals = Signals()
     scopes = list(_scopes(tree))
     helpers = _single_use(scopes, old)
@@ -451,7 +470,7 @@ def analyze_file(before: str | None, after: str, *, is_test: bool) -> tuple[Anal
         if base is None:
             return None, error
         old = {key for fn, key, _ in _scopes(base) if isinstance(fn, _Function)}
-    return (tree, changed, _signals(tree, old, changed, removed)), None
+    return (tree, changed, test_signals(tree, old, changed, removed)), None
 
 
 def _size(data: dict) -> int:
@@ -523,9 +542,7 @@ class Summary:
         analysis, error = analyze_file(before, blobs[change.after], is_test=True)
         self.record(change.path, analysis[2] if analysis else Signals(), error)
 
-    def report(self, max_output_bytes: int = MAX_OUTPUT_BYTES) -> dict[str, Any]:
-        if type(max_output_bytes) is not int or max_output_bytes < 256:
-            raise ValueError("max_output_bytes must be an integer >= 256")
+    def totals(self) -> dict[str, Any]:
         status = "ok"
         if self.limitations:
             status = "partial" if self.analyzed else "unavailable"
@@ -534,7 +551,12 @@ class Summary:
                     truncated=bool(self.omitted), pointers=self.pointers)
         if status != "unavailable":
             data.update({key: self.counts[key] for key in _FIELDS})
-        return compact(data, min(MAX_OUTPUT_BYTES, max_output_bytes))
+        return data
+
+    def report(self, max_output_bytes: int = MAX_OUTPUT_BYTES) -> dict[str, Any]:
+        if type(max_output_bytes) is not int or max_output_bytes < 256:
+            raise ValueError("max_output_bytes must be an integer >= 256")
+        return compact(self.totals(), min(MAX_OUTPUT_BYTES, max_output_bytes))
 
 
 def select_paths(changes: list[Change], summary: Summary) -> list[Change]:

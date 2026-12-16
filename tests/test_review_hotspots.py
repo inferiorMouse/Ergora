@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import hotspots, hygiene, packets
+from ergora.development.review import compaction_signals, hotspots, hygiene, packets
 
 
 def _make_blob(text: str) -> tuple[str, dict[str, Any]]:
@@ -849,7 +849,7 @@ def test_trystar_with_asyncwith_and_asyncfor_branch_and_nesting_metrics():
     assert hit["delta_loc"] == 10
 
 
-@pytest.mark.parametrize("module", [hotspots, hygiene])
+@pytest.mark.parametrize("module", [hotspots, hygiene, compaction_signals])
 def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(module):
     source_path = Path(inspect.getsourcefile(module) or "")
     assert source_path.is_file()
@@ -1041,6 +1041,7 @@ def test_raises_tuple_catch_all_and_read_captures_are_scoped():
     source += "def test_other(unused):\n    assert unused\n"
     hints = hygiene.analyze_packet(_make_packet([("test_a.py", "A", None, source)]))
     assert hints["bare_raises"] == 6 + 2 + 5
+    assert hints["uncaptured_raises"] == 6 + 2 + 1
     assert len(hints["pointers"]["bare_raises"]) == 3
 
 
@@ -1128,3 +1129,29 @@ def test_automatic_hints_reach_reviewers_and_round_only_without_changing_materia
     assert not slice_metrics.budget_exceeded({"admission": {"slice_policy": policy},
                                               "node_states": {"author": {"workspace_receipt": receipt}}})
     assert hashlib.sha256((directory / "packet.json").read_bytes()).hexdigest() == result["packet_sha256"]
+
+
+def test_test_hygiene_scopes_hazards_to_changed_blocks():
+    old = """from pytest import raises
+def test_old():
+    assert not hasattr(obj, 'removed')
+    with raises(Exception):
+        one()
+        two()
+        three()
+"""
+    new = old + """def test_current():
+    assert not hasattr(obj, 'other')
+    with raises(ValueError, match='bad'):
+        prepare()
+        setup()
+        run()
+    with raises(TypeError):
+        setup()
+        run()
+"""
+    report = hotspots.analyze_review_packet(_make_packet([("test_api.py", "M", old, new)]))
+    hints = report["test_hygiene"]
+    assert hints["multi_statement_raises"] == hints["not_hasattr"] == hints["bare_raises"] == 1
+    assert hints["pointers"]["multi_statement_raises"] == ["test_api.py:10"]
+    assert hints["pointers"]["not_hasattr"] == ["test_api.py:9"]

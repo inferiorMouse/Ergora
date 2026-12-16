@@ -7,6 +7,7 @@ import re
 import stat
 import tempfile
 from pathlib import Path, PurePosixPath
+from typing import NotRequired, TypedDict, Unpack
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
@@ -57,6 +58,13 @@ def _changes(reader: GitMaterials, before: str, after: str) -> list[dict]:
 def _check(packet: dict) -> None:
     contracts.validate(packet, _SCHEMA, "Local review packet")
     repository, source = packet["repository"], packet["source"]
+    _check_commits(repository, source)
+    _check_scope(packet, source)
+    _check_inventory(packet["changes"], source)
+    _check_contents(packet, source)
+
+
+def _check_commits(repository: dict, source: dict) -> None:
     oid_length = {"sha1": 40, "sha256": 64}[repository["object_format"]]
     by_commit = {}
     for label in ("base", "head", "diff_base"):
@@ -69,6 +77,9 @@ def _check(packet: dict) -> None:
             raise ValueError("Review source tables for the same commit differ")
     if repository["comparison"] == "base" and repository["base"] != repository["diff_base"]:
         raise ValueError("Direct review comparison differs from base")
+
+
+def _check_scope(packet: dict, source: dict) -> None:
     changes, contexts = packet["changes"], packet["context_paths"]
     paths = [item["path"] for item in changes]
     if paths != sorted(set(paths)) or contexts != sorted(set(contexts)):
@@ -79,6 +90,13 @@ def _check(packet: dict) -> None:
         raise ValueError("Review scope differs from changes, context and ancestor instructions")
     for path in scope:
         relative_path(path, "Review source")
+    _check_references(source, set(scope))
+    for path in contexts:
+        if not any(path in source[label]["files"] for label in ("base", "diff_base", "head")):
+            raise ValueError("Review context must name an existing exact file, not a directory: " + path)
+
+
+def _check_references(source: dict, scope: set[str]) -> None:
     referenced = set()
     for label in ("base", "diff_base", "head"):
         for path, file in source[label]["files"].items():
@@ -89,13 +107,14 @@ def _check(packet: dict) -> None:
             referenced.add(file["git_object"])
     if referenced != source["blobs"].keys():
         raise ValueError("Review blob inventory differs from source references")
-    for path in contexts:
-        if not any(path in source[label]["files"] for label in ("base", "diff_base", "head")):
-            raise ValueError("Review context must name an existing exact file, not a directory: " + path)
+
+
+def _check_inventory(changes: list[dict], source: dict) -> None:
+    paths = {item["path"] for item in changes}
     before_files, after_files = source["diff_base"]["files"], source["head"]["files"]
     differences = {path for path in before_files.keys() | after_files.keys()
                    if before_files.get(path) != after_files.get(path)}
-    if differences != set(paths):
+    if differences != paths:
         raise ValueError("Review change inventory differs from its selected before/after sources")
     for change in changes:
         for side, label in (("before", "diff_base"), ("after", "head")):
@@ -105,10 +124,13 @@ def _check(packet: dict) -> None:
         status = "A" if before is None else "D" if after is None else "M"
         if change["status"] != status or before == after:
             raise ValueError("Review change has inconsistent status or identical sources: " + change["path"])
+
+
+def _check_contents(packet: dict, source: dict) -> None:
     total = 0
     for oid, blob in source["blobs"].items():
         content = blob["text"].encode("utf-8")
-        actual = hashlib.new(repository["object_format"], b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
+        actual = hashlib.new(packet["repository"]["object_format"], b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
         if actual != oid or text_blob(content) != blob:
             raise ValueError("Review blob content differs from its Git object or SHA256: " + oid)
         total += len(content) + len(f"{oid} blob {len(content)}") + 2
@@ -157,10 +179,26 @@ def resolve_commits(reader: GitMaterials, base: str, head: str) -> tuple[str, st
     return expand(base), expand(head)
 
 
-def prepare(repository: Path, *, repository_id: str, base: str, head: str, requirements: Path,
-            destination: Path, context_paths: list[str] | None = None, evidence: list[Path] | None = None,
-            comparison: str = "merge-base", max_source_bytes: int = DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
+class Material(TypedDict):
+    requirements: Path
+    destination: Path
+    context_paths: NotRequired[list[str] | None]
+    evidence: NotRequired[list[Path] | None]
+    max_source_bytes: NotRequired[int]
+
+
+def check_material(material: Material) -> None:
+    if not Material.__required_keys__ <= material.keys() <= Material.__annotations__.keys():
+        raise TypeError("Invalid review material arguments")
+
+
+def prepare(repository: Path, *, repository_id: str, base: str, head: str, comparison: str = "merge-base",
+            **material: Unpack[Material]) -> dict:
     """Freeze local objects into a new directory without running target code."""
+    check_material(material)
+    requirements, destination = material["requirements"], material["destination"]
+    context_paths, evidence = material.get("context_paths"), material.get("evidence")
+    max_source_bytes = material.get("max_source_bytes", DEFAULT_REVIEW_MAX_SOURCE_BYTES)
     if not 1 <= max_source_bytes <= MAX_PACKET_BYTES:
         raise ValueError("Review max_source_bytes must be between 1 and 10000000")
     try:

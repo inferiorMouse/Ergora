@@ -18,6 +18,10 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 ## Offline review plans
 
+The [compaction index](../review/materials.md#plan-a-large-review) now separates runtime references, overrides and dynamic test hooks. It compares definitions and production callers against changed base blobs. A read-only comparison over 353 changed Python files split a six-file cycle and left one oversized single file. The complete index took 42.20 seconds. Replaying the near-clone pass over 990,956 tokens took 2.01 seconds and reproduced all 224 groups.
+
+Initial checks exposed an oversized test parameter name, two stale complexity exemptions and missing optional dependencies. After shortening the parameter ID, reducing exemptions from 61 to 59 and supplying the dependencies locally, 302 source cases and 64 review association cases passed. Both Ruff checks, Pyright and the bilingual code map passed. Confidentiality checks used public rules only. Hosted CI and installation remain separate.
+
 The planner counts each change once and reports oversized files and dependency cycles. Applying the emitted patches to the base index reproduced the candidate trees for SHA-1 and SHA-256 repositories. A separate run split 510 changed files and 5,336,199 patch bytes into 37 slices under the default byte ceiling. These checks cover local material and advisory analysis. Every proposed intermediate revision still needs its own verification.
 
 On a synthetic file with 100 parameterized tests, the full hotspot analysis took a median of 6.16 ms across 25 local runs. The hints carry no acceptance authority.

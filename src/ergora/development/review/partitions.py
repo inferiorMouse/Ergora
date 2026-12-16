@@ -125,21 +125,45 @@ def _module(path: str) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str]]:
+def _runtime_prefix(test: ast.expr) -> list[ast.expr] | None:
+    terms = test.values if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
+    for index, term in enumerate(terms):
+        match term:
+            case ast.Name(id="TYPE_CHECKING") | ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING"):
+                return terms[:index]
+    return None
+
+
+def runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
+    """Share runtime reachability and function nesting across import and caller scans."""
+    stack = [(tree, False)]
+    while stack:
+        node, lazy = stack.pop()
+        yield node, lazy
+        if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test)) is not None:
+            children = iter([*prefix, *node.orelse])
+        else:
+            children = ast.iter_child_nodes(node)
+        nested = lazy or isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        stack.extend((child, nested) for child in children)
+
+
+def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str, str]]:
     package = _module(path) if path.endswith("/__init__.py") else _module(path).rpartition(".")[0]
-    for node in ast.walk(tree):
+    for node, lazy in runtime_nodes(tree):
+        scope = "lazy" if lazy else "top_level"
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield alias.name, ""
+                yield alias.name, "", scope
         elif isinstance(node, ast.ImportFrom):
             source = "." * node.level + (node.module or "")
             try:
                 module = resolve_name(source, package)
             except ImportError:
-                yield source, ""
+                yield source, "", scope
                 continue
             for alias in node.names:
-                yield module, alias.name
+                yield module, alias.name, scope
 
 
 def _declarations(tree: ast.Module, path: str) -> Iterator[dict]:
@@ -192,16 +216,19 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
         except (ValueError, SyntaxError, RecursionError, MemoryError):
             limitations.append(f"{path}: unsupported Python syntax or encoding")
             continue
-        for name, member in sorted(set(_imports(tree, path))):
+        imports: set[tuple[str, str]] = set()
+        for name, member, scope in sorted(set(_imports(tree, path))):
             targets = names.get(f"{name}.{member}") or names.get(name)
             if not targets or len(targets) != 1:
                 unresolved.append(dict(source=path, module=name, member=member,
                                        reason="ambiguous" if targets else "outside changed modules"))
             else:
                 target = next(iter(targets))
-                if target != path and target not in deps[path]:
-                    deps[path].add(target)
-                    edges.append(dict(source=path, target=target, kind="import"))
+                if target != path:
+                    imports.add((target, scope))
+        for target, scope in sorted(imports):
+            deps[path].add(target)
+            edges.append(dict(source=path, target=target, kind="import", scope=scope))
     return deps, edges, unresolved, modules, declarations
 
 
@@ -337,8 +364,20 @@ def _slices(changes: dict, patches: dict[str, bytes], deps: dict[str, set[str]],
     return slices
 
 
+def _cycle_edges(slices: list[dict], changes: dict, edges: list[dict]) -> None:
+    oversized = {cid: group for group in slices if group["oversize_indivisible"]
+                 and group["totals"]["files"] > 1 for cid in group["primary_change_ids"]}
+    for edge in sorted(edges, key=lambda e: (e["source"], e["target"], e.get("scope", ""))):
+        source, target = edge["source"], edge["target"]
+        group = oversized.get(changes[source]["change_id"])
+        if group and group is oversized.get(changes[target]["change_id"]) and edge["kind"] == "import":
+            cycle = group.setdefault("cycle_edges", [])
+            if len(cycle) < 100:
+                cycle.append({"from": source, "to": target, "kind": edge["scope"]})
+
+
 def plan(repository: Path, selection: ReviewRange, *, destination: Path,
-         emit_slices: bool = False, **options: int) -> dict:
+         emit_slices: bool = False, test_patches: dict[str, bytes] | None = None, **options: int) -> dict:
     """Publish plan metadata and optional exact patches together, without replacing prior output."""
     limits = DEFAULT_LIMITS | options
     if (limits.keys() != DEFAULT_LIMITS.keys() or any(type(v) is not int or v <= 0 for v in limits.values())
@@ -352,6 +391,9 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
     limitations = ["Static analysis covers changed Python head modules and selected ancestor configuration only.",
                    "Verify each proposed slice independently before stacking."]
     changes, patches = _inventory(reader, identity, limitations)
+    if test_patches is not None:
+        test_patches.update((p, patches[p]) for p, change in changes.items()
+                            if p.endswith(".py") and change["category"] == "test" and change["new_path"])
     records = [changes[p] for p in sorted(changes)]
     digest = canonical_sha256({**identity, "changes": records})
     deps, edges, unresolved, modules, declarations = _dependencies(reader, changes, limitations)
@@ -361,6 +403,7 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
         stage = Path(tmp) / "plan"
         stage.mkdir()
         slices = _slices(changes, patches, deps, limits, stage / "slices" if emit_slices else None)
+        _cycle_edges(slices, changes, edges)
         limitations.extend(f"{group['id']}: patch exceeds inline evidence limits or is not NUL-free UTF-8"
                            for group in slices if not group["evidence_attachable"])
         categories = {key: dict(_totals(c for c in records if c["category"] == key)) for key in _CATEGORIES}
