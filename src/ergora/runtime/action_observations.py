@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 
 class FixedCheckJobIdentityError(ValueError):
@@ -37,9 +38,13 @@ def register_observer(action_type: type, reader: Callable) -> None:
     _OBSERVERS[action_type] = reader
 
 
-def observe(action: FixedCheckStatus,
-            project: dict, home: Path, *, deadline: float | None = None,
-            stop_requested=None, supervised_cleanup=None) -> dict:
+class ObservationControls(TypedDict, total=False):
+    deadline: float | None
+    stop_requested: Callable[[], bool] | None
+    supervised_cleanup: Callable[[dict], None] | None
+
+
+def observe(action: FixedCheckStatus, project: dict, home: Path, **controls: Unpack[ObservationControls]) -> dict:
     """Read the original owner receipt under an already selected project registration.
 
     Unknown or unregistered action types fail closed before native invocation.
@@ -47,8 +52,12 @@ def observe(action: FixedCheckStatus,
     reader retains its existing admission, clock and cleanup, and no operation
     renews execution authority.
     """
+    if not controls.keys() <= ObservationControls.__optional_keys__:
+        raise TypeError("Unknown original action observation control")
     reader = _OBSERVERS.get(type(action))
     if reader is None:
         raise ValueError('Unsupported original action observation')
-    return reader(action, project, home, deadline=deadline, stop_requested=stop_requested,
-                  supervised_cleanup=supervised_cleanup)
+    controls.setdefault("deadline", None)
+    controls.setdefault("stop_requested", None)
+    controls.setdefault("supervised_cleanup", None)
+    return reader(action, project, home, **controls)

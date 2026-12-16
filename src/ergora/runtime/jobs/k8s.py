@@ -43,6 +43,31 @@ def _verifier_command(command) -> list[str]:
     return list(command)
 
 
+def _configure_blackbox(spec: JobSpec, image: str, pod: dict, container: dict) -> None:
+    if "@sha256:" not in image:
+        raise ValueError("A black-box Kubernetes Job requires a digest-pinned image")
+    if any(x is not None for x in (spec.isolation, spec.env_allowlist, spec.executable_sha256, spec.driver_sha256)):
+        raise ValueError("Kubernetes cannot enforce local executable, environment or isolation policies")
+    if spec.declared_outputs and spec.shared_export is None:
+        raise ValueError("Kubernetes declared outputs require a shared export volume bound to the Job UID")
+    if spec.shared_export is not None and spec.backoff_limit:
+        raise ValueError("Kubernetes shared output requires zero retries")
+    if spec.shared_export is not None:
+        export = spec.shared_export
+        if (not isinstance(export, dict) or export.keys() != {"claim", "host_root"}
+                or not isinstance(export["claim"], str) or not re.fullmatch(_DNS_LABEL, export["claim"])
+                or not isinstance(export["host_root"], str) or not Path(export["host_root"]).is_absolute()
+                or ".." in Path(export["host_root"]).parts):
+            raise ValueError("Shared export requires a PVC claim and its absolute host root")
+        mount = "/ergora/outputs"
+        pod["volumes"] = [{"name": "export", "persistentVolumeClaim": {"claimName": export["claim"]}}]
+        container["env"] = [
+            {"name": "JOB_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']"}}},
+            {"name": "ERGORA_OUTPUT_DIR", "value": mount},
+        ]
+        container["volumeMounts"] = [{"name": "export", "mountPath": mount, "subPathExpr": "$(JOB_UID)"}]
+
+
 def render_manifest(spec: JobSpec, namespace: str = "default") -> dict:
     _namespace(namespace)
     if not isinstance(spec.image, str) or len(spec.image) > 512 or not re.fullmatch(_IMAGE, spec.image, re.ASCII):
@@ -64,28 +89,7 @@ def render_manifest(spec: JobSpec, namespace: str = "default") -> dict:
         container["resources"] = {"limits": quantity.copy(), "requests": quantity}
     pod: dict = {"restartPolicy": "Never", "containers": [container]}
     if spec.blackbox:
-        if "@sha256:" not in spec.image:
-            raise ValueError("A black-box Kubernetes Job requires a digest-pinned image")
-        if any(x is not None for x in (spec.isolation, spec.env_allowlist, spec.executable_sha256, spec.driver_sha256)):
-            raise ValueError("Kubernetes cannot enforce local executable, environment or isolation policies")
-        if spec.declared_outputs and spec.shared_export is None:
-            raise ValueError("Kubernetes declared outputs require a shared export volume bound to the Job UID")
-        if spec.shared_export is not None and spec.backoff_limit:
-            raise ValueError("Kubernetes shared output requires zero retries")
-        if spec.shared_export is not None:
-            export = spec.shared_export
-            if (not isinstance(export, dict) or export.keys() != {"claim", "host_root"}
-                    or not isinstance(export["claim"], str) or not re.fullmatch(_DNS_LABEL, export["claim"])
-                    or not isinstance(export["host_root"], str) or not Path(export["host_root"]).is_absolute()
-                    or ".." in Path(export["host_root"]).parts):
-                raise ValueError("Shared export requires a PVC claim and its absolute host root")
-            mount = "/ergora/outputs"
-            pod["volumes"] = [{"name": "export", "persistentVolumeClaim": {"claimName": export["claim"]}}]
-            container["env"] = [
-                {"name": "JOB_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']"}}},
-                {"name": "ERGORA_OUTPUT_DIR", "value": mount},
-            ]
-            container["volumeMounts"] = [{"name": "export", "mountPath": mount, "subPathExpr": "$(JOB_UID)"}]
+        _configure_blackbox(spec, spec.image, pod, container)
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",

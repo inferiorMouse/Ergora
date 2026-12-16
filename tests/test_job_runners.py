@@ -667,7 +667,7 @@ def test_blackbox_isolation_probes_only_authorized_profiles(tmp_path, monkeypatc
         calls.clear()
         folder = tmp_path / str(mode)
         folder.mkdir()
-        args = replace(spec, isolation=mode, trusted_host_command=mode == "isolated_env"), folder, tmp_path, (), time.monotonic() + 10
+        args = replace(spec, isolation=mode, trusted_host_command=mode == "isolated_env"), folder, tmp_path, (), time.monotonic() + 10, None
         if mode == "isolated_env":
             local_worker.blackbox_command(*args)
             controls = json.loads((folder / "isolation.json").read_bytes())
@@ -703,7 +703,7 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     monkeypatch.setattr(isolation, "_profile_runs", fake_probe)
     folder = tmp_path / "fallback"
     folder.mkdir()
-    command, _, _ = local_worker.blackbox_command(spec, folder, tmp_path, (), time.monotonic() + 10)
+    command, _, _ = local_worker.blackbox_command(spec, folder, tmp_path, (), time.monotonic() + 10, None)
     controls = json.loads((folder / "isolation.json").read_bytes())
     assert controls["effective_isolation"] == "landlock" and controls["confinement_enforced"] is True
     assert len(probes) == 2 and probes[0][0] == "/usr/bin/bwrap" and probes[1][0] == sys.executable

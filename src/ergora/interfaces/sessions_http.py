@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 import ergora.agents.backends as agent_backends
 import ergora.agents.runs as agent_runs
@@ -67,9 +67,7 @@ class KernelPayload(Payload):
     reconcile_reason: str | None = None
 
 
-def build_sessions_router(state: State) -> APIRouter:
-    router = APIRouter()
-
+def _register_agent_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/agent-runs")
     def agent_run(project_id: str, body: AgentPayload):
         return agent_runs.run_agent(state, project_id, body.role, body.prompt, body.timeout, body.skills, body.recall, body.template,
@@ -103,6 +101,8 @@ def build_sessions_router(state: State) -> APIRouter:
     def stop_agent_session(project_id: str, session_id: str, body: AgentStopPayload):
         return session_dispatch.stop_session(state, project_id, session_id, body.run_id, intent_id=body.intent_id)
 
+
+def _register_composition_input_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/composition-inputs/check")
     def check_composition_input(project_id: str, body: CompositionInputPayload):
         arguments = body.arguments()
@@ -113,6 +113,8 @@ def build_sessions_router(state: State) -> APIRouter:
     def run_composition_input(project_id: str, body: CompositionRunPayload):
         return agent_runs.run_input(state, project_id, **body.arguments())
 
+
+def _register_kernel_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/kernel-runs")
     def kernel_create(project_id: str, body: KernelPayload):
         return kernel.create(state, project_id, body.action, body.timeout)
@@ -121,10 +123,25 @@ def build_sessions_router(state: State) -> APIRouter:
     def kernel_operate(project_id: str, run_id: str, body: KernelPayload):
         return kernel.operate(state, project_id, run_id, body.action, body.timeout, body.reconcile_reason)
 
-    @router.get("/api/projects/{project_id}/agent-runs/{run_id}/output")
-    def agent_output(project_id: str, run_id: str, native_history: bool = False,
-                     history_offset: int = 0, history_limit: int = 65536, history_revision: str | None = None):
-        return run_inspection.output(state, project_id, run_id, native_history=native_history,
-                                 offset=history_offset, limit=history_limit, revision=history_revision)
 
+class _HistoryQuery(BaseModel):
+    native_history: bool = False
+    history_offset: int = 0
+    history_limit: int = 65536
+    history_revision: str | None = None
+
+
+def _register_output_routes(router: APIRouter, state: State) -> None:
+    @router.get("/api/projects/{project_id}/agent-runs/{run_id}/output")
+    def agent_output(project_id: str, run_id: str, query: Annotated[_HistoryQuery, Query()]):
+        return run_inspection.output(state, project_id, run_id, native_history=query.native_history,
+                                     offset=query.history_offset, limit=query.history_limit, revision=query.history_revision)
+
+
+def build_sessions_router(state: State) -> APIRouter:
+    router = APIRouter()
+    _register_agent_routes(router, state)
+    _register_composition_input_routes(router, state)
+    _register_kernel_routes(router, state)
+    _register_output_routes(router, state)
     return router

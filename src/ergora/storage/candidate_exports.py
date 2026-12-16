@@ -6,7 +6,7 @@ import base64
 import hashlib
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 from ergora.storage.assets import canonical_sha256 as sha
 from ergora.storage.assets import check_input_path, decode_record, manifest_digest, read_raw, relative_input_path
@@ -218,12 +218,22 @@ def export_status(state: State, project_id: str, task_id: str) -> dict:
     return export_records(state.project(project_id), state.root, task_id)[0]
 
 
-def inspect_export(state: State, project_id: str, task_id: str, *, run_id: str, candidate_sha: str, base_branch: str) -> dict:
+class ExportSelection(TypedDict):
+    run_id: str
+    candidate_sha: str
+    base_branch: str
+
+
+def inspect_export(state: State, project_id: str, task_id: str, **selection: Unpack[ExportSelection]) -> dict:
     from ergora.storage.state import now
 
+    if selection.keys() != ExportSelection.__required_keys__:
+        raise TypeError("Export inspection requires run_id, candidate_sha and base_branch")
+    candidate_sha = selection["candidate_sha"]
+    base_branch = selection["base_branch"]
     project = state.project(project_id)
     exported, _ = export_records(project, state.root, task_id)
-    if (exported["run_id"], exported["candidate_sha"]) != (run_id, candidate_sha):
+    if (exported["run_id"], exported["candidate_sha"]) != (selection["run_id"], candidate_sha):
         raise ValueError("Candidate inspection must pin the original exported run and candidate")
     repo = GitMaterials(Path(project["repo"]))
     branch = exported["branch"]

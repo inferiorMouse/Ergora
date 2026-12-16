@@ -15,7 +15,7 @@ from fixtures.agents_support import create_agent_project
 from ergora.agents import run_inspection, run_records, session_records
 from ergora.autopilot import engine, handoff, profiles
 from ergora.evidence import agent_sources
-from ergora.interfaces import brand, cli, keybindings, tui, ui_cli
+from ergora.interfaces import _tui_progress, _tui_session, brand, cli, keybindings, tui, ui_cli
 from ergora.storage.state import State
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -170,7 +170,7 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
     monkeypatch.setattr(subprocess, "run", _raise_timeout)
     timeout_res = shell_session.handle_line("!sleep 60")
     assert timeout_res.status == "error" and "timed out" in timeout_res.output
-    assert len(tui._truncate_output("x" * 10_000, limit=100)) < 160
+    assert len(_tui_session._truncate_output("x" * 10_000, limit=100)) < 160
 
     assert session.handle_line("/exit").should_exit is True
 
@@ -334,7 +334,7 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
         "round": 1, "max_rounds": 1, "mode": "text-only", "max_concurrency": 1, "completed_leaves": 12,
         "total_leaves": 12, "elapsed_seconds": 1.0, "pending_checkpoint": decision,
     }
-    assert f"decision={decision_id}" in tui._format_autopilot_panel_text(snapshot)
+    assert f"decision={decision_id}" in _tui_progress._format_autopilot_panel_text(snapshot)
 
     def decide(_state, _run_id, _action, options, **_kwargs):
         assert options.expected_decision_id == decision_id

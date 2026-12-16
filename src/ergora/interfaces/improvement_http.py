@@ -145,9 +145,7 @@ class ReviewPayload(RevisionPayload):
     reason: str
 
 
-def build_improvement_router(state: State, *, allow_private_research: bool) -> APIRouter:
-    router = APIRouter()
-
+def _register_retrospective_inputs_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/handoff/evidence")
     def handoff_evidence(project_id: str, body: HandoffEvidencePayload):
         state.project(project_id)
@@ -173,6 +171,8 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
         state.project(project_id)
         return retrospectives.inspect_input(Path(body.directory), project_id=project_id)
 
+
+def _register_retrospective_results_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/retrospectives/skills/check")
     def check_skill_retrospective(project_id: str, body: RetrospectiveResultPayload):
         state.project(project_id)
@@ -203,6 +203,8 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
         state.project(project_id)
         return retrospectives.export_workflow(project_id=project_id, **body.arguments())
 
+
+def _register_document_correction_routes(router: APIRouter, state: State) -> None:
     @router.get("/api/projects/{project_id}/document-corrections/{proposal_id}")
     def inspect_document_correction(project_id: str, proposal_id: str):
         return document_corrections.inspect_proposal(state, project_id, proposal_id)
@@ -225,6 +227,8 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
         preview = document_corrections.get_preview(state, project_id, proposal_id)
         return document_corrections.withdraw(state, project_id, preview, reason=body.reason)
 
+
+def _register_memory_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/memories")
     def save_memory(project_id: str, body: MemoryPayload):
         return memory.save(state, project_id, body.text, body.source, body.id, body.revision,
@@ -254,6 +258,8 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
     def search_memory(project_id: str, query: str):
         return memory.search(state, project_id, query)
 
+
+def _register_skill_routes(router: APIRouter, state: State) -> None:
     @router.get("/api/projects/{project_id}/skills/heads")
     def skill_heads(project_id: str):
         return skill_assets.versions(state, project_id, heads_only=True)
@@ -274,6 +280,8 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
     def rollback_skill(project_id: str, body: RollbackPayload):
         return skill_assets.rollback(state, project_id, body.name, body.digest, body.revision, body.reason)
 
+
+def _register_evaluation_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/evaluations/suites")
     def register_suite(project_id: str, body: Annotated[dict, Body()]):
         return evaluation.register(state, project_id, body)
@@ -286,6 +294,8 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
     def compare_evaluations(project_id: str, baseline: str, candidate: str):
         return evaluation.compare(state, project_id, baseline, candidate)
 
+
+def _register_research_routes(router: APIRouter, state: State, *, allow_private_research: bool) -> None:
     @router.post("/api/projects/{project_id}/research-runs")
     def observe_sources(project_id: str, body: ResearchPayload):
         if body.allow_private and not allow_private_research:
@@ -304,4 +314,14 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
     def review_source(project_id: str, proposal_id: str, body: ReviewPayload):
         return research.review(state, project_id, proposal_id, body.status, body.revision, body.reason)
 
+
+def build_improvement_router(state: State, *, allow_private_research: bool) -> APIRouter:
+    router = APIRouter()
+    _register_retrospective_inputs_routes(router, state)
+    _register_retrospective_results_routes(router, state)
+    _register_document_correction_routes(router, state)
+    _register_memory_routes(router, state)
+    _register_skill_routes(router, state)
+    _register_evaluation_routes(router, state)
+    _register_research_routes(router, state, allow_private_research=allow_private_research)
     return router

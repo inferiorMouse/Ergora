@@ -17,9 +17,7 @@
   "improvement/retrospectives.py": 708,
   "interfaces/autopilot_cli.py": 1190,
   "interfaces/cli.py": 1618,
-  "interfaces/tui.py": 1512,
   "operations/backups.py": 760,
-  "runtime/cluster_allocators.py": 817,
   "runtime/gpu_pool.py": 1554,
   "runtime/landlock.py": 1546,
   "storage/assets.py": 997
