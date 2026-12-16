@@ -20,7 +20,7 @@ from ergora.identity import canonical_sha256
 
 
 def launch(scope: dict, audit: Path) -> dict:
-    return {"command": sys.executable, "args": ["-I", "-m", "ergora.agents.mcp", scope["path"], scope["sha256"], str(audit)]}
+    return {"command": sys.executable, "args": ["-I", "-B", "-m", "ergora.agents.mcp", scope["path"], scope["sha256"], str(audit)]}
 
 
 _LIST_TOOL_DESCRIPTION = (
@@ -127,8 +127,9 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     description = _read_tool_description(view.max_response_bytes)
     if has_context or view.packet_files:
         description += " Use symbol for granted Python files under context/ or packet/."
-    if has_repo:
-        description += " For repo/ files use symbol from outline instead of offset or line selectors."
+    if has_repo or has_context or view.packet_files:
+        description += (" Use symbol (from outline for repo/) with absolute lines or byte offset. Repeat symbol with next_line or "
+                        "next_offset while truncated=true. eof refers to the entire file.")
     server.add_tool(_client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
     server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
     if has_repo:
@@ -145,7 +146,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
                                     "a repo file or directory prefix (e.g. 'repo/src' or 'repo/src/app.py'); omit or pass '' "
                                     "for all repo/ files. Optional ASCII case folding. Resume the same search with "
                                     "next_cursor. Each hit returns uri, byte offset, 1-based line number, and a bounded "
-                                    "single-line preview.")
+                                    "single-line preview. Files with NUL in the first 64 KiB are listed in skipped_files.")
 
     if view.external:
         # The SDK inspects the wrapped signature to publish and validate each named wire argument.
@@ -422,7 +423,8 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
             raise ValueError("Task MCP requires a working mcp 2.3.0 installation; reinstall 'ergora[task-mcp]'") from error
         if stopped():
             raise ValueError('Parent stopped before task MCP preflight')
-        expected_tools = mcp_cleanup.launch_tools(configuration)
+        scope, digest, audit = mcp_cleanup.launch_scope(configuration)
+        expected_tools = mcp_cleanup.read_scope(scope, digest)["tools"]
         limit = min(30, remaining()) if remaining is not None else 30
         read_timeout = max(1.0, min(20.0, float(limit)))
         with stderr.open("w", encoding="utf-8") as errors:
@@ -448,8 +450,6 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
                     raise TimeoutError("Task MCP preflight deadline expired")
                 if stopped():
                     raise ValueError('Parent stopped during task MCP preflight')
-                audit = Path(configuration["args"][5])
-                digest = configuration["args"][4]
                 raw = mcp_audit.read_audit(audit)
                 receipt = mcp_audit.native_receipt(raw, audit, digest, expected_tools=names)
                 return {"initialized": True, "tools": names, "read_only_probe": "succeeded",

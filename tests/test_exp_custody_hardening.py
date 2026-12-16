@@ -1,0 +1,250 @@
+"""Exercise the signed CLI handoff and recovery using a sealed local incident."""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from ergora.autopilot import observer_input
+from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import rsi_custody as custody
+from ergora.interfaces import cli, exp_cli
+from ergora.operations import experience
+from ergora.storage import blobs
+from ergora.storage.state import State, now
+
+
+@pytest.fixture
+def incident(tmp_path, monkeypatch):
+    state = State(tmp_path / "state")
+    rid = "a" * 16
+    attempt = {"attempt": "one", "node": "build", "round": 1, "status": "failed", "verified": True}
+    event = {"run_id": rid, "seq": 1, "timestamp": now(), "event": "leaf_failed",
+             "details": {"agent_run_id": "one", "node": "build", "round": 1, "error": "SQLite error"}}
+    with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES (?,?)", ("demo", '{"id":"demo"}'))
+        db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
+                   (rid, "demo", "failed", json.dumps({"run_id": rid, "project": "demo"}), now()))
+        db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, 1, "leaf_failed", now(), json.dumps(event)))
+    monkeypatch.setattr(observer_input, "read_incident_projection", lambda *args, **kwargs: {
+        "attempts": [attempt], "captures": [], "settlements": [], "completeness": "verified",
+    })
+    packet = experience.inspect_incidents(state, project="demo", run_ids=[rid], milestone="stage", out_dir=tmp_path)
+    proposal = {"cluster_key": packet["incidents"][0]["cluster_key"], "layer": "L4", "causal_signature": "busy",
+                "target_identity": "reader", "intervention_class": "repair", "canonical_intervention": "retry once",
+                "applicability_scope": {"project": "demo"}, "incumbent_digest": sha256_bytes(b"old"),
+                "sibling_sweep": "Checked the two SQLite read paths"}
+    return state, packet, {"decision_kind": "RsiProposal", "proposal": proposal}
+
+
+def _cli(state, capsys, *args, code=0):
+    actual = cli.main(["--home", str(state.root), "exp", *map(str, args)])
+    output = capsys.readouterr()
+    assert actual == code, output
+    if code == 2:
+        assert not output.out
+        return output.err
+    assert not output.err
+    return json.loads(output.out)
+
+
+def _triage(state, capsys, policy, code=0):
+    root = state.root.parent
+    path = root / "policy.json"
+    path.write_bytes(canonical_json_bytes(policy))
+    return _cli(state, capsys, "triage", "--packet", root / "incident-packet.json", "--policy", path, "--json", code=code)
+
+
+def test_show_advisory_preserves_home_and_pairs_incident_paths(incident, tmp_path, capsys, monkeypatch):
+    state, packet, _ = incident
+    home = state.root.rename(tmp_path / "-operator's state")
+    monkeypatch.chdir(tmp_path)
+    rid = packet["runs"][0]["run_id"]
+    assert cli.main(["--home", f"./{home.name}", "exp", "show", rid]) == 0
+    human = capsys.readouterr()
+    hint = _cli(State(home), capsys, "show", rid, "--json")["rsi_advisory"]
+    commands = {}
+    for action in ("inspect", "triage", "dismiss"):
+        command = hint[f"{action}_command"]
+        assert command in human.err
+        argv = shlex.split(command)
+        assert argv[:5] == ["ergora", "--home", str(home), "exp", action]
+        commands[action] = argv
+    inspect = commands["inspect"]
+    directory = inspect[inspect.index("--out") + 1]
+    triage = commands["triage"]
+    assert triage[triage.index("--packet") + 1] == f"{directory}/incident-packet.json"
+    assert cli.main(inspect[1:]) == 0
+    assert (tmp_path / directory / "incident-packet.json").is_file()
+    other = exp_cli.render_advisory({**hint, "cluster_key": "0" * 64})
+    assert "--home" not in shlex.split(other["inspect_command"])
+    assert shlex.split(other["inspect_command"])[-1] != directory
+
+
+@pytest.mark.parametrize(("policy", "message"), [
+    ({"campaign_budget": {"wall_seconds": 100}}, "tokens"),
+    ({"campaign_budget": {"tokens": 200}}, "wall_seconds"),
+    ({"campaign_budget": {"tokens": True, "wall_seconds": 100}}, "tokens"),
+    ({"campaign_budget": {"tokens": 10**320, "wall_seconds": 100}}, "tokens"),
+    ({"campaign_budget": {"tokens": 1000, "wall_seconds": 10**320}}, "wall_seconds"),
+    ({"decision": {"decision_kind": "NoChange", "reason": "maybe"}}, "reason"),
+    ({"decision": None}, "decision"),
+    ({"unexpected": True}, "policy"),
+])
+def test_invalid_policy_does_not_reserve(incident, capsys, policy, message):
+    state, _, _ = incident
+    assert message in _triage(state, capsys, {"budget_ratio": 0.03, **policy}, code=2)
+    assert custody.list_optimizations(state)["decisions"] == []
+
+
+def test_invalid_proposals_and_conflicting_replays(incident, capsys):
+    state, _, decision = incident
+    budget = {"campaign_budget": {"tokens": 1000, "wall_seconds": 100}, "budget_ratio": 0.03}
+
+    def policy(**changes):
+        return {**budget, "decision": {**decision, "proposal": {**decision["proposal"], **changes}}}
+
+    for changes, message in [({"layer": "L5"}, "layer"), ({"cluster_key": "0"*64}, "admitted"),
+                             ({"causal_discriminator": {"kind": "unsupported"}}, "discriminator")]:
+        assert message in _triage(state, capsys, policy(**changes), code=2)
+        assert custody.list_optimizations(state)["decisions"] == []
+    with state.connect() as db:
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 0
+    staged = _triage(state, capsys, policy())
+    assert staged["status"] == "proposed" and staged["budget"]["tokens"] == 30
+    assert staged == _triage(state, capsys, policy(canonical_intervention="  retry  once "))
+    assert staged == _triage(state, capsys, budget)
+    other = {"decision_kind": "NoChange", "reason": "already_fixed"}
+    for conflict in (policy(layer="L3"), policy(canonical_intervention="stop"), {**budget, "decision": other}):
+        assert "Conflicting" in _triage(state, capsys, conflict, code=2)
+    assert staged == _triage(state, capsys, policy())
+    dismissed = _triage(state, capsys, {"decision": other})
+    assert dismissed == _triage(state, capsys, {"budget_ratio": 0.05, "decision": other})
+    assert "Conflicting" in _triage(state, capsys, {"decision": {**other, "reason": "not_reproduced"}}, code=2)
+
+
+@pytest.fixture
+def staged(incident, tmp_path):
+    state, packet, decision = incident
+    doc = custody.triage_packet(state, packet=packet, policy={"decision": decision})
+    before, after, verifier = (tmp_path / name for name in ("old", "new", "probe.py"))
+    before.write_bytes(b"old")
+    after.write_bytes(b"new")
+    verifier.write_text("import sys\nfrom pathlib import Path\nsys.exit(int(Path(sys.argv[1]).read_bytes() == b'old'))\n")
+    args = ["verify", "--id", doc["id"], "--expected-revision", str(doc["revision"]),
+            "--before", str(before), "--after", str(after), "--verifier", str(verifier)]
+    return state, doc, args
+
+
+@pytest.mark.parametrize("number", ["nan", "inf", "-inf"])
+def test_nonfinite_before_replay_or_budget_writes(staged, capsys, number):
+    state, doc, args = staged
+    marker = state.root.parent / "started"
+    Path(args[-1]).write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    for flag in ("--delta-cost", "--timeout"):
+        options = ["--delta-cost=0"] if flag == "--timeout" else []
+        assert "finite" in _cli(state, capsys, *args, *options, f"{flag}={number}", code=2)
+    error = _cli(state, capsys, "triage", "--packet", state.root.parent / "incident-packet.json",
+                 f"--budget-ratio={number}", code=2)
+    assert "budget" in error
+    assert not marker.exists() and custody.list_optimizations(state)["decisions"] == [doc]
+    with state.connect() as db:
+        assert db.execute("SELECT count(*) FROM artifact_blobs").fetchone()[0] == 1
+
+
+def test_ledger_must_fit_the_signed_handoff(staged, capsys, tmp_path):
+    state, doc, args = staged
+    ledger = tmp_path / "ledger.json"
+    for raw in ('{"data":' + '[' * 62 + '0' + ']' * 62 + '}', '{"data":"' + 'a' * 65500 + '"}'):
+        ledger.write_text(raw)
+        error = _cli(state, capsys, *args, "--delta-cost=0", "--ledger", ledger, code=2)
+        assert "receipt" in error
+        assert custody.list_optimizations(state)["decisions"] == [doc]
+
+
+@pytest.mark.parametrize(("delta", "complete", "verdict", "expected"), [
+    ("0", True, "eligible", "adopted"), ("1", True, "rejected", "rejected"), ("0", False, "inconclusive", "inconclusive"),
+])
+def test_canonical_receipt_recovery_signature_and_strict_adoption(staged, tmp_path, capsys, delta, complete, verdict, expected):
+    state, doc, args = staged
+    path = tmp_path / "receipt.json"
+    path.write_bytes(b"keep")
+    verify = [*args, "--delta-cost", delta, "--out", path]
+    if complete:
+        verify.append("--reported-cost-complete")
+    assert "exists" in _cli(state, capsys, *verify, code=2)
+    assert path.read_bytes() == b"keep" and custody.list_optimizations(state)["decisions"] == [doc]
+    path.unlink()
+    signed = _cli(state, capsys, *verify)
+    assert signed["verdict"] == verdict
+    current, = custody.list_optimizations(state)["decisions"]
+    assert path.read_bytes() == canonical_json_bytes(signed) == blobs.get_blob(state, current["verification_blob"])
+    assert canonical_sha256(signed) == current["verification_blob"]
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+    binding = ["--id", doc["id"], "--expected-revision", signed["revision"]]
+    recover = ["receipt", *binding, "--out", path]
+    assert _cli(state, capsys, *recover) == signed
+    adopt = ["adopt", *binding, "--verification", path, "--selected-digest", signed["selected_digest"], "--approve", "--json"]
+    path.write_bytes(canonical_json_bytes({**signed, "verdict": "changed"}))
+    assert "verification" in _cli(state, capsys, *adopt, code=2)
+    assert "different" in _cli(state, capsys, *recover, code=2)
+    path.unlink()
+    assert _cli(state, capsys, *recover) == signed
+    assert _cli(state, capsys, *adopt, "--strict", code=int(expected != "adopted"))["status"] == expected
+    assert not list((state.root / "tmp").iterdir())
+
+
+def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident, capsys, tmp_path):
+    state, doc, args = staged
+    signed = _cli(state, capsys, *args, "--delta-cost=1", "--reported-cost-complete", "--out", tmp_path / "signed")
+    rejected = _cli(state, capsys, "adopt", "--id", doc["id"], "--expected-revision", signed["revision"],
+                    "--verification", tmp_path / "signed", "--selected-digest", signed["selected_digest"], "--approve", "--json")
+    assert rejected["status"] == "rejected"
+    _, packet, decision = incident
+    assert custody.triage_packet(state, packet=packet, policy={"decision": decision})["status"] == "rejected"
+    other = experience.inspect_incidents(state, project="demo", run_ids=[packet["runs"][0]["run_id"]], milestone="next")
+    with pytest.raises(ValueError, match="discriminator"):
+        custody.triage_packet(state, packet=other, policy={"decision": decision})
+    with state.connect() as db:
+        assert not db.execute("SELECT 1 FROM artifact_blobs WHERE sha256=?", (canonical_sha256(other),)).fetchone()
+        assert db.execute("SELECT count(*) FROM optimizations").fetchone()[0] == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID generation and SIGKILL recovery")
+@pytest.mark.parametrize("resolution", ["retry", "abort"])
+def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
+    state, doc, args = staged
+    root = state.root / "tmp"
+    other = root / "rsi-unrelated"
+    other.mkdir(parents=True)
+    marker = state.root.parent / "ready"
+    Path(args[-1]).write_text(f"import time\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\ntime.sleep(30)\n")
+    command = [sys.executable, "-m", "ergora", "--home", str(state.root), "exp", *args, "--delta-cost=0"]
+    with subprocess.Popen(command) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not marker.exists():
+                assert child.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            active, = custody.list_optimizations(state)["decisions"]
+            assert active["status"] == "verifying" and active["verification_owner"]["pid"] == child.pid
+            reconcile = ["reconcile", "--id", doc["id"], "--expected-revision", active["revision"],
+                         "--resolution", resolution, "--json"]
+            assert "interrupted" in _cli(state, capsys, *reconcile, code=2)
+            scratch, = set(root.iterdir()) - {other}
+            assert (scratch / "before" / "candidate.py").read_bytes() == b"old"
+            (scratch / "external").symlink_to(other, target_is_directory=True)
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+    result = _cli(state, capsys, *reconcile)
+    assert result["status"] == ("reserved" if resolution == "retry" else "rejected")
+    assert result["revision"] == active["revision"] + 1
+    assert list(root.iterdir()) == [other]
+    assert "revision" in _cli(state, capsys, *reconcile, code=2)

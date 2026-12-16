@@ -56,7 +56,7 @@ def query_artifact(handle: dict[str, Any], *, grant_root: Path, block_table_dir:
                "max_output_bytes": limit, "max_rows": rows, "deadline": start + timeout}
     # Use this import tree even when the interpreter has another version installed.
     entry = "import sys;sys.path.insert(0,sys.argv[1]);from ergora.storage.artifact_query import _worker;_worker()"
-    argv = [sys.executable, "-I", "-c", entry, str(IMPORT_ROOT)]
+    argv = [sys.executable, "-I", "-B", "-c", entry, str(IMPORT_ROOT)]
     with tempfile.TemporaryDirectory() if adapter == "sqlite_ro" else nullcontext(None) as directory:
         # The transport must fit a full descriptor as well as an independently bounded query and its bindings.
         observation_bytes({"query": query, "params": options.get("params")}, limit=65_536)

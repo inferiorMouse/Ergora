@@ -257,6 +257,7 @@ def test_exact_worker_frame_limit_and_oversized_result(tmp_path, monkeypatch):
     communicate = query_worker.subprocess.Popen.communicate
 
     def capture(child, *args, **kwargs):
+        assert child.args[:4] == [sys.executable, "-I", "-B", "-c"]
         stdout, stderr = communicate(child, *args, **kwargs)
         frames.append(stdout)
         return stdout, stderr

@@ -1,6 +1,5 @@
 """Inspect experiment evidence and manage staged RSI decisions."""
 
-import json
 import shlex
 import sqlite3
 import sys
@@ -11,20 +10,23 @@ import yaml
 
 from ergora.improvement import incident_clusters, rsi_custody
 from ergora.operations import experience
+from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
-from ergora.storage.assets import canonical_json_bytes, read_regular_bytes
-from ergora.storage.state import State
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, read_regular_bytes
+from ergora.storage.state import State, resolve_home
 
 _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "adopt": rsi_custody.record_verification_and_adopt,
+    "receipt": rsi_custody.verification_receipt,
     "verify": rsi_custody.verify_candidate_in_subprocess, "reconcile": rsi_custody.reconcile_optimization,
     "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
 }
 
 
+_RECEIPTS = {"verify", "receipt"}
 _DECISIONS = {"adopt", "assess", "revert", "verify", "reconcile"}
 
 
@@ -35,7 +37,7 @@ def register_exp_parser(commands):
 
     def action(name, help_text):
         parser = actions.add_parser(name, help=help_text)
-        if name in _DECISIONS:
+        if name in _DECISIONS | _RECEIPTS:
             parser.add_argument("--id", dest="optimization_id", required=True)
             if name != "assess":
                 parser.add_argument("--expected-revision", required=True, type=int)
@@ -90,36 +92,54 @@ def register_exp_parser(commands):
     triage.add_argument("--budget-ratio", type=float)
     action("decisions", "List staged and historical optimization decisions")
     verify = action("verify", "Run a trusted verifier and emit a signed replay receipt")
+    verify.description = (
+        "Run verifier.py candidate.py <mode> on frozen copies. In replay mode the incumbent must exit 1 "
+        "with empty stderr and the candidate must exit 0. In control mode the candidate must exit 0. "
+        "The signed JSON on stdout includes the verdict. Save it with --out for exp adopt --verification. "
+        "Recover a lost handoff with exp receipt using the current revision from exp decisions."
+    )
+    receipt = action("receipt", "Recover the signed JSON receipt for a pending adoption")
+    for parser in (verify, receipt):
+        parser.add_argument("--out", type=Path, help="Atomically save the signed JSON receipt without replacing a different file")
     for name in ("before", "after", "verifier"):
         verify.add_argument("--" + name, required=True, type=Path)
     verify.add_argument("--timeout", default=30, type=float, help="Seconds per replay phase")
-    verify.add_argument("--reported-cost-complete", action="store_true")
-    verify.add_argument("--delta-cost", required=True, type=float)
+    verify.add_argument("--reported-cost-complete", action="store_true", help="Confirm complete accounting or the verdict is inconclusive")
+    verify.add_argument("--delta-cost", required=True, type=float,
+                        help="Finite candidate cost minus incumbent cost. Positive values require --path-b-authorized and --ledger for eligibility")
     verify.add_argument("--path-b-authorized", action="store_true")
     verify.add_argument("--ledger", type=Path, help="JSON incremental cost and avoided failure ledger")
     reconcile = action("reconcile", "Resolve an interrupted optimization")
     reconcile.add_argument("--resolution", choices=("abort", "retry"), required=True)
     adopt = action("adopt", "Check a signed replay receipt and optionally approve adoption")
+    adopt.description = (
+        "Pass the signed JSON from exp verify --out or exp receipt --out to --verification. "
+        "Use its selected_digest and the current optimization revision. Only eligible candidates can be approved."
+    )
     adopt.add_argument("--selected-digest", required=True)
     adopt.add_argument("--verification", dest="verification_receipt", type=Path, required=True)
     adopt.add_argument("--approve", dest="operator_approved", action="store_true")
+    adopt.add_argument("--strict", action="store_true", help="Exit 1 for rejected or inconclusive verdicts after recording the result")
     action("assess", "Measure downstream exposure and recurrence")
     action("revert", "Restore the prior selection").add_argument("--reason", required=True)
 
 
 def _document(path):
-    value = json.loads(read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True))
+    raw = read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True)
+    value = assets.parse_json(raw.decode("utf-8"), "experiment document", finite=True, bounded=True)
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object")
     return value
 
 
 def _options(args):
-    options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json"}}
+    options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json", "out", "strict"}}
     for key in ("packet", "policy", "verification_receipt", "ledger"):
         if options.get(key) is not None:
             options[key] = _document(options[key])
     if args.operation == "verify":
+        if args.out is not None and (args.out.exists() or args.out.is_symlink()):
+            raise ValueError("Receipt output already exists. Choose a new file")
         options["replay"] = rsi_custody.CandidateReplay(**{k: options.pop(k) for k in
             ("before", "after", "verifier", "reported_cost_complete", "delta_cost", "path_b_authorized", "ledger")})
     if args.operation == "adopt":
@@ -128,15 +148,19 @@ def _options(args):
     return options
 
 
-def render_advisory(hint):
+def render_advisory(hint, *, home=None):
     inspect, triage, dismiss = (hint["actions"][name] for name in ("inspect", "triage", "dismiss"))
     runs = [arg for run in inspect["run_ids"] for arg in ("--run", run)]
+    command = ["ergora"]
+    if home is not None:
+        command.extend(["--home", str(home)])
+    directory = "incident-" + canonical_sha256([hint["cluster_key"], inspect])[:16]
     return {**hint,
-            "inspect_command": shlex.join(["ergora", "exp", "inspect", "--project", inspect["project"], *runs,
-                                           "--milestone", inspect["milestone"], "--out", "incident"]),
-            "triage_command": shlex.join(["ergora", "exp", "triage", "--packet", "incident/incident-packet.json",
+            "inspect_command": shlex.join([*command, "exp", "inspect", "--project", inspect["project"], *runs,
+                                           "--milestone", inspect["milestone"], "--out", directory]),
+            "triage_command": shlex.join([*command, "exp", "triage", "--packet", f"{directory}/incident-packet.json",
                                           "--project", triage["project"]]),
-            "dismiss_command": shlex.join(["ergora", "exp", "dismiss", "--project", dismiss["project"],
+            "dismiss_command": shlex.join([*command, "exp", "dismiss", "--project", dismiss["project"],
                                            "--cluster", dismiss["cluster_key"]])}
 
 
@@ -155,9 +179,9 @@ def _decision(doc):
     return result
 
 
-def _render(result):
+def _render(result, home):
     if hint := result.get("rsi_advisory"):
-        result = {**result, "rsi_advisory": render_advisory(hint)}
+        result = {**result, "rsi_advisory": render_advisory(hint, home=home)}
     if "decisions" in result:
         result = {**result, "decisions": [_decision(doc) for doc in result["decisions"]]}
         if len(canonical_json_bytes(result)) >= MAX_OUTPUT_BYTES:
@@ -165,22 +189,38 @@ def _render(result):
     return _decision(result)
 
 
+def _write_receipt(path, result):
+    encoded = canonical_json_bytes(result)
+    with assets.fixed_directory(path.parent, "Receipt output", create=True) as fd:
+        try:
+            if fd is None:
+                assets.write_atomic_bytes(path, encoded, exclusive=True)
+            else:
+                assets.write_exclusive_bytes_at(fd, path.name, encoded)
+        except FileExistsError:
+            with assets.without_publication_recovery():
+                if read_regular_bytes(path, max_bytes=MAX_OUTPUT_BYTES, reject_symlink_ancestors=True) != encoded:
+                    raise ValueError("Receipt output already exists with different content") from None
+
+
 def handle_exp(args):
     state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage"}, existing_only=True)
     try:
-        result = _render(_ACTIONS[args.operation](state, **_options(args)))
+        result = _render(_ACTIONS[args.operation](state, **_options(args)), state.root if args.home is not None else None)
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"Invalid experiment document: {error}") from error
     except sqlite3.Error as error:
         raise ValueError(f"Cannot access experiment evidence: {error}") from error
-    output = "" if args.json else yaml.safe_dump(result, allow_unicode=True, sort_keys=False)
+    if args.operation in _RECEIPTS and args.out is not None:
+        _write_receipt(args.out, result)
+    output = "" if args.json or args.operation in _RECEIPTS else yaml.safe_dump(result, allow_unicode=True, sort_keys=False)
     if output and len(output.encode()) <= MAX_OUTPUT_BYTES:
         print(output, end="")
     else:
         print(canonical_json_bytes(result).decode())
     if args.operation == "show" and not args.json:
         maybe_emit_advisory(state, result)
-    return 0
+    return int(args.operation == "adopt" and args.strict and result["status"] in {"rejected", "inconclusive"})
 
 
 def maybe_emit_advisory(state, run, *, stream=None) -> dict | None:
@@ -192,7 +232,7 @@ def maybe_emit_advisory(state, run, *, stream=None) -> dict | None:
                 experience.advisory_hint(state, run["run_id"], project=run.get("project")))
         if hint:
             if "inspect_command" not in hint:
-                hint = render_advisory(hint)
+                hint = render_advisory(hint, home=state.root if state.root != resolve_home() else None)
             print(f"RSI Advisory Hint — {hint['summary']} (cluster {hint['cluster_key']})\n"
                   "Inspect this failure and investigate a fix?\n"
                   f"  {hint['inspect_command']}\n"

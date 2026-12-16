@@ -259,7 +259,7 @@ def effective_binding(binding, rule, argument):
         if binding["capability"] == "job.local":
             changes.update(driver_arg=grant.get("driver_arg", 0), driver_sha256=grant["driver_sha256"])
     elif binding["capability"] == "job.local":
-        cmd = [sys.executable, "-I", "-c", _LOCAL_DRIVER, str(grant.get("driver_arg", 0)), grant["driver_sha256"], *cmd]
+        cmd = [sys.executable, "-I", "-B", "-c", _LOCAL_DRIVER, str(grant.get("driver_arg", 0)), grant["driver_sha256"], *cmd]
     changes["command"] = [*cmd, canonical_json_bytes(argument).decode()]
     if argument["mode"] == "diagnostic":
         changes["timeout_seconds"] = grant["diagnostic"]["timeout_seconds"]

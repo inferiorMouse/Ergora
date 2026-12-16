@@ -216,7 +216,7 @@ def test_current_sdk_driver_runs_one_new_input_and_retains_mcp_and_notification_
     expected = {'summary': 'one current input', 'artifacts': {'response': 'observed'}}
     request = {'binding': binding(), 'prompt': 'Read the selected evidence', 'cwd': str(cwd),
                'schema': agent_definitions.result_schema(['response']), 'mode': 'task-mcp' if task_resources else 'text-only',
-               'task_mcp': {'command': sys.executable, 'args': ['-I', '-m', 'ergora.agents.mcp', 'scope', 'digest', 'audit']}
+               'task_mcp': {'command': sys.executable, 'args': ['-I', '-B', '-m', 'ergora.agents.mcp', 'scope', 'digest', 'audit']}
                            if task_resources else None}
     source = protocol / 'request.json'
     source.write_text(json.dumps(request))

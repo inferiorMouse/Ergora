@@ -75,7 +75,7 @@ def read_scope(path: Path, expected: str) -> dict:
 def launch_scope(configuration: dict | None) -> tuple[Path, str, Path]:
     """Validate the exact owner launcher before any client starts its stdio transport."""
     match configuration:
-        case {"command": command, "args": ["-I", "-m", "ergora.agents.mcp", str(path), str(digest), str(receipt)]} if (
+        case {"command": command, "args": ["-I", "-B", "-m", "ergora.agents.mcp", str(path), str(digest), str(receipt)]} if (
             command == sys.executable and len(configuration) == 2 and isinstance(configuration["args"], list)
         ):
             scope, audit = Path(path), Path(receipt)

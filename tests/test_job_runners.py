@@ -708,7 +708,7 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     assert controls["effective_isolation"] == "landlock" and controls["confinement_enforced"] is True
     assert len(probes) == 2 and probes[0][0] == "/usr/bin/bwrap" and probes[1][0] == sys.executable
     assert all(argv[3] == local_worker._PINNED_LINUX and argv[4] == digest for _, argv in probes)
-    assert command[2] == isolation.landlock.__file__
+    assert command[:4] == (sys.executable, "-I", "-B", isolation.landlock.__file__)
 
 
 @pytest.mark.parametrize("interrupted_file", ["output.json", "terminal.json"])

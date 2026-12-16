@@ -105,6 +105,7 @@ class _ReadContext:
     size: int
     window: bytes
     window_truncated: bool
+    range_end: int | None
     peek_byte: bytes
     limit: int
     enforce_limit: bool
@@ -134,6 +135,8 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
         "next_line": None,
         "eof": eof,
     }
+    if ctx.range_end is not None:
+        payload["truncated"] = end < ctx.range_end
     if ctx.prior_spans is not None and ctx.line_index is not None:
         spans = merge_byte_spans([*ctx.prior_spans, (ctx.offset, end)])
         unread = _unread_line_ranges(ctx.size, spans, ctx.line_index, ctx.read_block)

@@ -3,6 +3,7 @@
 import ast
 import io
 import re
+import warnings
 from array import array
 from contextlib import suppress
 from pathlib import Path
@@ -232,8 +233,9 @@ def _declarations(raw: bytes, python: bool) -> tuple[str, list[dict]]:
     text = raw.decode("utf-8-sig")
     tree = None
     if python:
-        with suppress(SyntaxError, ValueError, RecursionError):
-            tree = ast.parse(text)
+        with suppress(SyntaxError, ValueError, RecursionError), warnings.catch_warnings():
+            warnings.simplefilter("ignore", (SyntaxWarning, DeprecationWarning))
+            tree = ast.parse(text, filename="<task-mcp>")
     nodes = _python_declarations(tree) if tree is not None else _lexical_declarations(text)
     symbols = []
     for row in nodes:

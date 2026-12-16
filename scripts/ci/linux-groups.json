@@ -68,6 +68,7 @@
       "tests/test_experience_lake_and_lessons.py",
       "tests/test_rsi_incident_replay.py",
       "tests/test_rsi_custody_and_triage.py",
+      "tests/test_exp_custody_hardening.py",
       "tests/test_project_configuration.py",
       "tests/test_review_hotspots.py",
       "tests/test_review_packets.py",
