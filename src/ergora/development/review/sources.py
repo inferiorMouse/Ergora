@@ -5,6 +5,7 @@ import json
 import stat
 import tempfile
 from pathlib import Path
+from typing import TypedDict, Unpack
 
 import ergora.development.review.packets as review_packets
 import ergora.issues.backends as issue_backends
@@ -47,10 +48,17 @@ def _check(source: dict, packet: dict) -> None:
         raise ValueError("External review source differs from its exact source comparison")
 
 
+class _MaterialOptions(TypedDict, total=False):
+    context_paths: list[str] | None
+    evidence: list[Path] | None
+    max_source_bytes: int
+
+
 def collect(binding: dict, number: str, repository: Path, *, requirements: Path, destination: Path,
-            context_paths: list[str] | None = None, evidence: list[Path] | None = None,
-            max_source_bytes: int = review_packets.DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
+            **material: Unpack[_MaterialOptions]) -> dict:
     """Collect two native GET observations and local objects, never remote diffs or execution."""
+    if material.keys() - _MaterialOptions.__annotations__.keys():
+        raise TypeError("Unsupported review material options")
     backend = issue_backends.for_binding(binding)
     native_repository = backend.repository()
     observation = backend.read_review_request(native_repository, number)
@@ -62,8 +70,7 @@ def collect(binding: dict, number: str, repository: Path, *, requirements: Path,
         staged.mkdir()
         prepared = review_packets.prepare(repository, repository_id=_repository_id(observation),
             base=commits["base"], head=commits["head"], requirements=requirements,
-            destination=staged / "material", context_paths=context_paths, evidence=evidence,
-            max_source_bytes=max_source_bytes)
+            destination=staged / "material", **material)
         source = {"schema_version": 1, "kind": "external-source-review", "repository": native_repository,
                   "observation": observation, "packet_sha256": prepared["packet_sha256"], "coverage": dict(_COVERAGE)}
         contracts.validate(source, _SCHEMA, "External review source")

@@ -5,7 +5,9 @@ import json
 import re
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple, TypedDict, Unpack
 
 from ergora.configuration.document_yaml import load_document_yaml
 from ergora.storage.assets import digest_tree, is_link, relative_path
@@ -201,27 +203,56 @@ def export(state: State, project_id: str, digest: str, destination: Path) -> dic
     return {"digest": digest, "destination": str(destination.resolve())}
 
 
-def rollback(state: State, project_id: str, name: str, digest: str, expected_revision: int, reason: str) -> dict:
+class HeadDecision(NamedTuple):
+    expected_revision: int
+    reason: str
+
+
+def rollback(state: State, project_id: str, name: str, digest: str,
+             *decision: *tuple[int, str], **fields) -> dict:
+    """Restore a previously active version after an explicit operator decision."""
+    approval = HeadDecision(*decision, **fields)
     target = get(state, project_id, digest)
     if target["name"] != name:
         raise ValueError("Rollback target is a different skill")
     history = versions(state, project_id)["history"]
     if not any(event["to"] == digest for event in history):
         raise ValueError("Rollback target was never an active version")
-    return move_head(state, project_id, name, digest, expected_revision, "rollback", reason)
+    return move_head(state, project_id, name, digest, approval.expected_revision, "rollback", approval.reason)
 
 
-def move_head(state: State, project_id: str, name: str, digest: str, expected_revision: int,
-               action: str, reason: str, expected_digest: str | None = None, evidence: list | None = None) -> dict:
-    if not reason.strip():
+class _AdoptionEvidence(TypedDict, total=False):
+    expected_digest: str | None
+    evidence: list[str] | None
+
+
+@dataclass(frozen=True)
+class _HeadChange:
+    expected_revision: int
+    action: str
+    reason: str
+    expected_digest: str | None = None
+    evidence: list[str] | None = None
+
+    def event(self, head, digest: str) -> dict:
+        if (head is None or head["revision"] != self.expected_revision
+                or (self.expected_digest and head["digest"] != self.expected_digest)):
+            raise ValueError("Active skill changed; reload and evaluate the current baseline")
+        return {"action": self.action, "from": head["digest"], "to": digest,
+                "revision": self.expected_revision + 1, "evidence": self.evidence or [],
+                "reason": self.reason, "at": now()}
+
+
+def move_head(state: State, project_id: str, name: str, digest: str,
+              *decision: *tuple[int, str, str], **proof: Unpack[_AdoptionEvidence]) -> dict:
+    """Record the expected revision, action and reason with any evaluated baseline evidence."""
+    change = _HeadChange(*decision, **proof)
+    if not change.reason.strip():
         raise ValueError("A reason is required for adoption or rollback")
     with state.transaction() as db:
         head = db.execute("SELECT digest,revision FROM skill_heads WHERE project=? AND name=?", (project_id, name)).fetchone()
-        if head is None or head["revision"] != expected_revision or (expected_digest and head["digest"] != expected_digest):
-            raise ValueError("Active skill changed; reload and evaluate the current baseline")
-        event = {"action": action, "from": head["digest"], "to": digest, "revision": expected_revision + 1,
-                 "evidence": evidence or [], "reason": reason, "at": now()}
+        event = change.event(head, digest)
         db.execute("UPDATE skill_heads SET digest=?,revision=? WHERE project=? AND name=?",
-                   (digest, expected_revision + 1, project_id, name))
+                   (digest, event["revision"], project_id, name))
         db.execute("INSERT INTO skill_events VALUES (?, ?, ?)", (project_id, name, json.dumps(event)))
     return event
