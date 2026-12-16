@@ -7,10 +7,10 @@ import os
 import re
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 from ergora.autopilot._types import MAX_RUN_STATE_BYTES
-from ergora.autopilot.workspace import identity as ws_identity
+from ergora.definitions import graph_contracts
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import (
     check_document_tree,
@@ -34,28 +34,31 @@ def admission_coverage(run: dict) -> dict:
     return coverage or {}
 
 
-class TrialSlots(NamedTuple):
-    planner: str
-    writer: str
-    reviewer: str
+def blind_paths(run: dict) -> frozenset[str]:
+    """Honor both frozen preset locks and full or short projection keys."""
+    admission = run.get("admission") or {}
+    inputs = (run.get("config") or {}).get("inputs") or run.get("initial_context") or {}
+    declared = (inputs.get("extra") or {}).get("leaf_projections") or {}
+    paths = set()
+    for modes in (admission.get("preset_leaf_projections", {}), declared):
+        if not isinstance(modes, dict):
+            raise ValueError("leaf_projections must be a mapping")
+        for key, value in modes.items():
+            if not isinstance(key, str):
+                raise ValueError("Invalid leaf_projections key")
+            mode = value.get("mode") if isinstance(value, dict) else value
+            if mode == "blind_problem_brief":
+                paths.add(key if key.startswith("root/") else f"root/{key}")
+    return frozenset(paths)
 
 
-def trial_slots(run: dict) -> TrialSlots | None:
-    """Match a frozen planning chain. Blind proposals cannot read the incumbent."""
-    leaves = run.get("leaves", ())
-    if len(leaves) != 3:
-        return None
-    plan, writer, review = leaves
-    if (plan.get("role") in {"experiment-planner", "planner", "proposer"} and plan.get("readonly_safe")
-            and "workspace" in plan["permissions"]["read"] and not plan["depends_on"]
-            and ws_identity.is_workspace_leaf(writer) and writer["depends_on"] == [plan["path"]]
-            and review["role"] == "reviewer" and review["readonly_safe"] and review["review_requirement"] == "required"
-            and writer["path"] in review["depends_on"] and review["ref"] != writer["ref"]):
-        return TrialSlots(plan["path"], writer["path"], review["path"])
-    return None
+def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
+    return graph_contracts.resolve_trial_roles(
+        run.get("leaves", ()), declared=(run.get("admission") or {}).get("trial_roles"), blind_paths=blind_paths(run),
+    )
 
 
-def incumbent_at(run: dict, number: int, slots: TrialSlots) -> tuple[str | None, int | None]:
+def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> tuple[str | None, int | None]:
     """Reconstruct the opening commit and its capture round, including explicit rollbacks."""
     head = run["initial_context"].get("workspace_baseline_head")
     source = None
@@ -80,7 +83,7 @@ def incumbent_at(run: dict, number: int, slots: TrialSlots) -> tuple[str | None,
     return head, source
 
 
-def _measured_non_advancing(entry: dict, head: str, number: int, slots: TrialSlots) -> bool:
+def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_contracts.TrialRoles) -> bool:
     trial = entry.get("settlement") or {}
     disposition = trial.get("candidate_disposition")
     non_advancing = (

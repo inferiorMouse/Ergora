@@ -183,7 +183,7 @@ _DARWIN_RENAME_EXCL = 0x00000004
 
 
 def _linux_renameat2_noreplace(
-    src_name: str, dst_name: str, *, dir_fd: int | None = None,
+    src_name: str, dst_name: str, *, dir_fd: int | None = None, require_symbol: bool = False,
 ) -> bool:
     """Attempt atomic single-link RENAME_NOREPLACE on Linux; return False if unsupported."""
     if sys.platform != 'linux':
@@ -191,6 +191,8 @@ def _linux_renameat2_noreplace(
     libc = ctypes.CDLL(None, use_errno=True)
     renameat2 = getattr(libc, 'renameat2', None)
     if renameat2 is None:
+        if require_symbol:
+            raise ValueError("Atomic publication requires Linux renameat2")
         return False
     renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     renameat2.restype = ctypes.c_int
@@ -200,8 +202,6 @@ def _linux_renameat2_noreplace(
     if rc == 0:
         return True
     err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        raise FileExistsError(err, os.strerror(err), dst_name)
     if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
         return False
     raise OSError(err, os.strerror(err), dst_name)
@@ -225,8 +225,6 @@ def _darwin_renameatx_noreplace(
     if rc == 0:
         return True
     err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        raise FileExistsError(err, os.strerror(err), dst_name)
     if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
         return False
     raise OSError(err, os.strerror(err), dst_name)
@@ -1120,25 +1118,27 @@ def digest_tree(directory: Path) -> tuple[str, dict]:
 
 
 def publish_directory(staged: Path, destination: Path) -> None:
-    """Publish once without replacing even a concurrently created empty directory."""
+    """Publish a directory and persist the parent entry."""
     rename_exclusive(staged, destination)
     fsync_directory(destination.parent)
 
 
 def rename_exclusive(staged: Path, destination: Path, *, dir_fd: int | None = None) -> None:
-    """Atomically publish a staged file or directory while preserving an existing entry."""
+    """Publish without replacement. Unsupported directory renames need serialized publishers."""
     if os.name == "nt":
         staged.rename(destination)
     elif sys.platform == "linux":
-        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-        if rename is None:
-            raise ValueError("Atomic publication requires Linux renameat2, macOS renameatx_np, or Windows")
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        base = -100 if dir_fd is None else dir_fd  # AT_FDCWD
-        if rename(base, os.fsencode(staged), base, os.fsencode(destination), 1) != 0:  # RENAME_NOREPLACE
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), str(destination))
+        if _linux_renameat2_noreplace(str(staged), str(destination), dir_fd=dir_fd, require_symbol=True):
+            return
+        source = os.lstat(staged, dir_fd=dir_fd)
+        with suppress(FileNotFoundError):
+            os.lstat(destination, dir_fd=dir_fd)
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
+        if stat.S_ISDIR(source.st_mode):
+            os.rename(staged, destination, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            os.link(staged, destination, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+            os.unlink(staged, dir_fd=dir_fd)
     elif sys.platform == "darwin":
         if not _darwin_renameatx_noreplace(str(staged), str(destination), dir_fd=dir_fd):
             raise ValueError("Atomic publication requires Linux renameat2, macOS renameatx_np, or Windows")

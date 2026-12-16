@@ -192,6 +192,7 @@ def _verify_manifest_on_disk(
     if checked.get("owner_run_id") != (run["run_id"] if "owner_clock" in run else None):
         raise ValueError(f"Autopilot run {run['run_id']} differs from its original owner manifest")
     extracted_leaves = _scheduler.extract_leaves(checked["composition"])
+    _admission.verify_manifest_roles(checked["composition"], run, extracted_leaves)
     _projections.validate_manifest_projections(
         {**run, "leaves": extracted_leaves}, checked["composition"], manifest_root,
     )

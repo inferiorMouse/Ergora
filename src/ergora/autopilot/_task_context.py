@@ -12,6 +12,7 @@ from ergora.autopilot import _agent_receipts, _grants, _projections, _routing, _
 from ergora.autopilot._rounds import trial_slots
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import seal as ws_seal
+from ergora.definitions.graph_contracts import has_workspace_writer_ancestor
 from ergora.improvement import lessons
 from ergora.storage.assets import canonical_sha256
 
@@ -381,7 +382,7 @@ def _context_lines(
     if _views.is_round_planner(run, leaf):
         lines.extend(_projections.planner_ledger_lines(run, leaf, dispatch_round or run["round"]))
     refreshed = _views.planning_inputs(run, leaf, dispatch_round).view_ref
-    view = refreshed or (None if _views.is_candidate_reviewer(run, leaf) else ctx.get("repo_view"))
+    view = refreshed or (None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view"))
     if not projection.strip_repo_view and view and not ws_identity.workspace_authorized(run["config"], leaf) and any(
         route.get("path") == path and (
             route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
@@ -449,8 +450,10 @@ def _benchmark_diagnostic_context(run, path, receipts):
     rule = run["config"].get("loop", {})
     if "benchmark" not in rule:
         return {}
-    job, planner, reviewer = benchmark.slots(run["leaves"], rule)
-    required = (job, planner) if path == reviewer["path"] else (job,)
+    required = benchmark.diagnostic_producers(run, path)
+    if not required:
+        return {}
+    job, planner, reviewer = benchmark.run_slots(run)
     if any(item["path"] not in receipts or receipts[item["path"]].dispatch_round != run["round"] for item in required):
         raise _routing.LeafAdmissionRejectionError(path, "benchmark context requires original receipts from the current round")
     observed = _agent_receipts.benchmark_response(receipts[job["path"]])

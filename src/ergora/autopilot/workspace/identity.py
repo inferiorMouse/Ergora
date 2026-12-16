@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.configuration import validation as contracts
+from ergora.definitions.graph_contracts import is_workspace_writer_leaf as is_workspace_leaf
 from ergora.storage import git
 from ergora.storage.assets import is_link, pinned_directory
 from ergora.storage.state import file_lock
@@ -73,22 +74,6 @@ class CaptureRequest:
     strip_commit_subjects: bool = False
     slice_policy: dict | None = None
     interrupted_status: str | None = None
-
-
-def is_workspace_leaf(leaf: dict[str, Any]) -> bool:
-    """Return True when a leaf declares full workspace write ('workspace') and shell without network."""
-    if "capability" in leaf or leaf.get("readonly_safe"):
-        return False
-    perms = leaf.get("permissions")
-    if not isinstance(perms, dict):
-        return False
-    write_scopes = perms.get("write")
-    return bool(
-        isinstance(write_scopes, list)
-        and "workspace" in write_scopes
-        and perms.get("shell")
-        and not perms.get("network")
-    )
 
 
 def workspace_authorized(config: dict[str, Any], leaf: dict[str, Any]) -> bool:

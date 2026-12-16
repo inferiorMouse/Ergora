@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Workflow role bindings](delivery/graph-execution.md#workflow-role-bindings) now follow transitive dependencies. The source checks passed 469 cases. Another 460 require Git. File and directory publication passed on NFS with native no-replace rename unavailable.
+
 [Resource and recovery tests](delivery/graph-execution.md#resource-and-recovery-tests) now check byte delivery and run persistence with generated inputs. Source files under documentation directories count toward code budgets. Linux source checks passed 4,606 tests with 20 skips.
 
 [Agent execution and process ownership](delivery/graph-execution.md#agent-execution-and-process-ownership) now separate execution from inspection. All five targeted modules are below 600 source lines. Linux source checks passed 4,307 cases with 20 skips.

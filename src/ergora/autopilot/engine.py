@@ -49,7 +49,7 @@ from ergora.autopilot import (
     slice_metrics,
     tool_nodes,
 )
-from ergora.autopilot._rounds import RoundHistoryError, resolve_round_history, trial_slots
+from ergora.autopilot._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
 from ergora.autopilot._types import (
     DEFAULT_EVENT_READ_LIMIT,
     MAX_CONTEXT_FILE_BYTES,
@@ -73,6 +73,7 @@ from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import recovery as ws_recovery
 from ergora.autopilot.workspace import rollback as ws_rollback
 from ergora.configuration import catalog
+from ergora.definitions import graph_contracts
 from ergora.development.review import findings, ledger, preflight
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import execution_capability_matrix
@@ -443,21 +444,44 @@ def _admission_stub_run(
     }
     if context is not None:
         stub["initial_context"] = context
-    if admission:
+    if admission is not None:
         stub["admission"] = admission
     return stub
 
 
 def _initial_admission_meta(
-    coverage_doc: dict[str, Any], root: dict[str, Any], leaves: list[dict], preset_map: dict[str, dict],
+    root: dict[str, Any], leaves: list[dict], preset_map: dict[str, dict],
 ) -> dict[str, Any]:
-    meta: dict[str, Any] = {"coverage": coverage_doc}
-    if coverage_doc.get("kind") == "optimization-loop":
-        meta["ledger_window"] = 4
+    meta: dict[str, Any] = {}
     locked = workflow_definitions.preset_leaf_projections_for_root(root, catalog=preset_map, leaves=leaves)
     if locked is not None:
         meta["preset_leaf_projections"] = locked
     return meta
+
+
+def _admit_topology(stub_run, previewed, bundled):
+    leaves, meta, config = stub_run["leaves"], stub_run["admission"], stub_run["config"]
+    for key in ("trial_roles", "benchmark_roles"):
+        if key in previewed or key in bundled:
+            if key in bundled and bundled[key] != previewed.get(key, bundled[key]):
+                raise ValueError(f"Preset {key} differs from the compiled workflow")
+            meta[key] = dict(previewed.get(key) or bundled[key])
+    slots = graph_contracts.admit_workflow_topology(
+        leaves, runtime_kind=bundled.get("runtime"), bindings=meta,
+        blind_paths=blind_paths(stub_run), rule=config.get("loop"),
+    )
+    if slots:
+        meta["trial_roles"] = slots._asdict()
+    if "benchmark" in config.get("loop", {}):
+        meta["benchmark_roles"] = graph_contracts.benchmark_paths(benchmark.run_slots(stub_run))._asdict()
+    kind = bundled.get("runtime", "optimization-loop" if slots else "custom-unclassified")
+    meta["coverage"] = {
+        "coverage_status": kind, "kind": kind, "root_digest": previewed["root"]["digest"],
+        "declared_leaves": [leaf["path"] for leaf in leaves],
+    }
+    if kind == "optimization-loop":
+        meta["ledger_window"] = 4
+    return slots, kind
 
 
 def _swap_review_models(config: dict, previewed: dict) -> None:
@@ -556,25 +580,7 @@ def _pin_default_modes(config, defaults):
 
 
 def _workspace_dependent_paths(leaves: list[dict[str, Any]], ws_paths: set[str]) -> set[str]:
-    if not ws_paths:
-        return set()
-    by_path = {leaf["path"]: leaf for leaf in leaves}
-    dependent: set[str] = set()
-
-    def _depends(path: str, seen: set[str]) -> bool:
-        if path in ws_paths or path in dependent:
-            return True
-        if path in seen or path not in by_path:
-            return False
-        seen.add(path)
-        if any(_depends(dep, seen) for dep in by_path[path].get("depends_on", ())):
-            dependent.add(path)
-            return True
-        return False
-
-    for leaf in leaves:
-        _depends(leaf["path"], set())
-    return dependent - ws_paths
+    return {path for path, deps in graph_contracts.ancestors_map(leaves).items() if deps & ws_paths} - ws_paths
 
 
 def _admit_readonly_resource_mode(
@@ -877,13 +883,10 @@ def _prepare_start_admission(
     bundled = next((item for item in preset_map.values() if item["root"] == previewed["root"]), {})
     if preset_id and preset_id != bundled.get("id"):
         raise ValueError("Installed workflow differs from the pinned preset root")
-    slots = trial_slots({"leaves": effective_leaves})
-    kind = bundled.get("runtime", "optimization-loop" if slots else "custom-unclassified")
+    admission_meta = _initial_admission_meta(previewed["root"], effective_leaves, preset_map)
+    stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
+    slots, kind = _admit_topology(stub_run, previewed, bundled)
     profiles.bind_workflow_budget(config, kind)
-    coverage_doc = {
-        "coverage_status": kind, "kind": kind, "root_digest": previewed["root"]["digest"],
-        "declared_leaves": [leaf["path"] for leaf in effective_leaves],
-    }
     definitions_root = state.root
     benchmark_grant = config.get("loop", {}).get("benchmark")
     _swap_review_models(config, previewed)
@@ -894,8 +897,6 @@ def _prepare_start_admission(
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     _admission.admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
-    admission_meta = _initial_admission_meta(coverage_doc, previewed["root"], effective_leaves, preset_map)
-    stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
     if _projections.is_reviewer_only_workflow(stub_run):
         config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
     _projections.validate_run_projections(stub_run)
@@ -918,7 +919,7 @@ def _prepare_start_admission(
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
     if benchmark_grant:
-        job, _, _ = benchmark.slots(effective_leaves, config["loop"])
+        job, _, _ = benchmark.run_slots(stub_run)
         nodes = {node["path"]: node for node in previewed["instances"]}
         port = root_input_port(nodes[job["path"]], nodes, "request")
         if port is None:
@@ -992,7 +993,7 @@ def _prepare_start_admission(
         "checkpoints": effective_checkpoints,
         "initial_context": initial_context,
         "admission": admission,
-        "coverage": coverage_doc,
+        "coverage": admission_meta["coverage"],
         "advisory_blocker_handoffs": _initial_advisory_blockers(config),
     }
 

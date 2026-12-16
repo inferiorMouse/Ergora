@@ -25,7 +25,7 @@ from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': '90d504aeb4503cdf6a1fcace3f73ba5aae1972579a0b774227fd44023d7ba4c0',
+    'engineering-review': '47481468e4a881b2f1f6897aa6aef0696a21e33a6d90ec3b402e37b69796ef97',
     'evidence-report': '725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c',
     'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
     'training-optimization-loop': 'c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca',
@@ -604,7 +604,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.18'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.19'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -639,7 +639,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.9',
+            '1.0.10',
             ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
              'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
@@ -651,7 +651,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.9',
+            '1.0.10',
             ('Spec compliance and target-caller reachability', 'Fail-closed security and zero-bypass gates',
              'Domain numerical, GPU, and distributed invariants', 'terminal states cannot silently regress'),
         ),

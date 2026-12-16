@@ -222,7 +222,8 @@ def build_leaf_task(
         advisories = [item for item in advisories if _projections.feedback_note_visible_for_reviewer(item, run=run)]
     lines.extend(_projections.render_advisory_blocker_lines(advisories))
     notes = _projections.dispatch_notes(run, leaf)
-    receipt_backed = "benchmark" in run.get("config", {}).get("loop", {})
+    receipt_backed = ("benchmark" in run.get("config", {}).get("loop", {})
+                      and leaf["path"] in {item["path"] for item in benchmark.run_slots(run)[1:]})
     if receipt_backed:
         lines.extend(_benchmark_feedback_lines(run, diagnostic))
         notes = [note for note in notes if note["source"] != "loop-feedback"][-1:]
@@ -312,6 +313,7 @@ def verify_opening_rendering(
         and ("owner_clock" not in run or (isinstance(attempt, OpeningAttempt) and attempt.context_bound))
         and not needs_projection_opening
         and not _views.is_round_planner(run, leaf)
+        and not _views.is_pre_writer_workspace_reader(run, leaf)
     ):
         return
     dispatch_round, attempt_run_id = _unpack_opening_attempt(attempt)

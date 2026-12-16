@@ -26,7 +26,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "90d504aeb4503cdf6a1fcace3f73ba5aae1972579a0b774227fd44023d7ba4c0"
+      "bundle_sha256": "47481468e4a881b2f1f6897aa6aef0696a21e33a6d90ec3b402e37b69796ef97"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
@@ -44,6 +44,11 @@
     },
     "training-optimization-loop": {
       "revise_from": "root/plan",
+      "trial_roles": {
+        "planner": "root/plan",
+        "writer": "root/execute",
+        "reviewer": "root/review"
+      },
       "description": "Each bounded training optimization round starts with read-only strategic planning, followed by one workspace executor and an independent measurement reviewer.",
       "runtime": "optimization-loop",
       "root": "ergora-training-optimization-loop",

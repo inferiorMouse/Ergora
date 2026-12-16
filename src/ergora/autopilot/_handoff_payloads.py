@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ergora.autopilot import _acceptance
+from ergora.autopilot import _acceptance, _rounds, benchmark
+from ergora.definitions.graph_contracts import VALID_STAGES
 from ergora.storage.assets import relative_input_path
 
 
@@ -99,14 +100,35 @@ def _build_training_experiment_payload(
     }
 
 
-def _classify_development_stage(receipt: dict[str, Any]) -> str:
-    short_lower = receipt["short_node"].lower()
-    role_lower = receipt["role"].lower()
-    if role_lower == "reviewer" or "review" in short_lower:
+def _bound_stages(run: dict) -> dict[str, str]:
+    if "benchmark" in run.get("config", {}).get("loop", {}):
+        job, planner, reviewer = benchmark.run_slots(run)
+        return {job["path"]: "other", planner["path"]: "planning", reviewer["path"]: "review"}
+    if slots := _rounds.trial_slots(run):
+        return {slots.planner: "planning", slots.writer: "other", slots.reviewer: "review"}
+    return {}
+
+
+def _classify_development_stage(leaf: dict, receipt: dict, bound: dict[str, str]) -> str:
+    if "stage" in leaf:
+        stage = leaf["stage"]
+        if stage not in VALID_STAGES:
+            raise ValueError("Invalid frozen agent stage")
+        return "other" if stage == "execution" else stage
+    if receipt["node"] in bound:
+        return bound[receipt["node"]]
+    role = receipt["role"]
+    stages = {"reviewer": "review", "experiment-planner": "contract", "planner": "planning",
+              "inspector": "planning", "analyst": "planning", "proposer": "planning", "implementer": "other"}
+    return stages.get(role) or _legacy_development_stage(receipt["short_node"].lower())
+
+
+def _legacy_development_stage(short_lower: str) -> str:
+    if "review" in short_lower:
         return "review"
     if any(token in short_lower for token in ("contract", "design", "spec")):
         return "contract"
-    if role_lower in ("planner", "inspector", "analyst") or any(
+    if any(
         token in short_lower for token in ("plan", "inventory", "flow", "analysis", "assess")
     ):
         return "planning"
@@ -155,8 +177,11 @@ def _build_development_work_payload(
         "review": [],
         "other": [],
     }
+    leaves = {leaf["path"]: leaf for leaf in run["leaves"]}
+    bound = _bound_stages(run)
     for receipt in receipts:
-        stage_receipts[_classify_development_stage(receipt)].append(_compact_receipt_ref(receipt))
+        stage = _classify_development_stage(leaves[receipt["node"]], receipt, bound)
+        stage_receipts[stage].append(_compact_receipt_ref(receipt))
 
     initial_ctx = run.get("initial_context") or {}
     extra = initial_ctx.get("extra") or {}

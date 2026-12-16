@@ -132,9 +132,9 @@ def finalize_stopped(
     return persisted
 
 
-def _benchmark_verdict(state, run, leaves, previous):
+def _benchmark_verdict(state, run, previous):
     rule = run["config"]["loop"]
-    receipts = {leaf["path"]: _receipts.verify_leaf(state, run, leaf) for leaf in benchmark.slots(leaves, rule)}
+    receipts = {leaf["path"]: _receipts.verify_leaf(state, run, leaf) for leaf in benchmark.run_slots(run)}
     if any(original.dispatch_round != run["round"] for original in receipts.values()):
         raise ValueError("Benchmark verdict requires receipts from the current round")
     job, planner, reviewer = receipts.values()
@@ -191,7 +191,7 @@ def _replay_benchmark_rounds(state, directory, run):
         if snapshot["round"] != number:
             raise ValueError("Benchmark round order changed")
         saved = decode_record(read_raw(path, 65_536)) if unpublished else benchmark.read_round(directory, run, number)
-        expected, _ = _benchmark_verdict(state, {**run, **snapshot}, run["leaves"], previous)
+        expected, _ = _benchmark_verdict(state, {**run, **snapshot}, previous)
         _schedule_diagnostic(run, expected, saved["available_seconds"], previous)
         if canonical_sha256(saved) != canonical_sha256(expected):
             raise ValueError("Benchmark history differs from its original job and decision receipts")
@@ -217,11 +217,11 @@ def _schedule_diagnostic(run, verdict, available, previous):
             verdict.update(decision="recurring_stall", next_candidate=None)
 
 
-def _commit_benchmark(ctx, run, leaves):
+def _commit_benchmark(ctx, run):
     number = run["round"]
     rule = run["config"]["loop"]
     previous = benchmark.read_round(ctx.run_dir, run, number - 1) if number > 1 else None
-    verdict, detail = _benchmark_verdict(ctx.state, run, leaves, previous)
+    verdict, detail = _benchmark_verdict(ctx.state, run, previous)
     path = ctx.run_dir / "benchmark" / f"round-{number}.json"
     available = tool_nodes.remaining_budget(run)
     cap = run["config"]["budget"]["leaf_timeout_seconds"]
@@ -252,7 +252,7 @@ def _round_decision(ctx, run, leaves, report, rejected):
     if "benchmark" in run["config"].get("loop", {}):
         if failure := _acceptance._receipt_failure(report):
             raise ValueError(failure)
-        return _commit_benchmark(ctx, run, leaves)
+        return _commit_benchmark(ctx, run)
     if _acceptance._receipt_failure(report):
         return "unverified", ""
     rule = run["config"].get("loop", {})

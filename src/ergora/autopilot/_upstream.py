@@ -19,6 +19,7 @@ from ergora.autopilot import (
     _task_context,
     _tasks,
     _views,
+    benchmark,
 )
 from ergora.autopilot._types import ExecContext
 from ergora.autopilot.workspace import capture as ws_capture
@@ -423,6 +424,17 @@ def _collect_direct_upstream_entry(
     return entry, ws_grant
 
 
+def _benchmark_diagnostics(ctx, run, leaf, benchmark_receipts):
+    if "benchmark" in run["config"].get("loop", {}):
+        for producer in benchmark.diagnostic_producers(run, leaf["path"]):
+            path = producer["path"]
+            if path not in benchmark_receipts:
+                benchmark_receipts[path], _ = _feedback._original_upstream_evidence(
+                    ctx.state, run, producer, run["node_states"][path], leaf["path"],
+                )
+    return _task_context._benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)
+
+
 def format_upstream_evidence(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -470,6 +482,6 @@ def format_upstream_evidence(
             raise ValueError(f"Projection mode 'blind_problem_brief' is incompatible with benchmark loop leaf {leaf['path']}")
         return [], references, {}, [], []
     _attach_transitive_workspace_grants(ctx, run, leaf, by_path, (references, workspace_artifacts))
-    diagnostic = _task_context._benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)
+    diagnostic = _benchmark_diagnostics(ctx, run, leaf, benchmark_receipts)
     lines, spilled = _fit_upstream_entries(ctx, run, leaf, entries, (diagnostic, composition))
     return lines, references, diagnostic, spilled, workspace_artifacts

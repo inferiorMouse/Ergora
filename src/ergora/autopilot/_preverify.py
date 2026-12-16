@@ -15,6 +15,7 @@ from ergora.autopilot._types import ExecContext
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import recovery as ws_recovery
 from ergora.autopilot.workspace import seal as ws_seal
+from ergora.definitions.graph_contracts import ancestors_map
 from ergora.evidence import agent_sources
 from ergora.storage.assets import canonical_sha256
 
@@ -194,7 +195,7 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
     runs_dir = ctx.state.root / "runs"
     has_id = isinstance(agent_run_id, str) and bool(agent_run_id)
     dep_ws: dict[str, str] = {}
-    for dep in leaf.get("depends_on", ()):
+    for dep in ancestors_map(run.get("leaves", [leaf]))[leaf["path"]]:
         if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None:
             dep_key = _workspace_capture_state_key(ctx.run_dir, run, {"path": dep})
             if dep_key is None:

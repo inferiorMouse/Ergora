@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from ergora.agents import mcp_scope
-from ergora.autopilot import _grants, _projections, _provenance, _snapshots
+from ergora.autopilot import _grants, _projections, _provenance, _rounds, _snapshots
 from ergora.autopilot._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import rollback as ws_rollback
 from ergora.autopilot.workspace import sandbox as ws_sandbox
+from ergora.definitions import graph_contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.development.review import findings, preflight
 from ergora.storage.assets import canonical_sha256
@@ -301,6 +302,35 @@ def verify_leaf_skill_bindings(checked: dict, run: dict) -> None:
         raise ValueError("Autopilot leaf_skills differ from the frozen manifest")
 
 
+def _manifest_binding(composition: dict, run: dict, key: str) -> dict | None:
+    if key in composition:
+        return composition[key]
+    # Preset and inferred bindings are absent from the workflow bytes. Recompute them
+    # using only the verified graph and the run's projections and grant.
+    leaves = graph_contracts.flatten_composition_leaves(composition)
+    if key == "trial_roles":
+        inferred = graph_contracts.resolve_trial_roles(leaves, blind_paths=_rounds.blind_paths(run))
+        return inferred._asdict() if inferred else None
+    rule = run["config"].get("loop", {})
+    if "benchmark" in rule:
+        return graph_contracts.benchmark_paths(graph_contracts.resolve_benchmark_roles(leaves, rule))._asdict()
+    return None
+
+
+def verify_manifest_roles(composition: dict, run: dict, resolved: list[dict]) -> None:
+    """Require identical bindings on dispatch, acceptance and handoff, including absent legacy fields."""
+    admission = run.get("admission") or {}
+    for key in ("trial_roles", "benchmark_roles"):
+        if key not in composition and key not in admission:
+            continue
+        expected = _manifest_binding(composition, run, key)
+        if not isinstance(expected, dict) or admission.get(key) != expected:
+            raise ValueError(f"Autopilot {key} differs from the frozen manifest")
+    stages = {leaf["path"]: leaf["stage"] for leaf in resolved if "stage" in leaf}
+    if stages != {leaf["path"]: leaf["stage"] for leaf in run["leaves"] if "stage" in leaf}:
+        raise ValueError("Autopilot leaf stage differs from the frozen manifest")
+
+
 def validate_manifest_leaf_permissions(
     leaf: dict[str, Any], instance: dict[str, Any], run_id: str,
 ) -> tuple[dict[str, Any], bool]:
@@ -322,6 +352,7 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
     if (
         instance is None
         or instance.get("role", "tool") != leaf["role"]
+        or instance.get("stage") != leaf.get("stage")
         or instance.get("capability") != leaf.get("capability")
         or instance.get("ref") != leaf.get("ref")
         or ("short_path" in leaf and leaf["short_path"] != leaf["path"].removeprefix("root/"))
@@ -413,6 +444,7 @@ def bind_frozen_review_requirements(
         if agents.keys() != {leaf["path"] for leaf in leaves}:
             raise ValueError(f"Autopilot run {run['run_id']} completed leaves do not match the frozen manifest selection")
         verify_admitted_agent_membership(run_dir, run, bound_leaves, complete=True)
+    verify_manifest_roles(checked["composition"], run, bound_leaves)
     _projections.validate_manifest_projections(
         {**run, "leaves": bound_leaves}, checked["composition"], checked["manifest"].get("root"),
     )

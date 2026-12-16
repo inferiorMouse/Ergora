@@ -1019,7 +1019,7 @@ def verify_benchmark_successor(state, run, previous):
         directory = state.root / "autopilot" / "runs" / run["run_id"]
         history = load_round_history_entry(directory, history)
     prior = {**run, "round": number, "node_states": history["node_states"]}
-    _, design, review = benchmark.slots(run["leaves"], run["config"]["loop"])
+    _, design, review = benchmark.run_slots(run)
     for leaf in (design, review):
         original = verify_agent_leaf(state, prior, leaf)
         if (original.dispatch_round != number or original.receipt["result_sha256"] != previous["sources"][leaf["path"]]

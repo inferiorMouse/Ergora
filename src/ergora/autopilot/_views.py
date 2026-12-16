@@ -12,6 +12,7 @@ from ergora.autopilot import _grants, _patches, _projections, _rounds, _sources
 from ergora.autopilot._types import RUN_ID_RE
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import seal as ws_seal
+from ergora.definitions import graph_contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.storage.artifacts import VerifiedBlockFile
 from ergora.storage.assets import (
@@ -138,32 +139,18 @@ class WorkspaceViews:
 
 def _workspace_artifact_repo_view(
     views: WorkspaceViews,
-    leaf: dict[str, Any],
     workspace_artifacts: list[dict[str, Any]] | None,
-    direct_map: dict[str, dict[str, Any]],
+    producers: dict[str, dict[str, Any]],
     *,
     verify: bool = False,
 ) -> dict[str, Any] | None:
-    if direct_map:
-        # Bind strictly to current direct workspace producers; never fall back to an older round,
-        # transitive ancestor, or initial repo_view if direct producer artifacts are missing or skipped.
-        candidates = [
-            item
-            for item in reversed(workspace_artifacts or ())
-            if isinstance(item.get("instance"), str)
-            and item["instance"] in direct_map
-            and _matches_recorded_producer_state(item, direct_map[item["instance"]])
-        ]
-    elif workspace_artifacts:
-        direct_deps = set(leaf.get("depends_on", ()))
-        direct_items = [item for item in reversed(workspace_artifacts) if item.get("instance") in direct_deps]
-        candidates = direct_items or list(reversed(workspace_artifacts))
-    else:
-        return None
-    for item in candidates:
+    for item in reversed(workspace_artifacts or ()):
         run_id = item.get("run_id")
         instance = item.get("instance")
         if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None or not isinstance(instance, str):
+            continue
+        producer = producers.get(instance)
+        if not producer or not _matches_recorded_producer_state(item, producer):
             continue
         ws_receipt = views.receipts.get(item["uri"])
         if ws_receipt is None:
@@ -173,7 +160,7 @@ def _workspace_artifact_repo_view(
             )
             if artifact != item:
                 raise ValueError("Planner artifact differs from the settled incumbent")
-        recorded_head = ((direct_map.get(instance) or {}).get("workspace_receipt") or {}).get("round_end_head")
+        recorded_head = (producer.get("workspace_receipt") or {}).get("round_end_head")
         return verify_workspace_repo_ref(views.directory, ws_receipt, recorded_head, verify=verify)
     return None
 
@@ -216,7 +203,17 @@ def _filter_external_grants_for_projection(
 def is_candidate_reviewer(run: dict, leaf: dict) -> bool:
     """Loop reviewers must never fall back to a pre-edit view of the workspace."""
     kind = _rounds.admission_coverage(run).get("kind")
-    return kind in {"workspace-loop", "optimization-loop"} and leaf.get("role") == "reviewer"
+    return (kind in {"workspace-loop", "optimization-loop"} and leaf.get("role") == "reviewer"
+            and graph_contracts.has_workspace_writer_ancestor(run["leaves"], leaf["path"]))
+
+
+def is_pre_writer_workspace_reader(run: dict, leaf: dict) -> bool:
+    slots = _rounds.trial_slots(run)
+    return bool(slots and leaf["path"] not in (slots.planner, slots.writer)
+                and leaf.get("readonly_safe") and "capability" not in leaf
+                and "workspace" in leaf["permissions"]["read"]
+                and leaf["path"] not in _rounds.blind_paths(run)
+                and not graph_contracts.has_workspace_writer_ancestor(run["leaves"], leaf["path"]))
 
 
 def is_round_planner(run: dict, leaf: dict) -> bool:
@@ -235,7 +232,7 @@ class PlanningInputs:
 
 def planning_inputs(run: dict, leaf: dict, dispatch_round: int | None = None) -> PlanningInputs:
     """Select the last settled trial and the opening incumbent independently."""
-    if not (slots := _rounds.trial_slots(run)) or leaf["path"] != slots.planner:
+    if not (slots := _rounds.trial_slots(run)) or (leaf["path"] != slots.planner and not is_pre_writer_workspace_reader(run, leaf)):
         return PlanningInputs()
     number = dispatch_round or run["node_states"][leaf["path"]].get("completed_round") or run["round"]
     history = run.get("round_history", ())
@@ -243,10 +240,22 @@ def planning_inputs(run: dict, leaf: dict, dispatch_round: int | None = None) ->
                    if entry["round"] < number and entry.get("settlement")), None)
     head, source = _rounds.incumbent_at(run, number, slots)
     snapshot = history[source - 1]["node_states"][slots.writer] if source else None
-    inputs = PlanningInputs(latest, snapshot)
+    inputs = PlanningInputs(latest if leaf["path"] == slots.planner else None, snapshot)
     if snapshot and (snapshot["workspace_receipt"].get("workspace_repo_view") or {}).get("commit") != head:
         raise ValueError("Missing verified incumbent snapshot")
     return inputs
+
+
+def _workspace_producers(run: dict, leaf: dict) -> dict:
+    # A skipped direct capture must never be replaced by an older ancestor.
+    if direct := _direct_workspace_producers(run, leaf):
+        return direct
+    leaves = run.get("leaves", ())
+    ancestors = graph_contracts.ancestors_map(leaves).get(leaf["path"], set())
+    states = run.get("node_states") or {}
+    return {item["path"]: states.get(item["path"], {}) for item in leaves
+            if item["path"] in ancestors and (graph_contracts.is_workspace_writer_leaf(item)
+                                              or _projections.is_workspace_producer_leaf(run, item, states.get(item["path"])))}
 
 
 def _resolve_leaf_repo_view(
@@ -262,22 +271,18 @@ def _resolve_leaf_repo_view(
     context = run["initial_context"]
     directory, prior = views.directory, views.prior
     slots = _rounds.trial_slots(run)
-    if slots and leaf["path"] == slots.planner and workspace_artifacts:
+    if slots and workspace_artifacts and (leaf["path"] == slots.planner or is_pre_writer_workspace_reader(run, leaf)):
         raise ValueError("Planner cannot receive historical artifacts through upstream dependencies")
     if slots and prior.snapshot is not None:
         view = _workspace_artifact_repo_view(
-            views, leaf, [prior.snapshot["workspace_artifact"]], {slots.writer: prior.snapshot}, verify=True,
+            views, [prior.snapshot["workspace_artifact"]], {slots.writer: prior.snapshot}, verify=True,
         )
         if view is None or prior.view_ref != {"commit": view["commit"], "sha256": canonical_sha256(view)}:
             raise ValueError("Planner repository view differs from the settled incumbent")
         return view
-    direct_ws_producers = _direct_workspace_producers(run, leaf)
-    if direct_ws_producers or is_candidate_reviewer(run, leaf) or (workspace_artifacts and leaf.get("readonly_safe")):
-        return (
-            _workspace_artifact_repo_view(views, leaf, workspace_artifacts, direct_ws_producers, verify=verify)
-            if leaf.get("readonly_safe")
-            else None
-        )
+    producers = _workspace_producers(run, leaf)
+    if producers or workspace_artifacts:
+        return _workspace_artifact_repo_view(views, workspace_artifacts, producers, verify=verify) if leaf.get("readonly_safe") else None
     if "repo_view" in context:
         view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
                              max_bytes=2 << 20, reject_symlink_ancestors=True))

@@ -98,6 +98,7 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
         entry: dict[str, Any] = {
             "path": path,
             "short_path": path.removeprefix("root/"),
+            **({"stage": item["stage"]} if "stage" in item else {}),
             "role": str(item.get("role", "tool")),
             **({"capability": item["capability"]} if item["kind"] == "tool" else {"ref": dict(item["ref"])}),
             "depends_on": resolved_deps.get(path, []),
@@ -120,6 +121,7 @@ def _verify_frozen_leaf_dependencies(
     manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True,
 ) -> list[dict[str, Any]]:
     resolved = extract_leaves(manifest["composition"])
+    _admission.verify_manifest_roles(manifest["composition"], run, resolved)
     active = {leaf["path"] for leaf in run["leaves"]}
     if "benchmark" in run["config"].get("loop", {}) and run["leaves"] != resolved:
         raise ValueError("Benchmark leaf permissions or bindings differ from the frozen manifest")

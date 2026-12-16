@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -1246,3 +1247,61 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
     assert lessons2["verified"] is True and lessons2["terminal_status"] == "failed"
     assert lessons2["signals"][0]["signature"] == "host_validation/invalid_external_wait"
     assert lessons2["metered_tokens"] == 360
+
+
+@pytest.mark.parametrize("before_writer", [True, False])
+def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_writer, monkeypatch):
+    from ergora.autopilot import _admission, _rounds, _scheduler, _views
+    from ergora.definitions import graph_contracts
+
+    state, extra, directory = base
+    planner, writer, auditor = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    permissions = {**workflow_support.READ, "write": ["workspace"], "shell": True}
+    plan = {**workflow_support.leaf("choose", planner), "role": "experiment-planner"}
+    execute = {**workflow_support.leaf("edit", writer), "role": "implementer", "permissions": permissions}
+    helper = {**workflow_support.leaf("inspect", extra), "stage": "contract", "review_requirement": "advisory"}
+    review = workflow_support.leaf("judge", auditor)
+    chain = [plan, helper, execute, review] if before_writer else [plan, execute, helper, review]
+    for predecessor, successor in pairwise(chain):
+        successor["depends_on"] = [predecessor["id"]]
+    document = workflow_support.definition("four-step", chain)
+    roles = {"planner": "root/choose", "writer": "root/edit", "reviewer": "root/judge"}
+    document.update(permissions=permissions, trial_roles=roles)
+    workflow_support.imported(base, document)
+    grant = {**workflow_support.grant(), "permissions": permissions}
+    destination = directory / "frozen"
+    workflows.prepare_manifest(state.root, document["id"], document["version"], grant, destination)
+    composition = workflows.inspect_manifest(destination, material=True)["composition"]
+    leaves = _scheduler.extract_leaves(composition)
+    assert graph_contracts.resolve_trial_roles(list(reversed(leaves))) == tuple(roles.values())
+    assert graph_contracts.compiled_semantic_summary(composition)["trial_slots"] == roles
+    run = engine._admission_stub_run({}, leaves, admission={})
+    slots, kind = engine._admit_topology(run, composition, {})
+    assert slots == _rounds.trial_slots(run) and kind == "optimization-loop"
+    assert run["admission"]["trial_roles"] == roles
+    _admission.verify_manifest_roles(composition, run, leaves)
+    with pytest.raises(ValueError, match="trial_roles"):
+        _admission.verify_manifest_roles(composition, {**run, "admission": {}}, leaves)
+    aux = next(item for item in leaves if item["path"] == "root/inspect")
+    assert aux["stage"] == "contract"
+    assert _views.is_candidate_reviewer(run, aux) is not before_writer
+    assert _views.is_pre_writer_workspace_reader(run, aux) is before_writer
+    capture = {"workspace_receipt": {"round_start_head": "old", "round_end_head": "new",
+                                     "workspace_repo_view": {"commit": "new"}},
+               "workspace_artifact": {"sha256": "artifact", "run_id": "a" * 16}}
+    nodes = {"root/edit": capture, "root/judge": {"output_sha256": "approval"}}
+    decision = {"comparator_commit": "old", "measured_candidate": "new", "working_incumbent_head": "new",
+                "candidate_disposition": "advance_incumbent", "artifact_sha256": "artifact", "review_sha256": "approval"}
+    run.update(initial_context={"workspace_baseline_head": "old"}, round=2, node_states=nodes,
+               round_history=[{"node_states": nodes, "round": 1, "settlement": decision}])
+    prior = _views.planning_inputs(run, aux, 2)
+    assert prior.execution is None and prior.snapshot == (capture if before_writer else None)
+    if not before_writer:
+        target = next(item for item in leaves if item["path"] == "root/judge")
+        views = _views.WorkspaceViews(directory, {}, prior)
+        stale = {"instance": "root/edit", "run_id": "b" * 16, "uri": "wrong", "round": 1}
+        assert _views._resolve_leaf_repo_view(views, run, target, [stale], verify=True) is None
+        monkeypatch.setattr(_views, "verify_workspace_repo_ref", lambda *args, **kw: args[2])
+        views.receipts["valid"] = capture["workspace_receipt"]
+        fresh = {**stale, **capture["workspace_artifact"], "uri": "valid"}
+        assert _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True) == "new"

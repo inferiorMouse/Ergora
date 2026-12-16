@@ -1,6 +1,355 @@
-"""Static workflow graph route errors and fixed-check review topology contracts."""
+"""Validate compiled workflow topology and bind semantic roles without runtime dependencies."""
 
 from __future__ import annotations
+
+import re
+from graphlib import TopologicalSorter
+from typing import Any, NamedTuple
+
+_PRESET_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_PRESET_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+
+def preset_id(value: object, label: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 64 or _PRESET_ID_RE.fullmatch(value) is None:
+        raise ValueError(f"{label} must be a canonical lowercase kebab identifier: {value!r}")
+    return value
+
+
+def preset_version(value: object, label: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 64 or _PRESET_VERSION_RE.fullmatch(value) is None:
+        raise ValueError(f"{label} must be a valid semantic version: {value!r}")
+    return value
+
+
+def preset_leaf_path(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.startswith("root/"):
+        raise ValueError(f"{label} must be a root-anchored leaf path: {value!r}")
+    parts = value.split("/")
+    if len(parts) < 2 or any(not 1 <= len(part) <= 64 or _PRESET_ID_RE.fullmatch(part) is None for part in parts):
+        raise ValueError(f"{label} must contain valid path segments: {value!r}")
+    return value
+
+
+def has_workspace_permission(scopes: Any) -> bool:
+    return isinstance(scopes, list) and any(
+        isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
+        for item in scopes
+    )
+
+
+def has_context_resource(doc: dict[str, Any] | None) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    resources = doc.get("resources")
+    if not isinstance(resources, list):
+        defn = doc.get("definition")
+        resources = defn.get("resources") if isinstance(defn, dict) else None
+    return isinstance(resources, list) and any(isinstance(r, dict) and r.get("kind") == "context" for r in resources)
+
+
+def workflow_identity(reference: dict, definition: dict, path: str, lineage: tuple) -> tuple:
+    if path != "root" and definition.keys() & {"trial_roles", "benchmark_roles"}:
+        raise ValueError(f"Only the root workflow can declare trial_roles or benchmark_roles: {path}")
+    if path != "root" and "completion" in definition:
+        raise ValueError(f"Only the root workflow can declare a completion policy: {path}")
+    schema_version = definition.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValueError(f"Unsupported Workflow definition schema version: {schema_version!r}")
+    identity = (reference["id"], reference["version"], reference["digest"])
+    if identity in lineage:
+        raise ValueError(f"Workflow reference cycle at {path}")
+    return identity
+
+
+VALID_STAGES = frozenset({"planning", "contract", "execution", "review", "other"})
+PLANNER_ROLES = frozenset({"experiment-planner", "planner", "proposer"})
+
+
+class TrialRoles(NamedTuple):
+    planner: str
+    writer: str
+    reviewer: str
+
+
+class BenchmarkRoles(NamedTuple):
+    job: str
+    planner: str
+    reviewer: str
+
+
+def benchmark_paths(slots: tuple[dict, dict, dict]) -> BenchmarkRoles:
+    job, planner, reviewer = slots
+    return BenchmarkRoles(job["path"], planner["path"], reviewer["path"])
+
+
+def is_workspace_writer_leaf(leaf: dict) -> bool:
+    perms = leaf.get("permissions") or {}
+    return bool(
+        "capability" not in leaf and not leaf.get("readonly_safe")
+        and isinstance(perms.get("write"), list) and "workspace" in perms["write"]
+        and perms.get("shell") and not perms.get("network")
+    )
+
+
+def _dependencies(nodes: dict) -> dict:
+    """Expand workflow entry gates separately from scope completion and all-joins."""
+    edges: dict = {}
+    children: dict = {}
+    for path, node in nodes.items():
+        parent = node.get("parent")
+        before = list(node.get("depends_on", ()))
+        if set(before) - nodes.keys() or (parent and nodes.get(parent, {}).get("kind") != "workflow"):
+            raise ValueError(f"Unknown graph dependency or parent at {path}")
+        if parent:
+            children.setdefault(parent, []).append(path)
+            if node["kind"] != "join":
+                before.append((parent,))
+        if node["kind"] == "workflow":
+            edges[(path,)] = before
+            edges[path] = [(path,)]
+        else:
+            edges[path] = before
+    edges.update(children)
+    sources, result = {}, {}
+    positions = {p: i for i, p in enumerate(nodes)}
+    for key in TopologicalSorter(edges).static_order():
+        paths = {p for dependency in edges[key] for p in sources[dependency]}
+        if nodes.get(key, {}).get("kind") in {"agent", "tool"}:
+            result[key] = sorted(paths, key=positions.__getitem__)
+            paths = {key}
+        sources[key] = paths
+    return result
+
+
+def flatten_composition_leaves(composition: dict) -> list[dict]:
+    instances = composition["instances"]
+    nodes = {node["path"]: node for node in instances}
+    if len(nodes) != len(instances):
+        raise ValueError("Duplicate graph instance path")
+    deps = _dependencies(nodes)
+    leaves = []
+    for path, item in nodes.items():
+        if path not in deps:
+            continue
+        perms = item["permissions"]
+        leaf = {"path": path, "role": item.get("role", "tool"), "depends_on": deps[path],
+                "permissions": dict(perms), "readonly_safe": not any(perms.get(k) for k in ("write", "shell", "network"))}
+        if item["kind"] == "tool":
+            leaf["capability"] = item["capability"]
+        else:
+            leaf["ref"] = dict(item["ref"])
+            if "stage" in item:
+                leaf["stage"] = item["stage"]
+            if leaf["role"] == "reviewer":
+                leaf["review_requirement"] = item.get("review_requirement", "required")
+        leaves.append(leaf)
+    return leaves
+
+
+def ancestors_map(leaves) -> dict[str, set[str]]:
+    """Resolve all strict ancestors without assuming manifest order."""
+    deps = {leaf["path"]: leaf.get("leaf_depends_on", leaf.get("depends_on", ())) for leaf in leaves}
+    if len(deps) != len(leaves):
+        raise ValueError("Duplicate leaf path")
+    result: dict[str, set[str]] = {}
+    for path in TopologicalSorter(deps).static_order():
+        if path not in deps:
+            raise ValueError(f"Unknown leaf dependency: {path}")
+        result[path] = {ancestor for dep in deps[path] for ancestor in (dep, *result[dep])}
+    return result
+
+
+def has_workspace_writer_ancestor(leaves, path: str) -> bool:
+    ancestors = ancestors_map(leaves).get(path, set())
+    return any(item["path"] in ancestors and is_workspace_writer_leaf(item) for item in leaves)
+
+
+def _bindings(declared, fields: tuple[str, ...], label: str) -> dict:
+    if not isinstance(declared, dict) or set(declared) != set(fields):
+        raise ValueError(f"Invalid {label} keys")
+    paths = [preset_leaf_path(declared[key], label) for key in fields]
+    if len(set(paths)) != len(paths) or any(len(path) > 256 for path in paths):
+        raise ValueError(f"Invalid or repeated {label} path")
+    return dict(zip(fields, paths, strict=True))
+
+
+def _readonly(leaf: dict) -> bool:
+    perms = leaf.get("permissions") or {}
+    return bool(leaf.get("readonly_safe") and "capability" not in leaf
+                and not any(perms.get(k) for k in ("write", "shell", "network")))
+
+
+def _required_review(leaf: dict) -> bool:
+    return leaf.get("role") == "reviewer" and leaf.get("review_requirement") == "required" and _readonly(leaf)
+
+
+def _independent(producer: dict, reviewer: dict) -> bool:
+    return bool(producer.get("ref") and reviewer.get("ref") and producer["ref"] != reviewer["ref"])
+
+
+def _trial_candidates(leaves, writer, blind_paths):
+    ancestry = ancestors_map(leaves)
+    path = writer["path"]
+    planners = [item for item in leaves if item["path"] in ancestry[path] and item["path"] not in blind_paths
+                and item.get("role") in PLANNER_ROLES and _readonly(item)
+                and "workspace" in item["permissions"]["read"]]
+    reviewers = [item for item in leaves if path in ancestry[item["path"]] and item["path"] not in blind_paths
+                 and _required_review(item) and _independent(writer, item)]
+    return planners, reviewers
+
+
+def resolve_trial_roles(leaves, *, declared=None, blind_paths=frozenset(), require_trial=False) -> TrialRoles | None:
+    """Only a unique, ordered trial admits incumbent and ledger privileges."""
+    writers = [item for item in leaves if is_workspace_writer_leaf(item)]
+    if declared is not None:
+        declared = _bindings(declared, TrialRoles._fields, "trial_roles")
+    if len(writers) == 1:
+        writer, = writers
+        planners, reviewers = _trial_candidates(leaves, writer, blind_paths)
+        if declared is not None:
+            planners = [p for p in planners if p["path"] == declared["planner"]]
+            reviewers = [r for r in reviewers if r["path"] == declared["reviewer"]]
+        if (len(planners) == len(reviewers) == 1 and writer["path"] not in blind_paths
+                and (declared is None or declared["writer"] == writer["path"])):
+            return TrialRoles(planners[0]["path"], writer["path"], reviewers[0]["path"])
+    if require_trial or declared is not None:
+        raise ValueError("trial_roles require one non-blind workspace planner, unique writer and independent required downstream reviewer")
+    return None
+
+
+def _benchmark_candidates(leaves, capability, declared):
+    if any("capability" in item and ("ref" in item or item.get("role", "tool") != "tool") for item in leaves):
+        raise ValueError("Agent leaf declares a tool capability where an Agent receipt is required")
+    if any("capability" not in item and has_workspace_permission((item.get("permissions") or {}).get("write")) for item in leaves):
+        raise ValueError("Benchmark does not permit workspace writers")
+    if not isinstance(capability, str) or not capability.startswith("job."):
+        raise ValueError("Benchmark requires a Job capability")
+    jobs = [item for item in leaves if item.get("capability") == capability]
+    planners = [item for item in leaves if item.get("role") == "experiment-planner" and _readonly(item)]
+    reviewers = [item for item in leaves if _required_review(item)]
+    if declared is not None:
+        bound = BenchmarkRoles(**_bindings(declared, BenchmarkRoles._fields, "benchmark_roles"))
+        jobs = [item for item in jobs if item["path"] == bound.job]
+        planners = [item for item in planners if item["path"] == bound.planner]
+        reviewers = [item for item in reviewers if item["path"] == bound.reviewer]
+    return jobs, planners, reviewers
+
+
+def resolve_benchmark_roles(leaves, rule, *, declared=None) -> tuple[dict, dict, dict]:
+    ancestry = ancestors_map(leaves)
+    jobs, planners, reviewers = _benchmark_candidates(leaves, (rule.get("benchmark") or {}).get("capability"), declared)
+    chains = ((job, plan, review) for plan in planners for job in jobs if job["path"] in ancestry[plan["path"]]
+              for review in reviewers if plan["path"] in ancestry[review["path"]] and _independent(plan, review))
+    result = next(chains, None)
+    if result is None or next(chains, None) or rule.get("feedback_node") != result[2]["path"]:
+        raise ValueError("Benchmark workflow differs from its Job grant or independent review contract")
+    return result
+
+
+def verify_compiled_roles(composition: dict) -> None:
+    """Check root declarations before hashing, without consulting a live run or catalog."""
+    if any("stage" in node and (node["kind"] != "agent" or not isinstance(node["stage"], str) or node["stage"] not in VALID_STAGES)
+           for node in composition["instances"]):
+        raise ValueError("Invalid agent stage")
+    if "trial_roles" in composition:
+        declared = _bindings(composition["trial_roles"], TrialRoles._fields, "trial_roles")
+        resolve_trial_roles(flatten_composition_leaves(composition), declared=declared)
+    if "benchmark_roles" in composition:
+        roles = _bindings(composition["benchmark_roles"], BenchmarkRoles._fields, "benchmark_roles")
+        leaves = flatten_composition_leaves(composition)
+        capability = next((item.get("capability") for item in leaves if item["path"] == roles["job"]), None)
+        resolve_benchmark_roles(leaves, {"benchmark": {"capability": capability}, "feedback_node": roles["reviewer"]},
+                                declared=roles)
+
+
+def _verify_workspace_loop(leaves, blind_paths, ancestry) -> None:
+    writers = [leaf for leaf in leaves if is_workspace_writer_leaf(leaf)]
+    if len(writers) != 1:
+        raise ValueError("Workspace loop requires a unique workspace writer")
+    writer, = writers
+    if not any(_required_review(r) and _independent(writer, r) and writer["path"] in ancestry[r["path"]]
+               and r["path"] not in blind_paths for r in leaves):
+        raise ValueError("Workspace loop requires an independent required downstream reviewer")
+    if not blind_paths <= ancestry[writer["path"]]:
+        raise ValueError("Blind proposals must precede the workspace writer")
+
+
+def _verify_blind(leaves, paths, ancestry):
+    if paths - ancestry.keys():
+        raise ValueError("Unknown blind leaf")
+    # A purely read-only graph may narrow existing read scopes to a blind text projection.
+    writers = {item["path"] for item in leaves if is_workspace_writer_leaf(item)}
+    for leaf in leaves:
+        if leaf["path"] in paths and (not _readonly(leaf) or writers & ancestry[leaf["path"]]
+                                     or (writers and has_workspace_permission(leaf["permissions"]["read"]))):
+            raise ValueError("blind_problem_brief cannot access a workspace or writer evidence")
+
+
+def admit_workflow_topology(leaves, *, runtime_kind=None, bindings=None, blind_paths=frozenset(), rule=None) -> TrialRoles | None:
+    """Verify the effective graph after projection and loop selection."""
+    bindings, rule = bindings or {}, rule or {}
+    ancestry = ancestors_map(leaves)
+    _verify_blind(leaves, blind_paths, ancestry)
+    if "benchmark" in rule:
+        if "benchmark_roles" in bindings and not isinstance(bindings["benchmark_roles"], dict):
+            raise ValueError("Invalid benchmark_roles declaration")
+        if blind_paths or "trial_roles" in bindings:
+            raise ValueError("Blind projections and trial_roles are incompatible with benchmark loops")
+        resolve_benchmark_roles(leaves, rule, declared=bindings.get("benchmark_roles"))
+        return None
+    if "benchmark_roles" in bindings:
+        raise ValueError("benchmark_roles require a benchmark loop")
+    if runtime_kind in {"optimization-loop", "workspace-loop"}:
+        _verify_workspace_loop(leaves, blind_paths, ancestry)
+    return _admit_trial(leaves, runtime_kind, bindings, blind_paths)
+
+
+def _admit_trial(leaves, runtime_kind, bindings, blind_paths):
+    if runtime_kind == "workspace-loop" and (blind_paths or "trial_roles" in bindings):
+        raise ValueError("Blind projections and trial_roles are incompatible with workspace-loop")
+    if blind_paths and runtime_kind == "optimization-loop":
+        proposals = [item for item in leaves if item["path"] in blind_paths and item["role"] in PLANNER_ROLES]
+        if len(proposals) != 1 or "trial_roles" in bindings or resolve_trial_roles(leaves, blind_paths=blind_paths):
+            raise ValueError("Blind optimization forks require a single blind proposal and no trial_roles")
+        return None
+    if "trial_roles" in bindings and not isinstance(bindings["trial_roles"], dict):
+        raise ValueError("Invalid trial_roles declaration")
+    return resolve_trial_roles(leaves, declared=bindings.get("trial_roles"), blind_paths=blind_paths,
+                               require_trial=runtime_kind == "optimization-loop")
+
+
+def compiled_semantic_summary(composition: dict, *, runtime_kind=None, protected_projections=None,
+                              revise_from=None, final_accept=None) -> dict:
+    """Derive stable comparison fields from compiled instances and host policy."""
+    verify_compiled_roles(composition)
+    leaves = flatten_composition_leaves(composition)
+    protected = dict(sorted((protected_projections or {}).items()))
+    blind = frozenset(p for p, mode in protected.items() if mode == "blind_problem_brief")
+    if "benchmark_roles" in composition:
+        slots = None
+        if blind:
+            raise ValueError("Blind projections are incompatible with benchmark loops")
+    else:
+        slots = admit_workflow_topology(leaves, runtime_kind=runtime_kind, bindings=composition, blind_paths=blind)
+    writers = [item for item in leaves if is_workspace_writer_leaf(item)]
+    reviews = [item for item in leaves if _required_review(item)]
+    root = next(node for node in composition["instances"] if node["path"] == "root")
+    if revise_from is not None and revise_from not in {item["path"] for item in leaves}:
+        raise ValueError("revise_from must select a compiled leaf")
+    return {
+        "runtime_kind": runtime_kind or ("optimization-loop" if slots else "custom-unclassified"),
+        "workspace_writers": sorted(item["path"] for item in writers),
+        "required_reviewers": sorted(item["path"] for item in reviews),
+        "reviewer_independence": {r["path"]: all(_independent(w, r) for w in writers)
+                                  for r in sorted(reviews, key=lambda item: item["path"])},
+        "trial_slots": slots._asdict() if slots else None,
+        "revise_from": revise_from if revise_from is not None else slots.planner if slots else None,
+        "protected_projections": protected,
+        "external_capabilities": sorted({item["capability"] for item in leaves if "capability" in item}),
+        "output_ports": sorted(root["outputs"]),
+        "final_accept": dict(final_accept) if isinstance(final_accept, dict) else final_accept,
+    }
 
 
 class RouteBlocked(ValueError):

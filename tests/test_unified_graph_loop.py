@@ -1461,3 +1461,87 @@ def test_nested_join_exports_only_its_declared_evidence():
         {"path": "audit", "kind": "agent", "depends_on": ["study"]},
     ])
     assert plan.leaf_dependencies() == {"seed": [], "study/sample": ["seed"], "audit": ["study/sample"]}
+
+
+def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contracts(base, monkeypatch):
+    from types import SimpleNamespace
+
+    from fixtures.workflow_support import grant, leaf
+
+    from ergora.autopilot import (
+        _admission,
+        _agent_receipts,
+        _feedback,
+        _handoff_payloads,
+        _routing,
+        _scheduler,
+        _task_context,
+        _tasks,
+        _upstream,
+        benchmark,
+        tool_nodes,
+    )
+    from ergora.definitions import graph_contracts
+
+    state, extra, _ = base
+    planner, _, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    roles = {"job": "root/measure", "planner": "root/design", "reviewer": "root/judge"}
+    document = definition("paired", [
+        {"id": "measure", "operation": "tool", "capability": "job.local",
+         "depends_on": [], "inputs": {"request": {"input": "request"}}},
+        {**leaf("design", planner), "role": "experiment-planner", "depends_on": ["measure"]},
+        {**leaf("aux", extra), "depends_on": ["design"]},
+        {**leaf("judge", reviewer), "depends_on": ["aux"]},
+    ])
+    document["inputs"].append("request")
+    document["permissions"]["shell"] = True
+    document["benchmark_roles"] = roles
+    imported(base, document)
+    compiled = workflows.preview(state.root, "paired", "1.0.0", {**grant(), "permissions": document["permissions"]})
+    leaves = _scheduler.extract_leaves(compiled)
+    job, plan, aux, review = leaves
+    candidate = "c" * 64
+    rule = {"benchmark": {"capability": "job.local", "candidates": [candidate]}, "feedback_node": roles["reviewer"],
+            "metric": "rate", "target": 10, "comparison": "at_least"}
+    with pytest.raises(ValueError, match="Benchmark"):
+        benchmark.slots(leaves, rule)
+    run = engine._admission_stub_run({"loop": rule}, leaves, admission={})
+    engine._admit_topology(run, compiled, {})
+    assert benchmark.run_slots(run) == (job, plan, review)
+    assert run["admission"]["benchmark_roles"] == roles
+    assert _handoff_payloads._bound_stages(run)[plan["path"]] == "planning"
+    inferred = engine._admission_stub_run({"loop": rule}, [job, plan, {**review, "depends_on": [plan["path"]]}], admission={})
+    engine._admit_topology(inferred, {"root": compiled["root"]}, {})
+    assert inferred["admission"]["benchmark_roles"] == roles
+    for invalid in ({**roles, "job": plan["path"]}, {**roles, "planner": aux["path"]}):
+        with pytest.raises(ValueError):
+            graph_contracts.verify_compiled_roles({**compiled, "benchmark_roles": invalid})
+    with pytest.raises(ValueError, match="benchmark_roles"):
+        _admission.verify_manifest_roles(compiled, {**run, "admission": {}}, leaves)
+    with pytest.raises(ValueError, match="Benchmark"):
+        graph_contracts.admit_workflow_topology(leaves, rule={**rule, "feedback_node": aux["path"]}, bindings=compiled)
+    run.update(round=1, round_history=[], node_states={item["path"]: {"status": "completed"} for item in leaves})
+    monkeypatch.setattr(_task_context, "_opening_task", lambda *a, **kw: _routing.LeafTask(b"opening", 7))
+    auxiliary = {**aux, "role": "analyst"}
+    run["leaves"] = [job, plan, auxiliary, review]
+    assert _tasks.build_leaf_task(run, auxiliary).content == b"opening"
+    for decision in (plan, review):
+        assert _tasks.build_leaf_task(run, decision).content.rstrip().endswith(benchmark.trial_response_contract(decision["role"]))
+    assert _task_context._benchmark_diagnostic_context(run, job["path"], {}) == {}
+    observed = {"trial": {"parameters": {"mode": "diagnostic"}}, "receipt": "d" * 64}
+
+    def verify(state, run, producer, nstate, consumer):
+        response = observed if producer == job else {"candidate": candidate}
+        data = {"artifacts": {"response": json.dumps(response)}}
+        return _agent_receipts.VerifiedLeafReceipt({}, data, {}, b"", 1), {}
+
+    monkeypatch.setattr(_feedback, "_original_upstream_evidence", verify)
+    receipts = {}
+    result = _upstream._benchmark_diagnostics(SimpleNamespace(state=state), run, review, receipts)
+    assert result["diagnostic_stdout_sha256"] == observed["receipt"]
+    assert set(receipts) == {job["path"], plan["path"]}
+    side = {**job, "path": "root/extra"}
+    run["leaves"] = [job, plan, side, {**review, "depends_on": [plan["path"]]}]
+    run["admission"]["tool_bindings"] = {side["path"]: {"capability": "job.local"}}
+    run.update(project="demo", project_revision=1, run_id="test", manifest_digest="manifest")
+    assert "parameters" not in tool_nodes.request(state, run, side, "other")

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
-from typing import Any, TypedDict, Unpack
+from typing import Any, NamedTuple, TypedDict, Unpack
 from urllib.parse import urlsplit
 
 import ergora.definitions.agents as agent_definitions
@@ -23,7 +23,7 @@ import ergora.definitions.bundles as definition_bundles
 import ergora.definitions.skills as skill_assets
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
-from ergora.definitions.graph_contracts import fixed_check_review
+from ergora.definitions import graph_contracts
 from ergora.storage.artifacts import validated_handles
 from ergora.storage.assets import (
     MAX_TREE_BYTES,
@@ -88,35 +88,12 @@ _REVISION_PLAN = {
 }
 
 
-_PRESET_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-_PRESET_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 LEAF_PROJECTION_MODES = frozenset({
     "default",
     "reviewer_factual_manifest",
     "blind_problem_brief",
     "lead_calibration",
 })
-
-
-def _preset_id(value: object, label: str) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= 64 or _PRESET_ID_RE.fullmatch(value) is None:
-        raise ValueError(f"{label} must be a canonical lowercase kebab identifier: {value!r}")
-    return value
-
-
-def _preset_version(value: object, label: str) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= 64 or _PRESET_VERSION_RE.fullmatch(value) is None:
-        raise ValueError(f"{label} must be a valid semantic version: {value!r}")
-    return value
-
-
-def _preset_leaf_path(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.startswith("root/"):
-        raise ValueError(f"{label} must be a root-anchored leaf path: {value!r}")
-    parts = value.split("/")
-    if len(parts) < 2 or any(not 1 <= len(part) <= 64 or _PRESET_ID_RE.fullmatch(part) is None for part in parts):
-        raise ValueError(f"{label} must contain valid path segments: {value!r}")
-    return value
 
 
 def _preset_catalog() -> dict:
@@ -159,14 +136,14 @@ class _PresetBundles:
             if not isinstance(selector, str) or selector in seen:
                 raise ValueError(f"Invalid or duplicate {label}: {selector!r}")
             seen.add(selector)
-            identity = _preset_id(selector, label)
+            identity = graph_contracts.preset_id(selector, label)
             relative = definition_bundles.relative_path(f"{kind}s/{identity}", label)
             source = self._directory / relative
             if source not in self._cache:
                 materialized = definition_bundles.materialize_shared_skills(
                     source, manifest, self._shared_source, partial(self._destination, relative),
                 )
-                document = inspect(materialized)
+                document = inspect(materialized, material=True)
                 if document["definition"]["id"] != identity:
                     raise ValueError(f"{label} differs from the bundle manifest: {selector!r}")
                 self._cache[source] = document
@@ -204,16 +181,6 @@ def preset_reference(directory: Path, kind: str, selector: str) -> dict:
         return _reference(document, kind)
 
 
-def _has_context_resource(doc: dict[str, Any] | None) -> bool:
-    if not isinstance(doc, dict):
-        return False
-    resources = doc.get("resources")
-    if not isinstance(resources, list):
-        defn = doc.get("definition")
-        resources = defn.get("resources") if isinstance(defn, dict) else None
-    return isinstance(resources, list) and any(isinstance(r, dict) and r.get("kind") == "context" for r in resources)
-
-
 def _preset_workflow_leaf_nodes(
     agents_by_id: dict[str, dict[str, Any]],
     workflows_by_id: dict[str, dict[str, Any]],
@@ -222,7 +189,7 @@ def _preset_workflow_leaf_nodes(
     leaves: dict[str, tuple[dict[str, Any], bool]] = {}
 
     def _walk(doc: dict[str, Any], prefix: str, inherited_context: bool) -> None:
-        has_context = inherited_context or _has_context_resource(doc)
+        has_context = inherited_context or graph_contracts.has_context_resource(doc)
         for node in doc["definition"]["nodes"]:
             child_path = f"{prefix}/{node['id']}"
             ref = node.get("ref")
@@ -235,17 +202,10 @@ def _preset_workflow_leaf_nodes(
                     _walk(child_doc, child_path, has_context)
             elif ref.get("kind") == "agent":
                 agent_doc = agents_by_id.get(ref_id)
-                leaves[child_path] = (node, has_context or _has_context_resource(agent_doc))
+                leaves[child_path] = (node, has_context or graph_contracts.has_context_resource(agent_doc))
 
     _walk(root_doc, "root", False)
     return leaves
-
-
-def _has_workspace_permission(scopes: Any) -> bool:
-    return isinstance(scopes, list) and any(
-        isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
-        for item in scopes
-    )
 
 
 def _validate_preset_projection_leaf(
@@ -261,7 +221,7 @@ def _validate_preset_projection_leaf(
         raise ValueError(f"{label} leaf {path} has invalid permissions")
     if mode == "blind_problem_brief":
         if (
-            _has_workspace_permission(perms.get("read"))
+            graph_contracts.has_workspace_permission(perms.get("read"))
             or bool(perms.get("write"))
             or bool(perms.get("shell"))
             or bool(perms.get("network"))
@@ -289,7 +249,7 @@ def _validate_preset_leaf_projections(
         raise ValueError(f"{label} must be a non-empty mapping")
     validated: dict[str, str] = {}
     for raw_key, raw_mode in raw.items():
-        path = _preset_leaf_path(raw_key, f"{label} key")
+        path = graph_contracts.preset_leaf_path(raw_key, f"{label} key")
         if not isinstance(raw_mode, str) or raw_mode not in LEAF_PROJECTION_MODES:
             raise ValueError(f"{label}[{path!r}] must be one of {sorted(LEAF_PROJECTION_MODES)}: {raw_mode!r}")
         if leaf_nodes is not None:
@@ -330,6 +290,14 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 item["leaf_projections"] = _validate_preset_leaf_projections(
                     identity, entry["leaf_projections"], leaf_nodes=leaf_nodes,
                 )
+            if "trial_roles" in entry:
+                definition = root["definition"]
+                grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+                drafts = {_ref_key(_reference(doc, kind)): doc for kind, docs in (("agent", agent_docs), ("workflow", wf_docs))
+                          for doc in docs}
+                compiled = _compile_candidate(directory, root, grant, drafts)
+                graph_contracts.verify_compiled_roles({**compiled, "trial_roles": entry["trial_roles"]})
+                item["trial_roles"] = dict(entry["trial_roles"])
             items.append(item)
     return items
 
@@ -428,8 +396,8 @@ def presets_by_id() -> dict[str, dict]:
 def _preset_root_identity(root: object) -> tuple[str, str, str]:
     if not isinstance(root, dict) or root.get("kind") not in (None, "workflow"):
         raise ValueError("Preset projections require a workflow root reference")
-    identity = _preset_id(root.get("id"), "Workflow root ID")
-    version = _preset_version(root.get("version"), "Workflow root version")
+    identity = graph_contracts.preset_id(root.get("id"), "Workflow root ID")
+    version = graph_contracts.preset_version(root.get("version"), "Workflow root version")
     digest = root.get("digest")
     if not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
         raise ValueError("Workflow root digest must be a lowercase SHA-256")
@@ -659,7 +627,7 @@ def _skill_attachment_text(raw: bytes, name: str) -> str:
 
 
 def _shared_skill_resource(directory: Path, identity: str, pin: dict, *, inline: bool) -> dict:
-    _preset_id(identity, "Shared Skill ID")
+    graph_contracts.preset_id(identity, "Shared Skill ID")
     tree = directory / identity
     digest, files, directories = inventory_tree(tree, reject_symlink_ancestors=True, max_directories=500, max_depth=32)
     provenance = {}
@@ -761,6 +729,14 @@ class _ReferenceUnavailable(ValueError):
     def __init__(self, reference: dict, path: str, error: Exception):
         super().__init__(str(error))
         self.reference, self.path = reference, path
+
+
+class _Inheritance(NamedTuple):
+    materials: list[dict]
+    permissions: dict
+    scopes: list[dict]
+    lineage: tuple
+    project: bool
 
 
 class _Compilation:
@@ -887,19 +863,12 @@ class _Compilation:
     def _prompt(materials: list[dict]) -> str:
         return "\n\n".join(_render_resource(item) for item in materials)
 
-    def _workflow(self, document: dict, path: str, inherited: list[dict], ceiling: dict,
-                  scopes: list[dict], lineage: tuple, inputs: dict, dependencies: list[str], *, project: bool) -> None:
+    def _workflow(self, document: dict, path: str, parent: _Inheritance, inputs: dict, dependencies: list[str]) -> None:
+        inherited, ceiling, scopes, lineage, project = parent
         self.path = path
         definition = document["definition"]
-        if path != "root" and "completion" in definition:
-            raise ValueError(f"Only the root workflow can declare a completion policy: {path}")
-        schema_version = definition.get("schema_version")
-        if type(schema_version) is not int or schema_version != 1:
-            raise ValueError(f"Unsupported Workflow definition schema version: {schema_version!r}")
         reference = _reference(document, "workflow")
-        identity = (reference["id"], reference["version"], reference["digest"])
-        if identity in lineage:
-            raise ValueError(f"Workflow reference cycle at {path}")
+        identity = graph_contracts.workflow_identity(reference, definition, path, lineage)
         permissions = definition["permissions"]
         within(permissions, ceiling, path)
         scope = {"path": path, "limits": definition["limits"], "depth": len(path.split("/")) - 1,
@@ -924,6 +893,7 @@ class _Compilation:
             }
         self.instances.append(instance)
         nodes = {node["id"]: node for node in definition["nodes"]}
+        context = _Inheritance(materials, permissions, scopes, (*lineage, identity), project)
         for level in levels:
             for name in level:
                 node, child_path = nodes[name], f"{path}/{name}"
@@ -943,45 +913,45 @@ class _Compilation:
                                               if node["operation"] == "choose-agent" else {})})
                 elif node["ref"]["kind"] == "workflow":
                     child = self._resolve(node["ref"], child_path, project=project)
-                    self._workflow(child, child_path, materials, permissions,
-                                   scopes, (*lineage, identity), node["inputs"], dependencies,
-                                   project=project and not self._replaces(node["ref"], project))
+                    nested = context._replace(project=project and not self._replaces(node["ref"], project))
+                    self._workflow(child, child_path, nested, node["inputs"], dependencies)
                 else:
-                    self._count(scopes, child_path)
-                    child = self._resolve(node["ref"], child_path)
-                    if node["role"] not in child["definition"]["roles"]:
-                        raise ValueError(f"Agent role not supported at {child_path}: {node['role']}")
-                    within(node["permissions"], permissions, child_path)
-                    selected = _materials(materials, child, "agent", child_path, self.attached.get(child_path, ()))
-                    _readable(selected, node["permissions"], child_path)
-                    prompt = self._prompt(selected)
-                    size = len(prompt.encode("utf-8"))
-                    for active in scopes:
-                        active["material_bytes"] += size
-                        if active["material_bytes"] > active["limits"]["material_bytes"]:
-                            raise _MaterialLimitExceeded({"path": child_path, "ref": node["ref"],
-                                "resources": selected, "material_bytes": size}, active)
-                    self.instances.append({"path": child_path, "parent": path, "kind": "agent", "ref": node["ref"],
-                                           "role": node["role"], "backend_request": child["definition"]["backend"],
-                                           **({"invocation_minimum": child["definition"]["invocation_minimum"]}
-                                              if "invocation_minimum" in child["definition"] else {}),
-                                           **({"review_requirement": node["review_requirement"]}
-                                              if "review_requirement" in node else {}),
-                                           **({"required_flow_map": node["required_flow_map"]}
-                                              if "required_flow_map" in node else {}),
-                                           **({"route_choices": route_choices[name]} if name in route_choices else {}),
-                                           "depends_on": dependencies, "inputs": node["inputs"], "outputs": ["result"],
-                                           "permissions": node["permissions"], "resources": selected, "prompt": prompt,
-                                           "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-                                           "material_bytes": size,
-                                           "concurrency_scopes": [{"path": active["path"], "limit": active["limits"]["concurrency"]}
-                                                                  for active in scopes]})
+                    self._agent(node, child_path, context, dependencies, route_choices)
         instance["usage"] = {key: scope[key] for key in ("instances", "material_bytes")}
         scope["complete"] = True
 
+    def _agent(self, node: dict, child_path: str, context: _Inheritance, dependencies: list[str], route_choices: dict) -> None:
+        path, name, scopes = child_path.rsplit("/", 1)[0], node["id"], context.scopes
+        self._count(scopes, child_path)
+        child = self._resolve(node["ref"], child_path)
+        if node["role"] not in child["definition"]["roles"]:
+            raise ValueError(f"Agent role not supported at {child_path}: {node['role']}")
+        within(node["permissions"], context.permissions, child_path)
+        selected = _materials(context.materials, child, "agent", child_path, self.attached.get(child_path, ()))
+        _readable(selected, node["permissions"], child_path)
+        prompt = self._prompt(selected)
+        size = len(prompt.encode("utf-8"))
+        for active in scopes:
+            active["material_bytes"] += size
+            if active["material_bytes"] > active["limits"]["material_bytes"]:
+                raise _MaterialLimitExceeded({"path": child_path, "ref": node["ref"],
+                    "resources": selected, "material_bytes": size}, active)
+        self.instances.append({"path": child_path, "parent": path, "kind": "agent", "ref": node["ref"],
+                               "role": node["role"], "backend_request": child["definition"]["backend"],
+                               **({"invocation_minimum": child["definition"]["invocation_minimum"]}
+                                  if "invocation_minimum" in child["definition"] else {}),
+                               **{key: node[key] for key in ("stage", "review_requirement", "required_flow_map") if key in node},
+                               **({"route_choices": route_choices[name]} if name in route_choices else {}),
+                               "depends_on": dependencies, "inputs": node["inputs"], "outputs": ["result"],
+                               "permissions": node["permissions"], "resources": selected, "prompt": prompt,
+                               "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                               "material_bytes": size,
+                               "concurrency_scopes": [{"path": active["path"], "limit": active["limits"]["concurrency"]}
+                                                      for active in scopes]})
+
     def walk(self, document: dict, *, project=False) -> None:
-        self._workflow(document, "root", [], self.grant["permissions"], [self.total], (),
-                       {name: {"input": name} for name in document["definition"]["inputs"]}, [], project=project)
+        context = _Inheritance([], self.grant["permissions"], [self.total], (), project)
+        self._workflow(document, "root", context, {name: {"input": name} for name in document["definition"]["inputs"]}, [])
         self.total["complete"] = True
 
     def compile(self, document: dict) -> dict:
@@ -1002,7 +972,9 @@ class _Compilation:
                         **({"selector": item["selector"]} if "selector" in item else {})}
                        for item in resources] for path, resources in self.attached.items()
             }
-        fixed_check_review(result)
+        result.update({k: v for k, v in document["definition"].items() if k in {"trial_roles", "benchmark_roles"}})
+        graph_contracts.verify_compiled_roles(result)
+        graph_contracts.fixed_check_review(result)
         return {**result, "preview_sha256": hashlib.sha256(_encoded(result)).hexdigest()}
 
 
@@ -1330,7 +1302,7 @@ def _resolve_origin(
     if not isinstance(definition_ref, dict) or not isinstance(raw_path, str):
         raise ValueError(f"Invalid {label} source metadata: {origin!r}")
     if str(origin.get("uri", "")).startswith("definitions/shared-skills/"):
-        identity = _preset_id(origin["resource_id"], "Shared Skill ID")
+        identity = graph_contracts.preset_id(origin["resource_id"], "Shared Skill ID")
         if raw_path != f"leaf-skills/{identity}":
             raise ValueError("Invalid frozen shared Skill path")
         digest, members = skill_assets.digest_tree(check_input_path(root / raw_path, root))
@@ -1560,7 +1532,7 @@ def compile_input(composition: dict, instance: str, task: bytes, max_prompt_byte
     shared_task_bytes = options.get("shared_task_bytes")
     contracts.validate(max_prompt_bytes, contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"], "Input byte limit")
     contracts.validate(input_origin, contracts.COMPOSITION_INPUT["properties"]["input_origin"], "Input origin")
-    if input_origin == "operator-supplied" and fixed_check_review(composition) is not None:
+    if input_origin == "operator-supplied" and graph_contracts.fixed_check_review(composition) is not None:
         raise ValueError("A fixed-check review leaf must receive its task from the original gated graph")
     if len(task) > contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]:
         raise PromptCapacityError("Composition task exceeds the supported input byte limit")

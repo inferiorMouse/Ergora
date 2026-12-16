@@ -3129,3 +3129,19 @@ def test_interrupted_stop_fences_final_approval(owner_at_final_gate, monkeypatch
         _approve_owner(reopened, pending)
     assert engine.advance_run(reopened, directory.name)["status"] == "stopped"
     assert not any(e["event"] == "run_completed" for e in persistence.events(directory))
+
+
+def test_declared_handoff_stage_precedes_role_and_name_without_changing_receipts():
+    from ergora.autopilot import _handoff_payloads
+
+    leaves = [{"path": "root/review-spec", "stage": "execution"}, {"path": "root/plan", "stage": "contract"},
+              {"path": "root/review-design", "stage": "planning"}, {"path": "root/assess"}]
+    run = {"leaves": leaves, "run_id": "handoff", "project": "demo", "round": 1, "manifest_digest": "m"}
+    receipts = [{"node": item["path"], "short_node": item["path"][5:], "role": "reviewer", "agent_run_id": "a",
+                 "input_digest": "b", "result_sha256": "c", "verdict": "approve", "summary": "ok"} for item in leaves]
+    digest = canonical_sha256(receipts)
+    payload = _handoff_payloads._build_development_work_payload(run, {}, receipts, "", digest)
+    assert canonical_sha256(receipts) == digest == payload["task_draft_scaffold"]["source_proposal"]["receipts_sha256"]
+    assert {key: [row["node"] for row in rows] for key, rows in payload["stage_receipts"].items()} == {
+        "other": ["root/review-spec"], "contract": ["root/plan"], "planning": ["root/review-design"], "review": ["root/assess"],
+    }

@@ -4,6 +4,16 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Workflow role bindings
+
+Trial and benchmark workflows can bind roles at the root. Compilation checks capabilities, dependency order and independent review. Admission freezes the bindings and checks blind projections. Replay accepts earlier manifests without declarations. Only the bound planner receives the trial ledger. Other readers before the writer can use the verified incumbent. Readers after the writer use recorded producer evidence. Explicit Agent stages control handoff grouping without changing the source receipts.
+
+All seven presets passed installation, compilation and a comparison of admission against the semantic summary. Only the engineering review bundle changed digest. Its architecture and correctness Skills now flag hardcoded graph assumptions. Correctness review also covers side effects in read-only operations. Preset synchronization used the original source tree as its baseline. A separate check rejected 26 invalid Skill changes.
+
+On NFS, the native no-replace operation returned EINVAL for files and directories. Publication succeeded for both new targets and preserved both existing targets. The fallback links files exclusively. Directory publication checks for an existing entry before renaming. Concurrent publishers must serialize this operation because another process could create an empty directory between the check and rename.
+
+The ten selected suites collected 929 cases. The first pass found a pinned version mismatch, an incomplete preverification fixture and an adjacent-pair lint violation. After correction, all 469 Git-independent cases passed, including 120 architecture and governance checks. Ruff, Pyright and the bilingual code map check passed. The remaining 435 Git fixture cases and 25 Git archive checks still need an environment that permits those commands. External confidentiality patterns were unavailable.
+
 ## Resource and recovery tests
 
 The generated path checks first failed on mixed-case code suffixes under `docs/` and `.github/`. Review plans and Autopilot now count those files as source after checking generated files and tests. Pure renames retain their own category.

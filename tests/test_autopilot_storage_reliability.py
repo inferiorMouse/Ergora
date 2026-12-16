@@ -2349,6 +2349,15 @@ def test_tool_grant_change_invalidates_preverification(tmp_path):
     (tl_run_dir / "tool-grant.json").write_text('{"g":22}', encoding="utf-8")
     tk2 = _preverify._leaf_receipt_state_key(engine.ExecContext(tl_state, tl_run_dir), tl_run, tl_leaf)
     assert tk1 is not None and tk2 is not None and tk1 != tk2
+    writer = {"path": "root/author", "depends_on": []}
+    middle = {"path": "root/check", "depends_on": [writer["path"]]}
+    tl_leaf["depends_on"] = [middle["path"]]
+    tl_run["leaves"] = [writer, middle, tl_leaf]
+    tl_run["node_states"][writer["path"]] = {"workspace_artifact": {"sha256": "a" * 64}}
+    ctx = engine.ExecContext(tl_state, tl_run_dir)
+    initial = _preverify._leaf_receipt_state_key(ctx, tl_run, tl_leaf)
+    tl_run["node_states"][writer["path"]]["workspace_artifact"]["sha256"] = "b" * 64
+    assert initial and _preverify._leaf_receipt_state_key(ctx, tl_run, tl_leaf) != initial
 
 
 def test_empty_commit_materializes_for_isolated_acceptance(tmp_path):
@@ -2362,3 +2371,43 @@ def test_empty_commit_materializes_for_isolated_acceptance(tmp_path):
     ok, manifest, error = ws_objects._materialize_commit_readonly(repo, head, target, deadline=None, stop_requested=None)
     assert ok, error
     assert manifest == {} and not list(target.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux renameat2")
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+def test_exclusive_publication_on_nfs(tmp_path, monkeypatch, directory, existing):
+    import ctypes
+    from types import SimpleNamespace
+
+    def unsupported(src_fd, source, dst_fd, dest, flags):
+        assert src_fd == dst_fd == fd and (source, dest, flags) == (b"stage", b"target", 1)
+        ctypes.set_errno(errno.EINVAL)
+        return -1
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(renameat2=unsupported))
+    staged, destination = tmp_path / "stage", tmp_path / "target"
+    if directory:
+        staged.mkdir()
+        (staged / "child").write_bytes(b"new")
+    else:
+        staged.write_bytes(b"new")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if existing:
+            if directory:
+                destination.mkdir()
+            else:
+                destination.write_bytes(b"original")
+            before = destination.stat().st_ino
+            with pytest.raises(FileExistsError) as error:
+                assets.rename_exclusive(Path("stage"), Path("target"), dir_fd=fd)
+            assert error.value.errno == errno.EEXIST
+            assert destination.stat().st_ino == before and staged.exists()
+            assert not list(destination.iterdir()) if directory else destination.read_bytes() == b"original"
+        else:
+            assets.rename_exclusive(Path("stage"), Path("target"), dir_fd=fd)
+            assert not staged.exists()
+            assert (destination / "child" if directory else destination).read_bytes() == b"new"
+    finally:
+        os.close(fd)

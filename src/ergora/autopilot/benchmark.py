@@ -27,6 +27,7 @@ from pathlib import Path
 
 from ergora.agents import job_tool
 from ergora.autopilot.experiment_cards import validate_ceiling
+from ergora.definitions import graph_contracts
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
 _TRIAL_KEYS = {"experiment-planner": ["candidate"], "reviewer": ["candidate", "metrics"]}
@@ -67,18 +68,21 @@ def _positive(value):
     return type(value) in (float, int) and 0 < value <= 2**53 - 1
 
 
-def slots(leaves, rule):
-    """Bind the granted Job and independent decisions in frozen dependency order."""
-    if len(leaves) != 3:
-        raise ValueError("Benchmark requires a Job, planner and reviewer")
-    job, plan, review = leaves
-    if (job.get("capability") != rule["benchmark"]["capability"] or job["depends_on"]
-            or plan["role"] != "experiment-planner" or plan["depends_on"] != [job["path"]]
-            or review["role"] != "reviewer" or review.get("review_requirement") != "required"
-            or set(review["depends_on"]) != {job["path"], plan["path"]} or plan["ref"] == review["ref"]
-            or not plan["readonly_safe"] or not review["readonly_safe"] or rule["feedback_node"] != review["path"]):
-        raise ValueError("Benchmark workflow differs from its Job grant or independent review contract")
-    return job, plan, review
+def slots(leaves, rule, *, declared=None):
+    return graph_contracts.resolve_benchmark_roles(leaves, rule, declared=declared)
+
+
+def run_slots(run):
+    return slots(run["leaves"], run["config"]["loop"], declared=(run.get("admission") or {}).get("benchmark_roles"))
+
+
+def diagnostic_producers(run, path):
+    job, planner, reviewer = run_slots(run)
+    if path == reviewer["path"]:
+        return job, planner
+    if job["path"] in graph_contracts.ancestors_map(run["leaves"])[path]:
+        return (job,)
+    return ()
 
 
 def validate_grant(rule):

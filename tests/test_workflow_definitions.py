@@ -1637,3 +1637,62 @@ def test_shared_skill_freeze_refuses_nonregular_source_member(base, monkeypatch)
     monkeypatch.setattr(workflows, "_PRESETS", presets)
     with pytest.raises(ValueError, match="symlink"):
         workflows.stage_leaf_skills(directory / "stage", {"root/review": ["guide"]}, indexed_leaves=set())
+
+
+def test_role_invariants_reject_invalid_compilation_and_admission(base):
+    from ergora.definitions import graph_contracts as graph
+
+    state, _, _ = base
+    planner, writer, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    writable = {**READ, "write": ["workspace"], "shell": True}
+    proposal = {**leaf("draft", planner), "role": "experiment-planner"}
+    change = {**leaf("change", writer), "role": "implementer", "permissions": writable, "depends_on": ["draft"]}
+    audit = {**leaf("audit", reviewer), "depends_on": ["change"]}
+    roles = {"planner": "root/draft", "writer": "root/change", "reviewer": "root/audit"}
+    document = definition("trial", [proposal, change, audit])
+    document.update(trial_roles=roles, permissions=writable)
+    for idx, violation in enumerate(({"depends_on": []}, {"review_requirement": "advisory"})):
+        bad = deepcopy(document)
+        bad["id"] = f"broken-{idx}"
+        bad["nodes"][-1].update(violation)
+        with pytest.raises(ValueError, match="trial_roles"):
+            imported(base, bad)
+    nested = ref(imported(base, document), "workflow")
+    with pytest.raises(ValueError, match="Only the root workflow"):
+        imported(base, {**definition("outer", [child("inner", nested)]), "permissions": writable})
+    compiled = workflows.preview(state.root, "trial", "1.0.0", {**grant(), "permissions": writable})
+    leaves = graph.flatten_composition_leaves(compiled)
+    plan, edit, judge = leaves
+    ambiguous = [*leaves, {**judge, "path": "root/second"}]
+    assert graph.resolve_trial_roles(ambiguous) is None
+    assert graph.resolve_trial_roles(ambiguous, declared=roles) == tuple(roles.values())
+    for invalid in (ambiguous, [plan, edit, {**judge, "ref": writer}], [*leaves, {**edit, "path": "root/other"}]):
+        with pytest.raises(ValueError):
+            graph.admit_workflow_topology(invalid, runtime_kind="optimization-loop")
+    with pytest.raises(ValueError, match="blind"):
+        graph.admit_workflow_topology(leaves, bindings=compiled, blind_paths=frozenset({plan["path"]}))
+    with pytest.raises(ValueError, match="independent"):
+        graph.admit_workflow_topology([plan, edit], runtime_kind="workspace-loop")
+    with pytest.raises(ValueError, match="trial_roles"):
+        graph.compiled_semantic_summary({**compiled, "trial_roles": {**roles, "writer": "root/missing"}})
+
+
+def test_frozen_manifest_without_roles_or_stage_replays_unchanged(base):
+    from ergora.autopilot import _admission, _scheduler
+
+    state, agent, directory = base
+    doc = definition("unchanged", [leaf("audit", agent)])
+    imported(base, doc)
+    frozen = directory / "frozen"
+    workflows.prepare_manifest(state.root, doc["id"], doc["version"], grant(), frozen)
+    original = (frozen / "composition.json").read_bytes()
+    composition = workflows.inspect_manifest(frozen, material=True)["composition"]
+    assert not {"trial_roles", "benchmark_roles"}.intersection(composition)
+    leaves = _scheduler.extract_leaves(composition)
+    assert all("stage" not in item for item in (*leaves, *composition["instances"]))
+    run = {"leaves": deepcopy(leaves), "admission": {}}
+    _admission.verify_manifest_roles(composition, run, leaves)
+    assert (frozen / "composition.json").read_bytes() == original
+    run["leaves"][0]["stage"] = "planning"
+    with pytest.raises(ValueError, match="stage"):
+        _admission.verify_manifest_roles(composition, run, leaves)
