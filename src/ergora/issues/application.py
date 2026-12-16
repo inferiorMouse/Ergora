@@ -14,6 +14,7 @@ from ergora.issues.snapshots import (
     snapshot_from_row,
     validate_digest,
 )
+from ergora.storage import candidate_exports as tasks
 from ergora.storage.state import State, now
 
 _SHA = {'type': 'string', 'pattern': '^[a-f0-9]{64}$', 'not': {'pattern': '\\s'}}
@@ -65,8 +66,6 @@ def show(state: State, project_id: str, issue_id: str) -> dict:
 def remote_candidate(state: State, project_id: str, task_id: str, expected_revision: int, *,
                      run_id: str, candidate_sha: str, base_branch: str) -> dict:
     """Compare original exported content with current local and remote refs; persist nothing."""
-    from ergora.storage import candidate_exports as tasks
-
     project = state.project(project_id)
     _revision(project, expected_revision)
     configuration = projects.effective_configuration(project)
@@ -278,8 +277,6 @@ def snapshots(state: State, project_id: str, *, limit: int = 50, after: str | No
 
 def link_task(state: State, project_id: str, digest: str, task_id: str, creation_sha256: str,
               expected_revision: int, reason: str) -> dict:
-    from ergora.storage import candidate_exports as tasks
-
     project = state.project(project_id)
     validate_digest(digest)
     validate_digest(creation_sha256)

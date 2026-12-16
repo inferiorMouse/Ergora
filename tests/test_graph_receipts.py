@@ -1022,9 +1022,13 @@ def test_receipt_recovery_only_accepts_original_receipt_and_reaped_processes(tmp
 
 def test_job_readback_launch_requires_an_original_attempt(tmp_path):
     pytest.importorskip('temporalio')
+    from ergora.agents.sessions.job_readback import CampaignReadback
+    from ergora.graph.receipts import CampaignFiles
+
     state = State(tmp_path)
-    command = [sys.executable, '-P', '-m', 'ergora.agents.sessions.job_readback', str(state.root), 'demo', 'original']
-    result = subprocess.run(command, cwd=state.root, env={**os.environ, 'PYTHONPATH': str(IMPORT_ROOT)},
+    handler = CampaignReadback.__new__(CampaignReadback)
+    handler.files = CampaignFiles(state.root, 'demo', 'original')
+    result = subprocess.run(handler.guard_command(), cwd=state.root, env={**os.environ, 'PYTHONPATH': str(IMPORT_ROOT)},
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
     assert result.returncode == 1
     assert result.stderr.strip() == 'Campaign guard requires an original read attempt'

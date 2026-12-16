@@ -100,11 +100,11 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/repository/repo_views.py`** (373 lines) — Verify and publish sealed repository inventories and Git object descriptors.
   - Public: `verify_repo_materialization()` (L121), `repo_view_inventory_paths()` (L213), `class RepoViewOptions` (L223), `materialize_repo_view()` (L340)
 
-## `agents/sessions` (7 files, 2,137 lines)
+## `agents/sessions` (7 files, 2,140 lines)
 
 - **`src/ergora/agents/sessions/continuations.py`** (321 lines) — Verify continuation ancestry, recipient reservations and campaign releases.
   - Public: `continuation_run_id()` (L18), `released_campaign_slot()` (L42), `continuation_receipt()` (L149), `campaign_recipient_receipt()` (L226), `campaign_preclaim_revoked()` (L297)
-- **`src/ergora/agents/sessions/job_readback.py`** (273 lines) — Own one independently guarded native read for a frozen Campaign task.
+- **`src/ergora/agents/sessions/job_readback.py`** (276 lines) — Own one independently guarded native read for a frozen Campaign task.
   - Public: `class CampaignReadback` (L36)
 - **`src/ergora/agents/sessions/recipient.py`** (256 lines) — Deliver original result and assignment wake intents to their authorized local recipients.
   - Public: `class CodexRecipient` (L37)
@@ -544,10 +544,10 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/interfaces/tui/ui_cli.py`** (290 lines) — CLI subcommands for Ergora's inline TUI, Obsidian theme, and ergonomic shortcuts.
   - Public: `register_doctor_parser()` (L86), `register_ui_parsers()` (L92), `handle_tui()` (L120), `launch_default_tui()` (L142), `handle_doctor()` (L148), `handle_status()` (L175), ... (+3 more)
 
-## `issues` (6 files, 1,767 lines)
+## `issues` (6 files, 1,764 lines)
 
-- **`src/ergora/issues/application.py`** (359 lines) — Project-scoped observations; reading issue text grants no execution authority.
-  - Public: `show()` (L61), `remote_candidate()` (L65), `review_link()` (L146), `link_review()` (L157), `capture()` (L221), `snapshots()` (L259), ... (+3 more)
+- **`src/ergora/issues/application.py`** (356 lines) — Project-scoped observations; reading issue text grants no execution authority.
+  - Public: `show()` (L62), `remote_candidate()` (L66), `review_link()` (L145), `link_review()` (L156), `capture()` (L220), `snapshots()` (L258), ... (+3 more)
 - **`src/ergora/issues/backends.py`** (575 lines) — Issue protocols; each implementation owns its native identity and request paths.
   - Public: `class IssueBackend` (L29), `class GitHubBackend` (L271), `class GitLabBackend` (L477), `for_binding()` (L570)
 - **`src/ergora/issues/identity.py`** (109 lines) — Frozen issue origins, usable by the standard-library native input readers.

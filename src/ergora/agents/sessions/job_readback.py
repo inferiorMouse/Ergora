@@ -72,6 +72,10 @@ class CampaignReadback:
         require_open(guard['work_cutoff_monotonic'])
         return reply
 
+    def guard_command(self) -> list[str]:
+        return [sys.executable, '-P', '-m', 'ergora.agents.sessions.job_readback', str(self.files.home),
+                self.files.project, self.files.campaign]
+
     @activity.defn(name=READBACK_ACTIVITY)
     async def read(self, grant: dict) -> dict:
         info = activity.info()
@@ -88,8 +92,7 @@ class CampaignReadback:
         self.files.write('readback-attempt', {'grant': grant, 'activity_id': info.activity_id,
                                                'worker': process_identity.identity(os.getpid())})
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, '-P', '-m', 'ergora.agents.sessions.job_readback', str(self.files.home),
-            self.files.project, self.files.campaign,
+            *self.guard_command(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True))
         waiter = None

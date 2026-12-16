@@ -100,11 +100,11 @@
 - **`src/ergora/agents/repository/repo_views.py`**（373 行）
   - 公开符号：`verify_repo_materialization()` (L121), `repo_view_inventory_paths()` (L213), `class RepoViewOptions` (L223), `materialize_repo_view()` (L340)
 
-## `agents/sessions`（7 个文件，2,137 行）
+## `agents/sessions`（7 个文件，2,140 行）
 
 - **`src/ergora/agents/sessions/continuations.py`**（321 行）
   - 公开符号：`continuation_run_id()` (L18), `released_campaign_slot()` (L42), `continuation_receipt()` (L149), `campaign_recipient_receipt()` (L226), `campaign_preclaim_revoked()` (L297)
-- **`src/ergora/agents/sessions/job_readback.py`**（273 行）
+- **`src/ergora/agents/sessions/job_readback.py`**（276 行）
   - 公开符号：`class CampaignReadback` (L36)
 - **`src/ergora/agents/sessions/recipient.py`**（256 行）
   - 公开符号：`class CodexRecipient` (L37)
@@ -544,10 +544,10 @@
 - **`src/ergora/interfaces/tui/ui_cli.py`**（290 行）
   - 公开符号：`register_doctor_parser()` (L86), `register_ui_parsers()` (L92), `handle_tui()` (L120), `launch_default_tui()` (L142), `handle_doctor()` (L148), `handle_status()` (L175)，…（另 3 项）
 
-## `issues`（6 个文件，1,767 行）
+## `issues`（6 个文件，1,764 行）
 
-- **`src/ergora/issues/application.py`**（359 行）
-  - 公开符号：`show()` (L61), `remote_candidate()` (L65), `review_link()` (L146), `link_review()` (L157), `capture()` (L221), `snapshots()` (L259)，…（另 3 项）
+- **`src/ergora/issues/application.py`**（356 行）
+  - 公开符号：`show()` (L62), `remote_candidate()` (L66), `review_link()` (L145), `link_review()` (L156), `capture()` (L220), `snapshots()` (L258)，…（另 3 项）
 - **`src/ergora/issues/backends.py`**（575 行）
   - 公开符号：`class IssueBackend` (L29), `class GitHubBackend` (L271), `class GitLabBackend` (L477), `for_binding()` (L570)
 - **`src/ergora/issues/identity.py`**（109 行）
