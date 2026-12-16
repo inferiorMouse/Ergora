@@ -6,6 +6,7 @@ Domain-specific helper functions live under `tests/fixtures/*_support.py`.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,35 +105,52 @@ def review_manifest(tmp_path: Path):
     return make_review_manifest(tmp_path)
 
 
-@pytest.fixture
-def source_task_mcp(tmp_path, monkeypatch):
+@pytest.fixture(scope="session")
+def _staged_task_mcp_interpreter(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    import compileall
     import shutil
     import site
-    import sys
     import venv
 
     from ergora._paths import IMPORT_ROOT
 
     # Exercise canonical -I -m startup with this checkout and the invoking interpreter's SDK.
-    interpreter = tmp_path / "interpreter"
+    interpreter = tmp_path_factory.mktemp("task-mcp-interpreter") / "interpreter"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(interpreter)
     packages, = interpreter.glob("lib/python*/site-packages")
     shutil.copytree(IMPORT_ROOT / "ergora", packages / "ergora", ignore=shutil.ignore_patterns("__pycache__"))
+    # Landlocked children can read this installation but cannot populate its bytecode cache.
+    if not compileall.compile_dir(packages / "ergora", quiet=1, optimize=0):
+        pytest.fail("Failed to compile the staged Ergora package")
     # A worktree venv can itself load the SDK from another site-packages via a .pth file.
     dependencies = dict.fromkeys([*site.getsitepackages(), *(p for p in sys.path if Path(p).name == "site-packages")])
     (packages / "dependencies.pth").write_text("\n".join(dependencies) + "\n", encoding="utf-8", newline="\n")
-    monkeypatch.setattr(sys, "executable", str(interpreter / "bin/python"))
     return interpreter
+
+
+@pytest.fixture
+def source_task_mcp(_staged_task_mcp_interpreter: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(sys, "executable", str(_staged_task_mcp_interpreter / "bin/python"))
+    return _staged_task_mcp_interpreter
 
 
 @pytest.fixture
 def landlocked_task_mcp(source_task_mcp, monkeypatch):
     """Grant the isolated child read access to the staged Python installation."""
+    from importlib.util import find_spec
+
     from ergora.runtime import landlock
 
     build = landlock.build_policy
+    readonly = [source_task_mcp]
+    # The launcher grants sys.prefix, but the SDK can come from a second venv via a .pth file.
+    sdk = find_spec("mcp")
+    if sdk and sdk.origin:
+        packages = Path(sdk.origin).parent.parent
+        if packages.name == "site-packages" and not packages.is_relative_to(sys.prefix):
+            readonly.append(packages)
 
     def with_interpreter(mode, *, extra_readonly_paths, **options):
-        return build(mode, extra_readonly_paths=[*extra_readonly_paths, source_task_mcp], **options)
+        return build(mode, extra_readonly_paths=[*extra_readonly_paths, *readonly], **options)
 
     monkeypatch.setattr(landlock, "build_policy", with_interpreter)

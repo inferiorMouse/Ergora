@@ -16,6 +16,17 @@ from ergora.storage.state import State
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 
 
+def patch_supported_task_mcp_preflight(monkeypatch, *, abi: int = 5) -> None:
+    """Simulate admission only. Native launch tests must probe the real kernel."""
+    from ergora.runtime import landlock
+
+    probe = landlock.LandlockProbe(
+        supported=True, abi_version=abi, platform="linux", machine="x86_64",
+        handled_access_fs=landlock._abi_fs_mask(abi), reason=f"Simulated Linux Landlock ABI v{abi}",
+    )
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
+
+
 def use_host_acceptance_abi(monkeypatch):
     """Exercise the launcher on ABI 1–3 without qualifying production network isolation."""
     from ergora.runtime import landlock
