@@ -98,7 +98,33 @@ def module_name(path: str) -> str:
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _CANONICAL = {"TYPE_CHECKING": "TYPE_CHECKING", "typing": "typing"}
+_LOCAL_TYPING_PATHS = frozenset(("typing.py", "typing/__init__.py", "src/typing.py", "src/typing/__init__.py"))
 _TypeOnly = dict[ast.If, list[ast.expr]]
+
+
+def _class_private(name: str) -> bool:
+    return name.startswith("__") and not name.endswith("__")
+
+
+def _conflicting_bindings(node: ast.AST, guards: dict[str, str]) -> Iterator[str]:
+    names = module_shape.bound_names(node)
+    if isinstance(node, ast.Import):
+        expected = "typing"
+    elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "typing":
+        expected = "TYPE_CHECKING"
+    else:
+        yield from names
+        return
+    for alias, name in zip(node.names, names, strict=True):
+        if _class_private(name) or alias.name != expected or guards.setdefault(name, expected) != expected:
+            yield name
+
+
+def _spellings(names: Iterable[str], prefix: str) -> Iterator[str]:
+    for name in names:
+        yield name
+        if prefix and _class_private(name):
+            yield prefix + name
 
 
 def _safe_guards(tree: ast.AST, local_typing: bool) -> dict[str, str]:
@@ -110,22 +136,21 @@ def _safe_guards(tree: ast.AST, local_typing: bool) -> dict[str, str]:
         return {}
     guards: dict[str, str] = {}
     poisoned: set[str] = set()
-    for node in ast.walk(tree):
+    stack = [(tree, "")]
+    while stack:
+        node, prefix = stack.pop()
         if isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING" and isinstance(node.ctx, ast.Store | ast.Del):
             return {}
-        poisoned.update(param.name for param in getattr(node, "type_params", ()))
-        names = module_shape.bound_names(node)
-        if isinstance(node, ast.Import):
-            expected = "typing"
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "typing":
-            expected = "TYPE_CHECKING"
+        poisoned.update(_spellings(_conflicting_bindings(node, guards), prefix))
+        params = getattr(node, "type_params", ())
+        if isinstance(node, ast.ClassDef):
+            stack.extend((child, prefix) for child in (*node.decorator_list, *node.bases, *node.keywords))
+            prefix = f"_{stripped}" if (stripped := node.name.lstrip("_")) else ""
+            stack.extend((child, prefix) for child in (*params, *node.body))
         else:
-            poisoned.update(names)
-            continue
-        for alias, name in zip(node.names, names, strict=True):
-            if ((name.startswith("__") and not name.endswith("__"))
-                    or alias.name != expected or guards.setdefault(name, expected) != expected):
-                poisoned.add(name)
+            stack.extend((child, prefix) for child in ast.iter_child_nodes(node))
+        if params:
+            poisoned.update(_spellings((param.name for param in params), prefix))
     if "*" in poisoned:
         return {}
     return {k: v for k, v in (_CANONICAL | guards).items() if k not in poisoned}
@@ -224,8 +249,8 @@ def module_index(paths: Iterable[str]) -> dict[str, set[str]]:
 
 def has_local_typing(reader: GitMaterials, revision: str) -> bool:
     """Probe both import roots when a diff omits unchanged modules."""
-    paths = ("typing.py", "typing/__init__.py", "src/typing.py", "src/typing/__init__.py")
-    kinds = reader.read("ls-tree", "--full-tree", "--format=%(objecttype)", revision, "--", *paths, reject_stderr=True)
+    kinds = reader.read("ls-tree", "--full-tree", "--format=%(objecttype)", revision, "--",
+                        *sorted(_LOCAL_TYPING_PATHS), reject_stderr=True)
     return b"blob" in kinds.splitlines()
 
 
@@ -560,7 +585,7 @@ def repo_health(repo: Path, rev: str = "HEAD", *, churn_days: int | None = None,
     revision = resolve_revision(reader, rev)
     files, digest = _inventory(reader, revision)
     index = module_index(p for p in files if p.endswith(".py"))
-    coverage, shapes, imports = _scan(reader, files, churn_days is not None, "typing" in index)
+    coverage, shapes, imports = _scan(reader, files, churn_days is not None, not _LOCAL_TYPING_PATHS.isdisjoint(files))
     tables = _tables(files, imports, shapes, index)
     tables["language_breakdown"] = _breakdown(files)
     limits = dict(summary_bytes=_SUMMARY, details_bytes=_DETAILS, inventory_bytes=32 * _MIB,

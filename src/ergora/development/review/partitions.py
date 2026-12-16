@@ -160,7 +160,7 @@ class _Dependencies:
 def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], head: str) -> _Dependencies:
     deps = {path: set() for path in changes}
     names = topology.module_index(path for path in changes if path.endswith(".py") and changes[path]["new_path"])
-    local_typing = bool(names) and ("typing" in names or topology.has_local_typing(reader, head))
+    local_typing = bool(names) and topology.has_local_typing(reader, head)
     modules, declarations, unresolved, edges = [], [], [], []
     for path in sorted(changes):
         if path.endswith(".py") and changes[path]["new_path"]:

@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `290` files (`103,050` lines)
+- **Tracked Python modules**: `290` files (`103,082` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -315,7 +315,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/definitions/workflows.py`** (2436 lines) — Static, bounded composition; no model calls, scheduler, or execution authorization.
   - Public: `bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L305), `preset_leaf_projections_for_root()` (L365), ... (+50 more)
 
-## `development` (16 files, 4,592 lines)
+## `development` (16 files, 4,624 lines)
 
 - **`src/ergora/development/__init__.py`** (0 lines)
 - **`src/ergora/development/dags.py`** (200 lines) — Review dependencies and input port projections for a frozen workflow graph.
@@ -335,8 +335,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `sanitize_path()` (L40), `parse_python()` (L158), `parse_error()` (L166), `class Signals` (L189), `bounded_tree()` (L200), `dotted()` (L233), ... (+10 more)
 - **`src/ergora/development/review/ledger.py`** (192 lines) — Immutable engineering review observations and explicit cross-candidate dispositions.
   - Public: `location_fingerprint()` (L65), `latest()` (L74), `blocker_owners()` (L91), `settled()` (L96), `assigned()` (L108), `validate_followup()` (L129), ... (+4 more)
-- **`src/ergora/development/review/module_shape.py`** (407 lines) — Structural Python observations shared with the diff-scoped compaction index.
-  - Public: `wrapper()` (L35), `class Shape` (L122), `bound_names()` (L159), `class Bindings` (L243), `measure()` (L361), `parameter_bundles()` (L379), ... (+1 more)
+- **`src/ergora/development/review/module_shape.py`** (414 lines) — Structural Python observations shared with the diff-scoped compaction index.
+  - Public: `wrapper()` (L35), `class Shape` (L122), `bound_names()` (L159), `class Bindings` (L243), `measure()` (L368), `parameter_bundles()` (L386), ... (+1 more)
 - **`src/ergora/development/review/packets.py`** (320 lines) — State-free local source review material; never formal candidate approval.
   - Public: `resolve_commits()` (L203), `class Material` (L218), `check_material()` (L226), `prepare()` (L268), `read()` (L300), `verify()` (L318)
 - **`src/ergora/development/review/partitions.py`** (347 lines) — Plan advisory review slices from immutable local Git objects.
@@ -345,8 +345,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `security_surface_touched()` (L23), `binding()` (L32), `summarize()` (L91), `verify()` (L102), `read()` (L113), `import_preflight()` (L133)
 - **`src/ergora/development/review/sources.py`** (99 lines) — Read-only native review observations linked to the original local source packet.
   - Public: `collect()` (L51), `read()` (L80)
-- **`src/ergora/development/review/topology.py`** (578 lines) — Immutable whole-revision inventory, Python dependency projections and advisory health metrics.
-  - Public: `sources()` (L28), `strongly_connected_components()` (L70), `module_name()` (L94), `runtime_nodes()` (L165), `class Import` (L170), `extract_imports()` (L195), ... (+5 more)
+- **`src/ergora/development/review/topology.py`** (603 lines) — Immutable whole-revision inventory, Python dependency projections and advisory health metrics.
+  - Public: `sources()` (L28), `strongly_connected_components()` (L70), `module_name()` (L94), `runtime_nodes()` (L190), `class Import` (L195), `extract_imports()` (L220), ... (+5 more)
 
 ## `evidence` (6 files, 1,981 lines)
 

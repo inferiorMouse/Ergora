@@ -90,8 +90,23 @@ def test_shadowed_guard_keeps_runtime_cycle_and_production_caller(tmp_path, body
     repo = tmp_path / "repo"
     base = init_git_repo(repo)
     source = body.replace("USE", "if check: from q.b import serve; serve()")
+    _assert_guard_cycle(repo, base, f"from typing import TYPE_CHECKING as check\n{source}\n", scope)
+
+
+@pytest.mark.parametrize(("body", "scope"), [
+    ("__check = True\n    if _C__check: USE", "top_level"),
+    ("def run():\n        __check = True\n        if _C__check: USE\n    run()", "lazy"),
+])
+def test_mangled_guard_conflicts_with_class_private_binding(tmp_path, body, scope):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    source = body.replace("USE", "from q.b import serve; serve()")
+    _assert_guard_cycle(repo, base, f"from typing import TYPE_CHECKING as _C__check\nclass C:\n    {source}\n", scope)
+
+
+def _assert_guard_cycle(repo, base, source, scope):
     head = commit_files(repo, "runtime", {
-        "p/a.py": f"from typing import TYPE_CHECKING as check\n{source}\n",
+        "p/a.py": source,
         "q/b.py": "import p.a\ndef serve(): pass\n",
     })
     groups = topology.repo_health(repo)["dependency_components"]
@@ -184,7 +199,24 @@ class C:
     assert list(topology.extract_imports(tree, "use.py"))[-1].scope == "top_level"
 
 
-@pytest.mark.parametrize(("path", "guard"), [("typing.py", "check"), ("src/typing/__init__.py", "typing.TYPE_CHECKING")])
+def test_dotted_filename_does_not_shadow_stdlib_typing(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    head = commit_files(repo, "dotted", {
+        "src.typing.py": "TYPE_CHECKING = True\n",
+        "p/a.py": "import typing\nif typing.TYPE_CHECKING: from q.b import serve; serve()\n",
+        "q/b.py": "import p.a\ndef serve(): pass\n",
+    })
+    assert not any(topology.repo_health(repo)["dependency_components"].values())
+    index = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    assert len(index["slices"]) == 3 and all(not s["cycle_edges"] for s in index["slices"])
+    assert any(s["qualname"] == "serve" for s in index["dead_candidates"])
+
+
+@pytest.mark.parametrize(("path", "guard"), [
+    ("typing.py", "check"), ("src/typing.py", "typing.TYPE_CHECKING"),
+    ("typing/__init__.py", "check"), ("src/typing/__init__.py", "typing.TYPE_CHECKING"),
+])
 def test_local_typing_keeps_runtime_edges_and_callers_at_both_endpoints(tmp_path, path, guard):
     repo = tmp_path / "repo"
     prefix = "import typing\nfrom typing import TYPE_CHECKING as check\n"
@@ -470,6 +502,23 @@ else:
     peer = int
 """})
     assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"]["sites"] == ["use.py:7"]
+
+
+@pytest.mark.parametrize(("handler", "error", "count", "first"), [
+    ("except*", "ExceptionGroup('both', [ValueError(), TypeError()])", 1, "use.py:6"),
+    ("except", "TypeError()", 2, "use.py:5"),
+])
+def test_only_star_handlers_mask_earlier_handler_writes(tmp_path, handler, error, count, first):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": f"""from ast import parse as read, parse as peer
+try: raise {error}
+{handler} ValueError: read = int
+{handler} TypeError:
+    read('42')
+    peer('42')
+"""})
+    scatter = topology.repo_health(repo)["primitive_scatter"]["ast_parse"]
+    assert (scatter["occurrences"], scatter["sites"]) == (count, [first])
 
 
 def test_aliases_survive_agreement_across_handlers_and_exhaustive_cases(tmp_path):

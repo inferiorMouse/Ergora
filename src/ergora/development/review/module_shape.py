@@ -248,6 +248,7 @@ class Bindings:
               aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
         exits = []
         entry = aliases
+        sequential = isinstance(arms, ast.TryStar)
         if isinstance(arms, ast.Try | ast.TryStar):
             success = aliases.new_child()
             yield from self.scope_nodes(arms.body, success, closure)
@@ -256,10 +257,16 @@ class Bindings:
             yield from self.scope_nodes(arms.orelse, success, closure)
             exits.append(success)
             arms = [[handler] for handler in arms.handlers]
+        # Only later except* handlers see earlier writes. Keep the original entry for the exit join.
+        start = entry.new_child() if sequential else entry
         for arm in arms:
-            branch = entry.new_child()
+            branch = start.new_child()
             yield from self.scope_nodes(arm, branch, closure)
             exits.append(branch)
+            if sequential:
+                start.update(dict.fromkeys(branch.maps[0], ""))
+        if sequential:
+            start.clear()
         for name in {key for branch in exits for key in branch.maps[0]}:
             targets = {branch.get(name, name) for branch in exits}
             aliases[name] = targets.pop() if len(targets) == 1 else ""
