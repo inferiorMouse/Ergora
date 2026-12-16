@@ -153,7 +153,7 @@ def _sloc(text: str) -> int:
     return sum(bool(line.strip()) and i not in comments for i, line in enumerate(source.split("\n"), 1))
 
 
-Comprehension = ast.ListComp | ast.DictComp | ast.SetComp | ast.GeneratorExp
+_Comprehension = ast.ListComp | ast.DictComp | ast.SetComp | ast.GeneratorExp
 
 
 def bound_names(node: ast.AST) -> tuple[str, ...]:
@@ -193,7 +193,7 @@ def _header(node: _Definition) -> Iterator[ast.AST]:
         yield node.returns
 
 
-def escaping_targets(expr: Comprehension) -> Iterator[ast.expr]:
+def _escaping_targets(expr: _Comprehension) -> Iterator[ast.expr]:
     """Only assignment expressions bind outside the comprehension, even when nested."""
     stack: list[ast.AST] = [expr]
     while stack:
@@ -203,21 +203,21 @@ def escaping_targets(expr: Comprehension) -> Iterator[ast.expr]:
         stack.extend(_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
 
 
-def scope_bindings(owner: _Function | ast.Lambda) -> set[str]:
+def _scope_bindings(owner: _Function | ast.Lambda) -> set[str]:
     """Collect local names without entering child scopes."""
     names = {arg.arg for arg in ast.iter_child_nodes(owner.args) if isinstance(arg, ast.arg)}
     stack: list[ast.AST] = [owner.body] if isinstance(owner, ast.Lambda) else list(owner.body)
     while stack:
         node = stack.pop()
         names.update(bound_names(node))
-        if isinstance(node, Comprehension):
-            stack.extend(escaping_targets(node))
+        if isinstance(node, _Comprehension):
+            stack.extend(_escaping_targets(node))
         else:
             stack.extend(_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
     return names
 
 
-def ordered_children(node: ast.AST) -> list[ast.AST]:
+def _ordered_children(node: ast.AST) -> list[ast.AST]:
     # A store takes effect after the value is evaluated.
     if isinstance(node, ast.Assign):
         return [node.value, *node.targets]
@@ -244,10 +244,20 @@ class Bindings:
     imports: dict[ast.AST, dict[str, str]] = field(default_factory=lambda: defaultdict(dict))
     type_only: dict[ast.If, list[ast.expr]] = field(default_factory=dict)
 
-    def _join(self, arms: Iterable[Iterable[ast.AST]], aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
+    def _join(self, arms: Iterable[Iterable[ast.AST]] | ast.Try | ast.TryStar,
+              aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
         exits = []
+        entry = aliases
+        if isinstance(arms, ast.Try | ast.TryStar):
+            success = aliases.new_child()
+            yield from self.scope_nodes(arms.body, success, closure)
+            # Any body store could precede the exception. The else suite cannot.
+            entry = aliases.new_child(dict.fromkeys(success.maps[0], ""))
+            yield from self.scope_nodes(arms.orelse, success, closure)
+            exits.append(success)
+            arms = [[handler] for handler in arms.handlers]
         for arm in arms:
-            branch = aliases.new_child()
+            branch = entry.new_child()
             yield from self.scope_nodes(arm, branch, closure)
             exits.append(branch)
         for name in {key for branch in exits for key in branch.maps[0]}:
@@ -256,6 +266,8 @@ class Bindings:
         # A lambda can outlive its arm. Its free names still refer to the enclosing namespace.
         for branch in exits:
             branch.clear()
+        if entry is not aliases:
+            entry.clear()
 
     def _branches(self, node: _Branch, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
         if isinstance(node, ast.If):
@@ -279,17 +291,16 @@ class Bindings:
                 cases.append([])
             yield from self._join(cases, aliases, closure)
         else:
-            arms = [[*node.body, *node.orelse], *([handler] for handler in node.handlers)]
-            yield from self._join(arms, aliases, closure)
+            yield from self._join(node, aliases, closure)
             yield from self.scope_nodes(node.finalbody, aliases, closure)
 
-    def _comprehension(self, node: Comprehension, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
+    def _comprehension(self, node: _Comprehension, aliases: _Aliases, closure: _Aliases | None) -> Iterator[_Observation]:
         first, *rest = node.generators
         yield from self.scope_nodes([first.iter], aliases, closure)
         local = (closure if closure is not None else aliases).new_child()
         result = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
         yield from self.scope_nodes([first.target, *first.ifs, *rest, *result], local, None)
-        for target in escaping_targets(node):
+        for target in _escaping_targets(node):
             yield target, aliases
 
     def scope_nodes(self, body: Iterable[ast.AST], aliases: _Aliases, class_closure: _Aliases | None) -> Iterator[_Observation]:
@@ -302,11 +313,11 @@ class Bindings:
             elif isinstance(node, _Definition):
                 yield from self.scope_nodes(_header(node), aliases, class_closure)
                 yield node, class_closure if isinstance(node, ast.Lambda) and class_closure is not None else aliases
-            elif isinstance(node, Comprehension):
+            elif isinstance(node, _Comprehension):
                 yield from self._comprehension(node, aliases, class_closure)
             else:
                 yield node, aliases
-                stack.extend(reversed(ordered_children(node)))
+                stack.extend(reversed(_ordered_children(node)))
 
 
 @dataclass
@@ -322,7 +333,7 @@ class _Scope:
         base = ChainMap(self.snapshot) if self.snapshot is not None else self.parent
         aliases = base.new_child()
         if isinstance(self.owner, _Function | ast.Lambda):
-            aliases.update(dict.fromkeys(scope_bindings(self.owner), ""))
+            aliases.update(dict.fromkeys(_scope_bindings(self.owner), ""))
         closure = self.parent if self.snapshot is not None else aliases
         cls = ".".join((module, *self.path)) if self.snapshot is not None else ""
         body = [self.owner.body] if isinstance(self.owner, ast.Lambda) else self.owner.body

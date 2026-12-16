@@ -101,13 +101,18 @@ _CANONICAL = {"TYPE_CHECKING": "TYPE_CHECKING", "typing": "typing"}
 _TypeOnly = dict[ast.If, list[ast.expr]]
 
 
-def _safe_guards(tree: ast.AST) -> dict[str, str]:
-    """Any other binding, even in a delayed or optional scope, disqualifies a name everywhere."""
+def _safe_guards(tree: ast.AST, local_typing: bool) -> dict[str, str]:
+    """Check lexical bindings, direct TYPE_CHECKING attribute writes and first-party typing shadowing.
+
+    Dynamic reflection and monkeypatching (setattr, vars, sys.modules, exec) are outside this static AST analysis.
+    """
+    if local_typing:
+        return {}
     guards: dict[str, str] = {}
     poisoned: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING" and isinstance(node.ctx, ast.Store | ast.Del):
-            return {}  # All imports can refer to the same mutable module.
+            return {}
         poisoned.update(param.name for param in getattr(node, "type_params", ()))
         names = module_shape.bound_names(node)
         if isinstance(node, ast.Import):
@@ -118,7 +123,8 @@ def _safe_guards(tree: ast.AST) -> dict[str, str]:
             poisoned.update(names)
             continue
         for alias, name in zip(node.names, names, strict=True):
-            if alias.name != expected or guards.setdefault(name, expected) != expected:
+            if ((name.startswith("__") and not name.endswith("__"))
+                    or alias.name != expected or guards.setdefault(name, expected) != expected):
                 poisoned.add(name)
     if "*" in poisoned:
         return {}
@@ -134,8 +140,8 @@ def _runtime_prefix(test: ast.expr, guards: dict[str, str]) -> list[ast.expr] | 
     return None
 
 
-def _scoped_nodes(tree: ast.AST, *, type_only: _TypeOnly | None) -> Iterator[tuple[ast.AST, str]]:
-    safe = _safe_guards(tree)
+def _scoped_nodes(tree: ast.AST, *, local_typing: bool, type_only: _TypeOnly | None) -> Iterator[tuple[ast.AST, str]]:
+    safe = _safe_guards(tree, local_typing)
     stack = [(tree, "top_level", dict(_CANONICAL.items() & safe.items()), False)]
     while stack:
         node, scope, active, direct = stack.pop()
@@ -156,8 +162,8 @@ def _scoped_nodes(tree: ast.AST, *, type_only: _TypeOnly | None) -> Iterator[tup
         stack.extend((child, scope, active, sequential) for child in reversed(list(ast.iter_child_nodes(node))))
 
 
-def runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
-    for node, scope in _scoped_nodes(tree, type_only=None):
+def runtime_nodes(tree: ast.AST, *, local_typing: bool) -> Iterator[tuple[ast.AST, bool]]:
+    for node, scope in _scoped_nodes(tree, local_typing=local_typing, type_only=None):
         yield node, scope == "lazy"
 
 
@@ -169,9 +175,9 @@ class Import(NamedTuple):
     alias: str | None
 
 
-def _import_nodes(tree: ast.Module, path: str, type_only: _TypeOnly) -> Iterator[tuple[ast.AST, Import]]:
+def _import_nodes(tree: ast.Module, path: str, type_only: _TypeOnly, local_typing: bool) -> Iterator[tuple[ast.AST, Import]]:
     package = module_name(path) if path.endswith("/__init__.py") else module_name(path).rpartition(".")[0]
-    for node, scope in _scoped_nodes(tree, type_only=type_only):
+    for node, scope in _scoped_nodes(tree, local_typing=local_typing, type_only=type_only):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node, Import(alias.name, "", scope, node.lineno, alias.asname)
@@ -186,15 +192,15 @@ def _import_nodes(tree: ast.Module, path: str, type_only: _TypeOnly) -> Iterator
                 yield node, Import(module, alias.name, scope, node.lineno, alias.asname)
 
 
-def extract_imports(tree: ast.Module, path: str) -> Iterator[Import]:
-    for _, item in _import_nodes(tree, path, {}):
+def extract_imports(tree: ast.Module, path: str, *, local_typing: bool = False) -> Iterator[Import]:
+    for _, item in _import_nodes(tree, path, {}, local_typing):
         yield item
 
 
-def _module_imports(tree: ast.Module, path: str) -> tuple[list[Import], module_shape.Bindings]:
+def _module_imports(tree: ast.Module, path: str, local_typing: bool) -> tuple[list[Import], module_shape.Bindings]:
     imports = []
     bindings = module_shape.Bindings()
-    for node, item in _import_nodes(tree, path, bindings.type_only):
+    for node, item in _import_nodes(tree, path, bindings.type_only, local_typing):
         imports.append(item)
         if item.scope == "type_checking":
             continue
@@ -214,6 +220,13 @@ def module_index(paths: Iterable[str]) -> dict[str, set[str]]:
         names[name].add(path)
         names[name.removeprefix("src.")].add(path)
     return names
+
+
+def has_local_typing(reader: GitMaterials, revision: str) -> bool:
+    """Probe both import roots when a diff omits unchanged modules."""
+    paths = ("typing.py", "typing/__init__.py", "src/typing.py", "src/typing/__init__.py")
+    kinds = reader.read("ls-tree", "--full-tree", "--format=%(objecttype)", revision, "--", *paths, reject_stderr=True)
+    return b"blob" in kinds.splitlines()
 
 
 def import_targets(names: dict[str, set[str]], module: str, member: str) -> set[str]:
@@ -291,9 +304,9 @@ def _directories(paths: dict, shapes: dict[str, module_shape.Shape], graph: _Pro
             for p, r in sorted(rows.items(), key=lambda pair: (-pair[1]["direct_files"], pair[0]))]
 
 
-def _tables(files: dict, imports: dict, shapes: dict[str, module_shape.Shape]) -> dict:
+def _tables(files: dict, imports: dict, shapes: dict[str, module_shape.Shape], index: dict[str, set[str]]) -> dict:
     paths = [p for p in files if p.endswith(".py")]
-    edges = _edges(imports, module_index(paths))
+    edges = _edges(imports, index)
     modules = _Projection({p: p for p in paths}, edges)
     packages = _Projection({p: _package(p) for p in paths}, edges)
     # Package launchers depend on peers which can themselves import root foundations.
@@ -339,7 +352,7 @@ def _inventory(reader: GitMaterials, revision: str) -> tuple[dict[str, _File], s
     return files, sha256_bytes(raw)
 
 
-def _measure(item: tuple[str, bytes | str], churn: bool) -> tuple[str, list[Import], module_shape.Shape | str]:
+def _measure(item: tuple[str, bytes | str], churn: bool, local_typing: bool) -> tuple[str, list[Import], module_shape.Shape | str]:
     path, blob = item
     if isinstance(blob, str):
         return path, [], blob
@@ -350,19 +363,19 @@ def _measure(item: tuple[str, bytes | str], churn: bool) -> tuple[str, list[Impo
         tree, error = hygiene.bounded_tree(text, _AST_NODES, path)
         if tree is None:
             return path, [], error or "invalid-source"
-        imports, bindings = _module_imports(tree, path)
+        imports, bindings = _module_imports(tree, path, local_typing)
         name = module_name(path).removeprefix("src.")
         return path, imports, module_shape.measure(tree, text, bindings, module=name, churn=churn)
     except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as exc:
         return path, [], hygiene.parse_error(exc)
 
 
-def _scan(reader: GitMaterials, files: dict[str, _File], churn: bool) -> tuple[dict, dict, dict]:
+def _scan(reader: GitMaterials, files: dict[str, _File], churn: bool, local_typing: bool) -> tuple[dict, dict, dict]:
     eligible = {p: f for p, f in files.items() if p.endswith(".py")}
     selected = {p: f.oid for p, f in eligible.items() if f.mode in ("100644", "100755")}
     skipped = {p: "non-regular" for p in eligible if p not in selected}
     shapes, imports = {}, {}
-    for path, items, shape in _measure_all(sources(reader, selected, {}), len(selected), churn):
+    for path, items, shape in _measure_all(sources(reader, selected, {}), len(selected), churn, local_typing):
         if isinstance(shape, str):
             skipped[path] = shape
         else:
@@ -387,17 +400,17 @@ def _prepare_worker() -> None:
     gc.set_threshold(100_000)
 
 
-def _measure_all(items: Iterator[tuple[str, bytes | str]], count: int, churn: bool):
+def _measure_all(items: Iterator[tuple[str, bytes | str]], count: int, churn: bool, local_typing: bool):
     if count < 100:
         for item in items:
-            yield _measure(item, churn)
+            yield _measure(item, churn, local_typing)
         return
     # Schedule large parses first within each bounded batch.
     context = mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
     with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1), initializer=_prepare_worker, mp_context=context) as pool:
         while batch := list(islice(items, 512)):
             batch.sort(key=lambda item: -len(item[1]))
-            yield from pool.map(_measure, batch, repeat(churn))
+            yield from pool.map(_measure, batch, repeat(churn), repeat(local_typing))
 
 
 _COMMITS = 4096
@@ -546,8 +559,9 @@ def repo_health(repo: Path, rev: str = "HEAD", *, churn_days: int | None = None,
     reader = GitMaterials(repo.expanduser().absolute(), max_bytes=32 * _MIB)
     revision = resolve_revision(reader, rev)
     files, digest = _inventory(reader, revision)
-    coverage, shapes, imports = _scan(reader, files, churn_days is not None)
-    tables = _tables(files, imports, shapes)
+    index = module_index(p for p in files if p.endswith(".py"))
+    coverage, shapes, imports = _scan(reader, files, churn_days is not None, "typing" in index)
+    tables = _tables(files, imports, shapes, index)
     tables["language_breakdown"] = _breakdown(files)
     limits = dict(summary_bytes=_SUMMARY, details_bytes=_DETAILS, inventory_bytes=32 * _MIB,
                   python_file_bytes=_MIB, python_total_bytes=128 * _MIB,

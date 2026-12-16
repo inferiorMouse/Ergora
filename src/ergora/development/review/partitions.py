@@ -157,9 +157,10 @@ class _Dependencies:
     declarations: list[dict]
 
 
-def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -> _Dependencies:
+def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], head: str) -> _Dependencies:
     deps = {path: set() for path in changes}
     names = topology.module_index(path for path in changes if path.endswith(".py") and changes[path]["new_path"])
+    local_typing = bool(names) and ("typing" in names or topology.has_local_typing(reader, head))
     modules, declarations, unresolved, edges = [], [], [], []
     for path in sorted(changes):
         if path.endswith(".py") and changes[path]["new_path"]:
@@ -175,7 +176,8 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
             limitations.append(f"{path}: unsupported Python syntax or encoding")
             continue
         imports: set[tuple[str, str]] = set()
-        for name, member, scope in sorted({(i.module, i.member, i.scope) for i in topology.extract_imports(tree, path) if i.scope != "type_checking"}):
+        items = topology.extract_imports(tree, path, local_typing=local_typing)
+        for name, member, scope in sorted({(i.module, i.member, i.scope) for i in items if i.scope != "type_checking"}):
             targets = topology.import_targets(names, name, member)
             if not targets or len(targets) != 1:
                 unresolved.append(dict(source=path, module=name, member=member,
@@ -327,7 +329,7 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
                             if p.endswith(".py") and change["category"] == "test" and change["new_path"])
     records = [changes[p] for p in sorted(changes)]
     binding = {**identity, "inventory_sha256": canonical_sha256({**identity, "changes": records})}
-    deps = _dependencies(reader, changes, limitations)
+    deps = _dependencies(reader, changes, limitations, identity["head"])
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "plan"

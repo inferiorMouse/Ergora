@@ -169,12 +169,12 @@ class _Before:
         self.functions: dict[str, set[tuple[str, ...]]] = defaultdict(set)
         self.callers: set[str] = set()
 
-    def add(self, old_path: str, path: str, text: str) -> None:
+    def add(self, old_path: str, path: str, text: str, *, local_typing: bool) -> None:
         tree = hygiene.parse_python(text, old_path)
         lines = text.split("\n")
         refs: dict[str, list[int]] = defaultdict(list)
         if classify_change_path(old_path) != "test":
-            for child, _ in topology.runtime_nodes(tree):
+            for child, _ in topology.runtime_nodes(tree, local_typing=local_typing):
                 for name, line in _references(child):
                     refs[name].append(line)
         for qualname, node in _definitions(tree):
@@ -300,14 +300,14 @@ class _Index:
         for key, lines in hints.lines.items():
             self.offenders[key].append((-hints.counts[key], f"{hygiene.sanitize_path(path)}:{min(lines)}"))
 
-    def scan(self, path: str, text: str) -> None:
+    def scan(self, path: str, text: str, *, local_typing: bool) -> None:
         tree = hygiene.parse_python(text, path)
         test = classify_change_path(path) == "test"
         if test:
             self.tests.add(path)
             if path in self.owners:
                 self._test(path, tree)
-        nodes = [n for n, _ in topology.runtime_nodes(tree)]
+        nodes = [n for n, _ in topology.runtime_nodes(tree, local_typing=local_typing)]
         refs: dict[str, list[int]] = defaultdict(list)
         self.flags.observe(path, test, nodes)
         exports = _scan_dynamic(nodes, self.dynamic)
@@ -455,15 +455,16 @@ def _slices(plan: dict, dead: list, clusters: list, wrappers: list) -> list[dict
             for g in plan["slices"]]
 
 
-def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *, base: dict | None = None) -> None:
+def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], revision: str, *, base: dict | None = None) -> None:
+    local_typing = bool(files) and topology.has_local_typing(reader, revision)
     for path, blob in topology.sources(reader, files, index.owners):
         if isinstance(blob, bytes):
             try:
                 text = blob.decode("utf-8-sig")
                 if base is None:
-                    index.scan(path, text)
+                    index.scan(path, text, local_typing=local_typing)
                 else:
-                    index.before.add(path, base[path]["new_path"] or path, text)
+                    index.before.add(path, base[path]["new_path"] or path, text, local_typing=local_typing)
                 continue
             except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as error:
                 reason = type(error).__name__
@@ -477,7 +478,7 @@ def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *,
             index.skip_source(base[path]["new_path"] or path, reason, omission, base_path=path)
 
 
-def _scan_changes(index: _Index, reader: GitMaterials, changes: list[dict], head: str) -> int:
+def _scan_changes(index: _Index, reader: GitMaterials, changes: list[dict], diff_base: str, head: str) -> int:
     before = {}
     for change in changes:
         old, new = change["old_path"], change["new_path"]
@@ -487,13 +488,13 @@ def _scan_changes(index: _Index, reader: GitMaterials, changes: list[dict], head
                 before[old] = change
             else:
                 index.skip_source(new or old, f"non-regular mode {mode}", "non-regular", base_path=old)
-    _scan_sources(index, reader, {p: c["before_oid"] for p, c in before.items()}, base=before)
+    _scan_sources(index, reader, {p: c["before_oid"] for p, c in before.items()}, diff_base, base=before)
     for change in changes:
         path, mode = change["new_path"], change["after_mode"]
         if path and path.endswith(".py") and mode not in _REGULAR_MODES:
             index.skip_source(path, f"non-regular mode {mode}", "non-regular")
     files = _python_files(reader, head)
-    _scan_sources(index, reader, files)
+    _scan_sources(index, reader, files, head)
     return len(files)
 
 
@@ -506,7 +507,7 @@ def _analyze(repo: Path, raw: bytes, patches: dict[str, bytes]) -> dict:
     files = 0
     if changed:
         reader = GitMaterials(repo, max_bytes=16 * _MIB)
-        files = _scan_changes(index, reader, changes, plan["head"])
+        files = _scan_changes(index, reader, changes, plan["diff_base"], plan["head"])
         limitations = [f"Skipped {count} Python files ({reason}), examples: {', '.join(index.examples[reason])}"
                        for reason, count in sorted(index.skipped.items())]
     else:

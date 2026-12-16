@@ -149,9 +149,6 @@ class Owner:
     if flag: import class_body
     def method(self):
         if flag: import method_type
-try: pass
-except Exception as check:
-    if check: import handler
 from typing import TYPE_CHECKING as check
 items = [check for check in values]
 if check: import still_typed
@@ -162,7 +159,52 @@ if check: import after
     assert "type_checking" not in scopes.values()
     assert scopes["typed"] == scopes["still_typed"] == "top_level"
     assert {name for name, scope in scopes.items() if scope == "lazy"} == {"loop", "uncertain", "context", "nested", "method_type"}
-    assert scopes["before"] == scopes["class_body"] == scopes["handler"] == scopes["after"] == "top_level"
+    assert scopes["before"] == scopes["class_body"] == scopes["after"] == "top_level"
+
+
+@pytest.mark.parametrize("block", [
+    "try: raise ValueError\nexcept ValueError as check:\n    if check: import dep",
+    "match True:\n    case check:\n        if check: import dep",
+])
+def test_capture_disqualifies_only_the_bound_guard(block):
+    tree = hygiene.parse_python(f"""from typing import TYPE_CHECKING as check, TYPE_CHECKING as clean
+{block}
+if clean: import peer
+""", "use.py")
+    scopes = {item.module: item.scope for item in topology.extract_imports(tree, "use.py")}
+    assert (scopes["dep"], scopes["peer"]) == ("top_level", "type_checking")
+
+
+def test_class_private_guard_can_resolve_to_a_mangled_binding():
+    tree = hygiene.parse_python("""from typing import TYPE_CHECKING as __check
+class C:
+    _C__check = True
+    if __check: import dep
+""", "use.py")
+    assert list(topology.extract_imports(tree, "use.py"))[-1].scope == "top_level"
+
+
+@pytest.mark.parametrize(("path", "guard"), [("typing.py", "check"), ("src/typing/__init__.py", "typing.TYPE_CHECKING")])
+def test_local_typing_keeps_runtime_edges_and_callers_at_both_endpoints(tmp_path, path, guard):
+    repo = tmp_path / "repo"
+    prefix = "import typing\nfrom typing import TYPE_CHECKING as check\n"
+    base = init_git_repo(repo, {
+        path: "TYPE_CHECKING = True\n",
+        "p/a.py": f"{prefix}if {guard}: from q.b import old; old()\n",
+        "q/b.py": "def old(): pass\n",
+    })
+    head = commit_files(repo, "switch caller", {
+        "p/a.py": f"{prefix}if {guard}: from q.b import serve; serve()\n",
+        "q/b.py": "import p.a\ndef old(): pass\ndef serve(): pass\n",
+    })
+    cycle, = topology.repo_health(repo)["dependency_components"]["module"]
+    assert cycle["members"] == ["p/a.py", "q/b.py"]
+    index = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    part, = index["slices"]
+    assert {"from": "p/a.py", "to": "q/b.py", "kind": "top_level"} in part["cycle_edges"]
+    symbols = {s["qualname"]: s for s in index["symbols"]}
+    assert symbols["serve"]["callers"] == ["p/a.py"]
+    assert symbols["old"]["diff_provenance"] == "orphaned_by_diff"
 
 
 def test_uncertain_and_rebound_guards_retain_runtime_imports():
@@ -412,6 +454,22 @@ def test_optional_imports_do_not_leak_to_peers_or_past_join(tmp_path, block):
     repo = tmp_path / "repo"
     init_git_repo(repo, {"use.py": f"read = int\n{block}\nread('2')\n"})
     assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"]["occurrences"] == 0
+
+
+@pytest.mark.parametrize("handler", ["except", "except*"])
+def test_handler_masks_try_rebindings_but_keeps_unaffected_aliases(tmp_path, handler):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": f"""from ast import parse as read, parse as peer
+try:
+    read = int
+    raise ValueError
+{handler} ValueError:
+    read('42')
+    peer('42')
+else:
+    peer = int
+"""})
+    assert topology.repo_health(repo)["primitive_scatter"]["ast_parse"]["sites"] == ["use.py:7"]
 
 
 def test_aliases_survive_agreement_across_handlers_and_exhaustive_cases(tmp_path):

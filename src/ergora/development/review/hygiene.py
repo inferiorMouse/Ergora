@@ -213,7 +213,7 @@ def bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, s
     return tree, None
 
 
-def scopes_in(tree: ast.Module) -> Iterator[_ScopeInfo]:
+def _scopes(tree: ast.Module) -> Iterator[_ScopeInfo]:
     """Visit each node in just one lexical scope, including helpers beneath control flow."""
     pending: list[tuple[_Scope, tuple[str, ...]]] = [(tree, ())]
     while pending:
@@ -498,7 +498,7 @@ def _scan_sites(scopes: list[_ScopeInfo], lines: list[int], signals: Signals) ->
 
 def test_signals(tree: ast.Module, old: set[tuple[str, ...]], changed: set[int], removed: set[int]) -> Signals:
     signals = Signals()
-    scopes = list(scopes_in(tree))
+    scopes = list(_scopes(tree))
     helpers = _single_use(scopes, old)
     checks = _assertion_helpers(scopes)
     lines, touched = sorted(changed), sorted(changed | removed)
@@ -539,7 +539,7 @@ def analyze_file(before: str | None, after: str, *, path: str, is_test: bool) ->
             return None, error
     if not changed and not removed:
         return None, None
-    old = {key for fn, key, _ in scopes_in(base) if isinstance(fn, _Function)} if base else set()
+    old = {key for fn, key, _ in _scopes(base) if isinstance(fn, _Function)} if base else set()
     return (tree, changed, test_signals(tree, old, changed, removed)), None
 
 
