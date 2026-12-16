@@ -20,6 +20,7 @@ _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _Definition = _Function | ast.ClassDef
 _MIB = 1024 * 1024
 _CALLER_SAMPLE = 3
+_REGULAR_MODES = {"100644", "100755"}
 
 
 def _python_files(reader: GitMaterials, head: str) -> dict[str, str]:
@@ -29,7 +30,7 @@ def _python_files(reader: GitMaterials, head: str) -> dict[str, str]:
         if entry[0].endswith(b".py"):
             header, name = entry[0].split(b"\t", 1)
             mode, kind, oid = header.decode("ascii").split()
-            if kind == "blob" and mode in {"100644", "100755"}:
+            if kind == "blob" and mode in _REGULAR_MODES:
                 files[name.decode("utf-8")] = oid
     return files
 
@@ -269,6 +270,19 @@ class _Index:
         self.examples: dict[str, list[str]] = defaultdict(list)
         self.offenders: dict[str, list[tuple[int, str]]] = defaultdict(list)
 
+    def skip_source(self, path: str, reason: str, omission: str, *, base_path: str | None = None) -> None:
+        if base_path is not None:
+            self.before.unknown[path] = omission
+        elif path in self.owners and classify_change_path(path) == "test":
+            # Both endpoints can fail, but they describe one changed test.
+            self.hints.skip(omission)
+            if path in self.before.unknown:
+                self.hints.limitations.add(self.before.unknown[path])
+        label = ("base" if base_path is not None else "head") + " " + reason
+        self.skipped[label] += 1
+        if len(self.examples[label]) < 3:
+            self.examples[label].append(hygiene.sanitize_path(base_path or path))
+
     def _test(self, path: str, tree: ast.Module) -> None:
         changed, removed = signals.edits(self.patches.get(path, b""))
         self.fakes.add(path, self.owners[path], tree)
@@ -451,14 +465,30 @@ def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *,
         else:
             reason = blob
             omission = "unknown-base" if base is not None else "unavailable-source"
-        if base is not None:
-            index.before.unknown[base[path]["new_path"] or path] = omission
-        elif path in index.owners and classify_change_path(path) == "test":
-            index.hints.skip(omission)
-        label = ("base" if base is not None else "head") + " " + reason
-        index.skipped[label] += 1
-        if len(index.examples[label]) < 3:
-            index.examples[label].append(hygiene.sanitize_path(path))
+        if base is None:
+            index.skip_source(path, reason, omission)
+        else:
+            index.skip_source(base[path]["new_path"] or path, reason, omission, base_path=path)
+
+
+def _scan_changes(index: _Index, reader: GitMaterials, changes: list[dict], head: str) -> int:
+    before = {}
+    for change in changes:
+        old, new = change["old_path"], change["new_path"]
+        if old and old.endswith(".py"):
+            mode = change["before_mode"]
+            if mode in _REGULAR_MODES:
+                before[old] = change
+            else:
+                index.skip_source(new or old, f"non-regular mode {mode}", "non-regular", base_path=old)
+    _scan_sources(index, reader, {p: c["before_oid"] for p, c in before.items()}, base=before)
+    for change in changes:
+        path, mode = change["new_path"], change["after_mode"]
+        if path and path.endswith(".py") and mode not in _REGULAR_MODES:
+            index.skip_source(path, f"non-regular mode {mode}", "non-regular")
+    files = _python_files(reader, head)
+    _scan_sources(index, reader, files)
+    return len(files)
 
 
 def _analyze(repo: Path, raw: bytes, patches: dict[str, bytes]) -> dict:
@@ -467,21 +497,17 @@ def _analyze(repo: Path, raw: bytes, patches: dict[str, bytes]) -> dict:
     owners = {i: g["id"] for g in plan["slices"] for i in g["primary_change_ids"]}
     index = _Index({c["new_path"]: owners[c["change_id"]] for c in changes if c["new_path"]}, patches)
     changed = sum(any((c[key] or "").endswith(".py") for key in ("old_path", "new_path")) for c in changes)
-    files = {}
+    files = 0
     if changed:
         reader = GitMaterials(repo, max_bytes=16 * _MIB)
-        before = {c["old_path"]: c for c in changes if (c["old_path"] or "").endswith(".py")
-                  and c["before_mode"] in {"100644", "100755"}}
-        _scan_sources(index, reader, {p: c["before_oid"] for p, c in before.items()}, base=before)
-        files = _python_files(reader, plan["head"])
-        _scan_sources(index, reader, files)
+        files = _scan_changes(index, reader, changes, plan["head"])
         limitations = [f"Skipped {count} Python files ({reason}), examples: {', '.join(index.examples[reason])}"
                        for reason, count in sorted(index.skipped.items())]
     else:
         limitations = ["No changed Python files in diff; Python-only compaction index skipped repository scan."]
     return dict(schema_version=1, base=plan["base"], head=plan["head"], plan_sha256=hashlib.sha256(raw).hexdigest(),
                 language_scope="python-only", changed_python_files=changed, non_python_changed_files=len(changes) - changed,
-                limitations=limitations, slice_count=len(plan["slices"]), **index.report(plan, len(files)))
+                limitations=limitations, slice_count=len(plan["slices"]), **index.report(plan, files))
 
 
 def build_compaction_index(repo: Path, base: str, head: str, *, out_dir: Path | None = None,

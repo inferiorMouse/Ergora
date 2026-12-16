@@ -24,6 +24,7 @@ MAX_MYERS_EDIT_DISTANCE = 600
 MAX_AST_NODES = 50_000
 MAX_AST_DEPTH = 256
 MAX_PATH_CHARS = 240
+INVALID_SOURCE_REASONS = frozenset({"syntax-error", "invalid-source", "nul-byte", "binary"})
 _UNSAFE_PATH_CHARS_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]+"
 )
@@ -524,21 +525,21 @@ def analyze_file(before: str | None, after: str, *, path: str, is_test: bool) ->
     """Share the bounded diff and validated head AST with the branch scorer."""
     removed: set[int] = set()
     changed, error = _changed_after_lines(before, after, removed)
-    if changed is None:
+    if changed is None or (not is_test and not changed):
         return None, error
-    if not changed and not (is_test and removed):
-        return None, None
     tree, error = bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES, path)
     if tree is None:
         return None, error
     if not is_test:
         return (tree, changed, Signals()), None
-    old = set()
-    if before:
+    base = None
+    if before is not None:
         base, error = bounded_tree(before, MAX_TEST_NODES, path)
         if base is None:
             return None, error
-        old = {key for fn, key, _ in scopes_in(base) if isinstance(fn, _Function)}
+    if not changed and not removed:
+        return None, None
+    old = {key for fn, key, _ in scopes_in(base) if isinstance(fn, _Function)} if base else set()
     return (tree, changed, test_signals(tree, old, changed, removed)), None
 
 
@@ -634,7 +635,7 @@ class Summary:
         self.record(change.path, analysis[2] if analysis else Signals(), error)
 
     def totals(self) -> dict[str, Any]:
-        invalid = bool(self.limitations.intersection({"syntax-error", "invalid-source", "nul-byte"}))
+        invalid = not self.limitations.isdisjoint(INVALID_SOURCE_REASONS)
         status = coverage_status(self.analyzed, bool(self.limitations), invalid)
         data = dict(authority_effect="none", status=status, analyzed_paths=self.analyzed,
                     language_scope="python-only", skipped_non_python_test_paths=self.non_python,

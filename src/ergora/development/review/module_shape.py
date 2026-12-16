@@ -1,8 +1,11 @@
 """Structural Python observations shared with the diff-scoped compaction index."""
 
 import ast
+import io
 import re
-from collections import defaultdict
+import tokenize
+from collections import ChainMap, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from ergora.development.review import hotspots, hygiene
@@ -124,7 +127,7 @@ class Shape:
     packs: list[tuple[str, str | int, int]] = field(default_factory=list)
     sites: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
 
-    def observe(self, node: ast.expr, aliases: dict[str, str], enclosing_class: str) -> None:
+    def observe(self, node: ast.expr, aliases: Mapping[str, str], enclosing_class: str) -> None:
         call = ""
         if isinstance(node, ast.Call):
             root, dot, rest = hygiene.dotted(node.func).partition(".")
@@ -140,12 +143,20 @@ class Shape:
             self.sites[kind].append(node.lineno)
 
 
-def measure(tree: ast.Module, text: str, aliases: dict[str, str], *, module: str, churn: bool) -> Shape:
-    sloc = sum(not s.startswith("#") for line in text.splitlines() if (s := line.lstrip()))
+def _sloc(text: str) -> int:
+    source = text.replace("\r\n", "\n").replace("\r", "\n")
+    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+    comments = {t.start[0] for t in tokens if t.type == tokenize.COMMENT and not t.line[:t.start[1]].strip()}
+    return sum(bool(line.strip()) and i not in comments for i, line in enumerate(source.split("\n"), 1))
+
+
+def measure(tree: ast.Module, text: str, bindings: dict[ast.AST, dict[str, str]], *, module: str, churn: bool) -> Shape:
+    sloc = _sloc(text)
     shape = Shape(sloc, _forwarding(tree))
     named = {cls.name for cls in tree.body if isinstance(cls, ast.ClassDef)
              and any(hygiene.dotted(base).split(".")[-1] == "NamedTuple" for base in cls.bases)}
     classes = set()
+    enclosing: dict[ast.AST, ChainMap[str, str]] = {}
     for owner, scope, nodes in hygiene.scopes_in(tree):
         if isinstance(owner, ast.ClassDef):
             classes.add(scope)
@@ -155,8 +166,15 @@ def measure(tree: ast.Module, text: str, aliases: dict[str, str], *, module: str
             if churn or sloc > 600:
                 branches = hotspots.score_function_iterative(owner, set()).branch_count
                 shape.max_branch_count = max(shape.max_branch_count, branches)
-        for node in nodes:
-            if isinstance(node, ast.Call | ast.Constant | ast.List | ast.Tuple):
+        parent = enclosing.pop(owner, ChainMap())
+        aliases = parent.new_child()
+        # scopes_in uses a LIFO walk. Apply each runtime import in statement order.
+        for node in reversed(nodes):
+            if node in bindings:
+                aliases.update(bindings[node])
+            elif isinstance(node, _Function | ast.ClassDef):
+                enclosing[node] = parent if isinstance(owner, ast.ClassDef) else aliases
+            elif isinstance(node, ast.Call | ast.Constant | ast.List | ast.Tuple):
                 shape.observe(node, aliases, enclosing_class)
     return shape
 

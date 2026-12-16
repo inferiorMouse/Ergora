@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`290` 个文件（`102,732` 行）
+- **追踪 Python 模块**：`290` 个文件（`102,807` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -315,14 +315,14 @@
 - **`src/ergora/definitions/workflows.py`**（2436 行）
   - 公开符号：`bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L305), `preset_leaf_projections_for_root()` (L365)，…（另 50 项）
 
-## `development`（16 个文件，4,274 行）
+## `development`（16 个文件，4,349 行）
 
 - **`src/ergora/development/__init__.py`**（0 行）
 - **`src/ergora/development/dags.py`**（200 行）
   - 公开符号：`require_root_task()` (L9), `class ReviewDAG` (L25)
 - **`src/ergora/development/review/__init__.py`**（0 行）
-- **`src/ergora/development/review/compaction_index.py`**（505 行）
-  - 公开符号：`build_compaction_index()` (L487)
+- **`src/ergora/development/review/compaction_index.py`**（531 行）
+  - 公开符号：`build_compaction_index()` (L513)
 - **`src/ergora/development/review/compaction_signals.py`**（253 行）
   - 公开符号：`class NearClones` (L45), `scope()` (L107), `edits()` (L112), `class TestFakes` (L132), `fields()` (L158), `class ConfigFlags` (L203)
 - **`src/ergora/development/review/findings.py`**（98 行）
@@ -331,12 +331,12 @@
   - 公开符号：`render()` (L37), `main()` (L46), `packet_selection()` (L70), `request_from_packet()` (L74), `prepare()` (L87), `run()` (L105)，…（另 2 项）
 - **`src/ergora/development/review/hotspots.py`**（501 行）
   - 公开符号：`score_function_iterative()` (L151), `format_hotspots_json()` (L344), `analyze_review_packet()` (L470)
-- **`src/ergora/development/review/hygiene.py`**（709 行）
-  - 公开符号：`sanitize_path()` (L39), `parse_python()` (L157), `parse_error()` (L165), `class Signals` (L188), `bounded_tree()` (L199), `scopes_in()` (L215)，…（另 11 项）
+- **`src/ergora/development/review/hygiene.py`**（710 行）
+  - 公开符号：`sanitize_path()` (L40), `parse_python()` (L158), `parse_error()` (L166), `class Signals` (L189), `bounded_tree()` (L200), `scopes_in()` (L216)，…（另 11 项）
 - **`src/ergora/development/review/ledger.py`**（192 行）
   - 公开符号：`location_fingerprint()` (L65), `latest()` (L74), `blocker_owners()` (L91), `settled()` (L96), `assigned()` (L108), `validate_followup()` (L129)，…（另 4 项）
-- **`src/ergora/development/review/module_shape.py`**（192 行）
-  - 公开符号：`wrapper()` (L32), `class Shape` (L119), `measure()` (L143), `parameter_bundles()` (L164), `primitive_scatter()` (L185)
+- **`src/ergora/development/review/module_shape.py`**（210 行）
+  - 公开符号：`wrapper()` (L35), `class Shape` (L122), `measure()` (L153), `parameter_bundles()` (L182), `primitive_scatter()` (L203)
 - **`src/ergora/development/review/packets.py`**（320 行）
   - 公开符号：`resolve_commits()` (L203), `class Material` (L218), `check_material()` (L226), `prepare()` (L268), `read()` (L300), `verify()` (L318)
 - **`src/ergora/development/review/partitions.py`**（345 行）
@@ -345,8 +345,8 @@
   - 公开符号：`security_surface_touched()` (L23), `binding()` (L32), `summarize()` (L91), `verify()` (L102), `read()` (L113), `import_preflight()` (L133)
 - **`src/ergora/development/review/sources.py`**（99 行）
   - 公开符号：`collect()` (L51), `read()` (L80)
-- **`src/ergora/development/review/topology.py`**（511 行）
-  - 公开符号：`sources()` (L27), `strongly_connected_components()` (L69), `module_name()` (L93), `runtime_nodes()` (L124), `class Import` (L129), `extract_imports()` (L137)，…（另 4 项）
+- **`src/ergora/development/review/topology.py`**（541 行）
+  - 公开符号：`sources()` (L28), `strongly_connected_components()` (L70), `module_name()` (L94), `runtime_nodes()` (L136), `class Import` (L141), `extract_imports()` (L166)，…（另 4 项）
 
 ## `evidence`（6 个文件，1,981 行）
 

@@ -8,10 +8,13 @@ from datetime import UTC, datetime
 
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
+from fixtures.review_support import packet_commit, packet_git
 
-from ergora.development.review import hotspots, hygiene, topology
+from ergora.autopilot.workspace import capture, identity
+from ergora.development.review import hotspots, hygiene, module_shape, packets, topology
 from ergora.development.review.compaction_index import build_compaction_index
 from ergora.interfaces import cli
+from ergora.storage.git import GitMaterials, GitMaterialSizeError
 
 
 def test_runtime_components_keep_concrete_witnesses_and_type_only_edges_separate(tmp_path):
@@ -22,14 +25,18 @@ def test_runtime_components_keep_concrete_witnesses_and_type_only_edges_separate
         "src/two/b.py": "def run():\n    import one.a\n",
         "src/three/c.py": "import one.a\n",
         "src/one/helper.py": "from . import a\n",
-        "src/cli/__main__.py": "import three.c\n",
+        "src/cli/__main__.py": "import cli.peer.run\n",
+        "src/cli/peer/run.py": "import cli.base\n",
+        "src/cli/base.py": "ready = True\n",
         "readme.md": "Material",
     })
     (repo / "src/one/a.py").write_text("this is invalid !")
     (repo / "extra.py").write_text("import two.b")
     data = topology.repo_health(repo, head[:12])
     assert (data["schema_version"], data["authority_effect"], data["scope"]) == (1, "none", "whole-repo")
-    assert data["revision"] == head and data["counts"]["files"] == 7
+    assert data["revision"] == head and data["counts"]["files"] == 9
+    assert [(e["source"], e["target"]) for e in data["dependency_edges"] if e["source"].startswith("src/cli/")] == [
+        ("src/cli/__main__.py", "src/cli/peer/run.py"), ("src/cli/peer/run.py", "src/cli/base.py")]
     assert data["language_breakdown"][1]["docs"] == 1
     assert data == topology.repo_health(repo) and "churn_hotspots" not in data
     assert {"source": "src/one/a.py", "target": "src/three/c.py", "scope": "type_checking", "line": 4} in data["dependency_edges"]
@@ -43,6 +50,24 @@ def test_runtime_components_keep_concrete_witnesses_and_type_only_edges_separate
             {"source": "src/two/b.py", "target": "src/one/a.py", "scope": "lazy", "line": 2},
         ]
     assert (repo / "src/one/a.py").read_text() == "this is invalid !"
+
+
+@pytest.mark.parametrize(("binding", "guard"), [
+    ("import typing as t", "t.TYPE_CHECKING"), ("from typing import TYPE_CHECKING as TC", "TC"),
+])
+def test_aliased_typing_guards_exclude_runtime_cycles_in_audit_and_plan(tmp_path, binding, guard):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    head = commit_files(repo, "guard", {
+        "p/a.py": f"{binding}\nif {guard}:\n    import q.b\nelse:\n    import r.c\n",
+        "q/b.py": "import p.a\n", "r/c.py": "pass\n",
+    })
+    data = topology.repo_health(repo)
+    assert data["dependency_components"] == {"module": [], "package": [], "directory": []}
+    assert [(e["target"], e["scope"]) for e in data["dependency_edges"]] == [
+        ("q/b.py", "type_checking"), ("r/c.py", "top_level"), ("p/a.py", "top_level")]
+    plan = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    assert len(plan["slices"]) == 3 and all(not s["cycle_edges"] for s in plan["slices"])
 
 
 def test_directory_projection_crosses_unchanged_modules_without_module_cycle(tmp_path):
@@ -78,8 +103,8 @@ def run(x: tuple[int, int, int]):
         return c
 """ + "value = 0\n" * 600,
         "use.py": "from pkg.impl import run as consume\nfrom pkg import relay\nconsume((1, 2, 3))\n",
-        "middle.py": "x = 1\n" * 35,
-        "upper.py": "x = 1\n" * 600,
+        "middle.py": '"""Title\n# heading\n"""\n' + "x = 1\n" * 32,
+        "upper.py": '# comment\ntext = "one\u2028two"\n' + "x = 1\n" * 599,
     })
     data = topology.repo_health(repo)
     micro = {item["path"]: item for item in data["micro_modules"]}
@@ -93,6 +118,34 @@ def run(x: tuple[int, int, int]):
     assert bundles[0]["caller_pack"] == "use.py:3" and bundles[0]["unpack_line"] == 11
     assert bundles[0]["tuple_length"] == 3 and bundles[1]["named_tuple"] == "Row"
     assert bundles[1]["tuple_length"] is None and bundles[2]["unpack_line"] is None
+
+
+def test_runtime_aliases_are_ordered_and_local_to_their_scope(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {
+        "api.py": "def unpack(row):\n    a, b, c = row\n",
+        "use.py": """from json import loads as read
+from ast import parse as read
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from json import loads as read
+read(text)
+def first():
+    from json import loads as read
+    read(text)
+    from api import unpack as send
+    send((1, 2, 3))
+def second():
+    from ast import parse as read
+    read(text)
+    from other import send
+    send((4, 5, 6))
+""",
+    })
+    report = topology.repo_health(repo)
+    assert report["primitive_scatter"]["ast_parse"] == dict(
+        distinct_files=1, occurrences=2, sites=["use.py:6"], truncated=False)
+    assert report["parameter_bundles"][0]["caller_pack"] == "use.py:11"
 
 
 def test_scatter_recognizes_aliases_and_counts_distinct_sources(tmp_path):
@@ -144,6 +197,38 @@ def test_churn_is_commit_relative_and_replayable_with_shallow_disclosure(tmp_pat
         topology.repo_health(repo, churn_days=0)
 
 
+@pytest.mark.parametrize(("failure", "reason"), [(RecursionError, "ast-depth-limit"), (MemoryError, "memory-limit")])
+def test_measurement_limits_are_unavailable(tmp_path, monkeypatch, failure, reason):
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+
+    def exhausted(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(module_shape, "measure", exhausted)
+    coverage = topology.repo_health(repo)["coverage"]
+    assert coverage["status"] == "unavailable" and coverage["skip_counts"] == {reason: 1}
+
+
+@pytest.mark.parametrize(("failure", "status"), [
+    (GitMaterialSizeError("limit"), "unavailable"), (subprocess.TimeoutExpired("log", 60), "unavailable"),
+    (ValueError("invalid history"), "error"),
+])
+def test_churn_distinguishes_resource_limits_from_invalid_history(tmp_path, monkeypatch, failure, status):
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    read = GitMaterials.read
+
+    def limited(reader, command, *args, **kwargs):
+        if command == "log":
+            raise failure
+        return read(reader, command, *args, **kwargs)
+
+    monkeypatch.setattr(GitMaterials, "read", limited)
+    coverage = topology.repo_health(repo, churn_days=1)["coverage"]
+    assert coverage["status"] == "ok" and coverage["churn"]["status"] == status
+
+
 def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path, capsys):
     repo, out = tmp_path / "repo", tmp_path / "out"
     # Exact membership of this cycle alone exceeds the summary budget.
@@ -170,6 +255,8 @@ def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path
     assert len(full["micro_modules"]) == 650
     assert full["dependency_components"]["module"][0]["members"] == sorted(files)
     assert cli.main(args) == 2 and (out / "repo-health.json").read_bytes() == raw
+    with pytest.raises(ValueError, match="already exists"):
+        topology.repo_health(repo, "missing-ref", out_dir=out)
 
 
 @pytest.mark.parametrize(("files", "status"), [
@@ -234,6 +321,43 @@ class Peer:
     assert result["primitive_scatter"]["sql_glob_query"]["occurrences"] == 0
 
 
+@pytest.mark.parametrize(("peer", "status"), [(False, "unavailable"), (True, "partial")])
+def test_compaction_counts_tracked_python_test_symlink_once(tmp_path, peer, status):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    oid = packet_git(repo, "hash-object", "-w", "--stdin", input=b"../model.py").decode().strip()
+    packet_git(repo, "update-index", "--add", "--cacheinfo", f"120000,{oid},tests/test_link.py")
+    head = commit_files(repo, "link", {"test_peer.py": "def test_ok(): assert True"}) if peer else packet_commit(repo, "link")
+    index = build_compaction_index(repo, base, head)
+    hints = index["test_hygiene"]
+    assert hints["status"] == status and hints["limitations"] == ["non-regular"]
+    assert (hints["eligible_paths"], hints["analyzed_paths"], hints["omitted_paths"]) == (1 + peer, int(peer), 1)
+    assert any("tests/test_link.py" in reason and "120000" in reason for reason in index["limitations"])
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("if :\n", "if :\n# appended\n"),
+    ("x = \\\n1\n", "x = \\\n# interrupt\n1\n"),
+    ("x = \\\n# interrupt\n1\n", "x = \\\n1\n"),
+])
+def test_comment_edits_validate_both_test_endpoints_across_advisories(tmp_path, before, after):
+    repo, directory = tmp_path / "repo", tmp_path / "packet"
+    base = init_git_repo(repo, {"test_bad.py": before})
+    head = commit_files(repo, "comment", {"test_bad.py": after})
+    requirements = tmp_path / "requirements.md"
+    requirements.write_text("Review the edit.", encoding="utf-8")
+    result = packets.prepare(repo, repository_id="demo", base=base, head=head, requirements=requirements,
+                             destination=directory)
+    report = hotspots.analyze_review_packet(packets.read(directory)["packet"])
+    request = identity.CaptureRequest(instance="root/develop", agent_run_id="a" * 32, round_num=1,
+        baseline_head=base, round_start_head=base, evidence_drop_dir=None, expected_identity=identity.workspace_identity(repo))
+    receipt, _ = capture.capture_round_evidence(tmp_path / "run", repo, request)
+    for row in (result, report, receipt["change_metrics"]["round"], build_compaction_index(repo, base, head)):
+        hints = row["test_hygiene"]
+        assert hints["status"] == "error" and hints["limitations"] == ["syntax-error"]
+        assert hints["eligible_paths"] == hints["omitted_paths"] == 1 and hints["analyzed_paths"] == 0
+
+
 def test_compaction_discloses_invalid_material_on_either_endpoint(tmp_path):
     repo = tmp_path / "repo"
     before = init_git_repo(repo, {"test_a.py": "if :"})
@@ -241,9 +365,11 @@ def test_compaction_discloses_invalid_material_on_either_endpoint(tmp_path):
     (repo / "test_a.py").write_bytes(bytes([255]))
     subprocess.run(["git", "add", "test_a.py"], cwd=repo, check=True)
     bad = commit_files(repo, "invalid", {"other.py": ""})
-    for start, end, reason in [(before, after, "syntax-error"), (after, bad, "invalid-source")]:
+    large = commit_files(repo, "oversized", {"test_a.py": " " * (1024 * 1024 + 1)})
+    for start, end, reasons in [(before, after, ["syntax-error"]), (after, bad, ["invalid-source"]),
+                                (before, large, ["syntax-error", "unavailable-source"])]:
         hints = build_compaction_index(repo, start, end)["test_hygiene"]
-        assert hints["status"] == "error" and hints["limitations"] == [reason]
+        assert hints["status"] == "error" and hints["limitations"] == reasons
         assert hints["analyzed_paths"] == 0 and hints["omitted_paths"] == 1
 
 

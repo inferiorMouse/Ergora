@@ -46,7 +46,7 @@
 
 自动驾驶封存[提交变化和审查读取覆盖范围](delivery/graph-execution.md)，豁免硬性变更预算需要有记录的人工决定。
 
-审查者可[审查固定提交](review/materials.md#审查单个提交)的依赖环与模块结构，并按需统计提交时间窗口内的变更。差异提示区分没有适用输入、覆盖不完整和源码无效。参见[源码验证](delivery/foundation-hardening.md#离线审查计划)。
+审查者可[审查固定提交](review/materials.md#审查单个提交)的依赖环与模块结构，并按需统计提交时间窗口内的变更。审查能识别类型检查别名，差异提示会披露跳过的测试符号链接和注释变更涉及的无效 Python 源码。参见[R2 源码验证](delivery/foundation-hardening.md#离线审查计划)。
 
 审查者可[拆分大型本地差异](review/materials.md#拆分大型审查)，并检查运行时循环、候选符号来源、测试质量、近似克隆和配置使用情况。混合语言差异会披露 Python 覆盖限制，调用者样例保留完整计数。参见[源码检查](delivery/foundation-hardening.md#离线审查计划)。
 

@@ -2,6 +2,7 @@
 
 import ast
 import gc
+import multiprocessing as mp
 import os
 import re
 import subprocess
@@ -18,7 +19,7 @@ from typing import NamedTuple
 from ergora.development.review import hygiene, module_shape
 from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.storage.assets import publish_directory
-from ergora.storage.git import GitMaterials, classify_change_path
+from ergora.storage.git import GitMaterials, GitMaterialSizeError, classify_change_path
 
 _MIB = 1024 * 1024
 _AST_NODES = 250_000
@@ -95,21 +96,32 @@ def module_name(path: str) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _runtime_prefix(test: ast.expr) -> list[ast.expr] | None:
+def _typing_guards(tree: ast.AST) -> set[str]:
+    guards = {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
+    if isinstance(tree, ast.Module):
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                guards.update(f"{a.asname}.TYPE_CHECKING" for a in node.names if a.name == "typing" and a.asname)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "typing":
+                guards.update(a.asname for a in node.names if a.name == "TYPE_CHECKING" and a.asname)
+    return guards
+
+
+def _runtime_prefix(test: ast.expr, guards: set[str]) -> list[ast.expr] | None:
     terms = test.values if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
     for index, term in enumerate(terms):
-        match term:
-            case ast.Name(id="TYPE_CHECKING") | ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING"):
-                return terms[:index]
+        if hygiene.dotted(term) in guards:
+            return terms[:index]
     return None
 
 
 def _scoped_nodes(tree: ast.AST, *, imports_only: bool) -> Iterator[tuple[ast.AST, str]]:
+    guards = _typing_guards(tree)
     stack = [(tree, "top_level")]
     while stack:
         node, scope = stack.pop()
         yield node, scope
-        if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test)) is not None:
+        if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test, guards)) is not None:
             if imports_only:
                 stack.extend((child, "type_checking") for child in node.body)
             children = iter([*prefix, *node.orelse])
@@ -134,21 +146,42 @@ class Import(NamedTuple):
     alias: str | None
 
 
-def extract_imports(tree: ast.Module, path: str) -> Iterator[Import]:
+def _import_nodes(tree: ast.Module, path: str) -> Iterator[tuple[ast.AST, Import]]:
     package = module_name(path) if path.endswith("/__init__.py") else module_name(path).rpartition(".")[0]
     for node, scope in _scoped_nodes(tree, imports_only=True):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield Import(alias.name, "", scope, node.lineno, alias.asname)
+                yield node, Import(alias.name, "", scope, node.lineno, alias.asname)
         elif isinstance(node, ast.ImportFrom):
             source = "." * node.level + (node.module or "")
             try:
                 module = resolve_name(source, package)
             except ImportError:
-                yield Import(source, "", scope, node.lineno, None)
+                yield node, Import(source, "", scope, node.lineno, None)
                 continue
             for alias in node.names:
-                yield Import(module, alias.name, scope, node.lineno, alias.asname)
+                yield node, Import(module, alias.name, scope, node.lineno, alias.asname)
+
+
+def extract_imports(tree: ast.Module, path: str) -> Iterator[Import]:
+    for _, item in _import_nodes(tree, path):
+        yield item
+
+
+def _module_imports(tree: ast.Module, path: str) -> tuple[list[Import], dict[ast.AST, dict[str, str]]]:
+    imports = []
+    bindings: dict[ast.AST, dict[str, str]] = defaultdict(dict)
+    for node, item in _import_nodes(tree, path):
+        imports.append(item)
+        if item.scope == "type_checking":
+            continue
+        module = item.module.removeprefix("src.")
+        if item.member:
+            bindings[node][item.alias or item.member] = f"{module}.{item.member}"
+        else:
+            root = item.module.partition(".")[0]
+            bindings[node][item.alias or root] = module if item.alias else root
+    return imports, bindings
 
 
 def module_index(paths: Iterable[str]) -> dict[str, set[str]]:
@@ -294,16 +327,11 @@ def _measure(item: tuple[str, bytes | str], churn: bool) -> tuple[str, list[Impo
         tree, error = hygiene.bounded_tree(text, _AST_NODES, path)
         if tree is None:
             return path, [], error or "invalid-source"
-        imports = list(extract_imports(tree, path))
-        aliases = {}
-        for imp in imports:
-            module = imp.module.removeprefix("src.")
-            if imp.member or imp.alias:
-                aliases[imp.alias or imp.member] = module + ("." + imp.member if imp.member else "")
+        imports, bindings = _module_imports(tree, path)
         name = module_name(path).removeprefix("src.")
-        return path, imports, module_shape.measure(tree, text, aliases, module=name, churn=churn)
+        return path, imports, module_shape.measure(tree, text, bindings, module=name, churn=churn)
     except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as exc:
-        return path, [], type(exc).__name__
+        return path, [], hygiene.parse_error(exc)
 
 
 def _scan(reader: GitMaterials, files: dict[str, _File], churn: bool) -> tuple[dict, dict, dict]:
@@ -317,7 +345,7 @@ def _scan(reader: GitMaterials, files: dict[str, _File], churn: bool) -> tuple[d
         else:
             shapes[path] = shape
             imports[path] = items
-    invalid = any(reason.endswith("Error") or reason in {"syntax-error", "binary", "invalid-source"} for reason in skipped.values())
+    invalid = not hygiene.INVALID_SOURCE_REASONS.isdisjoint(skipped.values())
     reasons = Counter(skipped.values())
     limitations = []
     for reason, n in sorted(reasons.items()):
@@ -342,7 +370,8 @@ def _measure_all(items: Iterator[tuple[str, bytes | str]], count: int, churn: bo
             yield _measure(item, churn)
         return
     # Schedule large parses first within each bounded batch.
-    with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1), initializer=_prepare_worker) as pool:
+    context = mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
+    with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1), initializer=_prepare_worker, mp_context=context) as pool:
         while batch := list(islice(items, 512)):
             batch.sort(key=lambda item: -len(item[1]))
             yield from pool.map(_measure, batch, repeat(churn))
@@ -369,7 +398,7 @@ def _history(reader: GitMaterials, revision: str, days: int, coverage: dict) -> 
                           f"--max-count={_COMMITS + 1}", revision, "--",
                           limit=_LOG_BYTES, reject_stderr=True)
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-        history["status"] = "error"
+        history["status"] = "unavailable" if isinstance(exc, GitMaterialSizeError | subprocess.TimeoutExpired) else "error"
         limitations.append(f"History traversal failed or exceeded byte/time limit ({type(exc).__name__}).")
         return touches
     commits = list(re.finditer(rb"\x00\x00([a-f0-9]{40,64}) (\d+)\x00", raw))
@@ -440,9 +469,6 @@ def _publish(report: dict, destination: Path | None) -> dict:
     summary = _bounded(report, _SUMMARY)
     if destination is None:
         return summary
-    destination = destination.expanduser().absolute()
-    if destination.exists() or destination.is_symlink():
-        raise ValueError("Repository health directory already exists")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         stage = Path(temporary) / "health"
@@ -490,6 +516,10 @@ def repo_health(repo: Path, rev: str = "HEAD", *, churn_days: int | None = None,
     """Read only immutable Git objects and optionally publish a new advisory directory."""
     if churn_days is not None and (type(churn_days) is not int or churn_days <= 0):
         raise ValueError("--churn-days must be a positive integer")
+    if out_dir is not None:
+        out_dir = out_dir.expanduser().absolute()
+        if out_dir.exists() or out_dir.is_symlink():
+            raise ValueError("Repository health directory already exists")
     reader = GitMaterials(repo.expanduser().absolute(), max_bytes=32 * _MIB)
     revision = resolve_revision(reader, rev)
     files, digest = _inventory(reader, revision)
