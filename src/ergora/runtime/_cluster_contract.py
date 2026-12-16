@@ -17,21 +17,21 @@ ReleaseVerdict = Literal["released", "not_allocated", "active", "unknown"]
 CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[bytes]]
 
 
-def _utc_now() -> str:
+def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _sha256_bytes(data: bytes) -> str:
+def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _validate_timeout(timeout: float) -> float:
+def validate_timeout(timeout: float) -> float:
     if not isinstance(timeout, int | float) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Timeout must be a finite positive number of seconds")
     return float(timeout)
 
 
-def _default_run_command(argv: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+def default_run_command(argv: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         argv,
         capture_output=True,
@@ -40,7 +40,7 @@ def _default_run_command(argv: list[str], timeout: float) -> subprocess.Complete
     )
 
 
-def _run_safely(
+def run_safely(
     runner: CommandRunner,
     argv: list[str],
     timeout: float,
@@ -55,29 +55,35 @@ def _run_safely(
         return None, f"Command {argv[0]!r} failed to launch: {error}"
 
 
-def _validate_identifier(value: str, pattern: re.Pattern[str], label: str) -> str:
+def validate_identifier(value: str, pattern: re.Pattern[str], label: str) -> str:
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise ValueError(f"Invalid {label}: {value!r}")
     return value
 
 
-def _unknown_observation(
-    target: tuple[str, str, str | None],
+@dataclass(frozen=True)
+class ObservationTarget:
+    allocator: str
+    job_id: str
+    scope: str | None
+
+
+def unknown_observation(
+    target: ObservationTarget,
     job_state: str,
     reason: str,
     raw: bytes = b"",
     details: dict[str, Any] | None = None,
 ) -> JobReleaseObservation:
-    allocator, job_id, scope = target
     return JobReleaseObservation(
-        allocator=allocator,
-        job_id=job_id,
-        scope=scope,
+        allocator=target.allocator,
+        job_id=target.job_id,
+        scope=target.scope,
         job_state=job_state,
         release_verdict="unknown",
         safe_to_reuse_conflicting_allocation=False,
-        observed_at=_utc_now(),
-        raw_sha256=_sha256_bytes(raw),
+        observed_at=utc_now(),
+        raw_sha256=sha256_bytes(raw),
         reason=reason,
         details=details or {},
     )

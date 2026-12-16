@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -15,7 +16,7 @@ from ergora.interfaces.autopilot_cli import (
 )
 from ergora.storage.state import State
 
-_TUI_ADMISSION_LIMITS = AdmissionFormatLimits(
+TUI_ADMISSION_LIMITS = AdmissionFormatLimits(
     max_routes=6,
     max_context_files=4,
     max_evidence_files=4,
@@ -92,15 +93,12 @@ def _checkpoint_badge_from_run(run: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _snapshot_from_run_and_events(
+def snapshot_from_run_and_events(
     run: dict[str, Any],
     events_doc: dict[str, Any],
-    *,
-    heartbeat_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     recent_events = list(events_doc["events"])
-    hb_source = heartbeat_events if heartbeat_events is not None else recent_events
-    active_leaves = _active_leaves_from_run(run, hb_source)
+    active_leaves = _active_leaves_from_run(run, recent_events)
     base_elapsed = float(run.get("execution_elapsed_seconds") or 0.0)
     live_extra = max((item["elapsed_seconds"] for item in active_leaves), default=0.0)
     completed = sum(1 for item in run["node_states"].values() if item.get("status") == "completed")
@@ -130,7 +128,7 @@ def _snapshot_from_run_and_events(
     }
 
 
-def _active_supervisor_run(state: State, session_id: str) -> str | None:
+def active_supervisor_run(state: State, session_id: str) -> str | None:
     try:
         session = autopilot_supervisor.load_session(state, session_id)
     except autopilot_engine.AutopilotNotFoundError:
@@ -139,24 +137,56 @@ def _active_supervisor_run(state: State, session_id: str) -> str | None:
     return run_id if isinstance(run_id, str) and run_id else None
 
 
-def _build_autopilot_progress_snapshot(
+@dataclass
+class AutopilotPollCursor:
+    """Last delivered event and bounded heartbeat history for one supervisor run."""
+
+    run_id: str | None = None
+    seq: int = 0
+    recent_events: list[dict[str, Any]] = field(default_factory=list)
+
+    def advance(self, run_id: str, events: list[dict[str, Any]], last_seq: int, limit: int) -> None:
+        previous = self.recent_events if run_id == self.run_id else []
+        self.run_id = run_id
+        self.seq = last_seq
+        self.recent_events = [*previous, *events][-limit:]
+
+
+def fetch_live_autopilot_update(
+    state: State,
+    supervisor_session_id: str,
+    cursor: AutopilotPollCursor,
+    *,
+    events_limit: int = 50,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Return newly delivered events and a snapshot with recent heartbeats."""
+    try:
+        run_id = active_supervisor_run(state, supervisor_session_id)
+        if run_id is None:
+            cursor.run_id, cursor.seq, cursor.recent_events = None, 0, []
+            return [], None
+        after_seq = cursor.seq if cursor.run_id == run_id else 0
+        run = autopilot_engine.inspect_run(state, run_id)
+        page = autopilot_engine.read_run_events(state, run_id, after_seq=after_seq, limit=events_limit)
+    except (OSError, ValueError) as error:
+        return [], {"error": str(error)}
+    events = page["events"]
+    last_seq = int(page["last_seq"]) if events else after_seq
+    cursor.advance(run_id, events, last_seq, events_limit)
+    return events, snapshot_from_run_and_events(run, {**page, "events": cursor.recent_events})
+
+
+def build_autopilot_progress_snapshot(
     state: State,
     supervisor_session_id: str,
     *,
     events_limit: int = 10,
 ) -> dict[str, Any] | None:
-    try:
-        run_id = _active_supervisor_run(state, supervisor_session_id)
-        if run_id is None:
-            return None
-        run = autopilot_engine.inspect_run(state, run_id)
-        events_doc = autopilot_engine.read_run_events(state, run_id, after_seq=0, limit=events_limit)
-    except (OSError, ValueError) as error:
-        return {"error": str(error)}
-    return _snapshot_from_run_and_events(run, events_doc)
+    _, snapshot = fetch_live_autopilot_update(state, supervisor_session_id, AutopilotPollCursor(), events_limit=events_limit)
+    return snapshot
 
 
-def _format_autopilot_hud_badge(snapshot: dict[str, Any] | None) -> str:
+def format_autopilot_hud_badge(snapshot: dict[str, Any] | None) -> str:
     if snapshot is None:
         return ""
     if "error" in snapshot:
@@ -180,7 +210,7 @@ def _format_autopilot_hud_badge(snapshot: dict[str, Any] | None) -> str:
     )
 
 
-def _format_autopilot_panel_text(snapshot: dict[str, Any] | None, *, events_limit: int = 8) -> str:
+def format_autopilot_panel_text(snapshot: dict[str, Any] | None, *, events_limit: int = 8) -> str:
     if snapshot is None:
         return "Autopilot panel: no active run bound to this session. Use `/autopilot start <goal>`."
     if "error" in snapshot:
@@ -203,7 +233,7 @@ def _format_autopilot_panel_text(snapshot: dict[str, Any] | None, *, events_limi
             f"  Badge      : [CHECKPOINT WAITING] {cp['short_node']} ({cp['phase']}) "
             f"decision={cp.get('decision_id') or ''} options=[{opts}]"
         )
-    admission_lines = format_admission_lines(snapshot.get("admission"), indent="  ", limits=_TUI_ADMISSION_LIMITS)
+    admission_lines = format_admission_lines(snapshot.get("admission"), indent="  ", limits=TUI_ADMISSION_LIMITS)
     if admission_lines:
         lines.extend(admission_lines)
     blocker_lines = format_advisory_blocker_lines(

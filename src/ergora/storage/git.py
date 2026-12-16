@@ -170,27 +170,15 @@ def _apply_git_config_env(env: dict[str, str], entries: Sequence[tuple[str, str]
     env["GIT_CONFIG_COUNT"] = str(idx)
 
 
-@dataclass(frozen=True)
-class GitProbeControls:
-    deadline: float | None = None
-    stop_check: Callable[[], bool] | None = None
-
-    def check(self) -> None:
-        if self.stop_check is not None and self.stop_check():
-            raise ValueError("Git configuration probe stopped by operator")
-        if self.deadline is not None and time.monotonic() >= self.deadline:
-            raise ValueError("Timed out inspecting local git configuration safely")
-
-
 def _local_helper_overrides(
-    repository: Path | str, *, git: str, env: dict[str, str], controls: GitProbeControls,
+    repository: Path | str, *, git: str, env: dict[str, str],
 ) -> list[tuple[str, str]]:
     """Read repo-local/worktree Git config with bounded streaming and neutralize every external helper key."""
     repo_path = Path(repository)
     if not repo_path.exists():
         return []
     probe_cmd = [git, "--no-pager", "--no-replace-objects", "-C", str(repo_path), "config", "--includes", "--list", "--null"]
-    limits = GitLimits(_MAX_LOCAL_CONFIG_BYTES, 5, _MAX_LOCAL_CONFIG_STDERR_BYTES, strict_stderr=True, check=controls.check)
+    limits = GitLimits(_MAX_LOCAL_CONFIG_BYTES, 5, _MAX_LOCAL_CONFIG_STDERR_BYTES, strict_stderr=True)
     try:
         result = run_bounded(probe_cmd, env, limits)
     except OSError as exc:
@@ -282,7 +270,6 @@ def offline_git_command(
     git: str = "git",
     allow_file_transport: bool = False,
     sanitized_env: bool = True,
-    controls: GitProbeControls | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Prepare a hardened local Git command with credential stripping and local helper neutralization."""
     repo_path = Path(repository)
@@ -298,12 +285,7 @@ def offline_git_command(
     # Only commands reading repository config need to override a local external diff.
     command.extend(("-c", "diff.external="))
     if arguments[:1] != ("--version",):
-        _apply_git_config_env(
-            env,
-            _local_helper_overrides(
-                repository, git=resolved_git, env=env, controls=controls or GitProbeControls(),
-            ),
-        )
+        _apply_git_config_env(env, _local_helper_overrides(repository, git=resolved_git, env=env))
     if allow_file_transport:
         command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))

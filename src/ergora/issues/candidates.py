@@ -10,7 +10,7 @@ from ergora.storage.state import State
 
 
 @dataclass(frozen=True)
-class _Export:
+class ExportCandidate:
     task_id: str
     run_id: str
     candidate_sha: str
@@ -24,9 +24,8 @@ class _Export:
 
 
 def exported_source_candidate(state: State, project: dict, binding: dict,
-                              *selection: *tuple[str, str, str], **fields) -> tuple[dict, dict]:
+                              candidate: ExportCandidate) -> tuple[dict, dict]:
     """Bind the selected task ID, run ID and candidate SHA for observations and writebacks."""
-    candidate = _Export(*selection, **fields)
     task_id = candidate.task_id
     created = candidate_exports.creation(state, project['id'], task_id)
     original = candidate_exports.show(state, project['id'], task_id)

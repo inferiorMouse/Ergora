@@ -227,7 +227,8 @@ class ExportSelection(TypedDict):
 def inspect_export(state: State, project_id: str, task_id: str, **selection: Unpack[ExportSelection]) -> dict:
     from ergora.storage.state import now
 
-    if selection.keys() != ExportSelection.__required_keys__:
+    allowed = ExportSelection.__required_keys__ | ExportSelection.__optional_keys__
+    if not ExportSelection.__required_keys__ <= selection.keys() <= allowed:
         raise TypeError("Export inspection requires run_id, candidate_sha and base_branch")
     candidate_sha = selection["candidate_sha"]
     base_branch = selection["base_branch"]

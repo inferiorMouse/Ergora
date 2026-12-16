@@ -7,7 +7,8 @@ import shlex
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from threading import Event
+from types import EllipsisType
 from typing import Any
 
 import ergora.autopilot.engine as autopilot_engine
@@ -18,13 +19,16 @@ from ergora import __version__
 from ergora.agents import run_inspection, session_records
 from ergora.interfaces import _tui_progress
 from ergora.interfaces._tui_input import (
-    _SLASH_COMMAND_TARGETS,
+    SLASH_COMMAND_TARGETS,
     SLASH_COMMANDS,
     CommandResult,
     ParsedInput,
+    handle_shell,
+    parse_goal_objective,
     parse_input_line,
+    truncate_output,
 )
-from ergora.interfaces._tui_state import SessionState
+from ergora.interfaces._tui_state import MODE_ORDER, GoalLockManager, LocalGoalState, TuiLaunchConfig
 from ergora.interfaces.autopilot_cli import format_admission_lines
 from ergora.interfaces.brand import (
     BRAND_NAME,
@@ -34,60 +38,141 @@ from ergora.interfaces.brand import (
 )
 from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_token
 from ergora.interfaces.keybindings import format_cheat_sheet, load_keybindings
-from ergora.runtime import processes
 from ergora.storage.git import offline_git_command
+from ergora.storage.state import State, now
 
-MAX_SHELL_OUTPUT_CHARS = 8192
-SHELL_TIMEOUT_SECONDS = 30
 DIFF_TIMEOUT_SECONDS = 10
 
 
-def _truncate_output(text: str, limit: int = MAX_SHELL_OUTPUT_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit].rstrip() + f"\n... (output truncated at {limit} chars)"
-
-
-class TuiSession(SessionState):
+class TuiSession:
     """Stateful inline TUI controller backed by Ergora's local State."""
+
+    def __init__(self, state: State, config: TuiLaunchConfig | None = None, *, color: bool = True) -> None:
+        cfg = config or TuiLaunchConfig()
+        if cfg.initial_mode not in MODE_ORDER:
+            raise ValueError(f"Unsupported execution mode: {cfg.initial_mode!r}")
+        self.state = state
+        self.project = cfg.resolve_project(state)
+        self.mode = cfg.initial_mode
+        self.model = cfg.model
+        self.resume_session = cfg.resume_session
+        self.allow_shell = cfg.allow_shell
+        self.color = color
+        self.verbose_transcript = False
+        self.goals = GoalLockManager(state, self.project, cfg.resume_session)
+        if self.goal_state.status == "locked" and cfg.initial_mode == "guided":
+            self.mode = "goal_lock"
+        self.pinned_refs: list[str] = []
+        self.constraints: list[str] = []
+        self.queued_prompts: list[str] = []
+        self.shell_stop = Event()
+        self.transcript: list[dict[str, str]] = []
+        self.checkpoints: list[dict[str, Any]] = []
+        self._cached_autopilot_progress: dict[str, Any] | None = None
+
+    @property
+    def cached_autopilot_progress(self) -> dict[str, Any] | None:
+        return self._cached_autopilot_progress
+
+    @cached_autopilot_progress.setter
+    def cached_autopilot_progress(self, snapshot: dict[str, Any] | None) -> None:
+        self._cached_autopilot_progress = snapshot
+
+    @property
+    def goal_state(self) -> LocalGoalState:
+        return self.goals.goal_state
+
+    @property
+    def supervisor_session_id(self) -> str:
+        return self.goals.supervisor_session_id
+
+    def cycle_mode(self) -> str:
+        """Cycle Plan -> Guided -> Goal Lock view mode (bound to Shift+Tab; never alters Goal Lock state)."""
+        idx = MODE_ORDER.index(self.mode)
+        self.mode = MODE_ORDER[(idx + 1) % len(MODE_ORDER)]
+        return self.mode
+
+    def snapshot_checkpoint(self, label: str) -> dict[str, Any]:
+        snap = {
+            "index": len(self.checkpoints) + 1,
+            "label": label,
+            "created_at": now(),
+            "mode": self.mode,
+            "transcript_len": len(self.transcript),
+            "constraints": list(self.constraints),
+            "pinned_refs": list(self.pinned_refs),
+        }
+        self.checkpoints.append(snap)
+        return snap
 
     def autopilot_progress_snapshot(self, *, events_limit: int = 10) -> dict[str, Any] | None:
         """Return live Autopilot progress snapshot (phase, active leaves, elapsed, checkpoint badge, events)."""
-        snap = _tui_progress._build_autopilot_progress_snapshot(self.state, self.supervisor_session_id, events_limit=events_limit)
-        self._cached_autopilot_progress = snap
+        snap = _tui_progress.build_autopilot_progress_snapshot(self.state, self.supervisor_session_id, events_limit=events_limit)
+        self.cached_autopilot_progress = snap
         return snap
 
-    def format_autopilot_panel(self, snapshot: dict[str, Any] | None = None, *, events_limit: int = 8) -> str:
-        """Format the TUI Autopilot / Supervisor real-time progress panel."""
-        snap = snapshot if snapshot is not None else self.autopilot_progress_snapshot(events_limit=events_limit)
-        return _tui_progress._format_autopilot_panel_text(snap, events_limit=events_limit)
-
-    def hud_line(self) -> str:
+    def hud_line(self, *, snapshot: dict[str, Any] | None | EllipsisType = ...) -> str:
         """Return one-line Obsidian header / bottom-toolbar HUD summary."""
         glyph = GLYPH_INLINE_UNICODE if self.color else GLYPH_INLINE_ASCII
         proj = self.project or "no-project"
         mode_tag = self.mode.upper().replace("_", " ")
-        if self.goal_state.status == "locked" and self.goal_state.active is not None:
-            short_sha = self.goal_state.active.contract_sha256[:8]
-            pending_note = " +amend-draft" if self.goal_state.draft is not None else ""
-            goal_tag = f"GOAL LOCK rev.{self.goal_state.active.contract_revision} ({short_sha}){pending_note} [supervisor]"
-        elif self.goal_state.status == "draft":
-            goal_tag = "LOCAL GOAL DRAFT (awaiting /goal confirm)"
-        elif self.goal_state.status == "paused" and self.goal_state.active is not None:
-            goal_tag = f"LOCAL GOAL PAUSED rev.{self.goal_state.active.contract_revision}"
-        else:
-            goal_tag = "local-goal=inactive"
-        base = f"{glyph} {BRAND_NAME} v{__version__} | project={proj} | mode={mode_tag} | {goal_tag}"
-        badge = _tui_progress._format_autopilot_hud_badge(self.autopilot_progress_snapshot(events_limit=8))
+        base = f"{glyph} {BRAND_NAME} v{__version__} | project={proj} | mode={mode_tag} | {self.goal_state.hud_tag()}"
+        if snapshot is ...:
+            snapshot = self.autopilot_progress_snapshot(events_limit=8)
+        badge = _tui_progress.format_autopilot_hud_badge(snapshot)
         return f"{base} | {badge}" if badge else base
 
     def _cmd_plan(self, _args: str) -> CommandResult:
         self.mode = "plan"
         return CommandResult(output="Switched to PLAN mode (read-only analysis before making edits).")
 
+    def _record_lock(self, result: CommandResult) -> CommandResult:
+        active = self.goal_state.active
+        if result.status == "ok" and active is not None:
+            self.mode = "goal_lock"
+            self.snapshot_checkpoint(f"goal-lock-rev-{active.contract_revision}")
+        return result
+
+    def prepare_goal_draft(self, objective: str, *, auto_confirm: bool = False) -> CommandResult:
+        result = self.goals.prepare(objective, self.constraints, auto_confirm=auto_confirm)
+        return self._record_lock(result) if auto_confirm else result
+
+    def _goal_stop(self, reason: str) -> CommandResult:
+        result = self.goals.stop(reason)
+        if result.status == "ok":
+            self.mode = "guided"
+        return result
+
+    def _cmd_goal(self, args: str) -> CommandResult:
+        if not args or args == "status":
+            return self.goals.status()
+        parts = args.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub == "resume":
+            result = self.goals.resume()
+            if result.status == "ok":
+                self.mode = "goal_lock"
+            return result
+        if sub == "amend":
+            if not rest:
+                return CommandResult(output="Usage: /goal amend <updated objective>", status="error")
+            return self.prepare_goal_draft(rest)
+        handlers = {
+            "confirm": lambda: self._record_lock(self.goals.confirm()),
+            "cancel": self.goals.cancel,
+            "pause": self.goals.pause,
+            "stop": lambda: self._goal_stop(rest),
+        }
+        if sub in handlers:
+            return handlers[sub]()
+        objective = rest if sub == "on" else args
+        objective, auto_confirm = parse_goal_objective(objective)
+        return self.prepare_goal_draft(objective, auto_confirm=auto_confirm)
+
     def _cmd_approve(self, _args: str) -> CommandResult:
         if self.goal_state.draft is not None:
-            return self.confirm_goal_draft()
+            return self._record_lock(self.goals.confirm())
         return CommandResult(output="No pending in-session approval or goal draft.")
 
     def _cmd_stop(self, args: str) -> CommandResult:
@@ -127,7 +212,7 @@ class TuiSession(SessionState):
         if message.lower() in ("panel", "progress"):
             snapshot = self.autopilot_progress_snapshot(events_limit=12)
             return CommandResult(
-                output=self.format_autopilot_panel(snapshot, events_limit=12),
+                output=_tui_progress.format_autopilot_panel_text(snapshot, events_limit=12),
                 data={"autopilot_progress": snapshot},
                 status="error" if snapshot and "error" in snapshot else "ok",
             )
@@ -148,9 +233,9 @@ class TuiSession(SessionState):
         snapshot = self.autopilot_progress_snapshot(events_limit=10)
         output = turn["reply"]
         if turn["intent"] == "status" and snapshot is not None:
-            output = f"{output}\n\n{self.format_autopilot_panel(snapshot, events_limit=6)}"
+            output = f"{output}\n\n{_tui_progress.format_autopilot_panel_text(snapshot, events_limit=6)}"
         elif turn["intent"] == "start" and snapshot is not None:
-            admission_lines = format_admission_lines(snapshot.get("admission"), indent="", limits=_tui_progress._TUI_ADMISSION_LIMITS)
+            admission_lines = format_admission_lines(snapshot.get("admission"), indent="", limits=_tui_progress.TUI_ADMISSION_LIMITS)
             if admission_lines:
                 output = f"{output}\n\n" + "\n".join(admission_lines)
         return CommandResult(output=output, data={"autopilot": turn, "autopilot_progress": snapshot})
@@ -198,7 +283,7 @@ class TuiSession(SessionState):
             return CommandResult(output=f"Could not inspect git diff status: {error}", status="error")
         if proc.returncode != 0:
             return CommandResult(output=f"Not a git repository: {target}")
-        return CommandResult(output=_truncate_output(proc.stdout.strip()) or f"Clean working tree at {target}")
+        return CommandResult(output=truncate_output(proc.stdout.strip()) or f"Clean working tree at {target}")
 
     def _cmd_rewind(self, args: str) -> CommandResult:
         if not self.checkpoints:
@@ -428,7 +513,7 @@ class TuiSession(SessionState):
         items = projects.list_projects(self.state)
         snapshot = self.autopilot_progress_snapshot(events_limit=5)
         lines = [
-            self.hud_line(),
+            self.hud_line(snapshot=snapshot),
             f"  State root      : {self.state.root}",
             f"  Projects        : {len(items)}",
             f"  Model           : {self.model or '(project default)'}",
@@ -438,7 +523,7 @@ class TuiSession(SessionState):
         data: dict[str, Any] = {"goal": self.goal_state.to_dict(), "mode": self.mode}
         if snapshot is not None:
             lines.append("")
-            lines.append(self.format_autopilot_panel(snapshot, events_limit=5))
+            lines.append(_tui_progress.format_autopilot_panel_text(snapshot, events_limit=5))
             data["autopilot_progress"] = snapshot
         return CommandResult(output="\n".join(lines), data=data)
 
@@ -514,46 +599,10 @@ class TuiSession(SessionState):
             "/exit": self._cmd_exit,
         }
         try:
-            name = resolve_command_token(parsed.command, _SLASH_COMMAND_TARGETS, context="Ergora terminal")
+            name = resolve_command_token(parsed.command, SLASH_COMMAND_TARGETS, context="Ergora terminal")
         except CommandCompletionError as error:
             return CommandResult(output=str(error), status="error")
-        return handlers[_SLASH_COMMAND_TARGETS[name][0]](parsed.args)
-
-    def _exec_shell_argv(self, argv: list[str], cwd: Path) -> CommandResult:
-        try:
-            with TemporaryDirectory(prefix="ergora-tui-") as directory:
-                output = Path(directory) / "output"
-                result = processes.run(argv, cwd, output, SHELL_TIMEOUT_SECONDS,
-                                       stop_requested=self.shell_stop.is_set)
-                combined = _truncate_output("".join(
-                    file.read_text(encoding="utf-8", errors="replace")
-                    for file in (output / "stdout.txt", output / "stderr.txt") if file.exists()
-                ).strip())
-        except OSError as error:
-            return CommandResult(output=f"Command failed (cwd={cwd}): {error}", status="error")
-        if result["status"] == "cancelled":
-            return CommandResult(output="Command cancelled.", status="cancelled")
-        if result["status"] == "timed_out":
-            return CommandResult(output=f"Command timed out after {SHELL_TIMEOUT_SECONDS}s.", status="error")
-        code = result["returncode"]
-        return CommandResult(output=combined or f"(exit {code})", status="ok" if code == 0 else "error",
-                             data={"returncode": code, "cwd": str(cwd)})
-
-    def _handle_shell(self, command_text: str) -> CommandResult:
-        if not command_text:
-            return CommandResult(output="Usage: !<command> (executes without shell expansion when --allow-shell is set)")
-        try:
-            argv = shlex.split(command_text)
-        except ValueError as error:
-            return CommandResult(output=f"Invalid command syntax: {error}", status="error")
-        if not argv:
-            return CommandResult(output="Empty command.")
-        cwd = Path.cwd()
-        if not self.allow_shell:
-            return CommandResult(
-                output=f"[preview cwd={cwd}] !{' '.join(argv)} (restart with `ergora ui terminal --allow-shell` to execute locally)"
-            )
-        return self._exec_shell_argv(argv, cwd)
+        return handlers[SLASH_COMMAND_TARGETS[name][0]](parsed.args)
 
     def _handle_note(self, parsed: ParsedInput) -> CommandResult:
         if not parsed.body:
@@ -589,7 +638,7 @@ class TuiSession(SessionState):
             "help": lambda _: self._cmd_keymap(""),
             "command": self._dispatch_command,
             "note": self._handle_note,
-            "shell": lambda p: self._handle_shell(p.body),
+            "shell": lambda p: handle_shell(p.body, allowed=self.allow_shell, stop=self.shell_stop),
             "context_ref": self._handle_context_ref,
             "prompt": self._handle_prompt,
         }
