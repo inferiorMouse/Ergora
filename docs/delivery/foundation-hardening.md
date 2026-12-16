@@ -18,6 +18,10 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 ## Offline review plans
 
+Five read-only comparisons across two mixed-language repositories exercised the [bounded Python index](../review/materials.md#plan-a-large-review). Both previously failing heads disclosed 456 skipped files each. A ten-file change with no Python sources skipped the repository scan in under one second. Two larger indexes shrank from 9,094,154 and 51,489,372 bytes to 431,480 and 1,869,067 bytes. All 2,896 symbol classifications and caller counts matched the complete baseline lists. A packet over the byte ceiling still failed with a 301-byte diagnostic and split instructions.
+
+Eight regression checks initially reproduced failures. An intermediate governance run found stale generated maps. Two web cases needed optional dependencies. After refreshing the maps and providing those dependencies separately, all 345 cases across seven source suites passed. Independent review identified setup assertions masking an empty fixture callback and missed same-class assertion calls. Both cases passed after correction. Static typing and complexity checks passed. Confidentiality checks used public rules. Hosted CI and installed behavior remain unverified.
+
 The [compaction index](../review/materials.md#plan-a-large-review) now separates runtime references, overrides and dynamic test hooks. It compares definitions and production callers against changed base blobs. A read-only comparison over 353 changed Python files split a six-file cycle and left one oversized single file. The complete index took 42.20 seconds. Replaying the near-clone pass over 990,956 tokens took 2.01 seconds and reproduced all 224 groups.
 
 Initial checks exposed an oversized test parameter name, two stale complexity exemptions and missing optional dependencies. After shortening the parameter ID, reducing exemptions from 61 to 59 and supplying the dependencies locally, 302 source cases and 64 review association cases passed. Both Ruff checks, Pyright and the bilingual code map passed. Confidentiality checks used public rules only. Hosted CI and installation remain separate.

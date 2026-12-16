@@ -64,10 +64,9 @@ class _ChangeSource:
     cache_key: tuple[str, tuple[str, Any] | None, tuple[str, Any] | None]
 
 
-def _require_positive_int(value: Any, label: str, *, minimum: int = 1) -> int:
+def _require_positive_int(value: Any, label: str, *, minimum: int = 1) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{label} must be an integer >= {minimum}")
-    return value
 
 
 def _sanitize_qualname(parts: tuple[str, ...]) -> str:
@@ -223,8 +222,8 @@ def _relabel_hotspots(entries: list[dict[str, Any]], safe_path: str) -> list[dic
 _Score = tuple[list[dict[str, Any]], str | None, hygiene.Signals]
 
 
-def _score_python_content(before_text: str | None, after_text: str, is_test: bool) -> _Score:
-    analysis, error = hygiene.analyze_file(before_text, after_text, is_test=is_test)
+def _score_python_content(before_text: str | None, after_text: str, is_test: bool, path: str) -> _Score:
+    analysis, error = hygiene.analyze_file(before_text, after_text, path=path, is_test=is_test)
     if analysis is None:
         return [], error, hygiene.Signals()
     tree, changed_lines, signals = analysis
@@ -414,14 +413,55 @@ def _extract_python_candidates(changes: list[Any]) -> tuple[list[Mapping[str, An
     return candidates, duplicate_skips, skipped_non_python
 
 
+def _select_candidates(candidates: list[Mapping[str, Any]], tests: set[str],
+                       skipped: list[dict[str, str]]) -> list[Mapping[str, Any]]:
+    # Reserve capacity for the same tests that the standalone packet advisory will analyze.
+    remaining = MAX_PYTHON_FILES - len(tests)
+    selected = []
+    for item in candidates:
+        path = item["path"]
+        if path in tests:
+            selected.append(item)
+        elif classify_change_path(path) == "test":
+            skipped.append({"path": hygiene.sanitize_path(path), "reason": "test-hygiene-limit"})
+        elif remaining:
+            selected.append(item)
+            remaining -= 1
+    return selected
+
+
 def _score_change(change: Mapping[str, Any], blobs: Mapping[str, Any], cache: dict[tuple, _Score], is_test: bool) -> _Score:
     source, error = _extract_change_sources(change, blobs)
     if source is None:
         return [], error or "missing-blob-text", hygiene.Signals()
     key = (is_test, *source.cache_key)
     if key not in cache:
-        cache[key] = _score_python_content(source.before_text, source.after_text, is_test)
+        cache[key] = _score_python_content(source.before_text, source.after_text, is_test, change["path"])
     return cache[key]
+
+
+def _rank_candidates(selected: list[Mapping[str, Any]], blobs: Mapping[str, Any], tests: set[str],
+                     summary: hygiene.Summary, limit: int) -> tuple[list[dict], list[dict], bool]:
+    skipped_python = []
+    truncated = False
+    all_hotspots: list[dict[str, Any]] = []
+    analysis_cache: dict[tuple, _Score] = {}
+    for change in selected:
+        rel_path = str(change["path"])
+        safe_path = hygiene.sanitize_path(rel_path)
+        is_test = rel_path in tests
+        entries, file_err, signals = _score_change(change, blobs, analysis_cache, is_test)
+        if is_test:
+            summary.record(rel_path, signals, file_err)
+        if file_err is not None:
+            skipped_python.append({"path": safe_path, "reason": file_err})
+            continue
+        if len(entries) > limit:
+            truncated = True
+        all_hotspots.extend(_relabel_hotspots(entries[:limit], safe_path))
+
+    all_hotspots.sort(key=_hotspot_sort_key)
+    return all_hotspots[:limit], skipped_python, truncated or len(all_hotspots) > limit
 
 
 def analyze_review_packet(
@@ -431,57 +471,29 @@ def analyze_review_packet(
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> dict[str, Any]:
     """Compute bounded read-only Python diff-hunk AST branch hotspots from a verified packet."""
-    capped_hotspots = _require_positive_int(max_hotspots, "max_hotspots", minimum=1)
-    capped_bytes = _require_positive_int(max_output_bytes, "max_output_bytes", minimum=MIN_OUTPUT_BYTES)
+    _require_positive_int(max_hotspots, "max_hotspots", minimum=1)
+    _require_positive_int(max_output_bytes, "max_output_bytes", minimum=MIN_OUTPUT_BYTES)
+
     changes, blobs = _validate_packet_structure(packet)
-
     candidates, skipped_python, skipped_non_python = _extract_python_candidates(changes)
-    truncated = len(candidates) > MAX_PYTHON_FILES
-    selected = candidates[:MAX_PYTHON_FILES]
-    budget_cap = max(1, capped_bytes // _MIN_HOTSPOT_JSON_BYTES)
-    effective_hotspot_limit = min(capped_hotspots, budget_cap)
-
-    all_hotspots: list[dict[str, Any]] = []
-    analyzed_count = 0
-    analysis_cache: dict[tuple, _Score] = {}
     summary = hygiene.Summary()
-    for item in candidates[MAX_PYTHON_FILES:]:
-        if classify_change_path(item["path"]) == "test":
-            summary.skip("python-path-limit")
-
-    for change in selected:
-        rel_path = str(change["path"])
-        safe_path = hygiene.sanitize_path(rel_path)
-        is_test = classify_change_path(rel_path) == "test"
-        entries, file_err, signals = _score_change(change, blobs, analysis_cache, is_test)
-        if is_test:
-            summary.record(safe_path, signals, file_err)
-        if file_err is not None:
-            skipped_python.append({"path": safe_path, "reason": file_err})
-            continue
-        analyzed_count += 1
-        if len(entries) > effective_hotspot_limit:
-            truncated = True
-        all_hotspots.extend(_relabel_hotspots(entries[:effective_hotspot_limit], safe_path))
-
-    all_hotspots.sort(key=_hotspot_sort_key)
-    if len(all_hotspots) > effective_hotspot_limit:
-        truncated = True
-    skipped_count = len(skipped_python)
-    if skipped_count > MAX_SKIPPED_LIST:
-        truncated = True
-
+    selected_tests, _ = hygiene.select_packet(packet, summary)
+    test_paths = {change.path for change in selected_tests}
+    selected = _select_candidates(candidates, test_paths, skipped_python)
+    limit = min(max_hotspots, max(1, max_output_bytes // _MIN_HOTSPOT_JSON_BYTES))
+    ranked, errors, trimmed = _rank_candidates(selected, blobs, test_paths, summary, limit)
+    skipped_python.extend(errors)
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "authority_effect": AUTHORITY_EFFECT,
         "language_scope": LANGUAGE_SCOPE,
-        "analyzed_python_files": analyzed_count,
+        "analyzed_python_files": len(selected) - len(errors),
         "skipped_non_python_files": skipped_non_python,
-        "skipped_python_count": skipped_count,
+        "skipped_python_count": len(skipped_python),
         "skipped_python_files": skipped_python[:MAX_SKIPPED_LIST],
-        "truncated": truncated,
-        "hotspots": all_hotspots[:effective_hotspot_limit],
+        "truncated": trimmed or len(candidates) > len(selected) or len(skipped_python) > MAX_SKIPPED_LIST,
+        "hotspots": ranked,
     }
     if summary.analyzed or summary.omitted:
         report["test_hygiene"] = summary.report()
-    return _enforce_byte_budget(report, capped_bytes)
+    return _enforce_byte_budget(report, max_output_bytes)

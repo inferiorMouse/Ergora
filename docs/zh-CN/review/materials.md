@@ -36,7 +36,7 @@ ergora run review prepare /path/to/project \
   --directory ./reviews/candidate-01 > ./reviews-receipt.json
 ```
 
-`--context` 和 `--evidence` 可以重复指定，也可以省略。上下文必须是相对于仓库的**精确常规文件**，且至少存在于 base、比较起点或 head 之一中；不支持选择目录。材料包会自动包含每个发生变更的路径以及这些路径的所有祖先 `AGENTS.md` 文件，并从三个提交中读取完整内容。工作区、暂存区和未跟踪文件不会被采集；需求与证据是从上述显式指定的本地文件读取的，切勿将其误认为 Git 中的版本。
+`--context` 和 `--evidence` 可以重复指定，也可以省略。上下文必须是相对于仓库的**精确常规文件**，且至少存在于 base、比较起点或 head 之一中；不支持选择目录。材料包从三个提交读取变更和上下文文件，只将其中实际存在的常规祖先 `AGENTS.md` 文件加入范围。合计上限为 500 个不同路径。超限时可用 `plan` 或 `compaction-index` 拆分审查。工作区、暂存区和未跟踪文件不会被采集；需求与证据是从上述显式指定的本地文件读取的，切勿将其误认为 Git 中的版本。
 
 默认情况下，系统会计算唯一的 merge-base 并保存为 `diff_base`；`base` 保留原始目标分支顶端提交，`head` 保留候选提交。分叉后这三个 ID 可能各不相同。显式使用 `--comparison base` 可直接比较两个提交。存在多个 merge-base 时不会静默任选其一；若没有共同祖先，默认模式会失败，核对需求后可显式改用直接比较。原始变更清单使用 `--no-renames`，以删除和新增记录重命名并保留两侧原始内容。文本差异使用有界相似度检测（`--find-renames=50% -l1000`）展示重命名。
 
@@ -65,9 +65,15 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 `prepare`、`verify` 和 `collect` 在摘要中自动返回提示。附件策略允许时，Autopilot 会将提示提供给非盲审的审查者，并把当轮已提交变更的提示记入 `change_metrics.round.test_hygiene`。提示标有 `"authority_effect": "none"`，不会改变材料包字节、绑定来源的审查任务、预算判定或验收条件。
 
-自动分析按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。
+材料包摘要和 `hotspots` 共用测试选择规则，按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。
 
-`ergora run review compaction-index` 扫描候选提交的全部 Python 文件，在受影响的包中报告涉及变更文件的克隆组。每个 `clone_clusters` 条目只记录一个 `scope`。`prod` 表示全部来自非测试文件，`test_only` 表示全部来自测试文件，`mixed` 表示两类都有。未变更的同组文件也参与分类。测试文件仍排除在 `dead_candidates` 之外。
+测试提示的 `language_scope` 为 `python-only`。`skipped_non_python_test_paths` 统计按路径识别、计入遗漏的非 Python 测试。存在遗漏时，有分析结果则标记为 `partial`，否则为 `unavailable`。同一文件中带断言的辅助函数，以及由 fixture 返回的内部检查函数，都需要在测试中调用才能算作可见检查。
+
+`ergora run review compaction-index` 按 `changed_python_files` 和 `non_python_changed_files` 分列变更数。重命名任一端为 Python 文件时计入前者。没有 Python 变更时跳过仓库扫描。否则按 `language_scope: python-only` 分析候选提交，分别限制基线和候选源码总量为 128 MiB，单文件上限为 1 MiB。查看 `limitations` 中按原因汇总的跳过数量和路径样例，以及 `stats.skipped_python_files` 中的总数。基线无法分析时标为 `unknown_base`。遗漏的文件可能含有调用者，删除候选符号前需单独核对。
+
+`symbols` 中的 `caller_count` 统计可分析源码中不同调用文件的总数。`test_caller_count` 和 `external_caller_count` 分别统计测试和分片外的调用文件，二者可能重叠。`callers` 与 `test_callers` 合计最多展示三个路径，`callers_truncated` 标记是否有省略。`cross_slice_callers` 与 `dynamic_entrypoint_warnings` 通过从零开始的 `symbol_index` 指向 `symbols`。跨分片的 `caller_files` 最多展示三个路径，单独标记截断。
+
+索引在受影响的包中报告涉及变更文件的克隆组。每个 `clone_clusters` 条目只记录一个 `scope`。`prod` 表示全部来自非测试文件，`test_only` 表示全部来自测试文件，`mixed` 表示两类都有。未变更的同组文件也参与分类。测试文件仍排除在 `dead_candidates` 之外。
 
 运行 `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`。在 `compaction-index.json` 中优先核对 `added_in_diff` 和 `orphaned_by_diff`。后者在变更或删除的文件里失去了最后可见的生产引用。单独核对 `modified_in_diff`，避免顺带改写 `preexisting_base`。按短名称匹配的结果需要人工确认，尤其是 `generic_name_collision`、重写方法和 `dynamic_test_only` 钩子。
 

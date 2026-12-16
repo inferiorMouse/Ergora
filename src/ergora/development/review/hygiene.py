@@ -8,7 +8,7 @@ import json
 import re
 import warnings
 from collections import ChainMap, Counter, defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -154,15 +154,19 @@ def _changed_after_lines(before_text: str | None, after_text: str, removed: set[
     return _diff_modified_lines(before_lines, after_lines, removed)
 
 
-def _parse_python_module(source_text: str) -> tuple[ast.Module | None, str | None]:
+def parse_python(source_text: str, path: str) -> ast.Module:
+    """Keep target-source compiler warnings out of the reviewer's diagnostics."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return ast.parse(source_text.removeprefix("\ufeff"), filename=path)
+
+
+def _parse_python_module(source_text: str, path: str) -> tuple[ast.Module | None, str | None]:
     if "\x00" in source_text:
         return None, "nul-byte"
-    cleaned = source_text.removeprefix("\ufeff")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            warnings.simplefilter("ignore", DeprecationWarning)
-            return ast.parse(cleaned), None
+        return parse_python(source_text, path), None
     except (SyntaxError, RecursionError, ValueError, OverflowError, MemoryError) as error:
         reason = next(
             (label for exc_type, label in _PARSE_ERROR_REASONS if isinstance(error, exc_type)), "invalid-source"
@@ -191,8 +195,8 @@ class Signals:
             pointers.append(line)
 
 
-def _bounded_tree(text: str, limit: int) -> tuple[ast.Module | None, str | None]:
-    tree, error = _parse_python_module(text)
+def _bounded_tree(text: str, limit: int, path: str) -> tuple[ast.Module | None, str | None]:
+    tree, error = _parse_python_module(text, path)
     if tree is None:
         return None, error
     stack: list[tuple[ast.AST, int]] = [(tree, 0)]
@@ -384,7 +388,70 @@ def _single_use(scopes: list[_ScopeInfo], old: set[tuple[str, ...]]) -> dict[str
             and not fn.name.startswith("test_") and key not in old and uses[fn.name] == 1}
 
 
-def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], signals: Signals) -> None:
+def _fixture_name(fn: _Function, bindings: Mapping[str, str]) -> str | None:
+    for dec in fn.decorator_list:
+        name = _dotted(dec.func if isinstance(dec, ast.Call) else dec)
+        if (_resolve(name, bindings) or name) == "pytest.fixture":
+            if isinstance(dec, ast.Call):
+                return _literal(_argument(dec, 0, "name")) or fn.name
+            return fn.name
+    return None
+
+
+@dataclass
+class _Checks:
+    helpers: set[str] = field(default_factory=set)
+    fixtures: dict[tuple[str, ...], set[str]] = field(default_factory=lambda: defaultdict(set))
+    methods: set[tuple[str, ...]] = field(default_factory=set)
+    direct: set[_Function] = field(default_factory=set)
+
+    def called_names(self, fn: _Function, scope: tuple[str, ...], nodes: list[ast.AST]) -> set[str]:
+        called = {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        params = {n.arg for n in nodes if isinstance(n, ast.arg)}
+        nested = {n.name for n in nodes if isinstance(n, _Function) and n in self.direct}
+        rebound = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        module = (self.helpers & called) - _bindings(nodes).keys()
+        fixtures = (self.fixtures[()] | self.fixtures[scope]) & params
+        verified = module | ((fixtures | nested) - rebound)
+        args = fn.args.posonlyargs + fn.args.args
+        if scope and args and args[0].arg in {"self", "cls"} - rebound:
+            verified.update(f"{args[0].arg}.{n.attr}" for n in nodes if isinstance(n, ast.Attribute)
+                            and (*scope, n.attr) in self.methods)
+        return verified
+
+    def fixture_checks(self, fn: _Function, nodes: list[ast.AST]) -> bool:
+        returned = {n.value.id for n in nodes if isinstance(n, ast.Return | ast.Yield)
+                    and isinstance(n.value, ast.Name)}
+        inner = [n for n in nodes if isinstance(n, _Function) and n.name in returned]
+        return all(n in self.direct for n in inner) if inner else fn in self.direct
+
+
+def _assertion_helpers(scopes: list[_ScopeInfo]) -> _Checks:
+    checks = _Checks()
+    module = _bindings(scopes[0][2])
+    classes = {key for owner, key, _ in scopes if isinstance(owner, ast.ClassDef)}
+    for fn, key, nodes in reversed(scopes):
+        if not isinstance(fn, _Function):
+            continue
+        if any(isinstance(n, ast.Assert) or (isinstance(n, ast.Call)
+               and (_resolve(_dotted(n.func), module) or _dotted(n.func)) in {"pytest.raises", "pytest.fail"})
+               for n in nodes):
+            checks.direct.add(fn)
+        scope = key[:-1]
+        if scope and scope not in classes:
+            continue
+        if fixture := _fixture_name(fn, module):
+            if checks.fixture_checks(fn, nodes):
+                checks.fixtures[scope].add(fixture)
+        elif fn in checks.direct:
+            if scope:
+                checks.methods.add(key)
+            else:
+                checks.helpers.add(fn.name)
+    return checks
+
+
+def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], verified: set[str], signals: Signals) -> None:
     visible = False
     span = _span(fn)
     for node in nodes:
@@ -394,7 +461,7 @@ def _test_body(fn: _Function, nodes: list[ast.AST], helpers: dict[str, int], sig
             name = _dotted(node.func)
             span += helpers.get(name, 0)
             last = getattr(node.func, "attr", name)
-            visible |= last.startswith("assert") or last in {"raises", "fail"}
+            visible |= name in verified or last.startswith("assert") or last in {"raises", "fail"}
     if span >= 100:
         signals.hit("mega_test_defs", fn.lineno)
     if not visible:
@@ -431,6 +498,7 @@ def test_signals(tree: ast.Module, old: set[tuple[str, ...]], changed: set[int],
     signals = Signals()
     scopes = list(_scopes(tree))
     helpers = _single_use(scopes, old)
+    checks = _assertion_helpers(scopes)
     lines, touched = sorted(changed), sorted(changed | removed)
     _scan_sites(scopes, lines, signals)
     nested: set[ast.AST] = set()
@@ -444,14 +512,14 @@ def test_signals(tree: ast.Module, old: set[tuple[str, ...]], changed: set[int],
         if key not in old:
             signals.hit("new_defs", owner.lineno)
         _params(owner, lines, signals)
-        _test_body(owner, nodes, helpers, signals)
+        _test_body(owner, nodes, helpers, checks.called_names(owner, key[:-1], nodes), signals)
     return signals
 
 
 Analysis = tuple[ast.Module, set[int], Signals]
 
 
-def analyze_file(before: str | None, after: str, *, is_test: bool) -> tuple[Analysis | None, str | None]:
+def analyze_file(before: str | None, after: str, *, path: str, is_test: bool) -> tuple[Analysis | None, str | None]:
     """Share the bounded diff and validated head AST with the branch scorer."""
     removed: set[int] = set()
     changed, error = _changed_after_lines(before, after, removed)
@@ -459,14 +527,14 @@ def analyze_file(before: str | None, after: str, *, is_test: bool) -> tuple[Anal
         return None, error
     if not changed and not (is_test and removed):
         return None, None
-    tree, error = _bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES)
+    tree, error = _bounded_tree(after, MAX_TEST_NODES if is_test else MAX_AST_NODES, path)
     if tree is None:
         return None, error
     if not is_test:
         return (tree, changed, Signals()), None
     old = set()
     if before:
-        base, error = _bounded_tree(before, MAX_TEST_NODES)
+        base, error = _bounded_tree(before, MAX_TEST_NODES, path)
         if base is None:
             return None, error
         old = {key for fn, key, _ in _scopes(base) if isinstance(fn, _Function)}
@@ -489,7 +557,7 @@ def compact(report: dict, limit: int) -> dict:
         if _size(result) > limit:
             result.pop("analyzed_paths")
             result.pop("omitted_paths")
-        for key in ("omitted_paths", "analyzed_paths", "limitations", *_FIELDS):
+        for key in ("omitted_paths", "analyzed_paths", "language_scope", "skipped_non_python_test_paths", "limitations", *_FIELDS):
             if report.get(key) and _size({**result, key: report[key]}) <= limit:
                 result[key] = report[key]
         return result
@@ -516,9 +584,18 @@ class Summary:
 
     analyzed: int = 0
     omitted: int = 0
+    non_python: int = 0
     limitations: set[str] = field(default_factory=set)
     counts: Counter[str] = field(default_factory=Counter)
     pointers: dict[str, list[str]] = field(default_factory=dict)
+
+    def note_non_python(self, paths: Iterable[str]) -> None:
+        for path in paths:
+            name = path.rsplit("/", 1)[-1].lower().rsplit(".", 1)[0]
+            if not path.endswith(".py") and (classify_change_path(path) == "test"
+                                             or name == "tests" or name.endswith("_tests")):
+                self.non_python += 1
+                self.skip("non-python-test-files")
 
     def skip(self, error: str, count: int = 1) -> None:
         self.omitted += count
@@ -539,7 +616,7 @@ class Summary:
             self.skip("blob-unavailable")
             return
         before = blobs[change.before] if change.before is not None else None
-        analysis, error = analyze_file(before, blobs[change.after], is_test=True)
+        analysis, error = analyze_file(before, blobs[change.after], path=change.path, is_test=True)
         self.record(change.path, analysis[2] if analysis else Signals(), error)
 
     def totals(self) -> dict[str, Any]:
@@ -547,6 +624,7 @@ class Summary:
         if self.limitations:
             status = "partial" if self.analyzed else "unavailable"
         data = dict(authority_effect="none", status=status, analyzed_paths=self.analyzed,
+                    language_scope="python-only", skipped_non_python_test_paths=self.non_python,
                     omitted_paths=self.omitted, limitations=sorted(self.limitations),
                     truncated=bool(self.omitted), pointers=self.pointers)
         if status != "unavailable":
@@ -560,6 +638,7 @@ class Summary:
 
 
 def select_paths(changes: list[Change], summary: Summary) -> list[Change]:
+    summary.note_non_python(c.path for c in changes)
     tests = sorted((c for c in changes if c.path.endswith(".py") and classify_change_path(c.path) == "test"),
                    key=lambda c: c.path)
     if len(tests) > MAX_TEST_PATHS:
@@ -585,17 +664,32 @@ def select_blobs(changes: list[Change], sizes: Mapping[str, int], summary: Summa
     return selected
 
 
+def _packet_changes(rows: list) -> Iterator[Change]:
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(path := row.get("path"), str):
+            continue
+        if row.get("after") is None:
+            continue
+        before, after = row.get("before"), row["after"]
+        old = before.get("git_object") if isinstance(before, Mapping) else None
+        new = after.get("git_object") if isinstance(after, Mapping) else None
+        yield Change(path, old if isinstance(old, str) else None, new if isinstance(new, str) else "")
+
+
+def select_packet(packet: Mapping[str, Any], summary: Summary) -> tuple[list[Change], dict[str, str]]:
+    """Apply the same path and byte budgets before either packet analyzer parses tests."""
+    changes = select_paths(list(_packet_changes(packet["changes"])), summary)
+    blobs = packet["source"]["blobs"]
+    texts = {oid: blob["text"] for change in changes for oid in (change.before, change.after)
+             if oid and isinstance(blob := blobs.get(oid), Mapping) and isinstance(blob.get("text"), str)}
+    sizes = {oid: len(text.encode("utf-8", errors="surrogatepass")) for oid, text in texts.items()}
+    return select_blobs(changes, sizes, summary), texts
+
+
 def analyze_packet(packet: Mapping[str, Any], *, max_output_bytes: int = MAX_OUTPUT_BYTES) -> dict:
     """Summarize verified candidate test sources without modifying the packet."""
     summary = Summary()
-    changes = select_paths([
-        Change(row["path"], (row["before"] or {}).get("git_object"), row["after"]["git_object"])
-        for row in packet["changes"] if row["after"] is not None
-    ], summary)
-    blobs = packet["source"]["blobs"]
-    texts = {oid: blobs[oid]["text"] for change in changes for oid in (change.before, change.after)
-             if oid is not None and oid in blobs}
-    sizes = {oid: len(text.encode("utf-8", errors="surrogatepass")) for oid, text in texts.items()}
-    for change in select_blobs(changes, sizes, summary):
+    changes, texts = select_packet(packet, summary)
+    for change in changes:
         summary.analyze(change, texts)
     return summary.report(max_output_bytes)

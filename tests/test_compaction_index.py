@@ -3,6 +3,8 @@
 import ast
 import hashlib
 import json
+import subprocess
+import warnings
 from pathlib import Path
 from textwrap import indent
 
@@ -100,11 +102,13 @@ def test_head_references_include_untouched_and_test_callers(history):
     assert symbols["tested"]["classification"] == symbols["Client.method"]["classification"] == "test_only_callers"
     assert symbols["tested"]["test_callers"] == ["tests/test_untouched.py"]
     assert symbols["Client.method"]["test_callers"] == ["tests/test_new.py"]
-    external = {entry["qualname"]: entry["caller_files"] for entry in result["cross_slice_callers"]}
+    external = {result["symbols"][entry["symbol_index"]]["qualname"]: entry["caller_files"]
+                for entry in result["cross_slice_callers"]}
     assert external["existing"] == ["consumer/main.py"]
     assert external["forward"] == external["Client.fetch"] == ["pkg/use.py"]
     assert "helper" not in external
-    warnings = {s["qualname"]: s["dynamic_reasons"] for s in result["dynamic_entrypoint_warnings"]}
+    warnings = {result["symbols"][s["symbol_index"]]["qualname"]: s["dynamic_reasons"]
+                for s in result["dynamic_entrypoint_warnings"]}
     assert warnings == {"exported": ["__all__"], "serve": ["decorator"], "Client.__init__": ["dunder"],
                         "lookup": ["getattr"], "plugin": ["import_module"], "hook": ["entry_points"]}
     assert all(symbols[name]["classification"] == "dynamic_entrypoint" for name in warnings)
@@ -182,15 +186,63 @@ def test_cli_publishes_exact_plan_slices_and_index_once(history, tmp_path, capsy
     assert (out / "compaction-index.json").read_bytes() == payload
 
 
-@pytest.mark.parametrize("source", ["def broken(:", "#" * (1024 * 1024 + 1)], ids=["syntax", "oversize"])
-def test_incomplete_head_does_not_publish_dead_candidates(tmp_path, source):
+def test_incomplete_python_coverage_is_bounded_and_preserves_valid_peers(tmp_path):
     repo = tmp_path / "repo"
-    base = init_git_repo(repo, {"untouched.py": source})
-    head = commit_files(repo, "add", {"api.py": "def maybe_live(): pass\n"})
-    out = tmp_path / "out"
-    with pytest.raises(ValueError, match="untouched.py"):
-        build_compaction_index(repo, base, head, out_dir=out)
-    assert not out.exists()
+    huge = "#" * (1024 * 1024 + 1)
+    warning = "pattern = '\\q'\n"
+    base = init_git_repo(repo, {
+        "old.py": "def broken(:", "big.py": huge, "client.py": "api.live()\n",
+        "core.py": warning, **{f"bad/{n}.py": "if :" for n in range(35)},
+    })
+    (repo / "encoding.py").write_bytes(b"\xff")
+    subprocess.run(["git", "add", "encoding.py"], cwd=repo, check=True)
+    head = commit_files(repo, "add", {
+        "old.py": "def fixed(): pass\n", "tests/test_negative.py": "if :",
+        "new.py": huge, "core.py": warning + "def live(): pass\n",
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = build_compaction_index(repo, base, head, out_dir=tmp_path / "out")
+    assert not [w for w in caught if issubclass(w.category, SyntaxWarning | DeprecationWarning)]
+    assert result["changed_python_files"] == 5 and result["non_python_changed_files"] == 0
+    assert result["stats"]["skipped_python_files"] == 40
+    assert 0 < len(json.dumps(result["limitations"])) < 2000
+    assert all(p in str(result["limitations"]) for p in ("old.py", "new.py", "encoding.py", "test_negative.py"))
+    symbols = {item["name"]: item for item in result["symbols"]}
+    assert symbols["live"]["callers"] == ["client.py"]
+    assert symbols["fixed"]["diff_provenance"] == "unknown_base"
+    assert result["test_hygiene"]["status"] == "unavailable"
+
+
+def test_non_python_diff_skips_repository_scan(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"broken.py": "if :"})
+    head = commit_files(repo, "update", {"src/lib.rs": "", "src/tests.rs": ""})
+    report = build_compaction_index(repo, base, head)
+    assert report["language_scope"] == "python-only"
+    assert (report["changed_python_files"], report["non_python_changed_files"]) == (0, 2)
+    assert report["stats"]["python_files"] == 0 and not report["symbols"]
+    assert "skipped repository scan" in report["limitations"][0]
+    assert report["test_hygiene"]["skipped_non_python_test_paths"] == 1
+
+
+def test_high_fan_in_counts_are_independent_of_path_samples(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {f"{root}/{i:02}.py": "obj.__init__()\n" * 2
+                                for root in ("pkg", "tests") for i in range(45)})
+    head = commit_files(repo, "add", {"core.py": "class C:\n    def __init__(self): return run()\n"})
+    report = build_compaction_index(repo, base, head)
+    entry = next(s for s in report["symbols"] if s["name"] == "__init__")
+    assert (entry["caller_count"], entry["test_caller_count"], entry["external_caller_count"]) == (90, 45, 90)
+    assert entry["classification"] == "live_external" and entry["callers_truncated"]
+    assert report["shallow_wrappers"][0]["caller_count"] == 90
+    cross, = report["cross_slice_callers"]
+    warning, = report["dynamic_entrypoint_warnings"]
+    for paths in (entry["callers"], entry["test_callers"], cross["caller_files"]):
+        assert 0 < len(paths) <= 25 and paths == sorted(paths)
+    assert cross["callers_truncated"] and cross["external_caller_count"] == 90
+    assert "callers" not in cross and "test_callers" not in cross
+    assert not {"callers", "test_callers", "caller_files"}.intersection(warning)
 
 
 def test_clone_preserves_nested_definition_and_literal_values():
@@ -228,8 +280,8 @@ def test_duplicate_blobs_keep_path_ownership_across_batches():
 def test_aggregate_limit_counts_duplicate_blob_per_python_path():
     reader = _BatchReader()
     files = {f"{i:03}.py": "a" * 40 for i in range(129)}
-    with pytest.raises(ValueError, match=r"128.py: .*128 MiB total"):
-        list(compaction_index._sources(reader, files, {}))
+    sources = list(compaction_index._sources(reader, files, {}))
+    assert sources[-1] == ("128.py", "128 MiB total limit")
     assert len(reader.batches) == 16
 
 
@@ -315,7 +367,8 @@ class Child(Middle):
     assert symbols["production"]["classification"] == symbols["boot"]["classification"] == "live_external"
     assert symbols["ordinary"]["classification"] == "test_only_callers"
     assert symbols["install"]["classification"] == "dynamic_test_only"
-    assert {s["name"] for s in result["dynamic_entrypoint_warnings"] if "getattr" in s["dynamic_reasons"]} == {
+    assert {result["symbols"][s["symbol_index"]]["name"] for s in result["dynamic_entrypoint_warnings"]
+            if "getattr" in s["dynamic_reasons"]} == {
         "install", "activate", "register", "feature", "tune", "drop", "toggle", "dispatch_hook", "launch"}
     assert {s["name"] for s in result["symbols"] if s["override_candidate"]} == {
         "execute", "finalize", "forward", "visit_Call"}
@@ -404,9 +457,9 @@ def test_generic_names_and_frequent_definitions_flag_cross_slice_and_wrapper_col
                                 **{f"other/{i}.py": "def shared(): pass\n" for i in range(50)}})
     head = commit_files(repo, "wrappers", {"lib.py": "def forward(x): return send(x)\ndef shared(x): return send(x)\n"})
     result = build_compaction_index(repo, base, head)
-    for key in ("cross_slice_callers", "shallow_wrappers"):
-        assert len(result[key]) == 2
-        assert all(item["generic_name_collision"] for item in result[key])
+    external = [result["symbols"][entry["symbol_index"]] for entry in result["cross_slice_callers"]]
+    assert len(external) == len(result["shallow_wrappers"]) == 2
+    assert all(item["generic_name_collision"] for item in external + result["shallow_wrappers"])
 
 
 def test_near_clone_scope_includes_peers_beyond_display_limit(tmp_path):

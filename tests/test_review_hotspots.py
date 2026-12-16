@@ -1070,6 +1070,7 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     hints = hygiene.analyze_packet(packet)
     assert (hints["analyzed_paths"], hints["omitted_paths"], hints["new_defs"]) == (2, 1, 2)
     assert hints["truncated"] and hints["limitations"] == ["total-byte-limit"]
+    assert hotspots.analyze_review_packet(packet)["test_hygiene"] == hints
     assert hints["pointers"]["new_defs"] == ["tests/1.py:1", "tests/2.py:1"]
     tiny = hygiene.analyze_packet(packet, max_output_bytes=256)
     assert tiny["truncated"] and tiny["status"] == "partial" and tiny["omitted_paths"] == 1
@@ -1155,3 +1156,75 @@ def test_old():
     assert hints["multi_statement_raises"] == hints["not_hasattr"] == hints["bare_raises"] == 1
     assert hints["pointers"]["multi_statement_raises"] == ["test_api.py:10"]
     assert hints["pointers"]["not_hasattr"] == ["test_api.py:9"]
+
+
+def test_assertion_helpers_require_called_bindings_and_real_checks():
+    text = """import pytest
+def verify(value):
+    assert value
+def smoke(value):
+    def unused():
+        assert value
+    print(value)
+@pytest.fixture
+def check():
+    def inner(value):
+        with pytest.raises(KeyError, match="missing"):
+            value()
+    return inner
+@pytest.fixture(name="validate")
+def validator():
+    def inner(value):
+        if not value:
+            pytest.fail("empty")
+    return inner
+@pytest.fixture
+def noop():
+    assert ready()
+    def unused(): assert False
+    def run(): pass
+    return run
+def test_direct(): verify(True)
+def test_fixture(check): check(run)
+def test_alias(validate): validate(True)
+def test_local():
+    def local(): assert True
+    local()
+def test_noop(noop): noop()
+def test_smoke(): smoke(True)
+def test_unused(check): print(check)
+def test_shadow(verify): verify(True)
+def test_wrong_receiver(): obj.verify(True)
+class TestFirst:
+    def verify(self, value): assert value
+    def test_method(self): self.verify(run())
+class TestSecond:
+    def verify(self, value): print(value)
+    def test_smoke(self): self.verify(run())
+"""
+    packet = _make_packet([("tests/checks.py", "A", None, text)])
+    hints = hygiene.analyze_packet(packet)
+    assert hints == hotspots.analyze_review_packet(packet)["test_hygiene"]
+    assert hints["missing_visible_assert"] == 6
+    noop_line = text.splitlines().index("def test_noop(noop): noop()") + 1
+    assert hints["pointers"]["missing_visible_assert"][0] == f"tests/checks.py:{noop_line}"
+
+
+def test_non_python_tests_are_disclosed_in_both_reports():
+    files = [(path, "A", None, "") for path in ("src/tests.rs", "lib/api_tests.rs", "tests/api.js", "src/lib.rs")]
+    for extra, status in [([], "unavailable"), ([("tests/check.py", "A", None, "def test_ok(): assert True")], "partial")]:
+        packet = _make_packet(files + extra)
+        hints = hygiene.analyze_packet(packet)
+        assert hints == hotspots.analyze_review_packet(packet)["test_hygiene"]
+        assert hints["language_scope"] == "python-only" and hints["status"] == status
+        assert hints["skipped_non_python_test_paths"] == hints["omitted_paths"] == 3
+        assert hints["limitations"] == ["non-python-test-files"]
+
+
+def test_hygiene_selection_precedes_hotspot_ranking_across_path_limits():
+    files = [(f"pkg/a{i}.py", "A", None, "x = 1") for i in range(hotspots.MAX_PYTHON_FILES)]
+    files.extend((f"tests/{i}.py", "A", None, "def test_new(): pass") for i in range(21))
+    packet = _make_packet(files)
+    hints = hygiene.analyze_packet(packet)
+    assert hints["limitations"] == ["test-path-limit"] and hints["analyzed_paths"] == 20
+    assert hotspots.analyze_review_packet(packet)["test_hygiene"] == hints
