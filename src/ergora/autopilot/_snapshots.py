@@ -22,6 +22,7 @@ from ergora.autopilot._types import (
     SAFE_SLUG_RE,
     StartOptions,
 )
+from ergora.development.review import hygiene
 from ergora.development.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import check_input_path, read_regular_bytes
@@ -235,6 +236,7 @@ def _snapshot_review_packet(
         )
     metadata = {
         "packet_sha256": packet_sha,
+        "test_hygiene": hygiene.analyze_packet(packet),
         "repository": dict(repo),
         "changed_paths": [str(item["path"]) for item in changes],
         "requirements_sha256": req["sha256"],

@@ -68,10 +68,41 @@ def test_thresholds_and_deduplicated_git_reads(repo, lines, expected):
 
     result = slice_metrics.change_metrics(read, start=base, baseline=base, head=head)
     row = result["round"]
-    assert row == result["cumulative"] and len(calls) == 1
+    assert row["test_hygiene"]["analyzed_paths"] == 0
+    assert {k: v for k, v in row.items() if k != "test_hygiene"} == result["cumulative"] and len(calls) == 1
     assert row["prod_changed"] == lines and row["budget_status"] == expected
     assert row["patch_bytes"] == len(git(repo, "diff", "--binary", "--full-index", base, head))
     assert ("compaction_advisory" in result) == (lines > 1500)
+
+
+def test_round_hygiene_reads_only_regular_python_endpoints(repo):
+    body = b"def test_renamed():\n    assert True\n" * 10
+    base = commit(repo, **{"old.txt": body, "test_old.py": b"def test_existing(): pass\n"})
+    (repo / "old.txt").rename(repo / "test_renamed.py")
+    (repo / "test_renamed.py").write_bytes(body + b"pass\n")
+    (repo / "test_old.py").write_bytes(b"def test_existing(): assert True\n")
+    git(repo, "add", "-A")
+    target = git(repo, "rev-parse", "HEAD:model.py").decode().strip()
+    git(repo, "update-index", "--add", "--cacheinfo", f"120000,{target},test_link.py")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},test_gitlink.py")
+    git(repo, "update-index", "--chmod=+x", "test_renamed.py")
+    git(repo, "commit", "-qm", "mixed endpoints")
+    head = git(repo, "rev-parse", "HEAD").decode().strip()
+    assert b"old.txt\ttest_renamed.py" in git(repo, "diff", "-M", "--name-status", base, head)
+    seen = {}
+
+    def read_tests(changes, summary):
+        for change in changes:
+            seen[change.path] = change.before
+            blobs = {oid: git(repo, "cat-file", "blob", oid).decode() for oid in (change.before, change.after) if oid}
+            summary.analyze(change, blobs)
+
+    metrics = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), start=base, baseline=base,
+                                           head=head, read_tests=read_tests)
+    assert seen == {"test_renamed.py": None, "test_old.py": git(repo, "rev-parse", f"{base}:test_old.py").decode().strip()}
+    hints = metrics["round"]["test_hygiene"]
+    assert (hints["analyzed_paths"], hints["omitted_paths"]) == (2, 2)
+    assert hints["limitations"] == ["non-regular-test-file"]
 
 
 def test_scopes_deletions_reverts_and_custom_thresholds(repo):
@@ -194,6 +225,7 @@ def test_compaction_advisory_handles_partial_and_multiline_fields():
 def test_unavailable_inventory_cannot_pass_binding_limits():
     policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"files": 1}}}})
     result = slice_metrics.change_metrics(lambda args: (False, b"", "failed"), start="a", baseline="a", head="b", policy=policy)
+    assert result["round"]["test_hygiene"]["status"] == "unavailable"
     assert result["round"]["files"] is None
     assert result["round"]["exceeded_limits"] == ["files"]
     assert result["compaction_advisory"]["severity"] == "exceeded"

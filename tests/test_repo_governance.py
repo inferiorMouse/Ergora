@@ -29,7 +29,7 @@ TESTS_DIR = ROOT / "tests"
 
 # Monotonic debt ratchets — lower these numbers as cleanup lands; never raise them.
 CROSS_TEST_IMPORT_RATCHET = 0
-LEGACY_COMPLEXITY_EXEMPTION_MAX = 31
+LEGACY_COMPLEXITY_EXEMPTION_MAX = 30
 
 # Top-level packages must form a directed acyclic graph.
 ALLOWED_LEGACY_PACKAGE_CYCLE_EDGES = frozenset()
@@ -51,7 +51,6 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/configuration/registrations.py",
     "src/ergora/definitions/bundles.py",
     "src/ergora/definitions/workflows.py",
-    "src/ergora/development/review/packets.py",
     "src/ergora/evidence/handoff.py",
     "src/ergora/execution/verification.py",
     "src/ergora/graph/acceptance_projection.py",

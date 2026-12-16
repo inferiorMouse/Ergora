@@ -12,27 +12,13 @@
 
 [计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档，超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。[Linux 测试分组](delivery/site-and-wheel.md#linux-测试分组)覆盖 90 个模块、6 组并行，缩短 HTTP 服务器清理等待后总耗时从 81.58 秒降至 27.41 秒（121 项通过）。
 
-第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。第二阶段 B 待办：依据 W0 测量分 W1–W4 批次整改。
+第二阶段 A 已接入[测试质量提示](delivery/foundation-hardening.md#自动测试质量提示)，测试 AST 上限为 80K。第二阶段 B 将依据 W0 测量分批整改。
 
 [逐条裁决与大型审查](delivery/graph-execution.md#逐条裁决与大型审查)在复核前核对原始回执和审批日志。[后续审查与工作区经验](delivery/graph-execution.md#后续审查与工作区经验)保留默认模型轮换，排除不完整的修复证据。
 
 ## 历史交付与原始验证范围
 
-[在线读取与事件回放](delivery/graph-execution.md#在线读取与事件回放)在 SQLite 读取失效后重试，并按固定序号上限分页读取事件。所选 Linux 源码测试通过 640 项，跳过 183 项。依赖 Git 的集成检查和外部保密规则检查仍待完成。
-
-[图执行与恢复](delivery/graph-execution.md#排障运行控制)保留准入时的角色分类，向间接依赖节点传递当轮作业测量，并在取消同级任务前核验诊断停止信号。本地源码验证覆盖精简重试、输入准备后的暂停和发布恢复。依赖 Git 的集成验证仍待完成。
-
-[实验记录](delivery/graph-execution.md#实验记录)支持跨状态只读检查、零令牌故障提示和独立复核的工作区经验。本地替代程序已生成原生回执，用于核验分诊准入和后续完成率。集成仍需执行依赖 Git 的检查，并核验有代表性的真实回执。
-
-[故障回放与进度](delivery/graph-execution.md#故障回放与进度)已覆盖冻结的叶节点 Skill、工作区捕获只读核验和事件正向分页。七项本地回放全部通过。审核重试保留上次尝试的标识，空间不足时在分派前拒绝。[故障决策](delivery/graph-execution.md#故障决策)支持暂存改动、隔离核验、人工选择、复发评估和显式回退。宿主支持签名回执、核验中断恢复，以及按当前记录标识回退。八组源码检查通过 423 项，跳过 188 项依赖 Git 的用例。
-
-[工作流角色绑定](delivery/graph-execution.md#工作流角色绑定)现按传递依赖解析。源码验证通过 469 项，另有 460 项依赖 Git。NFS 实测确认，原生排他重命名不可用时仍可发布文件和目录。
-
-[资源与恢复测试](delivery/graph-execution.md#资源与恢复测试)覆盖生成的输入、持久化和源码预算。
-
-[Agent 执行与进程所有权](delivery/graph-execution.md#agent-执行与进程所有权)将执行与检查分离。
-
-[Autopilot 分派与工作区证据](delivery/graph-execution.md#分派与工作区证据)共用有界 Git 执行器，依据冻结记录核验交接。
+[图执行与恢复](delivery/graph-execution.md)记录实时读取、事件回放、实验凭证、故障决策、工作流绑定、资源预算、任务归属和工作区交接的原始验证范围。
 
 [并发恢复](delivery/graph-execution.md#并发恢复)保留分离作业的进程归属、STOP 请求和已提交结果。
 
@@ -58,7 +44,9 @@
 
 自动驾驶封存[提交变化和审查读取覆盖范围](delivery/graph-execution.md)，豁免硬性变更预算需要有记录的人工决定。
 
-审查者可[拆分大型本地差异](review/materials.md#拆分大型审查)，并查看测试质量提示。参见[源码检查](delivery/foundation-hardening.md#离线审查计划)。
+审查者可[拆分大型本地差异](review/materials.md#拆分大型审查)，并检查运行时循环、候选符号来源、测试质量、近似克隆和配置使用情况。混合语言差异会披露 Python 覆盖限制，调用者样例保留完整计数。参见[源码检查](delivery/foundation-hardening.md#离线审查计划)。
+
+压缩索引能处理超大整数与混合换行符，比较完整配置值，并披露非常规测试文件的遗漏。热点报告优先保留排名结果，工作区候选变更后会省略过期的材料包提示。切换前的在审材料包必须重新准备。[本地验证记录](delivery/foundation-hardening.md#自动测试质量提示)
 
 [架构检查](delivery/foundation-hardening.md#架构边界)覆盖跨包私有导入、核心调度与预设隔离、模块行数上限、过期标记及 SQLite 版本写入归属。
 

@@ -159,7 +159,7 @@ def test_multiple_merge_bases_require_explicit_comparison(tmp_path, comparison):
 def test_cycles_config_and_import_order_with_static_signatures(tmp_path, limits, exceeded):
     repo = _repository(tmp_path)
     base = _snapshot(repo, {"README": "start"})
-    head = _snapshot(repo, {"pkg/b.py": "from .a import run\nimport missing\n", "pyproject.toml": "[project]\n",
+    head = _snapshot(repo, {"pkg/b.py": "from .a import run\nimport missing\ndef load(): import missing\n", "pyproject.toml": "[project]\n",
                             "pkg/a.py": "from . import b\ndef run(x: int) -> int: return x\n",
                             "caller.py": "import pkg.a\n", "broken.py": "def invalid(:\n",
                             "large.py": "#" * 300000, "src/dup.py": "a=1", "dup.py": "b=2",
@@ -176,6 +176,7 @@ def test_cycles_config_and_import_order_with_static_signatures(tmp_path, limits,
     assert group["depends_on"] == [data["slices"][config]["id"]]
     assert group["id"] in data["slices"][caller]["depends_on"]
     assert {"missing", "dup"} <= {item["module"] for item in data["unresolved_edges"]}
+    assert sum(item["module"] == "missing" for item in data["unresolved_edges"]) == 1
     index = json.loads((dest / "interface_index.json").read_bytes())
     assert index["inventory_sha256"] == data["inventory_sha256"]
     assert "run(x: int) -> int" in {entry["signature"] for entry in index["declarations"]}
@@ -245,7 +246,7 @@ def test_no_target_execution_or_partial_slice_publication(tmp_path, failure, mon
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("content", [b"bad utf8: \xff\n", b"x" * (4 * 1024 * 1024 + 1)])
+@pytest.mark.parametrize("content", [b"bad utf8: \xff\n", b"x" * (4 * 1024 * 1024 + 1)], ids=["encoding", "size"])
 def test_unattachable_patch_and_gitlink_remain_accounted_for(tmp_path, content):
     repo = _repository(tmp_path)
     base = _snapshot(repo, {"README": "start"})
@@ -277,3 +278,53 @@ def test_rename_limit_warning_preserves_inventory_and_reports_limitation(tmp_pat
     invalid = _snapshot(repo, {"other.py": "pass\n"})
     with pytest.raises(ValueError, match="Git material read failed"):
         _plan(repo, base, invalid, tmp_path / "invalid")
+
+
+def test_type_guards_preserve_else_and_real_lazy_cycle_edges(tmp_path):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"README": "start"})
+    head = _snapshot(repo, {
+        "a.py": """if TYPE_CHECKING:
+    import b
+if typing.TYPE_CHECKING:
+    import c
+else:
+    class Eager:
+        import d
+if TYPE_CHECKING and enabled:
+    import e
+""",
+        "b.py": "import a\n", "c.py": "import a\n", "e.py": "import a\n",
+        "d.py": "class Lazy:\n    async def run(self):\n        import a\n",
+    })
+    dest = tmp_path / "plan"
+    data = _plan(repo, base, head, dest, max_files=1, emit_slices=True)
+    group, = [g for g in data["slices"] if g["oversize_indivisible"]]
+    assert group["cycle_edges"] == [
+        {"from": "a.py", "to": "d.py", "kind": "top_level"},
+        {"from": "d.py", "to": "a.py", "kind": "lazy"},
+    ]
+    assert group["totals"]["files"] == 2 and len(data["slices"]) == 4
+    saved = json.loads((dest / "slices" / (group["id"] + ".json")).read_bytes())
+    assert saved["cycle_edges"] == group["cycle_edges"]
+
+
+def test_only_interactive_planning_resolves_local_refs_and_rejects_ambiguity(tmp_path, capsys):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"README": "start"})
+    git(repo, "branch", "target", base)
+    head = _snapshot(repo, {"api.py": "pass\n"})
+    args = [str(repo), "--repository-id", "local", "--base", "target", "--head", "HEAD", "--directory"]
+    assert cli.main(["run", "review", "plan", *args, str(tmp_path / "plan")]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["base"], receipt["head"]) == (base, head)
+    args[4] = base
+    assert cli.main(["run", "review", "prepare", *args, str(tmp_path / "packet"),
+                     "--requirements", str(repo / "README")]) == 2
+    assert "hexadecimal" in capsys.readouterr().err
+    git(repo, "tag", "target", head)
+    git(repo, "config", "core.warnAmbiguousRefs", "false")
+    for ref in ("target", "missing"):
+        args[4] = ref
+        assert cli.main(["run", "review", "plan", *args, str(tmp_path / "bad")]) == 2
+        assert not (tmp_path / "bad").exists()

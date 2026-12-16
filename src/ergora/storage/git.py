@@ -248,10 +248,10 @@ def isolated_git_context(
         yield resolved_git, env, _git_command(resolved_git, env), worktree_root
 
 
-def _git_command(git: str, env: dict[str, str], *, allow_file_transport: bool = False) -> list[str]:
+def _git_command(git: str, env: dict[str, str]) -> list[str]:
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", LC_ALL="C",
-               GIT_ALLOW_PROTOCOL="file" if allow_file_transport else "")
+               GIT_ALLOW_PROTOCOL="")
     settings = (
         "core.fsmonitor=false", f"core.hooksPath={os.devnull}", "core.pager=cat", "core.editor=false",
         "core.sshCommand=false", "core.askPass=false", "core.gitProxy=", "core.alternateRefsCommand=",
@@ -268,7 +268,6 @@ def offline_git_command(
     repository: Path | str,
     *arguments: str,
     git: str = "git",
-    allow_file_transport: bool = False,
     sanitized_env: bool = True,
 ) -> tuple[list[str], dict[str, str]]:
     """Prepare a hardened local Git command with credential stripping and local helper neutralization."""
@@ -281,13 +280,11 @@ def offline_git_command(
     excluded = tuple(excluded_list)
     env = _sanitized_git_env(sanitized_env=sanitized_env, excluded_roots=excluded)
     resolved_git = _resolve_git_executable(git, env, excluded_roots=excluded)
-    command = _git_command(resolved_git, env, allow_file_transport=allow_file_transport)
+    command = _git_command(resolved_git, env)
     # Only commands reading repository config need to override a local external diff.
     command.extend(("-c", "diff.external="))
     if arguments[:1] != ("--version",):
         _apply_git_config_env(env, _local_helper_overrides(repository, git=resolved_git, env=env))
-    if allow_file_transport:
-        command.extend(("-c", "protocol.file.allow=always"))
     command.extend(("-C", str(repository), *arguments))
     return command, env
 
@@ -315,6 +312,15 @@ def classify_change_path(path: str) -> str:
             or name.endswith((".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".ini", ".toml", ".cfg", ".xml"))):
         return "docs_config"
     return "prod_code"
+
+
+def is_non_python_test(path: str) -> bool:
+    name = path.lower().rsplit("/", 1)[-1]
+    if path.endswith(".py") or not name.endswith(_CODE_SUFFIXES):
+        return False
+    stem = name.rsplit(".", 1)[0]
+    category = classify_change_path(path)
+    return category == "test" or (category == "prod_code" and (stem == "tests" or stem.endswith("_tests")))
 
 
 class GitChange(NamedTuple):
@@ -459,12 +465,9 @@ class GitMaterials:
         return object_format, diff_base
 
     def repository_sources(self, commits: dict[str, str], paths: list[str], *,
-                           authorize: Callable[[str], bool] | None = None,
-                           skip_symlink_paths: set[str] | frozenset[str] | None = None) -> dict:
+                           authorize: Callable[[str], bool] | None = None) -> dict:
         """Read each full blob once after a batched size check; preserve CRLF."""
         repository, objects = {}, set()
-        skipped_symlinks: set[str] = set()
-        ordinary_files: set[str] = set()
         for label, commit in commits.items():
             files = {}
             tree = self.read("ls-tree", "-r", "-z", commit, "--", *paths)
@@ -474,20 +477,13 @@ class GitMaterials:
                 metadata, name = entry.split(b"\t", 1)
                 mode, kind, oid = metadata.decode("ascii").split()
                 path = name.decode("utf-8")
-                if mode == "120000" and kind == "blob" and skip_symlink_paths and path in skip_symlink_paths:
-                    skipped_symlinks.add(path)
-                    continue
                 if kind != "blob" or mode not in ("100644", "100755"):
                     raise ValueError("Review source must be an ordinary Git file: " + path)
                 if authorize is not None and not authorize(path):
                     raise ValueError("Review source exceeds the leaf read scope: " + path)
                 files[path] = {"git_object": oid, "mode": mode}
-                ordinary_files.add(path)
                 objects.add(oid)
             repository[label] = {"commit": commit, "files": files}
-        mixed = skipped_symlinks & ordinary_files
-        if mixed:
-            raise ValueError("Review source must be an ordinary Git file: " + sorted(mixed)[0])
         expected = self._checked_blob_sizes(objects)
         repository["blobs"] = {oid: text_blob(content) for oid, content in self.read_blobs(expected).items()}
         repository["scope"] = paths

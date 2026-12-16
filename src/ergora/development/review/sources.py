@@ -5,7 +5,7 @@ import json
 import stat
 import tempfile
 from pathlib import Path
-from typing import TypedDict, Unpack
+from typing import Unpack
 
 import ergora.development.review.packets as review_packets
 import ergora.issues.backends as issue_backends
@@ -48,30 +48,21 @@ def _check(source: dict, packet: dict) -> None:
         raise ValueError("External review source differs from its exact source comparison")
 
 
-class _MaterialOptions(TypedDict, total=False):
-    context_paths: list[str] | None
-    evidence: list[Path] | None
-    max_source_bytes: int
-
-
-def collect(binding: dict, number: str, repository: Path, *, requirements: Path, destination: Path,
-            **material: Unpack[_MaterialOptions]) -> dict:
+def collect(binding: dict, number: str, repository: Path, **material: Unpack[review_packets.Material]) -> dict:
     """Collect two native GET observations and local objects, never remote diffs or execution."""
-    allowed = _MaterialOptions.__required_keys__ | _MaterialOptions.__optional_keys__
-    if not _MaterialOptions.__required_keys__ <= material.keys() <= allowed:
-        raise TypeError("Unsupported review material options")
+    review_packets.check_material(material)
+    destination = material["destination"].expanduser().absolute()
     backend = issue_backends.for_binding(binding)
     native_repository = backend.repository()
     observation = backend.read_review_request(native_repository, number)
     commits = backend.review_commits(observation["review"])
-    destination = destination.expanduser().absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".review-source-", dir=destination.parent) as temporary:
         staged = Path(temporary) / "source"
         staged.mkdir()
+        material["destination"] = staged / "material"
         prepared = review_packets.prepare(repository, repository_id=_repository_id(observation),
-            base=commits["base"], head=commits["head"], requirements=requirements,
-            destination=staged / "material", **material)
+                                          base=commits["base"], head=commits["head"], **material)
         source = {"schema_version": 1, "kind": "external-source-review", "repository": native_repository,
                   "observation": observation, "packet_sha256": prepared["packet_sha256"], "coverage": dict(_COVERAGE)}
         contracts.validate(source, _SCHEMA, "External review source")
@@ -83,7 +74,7 @@ def collect(binding: dict, number: str, repository: Path, *, requirements: Path,
         publish_directory(staged, destination)
     return {"directory": str(destination), "source_sha256": hashlib.sha256(encoded).hexdigest(),
             "packet_sha256": prepared["packet_sha256"], "source": observation["source"],
-            "review_number": number, "repository": prepared["repository"], "coverage": dict(_COVERAGE)}
+            "test_hygiene": prepared["test_hygiene"], "review_number": number, "repository": prepared["repository"], "coverage": dict(_COVERAGE)}
 
 
 def read(directory: Path, *, sha256: str | None = None) -> dict:

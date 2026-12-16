@@ -1157,7 +1157,7 @@ def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_s
         **{**options, "base": base, "head": head, "context_paths": ["CLAUDE.md"]},
     )
     packet = review_packets.read(destination, sha256=result["packet_sha256"])["packet"]
-    assert "AGENTS.md" in packet["source"]["scope"]
+    assert "AGENTS.md" not in packet["source"]["scope"]
     assert "AGENTS.md" not in packet["source"]["head"]["files"]
     assert "CLAUDE.md" in packet["source"]["head"]["files"]
 
@@ -1943,3 +1943,24 @@ def test_missing_requirements_reported_before_inventory(source, tmp_path, capsys
     assert cli.main(args) == 2
     error = capsys.readouterr().err
     assert "absent.md" in error and "src/train.py" not in error and "coverage" not in error
+
+
+def test_packet_scope_counts_only_committed_ancestor_instructions(source, tmp_path):
+    repo, _, options = source
+    base = options["head"]
+    for i in range(498):
+        folder = repo / f"unit{i}"
+        folder.mkdir()
+        (folder / "logic.py").write_text("pass\n")
+    (repo / "unit1/AGENTS.md").write_text("Read local guidance\n")
+    git(repo, "add", ".")
+    options.update(base=base, head=commit(repo, "many directories"), context_paths=[])
+    (repo / "unit2/AGENTS.md").write_text("Worktree only\n")
+    destination = tmp_path / "bounded"
+    review_packets.prepare(repo, destination=destination, **options)
+    packet = review_packets.read(destination)["packet"]
+    scope = packet["source"]["scope"]
+    assert len(scope) == 500 and "unit1/AGENTS.md" in scope and "unit2/AGENTS.md" not in scope
+    with pytest.raises(ValueError, match="500.*plan.*compaction-index") as exc:
+        review_packets.prepare(repo, destination=tmp_path / "over", **{**options, "context_paths": ["caller.py"]})
+    assert len(str(exc.value)) < 400 and "unit2/AGENTS.md" not in str(exc.value)

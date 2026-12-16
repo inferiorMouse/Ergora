@@ -39,7 +39,8 @@
         "type": "object", "additionalProperties": false, "required": ["source", "target", "kind"],
         "properties": {
           "source": {"type": "string"}, "target": {"type": "string"},
-          "kind": {"enum": ["import", "shared_config"]}
+          "kind": {"enum": ["import", "shared_config"]},
+          "scope": {"enum": ["top_level", "lazy"]}
         }
       }
     },
@@ -97,6 +98,16 @@
         "depends_on": {"$ref": "#/$defs/strings"},
         "totals": {"$ref": "#/$defs/totals"},
         "oversize_indivisible": {"type": "boolean"},
+        "cycle_edges": {
+          "type": "array", "maxItems": 100,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["from", "to", "kind"],
+            "properties": {
+              "from": {"type": "string"}, "to": {"type": "string"},
+              "kind": {"enum": ["top_level", "lazy"]}
+            }
+          }
+        },
         "exceeded_limits": {"type": "array", "items": {"enum": ["max_files", "max_loc", "max_diff_bytes"]}},
         "patch_sha256": {"$ref": "#/$defs/digest"},
         "evidence_attachable": {"type": "boolean"}

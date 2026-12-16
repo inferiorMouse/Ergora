@@ -4,6 +4,45 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Automatic test hygiene
+
+The [test advisory](../review/materials.md#plan-a-large-review) accompanies packet summaries, reviewer inputs and sealed round metrics. An initial projection test failed on a packet missing `blobs`. Missing metadata now yields unavailable coverage. Reviewers omit stale packet hints when the workspace candidate changes. Hotspot reports reserve space for ranked entries first. The compaction index handles deep branches iteratively and counts tests without text hunks as omitted.
+
+Packets retain `schema_version = 1`. Only committed, ordinary ancestor `AGENTS.md` files enter the instruction scope. Re-prepare every in-flight review packet prepared before the cutover. Verification accepts only the current scope rule.
+
+R3 fixes index crashes on large integers and mixed newlines. The index compares configuration values before truncating them for display. It preserves added test coordinates when Git suppresses blank context prefixes and counts symlinks and submodules at test paths as omissions. Reviewer context tests cover matching, stale, dirty and blind inputs.
+
+The local index, hotspot and partition suites passed 98 cases. R3 source verification requires all 693 cases in the 11 files below to pass, including 248 projection and handoff cases. The commit receipt records individual results, Ruff, extended complexity, Pyright and both code map checks. Four-axis review, hosted CI and installation qualification remain separate.
+
+|Test file|Passed|
+|---|---:|
+|`test_compaction_index.py`|28|
+|`test_review_hotspots.py`|42|
+|`test_review_packets.py`|103|
+|`test_review_partitions.py`|28|
+|`test_review_associations.py`|64|
+|`test_review_dags.py`|9|
+|`test_slice_metrics_and_recovery.py`|51|
+|`test_leaf_input_projections.py`|105|
+|`test_autopilot_handoff.py`|143|
+|`test_repo_governance.py`|44|
+|`test_architecture_boundaries.py`|76|
+
+|Module|SLOC|Cap|
+|---|---:|---:|
+|`hygiene.py`|596|600|
+|`hotspots.py`|427|600|
+|`compaction_index.py`|519|600|
+|`compaction_signals.py`|222|600|
+|`partitions.py`|388|600|
+|`packets.py`|276|600|
+|`review_cli.py`|184|600|
+|`_snapshots.py`|582|600|
+|`slice_metrics.py`|200|600|
+|`git.py`|489|600|
+|`_projections.py`|1569|1571|
+|`_task_context.py`|453|600|
+
 ## Review and workspace integration
 
 At `679ec8fc`, all 1,075 cases in 12 Linux source suites passed. The CLI split 36 changed files into three slices, and the preflight import retained the same candidate and packet digest. All 42 module ceilings match measured source sizes. Preset sync, both code maps, Ruff and changed-file Pyright passed.
@@ -11,6 +50,12 @@ At `679ec8fc`, all 1,075 cases in 12 Linux source suites passed. The CLI split 3
 The initial run encountered temporary directory cleanup errors on shared storage. Separate roots isolated each process. Governance flagged eight complexity violations, and one intermediate Task MCP case reported a stream descriptor error. The final run passed both suites with unchanged thresholds. Live providers and hosted CI remain unverified.
 
 ## Offline review plans
+
+The [bounded Python index](../review/materials.md#plan-a-large-review) skips the repository scan when no Python files change. It reports skipped files and counts callers independently of the displayed path samples.
+
+The planner stages each file’s declarations before publishing them and reports an unresolved import only once per file even when both top-level and lazy imports reference it.
+
+The [compaction index](../review/materials.md#plan-a-large-review) now separates runtime references, overrides and dynamic test hooks. It compares definitions and production callers against changed base blobs.
 
 The planner counts each change once and reports oversized files and dependency cycles. Applying the emitted patches to the base index reproduced the candidate trees for SHA-1 and SHA-256 repositories. A separate run split 510 changed files and 5,336,199 patch bytes into 37 slices under the default byte ceiling. These checks cover local material and advisory analysis. Every proposed intermediate revision still needs its own verification.
 

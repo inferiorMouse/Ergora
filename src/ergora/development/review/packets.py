@@ -7,10 +7,12 @@ import re
 import stat
 import tempfile
 from pathlib import Path, PurePosixPath
+from typing import NotRequired, TypedDict, Unpack
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, relative_path
+from ergora.development.review import hygiene
 from ergora.storage.assets import is_link, publish_directory, read_regular_bytes, write_atomic_bytes
 from ergora.storage.git import GitMaterials, GitMaterialSizeError, text_blob
 
@@ -32,11 +34,45 @@ def _document(path: Path, remaining_bytes: int) -> tuple[dict, int]:
     return {"name": path.name, "sha256": hashlib.sha256(raw).hexdigest(), "text": raw.decode("utf-8")}, len(raw)
 
 
-def _instructions(paths: list[str]) -> list[str]:
+def _instructions(paths: set[str]) -> set[str]:
     names = {"AGENTS.md"}
     for name in paths:
         names.update((parent / "AGENTS.md").as_posix() for parent in PurePosixPath(name).parents)
-    return sorted(names)
+    return names - paths
+
+
+def _committed_instructions(reader: GitMaterials, commits: dict[str, str], paths: set[str]) -> set[str]:
+    probes = sorted(_instructions(paths))
+    found: set[str] = set()
+    for start in range(0, len(probes), 128):
+        for commit in sorted(set(commits.values())):
+            tree = reader.read("ls-tree", "-z", commit, "--", *probes[start:start + 128])
+            for entry in tree.split(b"\0"):
+                if not entry:
+                    continue
+                metadata, raw_path = entry.split(b"\t", 1)
+                path = raw_path.decode("utf-8")
+                if metadata.startswith(b"120000 "):
+                    continue
+                if not metadata.startswith((b"100644 ", b"100755 ")):
+                    raise ValueError("Review source must be an ordinary Git file: " + path)
+                found.add(path)
+    return found
+
+
+def _read_scope(reader: GitMaterials, commits: dict[str, str], selected: set[str]) -> dict:
+    if len(selected) > 500:
+        raise ValueError(f"Review scope exceeds 500 selected paths. {_SPLIT_HINT}")
+    for path in selected:
+        relative_path(path, "Review source")
+    instructions = _committed_instructions(reader, commits, selected)
+    scope = sorted(selected | instructions)
+    if len(scope) > 500:
+        raise ValueError(f"Review scope exceeds 500 selected paths. {_SPLIT_HINT}")
+    if not scope:
+        empty = {label: dict(commit=commit, files={}) for label, commit in commits.items()}
+        return dict(**empty, scope=[], blobs={})
+    return reader.repository_sources(commits, scope)
 
 
 def _changes(reader: GitMaterials, before: str, after: str) -> list[dict]:
@@ -56,6 +92,13 @@ def _changes(reader: GitMaterials, before: str, after: str) -> list[dict]:
 def _check(packet: dict) -> None:
     contracts.validate(packet, _SCHEMA, "Local review packet")
     repository, source = packet["repository"], packet["source"]
+    _check_commits(repository, source)
+    _check_scope(packet, source)
+    _check_inventory(packet["changes"], source)
+    _check_contents(packet, source)
+
+
+def _check_commits(repository: dict, source: dict) -> None:
     oid_length = {"sha1": 40, "sha256": 64}[repository["object_format"]]
     by_commit = {}
     for label in ("base", "head", "diff_base"):
@@ -68,16 +111,27 @@ def _check(packet: dict) -> None:
             raise ValueError("Review source tables for the same commit differ")
     if repository["comparison"] == "base" and repository["base"] != repository["diff_base"]:
         raise ValueError("Direct review comparison differs from base")
+
+
+def _check_scope(packet: dict, source: dict) -> None:
     changes, contexts = packet["changes"], packet["context_paths"]
     paths = [item["path"] for item in changes]
     if paths != sorted(set(paths)) or contexts != sorted(set(contexts)):
         raise ValueError("Review paths require a unique sorted inventory")
-    instructions = _instructions(paths + contexts)
-    scope = sorted(set(paths + contexts + instructions))
+    selected = set(paths + contexts)
+    present = {path for label in ("base", "diff_base", "head") for path in source[label]["files"]}
+    scope = sorted(selected | (_instructions(selected) & present))
     if source["scope"] != scope:
         raise ValueError("Review scope differs from changes, context and ancestor instructions")
     for path in scope:
         relative_path(path, "Review source")
+    _check_references(source, set(scope))
+    for path in contexts:
+        if not any(path in source[label]["files"] for label in ("base", "diff_base", "head")):
+            raise ValueError("Review context must name an existing exact file, not a directory: " + path)
+
+
+def _check_references(source: dict, scope: set[str]) -> None:
     referenced = set()
     for label in ("base", "diff_base", "head"):
         for path, file in source[label]["files"].items():
@@ -88,13 +142,14 @@ def _check(packet: dict) -> None:
             referenced.add(file["git_object"])
     if referenced != source["blobs"].keys():
         raise ValueError("Review blob inventory differs from source references")
-    for path in contexts:
-        if not any(path in source[label]["files"] for label in ("base", "diff_base", "head")):
-            raise ValueError("Review context must name an existing exact file, not a directory: " + path)
+
+
+def _check_inventory(changes: list[dict], source: dict) -> None:
+    paths = {item["path"] for item in changes}
     before_files, after_files = source["diff_base"]["files"], source["head"]["files"]
     differences = {path for path in before_files.keys() | after_files.keys()
                    if before_files.get(path) != after_files.get(path)}
-    if differences != set(paths):
+    if differences != paths:
         raise ValueError("Review change inventory differs from its selected before/after sources")
     for change in changes:
         for side, label in (("before", "diff_base"), ("after", "head")):
@@ -104,10 +159,13 @@ def _check(packet: dict) -> None:
         status = "A" if before is None else "D" if after is None else "M"
         if change["status"] != status or before == after:
             raise ValueError("Review change has inconsistent status or identical sources: " + change["path"])
+
+
+def _check_contents(packet: dict, source: dict) -> None:
     total = 0
     for oid, blob in source["blobs"].items():
         content = blob["text"].encode("utf-8")
-        actual = hashlib.new(repository["object_format"], b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
+        actual = hashlib.new(packet["repository"]["object_format"], b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
         if actual != oid or text_blob(content) != blob:
             raise ValueError("Review blob content differs from its Git object or SHA256: " + oid)
         total += len(content) + len(f"{oid} blob {len(content)}") + 2
@@ -129,7 +187,7 @@ def _summary(packet: dict, sha256: str) -> dict:
     return {"packet_sha256": sha256, "repository": packet["repository"], "changes": len(packet["changes"]),
             "source_files": {label: len(packet["source"][label]["files"]) for label in ("base", "diff_base", "head")},
             "context_paths": packet["context_paths"], "evidence_documents": len(packet["evidence"]),
-            "coverage": packet["coverage"]}
+            "coverage": packet["coverage"], "test_hygiene": hygiene.analyze_packet(packet)}
 
 
 _SPLIT_HINT = ("Split the diff with 'ergora run review plan' or index compaction targets "
@@ -168,14 +226,63 @@ def encode(packet: dict) -> bytes:
     return encoded
 
 
-def prepare(repository: Path, *, repository_id: str, base: str, head: str, requirements: Path,
-            destination: Path, context_paths: list[str] | None = None, evidence: list[Path] | None = None,
-            comparison: str = "merge-base", max_source_bytes: int = DEFAULT_REVIEW_MAX_SOURCE_BYTES) -> dict:
+class Material(TypedDict):
+    requirements: Path
+    destination: Path
+    context_paths: NotRequired[list[str] | None]
+    evidence: NotRequired[list[Path] | None]
+    max_source_bytes: NotRequired[int]
+
+
+def check_material(material: Material) -> None:
+    if not Material.__required_keys__ <= material.keys() <= Material.__annotations__.keys():
+        raise TypeError("Invalid review material arguments")
+
+
+def _encode_packet(reader: GitMaterials, identity: dict, changes: list[dict], material: Material,
+                   requirements: tuple[dict, int]) -> tuple[dict, bytes]:
+    request, used = requirements
+    commits = {key: identity[key] for key in ("base", "diff_base", "head")}
+    contexts = sorted(set(material.get("context_paths") or []))
+    selected = {item["path"] for item in changes} | set(contexts)
+    try:
+        source = _read_scope(reader, commits, selected)
+        source["diff"] = reader.read("diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000",
+            "--no-relative", "--no-color", "--text", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
+            "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "-O", os.devnull,
+            commits["diff_base"], commits["head"], "--").decode("utf-8")
+        source["diff_sha256"] = hashlib.sha256(source["diff"].encode("utf-8")).hexdigest()
+        evidence = material.get("evidence") or []
+        if len(evidence) > _SCHEMA["properties"]["evidence"]["maxItems"]:
+            raise ValueError("Review packet exceeds its evidence document count limit")
+        documents = []
+        for path in evidence:
+            document, size = _document(path, MAX_PACKET_BYTES - used)
+            used += size
+            documents.append(document)
+        packet = {"schema_version": 1, "kind": "local-source-review", "repository": identity,
+            "changes": changes, "context_paths": contexts, "source": source, "requirements": request,
+            "evidence": documents, "limits": {"max_source_bytes": reader.max_bytes}, "coverage": dict(_COVERAGE)}
+        _check(packet)
+        return packet, encode(packet)
+    except (ValueError, OSError) as error:
+        detail = _material_error(error)
+        if not isinstance(error, GitMaterialSizeError) and len(selected) <= 10:
+            detail += " " + json.dumps(sorted(selected), ensure_ascii=False)[:240]
+        raise ValueError(f"Review packet not published; no coverage claimed for {len(selected)} selected paths. "
+                         + detail) from error
+
+
+def prepare(repository: Path, *, repository_id: str, base: str, head: str, comparison: str = "merge-base",
+            **material: Unpack[Material]) -> dict:
     """Freeze local objects into a new directory without running target code."""
+    check_material(material)
+    requirements = material["requirements"]
+    max_source_bytes = material.get("max_source_bytes", DEFAULT_REVIEW_MAX_SOURCE_BYTES)
     if not 1 <= max_source_bytes <= MAX_PACKET_BYTES:
         raise ValueError("Review max_source_bytes must be between 1 and 10000000")
     try:
-        request, used = _document(requirements, MAX_PACKET_BYTES)
+        request = _document(requirements, MAX_PACKET_BYTES)
     except FileNotFoundError as error:
         raise ValueError(f"Missing --requirements file {requirements}") from error
     reader = GitMaterials(repository.expanduser().absolute(), max_bytes=max_source_bytes)
@@ -185,44 +292,10 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
         changes = _changes(reader, diff_base, head)
     except ValueError as error:
         raise ValueError("Review packet not published; complete change inventory unavailable: " + _material_error(error)) from error
-    contexts = sorted(set(context_paths or []))
-    selected = [item["path"] for item in changes] + contexts
-    instructions = _instructions(selected)
-    optional_instructions = frozenset(instructions) - frozenset(selected)
-    scope = sorted(set(selected + instructions))
-    try:
-        if len(scope) > 500:
-            raise ValueError("Review scope exceeds 500 selected paths")
-        for path in scope:
-            relative_path(path, "Review source")
-        source = reader.repository_sources(
-            {"base": base, "diff_base": diff_base, "head": head},
-            scope,
-            skip_symlink_paths=optional_instructions,
-        )
-        source["diff"] = reader.read("diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000",
-            "--no-relative", "--no-color", "--text", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
-            "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "-O", os.devnull,
-            diff_base, head, "--").decode("utf-8")
-        source["diff_sha256"] = hashlib.sha256(source["diff"].encode("utf-8")).hexdigest()
-        if len(evidence or []) > _SCHEMA["properties"]["evidence"]["maxItems"]:
-            raise ValueError("Review packet exceeds its evidence document count limit")
-        documents = []
-        for path in evidence or []:
-            document, size = _document(path, MAX_PACKET_BYTES - used)
-            used += size
-            documents.append(document)
-        packet = {"schema_version": 1, "kind": "local-source-review", "repository": {
-            "id": repository_id, "object_format": object_format, "base": base, "head": head,
-            "diff_base": diff_base, "comparison": comparison}, "changes": changes, "context_paths": contexts,
-            "source": source, "requirements": request, "evidence": documents,
-            "limits": {"max_source_bytes": max_source_bytes}, "coverage": dict(_COVERAGE)}
-        _check(packet)
-        encoded = encode(packet)
-    except (ValueError, OSError) as error:
-        raise ValueError("Review packet not published; no coverage claimed for " + json.dumps(scope, ensure_ascii=False)
-                         + ": " + _material_error(error)) from error
-    destination = destination.expanduser().absolute()
+    identity = dict(id=repository_id, object_format=object_format, base=base, head=head,
+                    diff_base=diff_base, comparison=comparison)
+    packet, encoded = _encode_packet(reader, identity, changes, material, request)
+    destination = material["destination"].expanduser().absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".review-", dir=destination.parent) as temporary:
         staged = Path(temporary) / "packet"

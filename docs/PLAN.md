@@ -12,27 +12,13 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 [Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) cover 90 modules across 6 groups with faster HTTP server teardown (`0f2e0d36` to `ccc8519b`, 81.58s to 27.41s, 121 passed).
 
-Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`. Phase 2B pending: use W0 measurements for remediation waves W1–W4.
+Phase 2A integrates [automatic test hygiene](delivery/foundation-hardening.md#automatic-test-hygiene) with an 80K test AST limit. Phase 2B will use W0 measurements for waves W1–W4.
 
 [Audited decisions](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) verify receipts and approval events before follow-up. [Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) retain default rotation and exclude incomplete repair evidence.
 
 ## Earlier deliveries and their original validation scopes
 
-[Live reads and event replay](delivery/graph-execution.md#live-reads-and-event-replay) now retry invalidated SQLite queries and stream events through a fixed sequence. The selected Linux source runs passed 640 cases with 183 skips. Git-dependent integration and external confidentiality checks remain open.
-
-[Graph execution and recovery](delivery/graph-execution.md#troubleshooting-controls) now preserve admitted roles, deliver current Job measurements through indirect dependencies and verify diagnostic stops before cancelling siblings. Local source checks cover compact retries, staged pauses and publication recovery. Git-dependent integration remains open.
-
-[Experiment evidence](delivery/graph-execution.md#experiment-evidence) supports read-only inspection, zero-token hints and workspace lessons with fixed expiry. Local native receipts covered admission and assessment. Integration still needs Git checks and live receipts.
-
-[Incident replay](delivery/graph-execution.md#incident-replay-and-progress) covers frozen Skills, capture checks, event paging and retry identity. All seven local replays pass. [Incident decisions](delivery/graph-execution.md#incident-decisions) support signed replay receipts, recovery, human approval, recurrence checks and rollback by active record ID. Eight source suites passed 423 cases and skipped 188 requiring Git.
-
-[Workflow role bindings](delivery/graph-execution.md#workflow-role-bindings) now follow transitive dependencies. The source checks passed 469 cases. Another 460 require Git. File and directory publication passed on NFS with native no-replace rename unavailable.
-
-[Resource and recovery tests](delivery/graph-execution.md#resource-and-recovery-tests) cover generated inputs, persistence and source budgets.
-
-[Agent execution and process ownership](delivery/graph-execution.md#agent-execution-and-process-ownership) separate execution from inspection.
-
-[Autopilot dispatch and workspace evidence](delivery/graph-execution.md#dispatch-and-workspace-evidence) share a bounded Git runner and verify handoffs against frozen records.
+[Graph execution and recovery](delivery/graph-execution.md) records the original checks for live reads, replay, experiment evidence, incident decisions, role bindings, resource budgets, Job ownership and workspace handoffs.
 
 [Concurrent recovery](delivery/graph-execution.md#concurrent-recovery) preserves detached Job ownership, STOP requests and committed results.
 
@@ -58,7 +44,9 @@ After an interruption, Autopilot can seal surviving writer evidence and retry a 
 
 Autopilot seals [committed changes and review coverage](delivery/graph-execution.md) and requires an audited decision to waive a binding slice budget.
 
-Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect test hygiene hints. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
+Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect runtime cycles, candidate provenance, test hygiene, near clones and configuration use. Mixed-language diffs disclose Python coverage limits and retain caller counts alongside bounded samples. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
+
+The compaction index handles large integers and mixed newlines, compares full configuration values and discloses skipped non-regular tests. Hotspot reports prioritize ranked results. Reviewers omit stale packet hints when the workspace candidate changes. Re-prepare in-flight packets after the scope cutover. [Local verification](delivery/foundation-hardening.md#automatic-test-hygiene)
 
 [Architecture checks](delivery/foundation-hardening.md#architecture-boundaries) now enforce package privacy, core dispatch isolation, module size limits, sunset dates and SQLite version ownership.
 

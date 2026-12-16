@@ -9,7 +9,8 @@ from copy import deepcopy
 from pathlib import PurePosixPath
 from typing import Any, TypedDict, Unpack
 
-from ergora.storage.git import check_diff_stderr, parse_diff
+from ergora.development.review import hygiene
+from ergora.storage.git import GitChange, check_diff_stderr, classify_change_path, parse_diff
 
 _SCOPES = ("round", "cumulative", "mr")
 _DEFAULTS = {
@@ -68,8 +69,7 @@ def development_policy(extra: dict) -> dict:
     })
 
 
-def _inventory(raw: bytes) -> dict[str, Any]:
-    changes, inventory, patch = parse_diff(raw)
+def _inventory(changes: list[GitChange], inventory: bytes, patch: bytes) -> dict[str, Any]:
     counts: dict[str, Any] = dict.fromkeys(_FIELDS, 0)
     counts.update(files=len(changes), inventory_sha256=hashlib.sha256(inventory).hexdigest(), patch_bytes=len(patch))
     for change in changes:
@@ -99,15 +99,16 @@ def _inventory(raw: bytes) -> dict[str, Any]:
 GitRead = Callable[[list[str]], tuple[bool, bytes, str]]
 
 
-def _measure(git: GitRead, base: str | None, head: str | None) -> dict[str, Any]:
+def _measure(git: GitRead, base: str | None, head: str | None) -> tuple[dict[str, Any], list[GitChange]]:
     result: dict[str, Any] = {
         **dict.fromkeys(_FIELDS), "base": base, "head": head, "inventory_sha256": None,
         "status": "unavailable", "limitations": [],
     }
     if not base or not head:
         result["limitations"].append("missing_commit_endpoint")
-        return result
+        return result, []
 
+    changes = []
     ok, output, detail = git([
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers", "-M",
         "--raw", "--no-abbrev", "--numstat", "-z", "--patch", "--binary", "--full-index", "-U3", base, head, "--",
@@ -116,12 +117,13 @@ def _measure(git: GitRead, base: str | None, head: str | None) -> dict[str, Any]
         if not ok:
             raise ValueError("Git diff unavailable")
         check_diff_stderr(detail, result["limitations"])
-        result.update(_inventory(output), status="ok")
+        changes, inventory, patch = parse_diff(output)
+        result.update(_inventory(changes, inventory, patch), status="ok")
     except ValueError:
         result["limitations"].append("inventory_unavailable")
     if result["binary_files"]:
         result["limitations"].append("binary_line_counts_unavailable")
-    return result
+    return result, changes
 
 
 def _violations(row: dict, limits: dict, *, binding: bool) -> list[str]:
@@ -164,32 +166,68 @@ def _advisory(reasons: list[str], instance: str | None) -> dict[str, Any]:
 def preflight_advisory(git: GitRead, *, policy: dict, head: str | None, instance: str | None = None) -> dict[str, Any] | None:
     if not (base := policy.get("review_base")) or not head:
         return None
-    status = _budget_status(_measure(git, base, head), policy, "mr")
+    row, _ = _measure(git, base, head)
+    status = _budget_status(row, policy, "mr")
     if status in ("warning", "exceeded"):
         return {**_advisory([f"mr.{status}"], instance), "preflight": True}
     return None
 
 
+TestReader = Callable[[list[hygiene.Change], hygiene.Summary], None]
+
+
+def _test_changes(changes: list[GitChange], summary: hygiene.Summary) -> list[hygiene.Change]:
+    ordinary = {"100644", "100755"}
+    candidates = []
+    for change in changes:
+        if change.status == "D" or change.category == "rename_only":
+            continue
+        path = change.last.decode(errors="surrogateescape")
+        if change.after not in ordinary:
+            if path.endswith(".py") and classify_change_path(path) == "test":
+                summary.skip("non-regular-test-file")
+            continue
+        has_base = change.status != "A" and change.before in ordinary and change.first.endswith(b".py")
+        candidates.append(hygiene.Change(path, change.old if has_base else None, change.new))
+    return hygiene.select_paths(candidates, summary)
+
+
+def _round_hygiene(row: dict, changes: list[GitChange], read_tests: TestReader | None) -> dict:
+    summary = hygiene.Summary()
+    if row["status"] != "ok":
+        summary.skip("inventory-unavailable", 0)
+    else:
+        selected = _test_changes(changes, summary)
+        if selected and read_tests is None:
+            summary.skip("blob-unavailable", len(selected))
+        elif selected and read_tests is not None:
+            read_tests(selected, summary)
+    return summary.report()
+
+
 def change_metrics(
-    git: GitRead, *, policy: dict | None = None, instance: str | None = None, **endpoints: Unpack[SliceEndpoints],
+    git: GitRead, *, policy: dict | None = None, instance: str | None = None,
+    read_tests: TestReader | None = None, **endpoints: Unpack[SliceEndpoints],
 ) -> dict[str, Any]:
     """Measure each endpoint pair once, applying the frozen thresholds independently."""
     policy = policy or development_policy({})
     bases = {"round": endpoints["start"], "cumulative": endpoints["baseline"]}
     if policy["review_base"]:
         bases["mr"] = policy["review_base"]
-    cache = {}
+    first, round_changes = _measure(git, bases["round"], endpoints["head"])
+    cache = {bases["round"]: first}
     metrics: dict[str, Any] = {"schema_version": 1}
     reasons = []
     for name, base in bases.items():
         if base not in cache:
-            cache[base] = _measure(git, base, endpoints["head"])
+            cache[base], _ = _measure(git, base, endpoints["head"])
         row = metrics[name] = dict(cache[base])
         status = _budget_status(row, policy, name)
         if status in ("warning", "exceeded"):
             reasons.append(f"{name}.{status}")
     if reasons:
         metrics["compaction_advisory"] = _advisory(reasons, instance)
+    metrics["round"]["test_hygiene"] = _round_hygiene(metrics["round"], round_changes, read_tests)
     return metrics
 
 

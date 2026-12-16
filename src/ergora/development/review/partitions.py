@@ -15,10 +15,11 @@ from pathlib import Path, PurePosixPath
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration.validation import validate
+from ergora.development.review import hygiene
 from ergora.development.review.packets import resolve_commits
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage.assets import publish_directory
-from ergora.storage.git import GitChange, GitMaterials, parse_diff
+from ergora.storage.git import GitChange, GitMaterials, classify_change_path, parse_diff
 
 DEFAULT_LIMITS = {"target_loc": 1500, "max_loc": 2500, "max_diff_bytes": 150000, "max_files": 20}
 _SHARED = {"pyproject.toml", "setup.cfg", "package.json", "tsconfig.json", "Cargo.toml", "go.mod",
@@ -69,27 +70,26 @@ def _patches(records: list[GitChange], patch: bytes, limitations: list[str]) -> 
     changes, patches = {}, {}
     cursor = 0
     for record in records:
-        before, after, old, new, status, first, last, added, deleted = record
+        before, after, status = record.before, record.after, record.status
         # Type changes have separate deletion and creation sections.
         end = cursor + (2 if status == "T" else 1)
         if end >= len(starts):
             raise ValueError("Missing Git patch section")
         part = patch[starts[cursor]:starts[end]]
         cursor = end
-        path = last.decode("utf-8")
+        path = record.last.decode("utf-8")
         if path in changes:
             raise ValueError("Duplicate Git change")
-        binary = added is None
-        for condition, reason in ((binary, "binary"), ("160000" in (before, after), "submodule"),
-                                  ("120000" in (before, after), "symlink"), (old == new and before != after, "mode-only")):
+        for condition, reason in ((record.added is None, "binary"), ("160000" in (before, after), "submodule"),
+                                  ("120000" in (before, after), "symlink"), (record.old == record.new and before != after, "mode-only")):
             if condition:
                 limitations.append(f"{path}: {reason}")
-        changes[path] = dict(old_path=None if status == "A" else first.decode("utf-8"),
+        changes[path] = dict(old_path=None if status == "A" else record.first.decode("utf-8"),
                              new_path=None if status == "D" else path, status=status,
                              category=record.category,
-                             before_oid=None if status == "A" else old, after_oid=None if status == "D" else new,
-                             before_mode=before, after_mode=after, added=added,
-                             deleted=deleted, patch_bytes=len(part))
+                             before_oid=None if status == "A" else record.old, after_oid=None if status == "D" else record.new,
+                             before_mode=before, after_mode=after, added=record.added,
+                             deleted=record.deleted, patch_bytes=len(part))
         patches[path] = part
     if cursor != len(starts) - 1 or starts[0]:
         raise ValueError("Git inventory and patch coverage differ")
@@ -125,31 +125,61 @@ def _module(path: str) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str]]:
+def _runtime_prefix(test: ast.expr) -> list[ast.expr] | None:
+    terms = test.values if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
+    for index, term in enumerate(terms):
+        match term:
+            case ast.Name(id="TYPE_CHECKING") | ast.Attribute(value=ast.Name(id="typing"), attr="TYPE_CHECKING"):
+                return terms[:index]
+    return None
+
+
+def runtime_nodes(tree: ast.AST) -> Iterator[tuple[ast.AST, bool]]:
+    """Share runtime reachability and function nesting across import and caller scans."""
+    stack = [(tree, False)]
+    while stack:
+        node, lazy = stack.pop()
+        yield node, lazy
+        if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test)) is not None:
+            children = iter([*prefix, *node.orelse])
+        else:
+            children = ast.iter_child_nodes(node)
+        nested = lazy or isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        stack.extend((child, nested) for child in children)
+
+
+def _imports(tree: ast.Module, path: str) -> Iterator[tuple[str, str, str]]:
     package = _module(path) if path.endswith("/__init__.py") else _module(path).rpartition(".")[0]
-    for node in ast.walk(tree):
+    for node, lazy in runtime_nodes(tree):
+        scope = "lazy" if lazy else "top_level"
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield alias.name, ""
+                yield alias.name, "", scope
         elif isinstance(node, ast.ImportFrom):
             source = "." * node.level + (node.module or "")
             try:
                 module = resolve_name(source, package)
             except ImportError:
-                yield source, ""
+                yield source, "", scope
                 continue
             for alias in node.names:
-                yield module, alias.name
+                yield module, alias.name, scope
+
+
+def _signature_part(node: ast.AST) -> str:
+    if any(isinstance(n, ast.Constant) and hygiene.large_integer(n.value) for n in ast.walk(node)):
+        return "<omitted: large integer>"
+    return ast.unparse(node)
 
 
 def _declarations(tree: ast.Module, path: str) -> Iterator[dict]:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            signature = f"{node.name}({ast.unparse(node.args)})"
+            signature = f"{node.name}({_signature_part(node.args)})"
             if node.returns:
-                signature += " -> " + ast.unparse(node.returns)
+                signature += " -> " + _signature_part(node.returns)
         elif isinstance(node, ast.ClassDef):
-            signature = f"{node.name}({', '.join(map(ast.unparse, node.bases))})"
+            signature = f"{node.name}({', '.join(map(_signature_part, node.bases))})"
         elif isinstance(node, ast.Assign | ast.AnnAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
@@ -172,10 +202,20 @@ def _shared_config(path: str, changes: dict) -> Iterator[str]:
                     yield target
 
 
-def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -> tuple[dict[str, set[str]], list, list, list, list]:
+@dataclass(frozen=True)
+class _Dependencies:
+    graph: dict[str, set[str]]
+    edges: list[dict]
+    unresolved: list[dict]
+    modules: list[dict]
+    declarations: list[dict]
+
+
+def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -> _Dependencies:
     deps = {path: set() for path in changes}
     names = defaultdict(set)
-    modules, declarations, unresolved, edges = [], [], [], []
+    modules, declarations, edges = [], [], []
+    unresolved = {}
     for path in sorted(changes):
         if path.endswith(".py") and changes[path]["new_path"]:
             name = _module(path)
@@ -187,22 +227,26 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
             edges.append(dict(source=path, target=target, kind="shared_config"))
     for path, blob in _python_blobs(reader, changes, limitations):
         try:
-            tree = ast.parse(blob.decode("utf-8-sig"))
-            declarations.extend(_declarations(tree, path))
-        except (ValueError, SyntaxError, RecursionError, MemoryError):
+            tree = hygiene.parse_python(blob.decode("utf-8-sig"), path)
+            declared = list(_declarations(tree, path))
+        except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError):
             limitations.append(f"{path}: unsupported Python syntax or encoding")
             continue
-        for name, member in sorted(set(_imports(tree, path))):
+        declarations.extend(declared)
+        imports: set[tuple[str, str]] = set()
+        for name, member, scope in sorted(set(_imports(tree, path))):
             targets = names.get(f"{name}.{member}") or names.get(name)
             if not targets or len(targets) != 1:
-                unresolved.append(dict(source=path, module=name, member=member,
-                                       reason="ambiguous" if targets else "outside changed modules"))
+                unresolved[path, name, member] = dict(source=path, module=name, member=member,
+                                                      reason="ambiguous" if targets else "outside changed modules")
             else:
                 target = next(iter(targets))
-                if target != path and target not in deps[path]:
-                    deps[path].add(target)
-                    edges.append(dict(source=path, target=target, kind="import"))
-    return deps, edges, unresolved, modules, declarations
+                if target != path:
+                    imports.add((target, scope))
+        for target, scope in sorted(imports):
+            deps[path].add(target)
+            edges.append(dict(source=path, target=target, kind="import", scope=scope))
+    return _Dependencies(deps, edges, list(unresolved.values()), modules, declarations)
 
 
 def _finish_order(deps: dict[str, set[str]]) -> Iterator[str]:
@@ -220,7 +264,7 @@ def _finish_order(deps: dict[str, set[str]]) -> Iterator[str]:
     return reversed(order)
 
 
-def _components(deps: dict[str, set[str]]) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
+def _components(deps: dict[str, set[str]]) -> tuple[dict[str, list[str]], TopologicalSorter[str]]:
     """Iterative Kosaraju passes so long dependency chains need no recursion."""
     reverse = {path: set() for path in deps}
     for path, targets in deps.items():
@@ -241,7 +285,7 @@ def _components(deps: dict[str, set[str]]) -> tuple[dict[str, list[str]], dict[s
         owners.update(dict.fromkeys(group, key))
     graph = {key: {owners[t] for p in group for t in deps[p] if owners[t] != key}
              for key, group in groups.items()}
-    return groups, graph
+    return groups, TopologicalSorter(graph)
 
 
 def _totals(items: Iterable[dict]) -> Counter[str]:
@@ -267,17 +311,17 @@ def _preferred(queues: dict, keys: Iterable, done: set[str]) -> str | None:
     return min(candidates, default=None)
 
 
+def _affinity(file: PurePosixPath) -> tuple[str, str, bool]:
+    stem = _test_stem(file)
+    return str(file.parent), stem, stem != file.stem
+
+
 def _pack(changes: dict, deps: dict[str, set[str]], limits: dict[str, int]) -> Iterator[list[str]]:
-    groups, graph = _components(deps)
-    sorter = TopologicalSorter(graph)
+    groups, sorter = _components(deps)
     sorter.prepare()
     queues, done = defaultdict(list), set()
     current, dirs, pairs, totals = [], set(), set(), Counter()
-    affinity = {}
-    for path in changes:
-        file = PurePosixPath(path)
-        stem = _test_stem(file)
-        affinity[path] = (str(file.parent), stem, stem != file.stem)
+    affinity = {path: _affinity(PurePosixPath(path)) for path in changes}
 
     while sorter.is_active():
         for key in sorter.get_ready():
@@ -337,9 +381,40 @@ def _slices(changes: dict, patches: dict[str, bytes], deps: dict[str, set[str]],
     return slices
 
 
+def _cycle_edges(slices: list[dict], changes: dict, edges: list[dict]) -> None:
+    oversized = {cid: group for group in slices if group["oversize_indivisible"]
+                 and group["totals"]["files"] > 1 for cid in group["primary_change_ids"]}
+    for edge in sorted(edges, key=lambda e: (e["source"], e["target"], e.get("scope", ""))):
+        source, target = edge["source"], edge["target"]
+        group = oversized.get(changes[source]["change_id"])
+        if group and group is oversized.get(changes[target]["change_id"]) and edge["kind"] == "import":
+            cycle = group.setdefault("cycle_edges", [])
+            if len(cycle) < 100:
+                cycle.append({"from": source, "to": target, "kind": edge["scope"]})
+
+
+def _write_plan(stage: Path, binding: dict, result: dict, deps: _Dependencies, emit_slices: bool) -> None:
+    validate(result, json.loads((DATA_ROOT / "schemas/review-plan.json").read_bytes()), "Review plan")
+    paths = sorted({c[key] for c in result["changes"] for key in ("old_path", "new_path") if c[key]})
+    index = dict(**binding, changed_paths=paths, modules=deps.modules, declarations=deps.declarations,
+                 limitations=result["limitations"])
+    (stage / "plan.json").write_bytes(canonical_json_bytes(result))
+    (stage / "interface_index.json").write_bytes(canonical_json_bytes(index))
+    if emit_slices:
+        for group in result["slices"]:
+            (stage / "slices" / f"{group['id']}.json").write_bytes(canonical_json_bytes({**binding, **group}))
+
+
 def plan(repository: Path, selection: ReviewRange, *, destination: Path,
          emit_slices: bool = False, **options: int) -> dict:
     """Publish plan metadata and optional exact patches together, without replacing prior output."""
+    receipt, _ = plan_with_test_patches(repository, selection, destination=destination, emit_slices=emit_slices, **options)
+    return receipt
+
+
+def plan_with_test_patches(repository: Path, selection: ReviewRange, *, destination: Path,
+                           emit_slices: bool, **options: int) -> tuple[dict, dict[str, bytes]]:
+    """Return the receipt and text test patches from the same published inventory."""
     limits = DEFAULT_LIMITS | options
     if (limits.keys() != DEFAULT_LIMITS.keys() or any(type(v) is not int or v <= 0 for v in limits.values())
             or limits["target_loc"] > limits["max_loc"]):
@@ -353,27 +428,22 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
                    "Verify each proposed slice independently before stacking."]
     changes, patches = _inventory(reader, identity, limitations)
     records = [changes[p] for p in sorted(changes)]
-    digest = canonical_sha256({**identity, "changes": records})
-    deps, edges, unresolved, modules, declarations = _dependencies(reader, changes, limitations)
-    binding = {**identity, "inventory_sha256": digest}
+    binding = {**identity, "inventory_sha256": canonical_sha256({**identity, "changes": records})}
+    deps = _dependencies(reader, changes, limitations)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "plan"
         stage.mkdir()
-        slices = _slices(changes, patches, deps, limits, stage / "slices" if emit_slices else None)
+        slices = _slices(changes, patches, deps.graph, limits, stage / "slices" if emit_slices else None)
+        _cycle_edges(slices, changes, deps.edges)
         limitations.extend(f"{group['id']}: patch exceeds inline evidence limits or is not NUL-free UTF-8"
                            for group in slices if not group["evidence_attachable"])
         categories = {key: dict(_totals(c for c in records if c["category"] == key)) for key in _CATEGORIES}
         result = dict(**binding, limits=limits, changes=records, slices=slices, totals_by_category=categories,
-                      interface_edges=edges, unresolved_edges=unresolved, unassigned_changes=[],
+                      interface_edges=deps.edges, unresolved_edges=deps.unresolved, unassigned_changes=[],
                       duplicate_primary_changes=[], limitations=limitations)
-        validate(result, json.loads((DATA_ROOT / "schemas/review-plan.json").read_bytes()), "Review plan")
-        paths = sorted({c[key] for c in records for key in ("old_path", "new_path") if c[key]})
-        index = dict(**binding, changed_paths=paths, modules=modules, declarations=declarations, limitations=limitations)
-        (stage / "plan.json").write_bytes(canonical_json_bytes(result))
-        (stage / "interface_index.json").write_bytes(canonical_json_bytes(index))
-        if emit_slices:
-            for group in slices:
-                (stage / "slices" / f"{group['id']}.json").write_bytes(canonical_json_bytes({**binding, **group}))
+        _write_plan(stage, binding, result, deps, emit_slices)
         publish_directory(stage, destination)
-    return dict(**binding, changes=len(records), slices=len(slices))
+    tests = {p: patches[p] for p, change in changes.items() if p.endswith(".py") and change["new_path"]
+             and change["category"] != "binary" and classify_change_path(p) == "test"}
+    return dict(**binding, changes=len(records), slices=len(slices)), tests

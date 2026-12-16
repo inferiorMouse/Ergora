@@ -6,6 +6,7 @@ import subprocess
 import time
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,11 @@ from ergora.autopilot.workspace import evidence as ws_evidence
 from ergora.autopilot.workspace import helper as ws_helper
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import manifest as ws_manifest
+from ergora.autopilot.workspace import objects as ws_objects
 from ergora.autopilot.workspace import report as ws_report
 from ergora.autopilot.workspace import sandbox as ws_sandbox
 from ergora.autopilot.workspace import seal as ws_seal
+from ergora.development.review import hygiene
 from ergora.storage.git import parse_diff
 
 
@@ -182,6 +185,31 @@ def _assemble(run_dir: Path, changes: _Changes, base_receipt: dict, collection: 
     return receipt, markdown
 
 
+def _endpoints(changes: list[hygiene.Change]) -> list[str]:
+    return sorted({oid for change in changes for oid in (change.before, change.after) if oid is not None})
+
+
+def _read_tests(repo: Path, controls: ws_objects.Controls, changes: list[hygiene.Change], summary: hygiene.Summary) -> None:
+    ok, sizes, _ = ws_objects._blob_sizes(repo, _endpoints(changes), controls)
+    selected = hygiene.select_blobs(changes, sizes if ok else {}, summary)
+    if not selected:
+        return
+    oids = _endpoints(selected)
+    ok, blobs, _ = ws_objects._fetch_verified_git_objects(
+        repo, oids, "blob", max_bytes=sum(sizes[oid] for oid in oids) + len(oids) * 96, controls=controls,
+    )
+    if not ok:
+        summary.skip("blob-unavailable", len(selected))
+        return
+    texts = {}
+    for oid, blob in blobs.items():
+        with suppress(UnicodeDecodeError):
+            texts[oid] = blob.decode("utf-8")
+    for change in selected:
+        ws_identity._check_capture_controls(*controls)
+        summary.analyze(change, texts)
+
+
 def capture_round_evidence(
     run_dir: Path,
     workspace: Path,
@@ -235,6 +263,7 @@ def capture_round_evidence(
         lambda args: ws_identity._run_git_bytes(resolved_ws, args, controls=(request.deadline, request.stop_requested)),
         start=request.round_start_head or changes.empty_tree, baseline=request.baseline_head or changes.empty_tree,
         head=end_head, policy=request.slice_policy, instance=request.instance,
+        read_tests=partial(_read_tests, resolved_ws, (request.deadline, request.stop_requested)),
     )
     base_receipt: dict[str, Any] = {
         "change_metrics": metrics,
