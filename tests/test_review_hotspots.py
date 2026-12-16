@@ -882,7 +882,8 @@ def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(modul
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0, "Relative imports are forbidden in pure analyzers"
             if node.module == "ergora.storage.git":
-                assert [alias.name for alias in node.names] == ["classify_change_path"]
+                classifiers = ["classify_change_path", "is_non_python_test"] if module is hygiene else ["classify_change_path"]
+                assert [alias.name for alias in node.names] == classifiers
             elif module is hotspots and node.module == "ergora.development.review":
                 assert [alias.name for alias in node.names] == ["hygiene"]
             elif node.module:
@@ -930,6 +931,27 @@ def test_hygiene_counts_changed_tests_independently_of_branch_ranking(path, line
     small = hotspots.analyze_review_packet(packet, max_output_bytes=256)
     assert small["test_hygiene"]["truncated"] and small["test_hygiene"]["status"] == "ok"
     assert small["truncated"] and len(hotspots.format_hotspots_json(small).encode()) <= 256
+
+
+@pytest.mark.parametrize("limit", [2048, 1963])
+def test_ranked_production_hotspot_precedes_test_pointers(limit):
+    prod = "def choose(x):\n    if x:\n        if x > 1:\n            return x\n    return 0\n"
+    test = """@pytest.mark.parametrize("x", [1, 2, 3])
+def test_api(x):
+    def local(): pass
+    with pytest.raises(ValueError):
+        local()
+        run(x)
+        run_again(x)
+    assert not hasattr(api, "old")
+""" + "    run(x)\n" * 100
+    files = [("pkg/logic.py", "A", None, prod)]
+    files.extend((f"tests/integration/test_application_feature_{i}.py", "A", None, test) for i in range(3))
+    report = hotspots.analyze_review_packet(_make_packet(files), max_output_bytes=limit)
+    assert report["hotspots"][0]["path"] == "pkg/logic.py"
+    assert report["truncated"] and report["test_hygiene"]["truncated"]
+    assert report["test_hygiene"]["analyzed_paths"] == 3
+    assert len(hotspots.format_hotspots_json(report).encode()) <= limit
 
 
 @pytest.mark.parametrize("check", ["assert x", "with pytest.raises(ValueError): run()", "self.assertTrue(x)"])
@@ -1033,6 +1055,7 @@ def test_raises_tuple_catch_all_and_read_captures_are_scoped():
     with pytest.raises(ValueError) as error: run()
     check(error)
     with pytest.raises(TypeError, match="wrong"): run()
+    with pytest.raises(ValueError, check=valid): run()
     with pytest.raises((KeyError, IndexError)): run()
     with other.raises(Exception): run()
 """
@@ -1118,6 +1141,13 @@ def test_automatic_hints_reach_reviewers_and_round_only_without_changing_materia
         manifest = _projections.project_reviewer_factual_manifest(
             run, leaf, workspace_receipts=[], host_check_receipts=[], dispatch_round=1)
         assert manifest["subject"].get("test_hygiene") == (None if extra else hints)
+
+    run["initial_context"]["extra"] = {}
+    for commit, dirty, expected in [(base, False, None), (head, True, None), (head, False, hints)]:
+        workspace = {"round_end_head": commit, "working_tree_dirty": dirty}
+        manifest = _projections.project_reviewer_factual_manifest(
+            run, leaf, workspace_receipts=[workspace], host_check_receipts=[], dispatch_round=1)
+        assert manifest["subject"].get("test_hygiene") == expected
 
     policy = slice_metrics.development_policy({"review_base": base, "hard_constraints": {"slice": {"round": {"files": 1}}}})
     request = identity.CaptureRequest(instance="root/develop", agent_run_id="a" * 32, round_num=1,
@@ -1208,6 +1238,36 @@ class TestSecond:
     assert hints["missing_visible_assert"] == 6
     noop_line = text.splitlines().index("def test_noop(noop): noop()") + 1
     assert hints["pointers"]["missing_visible_assert"][0] == f"tests/checks.py:{noop_line}"
+
+
+def test_fixture_setup_assertions_do_not_certify_returned_callbacks():
+    source = """@pytest.fixture
+def noop():
+    assert ready()
+    return lambda: None
+@pytest.fixture
+def unknown():
+    assert ready()
+    yield external()
+@pytest.fixture
+def check():
+    return lambda: pytest.fail("bad")
+def test_noop(noop): noop()
+def test_unknown(unknown): unknown()
+def test_check(check): check()
+"""
+    hints = hygiene.analyze_packet(_make_packet([("test_api.py", "A", None, source)]))
+    assert hints["missing_visible_assert"] == 2
+    assert hints["pointers"]["missing_visible_assert"] == ["test_api.py:12", "test_api.py:13"]
+
+
+def test_test_named_docs_and_metadata_do_not_reduce_python_coverage():
+    paths = ["docs/tests.md", "config/tests.json", "generated/api_tests.lock", "tests/test_case.txt",
+             "tests/api_tests.rst", "config/test_api.yml", "tests/test_data.yaml", "tests/fixtures.toml"]
+    packet = _make_packet([(path, "A", None, "") for path in paths])
+    hints = hygiene.analyze_packet(packet)
+    assert hints["status"] == "ok" and hints["skipped_non_python_test_paths"] == hints["omitted_paths"] == 0
+    assert "test_hygiene" not in hotspots.analyze_review_packet(packet)
 
 
 def test_non_python_tests_are_disclosed_in_both_reports():

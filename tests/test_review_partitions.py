@@ -159,7 +159,7 @@ def test_multiple_merge_bases_require_explicit_comparison(tmp_path, comparison):
 def test_cycles_config_and_import_order_with_static_signatures(tmp_path, limits, exceeded):
     repo = _repository(tmp_path)
     base = _snapshot(repo, {"README": "start"})
-    head = _snapshot(repo, {"pkg/b.py": "from .a import run\nimport missing\n", "pyproject.toml": "[project]\n",
+    head = _snapshot(repo, {"pkg/b.py": "from .a import run\nimport missing\ndef load(): import missing\n", "pyproject.toml": "[project]\n",
                             "pkg/a.py": "from . import b\ndef run(x: int) -> int: return x\n",
                             "caller.py": "import pkg.a\n", "broken.py": "def invalid(:\n",
                             "large.py": "#" * 300000, "src/dup.py": "a=1", "dup.py": "b=2",
@@ -176,6 +176,7 @@ def test_cycles_config_and_import_order_with_static_signatures(tmp_path, limits,
     assert group["depends_on"] == [data["slices"][config]["id"]]
     assert group["id"] in data["slices"][caller]["depends_on"]
     assert {"missing", "dup"} <= {item["module"] for item in data["unresolved_edges"]}
+    assert sum(item["module"] == "missing" for item in data["unresolved_edges"]) == 1
     index = json.loads((dest / "interface_index.json").read_bytes())
     assert index["inventory_sha256"] == data["inventory_sha256"]
     assert "run(x: int) -> int" in {entry["signature"] for entry in index["declarations"]}

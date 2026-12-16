@@ -19,7 +19,7 @@ from ergora.development.review import hygiene
 from ergora.development.review.packets import resolve_commits
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage.assets import publish_directory
-from ergora.storage.git import GitChange, GitMaterials, parse_diff
+from ergora.storage.git import GitChange, GitMaterials, classify_change_path, parse_diff
 
 DEFAULT_LIMITS = {"target_loc": 1500, "max_loc": 2500, "max_diff_bytes": 150000, "max_files": 20}
 _SHARED = {"pyproject.toml", "setup.cfg", "package.json", "tsconfig.json", "Cargo.toml", "go.mod",
@@ -208,7 +208,8 @@ class _Dependencies:
 def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -> _Dependencies:
     deps = {path: set() for path in changes}
     names = defaultdict(set)
-    modules, declarations, unresolved, edges = [], [], [], []
+    modules, declarations, edges = [], [], []
+    unresolved = {}
     for path in sorted(changes):
         if path.endswith(".py") and changes[path]["new_path"]:
             name = _module(path)
@@ -221,16 +222,17 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
     for path, blob in _python_blobs(reader, changes, limitations):
         try:
             tree = hygiene.parse_python(blob.decode("utf-8-sig"), path)
-            declarations.extend(_declarations(tree, path))
+            declared = list(_declarations(tree, path))
         except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError):
             limitations.append(f"{path}: unsupported Python syntax or encoding")
             continue
+        declarations.extend(declared)
         imports: set[tuple[str, str]] = set()
         for name, member, scope in sorted(set(_imports(tree, path))):
             targets = names.get(f"{name}.{member}") or names.get(name)
             if not targets or len(targets) != 1:
-                unresolved.append(dict(source=path, module=name, member=member,
-                                       reason="ambiguous" if targets else "outside changed modules"))
+                unresolved[path, name, member] = dict(source=path, module=name, member=member,
+                                                      reason="ambiguous" if targets else "outside changed modules")
             else:
                 target = next(iter(targets))
                 if target != path:
@@ -238,7 +240,7 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str]) -
         for target, scope in sorted(imports):
             deps[path].add(target)
             edges.append(dict(source=path, target=target, kind="import", scope=scope))
-    return _Dependencies(deps, edges, unresolved, modules, declarations)
+    return _Dependencies(deps, edges, list(unresolved.values()), modules, declarations)
 
 
 def _finish_order(deps: dict[str, set[str]]) -> Iterator[str]:
@@ -398,8 +400,15 @@ def _write_plan(stage: Path, binding: dict, result: dict, deps: _Dependencies, e
 
 
 def plan(repository: Path, selection: ReviewRange, *, destination: Path,
-         emit_slices: bool = False, test_patches: dict[str, bytes] | None = None, **options: int) -> dict:
+         emit_slices: bool = False, **options: int) -> dict:
     """Publish plan metadata and optional exact patches together, without replacing prior output."""
+    receipt, _ = plan_with_test_patches(repository, selection, destination=destination, emit_slices=emit_slices, **options)
+    return receipt
+
+
+def plan_with_test_patches(repository: Path, selection: ReviewRange, *, destination: Path,
+                           emit_slices: bool, **options: int) -> tuple[dict, dict[str, bytes]]:
+    """Return the receipt and text test patches from the same published inventory."""
     limits = DEFAULT_LIMITS | options
     if (limits.keys() != DEFAULT_LIMITS.keys() or any(type(v) is not int or v <= 0 for v in limits.values())
             or limits["target_loc"] > limits["max_loc"]):
@@ -412,9 +421,6 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
     limitations = ["Static analysis covers changed Python head modules and selected ancestor configuration only.",
                    "Verify each proposed slice independently before stacking."]
     changes, patches = _inventory(reader, identity, limitations)
-    if test_patches is not None:
-        test_patches.update((p, patches[p]) for p, change in changes.items()
-                            if p.endswith(".py") and change["category"] == "test" and change["new_path"])
     records = [changes[p] for p in sorted(changes)]
     binding = {**identity, "inventory_sha256": canonical_sha256({**identity, "changes": records})}
     deps = _dependencies(reader, changes, limitations)
@@ -432,4 +438,6 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
                       duplicate_primary_changes=[], limitations=limitations)
         _write_plan(stage, binding, result, deps, emit_slices)
         publish_directory(stage, destination)
-    return dict(**binding, changes=len(records), slices=len(slices))
+    tests = {p: patches[p] for p, change in changes.items() if p.endswith(".py") and change["new_path"]
+             and change["category"] != "binary" and classify_change_path(p) == "test"}
+    return dict(**binding, changes=len(records), slices=len(slices)), tests

@@ -328,7 +328,8 @@ def _projected_tail_context_lines(
         ]
         lines.extend(_render_source_excerpt_lines(visible_excerpts))
     if leaf.get("role") == "reviewer" and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL:
-        if hints := _projections.reviewer_hygiene(run, leaf):
+        ws_receipts = _settled_workspace_receipts_for_leaf(run, leaf, dispatch_round=dispatch_round)
+        if hints := _projections.reviewer_hygiene(run, leaf, ws_receipts):
             lines.extend(["", "test_hygiene", json.dumps(hints, ensure_ascii=False, sort_keys=True)])
         if bundle := _projections.reviewer_preflight(run, leaf, []):
             lines.extend(["", "Unverified preflight:", json.dumps(bundle, ensure_ascii=False, sort_keys=True)])

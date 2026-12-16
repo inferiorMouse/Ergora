@@ -79,14 +79,32 @@ def _definitions(tree: ast.Module) -> Iterator[tuple[str, _Definition]]:
         stack.extend((prefix, child) for child in reversed(list(ast.iter_child_nodes(node))))
 
 
-def _normalized(value):
-    if isinstance(value, ast.Constant):
-        return ("Constant",)
-    if isinstance(value, ast.AST):
-        return type(value).__name__, [(key, _normalized(field)) for key, field in ast.iter_fields(value)]
-    if isinstance(value, list):
-        return [_normalized(item) for item in value]
-    return "_" if isinstance(value, str) else value
+def _normalized(node: _Function) -> bytearray:
+    """Encode normalized AST pairs and lists without recursing in traversal or JSON encoding."""
+    output = bytearray()
+    stack: list[Any] = [node]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, bytes):
+            output.extend(value)
+        elif isinstance(value, ast.Constant):
+            output.extend(b'["Constant"]')
+        elif isinstance(value, ast.AST):
+            stack.append((type(value).__name__, list(ast.iter_fields(value))))
+        elif isinstance(value, tuple):
+            key, field = value
+            output.extend(f'["{key}",'.encode())
+            stack.extend((b"]", field))
+        elif isinstance(value, list):
+            output.extend(b"[")
+            stack.append(b"]")
+            for index in reversed(range(len(value))):
+                stack.append(value[index])
+                if index:
+                    stack.append(b",")
+        else:
+            output.extend(b'"_"' if isinstance(value, str) else canonical_json_bytes(value))
+    return output
 
 
 def _clone(node: _Function) -> tuple[str, int] | None:
@@ -95,7 +113,7 @@ def _clone(node: _Function) -> tuple[str, int] | None:
     statements = sum(isinstance(child, ast.stmt) for child in ast.walk(node)) - 1
     if statements < 8:
         return None
-    return hashlib.sha256(canonical_json_bytes(_normalized(node))).hexdigest(), statements
+    return hashlib.sha256(_normalized(node)).hexdigest(), statements
 
 
 def _dotted(expr: ast.expr) -> str:
@@ -201,7 +219,7 @@ def _dynamic(call: ast.Call, lookups: ChainMap[str, list[str]]) -> Iterator[tupl
     elif (name := name.rsplit(".", 1)[-1]) in {"import_module", "entry_points"}:
         values = call.args[:1] + [kw.value for kw in call.keywords if kw.arg in {"name", "group"}]
         for value in values:
-            for target in _literals(value):
+            for target in _targets(value, lookups):
                 yield target.rsplit(".", 1)[-1], name
 
 
@@ -233,8 +251,7 @@ class _Before:
         self.functions: dict[str, set[tuple[str, ...]]] = defaultdict(set)
         self.callers: set[str] = set()
 
-    def add(self, old_path: str, path: str, text: str) -> None:
-        tree = hygiene.parse_python(text, old_path)
+    def add(self, old_path: str, path: str, text: str, tree: ast.Module) -> None:
         lines = text.split("\n")
         refs: dict[str, list[int]] = defaultdict(list)
         if classify_change_path(old_path) != "test":
@@ -267,8 +284,12 @@ def _bases(node: ast.ClassDef) -> list[str]:
     return [_dotted(b.value if isinstance(b, ast.Subscript) else b).split(".")[-1] for b in node.bases]
 
 
-def _override(node: _Function) -> bool:
-    if node.name in _HOOKS or node.name.startswith(("visit_", "pytest_")):
+def _override(node: _Function, bases: list[str]) -> bool:
+    if node.name.startswith("pytest_"):
+        return True
+    if not bases:
+        return False
+    if node.name in _HOOKS or node.name.startswith("visit_"):
         return True
     return any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
                and child.func.attr == node.name and isinstance(child.func.value, ast.Call)
@@ -335,18 +356,20 @@ class _Index:
         self.offenders: dict[str, list[tuple[int, str]]] = defaultdict(list)
 
     def _test(self, path: str, tree: ast.Module) -> None:
-        changed, removed = signals.edits(self.patches.get(path, b""))
         self.fakes.add(path, self.owners[path], tree)
+        if not (patch := self.patches.get(path)):
+            self.hints.skip("missing-text-hunks")
+            return
         if path in self.before.unknown:
             self.hints.skip("unknown-base")
             return
+        changed, removed = signals.edits(patch)
         hints = hygiene.test_signals(tree, self.before.functions[path], changed, removed)
         self.hints.record(path, hints, None)
         for key, lines in hints.lines.items():
             self.offenders[key].append((-hints.counts[key], f"{hygiene.sanitize_path(path)}:{min(lines)}"))
 
-    def scan(self, path: str, text: str) -> None:
-        tree = hygiene.parse_python(text, path)
+    def scan(self, path: str, text: str, tree: ast.Module) -> None:
         test = classify_change_path(path) == "test"
         if test:
             self.tests.add(path)
@@ -403,7 +426,7 @@ class _Index:
         if candidate or target:
             self.callers.setdefault(node.name, set())
             reasons = _reasons(node, exports)
-            if bases and isinstance(node, _Function) and _override(node):
+            if isinstance(node, _Function) and _override(node, bases):
                 reasons.add("override")
             local = _outside(refs[node.name], node)
             self.symbols.append(_Symbol(location, node.name, local, reasons, target, candidate, bases))
@@ -505,13 +528,15 @@ def _scan_sources(index: _Index, reader: GitMaterials, files: dict[str, str], *,
         if isinstance(blob, bytes):
             try:
                 text = blob.decode("utf-8-sig")
-                if base is None:
-                    index.scan(path, text)
-                else:
-                    index.before.add(path, base[path]["new_path"] or path, text)
-                continue
+                tree = hygiene.parse_python(text, path)
             except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError) as error:
                 reason = type(error).__name__
+            else:
+                if base is None:
+                    index.scan(path, text, tree)
+                else:
+                    index.before.add(path, base[path]["new_path"] or path, text, tree)
+                continue
         else:
             reason = blob
         if base is not None:
@@ -558,9 +583,9 @@ def build_compaction_index(repo: Path, base: str, head: str, *, out_dir: Path | 
         out_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out_dir.parent if out_dir else None) as temporary:
         stage = Path(temporary) / "plan"
-        patches: dict[str, bytes] = {}
-        partitions.plan(repo, partitions.ReviewRange("local", base, head), destination=stage,
-                        emit_slices=out_dir is not None, test_patches=patches, **(limits or {}))
+        _, patches = partitions.plan_with_test_patches(
+            repo, partitions.ReviewRange("local", base, head), destination=stage,
+            emit_slices=out_dir is not None, **(limits or {}))
         result = _analyze(repo, (stage / "plan.json").read_bytes(), patches)
         if out_dir is not None:
             (stage / "compaction-index.json").write_bytes(canonical_json_bytes(result))

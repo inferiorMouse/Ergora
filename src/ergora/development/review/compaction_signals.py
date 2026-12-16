@@ -141,10 +141,11 @@ class TestFakes:
                                                    slice_id=owner))
 
     def duplicates(self) -> list[dict]:
-        ranked = sorted(self.groups.items(), key=lambda item: (-len(item[1]), item[0]))
+        shared = ((name, items) for name, items in self.groups.items() if len({item["path"] for item in items}) >= 2)
+        ranked = sorted(shared, key=lambda item: (-len(item[1]), item[0]))
         return [dict(name=name, count=len(items), total_loc=sum(item["loc"] for item in items),
                      occurrences=sorted(items, key=lambda item: (item["path"], item["line"]))[:_MAX_OCCURRENCES])
-                for name, items in ranked[:_MAX_GROUPS] if len(items) >= 2]
+                for name, items in ranked[:_MAX_GROUPS]]
 
 
 def _name(expr: ast.expr) -> str:
@@ -238,6 +239,8 @@ class ConfigFlags:
                 continue
             for name, value in _assignments(node):
                 if isinstance(value, ast.Name | ast.Attribute) and _name(value) == name:
+                    continue
+                if isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Constant) and value.slice.value == name:
                     continue
                 self.settings[name].add(_default(value))
 

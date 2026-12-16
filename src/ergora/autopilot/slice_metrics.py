@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from typing import Any, TypedDict, Unpack
 
 from ergora.development.review import hygiene
-from ergora.storage.git import GitChange, check_diff_stderr, parse_diff
+from ergora.storage.git import GitChange, check_diff_stderr, classify_change_path, parse_diff
 
 _SCOPES = ("round", "cumulative", "mr")
 _DEFAULTS = {
@@ -142,15 +142,28 @@ class SliceEndpoints(TypedDict):
 TestReader = Callable[[list[hygiene.Change], hygiene.Summary], None]
 
 
+def _test_changes(changes: list[GitChange], summary: hygiene.Summary) -> list[hygiene.Change]:
+    ordinary = {"100644", "100755"}
+    candidates = []
+    for change in changes:
+        if change.status == "D" or change.category == "rename_only":
+            continue
+        path = change.last.decode(errors="surrogateescape")
+        if change.after not in ordinary:
+            if path.endswith(".py") and classify_change_path(path) == "test":
+                summary.skip("non-regular-test-file")
+            continue
+        has_base = change.status != "A" and change.before in ordinary and change.first.endswith(b".py")
+        candidates.append(hygiene.Change(path, change.old if has_base else None, change.new))
+    return hygiene.select_paths(candidates, summary)
+
+
 def _round_hygiene(row: dict, changes: list[GitChange], read_tests: TestReader | None) -> dict:
     summary = hygiene.Summary()
     if row["status"] != "ok":
         summary.skip("inventory-unavailable", 0)
     else:
-        selected = hygiene.select_paths([
-            hygiene.Change(c.last.decode(errors="surrogateescape"), None if c.status == "A" else c.old, c.new)
-            for c in changes if c.status != "D" and c.category != "rename_only"
-        ], summary)
+        selected = _test_changes(changes, summary)
         if selected and read_tests is None:
             summary.skip("blob-unavailable", len(selected))
         elif selected and read_tests is not None:

@@ -48,6 +48,8 @@ Autopilot seals [committed changes and review coverage](delivery/graph-execution
 
 Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect runtime cycles, candidate provenance, test hygiene, near clones and configuration use. Mixed-language diffs disclose Python coverage limits and retain caller counts alongside bounded samples. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
 
+Hotspot reports prioritize ranked results. Reviewers omit stale packet hints when the workspace candidate changes. Re-prepare in-flight packets after the scope cutover. [Local verification](delivery/foundation-hardening.md#automatic-test-hygiene)
+
 [Architecture checks](delivery/foundation-hardening.md#architecture-boundaries) now enforce package privacy, core dispatch isolation, module size limits, sunset dates and SQLite version ownership.
 
 Autopilot now supports cross-run engineering review, indexed patches and optional reads of the three frozen source views.

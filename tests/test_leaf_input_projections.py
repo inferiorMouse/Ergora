@@ -2783,7 +2783,9 @@ def test_packet_summary_and_diff_exclusions_bind_to_original_sources(
     source["diff_sha256"] = hashlib.sha256(source["diff"].encode()).hexdigest()
     with monkeypatch.context() as mp:
         mp.setattr(review_packets, "read", lambda _p: fake_packet)
-        pkt_entries, _ = _snapshots._snapshot_review_packet(tmp_path / "pkt")
+        pkt_entries, metadata = _snapshots._snapshot_review_packet(tmp_path / "pkt")
+    assert metadata["test_hygiene"]["status"] == "unavailable"
+    assert metadata["test_hygiene"]["limitations"] == ["packet-metadata-unavailable"]
     summary_entry = next(item for item in pkt_entries if item["name"].endswith("-summary.md"))
     diff_entry = next(item for item in pkt_entries if item["name"].endswith("-diff.patch"))
     assert "secret_check.log" in summary_entry["source_paths"]

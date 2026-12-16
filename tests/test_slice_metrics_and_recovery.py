@@ -74,6 +74,36 @@ def test_thresholds_and_deduplicated_git_reads(repo, lines, expected):
     assert ("compaction_advisory" in result) == (lines > 1500)
 
 
+def test_round_hygiene_reads_only_regular_python_endpoints(repo):
+    body = b"def test_renamed():\n    assert True\n" * 10
+    base = commit(repo, **{"old.txt": body, "test_old.py": b"def test_existing(): pass\n"})
+    (repo / "old.txt").rename(repo / "test_renamed.py")
+    (repo / "test_renamed.py").write_bytes(body + b"pass\n")
+    (repo / "test_old.py").write_bytes(b"def test_existing(): assert True\n")
+    git(repo, "add", "-A")
+    target = git(repo, "rev-parse", "HEAD:model.py").decode().strip()
+    git(repo, "update-index", "--add", "--cacheinfo", f"120000,{target},test_link.py")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},test_gitlink.py")
+    git(repo, "update-index", "--chmod=+x", "test_renamed.py")
+    git(repo, "commit", "-qm", "mixed endpoints")
+    head = git(repo, "rev-parse", "HEAD").decode().strip()
+    assert b"old.txt\ttest_renamed.py" in git(repo, "diff", "-M", "--name-status", base, head)
+    seen = {}
+
+    def read_tests(changes, summary):
+        for change in changes:
+            seen[change.path] = change.before
+            blobs = {oid: git(repo, "cat-file", "blob", oid).decode() for oid in (change.before, change.after) if oid}
+            summary.analyze(change, blobs)
+
+    metrics = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), start=base, baseline=base,
+                                           head=head, read_tests=read_tests)
+    assert seen == {"test_renamed.py": None, "test_old.py": git(repo, "rev-parse", f"{base}:test_old.py").decode().strip()}
+    hints = metrics["round"]["test_hygiene"]
+    assert (hints["analyzed_paths"], hints["omitted_paths"]) == (2, 2)
+    assert hints["limitations"] == ["non-regular-test-file"]
+
+
 def test_scopes_deletions_reverts_and_custom_thresholds(repo):
     review = ws_identity.git_head(repo)
     baseline = commit(repo, **{"new.py": b"pass\n" * 3000})

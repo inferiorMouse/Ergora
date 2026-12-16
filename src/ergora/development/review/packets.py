@@ -73,7 +73,7 @@ def _read_scope(reader: GitMaterials, commits: dict[str, str], selected: set[str
     if not scope:
         empty = {label: dict(commit=commit, files={}) for label, commit in commits.items()}
         return dict(**empty, scope=[], blobs={})
-    return reader.repository_sources(commits, scope, skip_symlink_paths=instructions)
+    return reader.repository_sources(commits, scope)
 
 
 def _changes(reader: GitMaterials, before: str, after: str) -> list[dict]:

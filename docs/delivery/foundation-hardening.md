@@ -6,9 +6,40 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Automatic test hygiene
 
-The [review advisory](../review/materials.md#plan-a-large-review) now reaches packet summaries, eligible reviewers and sealed round metrics. The two largest Python test modules analyzed together with 70,679 and 61,972 AST nodes and no skipped paths. The compact advisory occupied 1,280 UTF-8 bytes in reviewer JSON. The 256-byte hotspot report retained coverage and marked truncation.
+The [test advisory](../review/materials.md#plan-a-large-review) accompanies packet summaries, reviewer inputs and sealed round metrics. An initial projection test failed on a packet missing `blobs`. Missing metadata now yields unavailable coverage. Reviewers omit stale packet hints when the workspace candidate changes. Hotspot reports reserve space for ranked entries first. The compaction index handles deep branches iteratively and counts tests without text hunks as omitted.
 
-Two initial assertions expected detailed skip reasons after the report had trimmed them. Limiting the test to one ranked hotspot made space for the production-limit check. Independent review identified local binding and keyword patch cases and extra bytes in rendered JSON. The corrected source passed 314 cases across the hotspot, compaction, packet, slice recovery, architecture and governance suites. Another 64 review association cases, 37 selected projection cases and six packet and handoff cases passed. The confidentiality check used the public rules only. Ruff, Pyright and both code maps passed locally. Hosted CI and installation qualification remain separate.
+Packets retain `schema_version = 1`. Only committed, ordinary ancestor `AGENTS.md` files enter the instruction scope. Re-prepare every in-flight review packet prepared before the cutover. Verification accepts only the current scope rule.
+
+R2 local source verification covered all 11 test files below with 687 passed, 0 failed and 0 skipped. The full projection and handoff suites accounted for 248 passes. Ruff, extended complexity, Pyright and both code maps passed. Hosted CI and installation qualification remain separate.
+
+|Test file|Passed|
+|---|---:|
+|`test_compaction_index.py`|23|
+|`test_review_hotspots.py`|41|
+|`test_review_packets.py`|103|
+|`test_review_partitions.py`|28|
+|`test_review_associations.py`|64|
+|`test_review_dags.py`|9|
+|`test_slice_metrics_and_recovery.py`|51|
+|`test_leaf_input_projections.py`|105|
+|`test_autopilot_handoff.py`|143|
+|`test_repo_governance.py`|44|
+|`test_architecture_boundaries.py`|76|
+
+|Module|SLOC|Cap|
+|---|---:|---:|
+|`hygiene.py`|592|600|
+|`hotspots.py`|427|600|
+|`compaction_index.py`|520|600|
+|`compaction_signals.py`|219|600|
+|`partitions.py`|384|600|
+|`packets.py`|276|600|
+|`review_cli.py`|184|600|
+|`_snapshots.py`|582|600|
+|`slice_metrics.py`|200|600|
+|`git.py`|489|600|
+|`_projections.py`|1569|1571|
+|`_task_context.py`|453|600|
 
 ## Review and workspace integration
 
@@ -20,11 +51,9 @@ The initial run encountered temporary directory cleanup errors on shared storage
 
 Five read-only comparisons across two mixed-language repositories exercised the [bounded Python index](../review/materials.md#plan-a-large-review). Both previously failing heads disclosed 456 skipped files each. A ten-file change with no Python sources skipped the repository scan in under one second. Two larger indexes shrank from 9,094,154 and 51,489,372 bytes to 431,480 and 1,869,067 bytes. All 2,896 symbol classifications and caller counts matched the complete baseline lists. A packet over the byte ceiling still failed with a 301-byte diagnostic and split instructions.
 
-Eight regression checks initially reproduced failures. An intermediate governance run found stale generated maps. Two web cases needed optional dependencies. After refreshing the maps and providing those dependencies separately, all 345 cases across seven source suites passed. Independent review identified setup assertions masking an empty fixture callback and missed same-class assertion calls. Both cases passed after correction. Static typing and complexity checks passed. Confidentiality checks used public rules. Hosted CI and installed behavior remain unverified.
+The planner stages each file’s declarations before publishing them and reports an unresolved import only once per file even when both top-level and lazy imports reference it.
 
 The [compaction index](../review/materials.md#plan-a-large-review) now separates runtime references, overrides and dynamic test hooks. It compares definitions and production callers against changed base blobs. A read-only comparison over 353 changed Python files split a six-file cycle and left one oversized single file. The complete index took 42.20 seconds. Replaying the near-clone pass over 990,956 tokens took 2.01 seconds and reproduced all 224 groups.
-
-Initial checks exposed an oversized test parameter name, two stale complexity exemptions and missing optional dependencies. After shortening the parameter ID, reducing exemptions from 61 to 59 and supplying the dependencies locally, 302 source cases and 64 review association cases passed. Both Ruff checks, Pyright and the bilingual code map passed. Confidentiality checks used public rules only. Hosted CI and installation remain separate.
 
 The planner counts each change once and reports oversized files and dependency cycles. Applying the emitted patches to the base index reproduced the candidate trees for SHA-1 and SHA-256 repositories. A separate run split 510 changed files and 5,336,199 patch bytes into 37 slices under the default byte ceiling. These checks cover local material and advisory analysis. Every proposed intermediate revision still needs its own verification.
 

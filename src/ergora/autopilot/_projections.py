@@ -1623,8 +1623,13 @@ def _build_subject_section(
     return subject, candidate
 
 
-def reviewer_hygiene(run: dict, leaf: dict) -> dict | None:
-    hints = (run.get("initial_context") or {}).get("review_packet", {}).get("test_hygiene")
+def reviewer_hygiene(run: dict, leaf: dict, workspace_receipts: list[dict]) -> dict | None:
+    packet = (run.get("initial_context") or {}).get("review_packet") or {}
+    if workspace_receipts:
+        candidate = _workspace_candidate_digest(workspace_receipts[-1])
+        if not candidate or candidate != packet.get("repository", {}).get("head"):
+            return None
+    hints = packet.get("test_hygiene")
     if hints and not has_attachment_exclusions(run, effective_run_projection(run, leaf)):
         return hints
     return None
@@ -1672,7 +1677,7 @@ def project_reviewer_factual_manifest(
         if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
         subject["re_review"] = ledger.brief(context, leaf["path"])
-    if hints := reviewer_hygiene(run, leaf):
+    if hints := reviewer_hygiene(run, leaf, ws_list):
         subject["test_hygiene"] = hints
     if bundle := reviewer_preflight(run, leaf, ws_list):
         subject["preflight"] = bundle

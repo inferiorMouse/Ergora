@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from ergora.storage.git import classify_change_path
+from ergora.storage.git import classify_change_path, is_non_python_test
 
 MAX_TEST_NODES = 80_000
 MAX_TEST_PATHS = 20
@@ -330,7 +330,7 @@ def _bare(call: ast.Call, captured: set[ast.expr]) -> bool:
     pattern = next((kw.value for kw in call.keywords if kw.arg == "match"), None)
     if isinstance(pattern, ast.Constant) and isinstance(pattern.value, str):
         return pattern.value in _CATCH_ALL
-    if pattern is not None or call in captured or len(call.args) > 1:
+    if pattern is not None or call in captured or len(call.args) > 1 or any(kw.arg == "check" for kw in call.keywords):
         return False
     arg = _argument(call, 0, "expected_exception")
     if arg is None:
@@ -406,11 +406,10 @@ class _Checks:
     direct: set[_Function] = field(default_factory=set)
 
     def called_names(self, fn: _Function, scope: tuple[str, ...], nodes: list[ast.AST]) -> set[str]:
-        called = {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         params = {n.arg for n in nodes if isinstance(n, ast.arg)}
         nested = {n.name for n in nodes if isinstance(n, _Function) and n in self.direct}
         rebound = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-        module = (self.helpers & called) - _bindings(nodes).keys()
+        module = self.helpers - _bindings(nodes).keys()
         fixtures = (self.fixtures[()] | self.fixtures[scope]) & params
         verified = module | ((fixtures | nested) - rebound)
         args = fn.args.posonlyargs + fn.args.args
@@ -419,11 +418,19 @@ class _Checks:
                             and (*scope, n.attr) in self.methods)
         return verified
 
-    def fixture_checks(self, fn: _Function, nodes: list[ast.AST]) -> bool:
-        returned = {n.value.id for n in nodes if isinstance(n, ast.Return | ast.Yield)
-                    and isinstance(n.value, ast.Name)}
-        inner = [n for n in nodes if isinstance(n, _Function) and n.name in returned]
-        return all(n in self.direct for n in inner) if inner else fn in self.direct
+    def fixture_checks(self, nodes: list[ast.AST], module: Mapping[str, str]) -> bool:
+        returned = [n.value for n in nodes if isinstance(n, ast.Return | ast.Yield)]
+        inner = {n.name for n in nodes if isinstance(n, _Function) and n in self.direct}
+        return bool(returned) and all(
+            (isinstance(value, ast.Name) and value.id in inner)
+            or (isinstance(value, ast.Lambda) and _assertion(value.body, module)) for value in returned)
+
+
+def _assertion(node: ast.AST, module: Mapping[str, str]) -> bool:
+    if isinstance(node, ast.Call):
+        name = _dotted(node.func)
+        return (_resolve(name, module) or name) in {"pytest.raises", "pytest.fail"}
+    return isinstance(node, ast.Assert)
 
 
 def _assertion_helpers(scopes: list[_ScopeInfo]) -> _Checks:
@@ -433,15 +440,13 @@ def _assertion_helpers(scopes: list[_ScopeInfo]) -> _Checks:
     for fn, key, nodes in reversed(scopes):
         if not isinstance(fn, _Function):
             continue
-        if any(isinstance(n, ast.Assert) or (isinstance(n, ast.Call)
-               and (_resolve(_dotted(n.func), module) or _dotted(n.func)) in {"pytest.raises", "pytest.fail"})
-               for n in nodes):
+        if any(_assertion(n, module) for n in nodes):
             checks.direct.add(fn)
         scope = key[:-1]
         if scope and scope not in classes:
             continue
         if fixture := _fixture_name(fn, module):
-            if checks.fixture_checks(fn, nodes):
+            if checks.fixture_checks(nodes, module):
                 checks.fixtures[scope].add(fixture)
         elif fn in checks.direct:
             if scope:
@@ -591,9 +596,7 @@ class Summary:
 
     def note_non_python(self, paths: Iterable[str]) -> None:
         for path in paths:
-            name = path.rsplit("/", 1)[-1].lower().rsplit(".", 1)[0]
-            if not path.endswith(".py") and (classify_change_path(path) == "test"
-                                             or name == "tests" or name.endswith("_tests")):
+            if is_non_python_test(path):
                 self.non_python += 1
                 self.skip("non-python-test-files")
 
@@ -664,22 +667,30 @@ def select_blobs(changes: list[Change], sizes: Mapping[str, int], summary: Summa
     return selected
 
 
-def _packet_changes(rows: list) -> Iterator[Change]:
+def _packet_changes(rows: list, summary: Summary) -> Iterator[Change]:
     for row in rows:
         if not isinstance(row, Mapping) or not isinstance(path := row.get("path"), str):
+            summary.skip("packet-metadata-unavailable")
             continue
-        if row.get("after") is None:
+        if row.get("status") == "D":
             continue
-        before, after = row.get("before"), row["after"]
+        before, after = row.get("before"), row.get("after")
         old = before.get("git_object") if isinstance(before, Mapping) else None
         new = after.get("git_object") if isinstance(after, Mapping) else None
-        yield Change(path, old if isinstance(old, str) else None, new if isinstance(new, str) else "")
+        if not isinstance(new, str) or (row.get("status") == "M" and not isinstance(old, str)):
+            summary.skip("packet-metadata-unavailable")
+            continue
+        yield Change(path, old if isinstance(old, str) else None, new)
 
 
 def select_packet(packet: Mapping[str, Any], summary: Summary) -> tuple[list[Change], dict[str, str]]:
     """Apply the same path and byte budgets before either packet analyzer parses tests."""
-    changes = select_paths(list(_packet_changes(packet["changes"])), summary)
-    blobs = packet["source"]["blobs"]
+    source, rows = packet.get("source"), packet.get("changes")
+    blobs = source.get("blobs") if isinstance(source, Mapping) else None
+    if not isinstance(rows, list) or not isinstance(blobs, Mapping):
+        summary.skip("packet-metadata-unavailable", 0)
+        return [], {}
+    changes = select_paths(list(_packet_changes(rows, summary)), summary)
     texts = {oid: blob["text"] for change in changes for oid in (change.before, change.after)
              if oid and isinstance(blob := blobs.get(oid), Mapping) and isinstance(blob.get("text"), str)}
     sizes = {oid: len(text.encode("utf-8", errors="surrogatepass")) for oid, text in texts.items()}

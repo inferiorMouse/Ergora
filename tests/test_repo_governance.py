@@ -29,7 +29,7 @@ TESTS_DIR = ROOT / "tests"
 
 # Monotonic debt ratchets — lower these numbers as cleanup lands; never raise them.
 CROSS_TEST_IMPORT_RATCHET = 0
-LEGACY_COMPLEXITY_EXEMPTION_MAX = 59
+LEGACY_COMPLEXITY_EXEMPTION_MAX = 58
 
 # Top-level packages must form a directed acyclic graph.
 ALLOWED_LEGACY_PACKAGE_CYCLE_EDGES = frozenset()
@@ -94,7 +94,6 @@ LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/runtime/jobs/local.py",
     "src/ergora/runtime/jobs/local_worker.py",
     "src/ergora/storage/candidate_exports.py",
-    "src/ergora/storage/git.py",
 })
 
 # Modules importing optional extras (mcp/anyio, temporalio, fastapi/pydantic) that are not

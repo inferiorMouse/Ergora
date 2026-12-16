@@ -11,7 +11,7 @@ from textwrap import indent
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.development.review import compaction_index
+from ergora.development.review import compaction_index, hygiene
 from ergora.development.review.compaction_index import build_compaction_index
 from ergora.interfaces import cli
 from ergora.storage.assets import canonical_json_bytes
@@ -212,6 +212,35 @@ def test_incomplete_python_coverage_is_bounded_and_preserves_valid_peers(tmp_pat
     assert symbols["live"]["callers"] == ["client.py"]
     assert symbols["fixed"]["diff_provenance"] == "unknown_base"
     assert result["test_hygiene"]["status"] == "unavailable"
+    assert result["test_hygiene"]["analyzed_paths"] == 0
+    assert result["test_hygiene"]["omitted_paths"] == 1
+
+
+def test_deep_elif_is_indexed_once_and_retains_structural_clone(tmp_path):
+    repo = tmp_path / "repo"
+    text = "def test_deep(x):\n    if x == 0: pass\n" + "".join(
+        f"    elif x == {n}: pass\n" for n in range(1, 266))
+    base = init_git_repo(repo, {"tests/test_peer.py": text.replace("test_deep", "test_peer")})
+    head = commit_files(repo, "deep test", {"tests/test_deep.py": text})
+    report = build_compaction_index(repo, base, head)
+    assert report["stats"]["skipped_python_files"] == 0 and not report["limitations"]
+    hints = report["test_hygiene"]
+    assert (hints["status"], hints["analyzed_paths"], hints["omitted_paths"]) == ("ok", 1, 0)
+    assert hints["new_defs"] == hints["mega_test_defs"] == 1
+    assert hints["pointers"]["new_defs"] == ["tests/test_deep.py:1"]
+    cluster, = report["clone_clusters"]
+    assert {item["path"] for item in cluster["occurrences"]} == {"tests/test_deep.py", "tests/test_peer.py"}
+
+
+def test_binary_test_discloses_missing_hunks_without_losing_text_peers(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {".gitattributes": "test_binary.py -diff\n"})
+    head = commit_files(repo, "mixed", {"test_binary.py": "def test_binary(): pass\n",
+                                       "test_text.py": "def test_text(): pass\n"})
+    hints = build_compaction_index(repo, base, head)["test_hygiene"]
+    assert (hints["status"], hints["analyzed_paths"], hints["omitted_paths"]) == ("partial", 1, 1)
+    assert hints["limitations"] == ["missing-text-hunks"]
+    assert hints["pointers"]["new_defs"] == ["test_text.py:1"]
 
 
 def test_non_python_diff_skips_repository_scan(tmp_path):
@@ -238,11 +267,27 @@ def test_high_fan_in_counts_are_independent_of_path_samples(tmp_path):
     assert report["shallow_wrappers"][0]["caller_count"] == 90
     cross, = report["cross_slice_callers"]
     warning, = report["dynamic_entrypoint_warnings"]
+    assert len(entry["callers"]) + len(entry["test_callers"]) == len(cross["caller_files"]) == 3
     for paths in (entry["callers"], entry["test_callers"], cross["caller_files"]):
-        assert 0 < len(paths) <= 25 and paths == sorted(paths)
+        assert paths and paths == sorted(paths)
     assert cross["callers_truncated"] and cross["external_caller_count"] == 90
     assert "callers" not in cross and "test_callers" not in cross
     assert not {"callers", "test_callers", "caller_files"}.intersection(warning)
+
+
+@pytest.mark.parametrize("count", [3, 4])
+def test_caller_samples_mark_only_omitted_paths(tmp_path, count):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"tests/test_api.py": "api.run()\n",
+                                **{f"pkg/{i}.py": "api.run()\n" for i in range(count - 1)}})
+    head = commit_files(repo, "api", {"api.py": "def run(): pass\n"})
+    report = build_compaction_index(repo, base, head)
+    entry, = report["symbols"]
+    cross, = report["cross_slice_callers"]
+    assert entry["caller_count"] == cross["external_caller_count"] == count
+    assert entry["test_callers"] == ["tests/test_api.py"]
+    assert len(entry["callers"]) + len(entry["test_callers"]) == len(cross["caller_files"]) == 3
+    assert entry["callers_truncated"] == cross["callers_truncated"] == (count > 3)
 
 
 def test_clone_preserves_nested_definition_and_literal_values():
@@ -311,6 +356,11 @@ def changed(): return 2
         "base.py": "class Base:\n    def execute(self): pass\nclass Middle(Base): pass\n",
         "tests/test_hooks.py": "api.install()\napi.ordinary()\n",
         "hooks.py": """getattr(api, 'install', None)
+def load():
+    mod = "pkg.plugin"
+    group = "pkg.extension"
+    importlib.import_module(mod)
+    entry_points(group=group)
 for key in ('activate', 'register'):
     getattr(api, key)()
 fields: tuple[str, ...] = ('toggle',)
@@ -349,6 +399,9 @@ def drop(): pass
 def tune(): pass
 def typed(): pass
 def production(): pass
+def plugin(): pass
+def extension(): pass
+def pytest_configure(config): pass
 class Child(Middle):
     def execute(self): pass
     def finalize(self): super().finalize()
@@ -367,17 +420,21 @@ class Child(Middle):
     assert symbols["production"]["classification"] == symbols["boot"]["classification"] == "live_external"
     assert symbols["ordinary"]["classification"] == "test_only_callers"
     assert symbols["install"]["classification"] == "dynamic_test_only"
+    assert symbols["plugin"]["dynamic_reasons"] == ["import_module"]
+    assert symbols["extension"]["dynamic_reasons"] == ["entry_points"]
+    assert symbols["pytest_configure"]["classification"] == "dynamic_entrypoint"
     assert {result["symbols"][s["symbol_index"]]["name"] for s in result["dynamic_entrypoint_warnings"]
             if "getattr" in s["dynamic_reasons"]} == {
         "install", "activate", "register", "feature", "tune", "drop", "toggle", "dispatch_hook", "launch"}
     assert {s["name"] for s in result["symbols"] if s["override_candidate"]} == {
-        "execute", "finalize", "forward", "visit_Call"}
+        "execute", "finalize", "forward", "visit_Call", "pytest_configure"}
 
 
 def test_hygiene_uses_exact_test_hunks_beyond_packet_edit_and_path_limits(tmp_path):
     repo = tmp_path / "repo"
     old = "class Buffer: pass\ndef test_untouched():\n    assert not hasattr(api, 'old')\n"
-    base = init_git_repo(repo, {"tests/test_a.py": old})
+    before = old + "def test_large(): pass\n"
+    base = init_git_repo(repo, {"tests/test_a.py": before})
     new = """def test_large():
     def local():
         return 42
@@ -388,9 +445,15 @@ def test_hygiene_uses_exact_test_hunks_beyond_packet_edit_and_path_limits(tmp_pa
         local()
         fail()
 """
-    head = commit_files(repo, "test additions", {
-        "tests/test_a.py": old + new + "    assert True\n" * 601,
-        "tests/test_b.py": "class TestData: pass\nclass Buffer:\n    pass\n",
+    after = old + new + "    assert True\n" * 601
+    packet = {"changes": [{"path": "tests/test_a.py", "status": "M",
+                           "before": {"git_object": "old"}, "after": {"git_object": "new"}}],
+              "source": {"blobs": {"old": {"text": before}, "new": {"text": after}}}}
+    assert hygiene.analyze_packet(packet)["limitations"] == ["diff-edit-limit"]
+    head = commit_files(repo, "test changes", {
+        "tests/test_a.py": after,
+        "tests/test_b.py": "class TestData: pass\nclass Buffer:\n    pass\n"
+                           "def first():\n    class Fake: pass\ndef second():\n    class Fake: pass\n",
         **{f"tests/test_{n}.py": "class TestData: pass\n" for n in range(20)},
     })
     result = build_compaction_index(repo, base, head, limits={"max_files": 1})
@@ -431,7 +494,7 @@ def test_config_fields_distinguish_refs_from_non_default_settings(tmp_path):
     base = init_git_repo(repo, {
         "src/params.py": old,
         "recipes/first.py": "Params(quiet=None, active=True)\nOptions(offset=-2, mode=Mode.ON)\n",
-        "configs/x.py": "def make(silent=False): return Options(silent=silent)\n",
+        "configs/x.py": "def make(options, silent=False): return Options(silent=silent, verbose=options['verbose'])\n",
         "src/main.py": "print(opts.quiet)\n",
         "tests/test_new.py": "Params(quiet=4)\n",
     })
@@ -439,14 +502,15 @@ def test_config_fields_distinguish_refs_from_non_default_settings(tmp_path):
     active: bool = False
 class Options:
     silent = False
+    verbose = False
     offset: int = -1
     mode: Mode = Mode.OFF
 class Mapping(typing.TypedDict):
     extra: int
 """})
     flags = {f["field_name"]: f for f in build_compaction_index(repo, base, head)["new_config_flags"]}
-    assert set(flags) == {"quiet", "active", "silent", "extra", "offset", "mode"}
-    assert {key for key, value in flags.items() if value["zero_config_activation"]} == {"quiet", "silent", "extra"}
+    assert set(flags) == {"quiet", "active", "silent", "verbose", "extra", "offset", "mode"}
+    assert {key for key, value in flags.items() if value["zero_config_activation"]} == {"quiet", "silent", "verbose", "extra"}
     assert flags["quiet"] == dict(path="src/params.py", line=4, class_name="Params", field_name="quiet",
                                   default="None", src_refs=1, config_refs=1, test_refs=1, zero_config_activation=True)
 

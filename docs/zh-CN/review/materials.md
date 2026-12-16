@@ -65,7 +65,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 `prepare`、`verify` 和 `collect` 在摘要中自动返回提示。附件策略允许时，Autopilot 会将提示提供给非盲审的审查者，并把当轮已提交变更的提示记入 `change_metrics.round.test_hygiene`。提示标有 `"authority_effect": "none"`，不会改变材料包字节、绑定来源的审查任务、预算判定或验收条件。
 
-材料包摘要和 `hotspots` 共用测试选择规则，按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。
+材料包摘要和 `hotspots` 共用测试选择规则，按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。热点排名优先使用输出空间，剩余空间不足时会省略提示。工作区捕获的候选与材料包不一致时，审查者不会收到原材料包的测试提示。
 
 测试提示的 `language_scope` 为 `python-only`。`skipped_non_python_test_paths` 统计按路径识别、计入遗漏的非 Python 测试。存在遗漏时，有分析结果则标记为 `partial`，否则为 `unavailable`。同一文件中带断言的辅助函数，以及由 fixture 返回的内部检查函数，都需要在测试中调用才能算作可见检查。
 

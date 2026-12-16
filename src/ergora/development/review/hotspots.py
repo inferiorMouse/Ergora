@@ -373,19 +373,24 @@ def _enforce_byte_budget(report: dict[str, Any], max_output_bytes: int) -> dict[
     # Reserve the original flag width so changing false to true alone cannot claim a truncation.
     limit = max_output_bytes - int(not report["truncated"])
     report["truncated"] = True
-    if hints := report.get("test_hygiene"):
-        empty = {**report, "hotspots": [], "skipped_python_files": [], "test_hygiene": {}}
-        room = limit - _encoded_size(empty) + 2
-        report["test_hygiene"] = hygiene.compact(hints, room)
-        if _encoded_size(report["test_hygiene"]) > room:
+    hints = report.pop("test_hygiene", None)
+    skipped = report["skipped_python_files"]
+    report["skipped_python_files"] = []
+    _binary_trim_list(report, "hotspots", limit)
+    if hints:
+        room = limit - _encoded_size({**report, "test_hygiene": {}}) + 2
+        advisory = hygiene.compact(hints, room)
+        if _encoded_size(advisory) <= room:
+            report["test_hygiene"] = advisory
+        elif not report["hotspots"]:
             # Tiny reports retain analysis status and explicitly mark omitted details.
             small = {key: report[key] for key in ("schema_version", "authority_effect", "truncated",
                      "analyzed_python_files", "skipped_python_count")}
             small.update(hotspots=[], test_hygiene={})
             small["test_hygiene"] = hygiene.compact(hints, max_output_bytes - _encoded_size(small) + 2)
             return small
+    report["skipped_python_files"] = skipped
     _binary_trim_list(report, "skipped_python_files", limit)
-    _binary_trim_list(report, "hotspots", limit)
     return report
 
 
