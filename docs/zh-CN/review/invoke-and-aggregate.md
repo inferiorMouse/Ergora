@@ -62,11 +62,11 @@ ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
 
 安装 `engineering-review`，对同一候选执行架构、代码质量、行为正确性与测试质量审查。审查预训练或后训练时，可为[自定义定义](training.md)添加领域 Skill。每个叶节点的专长、祖先材料和权限由冻结组合决定。
 
-以下以本地材料包与 `root/correctness` 为例。用选定根的权限和上限编写 `review-grant.json`，参阅[完整清单格式](../definitions/workflows/compose.md#保存和分享完整组合)。使用清单回执中的 `MANIFEST_DIGEST` 与原材料回执中的 `PACKET_SHA256`。
+以下以本地材料包与 `root/correctness` 为例。将 `<version>` 替换为安装回执中的 `root.version`。用选定根的权限和上限编写 `review-grant.json`，参阅[完整清单格式](../definitions/workflows/compose.md#保存和分享完整组合)。使用清单回执中的 `MANIFEST_DIGEST` 与原材料回执中的 `PACKET_SHA256`。
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review 1.0.17 \
+ergora workflow prepare-manifest ergora-orthogonal-review '<version>' \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
 ergora run review prepare-input ./reviews/candidate-01 \

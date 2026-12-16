@@ -1,4 +1,4 @@
-"""Static import contracts for the installed, first-party control plane."""
+"""Source hygiene and architecture boundaries for the test suite and control plane."""
 
 import ast
 import io
@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import tokenize
+from collections import Counter
 from datetime import date
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
@@ -15,29 +16,222 @@ import pytest
 
 import ergora
 
+_BROAD_ERRORS = {"ValueError", "TypeError", "RuntimeError", "OSError", "Exception", "BaseException"}
+_CATCH_ALL = {"", ".*", ".+", "^.*$", "^.+$"}
+
+
+def _patch_target(call, patchers):
+    """Normalize literal string and object forms to receiver.attribute."""
+    match call.func:
+        case ast.Name(id="patch") | ast.Attribute(attr="patch"):
+            dotted = True
+        case ast.Attribute(value=ast.Name(id=name), attr="setattr") if name in patchers:
+            dotted = False
+        case ast.Attribute(value=ast.Name(id="patch") | ast.Attribute(attr="patch"), attr="object"):
+            dotted = False
+        case _:
+            return None
+
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    owner = call.args[0] if call.args else keywords.get("target")
+    if isinstance(owner, ast.Constant) and isinstance(owner.value, str):
+        return owner.value
+    if dotted or owner is None:
+        return None
+    attr = call.args[1] if len(call.args) > 1 else keywords.get("attribute", keywords.get("name"))
+    if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+        return f"{ast.unparse(owner)}.{attr.value}"
+    return None
+
+
+class _TestHygiene(ast.NodeVisitor):
+    def __init__(self, file):
+        self.file = file
+        self.long_tests = []
+        self.patches = Counter()
+        self.bare = set()
+        self.violations = []
+        self.scope = []
+        self.locals = {Path(file).stem, "sys.modules[__name__]", "__main__"}
+        self.patchers = {"monkeypatch"}
+        self.captures = {}
+
+    def visit_Module(self, node):
+        # Pytest calls tests after the entire module, including later helpers, loads.
+        self.locals.update(stmt.name for stmt in node.body
+                           if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef))
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
+        self.locals.add(node.name)
+        if node.name == "_init_git_repo" and not self.file.startswith("fixtures/"):
+            self.violations.append(f"{self.file}:{node.lineno} use the shared Git fixture")
+        if node.name.startswith("test_"):
+            length = (node.end_lineno or node.lineno) - node.lineno + 1
+            symbol = ".".join([*self.scope, node.name])
+            if length > 250:
+                self.violations.append(f"{self.file}:{symbol} spans {length} lines")
+            elif length > 150:
+                self.long_tests.append(f"{self.file}:{symbol}")
+        self._visit_scope(node)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        self.locals.add(node.name)
+        self._visit_scope(node)
+
+    def _visit_scope(self, node):
+        self.scope.append(node.name)
+        outer = self.locals, self.patchers, self.captures
+        self.locals, self.patchers, self.captures = self.locals.copy(), self.patchers.copy(), {}
+        self.generic_visit(node)
+        self.locals, self.patchers, self.captures = outer
+        self.scope.pop()
+
+    def visit_withitem(self, node):
+        self.generic_visit(node)
+        call, target = node.context_expr, node.optional_vars
+        if isinstance(call, ast.Call) and isinstance(target, ast.Name):
+            if isinstance(call.func, ast.Attribute) and call.func.attr == "context":
+                receiver = ast.unparse(call.func.value)
+                if receiver in self.patchers or receiver == "pytest.MonkeyPatch":
+                    self.patchers.add(target.id)
+            if call in self.bare:
+                self.captures[target.id] = call
+
+    def visit_Name(self, node):
+        # A later capture or assignment cannot satisfy an earlier, unused capture.
+        if node.id in self.captures:
+            capture = self.captures.pop(node.id)
+            if isinstance(node.ctx, ast.Load):
+                self.bare.discard(capture)
+        self._check_measurement(node, node.id)
+
+    def visit_Attribute(self, node):
+        self._check_measurement(node, node.attr)
+        self.generic_visit(node)
+
+    def visit_alias(self, node):
+        self._check_measurement(node, node.name)
+
+    def _check_measurement(self, node, name):
+        if name == "_serialized_response_bytes":
+            self.violations.append(f"{self.file}:{node.lineno} measure the serialized bytes independently")
+
+    def visit_Call(self, node):
+        match node.func:
+            case ast.Attribute(value=ast.Name(id="pytest"), attr="raises"):
+                self._check_raises(node)
+            case ast.Name(id="getattr") if len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                self._check_measurement(node, node.args[1].value)
+            case _:
+                if target := _patch_target(node, self.patchers):
+                    owner, _, name = target.rpartition(".")
+                    if (owner and owner not in self.locals and owner.partition(".")[0] not in self.locals
+                            and not owner.startswith("tests.")
+                            and name.startswith("_") and not (name.startswith("__") and name.endswith("__"))):
+                        self.patches[f"{self.file}::{target}"] += 1
+        self.generic_visit(node)
+
+    def _check_raises(self, call):
+        keywords = {kw.arg: kw.value for kw in call.keywords}
+        pattern = keywords.get("match")
+        if isinstance(pattern, ast.Constant) and pattern.value in _CATCH_ALL:
+            self.violations.append(f"{self.file}:{call.lineno} catch-all pytest.raises match")
+        if pattern is not None and not (isinstance(pattern, ast.Constant) and pattern.value is None):
+            return
+        expected = call.args[0] if call.args else keywords.get("expected_exception")
+        if expected is not None:
+            errors = expected.elts if isinstance(expected, ast.Tuple) else [expected]
+            if any(ast.unparse(item).removeprefix("builtins.") in _BROAD_ERRORS for item in errors):
+                self.bare.add(call)
+
+
+def _measure_hygiene(root):
+    long_tests, patches, bare, violations = [], Counter(), {}, []
+    for path in sorted(root.rglob("*.py")):
+        file = path.relative_to(root).as_posix()
+        scan = _TestHygiene(file)
+        scan.visit(ast.parse(path.read_bytes(), filename=file))
+        long_tests.extend(scan.long_tests)
+        patches.update(scan.patches)
+        if scan.bare:
+            bare[file] = len(scan.bare)
+        violations.extend(scan.violations)
+    assert not violations, "\n".join(violations)
+    return sorted(long_tests), dict(patches), bare
+
 
 def test_suite_hygiene():
     root = Path(__file__).parent
-    violations = []
-    for path in sorted(root.rglob("*.py")):
-        relative = path.relative_to(root)
-        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(relative))):
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                length = (node.end_lineno or node.lineno) - node.lineno + 1
-                if node.name.startswith("test_") and length > 250:
-                    violations.append(f"{relative}:{node.lineno} {node.name} spans {length} lines")
-                if node.name == "_init_git_repo" and relative.parts[0] != "fixtures":
-                    violations.append(f"{relative}:{node.lineno} use the shared Git fixture")
-            match node:
-                case ast.Attribute(attr=name) | ast.Name(id=name) | ast.alias(name=name):
-                    pass
-                case ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=name), *_]):
-                    pass
-                case _:
-                    continue
-            if name == "_serialized_response_bytes":
-                violations.append(f"{relative}:{node.lineno} measure the serialized bytes independently")
-    assert not violations, "\n".join(violations)
+    baseline = json.loads((root / "architecture/test_hygiene_baseline.json").read_bytes())
+    long_tests, patches, bare = _measure_hygiene(root)
+    # Exact equality also rejects stale allowances. Reviewed seams stay counted.
+    assert long_tests == baseline["long_tests_150_to_250"]
+    assert patches == baseline["literal_private_patches"]
+    assert bare == baseline["uncaptured_bare_raises"]
+    assert set(baseline["reviewed_fault_seams"]) <= patches.keys()
+
+
+def test_literal_patch_hygiene_distinguishes_local_helpers_and_context_aliases():
+    scan = _TestHygiene("test_case.py")
+    scan.visit(ast.parse("""
+def test_case(monkeypatch):
+    patch("service._save")
+    mock.patch.object(service, "_save")
+    monkeypatch.setattr("service._save", injected)
+    with monkeypatch.context() as cut:
+        cut.setattr(service, "_save", injected)
+        cut.setattr(service, "__enter__", injected)
+        cut.setattr(Fake, "_helper", injected)
+        with cut.context() as nested:
+            nested.setattr(service, "_save", injected)
+    patch("test_case._helper")
+    monkeypatch.setattr(sys.modules[__name__], "_helper", injected)
+    unrelated.setattr(service, "_save", injected)
+
+class Fake:
+    pass
+"""))
+    assert dict(scan.patches) == {"test_case.py::service._save": 5}
+
+
+def test_raises_hygiene_requires_a_used_capture_or_specific_match():
+    scan = _TestHygiene("test_case.py")
+    scan.visit(ast.parse("""
+def test_case():
+    with pytest.raises((KeyError, ValueError), match=None):
+        run()
+    with pytest.raises(TypeError) as exc:
+        run()
+    with pytest.raises(RuntimeError) as exc:
+        run()
+    with pytest.raises((ValueError, OSError)) as other:
+        run()
+    for error in (exc, other):
+        check(error)
+    with pytest.raises(OSError, match="busy"):
+        run()
+    with pytest.raises(Exception) as unused:
+        run()
+
+def test_other(unused):
+    check(unused)
+    with pytest.raises(expected_exception=BaseException):
+        run()
+"""))
+    assert {ast.unparse(call) for call in scan.bare} == {
+        "pytest.raises((KeyError, ValueError), match=None)", "pytest.raises(TypeError)",
+        "pytest.raises(Exception)", "pytest.raises(expected_exception=BaseException)",
+    }
+
+
+@pytest.mark.parametrize("pattern", ["", ".*", ".+", "^.*$", "^.+$"])
+def test_raises_hygiene_rejects_catch_all_even_for_captured_narrow_errors(pattern):
+    scan = _TestHygiene("test_case.py")
+    scan.visit(ast.parse(f"with pytest.raises(KeyError, match={pattern!r}) as exc: check(exc)"))
+    assert scan.violations
 
 
 @pytest.fixture(scope="module")

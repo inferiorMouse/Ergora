@@ -10,6 +10,7 @@
 |---|---|
 |安装 Ergora 并用现成优化模板完成首个引导任务|[新手入门](zh-CN/getting-started.md)|
 |用简短配置档、可插拔节点检查点与模板监管者自动运行工作流|[配置化 Autopilot 与模板监管者](zh-CN/operations/autopilot.md)|
+|选择预设、拆分大型变更并处理多轮审查异议|[最佳实践](zh-CN/operations/best-practices.md)|
 |安装控制平面并准备离线 wheel|[Linux/WSL2](zh-CN/install/linux.md) · [Windows/PowerShell](zh-CN/install/windows.md)|
 |配置后端登录、工具和有效 binding|[Agent 配置](zh-CN/agents/configuration.md)|
 |登记仓库、tracker、角色和可信检查|[项目登记](zh-CN/projects/registration.md)|

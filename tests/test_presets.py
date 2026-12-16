@@ -25,13 +25,13 @@ from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': '47481468e4a881b2f1f6897aa6aef0696a21e33a6d90ec3b402e37b69796ef97',
+    'engineering-review': 'e02a3fc0b2e96bb5de7f0dba87ce30d584894bcc1199c4a45cb460759f1f72b2',
     'evidence-report': '725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c',
     'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
     'training-optimization-loop': 'c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca',
     'training-optimization-fork': '81a1a15c570cc8ccfd73c58aa05ad0b997fd98d6da3c0d786d29f316492b64bd',
-    'dev-loop': 'ba5c4b4e98ba2071ec26e394a9a06ef988156284b407e1c5c43a14b19e50b48a',
-    'troubleshoot-loop': 'a11630a0004506e28e7bd5f309c19320d0595cb62b81aeb20ddaed540abccc04',
+    'dev-loop': '2c2abb2dc4852131718e446e6d21b51f7ddeb878550f8d041287c67a67afb5c6',
+    'troubleshoot-loop': 'e82cfcc1e3637672c42be33afe3569d33a36f5ce029e3b74452e9420ec588fb2',
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = '63938eddbec77f6fc9d9b1d758f129839a4f4bc7e575f1948bff6f0c2c012891'
@@ -604,7 +604,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.19'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.20'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -639,7 +639,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.10',
+            '1.0.11',
             ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
              'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
@@ -651,13 +651,13 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.10',
+            '1.0.11',
             ('Spec compliance and target-caller reachability', 'Fail-closed security and zero-bypass gates',
              'Domain numerical, GPU, and distributed invariants', 'terminal states cannot silently regress'),
         ),
         'root/test-quality': (
             'ergora-test-quality-reviewer',
-            '1.0.8',
+            '1.0.9',
             ('Real-entrypoint seams and contract-parity replay', 'CRLF/LF', 'tampered display projections',
              'contract.review_scope'),
         ),
@@ -688,8 +688,8 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
         )
         prompt = workflows.inspect_input(Path(prepared['path']), material=True)['prompt']
         assert 'Task MCP' in prompt and 'frozen repository views' in prompt
-        assert 'Deduplicate lint/type findings only against a successful in-scope tool receipt' in prompt
-        assert 'Reserve `decision="request-changes"` strictly for verified blocking defects' in prompt
+        assert 'Deduplicate lint/type findings only with a passing in-scope receipt' in prompt
+        assert 'Use `request-changes` only for verified P0/P1' in prompt
         assert 'pure JSON object' in prompt and 'no Markdown code fences' in prompt
         assert 'as Markdown sections' not in prompt
         assert 'canonical repository-relative path without a `repo/` prefix' in prompt
@@ -724,7 +724,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.9')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.10')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -756,8 +756,8 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
-        (develop, 'ergora-dev-implementer', '1.0.6', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', '1.0.7', expected_gemini, expected_gemini),
+        (develop, 'ergora-dev-implementer', '1.0.7', expected_astra_exec, expected_astra_exec_min),
+        (review, 'ergora-dev-reviewer', '1.0.8', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == expected_req
@@ -857,6 +857,14 @@ def test_loop_reviewers_reserve_request_changes_for_blocking_defects(tmp_path):
         leaf = next(inst for inst in graph['instances'] if inst['path'] == leaf_path)
         for clause in clauses:
             assert clause in leaf['prompt'], (preset, clause)
+
+
+@pytest.mark.parametrize('axis', ['architecture', 'correctness-quality', 'code-quality', 'test-quality'])
+def test_generic_reviewer_skills_avoid_specific_topology(axis):
+    name = f'ergora-{axis}-reviewer'
+    text = (_PRESETS_ROOT / 'agents' / name / 'skills' / name / 'SKILL.md').read_text(encoding='utf-8')
+    for literal in ('len(leaves)', 'root/develop', 'root/review', 'ergora-dev-loop', 'ergora-orthogonal-review', 'preset IDs'):
+        assert literal.casefold() not in text.casefold(), (name, literal)
 
 
 def test_preset_skill_audit_contracts_and_rubric_clauses():
@@ -1142,7 +1150,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.7')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.8')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 

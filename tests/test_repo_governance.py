@@ -649,6 +649,7 @@ def test_pyproject_declares_ruff_pyright_and_pytest_configuration():
 
     pytest_cfg = pyproject["tool"]["pytest"]["ini_options"]
     assert pytest_cfg["testpaths"] == ["tests"]
+    assert pytest_cfg["xfail_strict"] is True
     assert "--strict-markers" in pytest_cfg["addopts"]
 
     ruff = pyproject["tool"]["ruff"]
@@ -656,6 +657,8 @@ def test_pyproject_declares_ruff_pyright_and_pytest_configuration():
     assert ruff["force-exclude"] is True
     selected = set(ruff["lint"]["select"])
     assert {"E", "F", "B", "I", "UP", "SIM", "RUF", "S101", "S602", "PLR1714", "PLR5501"}.issubset(selected)
+    assert "PT011" in selected
+    assert ruff["lint"]["flake8-pytest-style"]["raises-require-match-for"] == ["Exception", "BaseException"]
     s101_prefixes = ("S", "S1", "S10", "S101", "ALL")
     ignore_tables = (
         ruff.get("per-file-ignores", {}),
@@ -1011,6 +1014,30 @@ def test_cli_parser_and_command_handlers_stay_in_sync():
         f"handler_only={sorted(handler_commands - parser_commands)}"
     )
     assert all(callable(handler) for handler in cli._COMMAND_HANDLERS.values())
+
+
+def test_review_and_autopilot_commands_are_visible_in_both_languages():
+    from ergora.interfaces import cli
+
+    def children(parser):
+        group, = (action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
+        return group.choices
+
+    commands = children(cli.parser())
+    for parent, name in (("run", "review"), ("workflow", "autopilot")):
+        group = children(commands[parent])[name]
+        required = set(children(group))
+        # These are operator tasks. The parser spells them import-preflight and report.
+        required.update({"preflight", "aggregate"} if name == "review" else {"--adjudicate", "--adjudicate-file"})
+        for root in (ROOT / "docs", ROOT / "docs/zh-CN"):
+            guides = ("reference/cli.md", "review/materials.md", "operations/autopilot.md")
+            text = "\n".join((root / path).read_text(encoding="utf-8") for path in guides)
+            prefix = f"ergora {parent} {name}"
+            rows = [line for line in text.splitlines() if line.startswith(f"| `{prefix}")]
+            visible = set(re.findall(r"`([\w-]+)`", "\n".join(rows)))
+            visible.update(re.findall(rf"\b{prefix} ([\w-]+)", text))
+            visible.update(re.findall(r"--adjudicate(?:-file)?\b", text))
+            assert not required - visible, (root, prefix, sorted(required - visible))
 
 
 def test_governance_target_discovery_is_default_on_for_new_modules(tmp_path: Path):

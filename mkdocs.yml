@@ -145,6 +145,7 @@ plugins:
             Console, TUI & Operations: 控制台、TUI 与运维
             Interactive TUI & Themes: 交互式 TUI、快捷键与主题
             Autopilot: 配置化 Autopilot
+            Best practices: 最佳实践
             Local Web Console: 本地 Web 控制台
             Services & Diagnostics: 服务管理与诊断
             Backup & Recovery: 备份与恢复
@@ -234,6 +235,7 @@ nav:
       - Console, TUI & Operations:
           - Interactive TUI & Themes: operations/tui-and-themes.md
           - Autopilot: operations/autopilot.md
+          - Best practices: operations/best-practices.md
           - Local Web Console: operations/console.md
           - Services & Diagnostics: operations/services.md
           - Backup & Recovery: operations/backup-recovery.md

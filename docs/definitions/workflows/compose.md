@@ -284,21 +284,23 @@ Read `route_decisions` and the joined `findings` in the original `run.json`. A `
 
 Run `ergora workflow presets` to retrieve the exact roots and versions in your installation. `install-preset` imports full packages in dependency order. Repeating an identical import preserves its identity. Save the installation receipt's `root.id`, `root.version`, and `root.digest`.
 
-| Preset | Current workflow root | Purpose |
+| Preset | Workflow root ID | Purpose |
 |---|---|---|
-| `evidence-report` | `ergora-evidence-report@1.0.8` | Read-only report author |
-| `engineering-review` | `ergora-orthogonal-review@1.0.17` | Four independent review axes |
-| `template-forge` | `ergora-template-forge@2.0.5` | Template authoring and audit |
-| `training-optimization-loop` | `ergora-training-optimization-loop@1.0.12` | Plan, experiment and review |
-| `training-optimization-fork` | `ergora-training-optimization-fork@1.0.9` | Blind proposal and calibration |
-| `dev-loop` | `ergora-dev-loop@1.0.8` | Development |
-| `troubleshoot-loop` | `ergora-troubleshoot-loop@1.0.4` | Diagnosis before development |
+| `evidence-report` | `ergora-evidence-report` | Read-only report author |
+| `engineering-review` | `ergora-orthogonal-review` | Four independent review axes |
+| `template-forge` | `ergora-template-forge` | Template authoring and audit |
+| `training-optimization-loop` | `ergora-training-optimization-loop` | Plan, experiment and review |
+| `training-optimization-fork` | `ergora-training-optimization-fork` | Blind proposal and calibration |
+| `dev-loop` | `ergora-dev-loop` | Development |
+| `troubleshoot-loop` | `ergora-troubleshoot-loop` | Diagnosis before development |
+
+Replace each `<version>` separately. Use `ergora workflow presets` or the installation receipt’s `root.version` for the workflow. For the Agent, read `version` from the matching ID in the receipt’s `agents` list.
 
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.17 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.8 --material
+ergora workflow show ergora-orthogonal-review '<version>' --material
+ergora workflow agents show ergora-architecture-reviewer '<version>' --material
 ```
 
 Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow lock --preset` and `workflow sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.

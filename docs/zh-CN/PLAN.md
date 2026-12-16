@@ -6,6 +6,12 @@
 
 ## 当前交付
 
+[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)已落地，包含预设校准、只降不升的源码检查基线和双语最佳实践。本地源码检查已通过。
+
+第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
+
+第二阶段 B 待办：依据 W0 测量分 W1–W4 批次整改，重新平衡 CI `linux-groups.json`，清理 `serve_forever(poll_interval=0.01)` 相关的退出等待。
+
 [逐条裁决与大型审查](delivery/graph-execution.md#逐条裁决与大型审查)将最终批准中的人工裁决带入下轮审查，压缩历史简报，并在工作区准入时提示过大的已提交变更。本地源码检查与集成审查已通过。
 
 [后续审查与工作区经验](delivery/graph-execution.md#后续审查与工作区经验)支持在指定 `--prior-review` 时自动轮换符合条件的默认模型，并从已完成的运行中提炼经独立审查批准的修复经验。源码检查中的计时失败也在基线上复现。
@@ -110,11 +116,7 @@ Autopilot 将完整轮次和局部修订前的轮次快照存入按摘要寻址�
 
 审查恢复在重试前核对原始执行记录。材料包准入向审查节点提供冻结的上下文，并标记声明其他提交的检查日志。选定的 832 项源码测试全部通过。[源码交付记录](delivery/bundled-presets.md#审查恢复与源码证据)
 
-集成候选 `2659786c` 的双语站点与 Linux wheel 已通过本地验证。严格构建生成 80 对页面。六个安装态测试组共通过 3,340 项、跳过 22 项，完整收集的 3,362 项各运行组之间无遗漏或重叠。Ruff、Pyright 和独立安装冒烟检查通过。[交付记录](delivery/site-and-wheel.md) 两种语言的页内链接均已核对，能到达对应章节。
-
-[可移植性修复记录](delivery/site-and-wheel.md#图输入验证与-supervisor-关闭)记录了六个图用例的文件打开次数减少 56%，并验证了 Supervisor 清理套接字与 PID 文件期间的关闭确认。选定的八个 Linux 源码测试文件共通过 707 项，跳过一项原生平台测试。修复后源码在托管 Linux 和原生 Windows 上的结果仍待验证。
-
-[专家基准测试](operations/autopilot.md)根据原始作业回执重算配对测量值。图内各叶节点按各自读取权限共享冻结附件。已完成的运行可用于[只读观察与独立工作流回放](improvement/retrospectives.md)。[源码地图](architecture/module-map.md)列出公开作业接口及无环子包图中的职责归属。
+[站点、wheel 与可移植性验证](delivery/site-and-wheel.md)保留原验证范围。参见[作业基准测试](operations/autopilot.md)与[只读回放](improvement/retrospectives.md)。
 
 [预设目录](delivery/bundled-presets.md)现有七项预设。模板编写节点和必需的审查节点继承同一份可编辑的根级技能。独立审查与候选检查参见[开发执行变更记录](delivery/development-runtime-removal.md)。[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)保留先前验证的原范围。
 

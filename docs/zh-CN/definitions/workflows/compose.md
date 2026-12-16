@@ -284,21 +284,23 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 
 安装或锁定前请运行 `ergora workflow presets`，确认当前包提供的工作流根与准确版本。`install-preset` 按依赖顺序导入完整包。相同内容可重复导入，同一版本的不同内容会被拒绝。保存安装回执中的 `root.id`、`root.version` 与 `root.digest`。
 
-|预设|当前工作流根|用途|
+|预设|工作流根 ID|用途|
 |---|---|---|
-| `evidence-report` | `ergora-evidence-report@1.0.8` | 只读报告作者 |
-| `engineering-review` | `ergora-orthogonal-review@1.0.17` | 四维独立审查 |
-| `template-forge` | `ergora-template-forge@2.0.5` | 模板编写与审计 |
-| `training-optimization-loop` | `ergora-training-optimization-loop@1.0.12` | 规划、实验与审查 |
-| `training-optimization-fork` | `ergora-training-optimization-fork@1.0.9` | 盲提案与校准 |
-| `dev-loop` | `ergora-dev-loop@1.0.8` | 开发闭环 |
-| `troubleshoot-loop` | `ergora-troubleshoot-loop@1.0.4` | 先诊断再开发 |
+| `evidence-report` | `ergora-evidence-report` | 只读报告作者 |
+| `engineering-review` | `ergora-orthogonal-review` | 四维独立审查 |
+| `template-forge` | `ergora-template-forge` | 模板编写与审计 |
+| `training-optimization-loop` | `ergora-training-optimization-loop` | 规划、实验与审查 |
+| `training-optimization-fork` | `ergora-training-optimization-fork` | 盲提案与校准 |
+| `dev-loop` | `ergora-dev-loop` | 开发闭环 |
+| `troubleshoot-loop` | `ergora-troubleshoot-loop` | 先诊断再开发 |
+
+分别替换两个 `<version>`。工作流版本取自 `ergora workflow presets` 或安装回执的 `root.version`，Agent 版本取自同一回执 `agents` 中对应 ID 的 `version`。
 
 ```bash
 ergora workflow presets
 ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review 1.0.17 --material
-ergora workflow agents show ergora-architecture-reviewer 1.0.8 --material
+ergora workflow show ergora-orthogonal-review '<version>' --material
+ergora workflow agents show ergora-architecture-reviewer '<version>' --material
 ```
 
 导入后可按[完整清单流程](#保存和分享完整组合)预览并冻结选定工作流，或用 `workflow lock --preset` 锁定依赖，再用 `workflow sync` 在其他环境导入完整闭包。两个报告作者从共享库取得同一 Skill，冻结包各自保留完整资源及摘要。预训练和后训练领域 Skill 可按需加入[自定义审查定义](../../review/training.md)。

@@ -10,6 +10,7 @@ Choose the task you are performing. English and Simplified Chinese documentation
 |---|---|
 |Install Ergora and complete one guided optimization task|[Getting started](getting-started.md)|
 |Run config-driven Autopilot profiles, checkpoints, and Template Supervisor|[Autopilot and Supervisor](operations/autopilot.md)|
+|Choose a preset, split a large change and resolve review disputes|[Best practices](operations/best-practices.md)|
 |Install the control plane and prepare offline wheels|[Linux/WSL2](install/linux.md) · [Windows/PowerShell](install/windows.md)|
 |Set up backend login, tools and effective bindings|[Agent configuration](agents/configuration.md)|
 |Register repository, tracker, roles and trusted checks|[Project registration](projects/registration.md)|

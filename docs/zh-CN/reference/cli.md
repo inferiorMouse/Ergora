@@ -82,8 +82,9 @@ ergora --help
 
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
-| `ergora workflow autopilot` | 通过可复用配置档、可插拔 `auto`/`human` 节点检查点与模板监管者自动运行工作流 | `profile`、`start`、`advance`、`status`、`events`、`runs`、`decide`、`stop`、`checkpoint`、`chat`、`handoff` |
+| `ergora workflow autopilot` | 通过可复用配置档、可插拔 `auto`/`human` 节点检查点与模板监管者自动运行工作流 | `profile`、`start`、`advance`、`status`、`events`、`runs`、`decide`、`stop`、`distill`、`init`、`checkpoint`、`note`、`chat`、`handoff` |
 | `ergora workflow autopilot init` | 将起始 YAML 写到标准输出，或创建配置文件 | `--workflow PRESET`、`--out FILE` |
+| `ergora workflow autopilot decide` | 最终批准时记录有证据的裁决 | `--adjudicate` JSON、`--adjudicate-file` FILE |
 | `ergora workflow agents list` | 列出已保存的 Agent 定义 | `--role`、`--specialty` |
 | `ergora workflow presets` | 列出内置工作流组合预设 | — |
 | `ergora workflow lock` | 为随包预设或已安装工作流写入精确的包摘要与授权 | `--preset PRESET` 或 `ID VERSION --grant FILE`，`-o LOCKFILE` |
@@ -123,7 +124,7 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 
 | 命令分组 | 主要子命令 | 用途 |
 |---|---|---|
-| `ergora run review` | `prepare`、`collect`、`read-source`、`prepare-input`、`verify-input`、`prepare-finding`、`verify`、`read`、`report` | 构建离线 Git/PR 审查材料包、核验问题并导出证据报告 |
+| `ergora run review` | `prepare`、`plan`、`compaction-index`、`collect`、`import-preflight`、`read-source`、`hotspots`、`prepare-input`、`verify-input`、`prepare-graph-task`、`prepare-finding`、`verify`、`read`、`report` | 构建并核验材料包。预检（`preflight`）用 `import-preflight` 导入已有报告，汇总（`aggregate`）用 `report` 读取原始评审结果。 |
 | `ergora run handoff` | `verify`、`read` | 按 SHA-256 校验并读取结构化交接包 |
 | `ergora run retrospective` | `prepare`、`prepare-memory`、`prepare-workflow`、`prepare-document`、`check*`、`export*`、`apply-document` | 将经核验的结论转化为来源绑定的 Skill、记忆、工作流或文档候选 |
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |

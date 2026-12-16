@@ -46,6 +46,8 @@ stdout is a receipt, and the material directory contains only `packet.json`. `pa
 
 For a development workspace with `inputs.extra.review_base`, Autopilot checks the committed range through the starting HEAD before dispatch. Human status shows warning or binding limit breaches and suggests a writer Skill when available. Use `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json` to inspect Python callers, clones and wrappers before splitting the diff.
 
+For compaction in `dev-loop` or `troubleshoot-loop`, add both `--leaf-skill root/develop=ergora-mr-compaction` and `--leaf-skill root/review=ergora-mr-compaction` to `ergora workflow autopilot start`. The index is advisory. Verify callers before deletion and have the independent reviewer check that surviving tests catch the original faults. [Best practices](../operations/best-practices.md)
+
 When a complete packet exceeds its limits, choose a local commit range and a new directory. The `plan` command accepts `--output-dir` as an alias for `--directory`.
 
 ```bash

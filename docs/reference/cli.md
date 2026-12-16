@@ -82,8 +82,9 @@ Read [Register a project](../projects/registration.md) and [Project issues](../p
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `ergora workflow autopilot` | Run config-driven profiles, pluggable `auto`/`human` checkpoints, and Supervisor chat | `profile`, `start`, `advance`, `status`, `events`, `runs`, `decide`, `stop`, `checkpoint`, `chat`, `handoff` |
+| `ergora workflow autopilot` | Run config-driven profiles, pluggable `auto`/`human` checkpoints, and Supervisor chat | `profile`, `start`, `advance`, `status`, `events`, `runs`, `decide`, `stop`, `distill`, `init`, `checkpoint`, `note`, `chat`, `handoff` |
 | `ergora workflow autopilot init` | Write starter YAML to stdout or create a new config file | `--workflow PRESET`, `--out FILE` |
+| `ergora workflow autopilot decide` | Record evidence-backed decisions at final approval | `--adjudicate` JSON, `--adjudicate-file` FILE |
 | `ergora workflow agents list` | List stored Agent definitions | `--role`, `--specialty` |
 | `ergora workflow presets` | List the bundled composition presets | — |
 | `ergora workflow lock` | Write the exact package digests and grant for a bundled preset or installed workflow | `--preset PRESET` or `ID VERSION --grant FILE`, `-o LOCKFILE` |
@@ -123,7 +124,7 @@ Use `ergora workflow run` or `ergora workflow autopilot start` to dispatch a gra
 
 | Command Group | Primary Commands | Purpose |
 |---|---|---|
-| `ergora run review` | `prepare`, `collect`, `read-source`, `prepare-input`, `verify-input`, `prepare-finding`, `verify`, `read`, `report` | Build offline Git/PR review packets, check findings, and export evidence reports |
+| `ergora run review` | `prepare`, `plan`, `compaction-index`, `collect`, `import-preflight`, `read-source`, `hotspots`, `prepare-input`, `verify-input`, `prepare-graph-task`, `prepare-finding`, `verify`, `read`, `report` | Build and verify packets. For `preflight`, import existing reports with `import-preflight`. To `aggregate` original reviewer results, use `report`. |
 | `ergora run handoff` | `verify`, `read` | Check and inspect structured handoff packets by SHA-256 |
 | `ergora run retrospective` | `prepare`, `prepare-memory`, `prepare-workflow`, `prepare-document`, `check*`, `export*`, `apply-document` | Convert checked findings into source-bound Skill, memory, workflow, or doc candidates |
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | Request one bounded hypothesis from a completed run. |

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "stop_on": {
     "producer": "root/diagnose",
     "dispositions": [
@@ -83,8 +83,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.6",
-        "digest": "943a10df5b6a9c7bba1cf1cc6f33e9232c5ef4a6e869621a1ba7300522e1d7d1"
+        "version": "1.0.7",
+        "digest": "06b03e1b734abe5b96c7132c5c8f04e338a8378154ea8b4964d45e577e27b7e3"
       },
       "role": "implementer",
       "depends_on": [
@@ -120,8 +120,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-reviewer",
-        "version": "1.0.7",
-        "digest": "4ec6441d128c45911d8ed352826166dcc9ffdf5102836e8476620d5388cafb63"
+        "version": "1.0.8",
+        "digest": "5b56468e5d2c0523c0410c5252ba1faeccf82855b955d9c0e983844f34fe1363"
       },
       "role": "reviewer",
       "review_requirement": "required",

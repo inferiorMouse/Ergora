@@ -1,0 +1,43 @@
+# Best practices for development and review
+
+English · [简体中文](../zh-CN/operations/best-practices.md) · [Documentation](../README.md)
+
+## Choose a workflow
+
+| What you need | Preset | What to prepare |
+|---|---|---|
+| Independent review of a frozen change | `engineering-review` | Exact base, head, requirements and check output |
+| Implement a known change and review it | `dev-loop` | A writable workspace and observable acceptance criteria |
+| Diagnose a failure before editing | `troubleshoot-loop` | The smallest reproduction and original failure logs |
+| Compare training improvements | `training-optimization-loop` | A fixed workload, quality floor, measurement method and resource budget |
+
+Check the installed versions with `ergora workflow presets`. Keep the [installation receipt](../definitions/workflows/compose.md) with the run configuration.
+
+## Split a large merge request
+
+When a diff exceeds the [packet limits](../review/materials.md), run `plan` with local commit IDs and a fresh output directory. Before separating related changes, use `compaction-index` on the same range to find Python callers, clones and wrappers.
+
+```sh
+ergora run review plan PROJECT_DIR --repository-id PROJECT --base BASE_OID --head HEAD_OID --directory review-plan --emit-slices
+ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json
+```
+
+Inspect each proposed slice. Keep a behavior, its failure cases and its tests together. Confirm callers and surviving coverage before deleting a suspected duplicate. For a development or troubleshooting run, attach the compaction Skill to both the writer and the independent reviewer.
+
+```sh
+ergora workflow autopilot start ./dev.json \
+  --leaf-skill root/develop=ergora-mr-compaction \
+  --leaf-skill root/review=ergora-mr-compaction
+```
+
+Set `inputs.extra.slice_budget` for advisories and warnings. To block acceptance, set `inputs.extra.hard_constraints.slice` for the round, cumulative change or whole MR (`mr` requires `inputs.extra.review_base`). Inspect `change_metrics` in the workspace receipt. Split again if possible. For indivisible work, record the reason at final approval with `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"`. [Budget example](autopilot.md#change-budgets-and-interrupted-attempts)
+
+## Resolve findings across rounds
+
+1. For a repaired candidate, start `engineering-review` with a new packet and `--prior-review PREVIOUS_RUN_ID`. Keep the project, requirements, baseline and scope fixed. Eligible default bindings rotate model families automatically. Check `rotation_achieved` after fallback or opt out with `--no-swap-review-models`.
+2. During `re_review`, revisit only unresolved blockers, remediation regressions or decisive new evidence. From round two onward, raise no new structural P1s on lines unchanged since round one.
+3. For a disputed P1, inspect `ergora workflow autopilot status RUN_ID --format human`. At final approval, pass `--adjudicate` with a JSON object or `--adjudicate-file` with a JSON array. Record `finding_id`, `disposition` (`dismissed` for a false positive or `accepted-risk`), `reason` and `evidence_ref`. This approves the run and preserves the original verdicts. It cannot turn a dissenting `all_reviews_approved` into true. Unlisted blockers remain open. [Worked example](../review/invoke-and-aggregate.md#recheck-earlier-objections)
+
+## Protect regression coverage
+
+Use the [testing guide](../architecture/testing.md) to select an independent oracle and check what must survive a deletion.

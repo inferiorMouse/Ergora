@@ -26,3 +26,5 @@ Choose a window when the protected state has no conflicting owner or writer and 
 ## Keep the next action easy to resume
 
 Keep one current status per outcome in [PLAN.md](../../../docs/PLAN.md), with links to original delivery evidence. When timestamps are available, distinguish requirement to first usable evidence, evidence to qualified release, and release to actual use. Attribute waiting to a named dependency and preserve the source of each status. After compaction or handoff, use the checkpoint and original receipts to resume the next authorized action.
+
+See [best practices](../../../docs/operations/best-practices.md) for workflow selection and review rounds, and the [testing guide](../../../docs/architecture/testing.md) for coverage and source gates.

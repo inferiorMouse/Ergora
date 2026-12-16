@@ -6,6 +6,12 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) landed with calibrated presets, declining source hygiene baselines and bilingual best practices. Local source checks passed.
+
+Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`.
+
+Phase 2B pending. Use W0 measurements for remediation waves W1–W4, rebalance CI `linux-groups.json` and clean up teardown with `serve_forever(poll_interval=0.01)`.
+
 [Audited finding decisions and large reviews](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) carry final operator decisions into the next review, compact historical briefs and flag large committed changes at workspace admission. Local source checks and integration review passed.
 
 [Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) now rotate eligible defaults with `--prior-review` and distill independently approved repairs from completed runs. The source checks include timing failures reproduced on the baseline.
@@ -112,11 +118,7 @@ Diagnostic benchmark prompts identify the raw stdout digest and frozen candidate
 
 Review recovery now checks the original native attempt before retrying. Packet admission supplies frozen context to reviewers and identifies check logs that declare another commit. All 832 selected source tests passed. [Source delivery](delivery/bundled-presets.md#review-recovery-and-source-evidence)
 
-The integrated candidate at `2659786c` passed local site and Linux wheel qualification. Strict MkDocs rendered 80 page pairs. Six installed-wheel groups passed 3,340 tests and skipped 22, covering all 3,362 collected tests exactly once. Ruff, Pyright and the fresh-install smoke checks passed. [Delivery record](delivery/site-and-wheel.md) Links in both languages now lead to the corresponding sections.
-
-The [portability follow-up](delivery/site-and-wheel.md#graph-input-verification-and-supervisor-shutdown) reduced file opens across six graph cases by 56% and verified Supervisor shutdown during socket and PID cleanup. The eight selected Linux source suites passed 707 tests, with one native-platform skip. Hosted Linux and native Windows results for the corrected source remain pending.
-
-The [Job benchmark](operations/autopilot.md) recomputes paired measurements from original Job receipts. Graph leaves share frozen attachments within their own read grants. A completed run can feed a [read-only observer and independent workflow replay](improvement/retrospectives.md). The [source map](architecture/module-map.md) identifies the public job API and the owners in the acyclic package graph.
+[Site, wheel and portability results](delivery/site-and-wheel.md) retain their original scope. [Job benchmarks](operations/autopilot.md) · [Read-only replay](improvement/retrospectives.md)
 
 The [catalog](delivery/bundled-presets.md) now includes seven presets. The template author and required auditor inherit one editable root Skill. Standalone review and candidate checks retain their [execution routes](delivery/development-runtime-removal.md). Earlier [job runner](delivery/job-runners.md) and [prompt measurement](delivery/autopilot-prompts.md) results retain their original scope.
 

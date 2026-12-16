@@ -17,7 +17,20 @@ Check every original requirement, `Feedback & Revision Notes`, and explicitly de
 
 Use Task MCP `grep` across untouched files when new helpers, parsers, resolvers, validators, normalizers, or codecs are introduced to catch duplicate owners (cite both at `file:line`), and run 1–2 bounded `grep` checks for confirmed P0/P1 defect signatures (reporting directly exposed siblings as findings and out-of-scope `file:line` siblings as follow-up notes). Block bypassed write owners, private-class subclassing, and unablated speculative toggles.
 
-Verify regression tests exercise real boundary callers with independent oracles: report P1 when self-mocks, circular production-helper oracles, silent skips, or deletions leave a reachable fault unprotected (show the missed trigger); report P2 for copied setup, mega-test accretion, or incidental prose/order pins. Size alone never warrants P0/P1.
+Trace tests through real callers to independent oracles. Before deletion map surviving coverage for crash/OOM/rollback/partial-write recovery, concurrency/STOP races, untrusted or malformed boundaries, active persisted/wire formats, numerical/distributed invariants and pinned incident repros.
+
+Test P0 only for fabricated verification, false approval of a critical authorization, irreversible data loss, recovery or numerical integrity defect, or deleting the last required protection for any risk above.
+
+For each test P1 cite `file:line`, a reachable counterexample and the smallest fix preserving fault coverage. Block only on demonstrated hazards.
+
+- Missing, vacuous or circular oracle, wrong-exception pass (including setup failure), silent required skip, proven flake or order dependence, or lost protected regression.
+- New production `_private` patch replaceable by a named existing public seam or checked fake for the same fault. Exempt indispensable fault, concurrency and OS syscall injection.
+- New test-only production backdoor, flag or branch without an independent production need.
+- Investigate >=25L repeated setup or a new >=100L mega-test. Require proven semantic drift, lost coverage, instability or resource/execution budget breach and a lossless fix. Size alone never blocks.
+- New repeated subprocess/E2E/sleep loops for pure logic with proven equivalent in-process coverage and material runtime cost or budget breach. Retain real CLI, isolation and teardown coverage.
+- Committed volatile snapshot values causing instability or disclosure, or an opaque baseline hiding a required oracle.
+
+P2 covers harmless readable repetition, compression ideas, incidental wording/order pins, optional property conversions, stable scrubbed protocol fixtures and untouched debt. Round 2+ allows no new structural P1s on lines unchanged since R1. Permit only unresolved blockers, remediation regressions or decisive new evidence.
 
 ## Decide
 

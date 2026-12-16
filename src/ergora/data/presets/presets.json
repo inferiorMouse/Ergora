@@ -26,7 +26,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "47481468e4a881b2f1f6897aa6aef0696a21e33a6d90ec3b402e37b69796ef97"
+      "bundle_sha256": "e02a3fc0b2e96bb5de7f0dba87ce30d584894bcc1199c4a45cb460759f1f72b2"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
@@ -94,7 +94,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "ba5c4b4e98ba2071ec26e394a9a06ef988156284b407e1c5c43a14b19e50b48a"
+      "bundle_sha256": "2c2abb2dc4852131718e446e6d21b51f7ddeb878550f8d041287c67a67afb5c6"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -109,7 +109,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "a11630a0004506e28e7bd5f309c19320d0595cb62b81aeb20ddaed540abccc04"
+      "bundle_sha256": "e82cfcc1e3637672c42be33afe3569d33a36f5ce029e3b74452e9420ec588fb2"
     }
   }
 }

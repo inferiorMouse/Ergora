@@ -75,6 +75,8 @@ Asynchronous page reads preserve project, control directory, view lifecycle, and
 
 ## Scripts and checks
 
+Before changing tests, read the [testing guide](testing.md) and [test directory rules](../../tests/AGENTS.md).
+
 Installation/upgrades follow existing [scripts](../../scripts) entry points, fixed tool identities, and the [installation guide](../install/linux.md). Parameters, paths, spaces, platform selection, preservation of old environments, and original intent recovery are actual interfaces; subprocesses use argv, and secrets inherit only environment references. Execution supported only on Linux/WSL2 cannot be labeled native Windows, and the current container boundary cannot be labeled OS isolation between Agents.
 
 Select [existing tests](../../tests) and explicit groups in [scripts/ci/run.py](../../scripts/ci/run.py) according to changed behavior. Register a new file in [Linux groups](../../scripts/ci/linux-groups.json) only when it has an independent seam; do not create duplicate CI jobs for one feature. Add minimum regressions only for potential silent identity misbinding, lost results, erroneous recurrence, or recovery/resource/concurrency failures; errors clearly exposed by ordinary execution, prompt wording, and assertions mirroring implementation do not expand the matrix. Before removing tests, identify the actual seam covering their unique risk.

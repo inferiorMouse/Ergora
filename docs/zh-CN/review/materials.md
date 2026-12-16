@@ -46,6 +46,8 @@ ergora run review prepare /path/to/project \
 
 开发工作区配置 `inputs.extra.review_base` 后，自动驾驶在派发前检查从该基线到启动时 HEAD 的已提交变更。人类可读状态会显示预警或硬限制超限，并在有写入节点时建议相应技能。拆分前可用 `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json` 查看 Python 调用方、重复代码和包装函数。
 
+在 `dev-loop` 或 `troubleshoot-loop` 中压缩变更时，为 `ergora workflow autopilot start` 同时添加 `--leaf-skill root/develop=ergora-mr-compaction` 和 `--leaf-skill root/review=ergora-mr-compaction`。索引只提供线索。删除前核实调用方，并让独立审查者确认保留下来的测试能捕获原故障。[最佳实践](../operations/best-practices.md)
+
 完整材料包超出限制时，指定本地提交范围和新目录。`plan` 支持用 `--output-dir` 作为 `--directory` 的别名。
 
 ```bash

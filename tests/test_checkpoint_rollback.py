@@ -86,8 +86,8 @@ def _remove_dir_link(link: Path) -> None:
         link.unlink()
 
 
-def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
-    """DecisionOptions, DecisionRequest, CLI parser, and HTTP payload validate action='rollback' and to_round."""
+def test_rollback_decision_request_validation_and_cli_surface() -> None:
+    """DecisionOptions, DecisionRequest, and CLI parser validate action='rollback' and to_round."""
     opts = engine.DecisionOptions(to_round=1, note="revert regression")
     req = _checkpoints.DecisionRequest.from_options("rollback", opts)
     assert req.action == "rollback"
@@ -148,7 +148,8 @@ def test_rollback_decision_request_validation_and_cli_http_surface() -> None:
     assert parsed.note == "back to r2"
     assert parsed.no_advance is True
 
-    # HTTP payload wires rollback and to_round.
+
+def test_rollback_http_payload_validation() -> None:
     pytest.importorskip("fastapi")
     from ergora.interfaces.autopilot_http import DecideRunPayload
 
@@ -380,11 +381,9 @@ def test_rollback_happy_path_round2_to_round1_then_round3(
     assert inspected["resource_meter"]["completed_leaves"] == 9
 
 
-def test_rollback_cli_http_and_idempotent_conflicting_replay(
+def test_rollback_cli_and_idempotent_conflicting_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """CLI and HTTP endpoints execute rollback cleanly, accept idempotent replays, and reject conflicting replays with 409."""
-    # 1. CLI end-to-end rollback + idempotent replay + conflicting replay.
     state_cli, repo_cli, run_cli, heads_cli, _ = _run_two_rounds_to_acceptance(tmp_path / "cli_case", monkeypatch)
     did_cli = run_cli["pending_decision"]["decision_id"]
 
@@ -438,7 +437,8 @@ def test_rollback_cli_http_and_idempotent_conflicting_replay(
             ),
         )
 
-    # 2. HTTP end-to-end rollback + idempotent replay + conflicting replay (409) + invalid to_round (400).
+
+def test_rollback_http_and_idempotent_conflicting_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
@@ -984,6 +984,7 @@ def test_rollback_current_round_unborn_head_and_workspace_lock_conflict(
     sys.platform != "linux" or not antigravity_adapter.landlock.probe_landlock().supported,
     reason="Native workspace-task-mcp requires Linux with Landlock LSM",
 )
+@pytest.mark.usefixtures("source_task_mcp")
 def test_rollback_native_run_passes_observer_input_and_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
