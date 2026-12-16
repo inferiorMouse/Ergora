@@ -2444,11 +2444,13 @@ def test_checkpoint_release_uses_original_review_policy(tmp_path, monkeypatch, d
 
 
 @pytest.mark.parametrize("cut", [0, 1])
-def test_decision_replay_completes_interrupted_event_publication(owner_at_final_gate, monkeypatch, cut):
+def test_decision_replay_after_atomic_event_rollback(owner_at_final_gate, monkeypatch, cut):
     state, pending = owner_at_final_gate
     run_id = pending["run_id"]
     directory, _ = _store.load_run_state(state, run_id)
-    options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"], note="  Accepted  ")
+    notified = []
+    options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"],
+                                     note="  Accepted  ", on_event=notified.append)
     before = persistence.events(directory)
     insert = _events.insert
 
@@ -2462,11 +2464,11 @@ def test_decision_replay_completes_interrupted_event_publication(owner_at_final_
         crash.setattr(_events, "insert", fail_event)
         with pytest.raises(OSError, match="interrupted"):
             engine.decide_run(state, run_id, "approve", options)
-    committed = engine.inspect_run(state, run_id)
-    assert committed["fencing_epoch"] == pending["fencing_epoch"] + 1 and committed["status"] == "completed"
-    assert len(persistence.events(directory)) == len(before) + cut
+    assert engine.inspect_run(state, run_id) == pending
+    assert persistence.events(directory) == before and not notified
     reopened = State(state.root)
-    assert engine.decide_run(reopened, run_id, "approve", options) == committed
+    committed = engine.decide_run(reopened, run_id, "approve", options)
+    assert committed["fencing_epoch"] == pending["fencing_epoch"] + 1 and committed["status"] == "completed"
     rows = [item for item in engine.read_recent_run_events(state, run_id) if item.get("decision_id") == options.expected_decision_id]
     assert [(row["event_slot"], row["event"]) for row in rows] == [(0, "run_completed"), (1, "decision_recorded")]
     assert rows[0]["seq"] + 1 == rows[1]["seq"] and rows[1]["details"]["note"] == "Accepted"
@@ -2474,6 +2476,7 @@ def test_decision_replay_completes_interrupted_event_publication(owner_at_final_
     assert repaired[:len(before)] == before
     assert engine.decide_run(reopened, run_id, "approve", options) == engine.inspect_run(state, run_id)
     assert persistence.events(directory) == repaired and engine.inspect_run(state, run_id) == committed
+    assert notified == rows
 
 
 def test_committed_revision_repairs_before_auto_advance(owner_at_final_gate, monkeypatch):
@@ -3057,7 +3060,7 @@ def review_ledger_candidates(tmp_path, monkeypatch):
 
     disputed = {**row, "trigger": "Entry receives negative size", "summary": "Reject negative size", "fix": "Check sign"}
 
-    def start(index, prior, state_name, *, dispute=False, advance=True):
+    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=()):
         directory = tmp_path / f"packet-{index}"
         if index > 1:
             (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
@@ -3082,6 +3085,7 @@ if {prior is not None}:
         else:
             assert not others
         assert finding['trigger'] == 'Empty batch underflows'
+        response['findings'] = {list(followup_findings)!r}
         response['dispositions'] = [dict(finding_id=finding['finding_id'], state={state_name!r}, evidence_refs=['src/train.py:1'])]
     else:
         assert brief['prior_findings'] == [] and not brief['original_evidence']
@@ -3214,7 +3218,7 @@ def test_engineering_review_ledger_rejects_first_round_prior_adjudications(revie
 
     edited = mutate_run(state, first["run_id"], mirror)
     assert not ledger.settled(edited["initial_context"], edited["acceptance_report"])
-    with pytest.raises(ValueError, match="Finding adjudications require a prior review round"):
+    with pytest.raises(ValueError, match="review history differs from the original admission"):
         start(2, first["run_id"], "verified", advance=False)
 
 
@@ -3300,3 +3304,98 @@ def test_declared_handoff_stage_precedes_role_and_name_without_changing_receipts
     assert {key: [row["node"] for row in rows] for key, rows in payload["stage_receipts"].items()} == {
         "other": ["root/review-spec"], "contract": ["root/plan"], "planning": ["root/review-design"], "review": ["root/assess"],
     }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open")
+    fid, = first["acceptance_report"]["review_ledger"]["states"]
+    second = start(2, first["run_id"], "disputed", advance=False)
+    assert "owner_clock" not in second and "prior_adjudications" not in second["initial_context"]
+    assert "unverified review ledger" not in autopilot_cli.format_run_human(second, state=state)
+    run_id = second["run_id"]
+    forged = {"finding_id": fid, "disposition": "dismissed", "actor": "operator",
+              "reason": "Already checked", "evidence_ref": "caller.py:1",
+              "source_run_id": first["run_id"], "decision_id": "a" * 16, "recorded_at": first["updated_at"]}
+
+    def inject(doc):
+        doc["initial_context"]["prior_adjudications"] = [forged]
+
+    mismatch = "review history differs from the original admission"
+    directory = _store.run_dir(state, run_id)
+    before = persistence.events(directory)
+    mutate_run(state, run_id, inject)
+    with pytest.raises(ValueError, match=mismatch):
+        engine.advance_run(state, run_id)
+    assert persistence.events(directory) == before
+
+    def strip_history(doc):
+        doc["initial_context"].pop("prior_adjudications")
+        doc["initial_context"].pop("prior_review")
+
+    mutate_run(state, run_id, strip_history)
+    with pytest.raises(ValueError, match=mismatch):
+        engine.advance_run(state, run_id)
+    mutate_run(state, run_id, lambda doc: doc["initial_context"].update(prior_review=second["initial_context"]["prior_review"]))
+    pending = engine.advance_run(state, run_id)
+    assert pending["status"] == "awaiting_acceptance"
+    mutate_run(state, run_id, inject)
+    with pytest.raises(ValueError, match=mismatch):
+        engine.decide_run(state, run_id, "approve")
+    with pytest.raises(ValueError, match=mismatch):
+        start(3, run_id, "verified", advance=False)
+    assert not engine.inspect_run(state, run_id)["decision_history"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_non_owner_status_omits_ids_for_unknown_adjudication(review_ledger_candidates):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open")
+    row = {"file": "src/train.py", "axis": "correctness", "line": 1, "severity": "P2",
+           "summary": "Simplify the guard", "fix": "Use an early return"}
+    second = start(2, first["run_id"], "disputed", followup_findings=[row])
+    assert second["status"] == "awaiting_acceptance" and second["acceptance_report"]["review_ledger"]
+    unknown = {"finding_id": "f" * 64, "disposition": "dismissed", "actor": "operator",
+               "reason": "Already checked", "evidence_ref": "caller.py:1"}
+    second["initial_context"]["prior_adjudications"] = [unknown]
+    before_settlement = {**second, "status": "running", "pending_decision": None, "acceptance_report": None}
+    for snapshot in (second, before_settlement):
+        summary = autopilot_cli.format_run_human(snapshot, state=state)
+        assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
+        assert unknown["finding_id"] not in summary and "Simplify the guard" in summary
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_decision_replay_preserves_review_journal_after_interruption(review_ledger_candidates, monkeypatch):
+    state, config, _, start = review_ledger_candidates
+    config["checkpoints"] = {"correctness": {"mode": "human", "when": "before"}}
+    pending = start(1, None, "open")
+    run_id = pending["run_id"]
+    first = pending["pending_decision"]["decision_id"]
+    assert pending["pending_decision"]["phase"] == "before"
+    options = engine.DecisionOptions(expected_decision_id=first, auto_advance=False)
+    directory = _store.run_dir(state, run_id)
+
+    def interrupt_notification(*_args):
+        raise OSError("interrupted before notification")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(_events, "notify", interrupt_notification)
+        with pytest.raises(OSError, match="interrupted before notification"):
+            engine.decide_run(state, run_id, "approve", options)
+    reopened = State(state.root)
+    final = engine.advance_run(reopened, run_id)
+    assert final["status"] == "awaiting_acceptance"
+    second = final["pending_decision"]["decision_id"]
+    accepted = engine.decide_run(reopened, run_id, "approve", engine.DecisionOptions(expected_decision_id=second))
+    before = persistence.events(directory)
+    replayed = engine.decide_run(reopened, run_id, "approve", options)
+    assert replayed == accepted and replayed["status"] == "completed"
+    assert persistence.events(directory) == before
+    assert [entry["decision_id"] for entry in replayed["decision_history"]] == [first, second]
+    assert [e["decision_id"] for e in before if e["event"] == "decision_recorded"] == [first, second]
+    rounds, carried = engine.verified_review_history(reopened, replayed)
+    assert rounds == replayed["acceptance_report"]["review_ledger"]["rounds"] and not carried
+    snapshot = replayed["admission"]["coverage"]["root_digest"]
+    assert observer_input.read(reopened, replayed["project"], run_id, snapshot)["run"] == run_id

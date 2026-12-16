@@ -6,9 +6,7 @@
 
 ## 当前交付
 
-[计划 A 第二轮前加固](delivery/graph-execution.md#计划-a-第二轮前加固)要求主机验收和独立审查共同确认修复。跨轮复核只处置当前后继问题。
-
-[计划 A 第二轮验证](delivery/graph-execution.md#计划-a-第二轮验证)覆盖跨轮裁决、原始问题标识、关联工作树经验和运行时预警。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)覆盖预设、异常断言别名和可选 HTTP 依赖。本地源码检查和严格文档构建通过。
+[计划 A 第三轮整改](delivery/graph-execution.md#计划-a-第三轮整改)在准入时绑定审查历史和裁决，原子提交决策与日志，并要求修复经验具备可核验的累计文件变更。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。本地源码与双语文档检查通过，四轴复核待执行。
 
 第二阶段 A 待办：提取 `hygiene.py`，设置测试 AST 的 `80K` 上限，自动接入材料包、快照和切片指标，保持 `review_requests._task()` 不可变，并在 `compaction_index.py` 中对代码簇分类。
 

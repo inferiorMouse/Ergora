@@ -6,9 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Plan A pre-R2 hardening](delivery/graph-execution.md#plan-a-pre-r2-hardening) requires host acceptance and independent review for repair cards. Follow-ups resolve only the current successor of a repeated finding.
-
-[Plan A round 2](delivery/graph-execution.md#plan-a-round-2-verification) covers adjudication replay, original finding IDs, linked worktree lessons and runtime warnings. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) covers presets, exception assertion aliases and optional HTTP dependencies. Local source checks and the strict documentation build passed.
+[Plan A round 3 remediation](delivery/graph-execution.md#plan-a-round-3-remediation) binds inherited review history at admission, commits decisions with their journal and requires verified cumulative file changes for repair cards. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the current baseline. Local source and bilingual documentation checks passed. Four-axis review remains pending.
 
 Phase 2A pending. Extract `hygiene.py`, cap test ASTs at `80K`, automate packet, snapshot and slice metrics with immutable `review_requests._task()`, and classify clusters in `compaction_index.py`.
 

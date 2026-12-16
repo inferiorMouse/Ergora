@@ -211,7 +211,7 @@ def budget_exceeded(run: dict) -> bool:
 
 def status_advisory(run: dict) -> dict | None:
     metrics = current_metrics(run)
-    if not any(metrics):
+    if not any(metrics) and not any(any(current_metrics(past)) for past in run.get("round_history", ())):
         return run.get("admission", {}).get("preflight_compaction_advisory")
     advisories = [m["compaction_advisory"] for m in metrics if "compaction_advisory" in m]
     return max(advisories, key=lambda a: a.get("severity") == "exceeded", default=None)

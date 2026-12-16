@@ -12,7 +12,6 @@ from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
     _control_flow,
-    _events,
     _external_wait,
     _pauses,
     _progression,
@@ -571,15 +570,3 @@ def apply_decision(
     entry["planned_events"] = planned
     run["decision_history"].append(entry)
     return entry
-
-
-def publish_decision_events(ctx: ExecContext, entry: dict[str, Any]) -> None:
-    if not entry.get("planned_events"):
-        raise ValueError("Committed decision is missing required planned_events")
-    for slot, plan in enumerate(entry["planned_events"]):
-        if plan["event"] == "decision_recorded":
-            details = _provenance.decision_record_details(entry)
-        else:
-            details = plan["details"]
-        _events.append_event(ctx.run_dir, plan["event"], details, on_event=ctx.on_event,
-                             decision_slot=(entry["decision_id"], slot))

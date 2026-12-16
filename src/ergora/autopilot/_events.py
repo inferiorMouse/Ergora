@@ -97,18 +97,13 @@ def notify(callback: EventCallback | None, *events: dict) -> None:
                 callback(event)
 
 
-def append_event(run_dir: Path, event_type: str, details: dict[str, Any], *, on_event: EventCallback | None = None,
-                 decision_slot: tuple[str, int] | None = None) -> dict[str, Any]:
-    extra = {"decision_id": decision_slot[0], "event_slot": decision_slot[1]} if decision_slot else {}
-    return _append(run_dir, event_type, details, on_event, **extra)
+def append_event(run_dir: Path, event_type: str, details: dict[str, Any], *, on_event: EventCallback | None = None) -> dict[str, Any]:
+    return _append(run_dir, event_type, details, on_event)
 
 
 def _append(run_dir: Path, event_type: str, details: dict, on_event: EventCallback | None, **extra) -> dict:
     key, args = "", ()
-    if "decision_id" in extra:
-        key = "json_extract(document,'$.decision_id')=? AND json_extract(document,'$.event_slot')=?"
-        args = extra["decision_id"], extra["event_slot"]
-    elif "retry_id" in extra:
+    if "retry_id" in extra:
         key, args = "event=? AND json_extract(document,'$.retry_id')=?", (event_type, extra["retry_id"])
     elif event_type == "leaf_completed" and details.get("agent_run_id"):
         key = "event=? AND json_extract(document,'$.details.agent_run_id')=?"

@@ -4,6 +4,50 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Plan A round 3 remediation
+
+Every engineering review binds prior reviews and adjudications at admission, defaulting to two empty lists. Dispatch, settlement and follow-up reject missing or mismatched digests. When verification fails, human status warns the operator and shows readable findings from the original response without IDs.
+
+The fenced SQLite transaction commits the decision and all ordered events together. Notifications follow commit. Replaying a committed decision checks the journal without appending events. A repair card requires a sealed cumulative inventory matching the baseline and final commit with at least one changed file. Empty commits and full reverts yield `no-change`. Missing or unverifiable inventories yield `incomplete-evidence`. Binary changes qualify without line changes.
+
+Linux source results for this commit follow the pytest command order below. The seven-file group passed 462 cases, RSI and memory passed 367, Autopilot passed 90, handoff passed 14 with 137 deselected, and sandbox acceptance passed 18 with 35 deselected. The full rollback suite passed 28 cases with FastAPI and MCP. System Python passed 25 and skipped two HTTP tests without FastAPI and one native handoff test without MCP. All 60 quota and provenance cases passed.
+
+Preset synchronization, both code maps, Ruff and complexity checks passed. Pyright reported zero errors and warnings. MkDocs built both locales in strict mode. The commands use the project test environment and the documentation environment's `mkdocs`. Tests used local Git, substitute providers and test sandbox policies. Live providers, the production sandbox, installation, hosted CI and four-axis review remain unverified.
+
+```bash
+PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
+python3 scripts/dev/gen_code_map.py --check
+ruff check src/ tests/
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_completion,_decisions,_events,_provenance,_resolution_signals,_store,slice_metrics}.py
+pyright src/ergora
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_rsi_policy.py tests/test_memory.py
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_autopilot.py -k 'adjudicat or review or distill or decision or automatic_swap or compaction_advisory or fenced_run_writes'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_handoff.py -k 'engineering_review_ledger or adjudicat or rotat or swap or non_owner or decision_replay or owner_decision_journal or committed_revision'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_storage_reliability.py -k 'acceptance or sandbox or landlock'
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src /usr/bin/python3 -m pytest -q -rs -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.py
+python3 - <<'PY'
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+with TemporaryDirectory(dir=".pytest_cache") as site:
+    subprocess.run(["mkdocs", "build", "--strict", "--site-dir", site], check=True)
+    for page in ("index.html", "zh-CN/index.html"):
+        assert (Path(site) / page).is_file()
+PY
+```
+
+**Sibling Sweep** compared first and follow-up reviews with and without owner receipts. Dispatch, automatic acceptance, manual approval and history reads share admission verification. The single decision writer preserves the order required by completion and observation. Acceptance reports, completion and repair cards share the producer check. Path lists supply review materials. No other repair gate relied on commit history. Transition and inspection share one advisory selector. Both current and archived measurements retire preflight warnings.
+
+```bash
+git grep -nE 'context_sha256|review_carry_sha256|read_admitted_leaf_bindings|bind_frozen_review_requirements|verified_review_history|interpret_leaf\(' -- src/ergora/{autopilot,interfaces}
+git grep -nE 'planned_events|publish_decision_events|_commit_pending_decision|decision_events\(|decision_recorded|change_metrics|diff_paths|commits_since_baseline|producer_acceptance_passed|preflight_compaction_advisory|status_advisory\(' -- src/ergora/autopilot
+```
+
+Sections below retain the results of their original revisions. The pre-R2 hardening record covers `3f8be17f`.
+
 ## Plan A pre-R2 hardening
 
 A repair card requires a passing host command on the candidate and an independent required approval. Workflow completion still permits omission of the command. [Lesson qualification and reason codes](../improvement/retrospectives.md#local-lessons-at-run-boundaries) cover the original proof, correction and recall rules. The observer distinguishes missing metering from incomplete evidence. SQLite decides insertion, duplication, expiry and fencing under the same transaction.
@@ -44,31 +88,6 @@ Follow-up review compares each declared model family with the last verified effe
 Workspace resolution uses the frozen graph, sealed workspace capture and original review result. Benchmark and diagnostic evidence retain priority. A trial must advance the incumbent with complete evidence. A benchmark seed alone cannot produce a repair card.
 
 Lesson scope uses the linked worktree’s starting commit. Stagnation and repair lessons share the capture completeness check. Distillation checks structured responses up to the Agent result limit. Incomplete writer or reviewer evidence prevents a card. An excluded diagnosis can fall back to an eligible writer summary.
-
-## Plan A round 2 verification
-
-This commit was checked on Linux with real local Git and substitute providers. Presets had no drift, both code maps matched, Ruff passed and Pyright reported zero errors or warnings. In command order, the five pytest selections passed 388, 14, 6, 20 and 5 cases. The last four deselected 317, 142, 322 and 23 cases respectively. The strict documentation build passed. See [test governance](bundled-presets.md#test-governance-phase-1) for the optional dependency check. Live providers, installation, hosted CI and the separate timing suite remain outside this result.
-
-```bash
-PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
-PYTHONPATH=src python3 scripts/dev/gen_code_map.py --check
-ruff check src/ tests/
-pyright src/ergora
-PYTHONPATH=src pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py -q
-PYTHONPATH=src pytest tests/test_autopilot.py -k "prior_review or automatic_swap or swap_review_models or review_finding_ids or compaction_advisory or adjudicat" -q
-PYTHONPATH=src pytest tests/test_autopilot_handoff.py -k "engineering_review_ledger or adjudicat" -q
-PYTHONPATH=src pytest tests/test_rsi_policy.py tests/test_memory.py -k "distill_workspace_resolution or verified_resolution or resolution_requires or linked_worktree or incomplete" -q
-PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent or rollback_native_run_passes_observer_input_and_handoff" -q
-```
-
-**Sibling Sweep** compared decision publication, replay, observation, follow-up admission and status. The observer duplicated event construction and status read ledger IDs directly. Both now reuse verification. Workspace admission, transition and inspection share baseline and advisory rules. Development, troubleshooting and optimization use the same capture checks for lessons. Trial projections retain their compact response limit. The pytest alias search found only the new fixture.
-
-```bash
-git grep -nE 'prior_adjudications|decision_record_details\(|ledger\.observation\(|carried_adjudications\(' -- src/ergora
-git grep -nE 'evidence_collection_limit_reached|trial_payload\(|status_advisory\(|admission_repo_scope\(|from pytest import raises|import pytest as ' -- src/ergora/autopilot tests/'*.py'
-```
-
-Sections below retain the results of their original revisions.
 
 ## Live reads and event replay
 

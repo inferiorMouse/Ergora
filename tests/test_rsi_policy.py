@@ -1217,7 +1217,7 @@ def _workspace_provider(monkeypatch, respond):
 
 
 def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=False, files=0, responses=None,
-                   host=True, log="ok", approve=True, change=True):
+                   host=True, log="ok", approve=True, change="edit"):
     import subprocess
 
     from fixtures.git_support import commit_files, init_git_repo
@@ -1248,7 +1248,18 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
             return {"summary": "Diagnosed collective barrier deadlock", "artifacts": {"response": replies.get("diagnose", "root cause")}}
         if "Target Leaf: root/execute" in request.prompt or "Target Leaf: root/develop" in request.prompt:
             assert request.cwd == repo
-            candidate = commit_files(repo, "Fix abort path", {"model.py": "VALUE = 2\n"}) if change else base_head
+            if change == "empty":
+                subprocess.run(["git", "commit", "--allow-empty", "-qm", "Empty commit"], cwd=repo, check=True)
+            elif change == "revert":
+                commit_files(repo, "Temporary change", {"model.py": "VALUE = 2\n"})
+                subprocess.run(["git", "revert", "--no-edit", "HEAD"], cwd=repo, check=True)
+            elif change == "binary":
+                commit_files(repo, "Add binary", {"data.bin": "\0payload"})
+            elif change == "edit":
+                commit_files(repo, "Fix abort path", {"model.py": "VALUE = 2\n"})
+            else:
+                assert change is None
+            candidate = identity.git_head(repo)
             if files:
                 drop, = (state.root / "autopilot" / "runs").glob("*/workspace-evidence/r*-*")
                 for index in range(files):
@@ -1282,7 +1293,9 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
     }
     if host is not None:
         persistence.use_host_acceptance_abi(monkeypatch)
-        script = "import model; assert model.VALUE == 2" if change else "print('unchanged')"
+        script = "import model; assert model.VALUE == 2" if change == "edit" else "import model; assert model.VALUE == 1"
+        if change == "binary":
+            script = "from pathlib import Path; assert Path('data.bin').read_bytes() == b'\\0payload'"
         config["acceptance_command"] = {"argv": [sys.executable, "-c", script if host else "raise SystemExit(1)"]}
     run = engine.start_run(state, raw_config=config)
     if host is False or not approve:
@@ -1453,15 +1466,28 @@ def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatc
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
 @pytest.mark.parametrize(("options", "reason"), [
     ({"host": False}, "host-acceptance-failed"), ({"approve": False}, "review-not-approved"),
-    ({"change": False}, "no-change"),
+    ({"change": None}, "no-change"), ({"change": "empty"}, "no-change"), ({"change": "revert"}, "no-change"),
 ])
 def test_resolution_requires_both_approvals_and_a_committed_change(base, monkeypatch, options, reason):
     from ergora.autopilot import engine
     from ergora.improvement import memory
 
-    state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop", **options)
+    state, run, baseline, head = _workspace_run(base, monkeypatch, "dev-loop", **options)
+    if options.get("change") in ("empty", "revert"):
+        receipt = run["node_states"]["root/develop"]["workspace_receipt"]
+        assert head != baseline and receipt["commits_since_baseline"]
+        assert receipt["change_metrics"]["cumulative"]["files"] == 0 and receipt["acceptance_check"]["passed"]
     assert not memory.records(state, "demo")
     assert engine.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": reason}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_verified_resolution_accepts_binary_only_change(base, monkeypatch):
+    state, run, baseline, head = _workspace_run(base, monkeypatch, "dev-loop", change="binary")
+    row = run["node_states"]["root/develop"]["workspace_receipt"]["change_metrics"]["cumulative"]
+    assert row["files"] == row["binary_files"] == 1 and row["total_changed"] == 0
+    signal, = _resolution_evidence(state, run)
+    assert (signal["category"], signal["base_commit"], signal["head_commit"]) == ("verified_resolution", baseline, head)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
@@ -1488,6 +1514,11 @@ def test_resolution_requires_matching_host_acceptance(base, monkeypatch):
         ("command", "argv", ["wrong"], failed), ("check", "argv", ["wrong"], failed),
         ("check", "sandboxed", False, failed), ("check", "passed", False, failed), ("check", "exit_code", 1, failed),
         ("check", "timed_out", True, failed), ("check", "mutated_workspace", True, failed),
+        ("check", "expose_output", True, failed),
+        ("receipt", "change_metrics", {}, "incomplete-evidence"),
+        ("cumulative", "status", "unavailable", "incomplete-evidence"),
+        ("cumulative", "base", "b"*40, "incomplete-evidence"), ("cumulative", "head", "f"*40, "incomplete-evidence"),
+        ("cumulative", "files", True, "incomplete-evidence"),
         ("check", "needs_reconciliation", True, failed), ("check", "head", "f"*40, failed),
         ("check", "post_head", "f"*40, failed), ("receipt", "artifact_uri", "wrong", "incomplete-evidence"),
         ("receipt", "artifact_sha256", "e"*63, "incomplete-evidence"),
@@ -1499,6 +1530,7 @@ def test_resolution_requires_matching_host_acceptance(base, monkeypatch):
         receipt = writer["workspace_receipt"]
         report = candidate["acceptance_report"]
         sections = {"writer": writer, "receipt": receipt, "command": report["acceptance_command"],
+                    "cumulative": receipt["change_metrics"]["cumulative"],
                     "check": receipt["acceptance_check"], "report": report, "admission": candidate["admission"]}
         sections[section][field] = value
         assert extract(candidate) == ([], reason), (section, field)

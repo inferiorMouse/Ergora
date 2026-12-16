@@ -125,7 +125,12 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
     return _verify_acceptance_command_record(record, run, admission_map, opening_digest)
 
 
-def _producer_acceptance_passed(
+def acceptance_report_matches(report: dict, expected: dict) -> bool:
+    return (not report.get("integrity_errors")
+            and all(key in expected and report.get(key) == expected[key] for key in ("argv", "isolation", "timeout_seconds")))
+
+
+def producer_acceptance_passed(
     receipt: dict[str, Any], expected_acc: dict[str, Any], label: str,
 ) -> bool:
     acc = receipt.get("acceptance_check")
@@ -174,13 +179,7 @@ def verify_completed_acceptance_command(
         return True
     report = run.get("acceptance_report")
     acc_report = report.get("acceptance_command") if isinstance(report, dict) else None
-    if (
-        not isinstance(acc_report, dict)
-        or acc_report.get("argv") != expected_acc["argv"]
-        or acc_report.get("isolation") != expected_acc["isolation"]
-        or acc_report.get("timeout_seconds") != expected_acc["timeout_seconds"]
-        or bool(acc_report.get("integrity_errors"))
-    ):
+    if not isinstance(acc_report, dict) or not acceptance_report_matches(acc_report, expected_acc):
         raise ValueError(
             f"Autopilot run {label_id} lacks verified host acceptance_command evidence matching frozen admission"
         )
@@ -195,7 +194,7 @@ def verify_completed_acceptance_command(
         receipt = verified[0] if verified is not None else None
         if not isinstance(receipt, dict):
             raise ValueError(f"Autopilot run {label_id} producer {leaf['path']} lacks sealed capture")
-        producer_passed = _producer_acceptance_passed(
+        producer_passed = producer_acceptance_passed(
             receipt, expected_acc, f"Autopilot run {label_id} producer {leaf['path']}",
         )
         all_passed = all_passed and producer_passed

@@ -169,10 +169,18 @@ def test_compaction_advisory_clears_after_writer_reduces_mr(tmp_path, repo):
         return {"status": "succeeded", "result": {"summary": "Done", "decision": "approve"}}
 
     raw = config(repo, review_base=base, slice_budget={"warning": {"mr": {"prod_changed": 1}}})
+    raw.update(auto_accept=False, budget={"max_rounds": 2})
     run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(leaf_runner=compact))
+    assert run["status"] == "awaiting_acceptance"
     assert run["admission"]["preflight_compaction_advisory"]["reasons"] == ["mr.warning"]
     assert slice_metrics.current_metrics(run)[0]["mr"]["budget_status"] == "ok"
     assert slice_metrics.status_advisory(run) is None
+    assert "compaction_advisory" not in engine.inspect_run(state, run["run_id"])
+    options = engine.DecisionOptions(auto_advance=False, note="Recheck the compact change", leaf_runner=compact)
+    paused = engine.decide_run(state, run["run_id"], "revise", options)
+    assert paused["round"] == 2 and not slice_metrics.current_metrics(paused)
+    assert slice_metrics.current_metrics(paused["round_history"][0])[0]["mr"]["budget_status"] == "ok"
+    assert "compaction_advisory" not in paused
     assert "compaction_advisory" not in engine.inspect_run(state, run["run_id"])
 
 

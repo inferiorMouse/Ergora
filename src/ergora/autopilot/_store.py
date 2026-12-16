@@ -299,6 +299,7 @@ class _SaveRunOptions:
     opening: tuple[dict, dict] | None = None
     changes: tuple[tuple[str, dict], ...] = ()
     on_event: Any = None
+    decision_events: Iterable[tuple[str, int, str, dict]] = ()
     write_db: Callable[[sqlite3.Connection], Any] | None = None
 
 
@@ -342,15 +343,23 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
         if options.write_db is not None:
             options.write_db(db)
         events.extend(_events.insert(db, directory.name, kind, details) for kind, details in options.changes)
+        for decision_id, slot, kind, details in options.decision_events:
+            events.append(_events.insert(db, directory.name, kind, details, decision_id=decision_id, event_slot=slot))
     run["fencing_epoch"] = body["fencing_epoch"] = (epoch or 0) + 1
     _events.notify(options.on_event, *events)
     return body
 
 
-def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict, dict] | None = None,
-                   changes: Iterable[tuple[str, dict]] = (), on_event=None) -> dict[str, Any]:
-    """Prepare frozen artifacts before taking the writer, then compare and advance the original epoch."""
-    return _persist_run_state(directory, run, _SaveRunOptions(opening=opening, changes=tuple(changes), on_event=on_event))
+def open_run_state(directory: Path, run: dict, *, opening: tuple[dict, dict], on_event=None) -> dict:
+    """Freeze admission and the first two journal entries with the initial projection."""
+    return _persist_run_state(directory, run, _SaveRunOptions(opening=opening, on_event=on_event))
+
+
+def save_run_state(directory: Path, run: dict[str, Any], *, changes: Iterable[tuple[str, dict]] = (),
+                   decision_events: Iterable[tuple[str, int, str, dict]] = (), on_event=None) -> dict[str, Any]:
+    """Commit state and ordered events at the same fencing epoch, then notify listeners."""
+    options = _SaveRunOptions(changes=tuple(changes), on_event=on_event, decision_events=decision_events)
+    return _persist_run_state(directory, run, options)
 
 
 def save_run_state_with_tx(directory: Path, run: dict[str, Any], write_db: Callable[[sqlite3.Connection], Any], *,

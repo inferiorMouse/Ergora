@@ -464,22 +464,24 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
     findings, lines = [], []
     reviews, decisions, origins = {}, {}, {}
-    if (run.get("acceptance_report") or {}).get("review_ledger") is not None:
+    if (run.get("acceptance_report") or {}).get("review_ledger") is not None or "prior_review" in (run.get("initial_context") or {}):
         try:
             if state is None:
                 raise ValueError("Original receipts unavailable")
             reviews, decisions, origins = ledger.display_sources(*engine.verified_review_history(state, run))
         except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
-            lines.append("  Warning: unverified review ledger, finding IDs omitted")
-    for leaf in run.get("leaves") or ():
-        if not isinstance(leaf, dict):
-            continue
+            reviews = None
+    reviewers = [leaf for leaf in run.get("leaves") or () if isinstance(leaf, dict) and leaf.get("role") == "reviewer"]
+    for leaf in reviewers:
         node = (run.get("node_states") or {}).get(leaf.get("path"), {})
-        if leaf.get("role") == "reviewer" and node.get("status") == "completed":
+        if node.get("status") == "completed":
             path, run_id = leaf["path"], node.get("last_run_id")
-            review = reviews.get((path, run_id))
-            if review is None:
-                rows, malformed = review_findings.interpret_leaf(run, path, _review_response(run, node, state), node.get("verdict"))
+            if (review := (reviews or {}).get((path, run_id))) is None:
+                if reviews is None and not lines:
+                    lines.append("  Warning: unverified review ledger, finding IDs omitted")
+                response = _review_response(run, node, state)
+                rows, malformed = (review_findings.interpret(response, axis=None) if reviews is None
+                                   else review_findings.interpret_leaf(run, path, response, node.get("verdict")))
                 if malformed:
                     lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
                 rows = [{**row, "finding_id": None} for row in rows]
@@ -493,8 +495,7 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
                     disposition = _clean_inline(decisions.get(fid, item["state"]))
                     lines.append(f"  {source} finding_id={fid} {disposition} | {label}")
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
-    lines.extend(_finding_lines(findings, decisions))
-    return ["Review findings:", *lines] if lines else []
+    return ["Review findings:", *lines, *_finding_lines(findings, decisions)] if lines or findings else []
 
 
 def _finding_lines(findings: list[dict], decisions: dict) -> list[str]:

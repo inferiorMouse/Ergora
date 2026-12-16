@@ -11,7 +11,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import graph_bindings, run_admission
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot import _events, _records
-from ergora.development.review import ledger
+from ergora.development.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
 QUOTA_DECISION_KIND = PROVIDER_QUOTA_EXHAUSTED
@@ -31,6 +31,18 @@ def control_bindings(config: dict) -> dict:
     return result
 
 
+def _review_carry_digest(context: dict) -> str:
+    return canonical_sha256({key: context.get(key, []) for key in ("prior_review", "prior_adjudications")})
+
+
+def bind_context(bindings: dict, run: dict) -> None:
+    """Pin inherited findings and decisions even when the first review has neither."""
+    if "owner_clock" in run:
+        bindings["context_sha256"] = canonical_sha256(run["initial_context"])
+    if findings.engineering(run["workflow"]):
+        bindings["review_carry_sha256"] = _review_carry_digest(run["initial_context"])
+
+
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
     record = _records.admission(run_dir)
     admission = run.get("admission")
@@ -48,6 +60,9 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
         raise ValueError("Autopilot leaf bindings differ from the original admission")
     if verify_context and "owner_clock" in run and record.get("context_sha256") != canonical_sha256(run["initial_context"]):
         raise ValueError("Autopilot owner task context differs from the original admission")
+    if (("review_carry_sha256" in record or findings.engineering(run.get("workflow")))
+            and record.get("review_carry_sha256") != _review_carry_digest(run["initial_context"])):
+        raise ValueError("Autopilot review history differs from the original admission")
     return record["leaves"]
 
 
@@ -148,8 +163,10 @@ def decision_record_details(entry: dict) -> dict:
     return details
 
 
-def _expected_decision_event_tuples(entry: dict[str, Any]) -> list[tuple[str, int, str, dict[str, Any]]]:
-    decision_id = str(entry["decision_id"])
+def decision_events(entry: dict[str, Any]) -> list[tuple[str, int, str, dict[str, Any]]]:
+    decision_id = entry["decision_id"]
+    if not entry.get("planned_events"):
+        raise ValueError("Committed decision is missing required planned_events")
     recorded_details = decision_record_details(entry)
     expected: list[tuple[str, int, str, dict[str, Any]]] = []
     for slot, plan in enumerate(entry["planned_events"]):
@@ -222,7 +239,7 @@ def _latest_fallback_event_decision_id(
 def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> None:
     run_id = run.get("run_id")
     decision_id = str(entry["decision_id"])
-    expected = _expected_decision_event_tuples(entry)
+    expected = decision_events(entry)
     observed: list[tuple[str, int, str, dict[str, Any]]] = []
     for event in _events._iter_events(run_dir):
         if event.get("run_id") != run_id or event.get("decision_id") != decision_id:

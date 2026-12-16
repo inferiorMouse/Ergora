@@ -4,6 +4,50 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
+## 计划 A 第三轮整改
+
+每次工程审查在准入时固定前序审查和裁决的摘要，缺省值为两个空列表。派发、结算和后续复核拒绝摘要缺失或不符的记录。人类可读状态在账本核验失败时仍展示可读的原始问题，提示风险并隐藏标识。
+
+决策与全部有序事件在同一个带版本检查的 SQLite 事务内提交。提交后才通知监听者。重放已提交的决策只核验日志。修复卡要求密封的累计清单匹配基线和最终提交，且至少有一个文件变化。空提交和完整回退均返回 `no-change`，无法核实清单时返回 `incomplete-evidence`。二进制变更不要求行数变化。
+
+本提交的 Linux 源码检查按下列 pytest 命令顺序记录。治理等七个文件通过 462 项，RSI 与记忆通过 367 项，Autopilot 通过 90 项，交接通过 14 项、未选中 137 项，验收沙箱通过 18 项、未选中 35 项。完整回滚套件在安装 FastAPI 与 MCP 时通过 28 项，系统 Python 通过 25 项，因缺少 FastAPI 跳过 2 项 HTTP 测试，因缺少 MCP 跳过 1 项原生交接测试。配额与来源核验通过全部 60 项。
+
+预设与双语代码地图一致，Ruff 与复杂度检查通过，Pyright 零错误、零警告。MkDocs 严格构建两个语言版本。以下命令使用项目测试环境和文档环境的 `mkdocs`。测试使用本地 Git、模拟提供方和测试用沙箱策略。真实提供方、生产沙箱、安装、托管 CI 和四轴复核尚未验证。
+
+```bash
+PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
+python3 scripts/dev/gen_code_map.py --check
+ruff check src/ tests/
+ruff check --select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/autopilot/{_acceptance,_completion,_decisions,_events,_provenance,_resolution_signals,_store,slice_metrics}.py
+pyright src/ergora
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_rsi_policy.py tests/test_memory.py
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_autopilot.py -k 'adjudicat or review or distill or decision or automatic_swap or compaction_advisory or fenced_run_writes'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_handoff.py -k 'engineering_review_ledger or adjudicat or rotat or swap or non_owner or decision_replay or owner_decision_journal or committed_revision'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_storage_reliability.py -k 'acceptance or sandbox or landlock'
+PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src /usr/bin/python3 -m pytest -q -rs -n 6 tests/test_checkpoint_rollback.py
+PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.py
+python3 - <<'PY'
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+with TemporaryDirectory(dir=".pytest_cache") as site:
+    subprocess.run(["mkdocs", "build", "--strict", "--site-dir", site], check=True)
+    for page in ("index.html", "zh-CN/index.html"):
+        assert (Path(site) / page).is_file()
+PY
+```
+
+**Sibling Sweep** 对照有无所有者回执的首轮和复核路径。派发、自动验收、人工批准和历史读取共用准入核验。决策仅有一个提交入口，完成核验和观察器均要求原始顺序。验收报告、完成核验和修复卡共用生产者检查。路径列表用于生成材料，未发现其他用提交记录判定修复的路径。状态转换和查询共用预警选择逻辑，当前轮或归档轮已有运行测量时均停用预检提示。
+
+```bash
+git grep -nE 'context_sha256|review_carry_sha256|read_admitted_leaf_bindings|bind_frozen_review_requirements|verified_review_history|interpret_leaf\(' -- src/ergora/{autopilot,interfaces}
+git grep -nE 'planned_events|publish_decision_events|_commit_pending_decision|decision_events\(|decision_recorded|change_metrics|diff_paths|commits_since_baseline|producer_acceptance_passed|preflight_compaction_advisory|status_advisory\(' -- src/ergora/autopilot
+```
+
+以下章节仅记录此前各自版本的结果。第二轮前加固记录对应 `3f8be17f`。
+
 ## 计划 A 第二轮前加固
 
 修复卡要求候选提交通过主机命令验收，并获得独立的必需审查批准。工作流仍可在未配置命令的情况下完成。[经验资格和原因码](../improvement/retrospectives.md#运行边界上的本地经验)说明原始证明、更正和召回规则。观察器区分计量缺失和证据不完整。SQLite 在同一事务内判断写入、重复、过期和运行版本变化。
@@ -44,31 +88,6 @@ git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assign
 工作区修复经验取自冻结的执行图、密封的工作区捕获和原始审查结果。基准和诊断证据优先。试验必须在证据完整的情况下推进当前最优候选。仅有基准种子不能生成修复卡。
 
 经验提取使用关联工作树启动时的提交。停滞判断和修复经验提取共用捕获完整性检查。提取时按 Agent 结果上限检查结构化响应。写入者或审查者的证据不完整时不生成卡片。跳过不完整的上游诊断后，可以使用合格的写入者摘要。
-
-## 计划 A 第二轮验证
-
-本次提交在 Linux 上使用本地 Git 和模拟提供方。下列命令中，预设无差异，双语代码地图一致，Ruff 通过，Pyright 无错误和警告。五组源码测试依次通过 388、14、6、20、5 项，后四组分别未选中 317、142、322、23 项。严格模式文档构建通过。可选依赖检查见[测试治理](bundled-presets.md#测试治理第一阶段)。未验证真实提供方、安装、托管 CI 或独立计时套件。
-
-```bash
-PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
-PYTHONPATH=src python3 scripts/dev/gen_code_map.py --check
-ruff check src/ tests/
-pyright src/ergora
-PYTHONPATH=src pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py -q
-PYTHONPATH=src pytest tests/test_autopilot.py -k "prior_review or automatic_swap or swap_review_models or review_finding_ids or compaction_advisory or adjudicat" -q
-PYTHONPATH=src pytest tests/test_autopilot_handoff.py -k "engineering_review_ledger or adjudicat" -q
-PYTHONPATH=src pytest tests/test_rsi_policy.py tests/test_memory.py -k "distill_workspace_resolution or verified_resolution or resolution_requires or linked_worktree or incomplete" -q
-PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent or rollback_native_run_passes_observer_input_and_handoff" -q
-```
-
-**Sibling Sweep** 对照了裁决发布、回放、观察、复核准入和状态显示。发现观察器重复构造事件，状态显示直接读取账本，两处均已改用统一核验。工作区准入、转换后状态和查询共用基线与预警规则。开发、排障和优化流程都检查捕获完整性。试验投影仍沿用紧凑响应限制。别名搜索只命中新测试。
-
-```bash
-git grep -nE 'prior_adjudications|decision_record_details\(|ledger\.observation\(|carried_adjudications\(' -- src/ergora
-git grep -nE 'evidence_collection_limit_reached|trial_payload\(|status_advisory\(|admission_repo_scope\(|from pytest import raises|import pytest as ' -- src/ergora/autopilot tests/'*.py'
-```
-
-以下章节仅记录此前各自版本的结果。
 
 ## 在线读取与事件回放
 

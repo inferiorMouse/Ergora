@@ -53,7 +53,7 @@ def _is_valid_plan_entry(item: object) -> bool:
     return isinstance(name, str) and bool(name.strip()) and (name == "decision_recorded" or isinstance(item.get("details"), dict))
 
 
-def _validate_decision_plan(decision: dict[str, Any]) -> list[dict[str, Any]]:
+def _validate_decision_plan(decision: dict[str, Any]) -> None:
     plan_list = decision.get("planned_events")
     if not isinstance(plan_list, list) or not plan_list or any(not _is_valid_plan_entry(item) for item in plan_list):
         raise ValueError("Committed decision is missing required planned_events")
@@ -65,7 +65,6 @@ def _validate_decision_plan(decision: dict[str, Any]) -> list[dict[str, Any]]:
             raise ValueError("Fallback decision planned_events lacks provider_fallback_approved")
     elif decision.get("action") == "retry" and _provenance.QUOTA_RETRY_EVENT not in names:
         raise ValueError("Quota retry decision planned_events lacks quota_retry_approved")
-    return plan_list
 
 
 def _observed_decision_events(events: list[dict[str, Any]]) -> list[tuple[Any, int, Any, dict[str, Any]]]:
@@ -94,9 +93,8 @@ def _raw_events(directory: Path, run: dict) -> list[dict]:
         events.append(event)
     planned = []
     for decision in run["decision_history"]:
-        for slot, plan in enumerate(_validate_decision_plan(decision)):
-            details = _provenance.decision_record_details(decision) if plan["event"] == "decision_recorded" else plan["details"]
-            planned.append((decision["decision_id"], slot, plan["event"], details))
+        _validate_decision_plan(decision)
+        planned.extend(_provenance.decision_events(decision))
     if canonical_json_bytes(_observed_decision_events(events)) != canonical_json_bytes(planned):
         raise ValueError("Raw checkpoint events differ from committed decisions")
     return events

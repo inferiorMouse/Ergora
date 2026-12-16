@@ -3,7 +3,7 @@
 import json
 import re
 
-from ergora.autopilot import _agent_receipts, _rounds, _settlement
+from ergora.autopilot import _agent_receipts, _completion, _rounds, _settlement
 from ergora.autopilot.workspace import identity
 from ergora.definitions import graph_contracts
 from ergora.improvement import memory
@@ -43,7 +43,12 @@ def _change_rejection(receipt: dict, base: str) -> str | None:
             or receipt.get("baseline_head") != base or not memory.valid_commit(head)
             or not memory.valid_workspace_artifact(receipt.get("artifact_uri"), receipt.get("artifact_sha256"))):
         return "incomplete-evidence"
-    if head == base or not (receipt.get("commits_since_baseline") or receipt.get("diff_paths")):
+    metrics = receipt.get("change_metrics")
+    row = metrics.get("cumulative") if isinstance(metrics, dict) else None
+    if (not isinstance(row, dict) or row.get("status") != "ok" or row.get("base") != base or row.get("head") != head
+            or type(row.get("files")) is not int or row["files"] < 0 or not memory.valid_digest(row.get("inventory_sha256"))):
+        return "incomplete-evidence"
+    if head == base or row["files"] == 0:
         return "no-change"
     return None
 
@@ -55,17 +60,16 @@ def _host_rejection(run: dict, receipt: dict) -> str | None:
     if (admission.get("acceptance_command") is None or not admission.get("acceptance_command_sha256")
             or check is None or command is None):
         return "host-acceptance-not-configured"
-    head = receipt["round_end_head"]
     spec = admission["acceptance_command"]
     if (not isinstance(spec, dict) or not memory.valid_digest(admission["acceptance_command_sha256"])
-            or not isinstance(command, dict) or command.get("passed") is not True or command.get("integrity_errors")
-            or not isinstance(check, dict) or check.get("passed") is not True or check.get("executed") is not True
-            or check.get("sandboxed") is not True or check.get("exit_code") != 0 or check.get("timed_out") is not False
-            or check.get("mutated_workspace") is not False or check.get("needs_reconciliation")
-            or check.get("head") != head or check.get("post_head") != head
-            or any(command.get(k) != spec.get(k) or check.get(k) != spec.get(k) for k in ("argv", "isolation", "timeout_seconds"))):
+            or not isinstance(command, dict) or command.get("passed") is not True
+            or not _completion.acceptance_report_matches(command, spec)):
         return "host-acceptance-failed"
-    return None
+    try:
+        passed = _completion.producer_acceptance_passed(receipt, spec, "Workspace producer")
+    except ValueError:
+        return "host-acceptance-failed"
+    return None if passed else "host-acceptance-failed"
 
 
 def _approved(writer: dict, review: dict) -> bool:

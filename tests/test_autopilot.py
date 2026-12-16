@@ -9188,7 +9188,7 @@ def test_fenced_run_writes_and_event_callbacks(tmp_path):
             observed.append(json.loads(row[0]))
 
     def publish(index):
-        return _events.append_event(directory, "progress", {"index": index}, on_event=observe, decision_slot=("one", 0))
+        return _events.append_retry_event(directory, {"index": index}, retry_id="one", on_event=observe)
 
     with ThreadPoolExecutor(max_workers=4) as workers:
         repeated = list(workers.map(publish, range(8)))

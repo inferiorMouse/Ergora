@@ -6,13 +6,9 @@
 
 开发与工程审查预设统一了阻塞项的证据要求，限制复核阶段新增的结构性问题。通用审查技能改用可移植的图与集合规则。回滚的请求和 CLI 重放检查独立于可选 HTTP 依赖。[最佳实践](../operations/best-practices.md)说明如何选择工作流、拆分大型变更和记录裁决。
 
-[源码门禁](../architecture/testing.md)启用严格预期失败和限定范围的 `PT011`。临时基线登记 54 个长测试、151 个目标的 240 处私有补丁（含 9 个已审查目标的 14 处注入），以及 43 个文件中 179 处未核实异常原因的断言。清理时必须同步缩减基线。
+[源码门禁](../architecture/testing.md)启用严格预期失败和限定范围的 `PT011`。临时基线登记 53 个长测试、150 个目标的 239 处私有补丁（含 9 个已审查目标的 14 处注入），以及 43 个文件中 179 处未核实异常原因的断言。清理时必须同步缩减基线。
 
-第一轮整改补全了 `pytest.raises` 的直接导入和别名检查。[第二轮验证](graph-execution.md#计划-a-第二轮验证)中的回滚筛选通过 5 项，包含原生观察器与交接检查。另在未安装 FastAPI 的环境运行以下四项拆分检查。请求校验和 CLI 重放通过，只有两项 HTTP 检查跳过，24 项未选中。后续章节保留各自版本的历史结果。
-
-```bash
-PYTHONPATH=src pytest tests/test_checkpoint_rollback.py -k "rollback_decision_request or rollback_http_payload or rollback_cli_and_idempotent or rollback_http_and_idempotent" -q -rs
-```
+卫生检查覆盖直接导入和别名导入的 `pytest.raises`。[第三轮验证](graph-execution.md#计划-a-第三轮整改)记录了完整回滚套件在两种依赖环境中的结果和跳过原因。后续章节保留各自版本的历史结果。
 
 ## 复核与恢复
 

@@ -3499,8 +3499,11 @@ class TestEventLogAuthorityAndAuthSuppression:
         # 5. Round 2 erased fallback with target_round=None fails closed consistently against the event log!
         r2_dir = tmp_path / "autopilot" / "runs" / ("b" * 16)
         persistence.seed_run(r2_dir)
-        _store._events.append_event(r2_dir, _provenance.FALLBACK_APPROVED_EVENT, {"node": "root/review", "round": 2},
-                                    decision_slot=("dec-r2", 0))
+        persistence.replace_events(r2_dir, [{
+            "seq": 1, "timestamp": "2026-01-01T00:00:00Z", "run_id": r2_dir.name,
+            "event": _provenance.FALLBACK_APPROVED_EVENT, "decision_id": "dec-r2", "event_slot": 0,
+            "details": {"node": "root/review", "round": 2},
+        }])
         with pytest.raises(ValueError, match="absent from Autopilot run state"):
             _provenance.verified_leaf_fallback_decision(
                 {"run_id": r2_dir.name, "round": 2, "decision_history": []},

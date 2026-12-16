@@ -105,30 +105,13 @@ def _evaluate_acceptance_leaf_check(
     if err is not None:
         detail = f"capture_verification_failed: {err}"
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
-    receipt = verified[0] if verified is not None else None
-    acc = receipt.get("acceptance_check") if isinstance(receipt, dict) else None
-    end_head = receipt.get("round_end_head") if isinstance(receipt, dict) else None
-    if (
-        not isinstance(acc, dict)
-        or acc.get("argv") != expected["argv"]
-        or acc.get("isolation") != expected["isolation"]
-        or acc.get("timeout_seconds") != expected["timeout_seconds"]
-        or bool(acc.get("expose_output", False)) != bool(expected.get("expose_output", False))
-        or acc.get("head") != end_head
-    ):
-        detail = "missing_or_mismatched_acceptance_receipt"
-        return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
-    passed = (
-        acc.get("executed") is True
-        and acc.get("sandboxed") is True
-        and acc.get("passed") is True
-        and acc.get("exit_code") == 0
-        and acc.get("timed_out") is False
-        and acc.get("mutated_workspace") is False
-        and isinstance(end_head, str)
-        and bool(end_head)
-        and acc.get("post_head") == end_head
-    )
+    receipt = verified[0] if verified is not None else {}
+    try:
+        passed = _completion.producer_acceptance_passed(receipt, expected, path)
+    except ValueError as error:
+        detail = str(error)
+        return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, detail
+    acc = receipt["acceptance_check"]
     row = {
         "node": path,
         "passed": passed,

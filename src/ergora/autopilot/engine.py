@@ -1211,7 +1211,7 @@ def start_run(
             _routing.verify_run_binding(state, run)
             if owner_clock is not None:
                 run["owner_clock"] = owner_clock
-                bindings["context_sha256"] = canonical_sha256(run["initial_context"])
+            _provenance.bind_context(bindings, run)
             admission["leaf_bindings_sha256"] = canonical_sha256(bindings)
             if "tool_bindings" in admission:
                 admission["tool_clock"] = tool_nodes.grant_clock(config["budget"]["wall_seconds"])
@@ -1221,7 +1221,7 @@ def start_run(
                     **tool_nodes.benchmark_grant(run)})
             if admission.get("leaf_skills"):
                 workflow_definitions.seal_attachment_manifest(checked)
-            persisted = _store.save_run_state(run_dir, run, opening=(bindings, timeout_record), on_event=opts.on_event)
+            persisted = _store.open_run_state(run_dir, run, opening=(bindings, timeout_record), on_event=opts.on_event)
             state_persisted = True
         staging.close()
         if not opts.auto_advance:
@@ -1642,7 +1642,8 @@ def _commit_pending_decision(
         )
     decision_ctx = replace(ctx, preverified_captures=preverified_captures) if preverified_captures is not None else ctx
     entry = _decisions.apply_decision(decision_ctx, run, request)
-    persisted = _store.save_run_state(ctx.run_dir, run)
+    events = _provenance.decision_events(entry)
+    persisted = _store.save_run_state(ctx.run_dir, run, decision_events=events, on_event=ctx.on_event)
     if request.action in ("rollback", "abort"):
         ws_rollback.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
     return persisted, entry
@@ -1708,9 +1709,9 @@ def _decide_run_locked_once(
                 request.require_match(entry)
             except ValueError as error:
                 raise AutopilotConflictError(str(error)) from error
+            _provenance.verify_decision_events(ctx.run_dir, run, entry)
             if entry.get("action") in ("rollback", "abort"):
                 ws_rollback.clear_rollback_intent(ctx.run_dir, str(entry["decision_id"]))
-        _decisions.publish_decision_events(ctx, entry)
         resumable = run["status"] == "running" and run["decision_history"][-1]["decision_id"] == entry["decision_id"]
         return run, resumable
 
