@@ -30,7 +30,7 @@ from ergora.autopilot._types import (
     LeafRunner,
 )
 from ergora.definitions import workflows as workflow_definitions
-from ergora.development.review import ledger
+from ergora.development.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, check_document_tree
 from ergora.storage.state import State, file_lock, is_transient_sqlite_error, now, owner_epoch
 
@@ -314,16 +314,30 @@ def _encode_run_state(projection: dict, label: str) -> bytes:
 def _check_settled_review_budget(projection: dict) -> None:
     """Reserve the inherited ledger in both locations before publishing a follow-up."""
     context = projection.get("initial_context", {})
-    if not (prior := context.get("prior_review")) or projection.get("acceptance_report"):
+    if not context.get("prior_review") or projection.get("acceptance_report"):
         return
-    # New reviews are unknown. Every inherited ID still needs at least the shortest state.
-    history = {
-        "rounds": [*prior, {**ledger.candidate(context), "reviews": []}],
-        "states": dict.fromkeys(ledger.latest(prior), "open"),
+    leaves = [leaf for leaf in projection["leaves"] if leaf["role"] == "reviewer"]
+    reviewers = [(leaf["path"], leaf["path"].rsplit("/", 1)[-1]) for leaf in leaves]
+    history = ledger.minimum_followup_ledger(context, reviewers)
+    results, verdicts, provenance = [], [], []
+    for leaf, review in zip(leaves, history["rounds"][-1]["reviews"], strict=True):
+        row = {
+            "node": leaf["path"], "short_node": leaf["short_path"], "role": leaf["role"], "status": "completed",
+            "agent_run_id": review["run_id"], "input_digest": "0" * 64, "output_sha256": review["result_sha256"],
+            "summary": "x", "verdict": review["verdict"],
+        }
+        results.append(row)
+        verdicts.append(findings.review_row(row, leaf))
+        provenance.append({k: v for k, v in review["provenance"].items() if k != "rotation_achieved"})
+    budget = projection["config"]["budget"]
+    report = {
+        **{key: projection[key] for key in ("run_id", "project", "workflow", "round", "manifest_digest")},
+        "schema_version": 1, "goal": context["goal"], "max_rounds": budget["max_rounds"],
+        "execution_elapsed_seconds": 0.0, "budget_wall_seconds": budget["wall_seconds"],
+        "all_reviews_approved": True, "leaf_results": results, "review_verdicts": verdicts,
+        "review_provenance": provenance, "review_ledger": history,
     }
-    if adjudications := context.get("prior_adjudications"):
-        history["adjudications"] = adjudications
-    projected = {**projection, "acceptance_report": {"review_ledger": history}}
+    projected = {**projection, "acceptance_report": report}
     label = "Projected settled Autopilot run state"
     check_document_tree(json.loads(_encode_run_state(projected, label)), label)
 
@@ -340,13 +354,13 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
     projection.pop("fencing_epoch", None)
     _records.run_round(projection)
     encoded = _encode_run_state(projection, "Autopilot run state")
-    if options.opening:
-        _check_settled_review_budget(projection)
     if ("owner_clock" in run) != _owner_receipts.requires_owner_receipts(directory):
         raise ValueError("Owner-backed Autopilot state requires its original owner receipts")
     if "owner_clock" in run:
         projection["owner_history"] = _owner_receipts.extend(directory, projection, epoch)
         encoded = canonical_json_bytes(projection)
+    if options.opening:
+        _check_settled_review_budget(projection)
     # The reader bounds the whole JSON tree, including separately budgeted owner receipts.
     check_document_tree(json.loads(encoded), "Autopilot run state")
     params = (run["status"], json.dumps(owner_epoch()), encoded.decode(), body["updated_at"], run["run_id"], run["project"])

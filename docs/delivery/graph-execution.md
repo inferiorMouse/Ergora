@@ -6,13 +6,13 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Plan A round 4 remediation
 
-### Round 6 fixes and verification
+### Round 7 fixes and verification
 
-Dispatch and observation reject `leaf_depends_on` on stored leaves. The two-reviewer regression keeps `depends_on` intact and injects an empty dependency list only on the reviewer reporting incomplete evidence. The observer rejects the record and emits no `verified_resolution`.
+Before opening a follow-up, admission budgets for both copies of the prior rounds and adjudications, the candidate, inherited finding states and each reviewer's ledger, result, verdict and provenance entries. Each uncleared P0/P1 needs a disposition with at least one citation from its assigned reviewer. The projection includes the opening owner receipt when present. The byte and JSON tree checks run again at save time because new responses can add more data.
 
-Before the first follow-up write, admission projects the minimum storage needed at settlement. Both the initial context and the acceptance ledger retain prior rounds and adjudications. The ledger also includes candidate metadata and space for each inherited finding's state. Across four reviewers, duplicating 1,080,000 bytes of dismissed evidence or a history of over 50,000 JSON values exceeds the 2,097,152-byte or 100,000-value limit respectively. Both cases leave no follow-up record and launch zero reviewers. The 960,000-byte control settles and reopens. New responses have unknown sizes, so the full checks still run at save time.
+Four reviewers reported 200 open P1s each. With 25 citations per finding, the 800 mandatory dispositions add at least 6,400 values, taking the projection over 100,000. Admission launched no reviewers and saved no follow-up. With 23 citations per finding, all four reviewers returned 200 verified dispositions each. The completed run reopened with all 800 states verified. Two copies of 1,080,000 bytes of dismissed evidence exceed the 2,097,152-byte limit. The 960,000-byte control still passes.
 
-Follow-up and observation both reject two intact decisions reversed against the original journal. `settled` checks the rounds list before slicing. Individual decision verification no longer returns an unused event list.
+Both history verification and observation reject an injected `leaf_depends_on=[]` on a stored independent reviewer. The operator adjudication API no longer accepts a provenance switch. Only carried history can supply provenance.
 
 The table records Linux source checks on this commit. A dash marks a filtered parallel run where pytest did not report deselections. Presets and both code maps matched. Ruff and extended complexity checks passed. Pyright reported zero errors and warnings. Both locales built in strict mode. The tests used local Git, substitute providers and test sandbox policies. Live providers, production isolation, installation, hosted CI and the next four-axis review remain unverified.
 
@@ -21,13 +21,13 @@ The table records Linux source checks on this commit. A dash marks a filtered pa
 | Governance, presets, packets, metrics, experience and shared cases | 468 | 0 | 0 |
 | RSI policy and memory | 368 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| Handoff | 26 | 0 | 137 |
+| Handoff | 29 | 0 | 137 |
 | Storage and sandbox | 18 | 0 | 35 |
 | Checkpoint rollback with FastAPI and MCP | 28 | 0 | 0 |
 | System Python rollback without FastAPI (two HTTP cases) or MCP (one handoff) | 25 | 3 | 0 |
 | Quota and provenance | 60 | 0 | 0 |
 | Workspace trials, timeouts, artifacts and repository views | 22 | 0 | — |
-| Full Autopilot and handoff suites, including both filtered selections above | 494 | 0 | 0 |
+| Full Autopilot and handoff suites, including both filtered selections above | 497 | 0 | 0 |
 
 ```bash
 source .venv-dev/bin/activate
@@ -77,7 +77,7 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** compared resolution, incident projection, views, preverification, projections, task context and engine ancestry readers. Only the handoff manifest writes the alternate field, with zero writers on persisted leaves. Of opening, ordinary and transactional saves, only opening needs the pre-dispatch projection. Follow-up and observation share journal verification. Neither replay nor fallback uses the individual verifier's return value. Only `settled` slices the rounds prefix.
+**Sibling Sweep** compared opening, ordinary and transactional saves. Only opening needs the projection. Blocker ownership, briefs, response validation, settlement and budgeting share `_required`. All 13 calls to `bind_frozen_review_requirements` across seven modules now reject the alternate dependency field. Only the handoff manifest writes it. No callers passed the removed option to `normalize_adjudications`.
 
 ```bash
 git grep -nE 'leaf_depends_on|ancestors_map\(' -- src/ergora

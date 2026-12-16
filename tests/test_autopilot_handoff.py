@@ -3105,13 +3105,16 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-@pytest.mark.parametrize(("evidence_bytes", "citations", "error"), [
-    (270_000, 0, "2097152 byte limit"),
-    (0, 128, "100000 values"),
-    (240_000, 0, None),
+@pytest.mark.parametrize(("evidence_bytes", "citations", "blockers", "error"), [
+    (270_000, 0, 0, "2097152 byte limit"),
+    (0, 128, 0, "100000 values"),
+    (240_000, 0, 0, None),
+    # Two copies of 800 findings plus states fit. Mandatory dispositions add 6,400 values.
+    (0, 25, 200, "100000 values"),
+    (0, 23, 200, None),
 ])
 def test_engineering_review_ledger_followup_storage_budget(
-    review_ledger_candidates, tmp_path, evidence_bytes, citations, error,
+    review_ledger_candidates, tmp_path, evidence_bytes, citations, blockers, error,
 ):
     state, config, _, start = review_ledger_candidates
     config["budget"]["max_prompt_bytes"] = 196_608
@@ -3123,9 +3126,18 @@ with open({str(calls)!r}, 'a') as stream:
     print(axis, file=stream)
 response = dict(findings=[], evidence=[], limitations=[])
 decision = 'approve'
-if '"re_review":' not in prompt:
+if '"re_review":' in prompt:
+    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+    assert len(brief['required_dispositions']) == {blockers}
+    response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'])
+                                for fid in brief['required_dispositions']]
+else:
     row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
-    if {evidence_bytes}:
+    if {blockers}:
+        decision = 'request-changes'
+        response['findings'] = [dict(row, severity='P1', trigger='Negative size', line=i, evidence_refs=['a'] * {citations})
+                                for i in range(1, {blockers} + 1)]
+    elif {evidence_bytes}:
         decision = 'request-changes'
         response.update(findings=[dict(row, severity='P1', trigger='Negative size')], evidence=['x' * {evidence_bytes}])
     else:
@@ -3141,6 +3153,8 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
                  for key in history["states"]]
         assert len(items) == 4
         engine.decide_run(state, run_id, "approve", engine.DecisionOptions(finding_adjudications=items))
+    elif blockers:
+        assert len(history["states"]) == 4 * blockers and set(history["states"].values()) == {"open"}
     else:
         assert len(history["states"]) == 4 * 84
     initial_calls = calls.read_text().splitlines()
@@ -3154,8 +3168,24 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
         second = start(2, run_id, "verified", reviewer_cli=reviewer)
         reopened = engine.inspect_run(State(state.root), second["run_id"])
         assert reopened["status"] == "completed"
-        assert reopened["acceptance_report"]["review_ledger"]["rounds"][:-1] == history["rounds"]
+        settled = reopened["acceptance_report"]["review_ledger"]
+        assert settled["rounds"][:-1] == history["rounds"]
+        assert settled["states"] == dict.fromkeys(history["states"], "verified" if blockers else "dismissed")
         assert len(calls.read_text().splitlines()) == 8
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_non_owner_review_rejects_shadow_dependencies(review_ledger_candidates):
+    state, _, _, start = review_ledger_candidates
+    run_id = start(1, None, "open")["run_id"]
+    accepted = engine.decide_run(state, run_id, "approve")
+    assert "owner_clock" not in accepted and accepted["leaves"][0]["depends_on"] == []
+    assert engine.verified_review_history(state, accepted)[0]
+    changed = mutate_run(state, run_id, lambda doc: doc["leaves"][0].update(leaf_depends_on=[]))
+    with pytest.raises(ValueError, match="dependencies differ from its frozen graph"):
+        engine.verified_review_history(state, changed)
+    with pytest.raises(ValueError, match="dependencies differ from its frozen graph"):
+        observer_input.read(state, accepted["project"], run_id, accepted["admission"]["coverage"]["root_digest"])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")

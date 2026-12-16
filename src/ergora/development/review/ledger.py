@@ -46,11 +46,11 @@ def _adjudication(item: dict, *, allow_provenance: bool) -> dict[str, str]:
             **{key: _text(item, key, 128) for key in _PROVENANCE & item.keys()}}
 
 
-def normalize_adjudications(items: Sequence[dict], *, allow_provenance: bool = False) -> tuple[dict[str, str], ...]:
+def normalize_adjudications(items: Sequence[dict]) -> tuple[dict[str, str], ...]:
     """Canonicalize one operator decision. A review chain may contain many such decisions."""
     if not isinstance(items, Sequence) or not 1 <= len(items) <= 64:
         raise ValueError("Expected 1 to 64 finding adjudications")
-    rows = [_adjudication(item, allow_provenance=allow_provenance) for item in items]
+    rows = [_adjudication(item, allow_provenance=False) for item in items]
     if len({row["finding_id"] for row in rows}) != len(rows):
         raise ValueError("Duplicate finding_id in adjudications")
     return tuple(sorted(rows, key=lambda row: row["finding_id"]))
@@ -271,6 +271,35 @@ def _valid_new_blocker(row: dict, prior: dict, dispositions: dict) -> bool:
 
 def _required(prior: dict) -> set[str]:
     return {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] not in CLEARED_STATES}
+
+
+def minimum_followup_ledger(context: dict, reviewers: Sequence[tuple[str, str]]) -> dict:
+    """Budget mandatory fields only. Independent shortest values are never review evidence."""
+    prior = context["prior_review"]
+    adjudications = context.get("prior_adjudications", [])
+    current = latest(prior, adjudications)
+    states = {key: item["state"] for key, item in current.items()}
+    dispositions: dict[str, list[dict]] = {path: [] for path, _ in reviewers}
+    for key in sorted(_required(current)):
+        states[key] = "open"
+        dispositions[current[key]["reviewer_instance"]].append(
+            {"finding_id": key, "state": "open", "evidence_refs": ["x"]}
+        )
+    record = candidate(context)
+    reviews = []
+    for path, axis in reviewers:
+        provenance = {
+            "node": path, "declared_backend": "x", "declared_model": "x", "effective_backend": "x",
+            "effective_model": "x", "substituted": False, "fallback_decision_id": None, "fallback_reason": None,
+        }
+        reviews.append({
+            "reviewer_instance": path, "axis": axis, "run_id": "0" * 32, "result_sha256": "0" * 64,
+            "source_digest": record["source_digest"], "manifest_digest": "0" * 64, "effort": None,
+            "provenance": {**provenance, "rotation_achieved": True}, "verdict": "approve",
+            "findings": [], "evidence": [], "dispositions": dispositions[path],
+        })
+    return {"rounds": [*prior, {**record, "reviews": reviews}], "states": states,
+            **({"adjudications": adjudications} if adjudications else {})}
 
 
 def validate_followup(document: dict, prior: dict, verdict: str) -> bool:

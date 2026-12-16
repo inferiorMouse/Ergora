@@ -440,6 +440,9 @@ def bind_frozen_review_requirements(
     leaves = run["leaves"]
     require_unique_leaf_paths(instances, "Frozen Autopilot manifest")
     require_unique_leaf_paths(leaves, "Stored Autopilot run")
+    for leaf in leaves:
+        if "leaf_depends_on" in leaf:
+            raise ValueError(f"Autopilot leaf {leaf['path']} dependencies differ from its frozen graph")
     agents = {instance["path"]: instance for instance in instances}
     bound_leaves = [_bind_manifest_leaf(leaf, agents, run["run_id"]) for leaf in leaves]
     manifest_reviewers = {path for path, instance in agents.items() if instance.get("role") == "reviewer"}
