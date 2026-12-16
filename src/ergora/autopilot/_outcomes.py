@@ -12,7 +12,7 @@ from typing import Any
 
 from ergora.agents import mcp_audit, run_delivery, run_inspection
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
-from ergora.autopilot import _agent_receipts, _routing
+from ergora.autopilot import _agent_receipts, _routing, external_ops
 from ergora.autopilot._types import MAX_SUMMARY_CHARS, DispatchTicket, LeafOutcome, RunVerificationPolicy
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -59,17 +59,45 @@ def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, An
     return str(kind), dict(raw_diag) if isinstance(raw_diag, dict) else None
 
 
-def _review_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | None]:
+def _leaf_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | None]:
     def validate(result: dict, delivery: dict) -> dict | None:
-        try:
-            _agent_receipts.validate_review_delivery(result, ticket.leaf["role"], ticket, delivery)
-        except (mcp_audit.IncompleteResourceCoverageError, _agent_receipts.InvalidTrialFeedbackError) as error:
-            kind = (mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY if isinstance(error, mcp_audit.IncompleteResourceCoverageError)
-                    else _agent_receipts.INVALID_TRIAL_FEEDBACK)
-            return {"failure_kind": kind, "error": str(error), "diagnostic": error.diagnostic()}
+        if ticket.trial_review or ticket.mode == "task-mcp":
+            try:
+                _agent_receipts.validate_review_delivery(result, ticket.leaf["role"], ticket, delivery)
+            except (mcp_audit.IncompleteResourceCoverageError, _agent_receipts.InvalidTrialFeedbackError) as error:
+                kind = (
+                    mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY
+                    if isinstance(error, mcp_audit.IncompleteResourceCoverageError)
+                    else _agent_receipts.INVALID_TRIAL_FEEDBACK
+                )
+                return {"failure_kind": kind, "error": str(error), "diagnostic": error.diagnostic()}
+        if ticket.workspace_dir is not None:
+            try:
+                external_ops.extract_agent_external_wait(result)
+            except ValueError as error:
+                msg = external_ops.format_external_wait_error(error)
+                return {"failure_kind": external_ops.INVALID_EXTERNAL_WAIT, "error": msg, "diagnostic": {"error": msg}}
         return None
 
     return validate
+
+
+def apply_external_wait(outcome: LeafOutcome, document: dict[str, Any] | None) -> LeafOutcome:
+    """Attach a validated external_wait handoff or map malformed handoffs to invalid_external_wait."""
+    try:
+        handoff = external_ops.extract_agent_external_wait(document)
+    except ValueError as error:
+        msg = external_ops.format_external_wait_error(error)
+        return LeafOutcome(
+            status="failed",
+            summary=msg,
+            response_excerpt=outcome.response_excerpt,
+            error=msg,
+            elapsed_seconds=outcome.elapsed_seconds,
+            failure_kind=external_ops.INVALID_EXTERNAL_WAIT,
+            failure_diagnostic={"error": msg},
+        )
+    return replace(outcome, external_wait_handoff=handoff) if handoff is not None else outcome
 
 
 def outcome_from_custom_runner(
@@ -191,7 +219,7 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
         )
         return _reconciliation_outcome("needs_reconciliation", msg)
     summary, verdict, excerpt = _agent_receipts.extract_structured_fields(result_document, target.role)
-    return LeafOutcome(
+    outcome = LeafOutcome(
         status="succeeded",
         summary=summary or "(completed)",
         verdict=verdict,
@@ -199,6 +227,9 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
         response_excerpt=excerpt,
         elapsed_seconds=_extract_observed_elapsed_seconds(observed),
     )
+    if target.policy is not None and target.policy.allow_external_wait:
+        return apply_external_wait(outcome, result_document)
+    return outcome
 
 
 _TRANSPORT_DROP = re.compile(

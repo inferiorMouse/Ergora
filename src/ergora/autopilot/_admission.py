@@ -465,6 +465,8 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("campaign_time", None)
     nstate.pop("failure_kind", None)
     nstate.pop("failure_diagnostic", None)
+    nstate.pop("external_wait", None)
+    nstate.pop("elapsed_charged", None)
 
 
 def record_skill_attachments(admission: dict[str, Any], mandatory: list[str], optional: list[str]) -> None:

@@ -139,49 +139,93 @@ def stop_flag_present(directory: Path) -> bool:
     return _stop_request(directory) is not None
 
 
+class ThrottledPoll:
+    """Throttled monotonic stop/liveness poll that permanently latches True once check() triggers.
+
+    In-process STOPs bypass the time throttle via `_STOP_WRITE_SEQ`; `.fresh()` forces an
+    unthrottled check at final submission fences.
+    """
+
+    def __init__(
+        self,
+        check: Callable[[], bool],
+        *,
+        immediate: Callable[[], bool] | None = None,
+        interval: float = _STOP_POLL_INTERVAL_SECONDS,
+    ) -> None:
+        self._check = check
+        self._immediate = immediate
+        self._interval = interval
+        self._lock = Lock()
+        self._last_check: float | None = None
+        self._last_seq = -1
+        self._stopped = False
+        self._transient_errors = 0
+
+    def __call__(self) -> bool:
+        if self._immediate is not None and self._immediate():
+            return True
+        with self._lock:
+            if self._stopped:
+                return True
+            with _STOP_WRITE_LOCK:
+                seq = _STOP_WRITE_SEQ
+            now_t = time.monotonic()
+            if self._last_check is not None and seq == self._last_seq and (now_t - self._last_check) < self._interval:
+                return False
+            try:
+                present = self._check()
+            except sqlite3.OperationalError as error:
+                if not is_transient_sqlite_error(error, allow_locked=True):
+                    raise
+                self._transient_errors += 1
+                if self._transient_errors > _MAX_CONSECUTIVE_STOP_POLL_ERRORS:
+                    raise
+                self._last_check = now_t
+                self._last_seq = seq
+                return False
+            self._transient_errors = 0
+            self._last_check = now_t
+            self._last_seq = seq
+            self._stopped = present
+            return present
+
+    def fresh(self) -> bool:
+        """Perform an unthrottled live check without reusing a cached negative observation."""
+        if self._immediate is not None and self._immediate():
+            return True
+        with self._lock:
+            if self._stopped:
+                return True
+            with _STOP_WRITE_LOCK:
+                seq = _STOP_WRITE_SEQ
+            now_t = time.monotonic()
+            present = self._check()
+            self._transient_errors = 0
+            self._last_check = now_t
+            self._last_seq = seq
+            self._stopped = present
+            return present
+
+
+def make_throttled_poll(
+    check: Callable[[], bool],
+    *,
+    immediate: Callable[[], bool] | None = None,
+    interval: float = _STOP_POLL_INTERVAL_SECONDS,
+) -> ThrottledPoll:
+    """Create a monotonic throttled poll that latches True and supports `.fresh()` at submit fences."""
+    return ThrottledPoll(check, immediate=immediate, interval=interval)
+
+
 def make_stop_poll(
     directory: Path,
     stop_requested: Callable[[], bool] | None = None,
     *,
     interval: float = _STOP_POLL_INTERVAL_SECONDS,
-) -> Callable[[], bool]:
+) -> ThrottledPoll:
     """Throttle DB stop-flag polling while keeping in-process writes and callbacks immediate."""
-    poll_lock = Lock()
-    last_check: float | None = None
-    last_seq = -1
-    stopped = False
-    transient_errors = 0
-
-    def poll() -> bool:
-        nonlocal last_check, last_seq, stopped, transient_errors
-        if stop_requested is not None and stop_requested():
-            return True
-        with poll_lock:
-            if stopped:
-                return True
-            with _STOP_WRITE_LOCK:
-                seq = _STOP_WRITE_SEQ
-            now_t = time.monotonic()
-            if last_check is not None and seq == last_seq and (now_t - last_check) < interval:
-                return False
-            try:
-                present = stop_flag_present(directory)
-            except sqlite3.OperationalError as error:
-                if not is_transient_sqlite_error(error, allow_locked=True):
-                    raise
-                transient_errors += 1
-                if transient_errors > _MAX_CONSECUTIVE_STOP_POLL_ERRORS:
-                    raise
-                last_check = now_t
-                last_seq = seq
-                return False
-            transient_errors = 0
-            last_check = now_t
-            last_seq = seq
-            stopped = present
-            return present
-
-    return poll
+    return make_throttled_poll(lambda: stop_flag_present(directory), immediate=stop_requested, interval=interval)
 
 
 def write_stop_flag(directory: Path, run_id: str, reason: str) -> dict[str, Any]:
@@ -229,7 +273,10 @@ def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | No
     for snapshot in (*run.get("round_history", ()), run):
         for path, node in snapshot.get("node_states", {}).items():
             status = node.get("status")
-            if status in ("completed", "failed", "cancelled") and (node.get("last_run_id") or status == "completed"):
+            if (
+                (status in ("completed", "failed", "cancelled") or (status == "waiting_external" and node.get("external_wait")))
+                and (node.get("last_run_id") or status == "completed")
+            ):
                 attempt = node.get("last_run_id") or node.get("attempts") or node.get("completed_round")
                 seconds = node.get("elapsed_seconds")
                 timings[path, attempt] = round(seconds * 1000) if seconds is not None else None
@@ -245,12 +292,19 @@ def resource_summary(run: dict[str, Any], directory: Path) -> dict[str, int | No
             "completed_leaves": len(completed), "round_index": run.get("round")}
 
 
-def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict, dict] | None = None,
-                   changes: Iterable[tuple[str, dict]] = (), on_event=None) -> dict[str, Any]:
+@dataclass(frozen=True)
+class _SaveRunOptions:
+    opening: tuple[dict, dict] | None = None
+    changes: tuple[tuple[str, dict], ...] = ()
+    on_event: Any = None
+    write_db: Callable[[sqlite3.Connection], Any] | None = None
+
+
+def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOptions) -> dict[str, Any]:
     """Prepare frozen artifacts before taking the writer, then compare and advance the original epoch."""
     state = _records.database(directory, write=True)
     epoch = run.get("fencing_epoch")
-    valid_epoch = epoch is None if opening else type(epoch) is int and epoch > 0
+    valid_epoch = epoch is None if options.opening else type(epoch) is int and epoch > 0
     if directory.name != run["run_id"] or not valid_epoch:
         raise AutopilotConflictError("Invalid Autopilot run identity or fencing epoch")
     body = {**run, "resource_meter": resource_summary(run, directory), "updated_at": now()}
@@ -265,12 +319,11 @@ def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict,
         projection["owner_history"] = _owner_receipts.extend(directory, projection, epoch)
         encoded = canonical_json_bytes(projection)
     params = (run["status"], json.dumps(owner_epoch()), encoded.decode(), body["updated_at"], run["run_id"], run["project"])
-    frozen = tuple(canonical_json_bytes(item).decode() for item in opening) if opening else ()
+    frozen = tuple(canonical_json_bytes(item).decode() for item in options.opening) if options.opening else ()
     events = []
-    changes = tuple(changes)
     with state.transaction() as db:
-        _records.check_stop(db, run, changes)
-        if opening:
+        _records.check_stop(db, run, options.changes)
+        if options.opening:
             inserted = db.execute(
                 "INSERT INTO autopilot_runs(status,owner_epoch,document,updated_at,run_id,project,admission_bindings,timeout_policy) "
                 "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING",
@@ -284,10 +337,24 @@ def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict,
             "WHERE run_id=? AND project=? AND fencing_epoch=?", (*params, epoch),
         ).rowcount:
             raise _records.StaleEpochError()
-        events.extend(_events.insert(db, directory.name, kind, details) for kind, details in changes)
+        if options.write_db is not None:
+            options.write_db(db)
+        events.extend(_events.insert(db, directory.name, kind, details) for kind, details in options.changes)
     run["fencing_epoch"] = body["fencing_epoch"] = (epoch or 0) + 1
-    _events.notify(on_event, *events)
+    _events.notify(options.on_event, *events)
     return body
+
+
+def save_run_state(directory: Path, run: dict[str, Any], *, opening: tuple[dict, dict] | None = None,
+                   changes: Iterable[tuple[str, dict]] = (), on_event=None) -> dict[str, Any]:
+    """Prepare frozen artifacts before taking the writer, then compare and advance the original epoch."""
+    return _persist_run_state(directory, run, _SaveRunOptions(opening=opening, changes=tuple(changes), on_event=on_event))
+
+
+def save_run_state_with_tx(directory: Path, run: dict[str, Any], write_db: Callable[[sqlite3.Connection], Any], *,
+                           changes: Iterable[tuple[str, dict]] = (), on_event=None) -> dict[str, Any]:
+    """Persist run state, domain SQLite writes, and events in one fenced transaction."""
+    return _persist_run_state(directory, run, _SaveRunOptions(changes=tuple(changes), on_event=on_event, write_db=write_db))
 
 
 def _opening_events(db, run):

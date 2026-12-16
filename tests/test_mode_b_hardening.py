@@ -20,7 +20,9 @@ from ergora.autopilot import (
     _tasks,
     _tickets,
     engine,
+    external_ops,
     handoff,
+    observer_input,
 )
 from ergora.autopilot.workspace import acceptance as ws_acceptance
 from ergora.autopilot.workspace import capture as ws_capture
@@ -31,6 +33,7 @@ from ergora.autopilot.workspace import sandbox as ws_sandbox
 from ergora.autopilot.workspace import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import workflows
+from ergora.interfaces import cli
 from ergora.storage.state import State
 
 pytestmark = [
@@ -644,3 +647,602 @@ def test_stagnation_advisory_ignores_prose_keywords_on_valid_measured_discards(c
     assert run["status"] == "awaiting_acceptance"
     advisory = run.get("stagnation_advisory")
     assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2
+
+
+@pytest.mark.parametrize(
+    ("sequence", "expect_triggered"),
+    [
+        (("falsified_diagnostic", "falsified_diagnostic"), True),
+        (("falsified_diagnostic", "discard"), True),
+        (("pure_diagnostic", "pure_diagnostic"), False),
+    ],
+    ids=["two_falsified_diagnostics", "falsified_then_discard", "two_pure_profiling_diagnostics"],
+)
+def test_stagnation_advisory_counts_falsified_diagnostic_rounds_but_not_pure_profiling(campaign, sequence, expect_triggered):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": len(sequence)}
+
+    def runner(req):
+        path, number = req["leaf"]["path"], req["round"]
+        kind = sequence[number - 1]
+        if path == "root/execute" and kind == "discard":
+            commit(repo, number)
+        if path != "root/review":
+            return {"status": "succeeded", "summary": "Done"}
+        disposition = "discard_to_incumbent" if kind == "discard" else "diagnostic_only"
+        constraints = [f"Candidate {number} regressed throughput by 4%"] if kind == "falsified_diagnostic" else []
+        review = trial_review(
+            git(repo, "rev-parse", "HEAD"),
+            baseline,
+            disposition,
+            constraints=constraints,
+            delta=f"Round {number} measured delta",
+        )
+        return {"status": "succeeded", "verdict": "request-changes", "result": review}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
+    notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
+    if expect_triggered:
+        advisory = run.get("stagnation_advisory")
+        assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2
+        assert len(notices) == 1
+    else:
+        assert "stagnation_advisory" not in run and notices == []
+
+
+def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None, require_file: tuple[str, str] | None = None):
+    argv, stdin_text = workspace_reply(request, reply)
+    program = argv[2].replace(
+        "'structured_output': reply}}",
+        "'structured_output': reply, 'usage': {'input_tokens': 100, 'output_tokens': 20, 'total_tokens': 120}}}",
+    )
+    prefix = ""
+    if drop_file is not None:
+        name, text = drop_file
+        prefix += (
+            f"import os, pathlib; (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).write_text({text!r}, encoding='utf-8'); "
+        )
+    if require_file is not None:
+        name, expected = require_file
+        prefix += (
+            f"import os, pathlib; "
+            f"actual = (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).read_text(encoding='utf-8'); "
+            f"assert actual == {expected!r}, actual; "
+        )
+    argv[2] = prefix + program
+    return argv, stdin_text
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(campaign, monkeypatch, capsys):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": 1, "wall_seconds": 60}
+    now_t = [1000.0]
+    exec_calls: list[dict[str, object]] = []
+    candidate_head: list[str] = []
+    run_id_holder: list[str] = []
+
+    def command(self, request):
+        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
+        if request.role == "experiment-planner":
+            now_t[0] += 2.0
+            return _metered_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Test candidate"}})
+        if request.role == "implementer":
+            attempt_idx = len(exec_calls) + 1
+            if attempt_idx == 1:
+                now_t[0] += 12.0
+                c1 = commit(repo, 1)
+                candidate_head.append(c1)
+                exec_calls.append({"attempt": 1, "prompt": request.prompt})
+                payload = {
+                    "external_wait": {
+                        "provider": "slurm-gpu",
+                        "external_handle": "job-42",
+                        "summary": "Queued 8xGPU benchmark",
+                        "resume_hint": "Read metrics.json",
+                    }
+                }
+                return _metered_workspace_reply(
+                    request,
+                    {"summary": "Queued", "artifacts": {"response": json.dumps(payload)}},
+                    drop_file=("pre_pause_receipt.txt", "pinned-candidate=C1\n"),
+                )
+            now_t[0] += 5.0
+            live = engine.inspect_run(state, run_id_holder[0])
+            exec_calls.append({
+                "attempt": attempt_idx,
+                "prompt": request.prompt,
+                "retry_context": dict(live["node_states"]["root/execute"].get("retry_context") or {}),
+                "agent_run_id": live["in_flight"]["agent_run_id"],
+                "diag_map": dict(live.get("dispatched_retry_diagnostics_by_attempt") or {}),
+            })
+            return _metered_workspace_reply(
+                request,
+                {"summary": "Measured", "artifacts": {"response": "Completed external benchmark"}},
+                require_file=("pre_pause_receipt.txt", "pinned-candidate=C1\n"),
+            )
+        now_t[0] += 3.0
+        assert scope["repo_view"]["commit"] == candidate_head[0]
+        reply = {
+            "summary": "Verified improvement",
+            "decision": "approve",
+            **trial_review(candidate_head[0], baseline, "advance_incumbent", delta="+12% throughput"),
+        }
+        return _metered_workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    paused = engine.start_run(state, raw_config=config, options=engine.StartOptions(clock=lambda: now_t[0]))
+    run_id_holder.append(paused["run_id"])
+    assert paused["status"] == "waiting_external", paused.get("stop_reason")
+    assert len(exec_calls) == 1
+    c1 = candidate_head[0]
+    attempt1_id = paused["in_flight"]["agent_run_id"]
+    op = external_ops.operation_for_attempt(state, paused["run_id"], attempt1_id)
+    assert op is not None and op["state"] == "running_external"
+    assert op["provider"] == "slurm-gpu" and op["external_handle"] == "job-42"
+    assert op["result_document"]["kind"] == "agent_external_wait" and op["result_document"]["paused_head"] == c1
+
+    exec_node = paused["node_states"]["root/execute"]
+    assert exec_node["workspace_round"]["start_head"] == baseline and exec_node["workspace_round"]["interrupted_head"] == c1
+    assert exec_node.get("workspace_receipt") is None
+    assert paused["pending_window_seconds"] >= 12.0
+    assert paused["resource_meter"]["attempt_total_leaf_wall_ms"] is not None
+
+    events = engine.read_run_events(state, paused["run_id"], after_seq=0, limit=500)["events"]
+    wait_events = [e["details"] for e in events if e["event"] == "external_wait_recorded"]
+    assert len(wait_events) == 1 and wait_events[0]["op_id"] == op["op_id"] and wait_events[0]["elapsed_seconds"] >= 12.0
+
+    # Advance clock by 400s (> 60s wall_seconds budget): wait time is NOT charged and idempotent advance stays paused.
+    now_t[0] += 400.0
+    still_waiting = engine.advance_run(state, paused["run_id"], clock=lambda: now_t[0])
+    assert still_waiting["status"] == "waiting_external" and len(exec_calls) == 1
+    assert still_waiting["fencing_epoch"] == paused["fencing_epoch"]
+    assert still_waiting["execution_elapsed_seconds"] == paused["execution_elapsed_seconds"]
+
+    # Operator resolves complete via CLI; repeated --complete returns exit code 2 without altering state.
+    assert cli.main([
+        "--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", "Benchmark finished", "--json",
+    ]) == 0
+    resolved = json.loads(capsys.readouterr().out)
+    assert resolved["state"] == "succeeded" and resolved["result_document"]["resolved_note"] == "Benchmark finished"
+    assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", "Duplicate"]) == 2
+    assert "in state succeeded" in capsys.readouterr().err
+    op_after = external_ops.operation_for_attempt(state, paused["run_id"], attempt1_id)
+    assert op_after is not None and op_after["result_document"]["resolved_note"] == "Benchmark finished"
+
+    # Resuming runs within remaining budget, carries pre-pause drop into final capture, and advances incumbent.
+    settled = engine.advance_run(state, paused["run_id"], clock=lambda: now_t[0])
+    assert settled["status"] == "awaiting_acceptance", settled.get("stop_reason")
+    assert len(exec_calls) == 2
+    assert 18.0 <= settled["execution_elapsed_seconds"] < 40.0
+    assert settled["resource_meter"]["attempt_total_leaf_wall_ms"] is not None
+    attempt2 = exec_calls[1]
+    retry_ctx = attempt2["retry_context"]
+    assert isinstance(retry_ctx, dict) and retry_ctx["failure_kind"] == "external_wait_resolved" and retry_ctx["head_changed"] is True
+    prompt2 = str(attempt2["prompt"])
+    assert "Retry Failure Diagnostic:" in prompt2 and op["op_id"] in prompt2 and "slurm-gpu:job-42" in prompt2
+    assert "Read metrics.json" in prompt2 and "Benchmark finished" in prompt2
+    assert attempt2["agent_run_id"] in settled["dispatched_retry_diagnostics_by_attempt"]
+
+    receipt = settled["node_states"]["root/execute"]["workspace_receipt"]
+    assert receipt["round_start_head"] == baseline and receipt["round_end_head"] == c1
+    assert "pre_pause_receipt.txt" in (receipt.get("evidence_paths") or ())
+    assert settled["working_incumbent_head"] == c1
+
+    # Accepting produces a completed run verifiable by observer_input.read and observer_input.lesson_evidence.
+    completed = engine.decide_run(state, paused["run_id"], action="approve")
+    assert completed["status"] == "completed"
+    run_dir = state.root / "autopilot" / "runs" / paused["run_id"]
+    snapshot = workflows.inspect_manifest(run_dir / "manifest")["manifest"]["root"]["digest"]
+    observed = observer_input.read(state, "demo", paused["run_id"], snapshot)
+    assert observed["tokens"] == 480 and attempt1_id in observed["failed_attempts"]
+    lessons = observer_input.lesson_evidence(state, "demo", paused["run_id"], snapshot)
+    assert lessons["verified"] is True and lessons["metered_tokens"] == 480
+
+
+def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
+    state, repo, config = campaign
+    config["budget"] = {"max_rounds": 1}
+    exec_calls = 0
+
+    def runner(req):
+        nonlocal exec_calls
+        if req["leaf"]["path"] == "root/execute":
+            exec_calls += 1
+            commit(repo, 1)
+            payload = {"external_wait": {"provider": "slurm", "external_handle": "job-99", "summary": "Queued job"}}
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(payload)}}}
+        return {"status": "succeeded", "summary": "Done"}
+
+    paused = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert paused["status"] == "waiting_external" and exec_calls == 1
+    op = external_ops.operation_for_attempt(state, paused["run_id"], paused["in_flight"]["agent_run_id"])
+    assert op is not None
+
+    c2 = commit(repo, 2)
+    external_ops.resolve_external_operation(state, op["op_id"], action="complete")
+    resumed = engine.advance_run(state, paused["run_id"], leaf_runner=runner)
+    assert resumed["status"] == "needs_reconciliation"
+    assert "Workspace HEAD differs from the expected trial commit" in (resumed.get("stop_reason") or "")
+    assert exec_calls == 1 and git(repo, "rev-parse", "HEAD") == c2
+
+
+@pytest.mark.parametrize(
+    "raw_response",
+    [
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "wait", "extra": 1}}),
+        json.dumps({"external_wait": {"provider": "../bad slug", "external_handle": "j1", "summary": "wait"}}),
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1\x07", "summary": "wait"}}),
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": '{"id": 1}', "summary": "wait"}}),
+        json.dumps({"external_wait": "not-a-dict"}),
+        json.dumps({"external_wait": None}),
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "operation_key": False, "summary": "wait"}}),
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "operation_key": 0, "summary": "wait"}}),
+        '{"external_wait": {"provider": "a", "external_handle": "1", "summary": "x"}, "external_wait": {"provider": "b", "external_handle": "2", "summary": "y"}}',
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "x" * 33_000}}),
+        '{"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "bad \\ud800 surrogate"}}',
+        '{"external_\\u0077ait": {"provider": "a", "external_handle": "1", "summary": "x"}, "external_\\u0077ait": {"provider": "b", "external_handle": "2", "summary": "y"}}',
+        '{"external_\\u0077ait": {"provider": "slurm", "external_handle": "j1", "summary": "' + "x" * 33_000 + '"}}',
+    ],
+    ids=[
+        "unknown_key", "bad_provider_slug", "control_char", "json_handle", "non_dict",
+        "null_handoff", "false_op_key", "zero_op_key", "duplicate_key", "oversized", "lone_surrogate",
+        "escaped_duplicate_key", "escaped_oversized",
+    ],
+)
+def test_external_wait_malformed_payloads_fail_with_invalid_external_wait(campaign, raw_response):
+    state, _, config = campaign
+    config["budget"] = {"max_rounds": 1}
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/execute":
+            return {"status": "succeeded", "result": {"artifacts": {"response": raw_response}}}
+        return {"status": "succeeded", "summary": "Done"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "failed"
+    assert run["node_states"]["root/execute"]["failure_kind"] == "invalid_external_wait"
+    with state.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM external_operations WHERE run_id=?", (run["run_id"],)).fetchone()[0] == 0
+
+
+def test_readonly_leaf_external_wait_cannot_suspend_run(campaign):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": 1}
+    seen: list[str] = []
+
+    def runner(req):
+        path = req["leaf"]["path"]
+        seen.append(path)
+        if path == "root/plan":
+            payload = {"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "Should be ignored"}}
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(payload)}}}
+        if path == "root/review":
+            return {
+                "status": "succeeded",
+                "verdict": "request-changes",
+                "result": trial_review(baseline, baseline, "diagnostic_only", delta="noop"),
+            }
+        return {"status": "succeeded", "summary": "Done"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert seen == ["root/plan", "root/execute", "root/review"]
+    with state.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM external_operations WHERE run_id=?", (run["run_id"],)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mode", ["abandon", "stop_idle", "stop_race", "complete_before_stop"])
+def test_external_wait_abandon_stop_and_stop_race_transitions(campaign, capsys, mode):
+    state, repo, config = campaign
+    config["budget"] = {"max_rounds": 1}
+    now_t = [500.0]
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/execute":
+            now_t[0] += 9.0
+            commit(repo, 1)
+            if mode == "stop_race":
+                engine.stop_run(state, req["run_id"], reason="operator race stop")
+            payload = {"external_wait": {"provider": "slurm", "external_handle": "job-7", "summary": "Queued job"}}
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(payload)}}}
+        return {"status": "succeeded", "summary": "Done"}
+
+    run = engine.start_run(
+        state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: now_t[0]),
+    )
+    if mode == "stop_race":
+        assert run["status"] == "stopped" and not run["in_flight"]
+        assert run["node_states"]["root/execute"]["status"] == "cancelled"
+        assert run["execution_elapsed_seconds"] >= 9.0
+        with state.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM external_operations WHERE run_id=?", (run["run_id"],)).fetchone()[0] == 0
+        return
+
+    assert run["status"] == "waiting_external"
+    attempt_id = run["in_flight"]["agent_run_id"]
+    op = external_ops.operation_for_attempt(state, run["run_id"], attempt_id)
+    assert op is not None
+
+    if mode == "abandon":
+        assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--abandon"]) == 0
+        capsys.readouterr()
+        stopped = engine.advance_run(state, run["run_id"], leaf_runner=runner, clock=lambda: now_t[0])
+        events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
+        resolved_ev = [e["details"] for e in events if e["event"] == "external_operation_resolved"]
+        assert len(resolved_ev) == 1 and resolved_ev[0]["cleanup"] == "operator_managed"
+        expected_op_state = "abandoned"
+    elif mode == "complete_before_stop":
+        # Competing resolution: --complete commits before stop_run refreshes; stop_run still cancels cleanly.
+        external_ops.resolve_external_operation(state, op["op_id"], action="complete", note="raced complete")
+        stopped = engine.stop_run(state, run["run_id"], reason="stop beat advance")
+        events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
+        assert len([e for e in events if e["event"] == "external_operation_resolved"]) == 1
+        expected_op_state = "succeeded"
+    else:
+        # Durable STOP blocks a subsequent --complete.
+        _store.write_stop_flag(_store.run_dir(state, run["run_id"]), run["run_id"], "operator idle stop")
+        with pytest.raises(ValueError, match="has been stopped"):
+            external_ops.resolve_external_operation(state, op["op_id"], action="complete")
+        stopped = engine.stop_run(state, run["run_id"], reason="operator idle stop")
+        expected_op_state = "abandoned"
+
+    assert stopped["status"] == "stopped" and not stopped["in_flight"]
+    assert stopped["reconciliation"] is None
+    assert stopped["execution_elapsed_seconds"] >= 9.0
+    assert stopped["node_states"]["root/execute"]["status"] == "cancelled"
+    assert "external_wait" not in stopped["node_states"]["root/execute"]
+    op_after = external_ops.operation_for_attempt(state, run["run_id"], attempt_id)
+    assert op_after is not None and op_after["state"] == expected_op_state and external_ops.is_agent_external_wait(op_after)
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_native_malformed_external_wait_supports_retry_failed_and_lesson_evidence(campaign, monkeypatch):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": 1}
+    attempts = 0
+
+    def command(self, request):
+        nonlocal attempts
+        if request.role == "implementer":
+            attempts += 1
+            if attempts == 1:
+                # Lone surrogate INSIDE first 500 chars + >500-char unknown key tests both sanitization and truncation parity.
+                bad_raw = '{"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "w", "\\ud800' + ("k" * 560) + '": 1}}'
+                return _metered_workspace_reply(request, {"summary": "Bad wait", "artifacts": {"response": bad_raw}})
+            return _metered_workspace_reply(request, {"summary": "Fixed", "artifacts": {"response": "Recovered cleanly"}})
+        if request.role == "experiment-planner":
+            return _metered_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Proceed"}})
+        return _metered_workspace_reply(
+            request,
+            {"summary": "Reviewed", "decision": "approve", **trial_review(baseline, baseline, "diagnostic_only", delta="noop")},
+        )
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed"
+    assert run["node_states"]["root/execute"]["failure_kind"] == "invalid_external_wait"
+    with state.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM external_operations WHERE run_id=?", (run["run_id"],)).fetchone()[0] == 0
+
+    run_dir = state.root / "autopilot" / "runs" / run["run_id"]
+    snapshot = workflows.inspect_manifest(run_dir / "manifest")["manifest"]["root"]["digest"]
+    lessons = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    assert lessons["verified"] is True and lessons["signals"][0]["signature"] == "host_validation/invalid_external_wait"
+
+    retried = engine.retry_failed_run(state, run["run_id"])
+    assert retried["status"] == "awaiting_acceptance", retried.get("stop_reason")
+    assert attempts == 2
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_external_wait_crash_recovery_reopened_state_and_tamper_boundaries(campaign, monkeypatch):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": 1}
+    now_t = [2000.0]
+    exec_calls = 0
+
+    def command(self, request):
+        nonlocal exec_calls
+        if request.role == "experiment-planner":
+            now_t[0] += 1.0
+            return _metered_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Run"}})
+        if request.role == "implementer":
+            exec_calls += 1
+            if exec_calls == 1:
+                now_t[0] += 11.0
+                payload = {"external_wait": {"provider": "slurm", "external_handle": "job-crash", "summary": "Queued"}}
+                return _metered_workspace_reply(request, {"summary": "Wait", "artifacts": {"response": json.dumps(payload)}})
+            now_t[0] += 4.0
+            return _metered_workspace_reply(request, {"summary": "Done", "artifacts": {"response": "Finished"}})
+        now_t[0] += 1.0
+        return _metered_workspace_reply(
+            request,
+            {"summary": "Reviewed", "decision": "approve", **trial_review(baseline, baseline, "diagnostic_only", delta="noop")},
+        )
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    # Simulate a live HEAD inspection failure right after attempt 1 emits external_wait (before DB registration).
+    real_git_head = ws_identity.git_head
+    fail_once = {"armed": True}
+
+    def flaky_git_head(ws: Path) -> str | None:
+        if exec_calls == 1 and fail_once["armed"]:
+            fail_once["armed"] = False
+            raise OSError("transient git error")
+        return real_git_head(ws)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ws_identity, "git_head", flaky_git_head)
+        failed_live = engine.start_run(state, raw_config=config, options=engine.StartOptions(clock=lambda: now_t[0]))
+    assert failed_live["status"] == "needs_reconciliation" and exec_calls == 1
+    assert failed_live["execution_elapsed_seconds"] >= 11.0
+    attempt_id = failed_live["in_flight"]["agent_run_id"]
+    assert external_ops.operation_for_attempt(state, failed_live["run_id"], attempt_id) is None
+
+    # If workspace HEAD changed after the unregistered crash, reopened recovery fails closed.
+    c1 = commit(repo, 1)
+    tampered = engine.advance_run(State(state.root), failed_live["run_id"], clock=lambda: now_t[0])
+    assert tampered["status"] == "needs_reconciliation"
+    assert "workspace HEAD changed" in (tampered.get("stop_reason") or "")
+    assert external_ops.operation_for_attempt(state, failed_live["run_id"], attempt_id) is None
+
+    # Restoring exact round_start_head recovers needs_reconciliation -> waiting_external WITHOUT double-charging elapsed time.
+    git(repo, "reset", "--hard", baseline)
+    recovered = engine.advance_run(State(state.root), failed_live["run_id"], clock=lambda: now_t[0])
+    assert recovered["status"] == "waiting_external", recovered.get("stop_reason")
+    op = external_ops.operation_for_attempt(state, recovered["run_id"], attempt_id)
+    assert op is not None and op["state"] == "running_external" and op["result_document"]["paused_head"] == baseline
+    assert recovered.get("pending_window_seconds", 0.0) == 0.0
+
+    # Tampering persisted external_handle OR paused_head fails closed during reconciliation.
+    with state.transaction() as db:
+        db.execute("UPDATE external_operations SET external_handle=? WHERE op_id=?", ("hijacked-job", op["op_id"]))
+    bad_handle = engine.advance_run(State(state.root), recovered["run_id"], clock=lambda: now_t[0])
+    assert bad_handle["status"] == "needs_reconciliation" and "differs from the original" in (bad_handle.get("stop_reason") or "")
+    with state.transaction() as db:
+        bad_doc = {**op["result_document"], "paused_head": c1}
+        db.execute(
+            "UPDATE external_operations SET external_handle=?, result_document=? WHERE op_id=?",
+            (op["external_handle"], json.dumps(bad_doc), op["op_id"]),
+        )
+    bad_rec = engine.advance_run(State(state.root), recovered["run_id"], clock=lambda: now_t[0])
+    assert bad_rec["status"] == "needs_reconciliation" and "differs from the original" in (bad_rec.get("stop_reason") or "")
+
+    # Restoring original op row, completing, and advancing finishes cleanly without double-charging attempt 1.
+    with state.transaction() as db:
+        db.execute("UPDATE external_operations SET result_document=? WHERE op_id=?", (json.dumps(op["result_document"]), op["op_id"]))
+    external_ops.resolve_external_operation(State(state.root), op["op_id"], action="complete")
+    settled = engine.advance_run(State(state.root), recovered["run_id"], clock=lambda: now_t[0])
+    assert settled["status"] == "awaiting_acceptance", settled.get("stop_reason")
+    assert exec_calls == 2
+    assert 16.0 <= settled["execution_elapsed_seconds"] < 23.0
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_resume(campaign, monkeypatch):
+    state, repo, base_config = campaign
+
+    # 1) Non-trial training-optimization-fork pins paused HEAD, rejects tamper, reopens cleanly on ordinary advance,
+    #    survives transient workspace lock contention via --retry-failed, and preserves mandatory retry diagnostics.
+    fork_cfg = {**base_config, "workflow": "training-optimization-fork", "budget": {"max_rounds": 1}}
+    fork_calls = 0
+    seen_resumed_task: list[str] = []
+
+    def fork_runner(req):
+        nonlocal fork_calls
+        if req["leaf"]["path"] == "root/calibrate":
+            fork_calls += 1
+            if fork_calls == 1:
+                commit(repo, 1)
+                return {
+                    "status": "succeeded",
+                    "result": json.dumps({"external_wait": {"provider": "slurm", "external_handle": "fork-1", "summary": "Queued"}}),
+                }
+            seen_resumed_task.append(req["task_text"])
+            return {"status": "succeeded", "summary": "Resumed fork"}
+        return {"status": "succeeded", "summary": "Done"}
+
+    fork_paused = engine.start_run(state, raw_config=fork_cfg, options=engine.StartOptions(leaf_runner=fork_runner))
+    assert fork_paused["status"] == "waiting_external" and fork_calls == 1
+    fork_op = external_ops.operation_for_attempt(state, fork_paused["run_id"], fork_paused["in_flight"]["agent_run_id"])
+    assert fork_op is not None
+    c1 = fork_op["result_document"]["paused_head"]
+    commit(repo, 2)
+    external_ops.resolve_external_operation(state, fork_op["op_id"], action="complete")
+    fork_tampered = engine.advance_run(state, fork_paused["run_id"], leaf_runner=fork_runner)
+    assert fork_tampered["status"] == "needs_reconciliation" and fork_calls == 1
+    assert "expected paused commit" in (fork_tampered.get("stop_reason") or "")
+
+    # Restoring exact paused HEAD + transient workspace contention fails pre-dispatch, then --retry-failed succeeds!
+    git(repo, "reset", "--hard", c1)
+    real_ws_lock = ws_identity.workspace_lock
+    lock_calls = 0
+
+    def contend_on_dispatch_lock(ws: Path):
+        nonlocal lock_calls
+        lock_calls += 1
+        if lock_calls == 2:
+            raise BlockingIOError("workspace busy")
+        return real_ws_lock(ws)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ws_identity, "workspace_lock", contend_on_dispatch_lock)
+        contended = engine.advance_run(state, fork_paused["run_id"], leaf_runner=fork_runner)
+    assert contended["status"] == "failed" and fork_calls == 1
+    assert "workspace busy" in (contended.get("stop_reason") or "")
+
+    # Verify mandatory EXTERNAL_WAIT_RESOLVED diagnostic cannot be dropped when capacity sits strictly between
+    # the trimmed prompt size (without diagnostic) and the full prompt size (with diagnostic).
+    fork_dir = _store.run_dir(state, fork_paused["run_id"])
+    _, live_fork = _store.load_run_state(state, fork_paused["run_id"])
+    cal_leaf = next(item for item in live_fork["leaves"] if item["path"] == "root/calibrate")
+    comp = workflows.inspect_manifest(fork_dir / "manifest", material=True)["composition"]
+    full_task = _tasks.build_leaf_task(live_fork, cal_leaf, upstream=[], diagnostic={})
+    trimmed_run = _tasks._without_retry_diagnostic(live_fork, cal_leaf["path"])
+    trimmed_task = _tasks.build_leaf_task(trimmed_run, cal_leaf, upstream=[], diagnostic={})
+    from ergora.autopilot import _routing
+    with_diag_compiled = _routing._compiled_prompt_bytes(comp, cal_leaf["path"], full_task)
+    without_diag_compiled = _routing._compiled_prompt_bytes(comp, cal_leaf["path"], trimmed_task)
+    assert with_diag_compiled > without_diag_compiled
+    tight_run = {**live_fork, "config": {**live_fork["config"], "budget": {**live_fork["config"]["budget"], "max_prompt_bytes": without_diag_compiled + 4}}}
+    with pytest.raises(workflows.PromptCapacityError, match="cannot fit its complete prompt"):
+        _tasks._fit_leaf_task(tight_run, comp, cal_leaf, ([], {}, None), run_dir=fork_dir)
+
+    # Now ordinary --retry-failed after transient lock contention succeeds with full resolved-wait diagnostic intact!
+    fork_retried = engine.retry_failed_run(state, fork_paused["run_id"], leaf_runner=fork_runner)
+    assert fork_retried["status"] == "awaiting_acceptance", fork_retried.get("stop_reason")
+    assert fork_calls == 2 and fork_op["op_id"] in seen_resumed_task[0]
+
+    # 2) Pre-pause drop > 1 MiB is carried forward intact (not silently dropped); >8 MiB fails closed.
+    src_drop = fork_dir / "workspace-evidence" / "src-large"
+    dst_drop = fork_dir / "workspace-evidence" / "dst-large"
+    src_drop.mkdir(parents=True, exist_ok=True)
+    dst_drop.mkdir(parents=True, exist_ok=True)
+    big_payload = b"a" * (ws_drops.MAX_SINGLE_EVIDENCE_BYTES + 32)
+    (src_drop / "candidate.diff").write_bytes(big_payload)
+    assert ws_drops.carry_forward_evidence_drops(src_drop, None, dst_drop) == 1
+    assert (dst_drop / "candidate.diff").read_bytes() == big_payload
+    (src_drop / "huge.bin").write_bytes(b"z" * (ws_drops._MAX_CARRY_FORWARD_BYTES + 1))
+    with pytest.raises(ValueError, match="exceed carry-forward budget"):
+        ws_drops.carry_forward_evidence_drops(src_drop, None, fork_dir / "workspace-evidence" / "dst-overflow")
+
+    # 3) Native resumed run that fails on attempt 2 remains verifiable by observer_input.lesson_evidence.
+    baseline2 = git(repo, "rev-parse", "HEAD")
+    cfg2 = {**base_config, "budget": {"max_rounds": 1}}
+    impl_calls = 0
+
+    def failing_resume_command(self, request):
+        nonlocal impl_calls
+        if request.role == "experiment-planner":
+            return _metered_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Run"}})
+        if request.role == "implementer":
+            impl_calls += 1
+            if impl_calls == 1:
+                payload = {"external_wait": {"provider": "slurm", "external_handle": "job-f2", "summary": "Queued"}}
+                return _metered_workspace_reply(request, {"summary": "Wait", "artifacts": {"response": json.dumps(payload)}})
+            bad = {"external_wait": {"provider": "bad slug", "external_handle": "x", "summary": "bad"}}
+            return _metered_workspace_reply(request, {"summary": "Bad", "artifacts": {"response": json.dumps(bad)}})
+        return _metered_workspace_reply(request, {"summary": "Rev", "decision": "approve", **trial_review(baseline2, baseline2, "diagnostic_only")})
+
+    monkeypatch.setattr(AntigravityBackend, "command", failing_resume_command)
+    paused2 = engine.start_run(state, raw_config=cfg2)
+    assert paused2["status"] == "waiting_external"
+    op2 = external_ops.operation_for_attempt(state, paused2["run_id"], paused2["in_flight"]["agent_run_id"])
+    assert op2 is not None
+    external_ops.resolve_external_operation(state, op2["op_id"], action="complete")
+    failed2 = engine.advance_run(state, paused2["run_id"])
+    assert failed2["status"] == "failed" and impl_calls == 2
+    run_dir2 = state.root / "autopilot" / "runs" / paused2["run_id"]
+    snap2 = workflows.inspect_manifest(run_dir2 / "manifest")["manifest"]["root"]["digest"]
+    lessons2 = observer_input.lesson_evidence(state, "demo", paused2["run_id"], snap2)
+    assert lessons2["verified"] is True and lessons2["terminal_status"] == "failed"
+    assert lessons2["signals"][0]["signature"] == "host_validation/invalid_external_wait"
+    assert lessons2["metered_tokens"] == 360

@@ -17,7 +17,7 @@ from typing import Any
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import graph_bindings, run_delivery
-from ergora.autopilot import _agent_receipts, _events, _outcomes, _owner_receipts, _store, tool_nodes
+from ergora.autopilot import _agent_receipts, _events, _external_wait, _outcomes, _owner_receipts, _store, tool_nodes
 from ergora.autopilot._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     MAX_SUMMARY_CHARS,
@@ -78,6 +78,12 @@ def _start_heartbeat_worker(
     return done, worker
 
 
+def _custom_result_doc(raw_payload: Any) -> dict[str, Any]:
+    if isinstance(raw_payload, dict):
+        return dict(raw_payload)
+    return {"artifacts": {"response": raw_payload if isinstance(raw_payload, str) else ""}}
+
+
 def _invoke_custom_runner(
     ctx: ExecContext,
     ticket: DispatchTicket,
@@ -115,12 +121,7 @@ def _invoke_custom_runner(
         has_leaf_timeout_cap=ticket.leaf_cap_enforced,
     )
     if ticket.trial_review and outcome.status == "succeeded":
-        raw_payload = result_doc.get("result")
-        trial_doc: dict[str, Any] = (
-            dict(raw_payload)
-            if isinstance(raw_payload, dict)
-            else {"artifacts": {"response": raw_payload if isinstance(raw_payload, str) else ""}}
-        )
+        trial_doc = _custom_result_doc(result_doc.get("result"))
         if outcome.verdict is not None and "decision" not in trial_doc and "verdict" not in trial_doc:
             trial_doc["decision"] = outcome.verdict
         try:
@@ -135,13 +136,15 @@ def _invoke_custom_runner(
             return LeafOutcome(
                 status="failed",
                 summary=msg,
-                verdict=None,
-                output_sha256=None,
                 response_excerpt=outcome.response_excerpt,
                 error=msg,
                 failure_kind=_agent_receipts.INVALID_TRIAL_FEEDBACK,
                 failure_diagnostic=error.diagnostic(),
             )
+    if ticket.workspace_dir is not None and outcome.status == "succeeded":
+        outcome = _outcomes.apply_external_wait(outcome, _custom_result_doc(result_doc.get("result")))
+        if outcome.external_wait_handoff is not None:
+            return outcome
     if outcome.status == "succeeded":
         _store.remember_runner_outcome(ctx, ticket, outcome)
     return outcome
@@ -207,7 +210,11 @@ def _invoke_agent_backend(
                 run_env = {**os.environ, "ERGORA_WORKSPACE_DIR": str(ticket.workspace_dir)}
                 if ticket.round_evidence_dir is not None:
                     run_env["ERGORA_ROUND_EVIDENCE_DIR"] = str(ticket.round_evidence_dir)
-            post_validate = _outcomes._review_validator(ticket) if ticket.trial_review or ticket.mode == "task-mcp" else None
+            post_validate = (
+                _outcomes._leaf_validator(ticket)
+                if ticket.trial_review or ticket.mode == "task-mcp" or ticket.workspace_dir is not None
+                else None
+            )
             result_doc = agent_runs.run_input(
                 ctx.state,
                 ticket.project,
@@ -293,6 +300,7 @@ def _invoke_agent_backend(
                 trial_review=ticket.trial_review,
                 expected_trial_candidate=ticket.expected_trial_candidate,
                 expected_trial_comparator=ticket.expected_trial_comparator,
+                allow_external_wait=ticket.workspace_dir is not None,
             ),
         ),
     )
@@ -416,6 +424,13 @@ def _dispatch_leaf_body(
         if ctx.leaf_runner is not None
         else _invoke_agent_backend(ctx, current_ticket, stop_fn)
     )
+    if outcome.external_wait_handoff is not None and capture_ticket.workspace_dir is not None:
+        return _external_wait.suspend_live(
+            capture_ticket.workspace_dir,
+            capture_ticket.workspace_identity,
+            capture_ticket.acceptance_command,
+            outcome,
+        )
     return _capture_workspace_outcome(ctx, capture_ticket, outcome, started, stop_fn)
 
 

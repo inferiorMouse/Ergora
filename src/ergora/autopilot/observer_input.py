@@ -16,6 +16,7 @@ from ergora.autopilot import (
     _completion,
     _dispatch,
     _events,
+    _external_wait,
     _grants,
     _outcomes,
     _owner_receipts,
@@ -418,7 +419,7 @@ def _failure_events(events, run):
     attempts = {}
     for event in events:
         name = event["event"]
-        if name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
+        if name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "external_wait_recorded"}:
             aid = event["details"].get("agent_run_id")
             if name == "leaf_failed" and aid is None:
                 continue
@@ -615,35 +616,32 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     return tokens, signal
 
 
-def _record_budget_extension(
-    history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]],
-    details: dict[str, Any],
-) -> None:
-    round_num = details["round"]
-    explicit = details.get("reopened_leaves")
+def _record_budget_extension(history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]], details: dict[str, Any]) -> None:
+    round_num, explicit = details["round"], details.get("reopened_leaves")
     if isinstance(explicit, list):
         for path in explicit:
             history.setdefault((round_num, path), []).append(("budget_extended", details))
         return
     for (rnum, _path), steps in history.items():
-        if rnum == round_num and steps and steps[-1][0] == "leaf_failed":
-            end = steps[-1][1]
-            if end.get("status") == "cancelled" or end.get("timeout_reason") == "wall_timeout":
-                steps.append(("budget_extended", details))
+        if rnum == round_num and steps and steps[-1][0] == "leaf_failed" and (
+            steps[-1][1].get("status") == "cancelled" or steps[-1][1].get("timeout_reason") == "wall_timeout"
+        ):
+            steps.append(("budget_extended", details))
 
 
 def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str], list[tuple[str, dict[str, Any]]]]:
     history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]] = {}
+    wait_ops: dict[str, tuple[int, str]] = {}
     for event in events:
         name, details = event["event"], event["details"]
-        if name == "failed_leaves_retried":
-            for path in details["retried_leaves"]:
+        if name == "failed_leaves_retried" or name in _provenance.QUOTA_REOPEN_EVENTS:
+            key = "retried_leaves" if name == "failed_leaves_retried" else "reopened_leaves"
+            for path in details.get(key) or ():
                 history.setdefault((details["round"], path), []).append((name, details))
         elif name == "budget_extended":
             _record_budget_extension(history, details)
-        elif name in _provenance.QUOTA_REOPEN_EVENTS:
-            for path in details.get("reopened_leaves") or ():
-                history.setdefault((details["round"], path), []).append((name, details))
+        elif _external_wait.record_observer_wait_event(history, wait_ops, name, details):
+            continue
         elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "transport_retry"}:
             history.setdefault((details["round"], details["node"]), []).append((name, details))
     return history
@@ -733,11 +731,16 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
                     _seconds(end["elapsed_seconds"])
                 offset += 2
                 continue
+            wait_verifier = _external_wait.ObserverWaitVerifier(
+                state, directory, run, leaf, _dispatch_budget, _require_intact_telemetry, _attempt_tokens, _seconds,
+            )
+            if (wait_metered := _external_wait.consume_observer_wait_step(wait_verifier, steps, offset, costs, failed_attempts)) is not None:
+                metered, offset = metered and wait_metered, offset + 3
+                continue
             if (name == "leaf_dispatched" and offset + 2 < prefix_end
                     and steps[offset + 1][0] == "leaf_failed" and steps[offset + 2][0] in reopen_events):
-                dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
+                dispatch, end, reopen_name, next_event = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0], steps[offset + 3][1]
                 attempt = dispatch["agent_run_id"]
-                next_event = steps[offset + 3][1]
                 if reopen_name == "transport_retry":
                     grant, replacement = dispatch.get("timeout_grant"), next_event.get("timeout_grant")
                     if not isinstance(grant, dict) or not isinstance(replacement, dict):
@@ -746,19 +749,14 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
                             or end.get("failure_kind") or steps[offset + 2][1].get("agent_run_id") != attempt
                             or sum(name == "transport_retry" for name, _ in steps) != 1
                             or any(_seconds(replacement.get(k)) > _seconds(grant.get(k)) for k in ("deadline", "deadline_epoch"))
-                            or not (_outcomes.transport_drop(end["error"])
-                                    or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
+                            or not (_outcomes.transport_drop(end["error"]) or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
                         raise ValueError("Invalid transport retry or extended original deadline")
                 if attempt in costs or next_event.get("agent_run_id") == attempt:
                     raise ValueError("Retry differs from the original read-only Agent attempt")
-                count, usage = _verify_dispatched_reopened_attempt(
-                    state, directory, run, leaf, dispatch, end, reopen_name,
-                )
-                costs[attempt] = count
-                metered = metered and count is not None
+                count, usage = _verify_dispatched_reopened_attempt(state, directory, run, leaf, dispatch, end, reopen_name)
+                costs[attempt], metered = count, metered and count is not None
                 failed_attempts[attempt] = {"node": path, "status": end.get("status", "failed"),
-                                                "elapsed_seconds": end["elapsed_seconds"], "tokens": count,
-                                                "usage": usage}
+                                            "elapsed_seconds": end["elapsed_seconds"], "tokens": count, "usage": usage}
                 offset += 3
                 continue
             raise ValueError("Missing original dispatch, failure or retry event")
@@ -791,11 +789,11 @@ def _failed_lesson(state, directory, run):
     _verify_failure_reservations(directory, run, events)
     _grants.external_context(directory, run["initial_context"], verify=True)
     signals, seen = [], {}
-    retried, metered_retried, _ = _retry_costs(state, directory, run, leaves, raw)
+    retried, metered_retried, failed_attempts = _retry_costs(state, directory, run, leaves, raw)
     if not metered_retried:
         raise ValueError("Missing provider metering for retried attempt")
     for attempt in retried:
-        if [name for name, _ in events.pop(attempt)] != ["leaf_dispatched", "leaf_failed"]:
+        if [name for name, _ in events.pop(attempt)] != _external_wait.expected_retried_events(failed_attempts.get(attempt)):
             raise ValueError("Duplicate or unresolved retried attempt")
     tokens: int | None = sum(count for count in retried.values() if type(count) is int)
     for history in (*run["round_history"], run):

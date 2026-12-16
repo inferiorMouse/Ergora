@@ -80,9 +80,14 @@ def incumbent_at(run: dict, number: int, slots: TrialSlots) -> tuple[str | None,
     return head, source
 
 
-def _measured_discard(entry: dict, head: str, number: int, slots: TrialSlots) -> bool:
+def _measured_non_advancing(entry: dict, head: str, number: int, slots: TrialSlots) -> bool:
     trial = entry.get("settlement") or {}
-    if (entry.get("partial") or trial.get("round") != number or trial.get("candidate_disposition") != "discard_to_incumbent"
+    disposition = trial.get("candidate_disposition")
+    non_advancing = (
+        disposition == "discard_to_incumbent"
+        or (disposition == "diagnostic_only" and bool(trial.get("falsified_constraints")))
+    )
+    if (entry.get("partial") or trial.get("round") != number or not non_advancing
             or trial.get("working_incumbent_head") != head or trial.get("comparator_commit") != head
             or trial.get("downgrade_reason") or trial.get("evidence_incomplete")):
         return False
@@ -103,7 +108,7 @@ def _measured_discard(entry: dict, head: str, number: int, slots: TrialSlots) ->
 
 
 def stagnation_advisory(run: dict) -> dict | None:
-    """Count only consecutive verified discards against the same incumbent."""
+    """Count consecutive verified non-advancing trials (discards or falsified diagnostics) against the same incumbent."""
     head = run.get("working_incumbent_head")
     if not head or not (slots := trial_slots(run)):
         return None
@@ -111,13 +116,13 @@ def stagnation_advisory(run: dict) -> dict | None:
     restart = max((item["new_round"] for item in run.get("rollback_history", ())), default=1)
     for entry in (run, *reversed(run.get("round_history", ()))):
         number = run["round"] - count
-        if number < restart or not _measured_discard(entry, head, number, slots):
+        if number < restart or not _measured_non_advancing(entry, head, number, slots):
             break
         count += 1
     if count < 2:
         return None
     return {"triggered": True, "consecutive_non_advancing": count,
-            "reasons": ["consecutive_measured_discards", "working_incumbent_unchanged"],
+            "reasons": ["consecutive_non_advancing_trials", "working_incumbent_unchanged"],
             "working_incumbent_head": head, "recommended_action": "consider_training_optimization_fork"}
 
 

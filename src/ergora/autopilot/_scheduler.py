@@ -19,6 +19,7 @@ from ergora.autopilot import (
     _completion,
     _dispatch,
     _events,
+    _external_wait,
     _feedback,
     _grants,
     _invocation,
@@ -32,6 +33,7 @@ from ergora.autopilot import (
     _settlement,
     _store,
     _tickets,
+    external_ops,
     profiles,
     tool_nodes,
 )
@@ -159,6 +161,7 @@ def _apply_observed_leaf_result(
         if (not nstate.get("used_custom_runner") and outcome.workspace_receipt.get("native_interruption")
                 and ws_identity.verified_clean(outcome.workspace_receipt) and "workspace_round" in nstate):
             nstate["workspace_round"]["interrupted_head"] = outcome.workspace_receipt["round_end_head"]
+    nstate.pop("external_wait", None)
     if outcome.status == "succeeded":
         nstate["status"] = "completed"
         nstate["completed_round"] = run["round"]
@@ -192,6 +195,7 @@ def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[
         _agent_receipts.host_verification_policy(run, leaf, entry),
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
+        allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
     )
 
 
@@ -206,7 +210,8 @@ def _observe_single_stop_entry(
     leaf = leaves_by_path.get(str(entry.get("node") or ""))
     agent_run_id = str(entry.get("agent_run_id") or "")
     input_digest = str(entry.get("input_digest") or "")
-    if leaf is None or entry.get("used_custom_runner"):
+    has_wait_cancel = bool(observed and agent_run_id in observed and observed[agent_run_id].external_wait_cancelled)
+    if leaf is None or (entry.get("used_custom_runner") and not has_wait_cancel):
         rec = {
             "recorded_at": now(),
             "node": entry.get("node"),
@@ -304,15 +309,7 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
 
 
 def _needs_capture_reconcile_outcome(msg: str) -> LeafOutcome:
-    return LeafOutcome(
-        status="needs_reconciliation",
-        summary=msg,
-        verdict=None,
-        output_sha256=None,
-        response_excerpt=None,
-        needs_reconciliation=True,
-        error=msg,
-    )
+    return LeafOutcome(status="needs_reconciliation", summary=msg, needs_reconciliation=True, error=msg)
 
 
 def _load_or_match_capture(
@@ -419,13 +416,16 @@ def _inspect_reconcile_entry(
     input_digest = str(entry.get("input_digest") or "")
     if "capability" in leaf:
         return tool_nodes.reconcile(ctx.state, run, leaf, entry)
+    ws_auth = ws_identity.workspace_authorized(run["config"], leaf)
+    policy = _verification_policy_for_entry(run, leaf, entry) if not entry.get("used_custom_runner") else None
+    if (wait_out := _external_wait.reconcile_external_wait(
+        ctx.state, run, entry, cancel=_store.stop_flag_present(ctx.run_dir), policy=policy,
+    )) is not None:
+        return wait_out
     if entry.get("used_custom_runner"):
         return LeafOutcome(
             status="lost_parent",
             summary=f"Previous driver exited while custom runner attempt {agent_run_id} was in flight; manual reconciliation required.",
-            verdict=None,
-            output_sha256=None,
-            response_excerpt=None,
             needs_reconciliation=True,
         )
     outcome = _outcomes.inspect_verified_leaf_outcome(
@@ -435,10 +435,12 @@ def _inspect_reconcile_entry(
             agent_run_id=agent_run_id,
             expected_input_digest=input_digest,
             role=leaf["role"],
-            policy=_verification_policy_for_entry(run, leaf, entry),
+            policy=policy,
         ),
     )
-    if ws_identity.workspace_authorized(run["config"], leaf) and not entry.get("used_custom_runner"):
+    if outcome.external_wait_handoff is not None and ws_auth:
+        return _external_wait.suspend_entry_on_recovery(ctx.run_dir, run, entry, outcome)
+    if ws_auth and not entry.get("used_custom_runner"):
         outcome = _recover_writer(ctx, run, entry, leaf, outcome)
     outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if (
@@ -662,46 +664,40 @@ def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: boo
     for entry in _store.active_in_flight_list(run):
         if entry.get("node") not in writers:
             continue
+        if (wait_out := _external_wait.reconcile_external_wait(state, run, entry, cancel=cancel)) is not None:
+            observed[str(entry["agent_run_id"])] = wait_out
+            continue
         ok, detail = ws_recovery.reconcile_stopped_writer(state, run, entry)
         observed[str(entry["agent_run_id"])] = LeafOutcome(
-            status="cancelled" if ok else "lost_parent",
-            summary=detail,
-            verdict=None,
-            output_sha256=None,
-            response_excerpt=None,
-            needs_reconciliation=not ok,
-            error=None if ok else detail,
+            status="cancelled" if ok else "lost_parent", summary=detail, needs_reconciliation=not ok, error=None if ok else detail,
         )
     run_id = str(run.get("run_id") or "")
     if run_id:
-        run_dir = state.root / "autopilot" / "runs" / run_id
-        acc_ok, acc_detail = ws_recovery.reconcile_run_acceptance_artifacts(run_dir)
+        acc_ok, acc_detail = ws_recovery.reconcile_run_acceptance_artifacts(state.root / "autopilot" / "runs" / run_id)
         if not acc_ok:
             observed["__acceptance_cleanup__"] = LeafOutcome(
-                status="lost_parent",
-                summary=acc_detail,
-                verdict=None,
-                output_sha256=None,
-                response_excerpt=None,
-                needs_reconciliation=True,
-                error=acc_detail,
+                status="lost_parent", summary=acc_detail, needs_reconciliation=True, error=acc_detail,
             )
     return observed
 
 
-def _charge_window(run, elapsed=0.0):
+def _charge_window(run, elapsed=0.0, *, mark_charged: str | None = None):
     """Count overlapping live or recovered work once, retaining the longest observation."""
     seconds = max(elapsed, run.pop("pending_window_seconds", 0.0))
     run["execution_elapsed_seconds"] = round(run.get("execution_elapsed_seconds", 0.0) + seconds, 4)
+    if mark_charged is not None:
+        run["node_states"][mark_charged]["elapsed_charged"] = True
 
 
-def _apply_reconciled_outcome(ctx, run, leaf, outcome) -> float | None:
+def _apply_reconciled_outcome(ctx, run, leaf, entry, outcome) -> float | None:
     if outcome.status in ("unsent", "confirmed_absent") and "owner_clock" not in run:
         node = run["node_states"][leaf["path"]]
         _admission.reset_node_outcome(node)
         node.pop("tool_attempt", None)
         if outcome.status == "confirmed_absent":
             node["before_approved_round"] = 0
+    elif outcome.status == external_ops.EXTERNAL_WAIT_RESOLVED and outcome.external_wait_resolved is not None:
+        _external_wait.apply_external_resume(run, leaf["path"], entry, outcome.external_wait_resolved)
     elif outcome.status == "succeeded":
         return _commit_promoted_leaf(ctx, run, leaf, outcome)
     elif tool_nodes.detached(run, leaf["path"]) or _is_retryable_recovered_failure(run, leaf, outcome):
@@ -729,18 +725,21 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
             run["stop_reason"] = "In-flight record references an unknown workflow node"
             _store.save_run_state(ctx.run_dir, run)
             return False
-        outcome = (observed or {}).get(entry["agent_run_id"]) or _inspect_reconcile_entry(ctx, run, entry, leaf)
+        raw_out = (observed or {}).get(entry["agent_run_id"]) or _inspect_reconcile_entry(ctx, run, entry, leaf)
+        _, outcome = _external_wait.commit_external_wait_locked(ctx, run, leaf, entry, raw_out)
         if outcome.status == "abandoned":
+            _apply_observed_leaf_result(run, leaf["path"], replace(outcome, status="cancelled"))
+            _charge_window(run)
             run["reconciliation"] = None
             _progression.finalize_stopped(ctx.run_dir, run, outcome.summary, on_event=ctx.on_event)
             return False
         if outcome.needs_reconciliation:
             remaining_entries.append(entry)
             first_unreconciled = first_unreconciled or (leaf["path"], outcome)
-        elif (elapsed := _apply_reconciled_outcome(ctx, run, leaf, outcome)) is not None:
+        elif (elapsed := _apply_reconciled_outcome(ctx, run, leaf, entry, outcome)) is not None:
             promoted_durations.append(elapsed)
-    if not first_unreconciled or not tool_nodes.detached(run, first_unreconciled[0]):
-        _charge_window(run, max(promoted_durations, default=0.0))
+    if not first_unreconciled or (first_unreconciled[1].status != external_ops.WAITING and not tool_nodes.detached(run, first_unreconciled[0])):
+        _charge_window(run, max(promoted_durations, default=0.0), mark_charged=(first_unreconciled or (None,))[0])
     _store.set_in_flight_leaves(run, remaining_entries)
     if first_unreconciled is not None:
         _settlement.record_reconciliation(ctx, run, first_unreconciled[0], first_unreconciled[1].summary, first_unreconciled[1].status)
@@ -764,6 +763,9 @@ def commit_single_leaf_in_batch_locked(
     nstate["elapsed_seconds"] = round(max(0.0, leaf_elapsed), 4)
     in_flight = _store.active_in_flight_list(run)
     entry = next((item for item in in_flight if item.get("node") == leaf["path"]), None)
+    recorded, outcome = _external_wait.commit_external_wait_locked(ctx, run, leaf, entry, outcome)
+    if recorded:
+        return outcome
     if entry is not None:
         outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if outcome.needs_reconciliation:
@@ -939,8 +941,8 @@ def _finalize_window_locked(
     stop_reason = _store.read_stop_reason(ctx.run_dir, run)
     first_reconcile = next(((t, window.outcomes[t.leaf["path"]]) for t in window.tickets
                             if window.outcomes[t.leaf["path"]].needs_reconciliation), None)
-    if not first_reconcile or first_reconcile[1].status != "waiting_external":
-        _charge_window(run, window.elapsed_seconds)
+    if not first_reconcile or first_reconcile[1].status != external_ops.WAITING:
+        _charge_window(run, window.elapsed_seconds, mark_charged=first_reconcile[0].leaf["path"] if first_reconcile else None)
     if first_reconcile is not None:
         if stop_reason is None:
             _reset_aborted_siblings_for_reconciliation(run, window.tickets, window.outcomes)
@@ -1022,6 +1024,9 @@ def _prepare_batch_locked(
     if ((slots := trial_slots(run)) and batch[0]["path"] == slots.writer
             and (workspace_snapshot is None or workspace_snapshot[1] != _expected_trial_head(run, slots.writer))):
         return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the working incumbent")
+    if ((paused_head := _external_wait.expected_paused_head(run, batch[0]["path"])) is not None
+            and (workspace_snapshot is None or workspace_snapshot[1] != paused_head)):
+        return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the expected paused commit")
     dispatch_ctx = replace(ctx, workspace_snapshot=workspace_snapshot) if workspace_snapshot is not None else ctx
     try:
         tickets = _dispatch.prepare_tickets_locked(
@@ -1132,6 +1137,7 @@ def _reconcile_entry_state_key(
         "native_input_gens": input_gens,
         "native_protocol_tree": protocol_tree,
         "workspace": ws_part,
+        "external_op": external_ops.operation_state_key(ctx.state, run["run_id"], agent_run_id),
     })
 
 
@@ -1300,12 +1306,12 @@ class _RoundWindow:
             stack.close()
 
     def _probe_workspace_leaf_unlocked(
-        self, ws_dir: Path, expected_identity: Any,
+        self, ws_dir: Path, expected_identity: Any, expected_paused: str | None = None,
     ) -> tuple[ExitStack | None, int | None, tuple[dict[str, Any], str | None] | None, Exception | None, Exception | None, bool]:
         """Acquire workspace lock and run git identity/HEAD checks OUTSIDE the coordinator lock for an eligible workspace leaf."""
         if self._preheld_ws is not None:
             ws_stack, lock_fd, snapshot = self._preheld_ws
-            if not self._trial:
+            if not self._trial and expected_paused is None:
                 return ws_stack, lock_fd, snapshot, None, None, True
         else:
             ws_stack = ExitStack()
@@ -1321,6 +1327,8 @@ class _RoundWindow:
                     raise ValueError("Cannot verify the admitted optimization workspace")
                 ws_ident = ws_rollback.verify_trial_workspace(ws_dir, self._opening_context, self._expected_head)
                 curr_head = self._expected_head
+            elif expected_paused is not None:
+                ws_ident, curr_head = _external_wait.verify_paused_workspace_head(ws_dir, expected_identity, expected_paused, skip=skip)
             else:
                 ws_ident = ws_identity.verify_workspace_identity(ws_dir, expected_identity, check_git_root=not skip)
                 curr_head = None if skip else ws_identity.git_head(ws_dir)
@@ -1439,7 +1447,7 @@ class _RoundWindow:
         ws_stack, ws_lock_fd, ws_snapshot, lock_err, verify_err, from_preheld = probed
         if ws_leaf is None:
             return None, None, None, False, None
-        if verify_err is not None and not self._trial:
+        if verify_err is not None and not self._trial and not isinstance(verify_err, _external_wait.PausedHeadMismatchError):
             raise verify_err
         if error := lock_err or verify_err:
             status = "needs_reconciliation" if verify_err else "failed"
@@ -1492,7 +1500,6 @@ class _RoundWindow:
     def reserve(self, ready):
         # Phase 1: select the eligible batch under the coordinator lock BEFORE touching workspace_lock,
         # so a gated run never contends with or fails another run's active writer.
-        ws_probe_target: tuple[Path, Any] | None = None
         with _store.state_lock(self.ctx.run_dir):
             run, batch, early = self._select_batch_locked(ready)
             if early is not None:
@@ -1503,9 +1510,10 @@ class _RoundWindow:
             ws_probe_target = (
                 Path(run["config"]["workspace_dir"]),
                 (run.get("initial_context") or {}).get("workspace_identity"),
+                _external_wait.expected_paused_head(run, ws_leaf["path"]),
             )
         # Phase 2: acquire workspace lock and run git checks OUTSIDE the coordinator lock ONLY for the selected writer.
-        probed = self._probe_workspace_leaf_unlocked(ws_probe_target[0], ws_probe_target[1])
+        probed = self._probe_workspace_leaf_unlocked(*ws_probe_target)
         ws_stack, _, _, _, _, from_preheld = probed
         consumed_stack = False
         try:
@@ -1557,7 +1565,9 @@ class _RoundWindow:
 def _finish_round_execution(ctx, run_id, window, result):
     with _store.state_lock(ctx.run_dir):
         _, latest = _store.load_run_state(ctx.state, run_id)
-        if not window.tickets and latest["status"] != "running" and not _store.read_stop_reason(ctx.run_dir, latest):
+        if latest["status"] in TERMINAL_STATUSES or (
+            not window.tickets and latest["status"] != "running" and not _store.read_stop_reason(ctx.run_dir, latest)
+        ):
             return False, latest
         keep_going = _finalize_window_locked(ctx, latest, window, unresolved=result.status == "unresolved")
         _, final_doc = _store.load_run_state(ctx.state, run_id)
@@ -1707,17 +1717,19 @@ def _current_round_leaf_tail(
     last_failed: dict[str, Any] | None = None
     last_completed: dict[str, Any] | None = None
     conflict = False
+    wait_ops: dict[str, str] = {}
     for event in _events._iter_events(run_dir):
         if event.get("run_id", run_dir.name) != run_dir.name:
             continue
-        name = event.get("event")
-        details = event.get("details")
-        if not isinstance(details, dict) or details.get("round") != round_num:
+        name, details = event.get("event"), event.get("details")
+        if not isinstance(details, dict):
             continue
-        if _is_leaf_reopen_event(name, details, path):
+        if _external_wait.track_wait_reopen_event(wait_ops, name, details, round_num, path) or (
+            details.get("round") == round_num and _is_leaf_reopen_event(name, details, path)
+        ):
             last_dispatch = last_failed = last_completed = None
             continue
-        if details.get("node") != path:
+        if details.get("round") != round_num or details.get("node") != path:
             continue
         if name == "leaf_dispatched":
             last_dispatch, last_failed, last_completed = details, None, None
@@ -1988,12 +2000,12 @@ def _apply_retry_reset_locked(
 ) -> None:
     for leaf in retryable:
         node = run["node_states"][leaf["path"]]
-        retry_state = _admission.build_retry_state(
-            run, leaf, node, _retry_attempt_binding(run, node), curr_head=curr_head,
-        )
+        prior_ctx, launched = node.get("retry_context"), node.get("last_run_id") is not None
+        retry_state = _admission.build_retry_state(run, leaf, node, _retry_attempt_binding(run, node), curr_head=curr_head)
         _admission.reset_node_outcome(node)
         node.pop("timeout_grant", None)
         node.update(retry_state)
+        _external_wait.merge_wait_context_on_retry(run, node, prior_ctx, launched=launched)
     retry_details = {
         "round": run["round"],
         "retried_leaves": [leaf["path"] for leaf in retryable],
@@ -2102,8 +2114,12 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 preheld_ws = None
                 keep_going, latest = window.execute()
                 if not keep_going:
-                    if latest["status"] == "waiting_external" and _store.stop_flag_present(ctx.run_dir):
-                        return _open_round(ctx, run_id, refresh_tool_attempts(ctx.state, latest, cancel=True))
+                    if latest["status"] == external_ops.WAITING and _store.stop_flag_present(ctx.run_dir):
+                        cancel_observed = {
+                            **refresh_tool_attempts(ctx.state, latest, cancel=True),
+                            **refresh_workspace_attempts(ctx.state, latest, cancel=True),
+                        }
+                        return _open_round(ctx, run_id, cancel_observed)
                     return latest
         finally:
             if preheld_ws is not None:

@@ -470,3 +470,153 @@ def test_inconclusive_observation_keeps_original_uid_for_recovery(storage, statu
     runner = Provider(storage)
     assert external_ops.reconcile_external_operation(storage, op["op_id"], runner)["state"] == "succeeded"
     assert runner.observed == [HANDLE] and not runner.lookups
+
+
+def test_resolve_complete_rejects_provider_owned_local_job(storage, capsys):
+    op = external_ops.begin_external_operation(storage, **REQUEST, owner_epoch=owner_epoch(), fencing_epoch=1)
+    external_ops.bind_external_handle(storage, op["op_id"], external_handle=HANDLE, fencing_epoch=1)
+    with pytest.raises(ValueError, match="only agent external waits support --complete"):
+        external_ops.resolve_external_operation(storage, op["op_id"], action="complete")
+    with pytest.raises(ValueError, match="attach"):
+        external_ops.resolve_external_operation(storage, op["op_id"], action="complete", handle="unexpected")
+    assert cli.main(["--home", str(storage.root), "resolve", op["op_id"], "--complete"]) == 2
+    assert "only agent external waits support --complete" in capsys.readouterr().err
+
+
+def test_gpu_job_owner_throttles_monitoring_survives_io_error_and_fences_submit(base, monkeypatch):
+    import sqlite3
+
+    from ergora.agents import job_tool
+    from ergora.autopilot import _store, gpu_job_owner, tool_nodes
+
+    state = base[0]
+    repo = base[2] / "gpu-demo-repo"
+    repo.mkdir(exist_ok=True)
+    with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES (?,?)", ("demo", json.dumps({"revision": 1, "repo": str(repo)})))
+    run_id = "d" * 32
+    directory = _store.run_dir(state, run_id, create=True)
+    base_intent = {
+        "provider": "local",
+        "command": [sys.executable, "-c", "print('ok')"],
+        "timeout_seconds": 30,
+        "detached": True,
+        "gpu_count": 1,
+        "gpu_pool_selection": {"session_id": "s1", "ordered_device_uuids": ["GPU-0"]},
+    }
+
+    def seed_gpu_attempt(attempt: str, op_key: str, *, intent_override: dict | None = None):
+        intent = intent_override or base_intent
+        input_dir = directory / "inputs" / attempt
+        record = {
+            "project": "demo",
+            "project_revision": 1,
+            "run_id": run_id,
+            "round": 1,
+            "instance": "root/measure",
+            "operation_id": attempt,
+            "binding": {"capability": "job.local", "intent": intent},
+        }
+        prepared = tool_nodes.prepare(input_dir, record)
+        entry = {
+            "node": "root/measure",
+            "agent_run_id": attempt,
+            "input_dir": str(input_dir),
+            "input_digest": prepared["digest"],
+            "window_deadline": time.monotonic() + 120,
+        }
+        with state.connect() as db:
+            exists = db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+        if not exists:
+            seed_run(directory, {
+                "run_id": run_id,
+                "project": "demo",
+                "project_revision": 1,
+                "status": "running",
+                "round": 1,
+                "in_flight_leaves": [entry],
+                "admission": {"tool_bindings": {"root/measure": {"capability": "job.local", "intent": intent}}},
+            })
+            epoch = 1
+        else:
+            _, current = _store.load_run_projection(state, run_id)
+            updated = _store.save_run_state(directory, {
+                **current,
+                "in_flight_leaves": [entry],
+                "admission": {"tool_bindings": {"root/measure": {"capability": "job.local", "intent": intent}}},
+            })
+            epoch = updated["fencing_epoch"]
+        return external_ops.begin_external_operation(
+            state,
+            run_id=run_id,
+            leaf_path="root/measure",
+            attempt_id=attempt,
+            operation_key=op_key,
+            request_digest=prepared["digest"],
+            provider="local",
+            owner_epoch=owner_epoch(),
+            fencing_epoch=epoch,
+        )
+
+    attempt1 = "e" * 32
+    op1 = seed_gpu_attempt(attempt1, "gpu-poll-test")
+    now_t = [100.0]
+    real_op_lookup = external_ops.operation_for_attempt
+    poll_lookups: list[bool] = []
+    inject_io_error = {"armed": False}
+
+    def tracked_lookup(lookup_state, rid, att):
+        if lookup_state.read_only:
+            poll_lookups.append(True)
+            if inject_io_error["armed"]:
+                inject_io_error["armed"] = False
+                raise sqlite3.OperationalError("disk I/O error")
+        return real_op_lookup(lookup_state, rid, att)
+
+    def fake_job_run(_state, _identity, _timeout, stopped, *, deadline, operation_key):
+        assert deadline > 0 and operation_key == "gpu-poll-test"
+        inject_io_error["armed"] = True
+        assert stopped() is False and stopped() is False
+        assert len(poll_lookups) == 2  # 1 unthrottled pre-launch + 1 monitoring (throttled on 2nd call)
+        now_t[0] += _store._STOP_POLL_INTERVAL_SECONDS + 0.1
+        assert stopped() is False and stopped() is False and len(poll_lookups) == 3
+        external_ops.resolve_external_operation(state, op1["op_id"], action="abandon")
+        now_t[0] += _store._STOP_POLL_INTERVAL_SECONDS + 0.1
+        assert stopped() is True and stopped() is True and len(poll_lookups) == 4
+        return HANDLE
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_store.time, "monotonic", lambda: now_t[0])
+        patch.setattr(external_ops, "operation_for_attempt", tracked_lookup)
+        patch.setattr(job_tool, "run", fake_job_run)
+        assert gpu_job_owner._own(directory, attempt1, time.monotonic() + 60) == HANDLE
+
+    # Real job_tool.run pre-submit fence catches cross-process abandonment within the 500ms throttle window.
+    attempt2 = "1" * 32
+    real_intent = {
+        **job_tool.prepare("local", state, "demo", 1, {"command": [sys.executable, "-c", "print('ok')"], "timeout_seconds": 30, "detached": True}),
+        "gpu_pool_selection": {"session_id": "s1", "ordered_device_uuids": ["GPU-0"]},
+    }
+    op2 = seed_gpu_attempt(attempt2, "gpu-poll-submit-fence", intent_override=real_intent)
+    submit_calls: list[object] = []
+
+    def abandon_during_prepare(*_a, **_kw):
+        # Abandon op WITHOUT touching _STOP_WRITE_SEQ, simulating a cross-process operator decision during prep.
+        external_ops.resolve_external_operation(state, op2["op_id"], action="abandon")
+        return real_intent
+
+    with monkeypatch.context() as patch:
+        patch.setattr(job_tool, "prepare", abandon_during_prepare)
+        patch.setattr(LocalJobRunner, "submit", lambda self, spec: submit_calls.append(spec))
+        result = gpu_job_owner._own(directory, attempt2, time.monotonic() + 60)
+    assert result["status"] == "not_dispatched" and submit_calls == []
+
+    # Unthrottled pre-launch STOP returns not_dispatched without calling job_tool.run.
+    attempt3 = "f" * 32
+    seed_gpu_attempt(attempt3, "gpu-poll-prelaunch-stop")
+    _store.write_stop_flag(directory, run_id, "stop before launch")
+    run_calls: list[object] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(job_tool, "run", lambda *a, **kw: run_calls.append(a))
+        assert gpu_job_owner._own(directory, attempt3, time.monotonic() + 60) == {"status": "not_dispatched"}
+    assert run_calls == []

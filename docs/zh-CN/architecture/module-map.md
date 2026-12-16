@@ -47,7 +47,7 @@
 
 `storage.state.State` 以 WAL 模式打开 SQLite，启用 `synchronous=FULL`、外键和显式事务。`autopilot.external_ops` 使用已有的 STRICT 表 `external_operations`。第一个短事务以 `BEGIN IMMEDIATE` 开始，提交运行、叶节点、尝试、唯一操作键、请求摘要、提供方、进程身份（PID、启动时间和系统启动 ID）及写入版本。初始状态为 `waiting_external`，句柄为空。第二个短事务绑定返回的句柄，并转为 `running_external`。所有提供方调用都在事务外进行。
 
-运行在 WAITING_EXTERNAL 期间保留原派发记录。每次更新先核对操作状态和版本，再递增版本。仅在缺少句柄时，恢复流程才会限次调用 `lookup(operation_key)`。观察到终态后，状态和结果同时提交。图仍会核验原始作业回执、产物和 GPU 释放证明。人工决策和审计事件也在同一事务内提交。[处理不确定的提交](../operations/autopilot.md#分离执行与作业恢复)
+运行在 WAITING_EXTERNAL 期间保留原派发记录。每次更新先核对操作状态和版本，再递增版本。仅在缺少句柄时，恢复流程才会限次调用 `lookup(operation_key)`。观察到终态后，状态和结果同时提交。图仍会核验原始作业回执、产物和 GPU 释放证明。人工决策和审计事件也在同一事务内提交。对于因外部排队作业主动挂起的工作区执行器，`autopilot._external_wait` 统一负责原子挂起事务、暂停提交核验、暂停前证据继承、恢复上下文与观察者计量。[处理不确定的提交](../operations/autopilot.md#分离执行与作业恢复)
 
 ## 数据与依赖边界
 

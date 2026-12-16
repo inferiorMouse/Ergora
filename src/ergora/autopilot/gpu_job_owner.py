@@ -2,6 +2,7 @@
 
 import os
 import socket
+import sqlite3
 import sys
 import time
 from dataclasses import asdict
@@ -16,6 +17,7 @@ def _own(directory: Path, attempt: str, deadline: float):
     from ergora.autopilot import _records, _store, external_ops, tool_nodes
 
     state = _records.database(directory, write=True)
+    read_state = _records.database(directory)
     run = _records.projection(state, directory.name)
     op = external_ops.operation_for_attempt(state, directory.name, attempt)
     if not op or op["state"] != external_ops.WAITING or op["fencing_epoch"] != run["fencing_epoch"]:
@@ -29,11 +31,15 @@ def _own(directory: Path, attempt: str, deadline: float):
         raise ValueError("Detached GPU Job differs from the reserved request")
     identity = tool_nodes.dispatch_identity(record)
 
-    def stopped():
-        current = external_ops.operation_for_attempt(state, directory.name, attempt)
+    def _should_stop() -> bool:
+        current = external_ops.operation_for_attempt(read_state, directory.name, attempt)
         return (not current or current["op_id"] != op["op_id"]
                 or current["state"] not in (external_ops.WAITING, external_ops.RUNNING)
                 or _store.stop_flag_present(directory))
+
+    if _should_stop():
+        return {"status": "not_dispatched"}
+    stopped = _store.make_throttled_poll(_should_stop)
 
     deadline = min(deadline, entry["window_deadline"])
     return job_tool.run(state, identity, deadline - time.monotonic(), stopped, deadline=deadline,
@@ -46,7 +52,7 @@ if __name__ == "__main__":
         try:
             response = _own(Path(root), operation, float(expires))
             document = asdict(response) if isinstance(response, JobHandle) else response
-        except (OSError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError, sqlite3.OperationalError) as error:
             document = {"error": str(error)[:512]}
         finally:
             # Inherit the driver lock through native submission even if the CLI is killed.

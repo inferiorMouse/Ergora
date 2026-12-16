@@ -747,3 +747,22 @@ def test_make_stop_poll_threshold_throttle_and_prelaunch_check(tmp_path, monkeyp
         assert poll() is False and calls["count"] == 2
         _store.write_stop_flag(run_dir, run["run_id"], "immediate local stop")
         assert poll() is True and calls["count"] == 3
+        # Once latched True, subsequent calls do not re-query SQLite even after the interval elapses.
+        now_t[0] += 5.0
+        assert poll() is True and calls["count"] == 3
+
+        # fresh() bypasses the cached negative throttle interval for cross-process STOP fences.
+        fresh_calls = 0
+        external_stop = {"flag": False}
+
+        def external_check() -> bool:
+            nonlocal fresh_calls
+            fresh_calls += 1
+            return external_stop["flag"]
+
+        fenced = _store.make_throttled_poll(external_check, interval=0.5)
+        assert fenced() is False and fenced() is False and fresh_calls == 1
+        external_stop["flag"] = True
+        assert fenced() is False and fresh_calls == 1  # cached within throttle window
+        assert fenced.fresh() is True and fresh_calls == 2  # unthrottled submit fence sees cross-process STOP
+        assert fenced() is True and fresh_calls == 2  # latched True thereafter

@@ -18,10 +18,11 @@ import {
 } from "./ui.js";
 
 const TERMINAL_STATUSES = new Set(["completed", "aborted", "stopped", "expired", "failed"]);
-const NON_EDITABLE_STATUSES = new Set([...TERMINAL_STATUSES, "stopping", "needs_reconciliation"]);
+const NON_EDITABLE_STATUSES = new Set([...TERMINAL_STATUSES, "stopping", "needs_reconciliation", "waiting_external"]);
 const RUN_STATUS_FILTERS = [
   ["", "全部状态 / All"],
   ["running", "running · 运行中"],
+  ["waiting_external", "waiting_external · 等待外部作业"],
   ["awaiting_decision", "awaiting_decision · 待决策"],
   ["awaiting_acceptance", "awaiting_acceptance · 待验收"],
   ["completed", "completed · 已完成"],
@@ -76,6 +77,7 @@ export function autopilotStatusTone(value) {
       "awaiting_decision",
       "awaiting_acceptance",
       "running",
+      "waiting_external",
       "stopping",
       "dispatched",
       "pending",
@@ -1213,7 +1215,7 @@ function renderRunDetail(container, expectedScope, run) {
   const maxRounds = run.config?.budget?.max_rounds ?? 1;
   const editable = !NON_EDITABLE_STATUSES.has(run.status);
   const stoppable = !TERMINAL_STATUSES.has(run.status);
-  const canAdvance = run.status === "running";
+  const canAdvance = run.status === "running" || run.status === "waiting_external";
 
   const metrics = node(
     "div",

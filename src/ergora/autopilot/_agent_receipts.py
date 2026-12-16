@@ -19,6 +19,7 @@ from ergora.autopilot import (
     _provenance,
     _views,
     benchmark,
+    external_ops,
     profiles,
 )
 from ergora.autopilot._rounds import load_round_history_entry, trial_slots
@@ -499,7 +500,7 @@ def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> b
 
 MAX_MEASURED_DELTA_SUMMARY_CHARS = 2048
 INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
-HOST_VALIDATION_FAILURE_KINDS = frozenset({INVALID_TRIAL_FEEDBACK, INCOMPLETE_EVIDENCE_DELIVERY})
+HOST_VALIDATION_FAILURE_KINDS = frozenset({INVALID_TRIAL_FEEDBACK, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT})
 VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
 _HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _MAX_TRIAL_JSON_BYTES = 32_768
@@ -719,9 +720,9 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
     return RunVerificationPolicy(
         mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
         mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
-        required_coverage=compaction_coverage(run, leaf),
-        trial_review=reviewing,
+        required_coverage=compaction_coverage(run, leaf), trial_review=reviewing,
         expected_trial_candidate=candidate, expected_trial_comparator=comparator,
+        allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
     )
 
 
@@ -757,27 +758,25 @@ def verify_host_validation_receipt(
                 state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
             )
         try:
-            validate_trial_review_document(
-                result["document"], expected_candidate=policy.expected_trial_candidate,
-                expected_comparator=policy.expected_trial_comparator,
-            )
+            validate_trial_review_document(result["document"], expected_candidate=policy.expected_trial_candidate,
+                                           expected_comparator=policy.expected_trial_comparator)
         except InvalidTrialFeedbackError as error:
             message, diagnostic = str(error), error.diagnostic()
         else:
             raise ValueError("Valid trial feedback contradicts recorded failure")
+    elif kind == external_ops.INVALID_EXTERNAL_WAIT:
+        message, diagnostic = external_ops.verify_agent_external_wait_rejection(result["document"], allow_external_wait=policy.allow_external_wait)
     else:
         if state is None or not policy.mcp_identity or policy.mode != "task-mcp":
             raise ValueError("Missing read-only Task MCP reservation")
         artifacts = (observed["input"].get("leaf_envelope") or {}).get("workspace_artifacts")
         receipt = run_delivery.verify_task_mcp_incomplete_delivery_receipt(
             state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
-            verify_external=lambda reads: validate_review_delivery(result["document"], record["role"], policy,
-                                                                   {"workspace_artifacts": artifacts, "external_reads": reads}),
-        )
+            verify_external=lambda reads: validate_review_delivery(
+                result["document"], record["role"], policy, {"workspace_artifacts": artifacts, "external_reads": reads}))
         message, diagnostic = receipt["error"], {"missing_resources": receipt["missing_resources"]}
-    if (record.get("error") != message or record.get("failure_diagnostic") != diagnostic
-            or host != {"status": "failed", "provider_status": "succeeded", "failure_kind": kind,
-                        "error": message, "diagnostic": diagnostic}):
+    expected_host = {"status": "failed", "provider_status": "succeeded", "failure_kind": kind, "error": message, "diagnostic": diagnostic}
+    if record.get("error") != message or record.get("failure_diagnostic") != diagnostic or host != expected_host:
         raise ValueError("Host-validation failure differs from original result or audit")
     return kind
 

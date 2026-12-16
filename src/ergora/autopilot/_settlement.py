@@ -14,11 +14,12 @@ from ergora.autopilot import (
     _preverify,
     _progression,
     _store,
+    external_ops,
     profiles,
     slice_metrics,
 )
 from ergora.autopilot._rounds import incumbent_at, stagnation_advisory, trial_slots
-from ergora.autopilot._types import ExecContext
+from ergora.autopilot._types import TERMINAL_STATUSES, ExecContext
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import rollback as ws_rollback
 from ergora.development.review import ledger
@@ -27,7 +28,11 @@ from ergora.storage.state import now
 
 
 def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, status: str | None = None) -> dict:
-    if status == "waiting_external":
+    if status == external_ops.WAITING:
+        if run.get("status") in TERMINAL_STATUSES:
+            return run
+        if run.get("status") == status and run.get("stop_reason") == reason and run.get("reconciliation") is None:
+            return run
         run.update(status=status, stop_reason=reason, reconciliation=None)
         return _store.save_run_state(ctx.run_dir, run)
     node = run["node_states"][path]

@@ -140,7 +140,9 @@ def _iter_events(directory: Path) -> Iterator[dict[str, Any]]:
 def settled_leaf_times(directory: Path) -> dict[tuple[str, str], int]:
     times = {}
     for event in _iter_events(directory):
-        if event.get("run_id", directory.name) != directory.name or event["event"] not in ("leaf_completed", "leaf_failed"):
+        if event.get("run_id", directory.name) != directory.name or event["event"] not in (
+            "leaf_completed", "leaf_failed", "external_wait_recorded",
+        ):
             continue
         details = event.get("details")
         if not isinstance(details, dict):
@@ -245,6 +247,16 @@ def _rollback_event_fields(details: dict[str, Any]) -> list[str]:
     return parts
 
 
+def _external_wait_event_fields(event_type: str, details: dict[str, Any]) -> list[str]:
+    if event_type != "external_wait_recorded":
+        return []
+    return [
+        f"{key}={_sanitize_inline_text(details[key], max_len=64)}"
+        for key in ("op_id", "provider", "external_handle")
+        if details.get(key)
+    ]
+
+
 def _event_extra_fields(event_type: str, details: dict[str, Any]) -> list[str]:
     parts: list[str] = _rollback_event_fields(details) if event_type == "run_rolled_back" else []
     if details.get("round") is not None:
@@ -258,6 +270,7 @@ def _event_extra_fields(event_type: str, details: dict[str, Any]) -> list[str]:
     for key, label in _DETAIL_FIELD_SPECS:
         if details.get(key):
             parts.append(f"{label}={_sanitize_inline_text(details[key], max_len=64)}")
+    parts.extend(_external_wait_event_fields(event_type, details))
     if details.get("elapsed_seconds") is not None:
         parts.append(f"elapsed={details['elapsed_seconds']}s")
     if details.get("decision_id"):

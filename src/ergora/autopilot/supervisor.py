@@ -274,7 +274,7 @@ def _decision_summary(run, pending):
 def _format_run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
     text, pending, actions = _run_summary(run)
     if advisory := run.get("stagnation_advisory"):
-        text += (f"\n  Advisory · {advisory['consecutive_non_advancing']} consecutive measured discards at "
+        text += (f"\n  Advisory · {advisory['consecutive_non_advancing']} consecutive non-advancing trials at "
                  f"{advisory['working_incumbent_head']}. Consider training-optimization-fork.")
     return text, pending, actions
 
@@ -302,14 +302,12 @@ def _run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
         lines.append(
             f"  Inspect  : node={reconciliation.get('node')} agent_run_id={reconciliation.get('agent_run_id')}"
         )
-    if status == "running":
-        suggested = ["advance", "status"]
-    elif status == "stopping":
-        suggested = ["status"]
-    elif status == "needs_reconciliation":
-        suggested = ["status", "stop"]
-    else:
-        suggested = ["status", "start <goal>"]
+    suggested = {
+        "running": ["advance", "status"],
+        "waiting_external": ["advance", "status", "stop"],
+        "stopping": ["status"],
+        "needs_reconciliation": ["status", "stop"],
+    }.get(status, ["status", "start <goal>"])
     return "\n".join(lines), False, suggested
 
 

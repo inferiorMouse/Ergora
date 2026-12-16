@@ -206,6 +206,7 @@ class RunVerificationPolicy:
     trial_review: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None
+    allow_external_wait: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,9 +215,9 @@ class LeafOutcome:
 
     status: str
     summary: str
-    verdict: str | None
-    output_sha256: str | None
-    response_excerpt: str | None
+    verdict: str | None = None
+    output_sha256: str | None = None
+    response_excerpt: str | None = None
     needs_reconciliation: bool = False
     error: str | None = None
     timeout_reason: str | None = None
@@ -227,6 +228,10 @@ class LeafOutcome:
     failure_kind: str | None = None
     failure_diagnostic: dict[str, Any] | None = None
     trial: dict[str, Any] | None = None
+    external_wait_handoff: dict[str, str] | None = None
+    external_wait_resolved: dict[str, Any] | None = None
+    external_wait_head: str | None = None
+    external_wait_cancelled: bool = False
 
 
 def _read_clock(clock: ClockFn) -> float:

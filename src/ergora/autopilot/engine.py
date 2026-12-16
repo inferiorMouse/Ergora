@@ -1567,6 +1567,8 @@ def _finish_stop(state, run_dir, cleaned, observed):
                                      "attempts": {key: value.summary for key, value in observed.items()}}
             return _store.save_run_state(run_dir, run)
         extra_event = _scheduler.observe_in_flight_for_stop(state, run, observed=observed)
+        if "pending_window_seconds" in run:
+            _scheduler._charge_window(run)
         return _progression.finalize_stopped(run_dir, run, cleaned, extra_event=extra_event)
 
 

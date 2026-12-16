@@ -105,6 +105,18 @@ def _compile_leaf_tasks(
             drop_binding = ws_drops.create_round_evidence_dir(
                 ctx.run_dir, run["round"], attempt_id, exclusive=True,
             )
+            retry_ctx = run["node_states"][leaf["path"]].get("retry_context") or {}
+            diag = retry_ctx.get("failure_diagnostic") if isinstance(retry_ctx, dict) else None
+            if (
+                retry_ctx.get("round") == run["round"]
+                and isinstance(diag, dict)
+                and isinstance(diag.get("previous_evidence_dir"), str)
+            ):
+                ws_drops.carry_forward_evidence_drops(
+                    Path(diag["previous_evidence_dir"]),
+                    diag.get("previous_evidence_identity") if isinstance(diag.get("previous_evidence_identity"), dict) else None,
+                    drop_binding[0],
+                )
         drop_dir = drop_binding[0] if drop_binding is not None else None
         task = _tasks._fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
         envelope = None

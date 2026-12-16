@@ -1,20 +1,21 @@
-"""Durable submission and recovery of provider-owned Jobs."""
+"""Durable submission, fencing, and resolution of external operations."""
 
 from __future__ import annotations
 
 import json
 import math
 import re
+import sqlite3
 import subprocess
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict
-from typing import Literal, TypedDict, Unpack
+from dataclasses import asdict, dataclass
+from typing import Any, Literal, TypedDict, Unpack
 
 from ergora.autopilot import _events
 from ergora.runtime.jobs import JobHandle, JobObservation
-from ergora.storage.assets import canonical_json_bytes
+from ergora.storage.assets import canonical_json_bytes, parse_json
 from ergora.storage.state import State, now
 from ergora.storage.state import owner_epoch as current_owner
 
@@ -22,6 +23,19 @@ WAITING = "waiting_external"
 RUNNING = "running_external"
 UNKNOWN = "unknown_resolution_required"
 SETTLED = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
+AGENT_EXTERNAL_WAIT_KIND = "agent_external_wait"
+EXTERNAL_WAIT_RESOLVED = "external_wait_resolved"
+INVALID_EXTERNAL_WAIT = "invalid_external_wait"
+_MAX_WAIT_RESPONSE_BYTES = 32_768
+_MAX_WAIT_ERROR_CHARS = 500
+_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ASCII_UNICODE_ESCAPE_RE = re.compile(r"\\u00([0-7][0-9a-fA-F])")
+_WAIT_KEY_COLON_RE = re.compile(r'"external_wait"\s*:')
+_WAIT_KEYS = frozenset({"provider", "external_handle", "operation_key", "summary", "resume_hint"})
+
+
+class ExternalWaitStoppedError(RuntimeError):
+    """Raised inside an atomic pause transaction when STOP beat external_wait registration."""
 
 
 def _operation(row) -> dict:
@@ -129,7 +143,8 @@ def _change(db, op, status, *, handle=None, result=None) -> dict:
     """Fence late provider replies, including replies racing operator intervention."""
     raw = canonical_json_bytes(result).decode() if result is not None else None
     updated = db.execute(
-        "UPDATE external_operations SET state=?, external_handle=coalesce(?,external_handle), result_document=?, "
+        "UPDATE external_operations SET state=?, external_handle=coalesce(?,external_handle), "
+        "result_document=coalesce(?,result_document), "
         "updated_at=?, owner_epoch=?, fencing_epoch=fencing_epoch+1 WHERE op_id=? AND state=? AND fencing_epoch=?",
         (status, handle, raw, now(), json.dumps(current_owner()), op["op_id"], op["state"], op["fencing_epoch"]),
     )
@@ -238,20 +253,226 @@ def _attachment(db, op, handle):
     return _encode_handle(candidate, op["provider"])
 
 
-def resolve_external_operation(state: State, op_id: str, *, action: Literal["attach", "confirm_absent", "abandon"],
+def _clean_single_line(value: Any, *, field: str, max_len: int, required: bool = True, reject_control: bool = False) -> str:
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid external_wait.{field}: expected string")
+    if "\0" in value or (reject_control and any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+        raise ValueError(f"Invalid external_wait.{field}: control characters are not allowed")
+    cleaned = " ".join(value.splitlines()).strip()
+    if required and not cleaned:
+        raise ValueError(f"Invalid external_wait.{field}: must be nonempty")
+    if len(cleaned) > max_len:
+        raise ValueError(f"Invalid external_wait.{field}: exceeds {max_len} characters")
+    return cleaned
+
+
+def format_external_wait_error(error: BaseException) -> str:
+    """Sanitize lone surrogates and bound external_wait validation errors identically across live and replay paths."""
+    safe = str(error).encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return safe[:_MAX_WAIT_ERROR_CHARS]
+
+
+def _looks_like_external_wait(raw: str) -> bool:
+    if not raw.lstrip().startswith("{"):
+        return False
+    if _WAIT_KEY_COLON_RE.search(raw):
+        return True
+    if "\\u00" not in raw:
+        return False
+    unescaped = _ASCII_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), raw)
+    return bool(_WAIT_KEY_COLON_RE.search(unescaped))
+
+
+def _parse_wait_response_json(raw: str) -> dict[str, Any] | None:
+    looks_like_wait = _looks_like_external_wait(raw)
+    try:
+        raw_bytes = raw.encode("utf-8")
+    except UnicodeEncodeError as error:
+        if looks_like_wait:
+            raise ValueError("Invalid external_wait handoff: invalid UTF-8 string") from error
+        return None
+    if len(raw_bytes) > _MAX_WAIT_RESPONSE_BYTES:
+        if looks_like_wait:
+            raise ValueError(f"Invalid external_wait handoff: response exceeds {_MAX_WAIT_RESPONSE_BYTES} bytes")
+        return None
+    try:
+        payload = parse_json(raw, "Agent response", bounded=True, finite=True)
+    except (ValueError, RecursionError) as error:
+        if looks_like_wait:
+            raise ValueError(f"Invalid external_wait JSON: {error}") from error
+        return None
+    return payload if isinstance(payload, dict) and "external_wait" in payload else None
+
+
+def _validate_wait_handoff(handoff: Any) -> dict[str, str]:
+    if not isinstance(handoff, dict):
+        raise ValueError("Invalid external_wait handoff: expected JSON object")
+    if extra := sorted(set(handoff) - _WAIT_KEYS):
+        raise ValueError(f"Invalid external_wait handoff: unknown key(s) {', '.join(extra)}")
+    provider = _clean_single_line(handoff.get("provider"), field="provider", max_len=64, reject_control=True)
+    if _PROVIDER_RE.fullmatch(provider) is None:
+        raise ValueError("Invalid external_wait.provider: expected slug [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    handle = _clean_single_line(handoff.get("external_handle"), field="external_handle", max_len=256, reject_control=True)
+    if handle.startswith(("{", "[", '"')) or handle == "null":
+        raise ValueError("Invalid external_wait.external_handle: expected plain job identifier string")
+    raw_op_key = handoff.get("operation_key")
+    op_key = _clean_single_line(
+        f"{provider}:{handle}" if raw_op_key is None else raw_op_key,
+        field="operation_key", max_len=128, reject_control=True,
+    )
+    summary = _clean_single_line(handoff.get("summary"), field="summary", max_len=300)
+    resume_hint = _clean_single_line(handoff.get("resume_hint"), field="resume_hint", max_len=300, required=False)
+    cleaned = {
+        "provider": provider,
+        "external_handle": handle,
+        "operation_key": op_key,
+        "summary": summary,
+        **({"resume_hint": resume_hint} if resume_hint else {}),
+    }
+    try:
+        json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("Invalid external_wait handoff: invalid UTF-8 string") from error
+    return cleaned
+
+
+def extract_agent_external_wait(document: dict[str, Any] | None) -> dict[str, str] | None:
+    """Parse and strictly validate an optional external_wait handoff inside artifacts.response JSON."""
+    if not isinstance(document, dict):
+        return None
+    artifacts = document.get("artifacts")
+    raw = artifacts.get("response") if isinstance(artifacts, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    payload = _parse_wait_response_json(raw)
+    return _validate_wait_handoff(payload["external_wait"]) if payload is not None else None
+
+
+def verify_agent_external_wait_rejection(
+    document: dict[str, Any], *, allow_external_wait: bool,
+) -> tuple[str, dict[str, str]]:
+    """Reproduce an invalid_external_wait host-validation rejection from a persisted result document."""
+    if not allow_external_wait:
+        raise ValueError("Missing workspace external_wait authorization")
+    try:
+        extract_agent_external_wait(document)
+    except ValueError as error:
+        msg = format_external_wait_error(error)
+        return msg, {"error": msg}
+    raise ValueError("Valid external_wait contradicts recorded failure")
+
+
+def is_agent_external_wait(op: dict[str, Any] | None) -> bool:
+    return (
+        isinstance(op, dict)
+        and isinstance(op.get("result_document"), dict)
+        and op["result_document"].get("kind") == AGENT_EXTERNAL_WAIT_KIND
+    )
+
+
+@dataclass(frozen=True)
+class AgentWaitRegistration:
+    op_id: str
+    request: ExternalRequest
+    external_handle: str
+    fencing_epoch: int
+    result_document: dict[str, Any]
+
+
+def upsert_agent_external_wait_tx(
+    db: sqlite3.Connection,
+    registration: AgentWaitRegistration,
+) -> dict[str, Any]:
+    """Atomically register an agent external_wait row in running_external inside the caller's transaction."""
+    request = registration.request
+    run_id = request["run_id"]
+    if db.execute(
+        "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
+        (run_id,),
+    ).fetchone():
+        raise ExternalWaitStoppedError("External wait registration blocked by STOP")
+    existing = db.execute(
+        "SELECT * FROM external_operations WHERE operation_key=?",
+        (request["operation_key"],),
+    ).fetchone()
+    if existing:
+        if existing["request_digest"] != request["request_digest"]:
+            raise ValueError("External operation key has a different request digest")
+        if (existing["run_id"], existing["leaf_path"], existing["attempt_id"], existing["provider"]) != (
+            run_id, request["leaf_path"], request["attempt_id"], request["provider"],
+        ):
+            raise ValueError("External operation key belongs to a different attempt")
+        return _operation(existing)
+    stamp = now()
+    encoded_handle = _encode_handle(registration.external_handle, request["provider"])
+    encoded_result = canonical_json_bytes(registration.result_document).decode()
+    db.execute(
+        "INSERT INTO external_operations(op_id,run_id,leaf_path,attempt_id,operation_key,request_digest,"
+        "provider,external_handle,state,result_document,owner_epoch,fencing_epoch,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            registration.op_id, run_id, request["leaf_path"], request["attempt_id"], request["operation_key"],
+            request["request_digest"], request["provider"], encoded_handle, RUNNING, encoded_result,
+            json.dumps(current_owner()), registration.fencing_epoch, stamp, stamp,
+        ),
+    )
+    return _read(db, registration.op_id)
+
+
+def operation_state_key(state: State, run_id: str, attempt_id: str) -> tuple[str, int] | None:
+    op = operation_for_attempt(state, run_id, attempt_id)
+    return (op["state"], op["fencing_epoch"]) if op is not None else None
+
+
+def has_completed_resolution_event(state: State, run_id: str, op_id: str) -> bool:
+    """Confirm a durable external_operation_resolved(complete/succeeded) audit event exists for op_id."""
+    with state.connect() as db:
+        row = db.execute(
+            "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='external_operation_resolved' "
+            "AND json_extract(document,'$.details.op_id')=? AND json_extract(document,'$.details.action')='complete' "
+            "AND json_extract(document,'$.details.state')='succeeded' LIMIT 1",
+            (run_id, op_id),
+        ).fetchone()
+    return row is not None
+
+
+def resolve_external_operation(state: State, op_id: str, *, action: Literal["attach", "confirm_absent", "abandon", "complete"],
                                handle: str | None = None, note: str | None = None) -> dict:
-    statuses = {"attach": RUNNING, "confirm_absent": "confirmed_absent", "abandon": "abandoned"}
+    statuses = {"attach": RUNNING, "confirm_absent": "confirmed_absent", "abandon": "abandoned", "complete": "succeeded"}
     if action not in statuses or (action != "attach" and handle is not None):
-        raise ValueError("Expected attach with a handle, confirm_absent or abandon")
+        raise ValueError("Expected attach with a handle, confirm_absent, abandon or complete")
     with state.transaction() as db:
         op = _read(db, op_id)
-        if op["state"] != UNKNOWN and not (action == "abandon" and op["state"] in (WAITING, RUNNING)):
-            raise ValueError(f"Cannot {action} external operation {op_id} in state {op['state']}")
-        raw = _attachment(db, op, handle) if action == "attach" else None
-        updated = _change(db, op, statuses[action], handle=raw)
+        agent_wait = is_agent_external_wait(op)
+        if action == "complete":
+            if not agent_wait:
+                raise ValueError(f"Cannot complete external operation {op_id}: only agent external waits support --complete")
+            if op["state"] != RUNNING:
+                raise ValueError(f"Cannot complete external operation {op_id} in state {op['state']}")
+            if db.execute(
+                "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
+                (op["run_id"],),
+            ).fetchone():
+                raise ValueError(f"Cannot complete external operation {op_id}: Autopilot run {op['run_id']} has been stopped")
+            result = {
+                **op["result_document"],
+                "resolved_at": now(),
+                **({"resolved_note": note.strip()[:512]} if isinstance(note, str) and note.strip() else {}),
+            }
+            updated = _change(db, op, statuses[action], result=result)
+        else:
+            if op["state"] != UNKNOWN and not (action == "abandon" and op["state"] in (WAITING, RUNNING)):
+                raise ValueError(f"Cannot {action} external operation {op_id} in state {op['state']}")
+            raw = _attachment(db, op, handle) if action == "attach" else None
+            updated = _change(db, op, statuses[action], handle=raw)
+        cleanup = (
+            "operator_managed" if agent_wait else ("pending" if updated["external_handle"] else "unconfirmed")
+        )
         _events.insert(db, op["run_id"], "external_operation_resolved", {
             "op_id": op_id, "action": action, "previous_state": op["state"], "state": updated["state"],
             "external_handle": updated["external_handle"], "note": note,
-            **({"cleanup": "pending" if updated["external_handle"] else "unconfirmed"} if action == "abandon" else {}),
+            **({"cleanup": cleanup} if action == "abandon" else {}),
         })
         return updated

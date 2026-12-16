@@ -20,7 +20,7 @@ from fixtures.gpu_support import _setup, fake_pool
 from ergora.runtime import process_identity
 from ergora.runtime.jobs import JobHandle, JobRunner, JobSpec, get_job_runner
 from ergora.runtime.jobs.k8s import KubernetesJobRunner, render_manifest
-from ergora.runtime.jobs.local import GpuLease
+from ergora.runtime.jobs.local import GpuLease, LocalJobRunner
 
 
 def test_public_job_contract_import_is_provider_independent():
@@ -986,3 +986,145 @@ def test_bwrap_gpu_isolation_binds_only_allocated_device_nodes_and_fails_closed(
             "auto_bwrap_or_fallback", isolation.IsolationPaths(tmp_path, devices=("GPU-missing",)), {"PATH": os.defpath}, time.monotonic() + 10,
         )
     assert probed == []
+
+
+def test_exploratory_probe_throttles_reservation_polls_survives_sqlite_errors_and_fences_submit(tmp_path, monkeypatch):
+    import sqlite3
+    from uuid import uuid4
+
+    from ergora.agents import job_tool
+    from ergora.autopilot import _store, tool_nodes
+    from ergora.storage.state import State
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state = State(tmp_path / "home")
+    with state.transaction() as db:
+        db.execute("INSERT INTO projects VALUES (?,?)", ("sample", json.dumps({"revision": 1, "repo": str(repo)})))
+    run_id = uuid4().hex
+    parent = uuid4().hex
+    directory = _store.run_dir(state, run_id, create=True)
+    probe = {
+        "command": [sys.executable],
+        "timeout_seconds": 30,
+        "authority": "exploratory",
+        "isolation": "isolated_env",
+        "trusted_host_command": True,
+        "executable_sha256": hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+    }
+    grant = tool_nodes.grant_clock(120)
+    # Capture simulated monotonic time AFTER grant_clock so Windows elapsed time is never negative.
+    now_t = [time.monotonic()]
+    entry = {
+        "node": "root/diagnosis",
+        "role": "diagnosis",
+        "round": 1,
+        "agent_run_id": parent,
+        "window_deadline": now_t[0] + 120,
+        "probe_request": probe,
+    }
+    persistence.seed_run(directory, {
+        "kind": "autopilot-run",
+        "schema_version": 1,
+        "run_id": run_id,
+        "project": "sample",
+        "project_revision": 1,
+        "round": 1,
+        "status": "running",
+        "in_flight_leaves": [entry],
+        "config": {"budget": {"wall_seconds": 120}},
+        "admission": {"tool_clock": grant},
+    })
+
+    local_stop = {"flag": False}
+    real_load = _store.load_run_projection
+    load_calls = 0
+    error_queue: list[sqlite3.OperationalError | None] = [
+        None,  # initial pre-launch reservation() check
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("database is locked"),
+        None,  # succeeds and resets consecutive transient counter
+    ]
+
+    def tracked_load(load_state, rid):
+        nonlocal load_calls
+        load_calls += 1
+        if error_queue:
+            err = error_queue.pop(0)
+            if err is not None:
+                raise err
+        return real_load(load_state, rid)
+
+    def fake_job_run(_state, _identity, _timeout, stopped, *, deadline):
+        assert deadline > 0 and load_calls == 1
+        assert stopped() is False and stopped() is False and load_calls == 2
+        local_stop["flag"] = True
+        assert stopped() is True and load_calls == 2
+        local_stop["flag"] = False
+        now_t[0] += _store._STOP_POLL_INTERVAL_SECONDS + 0.1
+        assert stopped() is False and load_calls == 3
+        now_t[0] += _store._STOP_POLL_INTERVAL_SECONDS + 0.1
+        assert stopped() is False and stopped() is False and load_calls == 4
+        _store.write_stop_flag(directory, run_id, "operator stop")
+        assert stopped() is True and load_calls == 5
+        return {"status": "cancelled"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_store.time, "monotonic", lambda: now_t[0])
+        patch.setattr(_store, "load_run_projection", tracked_load)
+        patch.setattr(job_tool, "run", fake_job_run)
+        result = tool_nodes.submit_exploratory_probe(
+            state,
+            run_id,
+            parent,
+            ["-c", "print('ok')"],
+            operation_id=uuid4().hex,
+            stop_requested=lambda: local_stop["flag"],
+            deadline=now_t[0] + 60,
+        )
+    assert result == {"status": "cancelled"}
+
+    # Real job_tool.run pre-submit fence catches cross-process reservation loss within the 500ms throttle window.
+    run_id2 = uuid4().hex
+    parent2 = uuid4().hex
+    directory2 = _store.run_dir(state, run_id2, create=True)
+    entry2 = {**entry, "agent_run_id": parent2, "window_deadline": time.monotonic() + 120}
+    persistence.seed_run(directory2, {
+        "kind": "autopilot-run",
+        "schema_version": 1,
+        "run_id": run_id2,
+        "project": "sample",
+        "project_revision": 1,
+        "round": 1,
+        "status": "running",
+        "in_flight_leaves": [entry2],
+        "config": {"budget": {"wall_seconds": 120}},
+        "admission": {"tool_clock": tool_nodes.grant_clock(120)},
+    })
+    real_prepare = job_tool.prepare
+    prep_calls = 0
+    submit_calls: list[object] = []
+
+    def drop_reservation_during_job_run_prepare(*args, **kwargs):
+        nonlocal prep_calls
+        prep_calls += 1
+        out = real_prepare(*args, **kwargs)
+        if prep_calls == 2:
+            # Clear in_flight_leaves without bumping _STOP_WRITE_SEQ, simulating cross-process loss.
+            _, cur = _store.load_run_projection(state, run_id2)
+            _store.save_run_state(directory2, {**cur, "in_flight_leaves": []})
+        return out
+
+    with monkeypatch.context() as patch:
+        patch.setattr(job_tool, "prepare", drop_reservation_during_job_run_prepare)
+        patch.setattr(LocalJobRunner, "submit", lambda self, spec: submit_calls.append(spec))
+        result2 = tool_nodes.submit_exploratory_probe(
+            state,
+            run_id2,
+            parent2,
+            ["-c", "print('ok')"],
+            operation_id=uuid4().hex,
+            stop_requested=lambda: False,
+            deadline=time.monotonic() + 60,
+        )
+    assert result2["status"] == "not_dispatched" and submit_calls == []

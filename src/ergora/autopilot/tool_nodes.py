@@ -94,14 +94,15 @@ def submit_exploratory_probe(state, run_id: str, parent_operation_id: str, argum
 
     identity, entry, expires = reservation()
     deadline = min(expires, deadline)
-    def stopped():
-        if stop_requested():
-            return True
+
+    def _reservation_lost() -> bool:
         try:
             live, current, _ = reservation()
             return live != identity or current != entry
         except (OSError, KeyError, ValueError):
             return True
+
+    stopped = _store.make_throttled_poll(_reservation_lost, immediate=stop_requested)
 
     req = entry["probe_request"]
     request = {**req, "command": [*req["command"], *arguments]}
@@ -499,16 +500,26 @@ def execute(ctx, ticket: DispatchTicket, stopped):
     diagnostic = record.get("parameters", {}).get("mode") == "diagnostic"
     handle = ctx.state.root / "graph-jobs" / ticket.agent_run_id / "handle.json"
 
-    def stop_job():
-        if stopped():
-            return True
-        # job_tool checks this fence immediately before native submit and again while observing its UID.
-        if diagnostic and deadline - time.monotonic() < 180 and not handle.exists():
-            write_immutable_record(ticket.input_dir / "missing-evidence.json", {
-                "operation_id": ticket.agent_run_id, "reason": "Less than 180 seconds remain for the diagnostic",
-            })
-            return True
-        return False
+    class _StopJob:
+        def _eval(self, *, fresh: bool) -> bool:
+            check = getattr(stopped, "fresh", stopped) if fresh else stopped
+            if check():
+                return True
+            # job_tool checks this fence immediately before native submit and again while observing its UID.
+            if diagnostic and deadline - time.monotonic() < 180 and not handle.exists():
+                write_immutable_record(ticket.input_dir / "missing-evidence.json", {
+                    "operation_id": ticket.agent_run_id, "reason": "Less than 180 seconds remain for the diagnostic",
+                })
+                return True
+            return False
+
+        def __call__(self) -> bool:
+            return self._eval(fresh=False)
+
+        def fresh(self) -> bool:
+            return self._eval(fresh=True)
+
+    stop_job = _StopJob()
 
     def record_terminal(terminal):
         write_immutable_record(ticket.input_dir / "terminal.json", terminal)

@@ -73,6 +73,90 @@ def round_evidence_dir(run_dir: Path, round_num: int, agent_run_id: str, *, excl
     return path
 
 
+_MAX_CARRY_FORWARD_BYTES = 8 * 1024 * 1024
+
+
+def _verify_drop_dir_identity(resolved: Path, root_fd: int | None, expected: dict[str, Any] | None) -> None:
+    if expected is None:
+        return
+    if expected.get("path") != str(resolved):
+        raise ValueError("Previous evidence drop directory path differs from its reserved identity")
+    if os.name == "posix" and root_fd is not None:
+        st = os.fstat(root_fd)
+        if expected.get("st_dev") != st.st_dev or expected.get("st_ino") != st.st_ino:
+            raise ValueError("Previous evidence drop directory identity changed before resume")
+
+
+def _read_drop_item_bytes(resolved: Path, root_fd: int | None, item: _DiscoveredDropFile) -> bytes:
+    if not item.parts:
+        return b""
+    *subdirs, filename = item.parts
+    if root_fd is not None and os.open in os.supports_dir_fd and os.name == "posix":
+        dir_fd = root_fd
+        owned = False
+        try:
+            if subdirs:
+                dir_fd = _open_subdir_fd(root_fd, tuple(subdirs))
+                owned = True
+            file_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        finally:
+            if owned:
+                with suppress(OSError):
+                    os.close(dir_fd)
+        with os.fdopen(file_fd, "rb", buffering=65_536) as stream:
+            _verify_drop_file_identity(item, os.fstat(stream.fileno()))
+            return stream.read(item.size + 1)
+    with fixed_file(resolved, item.rel, "Workspace evidence") as (stream, _):
+        _verify_drop_file_identity(item, os.fstat(stream.fileno()))
+        return stream.read(item.size + 1)
+
+
+def _check_carry_forward_discovery(collection: _DropCollection) -> None:
+    if collection.discovery_incomplete or collection.omitted_by_count or collection.read_failures:
+        raise ValueError(
+            "Pre-pause evidence drop directory exceeded discovery bounds "
+            f"(omitted={collection.omitted_by_count}, failures={collection.read_failures}); cannot silently omit evidence"
+        )
+
+
+def carry_forward_evidence_drops(
+    src_dir: Path,
+    expected_src_identity: dict[str, Any] | None,
+    dst_dir: Path,
+) -> int:
+    """Safely copy bounded regular files from a prior attempt's verified drop dir into a fresh drop dir."""
+    if not os.path.lexists(src_dir) or is_link(src_dir) or not src_dir.is_dir():
+        if expected_src_identity is not None:
+            raise ValueError(f"Previous evidence drop directory missing or invalid: {src_dir}")
+        return 0
+    resolved = src_dir.resolve()
+    copied = 0
+    remaining = _MAX_CARRY_FORWARD_BYTES
+    collection = _DropCollection()
+    with pinned_directory(resolved) as root_fd:
+        _verify_drop_dir_identity(resolved, root_fd, expected_src_identity)
+        selected = _discover(resolved, root_fd, None, None, collection)
+        _check_carry_forward_discovery(collection)
+        total_size = sum(item.size for item in selected if item.parts)
+        if total_size > remaining:
+            raise ValueError(
+                f"Pre-pause evidence drops ({total_size} bytes) exceed carry-forward budget ({remaining} bytes)"
+            )
+        for item in selected:
+            if not item.parts:
+                continue
+            raw_bytes = _read_drop_item_bytes(resolved, root_fd, item)
+            if len(raw_bytes) != item.size:
+                raise ValueError(f"Pre-pause evidence file {item.rel} changed size during carry-forward read")
+            target = dst_dir.joinpath(*item.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                target.write_bytes(raw_bytes)
+                remaining -= len(raw_bytes)
+                copied += 1
+    return copied
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
     raw = text.encode("utf-8", errors="replace")
     if len(raw) <= max_bytes:

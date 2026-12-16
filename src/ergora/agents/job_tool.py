@@ -422,7 +422,7 @@ def run(state, identity, timeout, stop_requested, *, deadline, operation_key=Non
         return unsent(stop_requested())
     write_atomic_bytes(folder / "submit-attempt.json", attempt_bytes(identity), exclusive=True)
     remaining = _submit_timeout(folder, intent["timeout_seconds"], timeout, deadline)
-    stopped = stop_requested()
+    stopped = getattr(stop_requested, "fresh", stop_requested)()
     if stopped or remaining < 1:
         return unsent(stopped)
     try:

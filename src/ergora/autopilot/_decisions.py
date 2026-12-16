@@ -12,6 +12,7 @@ from ergora.autopilot import (
     _agent_receipts,
     _checkpoints,
     _events,
+    _external_wait,
     _pauses,
     _progression,
     _provenance,
@@ -291,7 +292,9 @@ def _apply_wall_budget_extension(
         if nstate["status"] == "cancelled" or (
             nstate["status"] == "failed" and nstate.get("timeout_reason") == "wall_timeout"
         ):
+            prior_wait_ctx = nstate.get("retry_context")
             _admission.reset_node_outcome(nstate)
+            _external_wait.restore_wait_context_after_reset(run, nstate, prior_wait_ctx)
             nstate.pop("timeout_grant", None)
             reopened_leaves.append(leaf["path"])
     if request.note is not None:
@@ -385,7 +388,9 @@ def _reopen_quota_paused_leaves(
         path = leaf["path"]
         nstate = run["node_states"][path]
         if path == target_path or nstate["status"] == "cancelled":
+            prior_wait_ctx = nstate.get("retry_context")
             _admission.reset_node_outcome(nstate)
+            _external_wait.restore_wait_context_after_reset(run, nstate, prior_wait_ctx)
             nstate.pop("timeout_grant", None)
             reopened.append(path)
             min_idx = min(min_idx, idx)

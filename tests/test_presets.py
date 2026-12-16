@@ -28,8 +28,8 @@ _PRESET_BUNDLE_DIGESTS = {
     'engineering-review': '90d504aeb4503cdf6a1fcace3f73ba5aae1972579a0b774227fd44023d7ba4c0',
     'evidence-report': '725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c',
     'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
-    'training-optimization-loop': '5cdcd329697253527f00206c93ff101c5db0767a8d27e6504548d8a07a45ac62',
-    'training-optimization-fork': '39c5cc5b740c67a7dfddaae40929c0e2b5a95fdba01a03030535747513e3fb28',
+    'training-optimization-loop': 'c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca',
+    'training-optimization-fork': '81a1a15c570cc8ccfd73c58aa05ad0b997fd98d6da3c0d786d29f316492b64bd',
     'dev-loop': 'ba5c4b4e98ba2071ec26e394a9a06ef988156284b407e1c5c43a14b19e50b48a',
     'troubleshoot-loop': '0e5e54984cc66ee9c3b46d636409cf85067376a6064157fb930fc3c3fb1935a3',
 }
@@ -970,7 +970,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.10',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.11',
     )
     assert recipe['workflows'] == [root]
 

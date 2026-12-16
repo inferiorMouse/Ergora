@@ -9,7 +9,16 @@ from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents import mcp_audit
-from ergora.autopilot import _agent_receipts, _grants, _projections, _routing, _task_context, _views, benchmark
+from ergora.autopilot import (
+    _agent_receipts,
+    _grants,
+    _projections,
+    _routing,
+    _task_context,
+    _views,
+    benchmark,
+    external_ops,
+)
 from ergora.autopilot._rounds import incumbent_at, trial_slots
 from ergora.autopilot.workspace import drops as ws_drops
 from ergora.autopilot.workspace import identity as ws_identity
@@ -75,9 +84,11 @@ def _workspace_retry_context_line(run: dict[str, Any], leaf: dict[str, Any]) -> 
     retry_ctx, prev_id, reason = active
     prev_head = retry_ctx.get("previous_start_head") or "(unborn)"
     curr_head = retry_ctx.get("current_head") or "(unborn)"
-    changed = " [HEAD CHANGED since failed attempt started]" if retry_ctx.get("head_changed") else ""
+    is_wait = retry_ctx.get("failure_kind") == external_ops.EXTERNAL_WAIT_RESOLVED
+    noun = "external wait attempt" if is_wait else "failed attempt"
+    changed = f" [HEAD CHANGED since {noun} started]" if retry_ctx.get("head_changed") else ""
     return (
-        f"- Retry Context: resuming round {run['round']} after failed attempt {prev_id} "
+        f"- Retry Context: resuming round {run['round']} after {noun} {prev_id} "
         f"({reason}; previous_start_head={prev_head}, current_head={curr_head}{changed}); "
         "inspect git status, git diff, and existing workspace WIP before editing to preserve valid progress."
     )
@@ -109,6 +120,13 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
         parts = [f"{k}={diag[k]}" for k in ("field", "reason", "limit", "actual") if diag.get(k) is not None]
         detail = ", ".join(parts) if parts else reason
         text = f"previous attempt {prev_id} failed {kind} ({detail})"
+    elif kind == external_ops.EXTERNAL_WAIT_RESOLVED and isinstance(diag, dict):
+        extras = [f"{k}={diag[k]}" for k in ("resume_hint", "note") if diag.get(k)]
+        suffix = f" ({'; '.join(extras)})" if extras else ""
+        text = (
+            f"external operation {diag.get('op_id')} ({diag.get('provider')}:{diag.get('external_handle')}) "
+            f"resolved after attempt {prev_id}{suffix}; inspect external job receipts and complete the round"
+        )
     elif isinstance(kind, str) and kind:
         text = f"previous attempt {prev_id} failed {kind} ({reason})"
     else:
@@ -405,7 +423,8 @@ def _fit_or_drop_retry_diagnostic(
     sizing: tuple[_routing.LeafTask, int, Path | None],
 ) -> tuple[dict[str, Any], _routing.LeafTask]:
     task, limit, run_dir = sizing
-    if not task.retry_diagnostic_sha256:
+    retry_ctx = (candidate_run.get("node_states") or {}).get(leaf["path"], {}).get("retry_context") or {}
+    if not task.retry_diagnostic_sha256 or retry_ctx.get("failure_kind") == external_ops.EXTERNAL_WAIT_RESOLVED:
         return candidate_run, task
     try:
         _routing._check_compiled_prompt_capacity(candidate_run, composition, leaf["path"], (task, limit), run_dir=run_dir)

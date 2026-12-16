@@ -130,11 +130,13 @@ leaf_skills:
 ergora resolve OP_ID --attach HANDLE --note "已核实原作业 UID"
 ergora resolve OP_ID --confirm-absent --note "已核实未创建作业" --json
 ergora resolve OP_ID --abandon --note "结束运行"
+ergora resolve OP_ID --complete --note "外部训练作业已完成"
 ```
 
 - 关联原作业时，可提供 UID 或带引号的完整 JSON `JobHandle`，尝试身份与提供方范围须与原请求一致。Kubernetes 使用非默认控制器标签时，请提供完整句柄。
 - 只有确认未创建作业后才能声明缺失。再次推进时，重试会使用新键，仍受审批和剩余预算约束。
-- 放弃操作会结束运行。再次推进时，Autopilot 请求取消已关联的作业并等待清理确认。若缺少句柄，清理状态保持未确认，请在提供方手动核实。
+- 放弃操作会结束运行。再次推进时，Autopilot 请求取消已关联的提供方作业并等待清理确认。若缺少句柄，或属于执行器上报的 `external_wait` 外部等待，外部清理仍由操作者自行负责，请在提供方手动核实。
+- `--complete` 仅适用于工作区执行器的 `external_wait` 交接（`waiting_external`）。当执行器因排队中的外部作业主动挂起时，Autopilot 锁定暂停时的工作区提交、继承暂停前落盘的证据文件，并在等待期间不计入执行耗时。外部作业结束后，先运行 `ergora resolve OP_ID --complete [--note ...]`，再运行 `ergora workflow autopilot advance RUN_ID` 携带已绑定的外部操作诊断信息并在核验暂停提交后恢复执行器。
 
 每次决策都记录为 `external_operation_resolved` 事件。再次运行 `advance` 将结果应用到图中。前缀 `r` 同时匹配 `run` 和 `resolve`，运行类命令请用 `run` 或 `ru`。
 

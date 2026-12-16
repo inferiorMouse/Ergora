@@ -130,11 +130,13 @@ If an acknowledgement was lost, Autopilot tries up to three lookups by operation
 ergora resolve OP_ID --attach HANDLE --note "Verified original Job UID"
 ergora resolve OP_ID --confirm-absent --note "Verified no Job was created" --json
 ergora resolve OP_ID --abandon --note "End the run"
+ergora resolve OP_ID --complete --note "External training job finished"
 ```
 
 - Attach the original UID or a quoted JSON `JobHandle` with the original attempt and provider scope. Supply the full handle for a nondefault Kubernetes controller label.
 - Confirm absence only after establishing that no Job was created. Advancing then retries with a fresh key, subject to approval and the remaining budget.
-- Abandon ends the run. On the next advance, Autopilot requests cancellation of an attached Job and waits for confirmed cleanup. If no handle is available, cleanup stays unconfirmed. Check the provider manually.
+- Abandon ends the run. On the next advance, Autopilot requests cancellation of an attached provider-owned Job and waits for confirmed cleanup. If no handle is available—or for an agent-reported `external_wait`—external cleanup remains operator-managed; check the provider manually.
+- Complete applies only to a workspace executor's `external_wait` handoff (`waiting_external`). When an executor yields on a queued external job, Autopilot pins the paused workspace commit, carries pre-pause evidence drops forward, and pauses without charging wait wall time. Once the external job finishes, run `ergora resolve OP_ID --complete [--note ...]` and then `ergora workflow autopilot advance RUN_ID` to resume the executor with the bound external-operation diagnostic and verified paused commit.
 
 Each decision records an `external_operation_resolved` event. Run `advance` again to apply the outcome to the graph. Use `run` or `ru` for run commands since `r` now matches both `run` and `resolve`.
 
