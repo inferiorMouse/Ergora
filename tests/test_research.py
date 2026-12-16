@@ -174,16 +174,9 @@ def test_fetch_source_pins_validated_ip_without_second_dns_lookup(source_project
     target_file = tmp_path / "pinned.raw"
     start_gate = threading.Event()
     start_gate.set()
-    research._fetch_source(
-        f"http://rebind.example:{port}/page",
-        True,
-        4096,
-        str(target_file),
-        FakeSender(),
-        time.monotonic() + 10,
-        os.getppid(),
-        gate=start_gate,
-    )
+    transfer = research._Transfer(f"http://rebind.example:{port}/page", target_file, 4096,
+                                  time.monotonic() + 10, {"allow_private": True})
+    research._fetch_source(transfer, FakeSender(), os.getppid(), gate=start_gate)
     assert messages and messages[0]["status"] == "succeeded", messages
     assert lookups == [("rebind.example", port)]
     assert b"Version one" in target_file.read_bytes()

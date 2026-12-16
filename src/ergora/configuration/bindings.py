@@ -6,7 +6,7 @@ from pathlib import Path
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.configuration.catalog import CATALOG
-from ergora.storage.urls import parse_http_url
+from ergora.storage.urls import parse_http_url, parse_proxy_policy, require_public_host
 
 _TRACKER_APIS = {
     "github": "https://api.github.com",
@@ -100,6 +100,17 @@ def development_snapshot(project: dict, configuration: dict) -> dict:
     return selection
 
 
+def _validate_transport(binding: dict) -> None:
+    parse_proxy_policy(binding)
+    if binding["tool"] == "search-endpoint":
+        endpoint = parse_http_url(binding.get("endpoint", ""))
+        private = binding.get("allow_private") is True
+        if endpoint.scheme != "https" and not (private and endpoint.is_loopback):
+            raise ValueError("Search endpoint requires HTTPS")
+        if not private:
+            require_public_host(endpoint.hostname)
+
+
 def validate_binding(layer: str, binding: dict) -> None:
     if layer not in CATALOG or not isinstance(binding, dict) or binding.get("tool") not in CATALOG[layer]:
         raise ValueError(f"Unsupported layer/tool: {layer}; choices: {CATALOG.get(layer, [])}")
@@ -113,6 +124,8 @@ def validate_binding(layer: str, binding: dict) -> None:
     if components.COMPONENTS[tool]["kind"] == "issue-tracker":
         validate_tracker_binding(binding)
         return
+    if layer in ("research", "memory"):
+        _validate_transport(binding)
     if tool == "reme" and "endpoint" in binding:
         _check_http_url(
             binding["endpoint"],

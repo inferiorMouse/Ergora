@@ -10,6 +10,23 @@ if _manifest["schema_version"] != 1:
     raise ValueError("Unsupported built-in component catalog version")
 LAYERS = _manifest["layers"]
 COMPONENTS = _manifest["components"]
+# Support transports share the same policy fields across remote providers.
+_PROXY_FIELDS = {
+    "proxy_mode": {"enum": ["direct", "env", "explicit"], "default": "direct"},
+    "proxy_url": {"type": "string", "minLength": 1},
+}
+COMPONENTS["reme"]["configuration"]["properties"].update(deepcopy(_PROXY_FIELDS))
+COMPONENTS["urls"]["configuration"]["properties"].update(
+    **deepcopy(_PROXY_FIELDS), deny_terms={"type": "array", "items": {"type": "string", "minLength": 1}},
+)
+COMPONENTS["urls"]["operations"]["research"].append("research.readonly")
+_search = deepcopy(COMPONENTS["urls"])
+_search.update(implementation="search-endpoint", probe="remote", operations={"research": ["research.readonly"]})
+_search["configuration"]["properties"].update(
+    tool={"const": "search-endpoint"}, endpoint={"type": "string", "format": "uri"}, allow_private={"type": "boolean"},
+)
+_search["configuration"]["required"].append("endpoint")
+COMPONENTS["search-endpoint"] = _search
 INSTALLATION_PROFILES = _manifest["installation_profiles"]
 ROLE_CAPABILITIES = {layer: definition["requires"] for layer, definition in LAYERS.items()
                      if definition["kind"] == "agent"}

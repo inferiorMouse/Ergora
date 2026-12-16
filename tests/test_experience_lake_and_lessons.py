@@ -323,8 +323,11 @@ def test_identical_retry_and_agent_clusters(tmp_path):
     events = []
     for aid in (_FIRST, _SECOND):
         events.extend([("leaf_dispatched", {**same, "agent_run_id": aid}),
-                       ("leaf_failed", {"node": _NODE, "agent_run_id": aid, "error": "unrecognized failure"})])
+                       ("leaf_failed", {"node": _NODE, "agent_run_id": aid, "error": "invalid tool"})])
     _seed(state, _HOST, "failed", events)
+    for grouping in ("node", "failure_kind", "signature"):
+        group, = experience.cluster_failures(state, group_by=grouping)["clusters"]
+        assert group["taxonomy"] == "infra_host_defect" and group["run_ids"] == [_HOST]
     hint = experience.advisory_hint(state, _HOST)
     assert hint and hint["taxonomy"] == "infra_host_defect"
     for rid in (_FIRST, _SECOND):
@@ -492,3 +495,13 @@ def test_terminal_identity_survives_correction_and_shared_publication(lake, tmp_
     handles = lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=12))["handles"]
     assert len(handles) == 1 and handles[0]["uri"].startswith("shared-case://")
     assert not lessons.recall_lessons(lake, _PROJECT, repo_scope=_scope(), now=terminal + timedelta(days=32))["handles"]
+
+
+def test_wall_budget_requires_distinct_runs(tmp_path):
+    state = State(tmp_path / "home")
+    event = ("run_failed", {"error": "wall_seconds budget timeout (budget.wall_seconds)"})
+    for count, rid in enumerate((_FIRST, _SECOND), 1):
+        _seed(state, rid, "failed", [event, event])
+        group, = experience.cluster_failures(state)["clusters"]
+        assert group["taxonomy"] == "budget_exhausted"
+        assert group["distinct_runs"] == count and group["actionable"] == (count == 2)

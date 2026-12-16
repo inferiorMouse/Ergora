@@ -11,11 +11,14 @@ from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECOND
 from ergora.storage.state import State
 
 _FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired")
+_SEVERITY = ("unknown", "guard_worked", "infra_external", "behavioral", "budget_exhausted",
+             "infra_agent_caused", "infra_host_defect")
 _RULES = (
     ("guard_worked", r"guard worked|blind.*(?:isolat|reject|deni|forbidden)|guard.*(?:deni|reject)|expected denial"),
     ("infra_external", r"infra external|gateway|(?:http|remote)\D*5\d\d|\bdns\b|network (?:outage|unreachable)|connection reset|quota exhausted"),
     ("infra_host_defect", r"infra host defect|sqlite|traceback|runtimeerror|typeerror|keyerror|(?:host|runtime|storage|receipt).*(?:error|exception|defect|mismatch|corrupt|failed)|identical input|native process cleanup"),
     ("infra_agent_caused", r"infra agent caused|agent caused|invalid (?:trial feedback|external wait|tool)|malformed (?:call|tool)|without a verified.*read receipt|incomplete.*(?:read|resource).*coverage|missing.*read receipt"),
+    ("budget_exhausted", r"budget[_ ]exhausted|wall[_ ]seconds.*(?:budget|timeout)|insufficient[_ ]leaf[_ ]headroom|budget\.wall[_ ]seconds"),
     ("behavioral", r"behavioral|invalid (?:response|output|json|review|structured agent result)|review.*reject|request changes|stagnat|format violation|schema violation|malformed (?:response|json)"),
 )
 
@@ -67,19 +70,34 @@ def failures(stream):
             yield item
 
 
+def _coalesced(stream, group_by):
+    """Keep the first event at the highest severity for each value in this run."""
+    winners = {}
+    for item in stream:
+        value = item[group_by]
+        prior = winners.get(value)
+        if prior is None or _SEVERITY.index(item["taxonomy"]) > _SEVERITY.index(prior["taxonomy"]):
+            winners[value] = item
+    return winners
+
+
+def _actionable(tag, count):
+    return tag == "infra_host_defect" or (count >= 2 and tag in {"behavioral", "infra_agent_caused", "budget_exhausted"})
+
+
 def clusters(events, group_by):
     if group_by not in {"signature", "failure_kind", "node"}:
         raise ValueError("Invalid failure grouping")
     groups = {}
     for rid, stream in events:
-        for item in stream:
+        for value, item in _coalesced(stream, group_by).items():
             tag = item["taxonomy"]
-            key = canonical_sha256([tag, group_by, item[group_by]])
-            group = groups.setdefault(key, {"cluster_key": key, "taxonomy": tag, group_by: item[group_by], "run_ids": []})
+            key = canonical_sha256([tag, group_by, value])
+            group = groups.setdefault(key, {"cluster_key": key, "taxonomy": tag, group_by: value, "run_ids": []})
             if rid not in group["run_ids"]:
                 group["run_ids"].append(rid)
             count = group["distinct_runs"] = len(group["run_ids"])
-            group["actionable"] = tag == "infra_host_defect" or (count >= 2 and tag in {"behavioral", "infra_agent_caused"})
+            group["actionable"] = _actionable(tag, count)
     return list(groups.values())
 
 
@@ -106,9 +124,8 @@ def _read_failure(db, packet, group, run, deadline):
     if not row or tuple(row) != (run["fencing_epoch"], run["latest_seq"]) or run["completeness"] != "verified":
         raise ValueError("Incident snapshot changed")
     _, stream = next(indexed(db, [rid], deadline))
-    failure = next((item for item in stream if (item["signature"], item["taxonomy"]) ==
-                    (group["signature"], group["taxonomy"])), None)
-    if not failure:
+    failure = _coalesced(stream, "signature").get(group["signature"])
+    if not failure or failure["taxonomy"] != group["taxonomy"]:
         raise ValueError("Failure absent from original events")
     seq = failure["seq"]
     raw = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=?", (rid, seq)).fetchone()[0]
@@ -120,6 +137,10 @@ def verify_triage_evidence(state, packet, cluster_key):
     group = next((g for g in packet["incidents"] if g["cluster_key"] == cluster_key), None)
     if not group or group["decision"] != "admitted" or not group["actionable"]:
         raise ValueError("Proposal requires an admitted incident")
+    count = len(set(group["run_ids"]))
+    if (cluster_key != canonical_sha256([group["taxonomy"], "signature", group["signature"]])
+            or count != len(group["run_ids"]) or count != group["distinct_runs"] or not _actionable(group["taxonomy"], count)):
+        raise ValueError("Invalid incident cluster")
     snapshots = {item["run_id"]: item for item in packet["runs"]}
     refs = {item["ref_id"] for item in packet["evidence_refs"]}
     deadline = monotonic() + MAX_SECONDS

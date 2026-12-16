@@ -19,6 +19,7 @@ from pathlib import Path
 from ergora.agents import job_tool, workflow_tools
 from ergora.autopilot import _agent_receipts, _owner_receipts, _store, benchmark, external_ops
 from ergora.autopilot._types import DispatchTicket, LeafOutcome
+from ergora.improvement import research
 from ergora.runtime import budget_clock
 from ergora.runtime.jobs import JobHandle, JobObservation, get_job_runner
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -31,6 +32,13 @@ from ergora.storage.assets import (
     write_atomic_bytes,
     write_immutable_record,
 )
+
+
+def invoke_readonly(state, project_id: str, capability: str, request: dict) -> dict:
+    """Run an operator-selected host tool without granting an agent network or shell access."""
+    if capability != "research.readonly":
+        raise ValueError("Unknown read-only host capability")
+    return research.execute_readonly_research(state, project_id, request)
 
 
 class ToolEnded(ValueError):

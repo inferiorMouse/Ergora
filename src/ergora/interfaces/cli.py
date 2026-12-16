@@ -45,10 +45,12 @@ from ergora.agents import (
     session_dispatch,
     session_records,
 )
+from ergora.autopilot import tool_nodes
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
 from ergora.interfaces.command_completion import CommandCompletionError, resolve_command_argv
 from ergora.storage.state import State, resolve_home
+from ergora.storage.urls import redact_proxy_url
 
 
 def _definition_edit_parsers(operations, *, workflow=False) -> None:
@@ -787,9 +789,13 @@ def _register_research_parser(commands) -> None:
     sources = commands.add_parser("research", help="Bounded source snapshots and proposal review")
     sources.set_defaults(command="research")
     operations = sources.add_subparsers(dest="operation", required=True)
-    for name in ("run", "list", "show", "cancel", "proposal", "review"):
+    for name in ("run", "query", "list", "show", "cancel", "proposal", "review"):
         operation = operations.add_parser(name)
         operation.add_argument("project")
+        if name == "query":
+            request = operation.add_mutually_exclusive_group(required=True)
+            request.add_argument("--query", action="append", help="Keywords for the configured search endpoint (repeatable)")
+            request.add_argument("--url", action="append", help="Explicit source URL (repeatable)")
         if name == "run":
             operation.add_argument("urls", nargs="+")
             operation.add_argument("--id")
@@ -799,9 +805,10 @@ def _register_research_parser(commands) -> None:
             operation.add_argument("--status", choices=["reviewed", "dismissed"], required=True)
             operation.add_argument("--revision", type=int, required=True)
             operation.add_argument("--reason", required=True)
-        if name == "run":
+        if name in ("query", "run"):
             operation.add_argument("--max-bytes", type=int, default=1_000_000)
             operation.add_argument("--timeout", type=int, default=30)
+        if name == "run":
             operation.add_argument("--allow-private", action="store_true")
 
 
@@ -1159,6 +1166,16 @@ def _project_import_reference(state: State, args):
     return registrations.preview_import(state, specification, args.revision)
 
 
+def _project_output(value):
+    """Keep embedded proxy credentials out of printed binding and configuration receipts."""
+    if isinstance(value, list):
+        return [_project_output(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_proxy_url(item) if key == "proxy_url" else _project_output(item)
+                for key, item in value.items()}
+    return value
+
+
 def _handle_project(args) -> int:
     state = State(args.home)
     operations = {
@@ -1176,7 +1193,7 @@ def _handle_project(args) -> int:
         "role-bindings": lambda: routing_cli.role_matrix(state, args),
         "bind-roles": lambda: routing_cli.bind_roles(state, args, _read_utf8_json),
     }
-    return _emit(operations[args.operation]())
+    return _emit(_project_output(operations[args.operation]()))
 
 
 def _handle_issue(args) -> int:
@@ -1573,6 +1590,9 @@ def _handle_research(args) -> int:
         output = research.run(state, args.project, args.urls, args.max_bytes, args.timeout, args.allow_private, args.id)
         return _emit(output, 0 if output["status"] == "succeeded" else 1)
     operations = {
+        "query": lambda: tool_nodes.invoke_readonly(state, args.project, "research.readonly", {
+            "queries": args.query or [], "urls": args.url or [], "max_bytes": args.max_bytes, "timeout": args.timeout,
+        }),
         "list": lambda: research.listing(state, args.project),
         "show": lambda: research.get(state, args.project, args.id),
         "cancel": lambda: research.cancel(state, args.project, args.id),
