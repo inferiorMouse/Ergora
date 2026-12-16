@@ -138,11 +138,17 @@ def _is_matching_fallback_decision(
     return _has_valid_fallback_event_plan(entry, path, binding)
 
 
+def decision_record_details(entry: dict) -> dict:
+    """Bind even the largest decision without truncating its audit event."""
+    details = {key: value for key, value in entry.items() if key not in {"planned_events", "carryover_blockers"}}
+    if items := details.pop("finding_adjudications", None):
+        details["finding_adjudications_sha256"] = canonical_sha256(items)
+    return details
+
+
 def _expected_decision_event_tuples(entry: dict[str, Any]) -> list[tuple[str, int, str, dict[str, Any]]]:
     decision_id = str(entry["decision_id"])
-    recorded_details = {
-        key: value for key, value in entry.items() if key not in {"planned_events", "carryover_blockers"}
-    }
+    recorded_details = decision_record_details(entry)
     expected: list[tuple[str, int, str, dict[str, Any]]] = []
     for slot, plan in enumerate(entry["planned_events"]):
         name = str(plan["event"])
@@ -151,7 +157,7 @@ def _expected_decision_event_tuples(entry: dict[str, Any]) -> list[tuple[str, in
         else:
             plan_details = plan.get("details")
             if not isinstance(plan_details, dict):
-                raise ValueError(f"Committed fallback decision {decision_id!r} has malformed planned_events details")
+                raise ValueError(f"Committed decision {decision_id!r} has malformed planned_events details")
             details = plan_details
         expected.append((decision_id, slot, name, details))
     return expected
@@ -211,11 +217,9 @@ def _latest_fallback_event_decision_id(
     return latest_id
 
 
-def _verify_fallback_events_in_log(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> None:
+def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, Any]) -> None:
     run_id = run.get("run_id")
     decision_id = str(entry["decision_id"])
-    path = str(entry["node"])
-    entry_round = entry["round"]
     expected = _expected_decision_event_tuples(entry)
     observed: list[tuple[str, int, str, dict[str, Any]]] = []
     for event in _events._iter_events(run_dir):
@@ -226,14 +230,19 @@ def _verify_fallback_events_in_log(run_dir: Path, run: dict[str, Any], entry: di
         details = event.get("details")
         if type(slot) is not int or slot < 0 or not isinstance(name, str) or not isinstance(details, dict):
             raise ValueError(
-                f"Committed fallback decision {decision_id!r} has malformed event metadata in the event log"
+                f"Committed decision {decision_id!r} has malformed event metadata in the event log"
             )
         observed.append((decision_id, slot, name, details))
     if canonical_json_bytes(observed) != canonical_json_bytes(expected):
         raise ValueError(
-            f"Committed fallback decision {decision_id!r} is absent from or contradicts the event log"
+            f"Committed decision {decision_id!r} is absent from or contradicts the event log"
         )
-    latest_log_id = _latest_fallback_event_decision_id(run_dir, run, path, target_round=entry_round)
+
+
+def _verify_fallback_events_in_log(run_dir: Path, run: dict, entry: dict) -> None:
+    verify_decision_events(run_dir, run, entry)
+    decision_id, path = entry["decision_id"], entry["node"]
+    latest_log_id = _latest_fallback_event_decision_id(run_dir, run, path, target_round=entry["round"])
     if latest_log_id != decision_id:
         raise ValueError(
             f"Committed fallback decision {decision_id!r} for {path} was superseded by {latest_log_id!r} in the event log"
@@ -586,4 +595,4 @@ def review_ledger(run: dict, receipts: list[dict], provenance: list[dict]) -> di
         actual = routes[path]
         route = {**actual, "rotation_achieved": achieved_rotation(previous.get(path, {}), actual)}
         reviews.append({**item["review_observation"], "provenance": route})
-    return ledger.append(prior, ledger.candidate(context), reviews)
+    return ledger.append(prior, ledger.candidate(context), reviews, adjudications=context.get("prior_adjudications", ()))

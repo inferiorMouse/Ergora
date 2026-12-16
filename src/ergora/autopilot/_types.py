@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -113,6 +113,7 @@ class DecisionOptions:
     fallback_backend: str | None = None
     fallback_model: str | None = None
     slice_budget_waiver: str | None = None
+    finding_adjudications: Sequence[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

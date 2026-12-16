@@ -22,10 +22,10 @@
 
 ### 外层审查-修复大循环与跨模型交叉轮换
 
-当 `engineering-review` 与外部编码执行器协作时，应将其视为持续迭代的**外层大循环**，默认不断推进直至 **P0 与 P1 问题全部清零**才放行：
+当 `engineering-review` 与外部编码执行器协作时，应将其视为持续迭代的**外层大循环**，默认不断推进直至 **没有未解决的 P0 或 P1 问题**才放行：
 
 ```text
-Round 1 审查（2+2 四轴） -> 外部执行器修复全部 P0/P1 -> Round 2 审查（跨轴互换模型） -> 修复 -> ... -> 0 P0/P1 放行
+Round 1 审查（2+2 四轴） -> 外部执行器修复剩余 P0/P1 -> Round 2 审查（跨轴互换模型） -> 修复 -> ... -> 0 P0/P1 放行
 ```
 
 每次更新材料包后，启动新的 `engineering-review` 运行。指定 `--prior-review` 后，系统逐路径比较审查者声明的模型家族与上一轮已核验的实际模型家族。仅当所有路径都相同时，系统才交换两组绑定，否则保留原路由。使用内置预设的默认配置时，第二轮和第四轮交换，第三轮恢复首轮分配。
@@ -43,11 +43,20 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 在同一项目选择新候选，保持原始需求、比较基线和验证范围不变。提供上轮自动驾驶运行 ID。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。
 
-内置工程审查工作流直接在根定义中声明 `"response_contract": "engineering-review-v1"`，将结构化响应合同冻结进每次运行的清单，不受后续目录升级影响。自定义工作流可在根定义中声明同一字段。复核必须保留所有未解决 P0/P1 所属的审查叶节点路径。自动验收要求历轮阻断问题均有明确的 `verified` 处置记录。
+内置工程审查工作流直接在根定义中声明 `"response_contract": "engineering-review-v1"`，将结构化响应合同冻结进每次运行的清单，不受后续目录升级影响。自定义工作流可在根定义中声明同一字段。复核必须保留所有未解决 P0/P1 所属的审查叶节点路径。自动验收要求每个历史阻断问题均经审查者核实，或由操作人在先前运行的最终批准中裁决。
+
+用 `ergora workflow autopilot status RUN_ID --format human` 查看准确标识。在最终批准时，用 `dismissed` 排除误报，或用 `accepted-risk` 接受已知风险。此操作会批准本次运行，保留原始审查结论，未列出的阻断问题留待下一候选复核。测量采纳仍要求合格证据和独立批准。
+
+```sh
+ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+  --adjudicate '{"finding_id":"FINDING_ID","disposition":"dismissed","reason":"调用方已拒绝空输入","evidence_ref":"caller.py:12"}'
+```
+
+把 `FINDING_ID` 换成完整小写摘要。可重复使用 `--adjudicate`，也可用 `--adjudicate-file PATH` 传入不超过 65,536 字节的 JSON 数组。每次批准最多裁决 64 个不同的 P0/P1。可选的 `actor` 默认为 `operator`。下一轮核对决策日志并保留来源运行、决策标识和时间。简报压缩已解除阻断的问题和早期 P2，保留未清项与最近一轮观察的原始证据。
 
 上报 P0/P1 前，先根据保护条件和调用方尝试反证。每个阻断问题都需写明非空白的 `trigger`，P2 可省略。精确展示分组保留不同触发条件。响应有误时保留异议和可用条目，并阻止验收。
 
-在 `artifacts.response` 的 `dispositions` 中逐一回应分派的未解决阻断问题，每项提供 `finding_id`、`state` 和非空的 `evidence_refs`。只有 `verified` 可解除阻断。已声称修复但未核实时用 `fixed`，其余 `open`、`disputed`、`deferred` 也保持阻断。原问题未解决用 `basis: unresolved` 并关联原问题。修复引起的回归或范围内的新决定性证据分别用 `regression` 或 `new-evidence`，并填写 `justification`、`contract_violation`、`material_consequence` 和 `evidence_refs`。关联的 P2 升级必须有新证据。审查者不执行修复命令。
+在 `artifacts.response` 的 `dispositions` 中逐一回应分派的未解决阻断问题，每项提供 `finding_id`、`state` 和非空的 `evidence_refs`。审查者只能通过 `verified` 解除阻断。不得对已裁决的问题再次提交处置。如需升级，须提交新问题，提供 `origin_id`、`basis: new-evidence` 和范围内的决定性证据。已声称修复但未核实时用 `fixed`，其余 `open`、`disputed`、`deferred` 也保持阻断。原问题未解决用 `basis: unresolved` 并关联原问题。修复引起的回归或范围内的新决定性证据分别用 `regression` 或 `new-evidence`，并填写 `justification`、`contract_violation`、`material_consequence` 和 `evidence_refs`。关联的 P2 升级必须有新证据。审查者不执行修复命令。
 
 ## 移交至领域或专项审查叶节点
 

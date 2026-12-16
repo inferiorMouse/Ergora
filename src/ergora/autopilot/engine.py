@@ -683,11 +683,18 @@ def _freeze_lessons(state, config, context, scope, routes):
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
 
-def _admit_slice_policy(admission: dict, config: dict, project: dict) -> None:
+def _admit_slice_policy(admission: dict, config: dict, project: dict, context: dict, leaves: list[dict]) -> None:
     if admission["coverage"]["kind"] == "workspace-loop":
         policy = admission["slice_policy"] = slice_metrics.development_policy(config["inputs"]["extra"])
         if base := policy["review_base"]:
-            ws_rollback.verify_commit_exists(Path(admission.get("workspace_dir") or project["repo"]), base, label="review_base")
+            workspace = admission.get("workspace_dir")
+            ws_rollback.verify_commit_exists(Path(workspace or project["repo"]), base, label="review_base")
+            if workspace and (advisory := slice_metrics.preflight_advisory(
+                lambda args: ws_identity._run_git_bytes(Path(workspace), args), policy=policy,
+                head=context.get("workspace_baseline_head"),
+                instance=next((leaf["path"] for leaf in leaves if graph_contracts.is_workspace_writer_leaf(leaf)), None),
+            )):
+                admission["preflight_compaction_advisory"] = advisory
 
 
 def _leaf_paged_evidence_mode(
@@ -863,10 +870,11 @@ def _admit_review_context(state: State, opts: StartOptions, config: dict, graph:
     _completion.verify_report_reviewer_verdicts(run_id, report, {leaf["path"]: leaf for leaf in leaves}, receipts)
     _provenance.verify_report_review_provenance(directory, prior, report, receipts)
     rounds = report["review_ledger"]["rounds"]
+    combined = _completion.carried_adjudications(directory, prior, rounds)
     owners = {node["path"] for node in graph["instances"] if node.get("role") == "reviewer" and node["kind"] == "agent"}
-    if missing := ledger.blocker_owners(rounds) - owners:
+    if missing := ledger.blocker_owners(rounds, combined) - owners:
         raise ValueError(f"Re-review would orphan open blockers owned by {sorted(missing)}")
-    return {"prior_review": rounds}
+    return {"prior_review": rounds, **({"prior_adjudications": combined} if combined else {})}
 
 
 def _validate_review_candidate(config: dict, graph: dict, context: dict) -> None:
@@ -958,19 +966,13 @@ def _prepare_start_admission(
         for path in leaf["permissions"]["read"]
     )
     skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(state.root, previewed, routes)
-    all_diagnostics: list[dict[str, Any]] = [
-        *mode_diags,
-        *flow_map_diags,
-        *trust_diags,
-        *skill_diagnostics,
-    ]
     admission = _admission.admission_report(
         config,
         initial_context,
         routes,
         _snapshots.AdmissionSections(
             workspace_requested=workspace_requested,
-            diagnostics=all_diagnostics,
+            diagnostics=[*mode_diags, *flow_map_diags, *trust_diags, *skill_diagnostics],
             metadata=admission_meta,
             flow_map_requirements=flow_map_reqs,
             evidence_trust=evidence_trust,
@@ -982,7 +984,7 @@ def _prepare_start_admission(
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _admission.attach_workspace_admission(state, config, initial_context, admission,
                                 workspace_authorized=bool(slots and config.get("workspace_dir")))
-    _admit_slice_policy(admission, config, project)
+    _admit_slice_policy(admission, config, project, initial_context, effective_leaves)
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound)
     repo_paths = _admit_repo_view_paths(
@@ -1217,15 +1219,8 @@ def start_run(
             state_persisted = True
         staging.close()
         if not opts.auto_advance:
-            return persisted
-        ctx = ExecContext(
-            state,
-            run_dir,
-            opts.leaf_runner,
-            opts.clock,
-            opts.on_event,
-            opts.heartbeat_interval_seconds,
-        )
+            return _after_transition(state, persisted)
+        ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
         return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
         if run_dir is not None and not state_persisted:
@@ -1395,6 +1390,8 @@ def distill_terminal_lessons(
 def _after_transition(state: State, run: dict) -> dict:
     if run["status"] in ("completed", "failed") and run["config"].get("distill_lessons"):
         distill_terminal_lessons(state, run["run_id"])
+    if advisory := slice_metrics.status_advisory(run):
+        run["compaction_advisory"] = advisory
     return run
 
 

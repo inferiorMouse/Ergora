@@ -4,6 +4,18 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Audited finding decisions and large reviews
+
+Plan A slice A2A lets an operator dismiss a P0/P1 or accept its risk at final approval. The decision journal binds the canonical list by digest. Follow-up admission verifies the original receipts and journal, then checks reviewer ownership for the remaining blockers. The source report retains the original verdicts. [Operator procedure](../review/invoke-and-aggregate.md#recheck-earlier-objections)
+
+The reviewer brief summarizes cleared findings and older P2s. It retains evidence from reviews with uncleared findings or fresh observations. Workspace admission measures the committed range from the review base to the starting HEAD. Runtime warnings take precedence. [Large review commands](../review/materials.md#plan-a-large-review)
+
+The first code map command rejected the explicit `--write` option. The generator now accepts it and still checks both languages with `--check`. The native review fixture allows 60 seconds per leaf for receipt replay on slow storage. This changes only the test budget.
+
+Local Linux source checks passed 294 governance, architecture, review packet and slice cases, 46 selected Autopilot cases and four decision provenance regressions. Integration review found two issues. Grouped IDs now identify their reviewer and attempt, and every brief digest binds all carried decisions even when the original reviewer leaves the graph. The overlapping rechecks passed 30 status and handoff cases including a new grouping test, then 20 adjudication cases including third-run admission and rejection of edited decision history. Ruff, Pyright and both code maps passed. Tests used real local Git objects and substitute providers. Live services, installation and optional external confidentiality rules were outside these checks.
+
+**Sibling Sweep** used `git grep -nE 'ledger\.(assigned|append|blocker_owners|settled|brief|latest)\(|\["state"\] != "verified"' -- src/ergora` and `git grep -nE 'compaction_advisory|_material_error\(|MAX_PACKET_BYTES|status_advisory\(' -- src/ergora/{autopilot,interfaces,development/review}`. Both settlement readers, both assignment readers, brief projection, report construction and orphan checks use the carried decisions. Reviewer dispositions still clear blockers only through verification. Admission and runtime status share the advisory policy. Measured material and final encoded packet overflows both name the review commands. HTTP and Supervisor decisions keep their existing inputs.
+
 ## Follow-up reviews and workspace lessons
 
 Follow-up review compares each declared model family with the last verified effective family before selecting routes. Explicit routes and an explicit opt-out survive profile export. Autopilot checks the new candidate against the prior ledger after freezing the review packet.

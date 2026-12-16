@@ -45,7 +45,7 @@ from ergora.autopilot import (
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.evidence import agent_sources
-from ergora.interfaces import cli
+from ergora.interfaces import autopilot_cli, cli
 from ergora.storage import assets
 from ergora.storage.state import State
 
@@ -3038,9 +3038,9 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
         engine.inspect_run(state, run["run_id"])
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_path, monkeypatch):
-    from fixtures.review_support import install_review_fork, make_packet_source, packet_commit, packet_git
+@pytest.fixture
+def review_ledger_candidates(tmp_path, monkeypatch):
+    from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
     from ergora.development.review import packets
 
@@ -3049,12 +3049,14 @@ def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_
     projects.create(state, "demo-proj", repo)
     _install_stub_backends(tmp_path, monkeypatch)
     config = _training_run_config(workflow="engineering-review", auto_accept=True)
-    config["budget"]["wall_seconds"] = 240
+    config["budget"].update(wall_seconds=360, leaf_timeout_seconds=60)
     config["inputs"] = {}
     row = {"file": "src/train.py", "axis": "correctness", "line": 1, "severity": "P1",
            "trigger": "Empty batch underflows", "summary": "Reject empty batch", "fix": "Check length"}
 
-    def start(index, prior, state_name):
+    disputed = {**row, "trigger": "Entry receives negative size", "summary": "Reject negative size", "fix": "Check sign"}
+
+    def start(index, prior, state_name, *, dispute=False, advance=True):
         directory = tmp_path / f"packet-{index}"
         if index > 1:
             (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
@@ -3070,21 +3072,37 @@ if {prior is not None}:
     brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
     assert 'src/train.py' in brief['remediation_paths']
     if owner:
-        finding, = brief['prior_findings']
+        finding, *others = brief['prior_findings']
+        if {dispute!r}:
+            cleared, = others
+            assert cleared['state'] == 'dismissed' and 'trigger' not in cleared and 'fix' not in cleared
+            assert cleared['adjudication']['evidence_ref'] == 'caller.py:1'
+            assert brief['original_evidence'][finding['run_id']] == ['src/train.py:1']
+        else:
+            assert not others
         assert finding['trigger'] == 'Empty batch underflows'
         response['dispositions'] = [dict(finding_id=finding['finding_id'], state={state_name!r}, evidence_refs=['src/train.py:1'])]
     else:
         assert brief['prior_findings'] == [] and not brief['original_evidence']
         assert 'Empty batch underflows' not in prompt
 elif owner:
-    response['findings'] = [{row!r}]
+    response['findings'] = {[row, disputed] if dispute else [row]!r}
+    response['evidence'] = ['src/train.py:1']
 decision = 'request-changes' if owner and {state_name!r} != 'verified' else 'approve'
 result = dict(decision=decision, summary="Reviewed candidate", artifacts=dict(response=json.dumps(response)))
 print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
 """)
         return engine.start_run(state, raw_config=config,
-            options=engine.StartOptions(review_packet=directory, prior_review=prior))
+            options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance))
 
+    return state, config, options, start
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_path, review_ledger_candidates):
+    from fixtures.review_support import install_review_fork
+
+    state, config, options, start = review_ledger_candidates
     first = start(1, None, "open")
     assert first["status"] == "awaiting_acceptance", first.get("stop_reason")
     original = first["acceptance_report"]["review_ledger"]
@@ -3105,12 +3123,74 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
     second = start(4, first["run_id"], "disputed")
     assert second["status"] == "awaiting_acceptance"
     assert second["acceptance_report"]["review_ledger"]["states"] == {key: "disputed"}
+    assert f"finding_id={key} disputed" in autopilot_cli.format_run_human(second)
     third = start(5, second["run_id"], "verified")
     assert third["status"] == "completed", third.get("stop_reason")
     history = third["acceptance_report"]["review_ledger"]
     assert history["states"] == {key: "verified"} and len(history["rounds"]) == 3
     assert history["rounds"][0] == original["rounds"][0]
     assert engine.inspect_run(state, first["run_id"])["acceptance_report"]["review_ledger"] == original
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_candidates, tmp_path, capsys):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open", dispute=True)
+    assert first["status"] == "awaiting_acceptance", first.get("stop_reason")
+    run_id = first["run_id"]
+    decision = first["pending_decision"]["decision_id"]
+    original = copy.deepcopy(first["acceptance_report"]["review_ledger"])
+    rows = [row for review in original["rounds"][0]["reviews"] for row in review["findings"]]
+    real, disputed = [row["finding_id"] for row in rows]
+    assert set(original["states"]) == {real, disputed}
+    summary = autopilot_cli.format_run_human(first)
+    assert real in summary and disputed in summary
+    item = {"finding_id": disputed, "disposition": "dismissed", "reason": "Caller checks sign", "evidence_ref": "caller.py:1"}
+    command = ["--home", str(state.root), "workflow", "autopilot", "decide", run_id, "approve", "--decision-id", decision]
+    capsys.readouterr()
+    assert cli.main([*command, "--adjudicate", json.dumps(item)]) == 0
+    accepted = json.loads(capsys.readouterr().out)
+    assert accepted["status"] == "completed"
+    assert accepted["acceptance_report"]["review_ledger"] == original
+    assert accepted["acceptance_report"]["all_reviews_approved"] is False
+    assert f"finding_id={disputed} dismissed" in autopilot_cli.format_run_human(accepted)
+    entry = accepted["decision_history"][-1]
+    assert entry["finding_adjudications"] == [{**item, "actor": "operator"}]
+    path = tmp_path / "decisions.json"
+    path.write_text(json.dumps([{**item, "reason": " Caller checks sign "}]))
+    assert cli.main([*command, "--adjudicate-file", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["decision_history"] == [entry]
+    with pytest.raises(engine.AutopilotConflictError, match="Conflicting request"):
+        engine.decide_run(state, run_id, "approve", engine.DecisionOptions(expected_decision_id=decision))
+    second = start(2, run_id, "verified", dispute=True)
+    assert second["status"] == "completed", second.get("stop_reason")
+    carried = [{**item, "actor": "operator", "source_run_id": run_id, "decision_id": decision, "recorded_at": entry["recorded_at"]}]
+    history = second["acceptance_report"]["review_ledger"]
+    assert history["adjudications"] == second["initial_context"]["prior_adjudications"] == carried
+    assert history["states"] == {real: "verified", disputed: "dismissed"}
+    assert [d["finding_id"] for r in history["rounds"][-1]["reviews"] for d in r["dispositions"]] == [real]
+    assert not second["decision_history"] and second["acceptance_report"]["all_reviews_approved"]
+    third = start(3, second["run_id"], "verified", advance=False)
+    assert third["initial_context"]["prior_adjudications"] == carried
+    assert engine.inspect_run(state, run_id)["acceptance_report"]["review_ledger"] == original
+    mutate_run(state, run_id, lambda doc: doc["decision_history"][-1]["finding_adjudications"][0].update(reason="Changed"))
+    with pytest.raises(ValueError, match="contradicts the event log"):
+        start(4, run_id, "verified", advance=False)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def test_finding_adjudication_requires_final_approval(review_ledger_candidates):
+    state, config, _, start = review_ledger_candidates
+    config["checkpoints"] = {"correctness": {"mode": "human", "when": "before"}}
+    run = start(1, None, "open")
+    assert run["pending_decision"]["kind"] == "node_checkpoint"
+    item = {"finding_id": "a" * 64, "disposition": "accepted-risk", "reason": "Bounded", "evidence_ref": "scope"}
+    options = engine.DecisionOptions(finding_adjudications=[item])
+    with pytest.raises(ValueError, match="require action='approve'"):
+        engine.decide_run(state, run["run_id"], "abort", options)
+    with pytest.raises(ValueError, match="Only final approval"):
+        engine.decide_run(state, run["run_id"], "approve", options)
+    assert not engine.inspect_run(state, run["run_id"])["decision_history"]
 
 
 def test_interrupted_stop_fences_final_approval(owner_at_final_gate, monkeypatch):

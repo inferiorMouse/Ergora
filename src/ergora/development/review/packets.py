@@ -132,11 +132,15 @@ def _summary(packet: dict, sha256: str) -> dict:
             "coverage": packet["coverage"]}
 
 
+_SPLIT_HINT = ("Split the diff with 'ergora run review plan' or index compaction targets "
+               "with 'ergora run review compaction-index'.")
+
+
 def _material_error(error: ValueError | OSError) -> str:
     if not isinstance(error, GitMaterialSizeError) or error.measured_bytes is None:
         return str(error)
     if error.measured_bytes > MAX_PACKET_BYTES:
-        return f"{error} Complete material exceeds the {MAX_PACKET_BYTES:,}-byte packet ceiling."
+        return f"{error} Complete material exceeds the {MAX_PACKET_BYTES:,}-byte packet ceiling. {_SPLIT_HINT}"
     suggested = max(DEFAULT_REVIEW_MAX_SOURCE_BYTES, error.measured_bytes)
     return f"{error} Retry with --max-source-bytes {suggested}."
 
@@ -208,7 +212,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, requi
         _check(packet)
         encoded = (json.dumps(packet, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if len(encoded) > MAX_PACKET_BYTES:
-            raise ValueError("Complete review packet exceeds 10 MB including JSON, diff and documents")
+            raise ValueError(f"Complete review packet exceeds 10 MB including JSON, diff and documents. {_SPLIT_HINT}")
     except (ValueError, OSError) as error:
         raise ValueError("Review packet not published; no coverage claimed for " + json.dumps(scope, ensure_ascii=False)
                          + ": " + _material_error(error)) from error

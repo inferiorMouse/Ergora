@@ -1,13 +1,91 @@
 """Immutable engineering review observations and explicit cross-candidate dispositions."""
 
 import json
+import re
+from collections.abc import Sequence
+from pathlib import Path
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation
 from ergora.identity import canonical_sha256
+from ergora.storage.assets import parse_json, read_raw
 
 RESPONSE_SCHEMA = json.loads((DATA_ROOT / "schemas/engineering-review-response.json").read_bytes())
 _SCHEMA = json.loads((DATA_ROOT / "schemas/review-ledger.json").read_text(encoding="utf-8"))
+
+
+ADJUDICATION_DISPOSITIONS = frozenset({"dismissed", "accepted-risk"})
+CLEARED_STATES = frozenset({"verified", "dismissed", "accepted-risk"})
+_FIELDS = {"finding_id", "disposition", "reason", "evidence_ref", "actor"}
+_PROVENANCE = {"source_run_id", "decision_id", "recorded_at"}
+
+
+def _text(item: dict, field: str, limit: int) -> str:
+    value = item.get(field, "operator" if field == "actor" else None)
+    if (not isinstance(value, str) or not value.strip() or len(value.strip()) > limit or "\0" in value
+            or (field != "reason" and ("\r" in value or "\n" in value))):
+        raise ValueError(f"Invalid finding adjudication {field} (limit {limit} characters)")
+    return value.strip()
+
+
+def _adjudication(item: dict, *, allow_provenance: bool) -> dict[str, str]:
+    if not isinstance(item, dict):
+        raise ValueError("Each finding adjudication must be a JSON object")
+    allowed = _FIELDS | _PROVENANCE if allow_provenance else _FIELDS
+    if item.keys() - allowed:
+        raise ValueError("Unknown finding adjudication fields")
+    fid, disposition = item.get("finding_id"), item.get("disposition")
+    if not isinstance(fid, str) or not re.fullmatch(r"[a-f0-9]{64}", fid):
+        raise ValueError("Invalid review finding_id, expected 64 lowercase hex characters")
+    if not isinstance(disposition, str) or disposition not in ADJUDICATION_DISPOSITIONS:
+        raise ValueError("Finding disposition must be dismissed or accepted-risk")
+    return {"finding_id": fid, "disposition": disposition, "reason": _text(item, "reason", 2048),
+            "evidence_ref": _text(item, "evidence_ref", 512), "actor": _text(item, "actor", 128),
+            **{key: _text(item, key, 128) for key in _PROVENANCE & item.keys()}}
+
+
+def normalize_adjudications(items: Sequence[dict], *, allow_provenance: bool = False) -> tuple[dict[str, str], ...]:
+    """Canonicalize one operator decision. A review chain may contain many such decisions."""
+    if not isinstance(items, Sequence) or not 1 <= len(items) <= 64:
+        raise ValueError("Expected 1 to 64 finding adjudications")
+    rows = [_adjudication(item, allow_provenance=allow_provenance) for item in items]
+    if len({row["finding_id"] for row in rows}) != len(rows):
+        raise ValueError("Duplicate finding_id in adjudications")
+    return tuple(sorted(rows, key=lambda row: row["finding_id"]))
+
+
+def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path | None) -> list[dict[str, str]] | None:
+    if not raw_specs and file_path is None:
+        return None
+    try:
+        items = [parse_json(raw, "--adjudicate", finite=True, bounded=True) for raw in raw_specs or ()]
+        if file_path is not None:
+            data = parse_json(read_raw(file_path, limit=65_536).decode(), "--adjudicate-file", finite=True, bounded=True)
+            if not isinstance(data, list):
+                raise ValueError("--adjudicate-file requires a JSON array of objects")
+            items.extend(data)
+    except RecursionError as error:
+        raise ValueError("Finding adjudication JSON exceeds nesting limit") from error
+    return list(normalize_adjudications(items))
+
+
+def _check_target(states: dict[str, dict], fid: str) -> None:
+    if fid not in states:
+        raise ValueError(f"Unknown review finding_id {fid!r}")
+    if states[fid]["severity"] not in ("P0", "P1"):
+        raise ValueError(f"Finding adjudication applies only to P0/P1 blockers ({fid})")
+    if states[fid]["state"] in CLEARED_STATES:
+        raise ValueError(f"Finding {fid} is already cleared ({states[fid]['state']})")
+
+
+def validate_adjudications(rounds: Sequence[dict], existing: Sequence[dict], new_items: Sequence[dict]) -> list[dict[str, str]]:
+    if not rounds:
+        raise ValueError("Finding adjudications require an engineering review ledger")
+    current = latest(list(rounds), adjudications=existing)
+    items = normalize_adjudications(new_items)
+    for item in items:
+        _check_target(current, item["finding_id"])
+    return list(items)
 
 
 def _start(text: str, pos: int) -> int:
@@ -71,7 +149,7 @@ def location_fingerprint(row: dict) -> str | None:
     return canonical_sha256({"path": row["file"], "axis": row["axis"], "anchor_kind": row["anchor_kind"], "anchor": anchor})
 
 
-def latest(rounds: list[dict]) -> dict[str, dict]:
+def latest(rounds: list[dict], adjudications: Sequence[dict] = ()) -> dict[str, dict]:
     states = {}
     for record in rounds:
         for review in record["reviews"]:
@@ -85,28 +163,36 @@ def latest(rounds: list[dict]) -> dict[str, dict]:
                 if key in states:
                     raise ValueError("Repeated review observation identity")
                 states[key] = {**finding, "state": "open"}
+    for item in adjudications:
+        adj = _adjudication(item, allow_provenance=True)
+        key = adj["finding_id"]
+        if key in states and "adjudication" in states[key]:
+            raise ValueError("Duplicate finding_id in adjudications")
+        _check_target(states, key)
+        states[key] = {**states[key], "state": adj["disposition"], "adjudication": adj}
     return states
 
 
-def blocker_owners(rounds: list[dict]) -> set[str]:
-    return {item["reviewer_instance"] for item in latest(rounds).values()
-            if item["severity"] in ("P0", "P1") and item["state"] != "verified"}
+def blocker_owners(rounds: list[dict], adjudications: Sequence[dict] = ()) -> set[str]:
+    return {item["reviewer_instance"] for item in latest(rounds, adjudications).values()
+            if item["severity"] in ("P0", "P1") and item["state"] not in CLEARED_STATES}
 
 
 def settled(context: dict, report: dict) -> bool:
     prior = context.get("prior_review", [])
+    prior_adj = list(context.get("prior_adjudications", ()))
     if "review_ledger" not in report:
-        return not prior
+        return not prior and not prior_adj
     history = report["review_ledger"]
     if not isinstance(history, dict) or not (rounds := history.get("rounds")):
         return False
     if prior and (len(rounds) != len(prior) + 1 or rounds[:-1] != prior):
         return False
-    return not blocker_owners(rounds)
+    return list(history.get("adjudications", ())) == prior_adj and not blocker_owners(rounds, prior_adj)
 
 
-def assigned(rounds: list[dict], path: str) -> dict[str, dict]:
-    return {key: item for key, item in latest(rounds).items() if item["reviewer_instance"] == path}
+def assigned(rounds: list[dict], path: str, adjudications: Sequence[dict] = ()) -> dict[str, dict]:
+    return {key: item for key, item in latest(rounds, adjudications).items() if item["reviewer_instance"] == path}
 
 
 def _valid_new_blocker(row: dict, prior: dict, dispositions: dict) -> bool:
@@ -114,11 +200,13 @@ def _valid_new_blocker(row: dict, prior: dict, dispositions: dict) -> bool:
     previous = prior.get(origin)
     if origin and not previous:
         return False
+    basis = row.get("basis")
+    if previous and previous["state"] in ADJUDICATION_DISPOSITIONS and basis != "new-evidence":
+        return False
     if row["severity"] == "P2":
         return True
-    basis = row.get("basis")
     if basis == "unresolved":
-        return bool(previous and previous["severity"] != "P2" and previous["state"] != "verified"
+        return bool(previous and previous["severity"] != "P2" and previous["state"] not in CLEARED_STATES
                     and dispositions.get(origin, {}).get("state") != "verified")
     if previous and previous["severity"] == "P2" and basis != "new-evidence":
         return False
@@ -129,8 +217,10 @@ def _valid_new_blocker(row: dict, prior: dict, dispositions: dict) -> bool:
 def validate_followup(document: dict, prior: dict, verdict: str) -> bool:
     items = document.get("dispositions", [])
     dispositions = {item["finding_id"]: item for item in items}
-    required = {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] != "verified"}
+    required = {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] not in CLEARED_STATES}
     if len(items) != len(dispositions) or not required <= dispositions.keys() <= prior.keys():
+        return False
+    if any(prior[key]["state"] in ADJUDICATION_DISPOSITIONS for key in dispositions):
         return False
     if not all(_valid_new_blocker(row, prior, dispositions) for row in document["findings"]):
         return False
@@ -152,7 +242,7 @@ def observation(response: str, identity: dict, verdict: str) -> dict:
             "evidence": document["evidence"] if observations else []}
 
 
-def append(rounds: list[dict], candidate: dict, reviews: list[dict]) -> dict:
+def append(rounds: list[dict], candidate: dict, reviews: list[dict], *, adjudications: Sequence[dict] = ()) -> dict:
     if any(r["candidate_head"] == candidate["candidate_head"] for r in rounds):
         raise ValueError("A review follow-up requires a new candidate")
     if rounds and rounds[0]["baseline"] != candidate["baseline"]:
@@ -160,7 +250,8 @@ def append(rounds: list[dict], candidate: dict, reviews: list[dict]) -> dict:
     record = {**candidate, "reviews": reviews}
     validation.validate(record, _SCHEMA, "Review ledger round")
     history = [*rounds, record]
-    return {"rounds": history, "states": {key: item["state"] for key, item in latest(history).items()}}
+    return {"rounds": history, "states": {key: item["state"] for key, item in latest(history, adjudications).items()},
+            **({"adjudications": list(adjudications)} if adjudications else {})}
 
 
 def candidate(ctx: dict) -> dict:
@@ -174,19 +265,40 @@ def candidate(ctx: dict) -> dict:
             "changes": packet["head_changes"]}
 
 
+def _brief_findings(rounds: list[dict], path: str, adjudications: Sequence[dict]) -> tuple[list[dict], dict]:
+    prior = assigned(rounds, path, adjudications=adjudications)
+    recent = {row["finding_id"] for review in rounds[-1]["reviews"] for row in review["findings"]}
+    fields = ("finding_id", "reviewer_instance", "axis", "severity", "state", "file", "line", "summary",
+              "location_fingerprint", "adjudication")
+    rows = [
+        item if item["state"] not in CLEARED_STATES and (item["severity"] != "P2" or key in recent)
+        else {field: item[field] for field in fields if field in item}
+        for key, item in prior.items()
+    ]
+    evidence = {
+        review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
+        if review["reviewer_instance"] == path and review["evidence"] and review["findings"]
+        and (record is rounds[-1] or any(prior[row["finding_id"]]["state"] not in CLEARED_STATES for row in review["findings"]))
+    }
+    return rows, evidence
+
+
 def brief(ctx: dict, path: str) -> dict:
     rounds = ctx["prior_review"]
     before, after = rounds[-1], candidate(ctx)
+    adjudications = ctx.get("prior_adjudications", ())
+    rows, evidence = _brief_findings(rounds, path, adjudications)
+    # Bind all decisions even if the new graph no longer includes their original reviewer.
+    history = {"rounds": rounds, "adjudications": adjudications} if adjudications else rounds
     changed = sorted(key for key in before["changes"].keys() | after["changes"].keys()
                      if before["changes"].get(key, "unchanged") != after["changes"].get(key, "unchanged"))
     return {"round": len(rounds) + 1, "previous_head": before["candidate_head"], "candidate_head": after["candidate_head"],
-            "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": canonical_sha256(rounds),
-            "prior_findings": list(assigned(rounds, path).values()),
-            "original_evidence": {review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
-                                  if review["reviewer_instance"] == path and review["evidence"]},
-            "instructions": "Return dispositions for every assigned unverified P0/P1: {finding_id,state,evidence_refs:[citation]}. "
-            "Only verified clears a blocker. Use open, fixed (claimed only), disputed or deferred otherwise. "
-            "For remaining blockers request changes. For new P0/P1 use basis=unresolved with origin_id, or "
-            "basis=regression (remediation) or new-evidence (decisive in-scope proof), with justification, "
-            "evidence_refs, contract_violation and material_consequence. P2 escalation requires origin_id and new-evidence. "
-            "Fingerprint matches are hints only. Preserve scope and independently recheck the original trigger."}
+            "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": canonical_sha256(history),
+            "prior_findings": rows, "original_evidence": evidence,
+            "instructions": "Return dispositions for every uncleared P0/P1: {finding_id,state,evidence_refs:[citation]}. "
+            "Only verified clears a blocker for reviewers. Use open, fixed (claimed only), disputed or deferred otherwise. "
+            "Operator decisions dismissed and accepted-risk are cleared. Never reopen them via dispositions or basis=unresolved. "
+            "Escalating these or P2 requires origin_id, basis=new-evidence and decisive in-scope proof. "
+            "Request changes for remaining blockers. For new P0/P1 use basis=unresolved with origin_id, or "
+            "basis=regression (remediation) or new-evidence with justification, evidence_refs, contract_violation "
+            "and material_consequence. Fingerprints are hints only. Preserve scope and recheck the trigger."}

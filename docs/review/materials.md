@@ -44,6 +44,8 @@ stdout is a receipt, and the material directory contains only `packet.json`. `pa
 
 ## Plan a large review
 
+For a development workspace with `inputs.extra.review_base`, Autopilot checks the committed range through the starting HEAD before dispatch. Human status shows warning or binding limit breaches and suggests a writer Skill when available. Use `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json` to inspect Python callers, clones and wrappers before splitting the diff.
+
 When a complete packet exceeds its limits, choose a local commit range and a new directory. The `plan` command accepts `--output-dir` as an alias for `--directory`.
 
 ```bash

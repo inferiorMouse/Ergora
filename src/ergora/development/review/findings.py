@@ -79,9 +79,10 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
 def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:
     if not engineering(run.get("workflow")):
         return {}
-    history = run["initial_context"].get("prior_review")
+    context = run["initial_context"]
+    history = context.get("prior_review")
     _, gap = interpret(response, axis=path.rsplit("/", 1)[-1], verdict=verdict or "unknown",
-                       prior=ledger.assigned(history, path) if history else None)
+                       prior=ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ())) if history else None)
     return {"review_contract_gap": True} if gap else {}
 
 

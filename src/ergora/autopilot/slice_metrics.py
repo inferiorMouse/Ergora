@@ -137,6 +137,39 @@ class SliceEndpoints(TypedDict):
     head: str | None
 
 
+def _budget_status(row: dict, policy: dict, name: str) -> str:
+    triggered = []
+    status = "ok"
+    for level in ("advisory", "warning"):
+        hits = _violations(row, policy["thresholds"][level][name], binding=False)
+        if hits:
+            triggered.extend(f"{level}.{key}" for key in hits)
+            status = level
+    breaches = _violations(row, policy["caps"].get(name, {}), binding=True)
+    if breaches:
+        status = "exceeded"
+    row.update(budget_status=status, triggered_limits=triggered, exceeded_limits=breaches)
+    return status
+
+
+def _advisory(reasons: list[str], instance: str | None) -> dict[str, Any]:
+    return {
+        "recommended": True, "severity": "exceeded" if any(r.endswith(".exceeded") for r in reasons) else "warning",
+        "reasons": reasons, **({"suggested_leaf_skill": f"{instance}=ergora-mr-compaction"} if instance else {}),
+        "suggested_actions": ["split_via_review_plan", "index_with_compaction_index", "compact_with_skill",
+                              "waive_or_raise_budget_if_indivisible"],
+    }
+
+
+def preflight_advisory(git: GitRead, *, policy: dict, head: str | None, instance: str | None = None) -> dict[str, Any] | None:
+    if not (base := policy.get("review_base")) or not head:
+        return None
+    status = _budget_status(_measure(git, base, head), policy, "mr")
+    if status in ("warning", "exceeded"):
+        return {**_advisory([f"mr.{status}"], instance), "preflight": True}
+    return None
+
+
 def change_metrics(
     git: GitRead, *, policy: dict | None = None, instance: str | None = None, **endpoints: Unpack[SliceEndpoints],
 ) -> dict[str, Any]:
@@ -148,31 +181,15 @@ def change_metrics(
     cache = {}
     metrics: dict[str, Any] = {"schema_version": 1}
     reasons = []
-    exceeded = False
     for name, base in bases.items():
         if base not in cache:
             cache[base] = _measure(git, base, endpoints["head"])
         row = metrics[name] = dict(cache[base])
-        triggered = []
-        status = "ok"
-        for level in ("advisory", "warning"):
-            hits = _violations(row, policy["thresholds"][level][name], binding=False)
-            if hits:
-                triggered.extend(f"{level}.{key}" for key in hits)
-                status = level
-        breaches = _violations(row, policy["caps"].get(name, {}), binding=True)
-        if breaches:
-            status = "exceeded"
-            exceeded = True
-        row.update(budget_status=status, triggered_limits=triggered, exceeded_limits=breaches)
+        status = _budget_status(row, policy, name)
         if status in ("warning", "exceeded"):
             reasons.append(f"{name}.{status}")
     if reasons:
-        metrics["compaction_advisory"] = {
-            "recommended": True, "severity": "exceeded" if exceeded else "warning", "reasons": reasons,
-            **({"suggested_leaf_skill": f"{instance}=ergora-mr-compaction"} if instance else {}),
-            "suggested_actions": ["split_via_review_plan", "compact_with_skill", "waive_or_raise_budget_if_indivisible"],
-        }
+        metrics["compaction_advisory"] = _advisory(reasons, instance)
     return metrics
 
 
@@ -194,4 +211,13 @@ def budget_exceeded(run: dict) -> bool:
 
 def status_advisory(run: dict) -> dict | None:
     advisories = [m["compaction_advisory"] for m in current_metrics(run) if "compaction_advisory" in m]
-    return max(advisories, key=lambda a: a["severity"] == "exceeded", default=None)
+    fallback = run.get("admission", {}).get("preflight_compaction_advisory")
+    return max(advisories, key=lambda a: a["severity"] == "exceeded", default=fallback)
+
+
+def format_advisory_line(advisory: dict[str, Any]) -> str:
+    stage = "preflight " if advisory.get("preflight") else ""
+    skill = f" | --leaf-skill {advisory['suggested_leaf_skill']}" if advisory.get("suggested_leaf_skill") else ""
+    reasons = ", ".join(advisory["reasons"])
+    return (f"  Compaction {stage}{advisory['severity']} ({reasons}){skill} | "
+            "ergora run review compaction-index | ergora run review plan")

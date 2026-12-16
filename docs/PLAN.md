@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Audited finding decisions and large reviews](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) carry final operator decisions into the next review, compact historical briefs and flag large committed changes at workspace admission. Local source checks and integration review passed.
+
 [Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) now rotate eligible defaults with `--prior-review` and distill independently approved repairs from completed runs. The source checks include timing failures reproduced on the baseline.
 
 [Live reads and event replay](delivery/graph-execution.md#live-reads-and-event-replay) now retry invalidated SQLite queries and stream events through a fixed sequence. The selected Linux source runs passed 640 cases with 183 skips. Git-dependent integration and external confidentiality checks remain open.

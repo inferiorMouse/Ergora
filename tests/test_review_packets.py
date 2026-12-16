@@ -35,6 +35,7 @@ import ergora.development.review.packets as review_packets
 import ergora.interfaces.cli as cli
 from ergora.agents import graph_execution, graph_recovery, graphs, run_inspection, workflow_tools
 from ergora.autopilot import _patches, _settlement, _snapshots
+from ergora.development.review import findings, ledger
 from ergora.runtime import processes
 from ergora.storage.state import State
 
@@ -1568,9 +1569,135 @@ def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source,
     assert "complete patch" in _patches.diff_index(packet)["fallback"]
 
 
-def test_review_ledger_identity_spans_collisions_and_followup_evidence():
-    from ergora.development.review import findings, ledger
+def test_packet_ceiling_points_to_large_review_commands(source, tmp_path):
+    repo, _, options = source
+    (repo / "oversize.py").write_bytes(b"x" * (review_packets.MAX_PACKET_BYTES + 1))
+    git(repo, "add", "oversize.py")
+    options["head"] = commit(repo, "Oversized candidate")
+    with pytest.raises(ValueError, match="10,000,000-byte packet ceiling.*ergora run review plan.*ergora run review compaction-index"):
+        review_packets.prepare(repo, destination=tmp_path / "packet", **options)
 
+
+_ADJ = {"finding_id": "a" * 64, "disposition": "dismissed", "reason": "Caller checks input", "evidence_ref": "caller.py:3"}
+_OWNER = "root/correctness"
+
+
+def _observed_round(key, severity="P1", dispositions=()):
+    row = {"finding_id": key * 64, "severity": severity, "file": "lib.py", "line": 5, "reviewer_instance": _OWNER,
+           "summary": "Empty batch", "trigger": "Empty input", "axis": "correctness", "fix": "Guard input",
+           "location_fingerprint": "f" * 64, "run_id": key}
+    return {"candidate_head": key * 40, "changes": {}, "reviews": [
+        {"reviewer_instance": _OWNER, "run_id": key, "findings": [row], "dispositions": list(dispositions), "evidence": [key]},
+    ]}
+
+
+@pytest.mark.parametrize(("severity", "disposition"), [("P0", "accepted-risk"), ("P1", "dismissed")])
+def test_operator_clears_only_the_named_blocker_and_requires_new_proof(severity, disposition):
+    rounds = [_observed_round("a", severity)]
+    key = _ADJ["finding_id"]
+    assert ledger.blocker_owners(rounds) == {_OWNER}
+    items = ledger.validate_adjudications(rounds, [], [{**_ADJ, "disposition": disposition}])
+    prior = ledger.assigned(rounds, _OWNER, items)
+    assert prior[key]["state"] == disposition and prior[key]["adjudication"] == items[0]
+    assert not ledger.blocker_owners(rounds, items) and ledger.latest(rounds)[key]["state"] == "open"
+    ctx = {"prior_review": rounds, "prior_adjudications": items}
+    history = {"rounds": [*rounds, _observed_round("b", "P2")], "adjudications": items}
+    report = {"review_ledger": history, "all_reviews_approved": True}
+    run = {"initial_context": ctx, "config": {}}
+    assert ledger.settled(ctx, report) and _settlement._can_auto_accept(run, [], report, None)
+    history.pop("adjudications")
+    assert not ledger.settled(ctx, report) and not _settlement._can_auto_accept(run, [], report, None)
+
+    def gap(rows, resolutions, verdict="request-changes"):
+        response = json.dumps({"findings": rows, "evidence": [], "limitations": [], "dispositions": resolutions})
+        return findings.interpret(response, axis="correctness", verdict=verdict, prior=prior)[1]
+
+    assert not gap([], [], "approve")
+    assert gap([], [{"finding_id": key, "state": "open", "evidence_refs": ["lib.py:5"]}])
+    row = {"file": "lib.py", "line": 5, "axis": "correctness", "severity": "P1", "summary": "New caller",
+           "fix": "Check length", "trigger": "New caller sends empty batch", "origin_id": key, "basis": "new-evidence"}
+    assert gap([row], [])
+    proof = {**row, "contract_violation": "Batch must not be empty", "material_consequence": "Division by zero",
+             "justification": "New caller bypasses check", "evidence_refs": ["new.py:2"]}
+    assert gap([{**proof, "basis": "unresolved"}], []) and gap([{**proof, "basis": "regression"}], [])
+    assert not gap([proof], [])
+    response = json.dumps({"findings": [], "evidence": [], "limitations": [],
+                           "dispositions": [{"finding_id": key, "state": disposition, "evidence_refs": ["lib.py:5"]}]})
+    with pytest.raises(ValueError, match="Engineering review"):
+        ledger.observation(response, {}, "approve")
+
+
+@pytest.mark.parametrize(("updates", "error"), [
+    ({"finding_id": "b" * 64}, "Unknown review finding_id"), ({"finding_id": "A" * 64}, "finding_id"),
+    ({"disposition": "verified"}, "disposition"), ({"actor": "name\nrole"}, "actor"),
+    ({"reason": "  "}, "reason"), ({"reason": "bad\0"}, "reason"), ({"reason": "a" * 2049}, "reason"),
+    ({"evidence_ref": " "}, "evidence_ref"), ({"evidence_ref": "x\ry"}, "evidence_ref"),
+    ({"evidence_ref": "a" * 513}, "evidence_ref"), ({"actor": "x" * 129}, "actor"),
+    ({"source_run_id": "forged"}, "Unknown"), ({"other": True}, "Unknown"),
+])
+def test_invalid_adjudication_fields(updates, error):
+    with pytest.raises(ValueError, match=error):
+        ledger.validate_adjudications([_observed_round("a")], [], [{**_ADJ, **updates}])
+
+
+def test_adjudication_targets_and_duplicate_replay():
+    original = _observed_round("a")
+    verified = {"finding_id": _ADJ["finding_id"], "state": "verified", "evidence_refs": ["lib.py:5"]}
+    for rounds, existing, error in [
+        ([], [], "require an engineering review ledger"),
+        ([_observed_round("a", "P2")], [], "only to P0/P1"),
+        ([original, _observed_round("b", dispositions=[verified])], [], "already cleared"),
+        ([original], [_ADJ], "already cleared"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            ledger.validate_adjudications(rounds, existing, [_ADJ])
+    with pytest.raises(ValueError, match="Duplicate finding_id"):
+        ledger.latest([original], [_ADJ, _ADJ])
+    for items in ([], [_ADJ] * 65):
+        with pytest.raises(ValueError, match="1 to 64"):
+            ledger.normalize_adjudications(items)
+
+
+def test_adjudication_cli_combines_bounded_inputs_and_canonicalizes(tmp_path):
+    path = tmp_path / "items.json"
+    path.write_text(json.dumps([_ADJ]))
+    another = {**_ADJ, "finding_id": "b" * 64, "actor": " auditor ", "reason": " line one\nline two "}
+    assert ledger.parse_adjudication_cli_args([json.dumps(another)], path) == [
+        {**_ADJ, "actor": "operator"}, {**another, "actor": "auditor", "reason": "line one\nline two"}]
+    with pytest.raises(ValueError, match="Duplicate finding_id"):
+        ledger.parse_adjudication_cli_args([json.dumps(_ADJ)], path)
+    for raw, error in [("{", "Expecting"), ("{}", "finding_id"), ("[]", "object"),
+                       ('{"a":0,"a":1}', "Duplicate JSON key"), ('{"a":NaN}', "Non-finite")]:
+        with pytest.raises(ValueError, match=error):
+            ledger.parse_adjudication_cli_args([raw], None)
+    path.write_bytes(b" " * 65_537)
+    with pytest.raises(ValueError, match="read capacity"):
+        ledger.parse_adjudication_cli_args(None, path)
+
+
+def test_long_review_brief_retains_active_evidence_and_compacts_history():
+    resolution = {"finding_id": "a" * 64, "state": "verified", "evidence_refs": ["lib.py:5"]}
+    rounds = [_observed_round("a"), _observed_round("b", "P2", [resolution]), _observed_round("c"),
+              _observed_round("d"), _observed_round("e", "P2")]
+    ctx = {"prior_review": rounds, "prior_adjudications": [{**_ADJ, "finding_id": "d" * 64}], "extra": {},
+           "review_packet": {"repository": {"id": "repo", "base": "base", "head": "head", "diff_base": "base"},
+                             "packet_sha256": "packet", "requirements_sha256": "requirements", "head_changes": {}}}
+    brief = ledger.brief(ctx, _OWNER)
+    verified, old_hint, active, dismissed, recent_hint = brief["prior_findings"]
+    assert verified["state"] == "verified" and dismissed["adjudication"]["reason"] == _ADJ["reason"]
+    for compact in (verified, old_hint, dismissed):
+        assert compact["location_fingerprint"] == "f" * 64
+        assert not {"fix", "trigger", "resolution", "run_id"} & compact.keys()
+    assert active["trigger"] == recent_hint["trigger"] == "Empty input"
+    assert brief["original_evidence"] == {"b": ["b"], "c": ["c"], "e": ["e"]}
+    peer = ledger.brief(ctx, "root/architecture")
+    assert not peer["prior_findings"] and not peer["original_evidence"]
+    assert peer["history_sha256"] == brief["history_sha256"]
+    ctx["prior_adjudications"][0]["reason"] = "Changed outside the assigned path"
+    assert ledger.brief(ctx, "root/architecture")["history_sha256"] != peer["history_sha256"]
+
+
+def test_review_ledger_identity_spans_collisions_and_followup_evidence():
     row = {"axis": "correctness", "severity": "P1", "file": "src/a.py", "line": 2,
            "trigger": "Empty input", "summary": "Division by zero", "fix": "Check length",
            "anchor_kind": "symbol", "anchor": "mean"}
@@ -1608,8 +1735,6 @@ def test_review_ledger_identity_spans_collisions_and_followup_evidence():
 
 
 def test_ledger_keeps_shared_evidence_once_for_large_reviews():
-    from ergora.development.review import ledger
-
     row = {"file": "module.py", "axis": "architecture", "severity": "P2", "summary": "Unclear owner", "fix": "Name owner"}
     document = {"findings": [{**row, "line": n} for n in range(120)], "evidence": ["x" * 18_000], "limitations": []}
     source = {"source_digest": "a" * 64, "manifest_digest": "b" * 64, "reviewer_instance": "root/architecture",
@@ -1625,8 +1750,6 @@ def test_ledger_keeps_shared_evidence_once_for_large_reviews():
     '{"findings":[],"findings":[]}', '{"findings":[],"evidence":[]} trailing',
 ])
 def test_ledger_rejects_malformed_finding_spans(raw):
-    from ergora.development.review import ledger
-
     with pytest.raises(ValueError):
         ledger.observation(raw, {}, "approve")
 
@@ -1648,8 +1771,6 @@ def test_historical_blockers_require_verified_resolution_even_with_unanimous_app
 
 
 def test_ledger_rejects_cross_reviewer_disposition_ownership():
-    from ergora.development.review import ledger
-
     first = {"reviews": [{"findings": [{"finding_id": "f", "severity": "P1", "reviewer_instance": "root/correctness"}],
                           "dispositions": []}]}
     hijack = {"reviews": [{"reviewer_instance": "root/architecture", "findings": [],

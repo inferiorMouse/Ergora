@@ -12,6 +12,7 @@ from ergora.agents import workflow_tools
 from ergora.autopilot import _store, profiles
 from ergora.autopilot._types import ClockFn, DecisionOptions, EventCallback, current_epoch, format_epoch
 from ergora.autopilot.workspace import rollback as ws_rollback
+from ergora.development.review import ledger
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
 
@@ -245,6 +246,7 @@ class DecisionRequest:
     fallback_backend: str | None = None
     fallback_model: str | None = None
     slice_budget_waiver: str | None = None
+    finding_adjudications: tuple[dict[str, str], ...] = ()
 
     @classmethod
     def from_options(
@@ -271,7 +273,12 @@ class DecisionRequest:
             if action != "approve" or not isinstance(waiver, str) or not waiver.strip() or len(waiver) > 4096:
                 raise ValueError("--waive-slice-budget requires approve and a nonempty reason up to 4096 characters")
             waiver = waiver.strip()
-        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model, waiver)
+        adjudications = ()
+        if options.finding_adjudications is not None:
+            if action != "approve":
+                raise ValueError("Finding adjudications require action='approve'")
+            adjudications = ledger.normalize_adjudications(options.finding_adjudications)
+        return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model, waiver, adjudications)
 
     def require_match(self, entry: dict) -> None:
         conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"
@@ -287,6 +294,7 @@ class DecisionRequest:
             self.fallback_backend,
             self.fallback_model,
             self.slice_budget_waiver,
+            list(self.finding_adjudications) or None,
         ) != (
             entry["action"],
             entry.get("note"),
@@ -297,5 +305,6 @@ class DecisionRequest:
             entry.get("fallback_backend"),
             entry.get("fallback_model"),
             entry.get("slice_budget_waiver"),
+            entry.get("finding_adjudications"),
         ):
             raise ValueError(conflict)

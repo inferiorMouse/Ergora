@@ -22,10 +22,10 @@ Set scope before selecting/freezing reviewers. Once a formal review graph is sel
 
 ### Outer review-fix macro loop and cross-model axis rotation
 
-When `engineering-review` cooperates with an external coding executor, treat review and remediation as an **outer macro loop** that continues until **zero P0 and zero P1 findings** remain:
+When `engineering-review` cooperates with an external coding executor, treat review and remediation as an **outer macro loop** that continues until **no unresolved P0 or P1 findings** remain:
 
 ```text
-Round 1 review (2+2 axes) -> external executor fixes all P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
+Round 1 review (2+2 axes) -> external executor fixes outstanding P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
 ```
 
 Start a new `engineering-review` run for each updated packet. With `--prior-review`, Autopilot compares each reviewer’s declared model family with the effective family recorded for that path in the last verified round. If every path matches, it swaps the two declared bindings. Otherwise it leaves the routes unchanged. With the bundled defaults, rounds two and four swap and round three returns to the original assignments.
@@ -43,11 +43,20 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 Use a new candidate in the same project with unchanged requirements, comparison baseline and review scope. Supply the previous Autopilot run ID. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.
 
-The bundled engineering review workflow declares `"response_contract": "engineering-review-v1"` directly in its root definition, freezing the structured contract into every manifest independent of later catalog upgrades. A custom workflow can declare the same field in its root definition. Follow-ups must retain the reviewer path that owns each unresolved P0/P1. Automatic acceptance requires an explicit `verified` disposition for every historical blocker.
+The bundled engineering review workflow declares `"response_contract": "engineering-review-v1"` directly in its root definition, freezing the structured contract into every manifest independent of later catalog upgrades. A custom workflow can declare the same field in its root definition. Follow-ups must retain the reviewer path that owns each unresolved P0/P1. Automatic acceptance requires every historical blocker to be verified by its reviewer or cleared by an operator in an earlier final approval.
+
+Use `ergora workflow autopilot status RUN_ID --format human` to find the exact IDs. At final approval, record a false positive as `dismissed` or a known risk as `accepted-risk`. This approves the run. It preserves the original verdicts and leaves every unlisted blocker open for the next candidate. Measured adoption still requires eligible evidence and independent approval.
+
+```sh
+ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+  --adjudicate '{"finding_id":"FINDING_ID","disposition":"dismissed","reason":"Caller rejects empty inputs","evidence_ref":"caller.py:12"}'
+```
+
+Replace `FINDING_ID` with the full lowercase digest. Repeat `--adjudicate` or supply a JSON array with `--adjudicate-file PATH` (65,536 bytes maximum). Use up to 64 distinct P0/P1 IDs per approval. The optional `actor` defaults to `operator`. The next run verifies the decision journal and carries the source run, decision and timestamp. Its brief summarizes cleared findings and older P2s, retaining original evidence for uncleared findings and the most recent observations.
 
 Before reporting P0/P1, try to refute the trigger against guards and callers. Include a nonblank `trigger` in each blocking finding. P2 may omit it. Exact display grouping preserves distinct triggers. A malformed response preserves dissent and usable siblings, and prevents acceptance.
 
-In `artifacts.response`, include `dispositions` for all assigned unresolved blockers. Each item supplies `finding_id`, `state` and nonempty `evidence_refs`. Only `verified` clears a blocker. Use `fixed` for a claimed correction awaiting verification. The states `open`, `disputed` and `deferred` also block. For a continuing blocker use `basis: unresolved` with its origin. A remediation regression or new decisive in-scope evidence requires `basis` of `regression` or `new-evidence`, plus `justification`, `contract_violation`, `material_consequence` and `evidence_refs`. Escalating a linked P2 requires new evidence. Reviewers never execute remediation commands.
+In `artifacts.response`, include `dispositions` for all assigned unresolved blockers. Each item supplies `finding_id`, `state` and nonempty `evidence_refs`. Reviewers can clear a blocker only with `verified`. Never send a disposition for an operator-cleared finding. To escalate it, submit a new finding with `origin_id`, `basis: new-evidence` and decisive in-scope proof. Use `fixed` for a claimed correction awaiting verification. The states `open`, `disputed` and `deferred` also block. For a continuing blocker use `basis: unresolved` with its origin. A remediation regression or new decisive in-scope evidence requires `basis` of `regression` or `new-evidence`, plus `justification`, `contract_violation`, `material_consequence` and `evidence_refs`. Escalating a linked P2 requires new evidence. Reviewers never execute remediation commands.
 
 ## Hand off to domain or specialist review leaves
 

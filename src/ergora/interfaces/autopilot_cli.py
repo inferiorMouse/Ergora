@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot import engine, handoff, profiles, supervisor
+from ergora.autopilot import engine, handoff, profiles, slice_metrics, supervisor
 from ergora.definitions.workflows import presets_by_id
 from ergora.development.review import findings as review_findings
 from ergora.development.review import ledger
@@ -398,11 +398,13 @@ def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]
             key = (item["file"], item["line"], item["severity"], item["summary"], item["fix"], item.get("trigger"))
         entry = exact.get(key) if key is not None else None
         if entry is None:
-            entry = {**item, "axes": [], "leaves": [], "agent_run_ids": []}
+            entry = {**item, "axes": [], "leaves": [], "agent_run_ids": [], "finding_sources": {}}
             if key is not None:
                 exact[key] = entry
             file_key = _clean_inline(item.get("file")) or "(general)"
             grouped.setdefault(file_key, []).append(entry)
+        if fid := _clean_inline(item.get("finding_id")):
+            entry["finding_sources"][fid] = (_clean_inline(item.get("leaf")), _clean_inline(item.get("agent_run_id")))
         for field, sources in (("axis", "axes"), ("leaf", "leaves"), ("agent_run_id", "agent_run_ids")):
             value = item.get(field)
             if isinstance(value, str) and value and value not in entry[sources]:
@@ -460,6 +462,13 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
 
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
     workflow = run.get("workflow")
+    context = run.get("initial_context", {})
+    history = (run.get("acceptance_report") or {}).get("review_ledger", {})
+    latest = history.get("rounds") or []
+    reviews = {(r["reviewer_instance"], r["run_id"]): r for r in latest[-1]["reviews"]} if latest else {}
+    decisions = {a["finding_id"]: a["disposition"] for a in history.get("adjudications", ())}
+    decisions.update((a["finding_id"], a["disposition"]) for entry in run.get("decision_history", ())
+                     for a in entry.get("finding_adjudications", ()))
     findings = []
     lines = []
     for leaf in run.get("leaves") or ():
@@ -468,15 +477,29 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
         node = (run.get("node_states") or {}).get(leaf.get("path"), {})
         if leaf.get("role") == "reviewer" and node.get("status") == "completed":
             path, run_id = leaf["path"], node.get("last_run_id")
-            axis = path.rsplit("/", 1)[-1] if review_findings.engineering(workflow) else None
-            history = run.get("initial_context", {}).get("prior_review")
-            rows, malformed = review_findings.interpret(
-                _review_response(run, node, state), axis=axis, verdict=node.get("verdict"),
-                prior=ledger.assigned(history, path) if history else None,
-            )
-            if malformed:
-                lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
+            review = reviews.get((path, run_id))
+            if review is None:
+                axis = path.rsplit("/", 1)[-1] if review_findings.engineering(workflow) else None
+                prior = context.get("prior_review")
+                rows, malformed = review_findings.interpret(
+                    _review_response(run, node, state), axis=axis, verdict=node.get("verdict"),
+                    prior=ledger.assigned(prior, path, adjudications=context.get("prior_adjudications", ())) if prior else None,
+                )
+                if malformed:
+                    lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
+                rows = [{**row, "finding_id": None} for row in rows]
+            else:
+                rows = review["findings"]
+                source = f"({_clean_inline(path)} | {_clean_inline(run_id)})"
+                lines.extend(f"  {source} finding_id={fid} {_clean_inline(decisions.get(fid, item['state']))}"
+                             for item in review.get("dispositions", ()) if (fid := _clean_inline(item["finding_id"])))
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
+    lines.extend(_finding_lines(findings, decisions))
+    return ["Review findings:", *lines] if lines else []
+
+
+def _finding_lines(findings: list[dict], decisions: dict) -> list[str]:
+    lines = []
     for group in group_review_findings(findings):
         lines.append(f"  {group['file']}")
         for cluster in _display_clusters(group["findings"]):
@@ -487,9 +510,11 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
                 leaves = ", ".join(map(_clean_inline, row["leaves"]))
                 attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
                 lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
+                for fid, (leaf, run_id) in row["finding_sources"].items():
+                    lines.append(f"      ({leaf} | {run_id}) finding_id={fid} {_clean_inline(decisions.get(fid))}".rstrip())
                 if row.get("trigger"):
                     lines.append(f"      Trigger: {_clean_inline(row['trigger'])}")
-    return ["Review findings:", *lines] if lines else []
+    return lines
 
 
 def _format_single_leaf_row(leaf: dict[str, Any], nstate: dict[str, Any]) -> tuple[str, str]:
@@ -600,6 +625,8 @@ def format_run_human(
         if names:
             lines.append(f"  Active   : {names}")
     lines.extend(_format_pending_decision_lines(run))
+    if isinstance(advisory := run.get("compaction_advisory"), dict):
+        lines.append(slice_metrics.format_advisory_line(advisory))
     stop_reason = _clean_inline(run.get("stop_reason"))
     if stop_reason:
         lines.append(f"  Reason   : {stop_reason}")
@@ -834,44 +861,18 @@ def _register_start_parser(ops: Any) -> None:
                            help="Verify and freeze a local review packet directory (created by ergora run review prepare/collect)")
     start_cmd.add_argument("--repo-view", nargs="?", const="packet-head", metavar="COMMIT",
                            help="Freeze a repository view at a full commit OID (defaults to the review packet head)")
-    start_cmd.add_argument(
-        "--workspace-dir",
-        type=Path,
-        metavar="DIR",
-        help="Explicit isolated workspace directory authorizing controlled local write/shell leaves",
-    )
-    start_cmd.add_argument(
-        "--acceptance-arg",
-        action="append",
-        default=None,
-        metavar="ARG",
-        help=(
-            "Immutable host acceptance command argv token (repeatable, requires --workspace-dir; "
-            "use --acceptance-arg=--flag for dash-prefixed tokens)"
-        ),
-    )
-    start_cmd.add_argument(
-        "--acceptance-isolation",
-        choices=sorted(profiles.VALID_ACCEPTANCE_ISOLATIONS),
-        help="Isolation mode for host acceptance_command (workspace or detached-worktree)",
-    )
-    start_cmd.add_argument(
-        "--acceptance-timeout",
-        type=int,
-        help="Timeout in seconds for host acceptance_command (1-3600)",
-    )
-    start_cmd.add_argument(
-        "--mode",
-        choices=sorted(profiles.VALID_MODES),
-        help="Override leaf execution mode (text-only or task-mcp)",
-    )
-    start_cmd.add_argument(
-        "--human-gate",
-        action="append",
-        default=[],
-        metavar="NODE",
-        help="Insert a manual checkpoint on a DAG node path/suffix (repeatable)",
-    )
+    start_cmd.add_argument("--workspace-dir", type=Path, metavar="DIR",
+                           help="Explicit isolated workspace directory authorizing controlled local write/shell leaves")
+    start_cmd.add_argument("--acceptance-arg", action="append", metavar="ARG",
+                           help="Immutable host acceptance command argv token (repeatable, requires --workspace-dir; "
+                                "use --acceptance-arg=--flag for dash-prefixed tokens)")
+    start_cmd.add_argument("--acceptance-isolation", choices=sorted(profiles.VALID_ACCEPTANCE_ISOLATIONS),
+                           help="Isolation mode for host acceptance_command (workspace or detached-worktree)")
+    start_cmd.add_argument("--acceptance-timeout", type=int, help="Timeout in seconds for host acceptance_command (1-3600)")
+    start_cmd.add_argument("--mode", choices=sorted(profiles.VALID_MODES),
+                           help="Override leaf execution mode (text-only or task-mcp)")
+    start_cmd.add_argument("--human-gate", action="append", default=[], metavar="NODE",
+                           help="Insert a manual checkpoint on a DAG node path/suffix (repeatable)")
     start_cmd.add_argument("--auto-accept", action="store_true", help="Auto-accept eligible results. A request-changes review verdict still pauses at awaiting_acceptance")
     start_cmd.add_argument("--wall-seconds", type=int, help="Override execution wall_seconds budget")
     start_cmd.add_argument("--inactivity-timeout", type=int, help="Override leaf idle inactivity timeout in seconds")
@@ -947,14 +948,15 @@ def register_autopilot_parser(commands: Any) -> None:
                           help="Default %(default)s needs --workspace-dir at start.")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
-    decide_cmd = ops.add_parser(
-        "decide",
-        help="Approve, revise, extend, rollback, retry, or abort a paused Autopilot checkpoint",
-    )
+    decide_cmd = ops.add_parser("decide", help="Approve, revise, extend, rollback, retry, or abort a paused Autopilot checkpoint")
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
     decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "rollback", "retry", "abort"))
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
     decide_cmd.add_argument("--waive-slice-budget", metavar="REASON", help="Record an explicit slice budget waiver on final approval")
+    decide_cmd.add_argument("--adjudicate", action="append", metavar="JSON",
+                            help="Final P0/P1 approval with finding_id, disposition (dismissed or accepted-risk), "
+                                 "reason, evidence_ref and optional actor (repeatable)")
+    decide_cmd.add_argument("--adjudicate-file", type=Path, help="JSON array of finding adjudications for final approval")
     decide_cmd.add_argument("--decision-id", help="Expected pending decision_id to prevent duplicate approvals")
     decide_cmd.add_argument("--wall-seconds", type=int, help="New total budget.wall_seconds ceiling for action=extend")
     decide_cmd.add_argument("--max-rounds", type=int, help="New total budget.max_rounds ceiling for action=extend")
@@ -1262,6 +1264,7 @@ def _handle_decide(state: State, args: Any) -> int:
             fallback_backend=getattr(args, "fallback_backend", None),
             fallback_model=getattr(args, "fallback_model", None),
             slice_budget_waiver=getattr(args, "waive_slice_budget", None),
+            finding_adjudications=ledger.parse_adjudication_cli_args(args.adjudicate, args.adjudicate_file),
         ),
         carryover_blockers=list(raw_carryover) if raw_carryover else None,
     )

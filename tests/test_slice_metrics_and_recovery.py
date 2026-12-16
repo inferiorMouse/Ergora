@@ -26,6 +26,7 @@ from ergora.autopilot.workspace import capture as ws_capture
 from ergora.autopilot.workspace import identity as ws_identity
 from ergora.autopilot.workspace import seal as ws_seal
 from ergora.configuration import projects
+from ergora.interfaces import autopilot_cli
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State, owner_epoch
 
@@ -91,6 +92,34 @@ def test_scopes_deletions_reverts_and_custom_thresholds(repo):
     assert result["cumulative"]["total_changed"] == 3006
     assert result["mr"]["test_to_code_ratio"] == 2 and result["mr"]["budget_status"] == "ok"
     assert result["compaction_advisory"]["reasons"] == ["round.warning", "cumulative.warning"]
+    assert "index_with_compaction_index" in result["compaction_advisory"]["suggested_actions"]
+
+
+@pytest.mark.parametrize(("changed", "severity"), [(1, None), (2, "warning"), (3, "exceeded")])
+def test_preflight_compaction_before_dispatch(tmp_path, repo, changed, severity):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    base = ws_identity.git_head(repo)
+    commit(repo, **{"new.py": b"pass\n" * changed})
+    raw = config(repo, review_base=base, slice_budget={"warning": {"mr": {"prod_changed": 1}}},
+                 hard_constraints={"slice": {"mr": {"prod_changed": 2}}})
+    run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False))
+    seen = engine.inspect_run(state, run["run_id"])
+    if severity is None:
+        assert "preflight_compaction_advisory" not in run["admission"]
+        assert "compaction_advisory" not in run and "compaction_advisory" not in seen
+        return
+    advisory = run["admission"]["preflight_compaction_advisory"]
+    assert advisory == run["compaction_advisory"] == seen["compaction_advisory"]
+    assert advisory["preflight"] and advisory["recommended"] and advisory["severity"] == severity
+    assert advisory["reasons"] == [f"mr.{severity}"]
+    assert "index_with_compaction_index" in advisory["suggested_actions"]
+    line, = [line for line in autopilot_cli.format_run_human(seen).splitlines() if "ergora run review plan" in line]
+    assert "ergora run review compaction-index" in line and "root/develop=ergora-mr-compaction" in line
+    assert f"mr.{severity}" in line
+    runtime = {"severity": "warning", "reasons": ["round.warning"]}
+    seen["node_states"]["root/develop"]["workspace_receipt"] = {"change_metrics": {"compaction_advisory": runtime}}
+    assert slice_metrics.status_advisory(seen) == runtime
 
 
 @pytest.mark.parametrize("name", ["other file.py", pytest.param("other\tfile.py", marks=pytest.mark.skipif(

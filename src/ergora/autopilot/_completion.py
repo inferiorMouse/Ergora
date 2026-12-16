@@ -237,21 +237,36 @@ def verify_report_reviewer_verdicts(
     return expected_reviews, expected_all_approved
 
 
+def _final_approvals(run: dict) -> list[dict]:
+    run_round, decisions = run.get("round"), run.get("decision_history")
+    if type(run_round) is not int or run_round < 1 or not isinstance(decisions, list):
+        return []
+    return [item for item in decisions if isinstance(item, dict) and item.get("action") == "approve"
+            and item.get("node") == profiles.FINAL_ACCEPT_GATE and item.get("phase") == "after"
+            and type(item.get("round")) is int and item["round"] == run_round]
+
+
 def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = False) -> bool:
-    run_round = run.get("round")
-    if type(run_round) is not int or run_round < 1:
-        return False
-    decisions = run.get("decision_history")
-    return isinstance(decisions, list) and any(
-        isinstance(item, dict)
-        and item.get("action") == "approve"
-        and item.get("node") == profiles.FINAL_ACCEPT_GATE
-        and item.get("phase") == "after"
-        and type(item.get("round")) is int
-        and item["round"] == run_round
-        and (not require_waiver or (isinstance(item.get("slice_budget_waiver"), str) and item["slice_budget_waiver"].strip()))
-        for item in decisions
-    )
+    return any(not require_waiver or (isinstance(item.get("slice_budget_waiver"), str) and item["slice_budget_waiver"].strip())
+               for item in _final_approvals(run))
+
+
+def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> list[dict]:
+    """Carry only final approval decisions bound to the verified report and decision journal."""
+    combined = list(prior["initial_context"].get("prior_adjudications", ()))
+    for entry in _final_approvals(prior):
+        if not (items := entry.get("finding_adjudications")):
+            continue
+        if prior["status"] != "completed" or not entry.get("decision_id") or not entry.get("recorded_at"):
+            raise ValueError("Missing completed approval for finding adjudications")
+        approval_for_run(prior, directory.name)
+        if [plan.get("event") for plan in entry.get("planned_events", ())] != ["run_completed", "decision_recorded"]:
+            raise ValueError("Missing final approval audit events")
+        _provenance.verify_decision_events(directory, prior, entry)
+        validated = ledger.validate_adjudications(rounds, combined, items)
+        combined.extend({**item, "source_run_id": directory.name, "decision_id": entry["decision_id"],
+                         "recorded_at": entry["recorded_at"]} for item in validated)
+    return combined
 
 
 def is_readonly_reviewless_auto_eligible(

@@ -113,11 +113,13 @@ def build_code_maps() -> tuple[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--check",
         action="store_true",
         help="Verify docs/architecture/CODE_MAP.md and its zh-CN mirror match src/ergora AST.",
     )
+    mode.add_argument("--write", dest="check", action="store_false", help="Refresh both generated code maps (default).")
     args = parser.parse_args(argv)
     en_rendered, zh_rendered = build_code_maps()
     targets = ((EN_OUTPUT_PATH, en_rendered), (ZH_OUTPUT_PATH, zh_rendered))

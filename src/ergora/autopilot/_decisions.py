@@ -25,6 +25,7 @@ from ergora.autopilot import (
 )
 from ergora.autopilot._types import AutopilotConflictError, CheckpointOptions, ExecContext
 from ergora.autopilot.workspace import rollback as ws_rollback
+from ergora.development.review import ledger
 from ergora.storage.state import now
 
 
@@ -169,6 +170,10 @@ def apply_final_decision(
             raise ValueError(failure)
         if evidence_trust is not None and not report["all_reviews_approved"]:
             raise ValueError("Cannot approve measured-adoption acceptance without independent reviewer approval")
+        if request.finding_adjudications:
+            ledger.validate_adjudications(report.get("review_ledger", {}).get("rounds", []),
+                                          run.get("initial_context", {}).get("prior_adjudications", ()),
+                                          request.finding_adjudications)
         if slice_metrics.budget_exceeded(run) and not request.slice_budget_waiver:
             raise ValueError("Binding slice budget exceeded or unavailable. Approval requires --waive-slice-budget REASON")
         _settlement.verify_settled_incumbent(run, report)
@@ -528,6 +533,8 @@ def _build_decision_entry(pending: dict[str, Any], run: dict[str, Any], request:
         value = getattr(request, field)
         if value is not None:
             entry[field] = value
+    if request.finding_adjudications:
+        entry["finding_adjudications"] = [dict(item) for item in request.finding_adjudications]
     if "action_sha256" in pending:
         entry["action_sha256"] = pending["action_sha256"]
     return entry
@@ -542,6 +549,8 @@ def apply_decision(
 ) -> dict[str, Any]:
     if request.carryover_blockers and request.action not in ("revise", "extend"):
         raise ValueError("carryover_blockers is only supported with action='revise' or 'extend'")
+    if request.finding_adjudications and run["pending_decision"]["kind"] != "final_acceptance":
+        raise ValueError("Only final approval can record finding adjudications")
     if request.slice_budget_waiver and run["pending_decision"]["kind"] != "final_acceptance":
         raise ValueError("Only final approval can waive a slice budget")
     entry = _build_decision_entry(run["pending_decision"], run, request)
@@ -568,7 +577,7 @@ def publish_decision_events(ctx: ExecContext, entry: dict[str, Any]) -> None:
         raise ValueError("Committed decision is missing required planned_events")
     for slot, plan in enumerate(entry["planned_events"]):
         if plan["event"] == "decision_recorded":
-            details = {key: value for key, value in entry.items() if key not in ("planned_events", "carryover_blockers")}
+            details = _provenance.decision_record_details(entry)
         else:
             details = plan["details"]
         _events.append_event(ctx.run_dir, plan["event"], details, on_event=ctx.on_event,
