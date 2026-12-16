@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Typed incident custody](delivery/graph-execution.md#typed-incident-custody) binds replay to original files and bundles. Assessment retains verified exposure across rounds, retry timeouts and quota pauses. Unlaunched writers contribute no exposure. The eleven local R5 suites passed 782 cases. Live provider replay remains open.
+[Typed incident custody](delivery/graph-execution.md#typed-incident-custody) binds replay to original files and bundles. Assessment preserves verified exposure across retry pauses and writer lock conflicts. It checks each writer attempt, including those replaced in the same round. The twelve local R6 suites passed 848 cases. Live provider replay remains open.
 
 [Incident and research checks](delivery/graph-execution.md#incident-and-research-checks) now recheck live receipts before recording a proposal and pin public research probes to validated addresses. The console shows URL observation controls only for tools that support them.
 

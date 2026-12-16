@@ -241,9 +241,8 @@ def commit_external_wait_locked(
     if _store.read_stop_reason(ctx.run_dir, run) is not None:
         return False, cancelled_external_wait(outcome)
 
-    attempt_id = str(entry["agent_run_id"])
     request, handoff_sha = _build_wait_request(run, leaf, entry, handoff)
-    existing = external_ops.operation_for_attempt(ctx.state, run["run_id"], attempt_id)
+    existing = external_ops.operation_for_attempt(ctx.state, run["run_id"], request["attempt_id"])
     if existing is not None:
         if (
             not external_ops.is_agent_external_wait(existing)
@@ -259,18 +258,17 @@ def commit_external_wait_locked(
     saved_nstate = copy.deepcopy(nstate)
     saved_meta = (run.get("status"), run.get("stop_reason"), run.get("reconciliation"), run.get("pending_window_seconds"))
 
+    if nstate.get("elapsed_seconds") is None and outcome.elapsed_seconds is not None:
+        nstate["elapsed_seconds"] = round(max(0.0, outcome.elapsed_seconds), 4)
     elapsed = nstate.get("elapsed_seconds")
-    if elapsed is None and outcome.elapsed_seconds is not None:
-        elapsed = round(max(0.0, outcome.elapsed_seconds), 4)
-        nstate["elapsed_seconds"] = elapsed
-    elapsed_value = float(elapsed) if isinstance(elapsed, int | float) and not isinstance(elapsed, bool) else 0.0
+    elapsed = float(elapsed) if isinstance(elapsed, int | float) and not isinstance(elapsed, bool) else 0.0
 
     detail = f"Waiting on external operation {op_id} ({handoff['provider']}:{handoff['external_handle']}): {handoff['summary']}"
     nstate["status"] = external_ops.WAITING
     nstate["external_wait"] = {**handoff, "op_id": op_id, "round": run["round"]}
     _pin_paused_head_on_node(run, nstate, entry, paused_head)
     if not nstate.get("elapsed_charged"):
-        run["pending_window_seconds"] = max(run.get("pending_window_seconds", 0.0), elapsed_value)
+        run["pending_window_seconds"] = max(run.get("pending_window_seconds", 0.0), elapsed)
     run.update(status=external_ops.WAITING, stop_reason=detail, reconciliation=None)
 
     op_doc = {
@@ -283,7 +281,7 @@ def commit_external_wait_locked(
         "external_wait_recorded",
         {
             "op_id": op_id, "node": leaf["path"], "short_node": leaf["short_path"],
-            "round": run["round"], "agent_run_id": attempt_id, "elapsed_seconds": elapsed_value, **handoff,
+            "round": run["round"], "agent_run_id": request["attempt_id"], "elapsed_seconds": elapsed, **handoff,
         },
     )
     registration = external_ops.AgentWaitRegistration(
@@ -307,7 +305,7 @@ def commit_external_wait_locked(
 
     return True, LeafOutcome(
         status=external_ops.WAITING, summary=detail, response_excerpt=outcome.response_excerpt,
-        needs_reconciliation=True, elapsed_seconds=elapsed_value,
+        needs_reconciliation=True, elapsed_seconds=elapsed,
     )
 
 
@@ -568,14 +566,14 @@ def consume_observer_wait_step(
     """Verify a 3-event external_wait suspension+resolution slice; returns metered bool or None if not a wait step."""
     if not (
         steps[offset][0] == "leaf_dispatched"
-        and offset + 2 < len(steps) - 2
+        and offset + 2 < len(steps)
         and steps[offset + 1][0] == "external_wait_recorded"
         and steps[offset + 2][0] == "external_operation_resolved"
     ):
         return None
     dispatch, wait_event, resolved_event = steps[offset][1], steps[offset + 1][1], steps[offset + 2][1]
     attempt = str(dispatch.get("agent_run_id") or "")
-    if attempt in costs or steps[offset + 3][1].get("agent_run_id") == attempt:
+    if attempt in costs or (offset + 3 < len(steps) and steps[offset + 3][1].get("agent_run_id") == attempt):
         raise ValueError("External wait resume reuses original attempt")
     if (
         wait_event.get("agent_run_id") != attempt
@@ -628,6 +626,7 @@ def consume_observer_wait_step(
     costs[attempt] = count
     failed_attempts[attempt] = {
         "node": verifier.leaf["path"],
+        "round": dispatch["round"],
         "status": external_ops.WAITING,
         "elapsed_seconds": wait_event["elapsed_seconds"],
         "tokens": count,

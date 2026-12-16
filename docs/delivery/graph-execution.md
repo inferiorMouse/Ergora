@@ -32,6 +32,12 @@ The eleven local R5 suites passed 782 cases. Incident and experience suites pass
 
 Before the fixes, adding a note changed feedback identity or blocked reads, a prelaunch timeout hid a completed sibling and two rejected verifications added five blobs. Earlier checks also exposed an isolated import mismatch and missing provider metering in the retry fixture. The test environment binds isolated interpreters to the current source and the fixture supplies usage events. Ruff, extended complexity, Pyright, both source maps and preset synchronization passed. SQLite remains at schema version 2.
 
+The twelve local R6 suites passed 848 cases. Incident and experience suites passed 160, Task MCP passed 246, governance, architecture and presets passed 221, storage reliability passed 51, the workspace loop passed 109 and Mode B passed 61.
+
+The observer checks the current round for a pause or sibling failure after a leaf reopens. Completed work still counts when a retry lacks time to start or the host refuses a writer lock. A host refusal must match the recorded error and creates no provider lesson. The observer checks each writer attempt even after a retry replaces it. Unlaunched and externally suspended attempts must have no final report, receipt or outcome journal. After an external wait, the resumed writer captures the carried evidence.
+
+Three Mode B tests lost usage data when the fixture changed. They now pass usage directly. With an approving reviewer, a failed workspace acceptance command produced `quality_non_convergence` and counted as a failure. A passing command left the run pending. These local checks used provider fixtures and the host's Landlock ABI 1. Production still requires ABI 4 for acceptance commands. Live providers, native Windows and the original laboratory repositories remain unverified.
+
 ## Incident and research checks
 
 Incident packets retain run counters and event references. A proposal requires a fresh projection of the receipts on disk. Altering a receipt after reservation blocked the proposal even with unchanged SQLite counters.

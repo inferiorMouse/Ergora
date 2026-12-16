@@ -11,6 +11,7 @@ from fixtures import workflow_support
 
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
+from ergora.runtime import landlock
 from ergora.storage.state import State
 
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
@@ -163,6 +164,25 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     document["permissions"]["write"] = ["workspace"]
     workflows.import_bundle(state, workflow_support.write_bundle(stage / document["id"], document))
     return document["id"]
+
+
+def use_host_acceptance_abi(monkeypatch):
+    """Exercise the real command pipeline on ABI 1–3 hosts without claiming ABI 4 network controls."""
+    probe = landlock.probe_landlock()
+    abi = probe.abi_version
+    if not probe.supported or not abi or abi >= 4:
+        return
+    check = landlock.probe_acceptance_sandbox
+    build = landlock.build_acceptance_policy
+
+    def host_probe(*, min_abi, excluded_roots):
+        return check(min(abi, min_abi), excluded_roots=excluded_roots)
+
+    def host_policy(*args, **kwargs):
+        return build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
+
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", host_probe)
+    monkeypatch.setattr(landlock, "build_acceptance_policy", host_policy)
 
 
 def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None):

@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`296` 个文件（`103,665` 行）
+- **追踪 Python 模块**：`296` 个文件（`103,745` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -126,7 +126,7 @@
 - **`src/ergora/agents/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `autopilot`（75 个文件，33,088 行）
+## `autopilot`（75 个文件，33,168 行）
 
 - **`src/ergora/autopilot/__init__.py`**（1 行）
 - **`src/ergora/autopilot/_acceptance.py`**（316 行）
@@ -151,7 +151,7 @@
   - 公开符号：`leaf_resource_meter()` (L61), `generation()` (L74), `insert()` (L81), `notify()` (L93), `append_event()` (L100), `append_leaf_completed_event()` (L127)，…（另 8 项）
 - **`src/ergora/autopilot/_evidence.py`**（91 行）
   - 公开符号：`split_attachment()` (L18), `task_mcp_parts()` (L35), `publish()` (L52), `compact()` (L61), `expand()` (L70)
-- **`src/ergora/autopilot/_external_wait.py`**（636 行）
+- **`src/ergora/autopilot/_external_wait.py`**（635 行）
   - 公开符号：`cancelled_external_wait()` (L22), `suspend_live()` (L39), `suspend_on_recovery()` (L58), `suspend_entry_on_recovery()` (L84), `class PausedHeadMismatchError` (L95), `verify_paused_workspace_head()` (L99)，…（另 11 项）
 - **`src/ergora/autopilot/_feedback.py`**（317 行）
   - 公开符号：`extract_flow_map_identities()` (L44), `class FlowMapBlockError` (L65), `extract_advisory_blockers_for_leaf()` (L271)
@@ -163,8 +163,8 @@
 - **`src/ergora/autopilot/_handoff_files.py`**（227 行）
 - **`src/ergora/autopilot/_handoff_payloads.py`**（234 行）
 - **`src/ergora/autopilot/_handoff_receipts.py`**（300 行）
-- **`src/ergora/autopilot/_incident_projection.py`**（471 行）
-  - 公开符号：`class IncidentProjection` (L34), `verify_cancelled()` (L122), `failure_observation()` (L135), `project_indexed_skills()` (L198), `read()` (L314), `extract_workspace_diagnostic_signals()` (L361)，…（另 6 项）
+- **`src/ergora/autopilot/_incident_projection.py`**（549 行）
+  - 公开符号：`class IncidentProjection` (L35), `verify_cancelled()` (L145), `failure_observation()` (L158), `project_indexed_skills()` (L221), `read()` (L332), `extract_workspace_diagnostic_signals()` (L379)，…（另 7 项）
 - **`src/ergora/autopilot/_invocation.py`**（522 行）
   - 公开符号：`execute_dispatch_unlocked()` (L474)
 - **`src/ergora/autopilot/_outcomes.py`**（373 行）
@@ -226,8 +226,8 @@
 - **`src/ergora/autopilot/gpu_job_owner.py`**（61 行）
 - **`src/ergora/autopilot/handoff.py`**（500 行）
   - 公开符号：`class EvidenceSubmission` (L38), `export_execution_handoff()` (L83), `inspect_handoff()` (L240), `list_handoffs()` (L264), `attach_execution_evidence()` (L301), `verify_evidence_packet()` (L392)，…（另 1 项）
-- **`src/ergora/autopilot/observer_input.py`**（908 行）
-  - 公开符号：`read()` (L228), `read_incident_projection()` (L238), `lesson_evidence()` (L865)
+- **`src/ergora/autopilot/observer_input.py`**（911 行）
+  - 公开符号：`read()` (L228), `read_incident_projection()` (L238), `lesson_evidence()` (L868)
 - **`src/ergora/autopilot/profiles.py`**（1219 行）
   - 公开符号：`ensure_safe_dir()` (L175), `validate_profile_name()` (L192), `validate_checkpoint_target()` (L201), `looks_like_credential_key()` (L212), `declared_budget()` (L311), `timeout_ceiling()` (L322)，…（另 22 项）
 - **`src/ergora/autopilot/slice_metrics.py`**（197 行）

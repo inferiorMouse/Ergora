@@ -278,25 +278,6 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
 init_app = partial(init_git_repo, files={"app.py": "VALUE = 1\n"}, message="initial", branch="main")
 
 
-def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On Linux kernels with Landlock ABI 1..3, run the real production launcher at host ABI for pipeline tests.
-
-    On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production Landlock ABI floor completely unpatched.
-    """
-    probe = landlock.probe_landlock()
-    if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= ws_sandbox._ACCEPTANCE_MIN_LANDLOCK_ABI:
-        return
-    abi = int(probe.abi_version or 1)
-    orig_build = landlock.build_acceptance_policy
-
-    def _abi_build(*args: Any, **kwargs: Any):
-        return orig_build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
-
-    landlock._probe_acceptance_child.cache_clear()
-    monkeypatch.setattr(ws_sandbox, "_ACCEPTANCE_MIN_LANDLOCK_ABI", abi)
-    monkeypatch.setattr(landlock, "build_acceptance_policy", _abi_build)
-
-
 @dataclass
 class _Development:
     state: State
@@ -335,7 +316,7 @@ def development(tmp_path: Path) -> _Development:
 
 @pytest.fixture
 def sandboxed(development: _Development, monkeypatch: pytest.MonkeyPatch) -> _Development:
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     return development
 
 
@@ -936,7 +917,7 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     import time
 
 
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     repo = tmp_path / "repo"
     head = init_app(repo)
     (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
@@ -1338,7 +1319,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     if sys.platform != "linux":
         return
 
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     init_app(repo)
@@ -1410,7 +1391,7 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     from ergora.configuration import projects
     from ergora.storage.state import State
 
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     repo = tmp_path / "repo"
     head = init_app(repo)
     run_dir = tmp_path / "run-direct"

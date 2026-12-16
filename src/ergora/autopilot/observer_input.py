@@ -726,7 +726,7 @@ def _verify_dispatched_failure(ctx, dispatch, end, reopen_name: str | None = Non
     if agent_sources.find_run(state, run["project"], attempt) is None:
         if _is_pre_launch_nonlaunch_failure(state, attempt, end):
             _seconds(end["elapsed_seconds"])
-            ctx.failures[attempt] = {"node": leaf["path"], "status": end["status"], "launched": False}
+            ctx.failures[attempt] = {"node": leaf["path"], "status": end["status"], "round": dispatch["round"], "launched": False}
             return 0, None
         raise ValueError("Reopened retry attempt lacks a readable native run record")
     if end.get("launched") is False:
@@ -742,12 +742,12 @@ def _verify_dispatched_failure(ctx, dispatch, end, reopen_name: str | None = Non
     return _attempt_tokens(usage), usage
 
 
-def _check_transport_retry(ctx, steps, offset):
+def _check_transport_retry(ctx, steps, offset, replacement):
     state, _, run, leaf, _ = ctx
     dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
     attempt = dispatch["agent_run_id"]
     if reopen_name == "transport_retry":
-        _incident_projection.check_transport_deadlines(dispatch, steps[offset + 3], _seconds)
+        _incident_projection.check_transport_deadlines(dispatch, replacement, _seconds)
         if (not leaf["readonly_safe"] or "owner_clock" in run or end["status"] != "failed"
                 or end.get("failure_kind") or steps[offset + 2][1].get("agent_run_id") != attempt
                 or sum(name == "transport_retry" for name, _ in steps) != 1
@@ -756,7 +756,7 @@ def _check_transport_retry(ctx, steps, offset):
 
 
 def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool, dict[str, dict]]:
-    """Bind each overwritten failure to its native receipt and the same-round replacement dispatch."""
+    """Bind overwritten failures to original receipts and verify how each retry stopped."""
     paths = {leaf["path"]: leaf for leaf in leaves}
     counts = Counter(e["details"]["node"] for e in events if e["event"] == "leaf_dispatched")
     if any(counts[path] != node.get("attempts") for path, node in run["node_states"].items()):
@@ -766,25 +766,26 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     metered = True
     history = _collect_retry_history(events)
     for path, node in run["node_states"].items():
-        if _incident_projection.pre_dispatch_timeout(node) and (run["round"], path) not in history:
-            raise ValueError("Missing pre-dispatch timeout event")
+        if _incident_projection.pre_dispatch_failure(node) and (run["round"], path) not in history:
+            raise ValueError("Missing pre-dispatch failure event")
     for (_, path), steps in history.items():
         ctx = _Attempt(state, directory, run, paths[path], failed_attempts)
-        metered = _verify_retry_steps(ctx, steps, costs) and metered
+        metered = _verify_retry_steps(ctx, steps, costs, events) and metered
     return costs, metered, failed_attempts
 
 
-def _verify_retry_steps(ctx, steps, costs):
+def _verify_retry_steps(ctx, steps, costs, events):
     metered = True
     reopen_events = _incident_projection.REOPEN_EVENTS
-    prefix_end = _incident_projection.retry_prefix_end(ctx.run, ctx.leaf["path"], steps)
+    prefix_end = _incident_projection.retry_prefix_end(ctx.run, ctx.leaf["path"], steps, events)
     offset = 0
     while offset < prefix_end:
         name = steps[offset][0]
         if name == "leaf_failed" and offset + 1 < prefix_end and steps[offset + 1][0] in reopen_events - {"transport_retry"}:
             end = steps[offset][1]
-            if end.get("agent_run_id") is not None:
+            if not _incident_projection.refused_dispatch(end):
                 raise ValueError("Missing original dispatch before leaf failure")
+            _require_reopen_eligibility(ctx.run, ctx.leaf, end, steps[offset + 1][0])
             if end.get("elapsed_seconds") is not None:
                 _seconds(end["elapsed_seconds"])
             offset += 2
@@ -797,10 +798,11 @@ def _verify_retry_steps(ctx, steps, costs):
             continue
         if (name == "leaf_dispatched" and offset + 2 < prefix_end
                 and steps[offset + 1][0] == "leaf_failed" and steps[offset + 2][0] in reopen_events):
-            dispatch, end, reopen_name, next_event = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0], steps[offset + 3][1]
+            dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
+            replacement = steps[offset + 3] if offset + 3 < len(steps) else None
             attempt = dispatch["agent_run_id"]
-            _check_transport_retry(ctx, steps, offset)
-            if attempt in costs or next_event.get("agent_run_id") == attempt:
+            _check_transport_retry(ctx, steps, offset, replacement)
+            if attempt in costs or (replacement and replacement[1].get("agent_run_id") == attempt):
                 raise ValueError("Retry differs from the original read-only Agent attempt")
             count, usage = _verify_dispatched_failure(ctx, dispatch, end, reopen_name)
             costs[attempt], metered = count, metered and count is not None
@@ -835,9 +837,10 @@ def _failed_lesson(state, directory, run, leaves, incident=None):
         tokens = None if count is None or tokens is None else tokens + count
         if signal and view["round"] == run["round"]:
             signals.append(signal)
-    unsent = incident is not None and any(item.get("launched") is False and item["status"] == "timed_out"
-                                          for item in failures.values())
-    if events or (not signals and not unsent and run["status"] == "failed") or _raw_events(directory, run) != raw:
+    unsent = (any(_incident_projection.pre_dispatch_failure(node) for node in run["node_states"].values())
+              or any(item.get("launched") is False and item["status"] == "timed_out" for item in failures.values()))
+    missing_signal = run["status"] == "failed" and not signals and (incident is None or not unsent)
+    if events or missing_signal or _raw_events(directory, run) != raw:
         raise ValueError("Incomplete original terminal evidence")
     return tokens, signals
 
@@ -849,7 +852,7 @@ def _unique_attempts(directory, run, leaves):
         for leaf in leaves:
             node = view["node_states"][leaf["path"]]
             attempt = node["last_run_id"]
-            if (not attempt and node["status"] == "pending") or (history is run and _incident_projection.pre_dispatch_timeout(node)):
+            if (not attempt and node["status"] == "pending") or (history is run and _incident_projection.pre_dispatch_failure(node)):
                 continue
             identity = (leaf["path"], node["last_input_digest"], node["status"], node["output_sha256"],
                         canonical_sha256(node.get("workspace_receipt")), canonical_sha256(node.get("workspace_artifact")))

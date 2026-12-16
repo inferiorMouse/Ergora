@@ -9,11 +9,12 @@ from pathlib import Path
 import pytest
 from fixtures import git_support
 from fixtures import workflow_support as wf
-from fixtures.autopilot_support import workspace_reply
+from fixtures.autopilot_support import use_host_acceptance_abi, workspace_reply
 
 from ergora.agents import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import _incident_projection, engine, observer_input
+from ergora.autopilot.workspace import identity as ws_identity
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import agents, skills, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
@@ -636,7 +637,8 @@ def test_misbound_bundle_is_rejected_before_reserving(lab):
         assert not db.execute("SELECT 1 FROM optimizations").fetchone()
 
 
-def test_native_cancelled_sibling_on_quota_pause_and_abort(lab):
+@pytest.mark.parametrize("reopen", [False, True])
+def test_native_cancelled_sibling_on_quota_pause_and_abort(lab, reopen):
     state, reviewer, folder = lab
     wf.imported(lab, wf.definition("parallel", [wf.leaf("audit", reviewer), wf.leaf("sibling", reviewer)]))
     (folder / "codex").write_text(f"""#!{sys.executable}
@@ -662,7 +664,18 @@ while time.monotonic() < deadline:
     time.sleep(.1)
 sys.exit("Sibling cancellation watchdog expired")
 """)
-    run = _run(state, workflow="parallel", budget={"max_concurrency": 2})
+    tick = 1000.0
+
+    def exhaust(event):
+        nonlocal tick
+        if reopen and event["event"] == "leaf_failed":
+            tick = 1059.5
+
+    config = {"project": "demo", "workflow": "parallel", "workflow_version": "1.0.0", "goal": "Review", "mode": "text-only",
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+              "budget": {"wall_seconds": 60, "max_concurrency": 2}}
+    start = engine.StartOptions(clock=lambda: tick, on_event=exhaust)
+    run = engine.start_run(state, raw_config=config, options=start)
     marker = folder / "codex.ready"
     assert marker.is_file(), run["stop_reason"]
     sibling = run["node_states"]["root/sibling"]
@@ -671,6 +684,13 @@ sys.exit("Sibling cancellation watchdog expired")
     assert run["pending_decision"]["kind"] == "provider_quota_exhausted"
     assert sibling["status"] == "cancelled"
     rid = run["run_id"]
+    if reopen:
+        decision = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], clock=start.clock)
+        run = engine.decide_run(state, rid, "retry", decision)
+        assert run["pending_decision"]["kind"] == "budget_exhausted"
+        assert run["node_states"][_LEAF]["timeout_reason"] == "wall_timeout"
+        pending = run["node_states"]["root/sibling"]
+        assert pending["status"] == "pending" and pending["last_run_id"] is None
     for status in ("awaiting_decision", "aborted"):
         projection = observer_input.read_incident_projection(state, rid)
         assert projection["status"] == status and projection["completeness"] == "verified"
@@ -811,9 +831,8 @@ def test_repeated_quota_pause_preserves_unmetered_retry(lab, capsys):
         assert any(a["attempt"] == latest and a["verified"] and a["tokens"] is None for a in projection["attempts"])
 
 
-@requires_landlock
-def test_launched_writer_requires_workspace_capture(lab, capsys, monkeypatch):
-    state, _, _ = lab
+@pytest.fixture
+def writer_workflow(lab, capsys, monkeypatch):
     adoption, config = _incident_workflow(lab, capsys, writer=True)
 
     def command(self, request):
@@ -821,6 +840,12 @@ def test_launched_writer_requires_workspace_capture(lab, capsys, monkeypatch):
                                usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120})
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
+    return lab[0], adoption, config
+
+
+@requires_landlock
+def test_launched_writer_requires_workspace_capture(writer_workflow, capsys):
+    state, adoption, config = writer_workflow
     run = engine.start_run(state, raw_config=config)
     rid = run["run_id"]
     before = observer_input.read_incident_projection(state, rid)
@@ -830,3 +855,104 @@ def test_launched_writer_requires_workspace_capture(lab, capsys, monkeypatch):
     receipt.unlink()
     assert observer_input.read_incident_projection(state, rid)["completeness"] == "incomplete"
     assert not _exp(state, capsys, "assess", "--id", adoption)["eligible_exposures"]
+
+
+@requires_landlock
+def test_transport_retry_paused_for_headroom(lab, capsys):
+    state, _, _ = lab
+    adoption, config = _incident_workflow(lab, capsys)
+    config["budget"]["min_leaf_start_seconds"] = 10
+    tick = 1000.0
+
+    def exhaust(event):
+        nonlocal tick
+        if event["event"] == "leaf_failed":
+            tick += 55
+
+    start = engine.StartOptions(clock=lambda: tick, on_event=exhaust)
+    run = engine.start_run(state, raw_config={**config, "goal": "Drop stream"}, options=start)
+    assert run["pending_decision"]["reason"] == "insufficient_leaf_headroom"
+    node = run["node_states"]["root/second"]
+    assert node["status"] == "pending" and node["last_run_id"] is None and node["transport_retry_round"] == 1
+    for projection in _assess_pause_and_abort(state, capsys, run, adoption):
+        prior, = [a for a in projection["attempts"] if a["node"] == "root/second"]
+        assert prior["verified"] and prior["status"] == "failed" and prior["tokens"] == 340
+    rid = run["run_id"]
+    with state.transaction() as db:
+        db.execute("""UPDATE autopilot_events SET document=json_set(document,'$.details.round',2)
+                      WHERE run_id=? AND event='checkpoint_waiting'""", (rid,))
+    assert observer_input.read_incident_projection(state, rid)["completeness"] == "incomplete"
+
+
+@requires_landlock
+def test_overwritten_writer_reservation_requires_absent_capture(writer_workflow, capsys):
+    state, adoption, config = writer_workflow
+    tick = 1000.0
+
+    def exhaust(event):
+        nonlocal tick
+        if event["event"] == "leaf_dispatched" and event["details"]["node"] == "root/second":
+            tick += 61
+
+    start = engine.StartOptions(clock=lambda: tick, on_event=exhaust)
+    run = engine.start_run(state, raw_config=config, options=start)
+    rid = run["run_id"]
+    prior = run["node_states"]["root/second"]["last_run_id"]
+    assert prior and "exhausted before leaf launch" in run["stop_reason"]
+    decision = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], clock=start.clock, wall_seconds=180)
+    resumed = engine.decide_run(state, rid, "extend", decision)
+    assert resumed["status"] == "awaiting_acceptance" and resumed["round"] == 1
+    view = observer_input.read_incident_projection(state, rid)
+    assert view["completeness"] == "verified"
+    assert [c["attempt"] for c in view["captures"]] == [resumed["node_states"]["root/second"]["last_run_id"]]
+    assert any(a["attempt"] == prior and a["launched"] is False for a in view["attempts"])
+    assert _exp(state, capsys, "assess", "--id", adoption)["pending_exposures"] == 1
+    for name in (f"ws-{prior}.md", f"ws-{prior}.receipt.json", f"accept-{prior}.outcome.json"):
+        path = state.root / "autopilot/runs" / rid / "artifacts/workspace" / name
+        path.write_text("Unexpected capture")
+        assert observer_input.read_incident_projection(state, rid)["completeness"] == "incomplete"
+        assert not _exp(state, capsys, "assess", "--id", adoption)["pending_exposures"]
+        path.unlink()
+
+
+@requires_landlock
+def test_contended_writer_preserves_review_exposure(writer_workflow, capsys):
+    state, adoption, config = writer_workflow
+    with ws_identity.workspace_lock(Path(config["workspace_dir"])):
+        run = engine.start_run(state, raw_config=config)
+    rid = run["run_id"]
+    assert run["status"] == "failed" and "active writer" in run["stop_reason"]
+    writer = run["node_states"]["root/second"]
+    assert writer["last_run_id"] is writer["timeout_reason"] is None and writer["attempts"] == 0
+    view = observer_input.read_incident_projection(state, rid)
+    assert view["completeness"] == "verified" and view["dispatched_leaves"] == [_LEAF]
+    assert not observer_input.lesson_evidence(state, "demo", rid, view["workflow_digest"])["verified"]
+    assert _exp(state, capsys, "assess", "--id", adoption)["eligible_exposures"] == 1
+    with state.transaction() as db:
+        db.execute("""UPDATE autopilot_events SET document=json_set(document,'$.details.error','different refusal')
+                      WHERE run_id=? AND event='leaf_failed'""", (rid,))
+    assert observer_input.read_incident_projection(state, rid)["completeness"] == "incomplete"
+
+
+@requires_landlock
+def test_acceptance_command_alone_detects_non_convergence(writer_workflow, monkeypatch, capsys):
+    state, adoption, config = writer_workflow
+    use_host_acceptance_abi(monkeypatch)
+    ids = []
+    for code in (1, 0):
+        command = {"argv": [sys.executable, "-c", f"raise SystemExit({code})"]}
+        run = engine.start_run(state, raw_config={**config, "acceptance_command": command})
+        assert run["status"] == "awaiting_acceptance", run["stop_reason"]
+        check = run["node_states"]["root/second"]["workspace_receipt"]["acceptance_check"]
+        assert check["exit_code"] == code and check["passed"] is (code == 0)
+        ids.append(run["run_id"])
+    diff = _exp(state, capsys, "diff", *ids)
+    failed, passed = diff["a"], diff["b"]
+    assert all(side["all_reviews_approved"] and side["verdicts"] == {_LEAF: "approve"} for side in (failed, passed))
+    assert failed["acceptance_command_passed"] is False and passed["acceptance_command_passed"] is True
+    incident, = failed["failures"]
+    assert incident["taxonomy"] == "quality_non_convergence" and not passed["failures"]
+    assert incident["signature"] == "non_convergence:review:acceptance_failed:acceptance_command"
+    metrics = _exp(state, capsys, "assess", "--id", adoption)
+    assert metrics["eligible_exposures"] == metrics["pending_exposures"] == 1
+    assert metrics["verified_completions"] == 0 and metrics["new_failure_classes"] == ["quality_non_convergence"]
