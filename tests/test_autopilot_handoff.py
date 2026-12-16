@@ -676,10 +676,10 @@ def test_export_rejects_ineligible_statuses_and_forged_acceptance_provenance(
         ),
         # bool-as-int in decision_history round, run round, or schema_version rejected
         (
-            "lacks verified final acceptance",
+            "Invalid final approval round",
             lambda d: d["decision_history"][-1].update(round=True),
         ),
-        ("invalid round", lambda d: (d.update(round=True), d["acceptance_report"].update(round=True))),
+        ("Invalid autopilot run round", lambda d: (d.update(round=True), d["acceptance_report"].update(round=True))),
         ("invalid acceptance_report", lambda d: d["acceptance_report"].update(schema_version=True)),
     ]
     for expected_err, mutator in mutations:
@@ -3315,16 +3315,21 @@ def test_engineering_review_ledger_rejects_first_round_prior_adjudications(revie
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
-def test_engineering_review_ledger_rejects_swapped_review_finding_ids(review_ledger_candidates, capsys):
+@pytest.mark.parametrize("change", ["swap", True, 1.0])
+def test_engineering_review_ledger_rejects_changed_findings(review_ledger_candidates, capsys, change):
     state, _, _, start = review_ledger_candidates
     run = start(1, None, "open", dispute=True)
 
-    def swap(doc):
+    def change_finding(doc):
         reviews = doc["acceptance_report"]["review_ledger"]["rounds"][0]["reviews"]
         left, right = [row for review in reviews for row in review["findings"]]
-        left["finding_id"], right["finding_id"] = right["finding_id"], left["finding_id"]
+        if change == "swap":
+            left["finding_id"], right["finding_id"] = right["finding_id"], left["finding_id"]
+        else:
+            assert type(left["line"]) is int and left["line"] == 1
+            left["line"] = change
 
-    mutate_run(state, run["run_id"], swap)
+    mutate_run(state, run["run_id"], change_finding)
     capsys.readouterr()
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--format", "human"]) == 0
     summary = capsys.readouterr().out
@@ -3491,3 +3496,6 @@ def test_decision_replay_preserves_review_journal_after_interruption(review_ledg
     assert rounds == replayed["acceptance_report"]["review_ledger"]["rounds"] and not carried
     snapshot = replayed["admission"]["coverage"]["root_digest"]
     assert observer_input.read(reopened, replayed["project"], run_id, snapshot)["run"] == run_id
+    changed = mutate_run(reopened, run_id, lambda doc: doc["decision_history"][0].update(planned_events=[None]))
+    with pytest.raises(ValueError, match="Invalid decision planned_events"):
+        engine.verified_review_history(reopened, changed)

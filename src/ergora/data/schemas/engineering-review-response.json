@@ -28,7 +28,7 @@
       "then": {"required": ["trigger"]}
     }},
     "evidence": {"type": "array", "maxItems": 512, "items": {"type": "string"}},
-    "dispositions": {"type": "array", "maxItems": 256, "items": {
+    "dispositions": {"type": "array", "maxItems": 2048, "items": {
       "type": "object", "additionalProperties": false, "required": ["finding_id", "state", "evidence_refs"],
       "properties": {
         "finding_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

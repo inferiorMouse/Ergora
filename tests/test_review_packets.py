@@ -1681,6 +1681,71 @@ def _brief_context(rounds, adjudications=()):
                              "packet_sha256": "packet", "requirements_sha256": "requirements", "head_changes": {}}}
 
 
+def test_cumulative_blockers_can_all_be_verified_on_the_third_candidate():
+    rounds = []
+    row = {"file": "lib.py", "axis": "correctness", "severity": "P1", "summary": "Division by zero",
+           "trigger": "Empty batch", "fix": "Check size"}
+    proof = {"basis": "regression", "justification": "New caller", "evidence_refs": ["lib.py"],
+             "contract_violation": "Must handle empty input", "material_consequence": "Crash"}
+    for index, count in enumerate((128, 129, 0), 1):
+        ctx = _brief_context(rounds)
+        ctx["review_packet"].update(packet_sha256=str(index) * 64)
+        ctx["review_packet"]["repository"]["head"] = str(index) * 40
+        prior = ledger.assigned(rounds, _OWNER) if rounds else None
+        required = ledger.brief(ctx, _OWNER)["required_dispositions"] if rounds else []
+        assert len(required) == (0, 128, 257)[index - 1]
+        rows = [{**row, "line": len(required) + n + 1, **(proof if prior else {})} for n in range(count)]
+        resolutions = [{"finding_id": key, "state": "open" if count else "verified", "evidence_refs": ["lib.py"]}
+                       for key in required]
+        response = json.dumps({"findings": rows, "dispositions": resolutions, "evidence": [], "limitations": []})
+        verdict = "request-changes" if count else "approve"
+        assert findings.interpret(response, axis="correctness", verdict=verdict, prior=prior) == (rows, False)
+        identity = {"reviewer_instance": _OWNER, "run_id": str(index), "source_digest": str(index) * 64,
+                    "manifest_digest": "a" * 64, "result_sha256": hashlib.sha256(response.encode()).hexdigest(),
+                    "provenance": {"effective_backend": "stub", "effective_model": "test", "rotation_achieved": False}}
+        review = ledger.observation(response, identity, verdict)
+        history = ledger.append(rounds, ledger.candidate(ctx), [review])
+        assert ledger.settled(ctx, {"review_ledger": history}) is (index == 3)
+        rounds = history["rounds"]
+    assert len(history["states"]) == 257 and set(history["states"].values()) == {"verified"}
+
+
+def test_cumulative_disposition_limit_applies_per_reviewer_before_dispatch():
+    rounds = []
+    for index in range(16):
+        record = _observed_round(f"{index:x}")
+        review = record["reviews"][0]
+        row, = review["findings"]
+        review["findings"] = [{**row, "finding_id": f"{n:064x}"} for n in range(index * 128, (index + 1) * 128)]
+        rounds.append(record)
+    peer = "root/architecture"
+    extra = _observed_round("a")["reviews"][0]
+    extra["reviewer_instance"] = extra["findings"][0]["reviewer_instance"] = peer
+    rounds[-1]["reviews"].append(extra)
+    assert ledger.blocker_owners(rounds) == {_OWNER, peer}
+    assert len(ledger.brief(_brief_context(rounds), _OWNER)["required_dispositions"]) == 2048
+    rounds[-1]["reviews"][0]["findings"].append({**row, "finding_id": "b" * 64})
+    with pytest.raises(ValueError, match="root/correctness.*2049.*2048"):
+        ledger.blocker_owners(rounds)
+    with pytest.raises(ValueError, match="root/correctness.*2049.*2048"):
+        ledger.brief(_brief_context(rounds), _OWNER)
+
+
+@pytest.mark.parametrize("replacement", [True, 1.0])
+def test_settlement_preserves_json_types_in_carried_history(replacement):
+    first = _observed_round("a", "P2")
+    first["reviews"][0]["findings"][0]["line"] = 1
+    ctx = _brief_context([first])
+    history = {"rounds": [json.loads(json.dumps(first)), _observed_round("b", "P2")]}
+    report = {"review_ledger": history}
+    assert ledger.settled(ctx, report)
+    history["rounds"][0]["reviews"][0]["findings"][0]["line"] = replacement
+    assert not ledger.settled(ctx, report)
+    history["rounds"][0] = first
+    history["adjudications"] = {}
+    assert not ledger.settled(ctx, report)
+
+
 def _unresolved(key, origin):
     followup = _observed_round(key, dispositions=[{"finding_id": origin * 64, "state": "open", "evidence_refs": ["lib.py:5"]}])
     followup["reviews"][0]["findings"][0].update(basis="unresolved", origin_id=origin * 64)

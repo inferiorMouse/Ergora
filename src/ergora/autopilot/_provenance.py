@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -181,6 +182,43 @@ def decision_events(entry: dict[str, Any]) -> list[tuple[str, int, str, dict[str
             details = plan_details
         expected.append((decision_id, slot, name, details))
     return expected
+
+
+def _check_decision_names(entry: dict, names: list[str]) -> None:
+    if names.count("decision_recorded") != 1:
+        raise ValueError("Committed decision planned_events requires exactly one decision_recorded")
+    if entry.get("action") == "retry":
+        required = FALLBACK_APPROVED_EVENT if entry.get("effective_binding") is not None else QUOTA_RETRY_EVENT
+        if required not in names:
+            raise ValueError(f"Retry decision planned_events lacks {required}")
+
+
+def verify_decision_history(run: dict, events: Iterable[dict]) -> None:
+    """Match every committed plan to the ordered journal, including non-final checkpoints."""
+    history = run.get("decision_history")
+    if not isinstance(history, list):
+        raise ValueError("Missing or invalid committed decision history")
+    expected = []
+    seen = set()
+    for entry in history:
+        if not isinstance(entry, dict) or not (key := _optional_str(entry.get("decision_id"))) or key in seen:
+            raise ValueError("Invalid committed decision")
+        seen.add(key)
+        plan = decision_events(entry)
+        _check_decision_names(entry, [name for _, _, name, _ in plan])
+        expected.extend(plan)
+    observed = []
+    for event in events:
+        if "decision_id" not in event and "event_slot" not in event and event.get("event") != "decision_recorded":
+            continue
+        if event.get("run_id") != run["run_id"]:
+            raise ValueError("Foreign checkpoint event in the event log")
+        slot = event.get("event_slot")
+        if type(slot) is not int:
+            raise ValueError("Raw checkpoint event has invalid non-integer event_slot")
+        observed.append((event.get("decision_id"), slot, event.get("event"), event.get("details")))
+    if canonical_json_bytes(observed) != canonical_json_bytes(expected):
+        raise ValueError("Committed decision history contradicts the event log")
 
 
 def _resolve_effective_round(run: dict[str, Any], target_round: object) -> int | None:

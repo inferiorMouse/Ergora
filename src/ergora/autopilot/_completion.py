@@ -271,15 +271,7 @@ def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = Fal
 
 
 def _verify_recorded_decisions(directory: Path, prior: dict) -> None:
-    """Compare both streams, including records whose entire decision was removed."""
-    history = prior.get("decision_history")
-    if not isinstance(history, list) or any(not isinstance(item, dict) or not item.get("decision_id") for item in history):
-        raise ValueError("Missing or invalid committed decision history")
-    expected = [(entry["decision_id"], _provenance.decision_record_details(entry)) for entry in history]
-    recorded = [(event.get("decision_id"), event.get("details")) for event in _events._iter_events(directory)
-                if event.get("event") == "decision_recorded" and event.get("run_id") == prior["run_id"]]
-    if canonical_json_bytes(recorded) != canonical_json_bytes(expected):
-        raise ValueError("Committed decision history contradicts the event log")
+    _provenance.verify_decision_history(prior, _events._iter_events(directory))
 
 
 def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> list[dict]:
@@ -292,7 +284,7 @@ def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> l
         if prior["status"] != "completed" or not entry.get("decision_id") or not entry.get("recorded_at"):
             raise ValueError("Missing completed approval for finding adjudications")
         approval_for_run(prior, directory.name)
-        names = _provenance.verify_decision_events(directory, prior, entry)
+        names = [plan["event"] for plan in entry["planned_events"]]
         if names != ["run_completed", "decision_recorded"]:
             raise ValueError("Missing final approval audit events")
         if not (items := entry.get("finding_adjudications")):

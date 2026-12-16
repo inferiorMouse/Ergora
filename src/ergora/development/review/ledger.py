@@ -2,15 +2,17 @@
 
 import json
 import re
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation
-from ergora.identity import canonical_sha256
+from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage.assets import parse_json, read_raw
 
 RESPONSE_SCHEMA = json.loads((DATA_ROOT / "schemas/engineering-review-response.json").read_bytes())
+MAX_DISPOSITIONS: int = RESPONSE_SCHEMA["properties"]["dispositions"]["maxItems"]
 _SCHEMA = json.loads((DATA_ROOT / "schemas/review-ledger.json").read_text(encoding="utf-8"))
 
 
@@ -85,7 +87,7 @@ def _check_target(states: dict[str, dict], fid: str) -> None:
 
 
 def verify_report_ledger(report: dict, rebuilt: dict | None) -> None:
-    if report.get("review_ledger") != rebuilt:
+    if canonical_json_bytes(report.get("review_ledger")) != canonical_json_bytes(rebuilt):
         raise ValueError("Review ledger differs from verified original receipts")
 
 
@@ -202,9 +204,17 @@ def latest(rounds: list[dict], adjudications: Sequence[dict] = ()) -> dict[str, 
     return states
 
 
+def _check_capacity(path: str, count: int) -> None:
+    if count > MAX_DISPOSITIONS:
+        raise ValueError(f"Reviewer {path} requires {count} dispositions, exceeding the response limit of {MAX_DISPOSITIONS}")
+
+
 def blocker_owners(rounds: list[dict], adjudications: Sequence[dict] = ()) -> set[str]:
-    return {item["reviewer_instance"] for item in latest(rounds, adjudications).values()
-            if item["severity"] in ("P0", "P1") and item["state"] not in CLEARED_STATES}
+    prior = latest(rounds, adjudications)
+    counts = Counter(prior[key]["reviewer_instance"] for key in _required(prior))
+    for path, count in sorted(counts.items()):
+        _check_capacity(path, count)
+    return set(counts)
 
 
 def validate_carried(rounds: list[dict], adjudications: Sequence[dict]) -> None:
@@ -216,7 +226,7 @@ def validate_carried(rounds: list[dict], adjudications: Sequence[dict]) -> None:
 
 def settled(context: dict, report: dict) -> bool:
     prior = context.get("prior_review", [])
-    prior_adj = list(context.get("prior_adjudications", ()))
+    prior_adj = context.get("prior_adjudications", [])
     if prior_adj and not prior:
         return False
     if "review_ledger" not in report:
@@ -224,13 +234,14 @@ def settled(context: dict, report: dict) -> bool:
     history = report["review_ledger"]
     if not isinstance(history, dict) or not (rounds := history.get("rounds")):
         return False
-    if rounds[:-1] != prior:
+    if canonical_json_bytes(rounds[:-1]) != canonical_json_bytes(prior):
         return False
     try:
         validate_carried(prior, prior_adj)
     except ValueError:
         return False
-    return list(history.get("adjudications", ())) == prior_adj and not blocker_owners(rounds, prior_adj)
+    return (canonical_json_bytes(history.get("adjudications", [])) == canonical_json_bytes(prior_adj)
+            and not _required(latest(rounds, prior_adj)))
 
 
 def assigned(rounds: list[dict], path: str, adjudications: Sequence[dict] = ()) -> dict[str, dict]:
@@ -322,8 +333,7 @@ def display_sources(rounds: list[dict], adjudications: list[dict]) -> tuple[dict
     return reviews, decisions, states
 
 
-def _brief_findings(rounds: list[dict], path: str, adjudications: Sequence[dict]) -> tuple[list[dict], dict]:
-    prior = assigned(rounds, path, adjudications=adjudications)
+def _brief_findings(rounds: list[dict], path: str, prior: dict) -> tuple[list[dict], dict]:
     recent = {row["finding_id"] for review in rounds[-1]["reviews"] for row in review["findings"]}
     full = {key for key, item in prior.items() if item["state"] not in CLEARED_STATES
             and (item["severity"] != "P2" or key in recent)}
@@ -346,7 +356,10 @@ def brief(ctx: dict, path: str) -> dict:
     rounds = ctx["prior_review"]
     before, after = rounds[-1], candidate(ctx)
     adjudications = ctx.get("prior_adjudications", ())
-    rows, evidence = _brief_findings(rounds, path, adjudications)
+    prior = assigned(rounds, path, adjudications)
+    required = _required(prior)
+    _check_capacity(path, len(required))
+    rows, evidence = _brief_findings(rounds, path, prior)
     # Bind all decisions even if the new graph no longer includes their original reviewer.
     history = {"rounds": rounds, "adjudications": adjudications} if adjudications else rounds
     changed = sorted(key for key in before["changes"].keys() | after["changes"].keys()
@@ -354,7 +367,7 @@ def brief(ctx: dict, path: str) -> dict:
     return {"round": len(rounds) + 1, "previous_head": before["candidate_head"], "candidate_head": after["candidate_head"],
             "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": canonical_sha256(history),
             "prior_findings": rows, "original_evidence": evidence,
-            "required_dispositions": sorted(_required({row["finding_id"]: row for row in rows})),
+            "required_dispositions": sorted(required),
             "instructions": "Return dispositions for every uncleared P0/P1: {finding_id,state,evidence_refs:[citation]}. "
             "Only verified clears a blocker for reviewers. Use open, fixed (claimed only), disputed or deferred otherwise. "
             "Superseded findings are replaced by their successor finding_id; never return dispositions for them. "

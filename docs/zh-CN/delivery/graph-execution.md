@@ -6,25 +6,29 @@
 
 ## 计划 A 第四轮整改
 
-复核要求运行轮次是正整数，并与验收报告和最终批准记录一致。重放前会拒绝无效的事件计划。人类可读状态会提示问题未经核验，隐藏其标识，并保留硬链接证据。日志测试独立计算完整裁决列表的摘要，分别修改问题标识、处置结果和理由。
+### 第五轮修复与验证
 
-每份审查响应最多包含 512 条证据、256 个问题、256 条处置记录和 128 项限制。每个问题或处置记录最多引用 128 条证据。SQLite 提交前会检查压缩后的完整文档，包括所有者历史。读取和写入均限制为 64 层、100,000 个值。拒绝写入时，原有状态、写入代次和事件日志保持不变。
+每名审查者每轮最多新增 256 个问题，跨轮累计最多回复 2048 条处置记录。准入和简报生成都会按审查者统计未解决的 P0/P1。超过上限时，系统在派发前报告审查者、必答数和上限。回归测试在前两轮分别新增 128 和 129 个阻塞项，第三轮逐项核验全部 257 项，并验证单人需要 2049 条处置记录时拒绝派发。
 
-表中横线表示并行筛选时 pytest 未报告未选中数。本提交的 Linux 源码检查使用项目测试环境和文档环境的 `mkdocs`。预设和双语代码地图一致。Ruff 与扩展复杂度检查通过，Pyright 零错误、零警告。两种语言的文档均通过严格构建。测试使用本地 Git、模拟提供方和测试用沙箱策略。真实提供方、生产隔离、安装、托管 CI 和下一轮四轴复核尚未验证。
+复审与观察器逐条验证所有检查点的事件计划，按顺序比对决策标识、事件序号、名称和详情。最终批准仍须包含完成和决策记录事件。核验账本、前序轮次和继承裁决时均比较规范 JSON 字节，区分整数、浮点数和布尔值。
+
+下表记录本提交在 Linux 上的源码检查。横线表示并行筛选时 pytest 未报告未选中数。预设和双语代码地图一致。Ruff 与扩展复杂度检查通过，Pyright 零错误、零警告。两种语言的文档均通过严格构建。测试使用本地 Git、模拟提供方和测试用沙箱策略。真实提供方、生产隔离、安装、托管 CI 和下一轮四轴复核尚未验证。
 
 | 按命令顺序列出的 pytest 选集 | 通过 | 跳过 | 未选中 |
 |---|---:|---:|---:|
-| 治理、预设、材料包、指标、经验与共享用例 | 463 | 0 | 0 |
+| 治理、预设、材料包、指标、经验与共享用例 | 467 | 0 | 0 |
 | RSI 策略与记忆 | 367 | 0 | 0 |
 | Autopilot | 90 | 0 | — |
-| 交接 | 20 | 0 | 137 |
+| 交接 | 22 | 0 | 137 |
 | 存储与沙箱 | 18 | 0 | 35 |
 | 安装 FastAPI 与 MCP 的检查点回滚 | 28 | 0 | 0 |
 | 系统 Python 回滚，缺少 FastAPI（两项 HTTP 测试）和 MCP（一项交接测试） | 25 | 3 | 0 |
 | 配额与来源核验 | 60 | 0 | 0 |
 | 工作区试验、超时、产物和仓库视图 | 22 | 0 | — |
+| Autopilot 与交接全量，包含上面两组筛选用例 | 490 | 0 | 0 |
 
 ```bash
+source .venv-dev/bin/activate
 PYTHONPATH=src python3 scripts/dev/sync_presets.py --check
 python3 scripts/dev/gen_code_map.py --check
 ruff check src/ tests/
@@ -44,6 +48,9 @@ for path in paths + ["interfaces/autopilot_cli.py", "development/review/ledger.p
     assert size <= caps.get(path, 600)
     if path == "autopilot/engine.py":
         assert size == 1684
+    if path == "interfaces/autopilot_cli.py":
+        assert size == 1190
+print("docs/PLAN.md", Path("docs/PLAN.md").stat().st_size)
 assert Path("docs/PLAN.md").stat().st_size <= 16000
 PY
 PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
@@ -55,6 +62,7 @@ PYTHONPATH=src python3 -m pytest -q -n 6 tests/test_checkpoint_rollback.py
 PYTHONPATH=src /usr/bin/python3 -m pytest -q -rs -n 6 tests/test_checkpoint_rollback.py
 PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_quota_pause_and_provenance.py
 PYTHONPATH=src python3 -m pytest -q -n 4 tests/test_stage2_workspace_loop.py -k 'trial_review or invalid_trial or timeout or artifact or repo_view'
+PYTHONPATH=src python3 -m pytest -q -n 8 tests/test_autopilot.py tests/test_autopilot_handoff.py
 python3 - <<'PY'
 import subprocess
 from pathlib import Path
@@ -67,11 +75,11 @@ assert not Path(site).exists()
 PY
 ```
 
-**Sibling Sweep** 对照运行解码、派发回执、当前与归档任务快照。回执和快照比较均拒绝布尔轮次。审查历史、降级读取和基准状态查询与观察器、事件调查和交接读取一致，均禁用发布恢复。完成核验、提供方切换和重放均在读取条目前验证事件计划。观察器还会检查必需事件。当前状态与归档轮次共用文档树限制。摘要断言直接读取已提交的事件。
+**Sibling Sweep** 对照响应中的全部数组，只有处置记录需要覆盖跨轮累计的阻塞项。复审和观察器共用完整日志核验，重放与提供方切换逐项核验决策。对照账本和来源记录时，在 `settled` 中找到两处同类比较，已一并修复前序轮次与继承裁决的比较。 基线 `da01a423` 的交接测试仍匹配旧报错。逐项对照阶段、决策轮次、运行轮次和报告版本后，只更新两条布尔轮次断言，分别匹配最终批准核验和运行解码的拒绝原因。
 
 ```bash
-git grep -nE 'without_publication_recovery\(|verified_review_history\(|def inspect_run\(|check_document_tree\(|MAX_RUN_STATE_BYTES' -- src/ergora
-git grep -nE 'planned_events|type\(.*round.*\) is (not )?int|run_round\(|_final_approvals\(|finding_adjudications_sha256' -- src/ergora/autopilot tests/test_autopilot_handoff.py
+git grep -nE 'maxItems|_required\(|required_dispositions|blocker_owners\(' -- src/ergora/data/schemas/engineering-review-response.json src/ergora/development/review/ledger.py src/ergora/autopilot
+git grep -nE 'decision_events\(|verify_decision_history|_verify_recorded_decisions|review_ledger.*!=|rounds\[:-1\]|prior_adj\)|canonical_json_bytes\(recorded\)' -- src/ergora/autopilot src/ergora/development/review/ledger.py
 ```
 
 以下章节仅记录此前各自版本的结果。第三轮对应 `02f0163d`。第二轮前加固记录对应 `3f8be17f`。

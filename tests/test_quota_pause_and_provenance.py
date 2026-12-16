@@ -1709,7 +1709,7 @@ class TestAdversarialReviewRegressions:
         _, tampered = _store.load_run_state(state, completed["run_id"])
         with pytest.raises(ValueError, match="lacks a matching committed operator fallback decision"):
             _provenance.verified_leaf_fallback_decision(tampered, "root/review", target_round=1)
-        with pytest.raises(ValueError, match="missing required planned_events"):
+        with pytest.raises(ValueError, match="Invalid decision planned_events"):
             observer_input.read(state, "p1-forged-plan", completed["run_id"], digest)
         with pytest.raises(ValueError, match="lacks a matching committed operator fallback decision"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
@@ -2758,7 +2758,7 @@ class TestEventLogAuthorityAndAuthSuppression:
         persistence.replace_events(run_dir, modified)
         with pytest.raises(ValueError, match="contradicts the event log"):
             _provenance.verified_leaf_fallback_decision(done, "root/review", target_round=1, run_dir=run_dir)
-        with pytest.raises(ValueError, match="Raw checkpoint events differ"):
+        with pytest.raises(ValueError, match="contradicts the event log"):
             observer_input.read(state, "canon-check", done["run_id"], digest)
         with pytest.raises(ValueError, match="contradicts the event log"):
             handoff.export_execution_handoff(state, done["run_id"], kind="development-work")
@@ -2775,7 +2775,7 @@ class TestEventLogAuthorityAndAuthSuppression:
             _provenance.verified_leaf_fallback_decision(
                 missing_details_run, "root/review", target_round=1, run_dir=run_dir,
             )
-        with pytest.raises(ValueError, match="missing required planned_events"):
+        with pytest.raises(ValueError, match="malformed planned_events details"):
             observer_input.read(state, "canon-check", done["run_id"], digest)
         persistence.replace_document(run_dir, orig_state)
 
