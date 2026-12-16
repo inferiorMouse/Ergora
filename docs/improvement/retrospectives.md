@@ -6,9 +6,22 @@ English · [简体中文](../zh-CN/improvement/retrospectives.md) · [Documentat
 
 At start, Autopilot queries local active lesson revisions for the selected project, commit and applicable workflow. It freezes up to three matching handles and the bundle digest alongside the rendered `historical-advisory` text. The 4,096-byte limit measures only that UTF-8 text. Each leaf receives workflow-wide cards and cards matching its admitted backend. Optional advice can be omitted to fit the compiled prompt. Empty recall adds no prompt text. Retrieval performs no remote sync. Reopening the run uses the frozen selection.
 
-Set `distill_lessons: true` in the profile to inspect a committed completion or failure after the run lock is released. To request inspection for an existing run, use `ergora workflow autopilot distill RUN_ID`. Verified contradictions, strict incumbent improvements and failures matched to original attempts can produce one local card. Ineligible or duplicate evidence returns `no-new-lesson` without a model call or a new card. Both the automatic hook and the explicit CLI command abstain on ambiguous process exits. An SDK caller can request synthesis by supplying a metered callback and the owner’s remaining observer allowance. Sharing a card remains a separate publication decision.
+Set `distill_lessons: true` in the profile to inspect a committed completion or failure after the run lock is released. To request inspection for an existing run, use `ergora workflow autopilot distill RUN_ID`. Verified contradictions, strict incumbent improvements and failures matched to original attempts can produce one local card. Ineligible or duplicate evidence returns `no-new-lesson` without a model call or a new card. For ambiguous process exits, synthesis requires explicit opt-in with CLI `--backend` or the SDK. An SDK caller can request synthesis by supplying a metered callback and the owner’s remaining observer allowance. Sharing a card remains a separate publication decision.
 
-A completed `troubleshoot-loop` or `dev-loop` can yield a `verified_resolution` card without a benchmark win or a falsified constraint. The observer checks a single writer’s clean commit against the admitted baseline and requires approval from an independent downstream reviewer. The card pairs the upstream diagnosis (or writer summary) with the review summary and cites the original review result. Recall uses the original run’s repository scope.
+A workflow can finish without an `acceptance_command`. To earn a `verified_resolution`, a single writer must produce a clean committed change with complete evidence. The host must execute the admitted command in the sandbox and pass it on that same commit without changing the workspace. All required reviews must approve, including an independent downstream review. Human approval and writer logs cannot replace either check. A passing command needs no extra writer log. The claim covers only what that command tested.
+
+The observer considers benchmark results and workspace contradictions first. A repair card pairs the upstream diagnosis or writer summary with the review summary. It records both full Git IDs, keeps the baseline in `repo_scope.commit` and cites the original reviewer result and digest. Its `resolution_proof` binds `head_commit`, `workspace_artifact_uri`, `workspace_artifact_sha256`, `acceptance_command_sha256` and `review_attempt`. Corrections preserve these bindings. Local and shared recall exclude cards missing the proof. Workspace contradictions retain their own `review_sha256`. Existing frozen prompts stay unchanged.
+
+Every `no-new-lesson` response includes a bounded `reason`. For example, an authenticated run without host acceptance returns `{"status":"no-new-lesson","reason":"host-acceptance-not-configured"}`.
+
+| What to check | Possible reasons |
+|---|---|
+| Run state, original receipts and cost | `unsettled`, `snapshot-drift`, `insufficient-evidence`, `missing-metering` |
+| Committed change and approvals | `no-change`, `review-not-approved`, `host-acceptance-not-configured`, `host-acceptance-failed` |
+| Selection and storage | `no-eligible-signal`, `duplicate`, `expired` |
+| Optional metered synthesis | `synthesis-required`, `synthesis-unconfirmed` |
+
+The observer reports incomplete capture as `incomplete-evidence`. Distillation groups it under `insufficient-evidence`.
 
 ## Observe a completed run and verify a proposed workflow
 

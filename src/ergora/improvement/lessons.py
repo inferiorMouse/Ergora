@@ -21,12 +21,17 @@ from ergora.storage.assets import (
 from ergora.storage.state import State
 
 HEADER = "historical-advisory — Prior observations. Verify against this run's source and receipts before acting."
-_NO_LESSON = {"status": "no-new-lesson"}
-_DIGEST = re.compile(r"[0-9a-f]{64}")
+_REASONS = frozenset({
+    "unsettled", "snapshot-drift", "insufficient-evidence", "missing-metering", "no-change", "review-not-approved",
+    "host-acceptance-not-configured", "host-acceptance-failed", "no-eligible-signal", "duplicate", "expired",
+    "synthesis-required", "synthesis-unconfirmed",
+})
 
 
-def _digest(value) -> bool:
-    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
+def _abstain(reason: object) -> dict:
+    if not isinstance(reason, str) or reason not in _REASONS:
+        reason = "insufficient-evidence"
+    return {"status": "no-new-lesson", "reason": reason}
 
 
 def _finite(value) -> bool:
@@ -63,38 +68,35 @@ def allows_zero_token_failure(terminal_status: object, signals: object) -> bool:
     return True
 
 
-def _allows_zero_tokens(evidence: dict) -> bool:
-    if not isinstance(evidence, dict):
-        return False
-    return allows_zero_token_failure(evidence.get("terminal_status"), evidence.get("signals"))
+def has_usable_metering(status: object, signals: object, tokens: object) -> bool:
+    if allows_zero_token_failure(status, signals):
+        return tokens is None or (type(tokens) is int and tokens >= 0)
+    return type(tokens) is int and tokens > 0
 
 
-def _eligible(evidence: dict) -> bool:
-    if not isinstance(evidence, dict):
-        return False
-    allow_unmetered = _allows_zero_tokens(evidence)
-    raw_tokens = evidence.get("metered_tokens")
-    tokens_ok = (
-        (raw_tokens is None or (type(raw_tokens) is int and raw_tokens >= 0))
-        if allow_unmetered
-        else (type(raw_tokens) is int and raw_tokens >= 1)
-    )
-    return (evidence.get("verified") is True and not evidence.get("already_distilled")
-            and evidence.get("terminal_status") in ("completed", "failed")
-            and _digest(evidence.get("snapshot")) and type(evidence.get("fencing_epoch")) is int and evidence["fencing_epoch"] > 0
-            and _text(evidence.get("run_id"), 128) and memory.valid_lesson_scope(evidence.get("repo_scope"))
-            and evidence["repo_scope"]["project"] == evidence.get("project")
-            and tokens_ok
-            and _finite(evidence.get("wall_seconds")) and evidence["wall_seconds"] > 0
-            and evidence.get("projection_sha256") == canonical_sha256({k: v for k, v in evidence.items() if k != "projection_sha256"})
-            and _expiry(evidence) > datetime.now(UTC))
+def _rejection(evidence: dict) -> str | None:
+    if evidence.get("verified") is not True:
+        return evidence.get("reason") or "insufficient-evidence"
+    if evidence.get("terminal_status") not in ("completed", "failed"):
+        return "unsettled"
+    if evidence.get("already_distilled"):
+        return "duplicate"
+    if not has_usable_metering(evidence["terminal_status"], evidence.get("signals"), evidence.get("metered_tokens")):
+        return "missing-metering"
+    if (not memory.valid_digest(evidence.get("snapshot")) or type(evidence.get("fencing_epoch")) is not int or evidence["fencing_epoch"] <= 0
+            or not _text(evidence.get("run_id"), 128) or not memory.valid_lesson_scope(evidence.get("repo_scope"))
+            or evidence["repo_scope"]["project"] != evidence.get("project")
+            or not _finite(evidence.get("wall_seconds")) or evidence["wall_seconds"] <= 0
+            or evidence.get("projection_sha256") != canonical_sha256({k: v for k, v in evidence.items() if k != "projection_sha256"})):
+        return "insufficient-evidence"
+    return "expired" if _expiry(evidence) <= datetime.now(UTC) else None
 
 
 def _win(signal: dict) -> str | None:
     low, high = signal["ci"]
     effect, threshold = signal["effect"], signal["threshold"]
     if (not all(_finite(x) for x in (low, high, effect, threshold)) or not 0 <= threshold < low <= high
-            or effect <= 0 or not all(_digest(signal[k]) for k in ("candidate", "comparator"))
+            or effect <= 0 or not all(memory.valid_digest(signal[k]) for k in ("candidate", "comparator"))
             or signal["candidate"] == signal["comparator"] or signal["parity"] not in ("verified", "not requested")):
         return None
     return (f"Candidate {signal['candidate']} improved on incumbent {signal['comparator']} by {effect:.3%} "
@@ -129,10 +131,13 @@ def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settle
     receipt, artifact = node["workspace_receipt"], node["workspace_artifact"]
     uri, digest = artifact["uri"], artifact["sha256"]
     commit = receipt.get("round_end_head")
-    if (not _digest(review_sha256) or not _digest(digest) or not _text(uri, 2048)
+    if (not memory.valid_digest(review_sha256) or not memory.valid_workspace_artifact(uri, digest)
             or receipt.get("artifact_uri") != uri or receipt.get("artifact_sha256") != digest
-            or not memory.valid_commit(commit)
-            or receipt.get("truncated_evidence_files") or receipt.get("diff_truncated")):
+            or not memory.valid_commit(commit) or receipt.get("git_observations_ok") is not True
+            or receipt.get("native_interruption") or any(receipt.get(key) for key in (
+                "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached",
+                "evidence_omitted_files", "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
+            ))):
         return []
     if settlement and (settlement["artifact_sha256"] != digest or settlement["review_sha256"] != review_sha256
                        or settlement["measured_candidate"] != commit or settlement.get("evidence_incomplete")):
@@ -153,22 +158,24 @@ def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settle
     return []
 
 
-def _resolution(signal: dict) -> str | None:
+def _resolution(signal: dict, scope: dict) -> str | None:
     base, head = signal["base_commit"], signal["head_commit"]
-    if (not memory.valid_commit(base) or not memory.valid_commit(head) or base == head
-            or not _text(signal["review_attempt"], 64)
+    proof = signal.get("resolution_proof", {})
+    if (base != scope["commit"] or not memory.valid_resolution_proof(proof, scope, signal["source"])
+            or head != proof["head_commit"] or signal["review_attempt"] != proof["review_attempt"]
             or not _text(signal["diagnosis"]) or not _text(signal["resolution"])):
         return None
-    return (f"Verified resolution {head[:12]} (base {base[:12]}, review {signal['review_attempt']}): "
+    return (f"Verified resolution {head} (base {base}, review {signal['review_attempt']}): "
             f"{signal['diagnosis']} -> {signal['resolution']}")
 
 
-def _claim(signal: dict, status: str) -> str | None:
-    if (signal["category"] == "failure_signature" and status == "failed" and _digest(signal["error_sha256"])
+def _claim(signal: dict, evidence: dict) -> str | None:
+    status = evidence["terminal_status"]
+    if (signal["category"] == "failure_signature" and status == "failed" and memory.valid_digest(signal["error_sha256"])
             and _text(signal["attempt"], 64) and _text(signal["signature"]) and _text(signal["conditions"])):
         return f"{signal['signature']} occurred under {signal['conditions']}."
     if status == "completed" and signal["category"] == "verified_resolution":
-        return _resolution(signal)
+        return _resolution(signal, evidence["repo_scope"])
     if status == "completed" and signal["category"] == "verified_win":
         return _win(signal)
     if status == "completed" and signal["category"] == "falsified_constraints" and _contradiction(signal):
@@ -178,7 +185,7 @@ def _claim(signal: dict, status: str) -> str | None:
 
 def _constraint_claim(signal: dict) -> str | None:
     if signal["source"]["uri"].startswith("workspace/"):
-        if (not _digest(signal.get("review_sha256")) or signal.get("applicability_class") != "revision_bound"
+        if (not memory.valid_digest(signal.get("review_sha256")) or signal.get("applicability_class") != "revision_bound"
                 or not memory.valid_commit(signal.get("commit"))):
             return None
         return f"The probe contradicted the hypothesis “{signal['assumption']}”. Observed {signal['observation']}."
@@ -187,30 +194,38 @@ def _constraint_claim(signal: dict) -> str | None:
 
 def select_lesson_signal(evidence: dict) -> dict:
     """Explicit inspection uses the same receipt, novelty, expiry and cost gates."""
+    if not isinstance(evidence, dict):
+        return _abstain("insufficient-evidence")
     try:
-        if _eligible(evidence):
-            for signal in evidence["signals"]:
-                source = signal["source"]
-                memory.validate_source(source)
-                if (_digest(source["revision"]) and source["revision"] == evidence["evidence_sha256"]
-                        and _text(source["uri"], 2048) and (statement := _claim(signal, evidence["terminal_status"]))):
-                    return {"status": "eligible", "signal": signal, "statement": statement}
+        if reason := _rejection(evidence):
+            return _abstain(reason)
+        if not evidence["signals"]:
+            return _abstain(evidence.get("reason", "no-eligible-signal"))
+        for signal in evidence["signals"]:
+            source = signal["source"]
+            memory.validate_source(source)
+            if (memory.valid_digest(source["revision"]) and source["revision"] == evidence["evidence_sha256"]
+                    and _text(source["uri"], 2048) and (statement := _claim(signal, evidence))):
+                return {"status": "eligible", "signal": signal, "statement": statement}
     except (KeyError, ValueError, TypeError, OverflowError):
-        return dict(_NO_LESSON)
-    return dict(_NO_LESSON)
+        return _abstain("insufficient-evidence")
+    return _abstain("no-eligible-signal")
 
 
 def _save(state, evidence, selected):
     signal = selected["signal"]
     card = {**{k: evidence[k] for k in ("run_id", "repo_scope", "evidence_sha256", "terminal_at")},
             "category": signal["category"], "statement": selected["statement"]}
-    if "review_sha256" in signal:
+    if card["category"] == "verified_resolution":
+        card["resolution_proof"] = signal["resolution_proof"]
+    if card["category"] == "falsified_constraints" and signal["source"]["uri"].startswith("workspace/"):
+        card["review_sha256"] = signal["review_sha256"]
         card["repo_scope"] = {**card["repo_scope"], "commit": signal["commit"], "applicability_class": "revision_bound"}
     if card["category"] == "failure_signature":
         card["error_signature"] = signal["signature"]
-    doc = memory.record_lesson_card(state, evidence["project"], card, signal["source"],
-                                    expires_at=_expiry(evidence).isoformat(), fencing_epoch=evidence["fencing_epoch"])
-    return {"status": "recorded", "card": doc} if doc else dict(_NO_LESSON)
+    outcome = memory.record_lesson_card(state, evidence["project"], card, signal["source"],
+                                        expires_at=_expiry(evidence).isoformat(), fencing_epoch=evidence["fencing_epoch"])
+    return outcome if outcome["status"] == "recorded" else _abstain(outcome["status"])
 
 
 def _request(evidence, selected):
@@ -270,7 +285,7 @@ class _Synthesis:
     def run(self, state, evidence, selected):
         category = selected["signal"]["category"]
         if memory.lesson_recorded(state, evidence["project"], {**evidence, "category": category}):
-            return None
+            return "duplicate"
         original = {k: evidence[k] for k in ("snapshot", "fencing_epoch", "evidence_sha256", "projection_sha256")}
         path = _synthesis_marker(state, evidence, category)
         try:
@@ -278,24 +293,26 @@ class _Synthesis:
         except FileNotFoundError:
             with state.connect() as db:
                 if not memory.lesson_run_current(db, evidence["project"], evidence["run_id"], evidence["fencing_epoch"]):
-                    return None
+                    return "snapshot-drift"
             reservation = _reserve_synthesis(path, original, self.budget)
             if reservation is None:
-                return None
+                return "synthesis-unconfirmed"
             fsync_directory(path.parent.parent)
             fsync_directory(state.root)
             row = self._reply(path, original, reservation, _request(evidence, selected))
-        if row and row.get("status") == "confirmed" and row.get("selected_fact") == category and original.items() <= row.items():
+        if row and not original.items() <= row.items():
+            return "snapshot-drift"
+        if row and row.get("status") == "confirmed" and row.get("selected_fact") == category:
             return row, path
-        return None
+        return "synthesis-unconfirmed"
 
 
 def _current(evidence, recheck, expected):
     try:
-        if recheck is None or not _eligible(evidence) or evidence["projection_sha256"] != expected:
+        if recheck is None or _rejection(evidence) or evidence["projection_sha256"] != expected:
             return False
         current = recheck()
-        return _eligible(current) and current["projection_sha256"] == expected
+        return isinstance(current, dict) and _rejection(current) is None and current["projection_sha256"] == expected
     except (OSError, KeyError, ValueError, TypeError, OverflowError):
         return False
 
@@ -304,20 +321,22 @@ def distill_lessons(state: State, evidence: dict, *, send: Callable[[dict], dict
                     budget: rsi_policy.ObserverBudget | None = None, recheck: Callable[[], dict] | None = None) -> dict:
     """Reopen the observation outside the owner's short reservation and insert guard."""
     selected = select_lesson_signal(evidence)
-    if selected["status"] != "eligible" or not _current(evidence, recheck, evidence["projection_sha256"]):
-        return dict(_NO_LESSON)
+    if selected["status"] != "eligible":
+        return selected
+    if not _current(evidence, recheck, evidence["projection_sha256"]):
+        return _abstain("snapshot-drift")
     if not selected["signal"].get("ambiguous"):
         return _save(state, evidence, selected)
     if send is None or budget is None:
-        return dict(_NO_LESSON)
+        return _abstain("synthesis-required")
     try:
         pending = _Synthesis(budget, send).run(state, evidence, selected)
     except ValueError:
-        return dict(_NO_LESSON)
-    if pending is None:
-        return dict(_NO_LESSON)
+        pending = "synthesis-unconfirmed"
+    if isinstance(pending, str):
+        return _abstain(pending)
     row, path = pending
-    saved = _save(state, evidence, selected) if _current(evidence, recheck, row["projection_sha256"]) else dict(_NO_LESSON)
+    saved = _save(state, evidence, selected) if _current(evidence, recheck, row["projection_sha256"]) else _abstain("snapshot-drift")
     # Keep only the metering/identity marker once SQLite owns the claim, including after a concurrent retry.
     write_atomic_bytes(path, canonical_json_bytes({**row, "selected_fact": None, "status": "settled"}))
     return saved

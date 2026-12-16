@@ -4,6 +4,31 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Plan A pre-R2 hardening
+
+A repair card requires a passing host command on the candidate and an independent required approval. Workflow completion still permits omission of the command. [Lesson qualification and reason codes](../improvement/retrospectives.md#local-lessons-at-run-boundaries) cover the original proof, correction and recall rules. The observer distinguishes missing metering from incomplete evidence. SQLite decides insertion, duplication, expiry and fencing under the same transaction.
+
+A repeated unresolved finding supersedes its origin. The brief retains the successor ID and only includes evidence for findings shown in full. Reviewers and operators act on the latest blocker. Same-line findings share a single line heading. [Follow-up procedure](../review/invoke-and-aggregate.md#recheck-earlier-objections)
+
+**Sibling Sweep** compared failure signatures, measured wins, repair cards and both sources of falsified constraints. Both workspace paths now check capture completeness and full responses. Workspace contradictions retain the reviewer digest. Local and shared recall reject missing proofs and corrections preserve the original binding. Failure and benchmark rules are unchanged. Ledger replay, assignments, briefs, admission, approval, settlement and status use the same finding history. An unresolved successor cannot demote a blocker to P2.
+
+Local Linux source checks passed 937 cases across the five selections below (462, 364, 87, 6 and 18). Preset synchronization and both code maps matched. Ruff passed, Pyright reported zero errors and warnings, and both locales built in strict mode.
+
+```bash
+PYTHONPATH=src python3 -m pytest -q tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
+PYTHONPATH=src python3 -m pytest -q tests/test_rsi_policy.py tests/test_memory.py
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot.py -k 'adjudicat or review or distill or automatic_swap or compaction_advisory'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_handoff.py -k 'engineering_review_ledger or adjudicat or rotat or swap'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_storage_reliability.py -k 'acceptance or sandbox or landlock'
+```
+
+The first rejection fixture triggered an unintended second writer round. Limiting it to one round isolates the human decision. A parallel timeout test observed a cleanup failure. The serial storage selection passed with the same deadline and assertions. This Linux host reported Landlock ABI 1. Production admission refused it. Positive pipeline tests used the public probe and policy hooks. Production ABI 4 or later, external providers, installation and hosted CI remain unqualified.
+
+```bash
+git grep -nE 'failure_signature|verified_resolution|verified_win|falsified_constraints|lesson_from_markdown|capture_complete\(|response_eligible\(' -- src/ergora/improvement/{lessons,memory,shared_cases}.py src/ergora/autopilot/{_incident_projection,_resolution_signals,observer_input}.py
+git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assigned|blocker_owners|brief|display_sources|settled|validate_[a-z_]+)\(' -- src/ergora/development/review src/ergora/autopilot src/ergora/interfaces
+```
+
 ## Audited finding decisions and large reviews
 
 Plan A slice A2A lets an operator dismiss a P0/P1 or accept its risk at final approval. The decision journal binds the canonical list by digest. Follow-up admission verifies the original receipts and journal, then checks reviewer ownership for the remaining blockers. The source report retains the original verdicts. [Operator procedure](../review/invoke-and-aggregate.md#recheck-earlier-objections)

@@ -287,7 +287,7 @@ def test_lesson_publication_requires_review_and_recall_matches_both_scopes(libra
     source = {"uri": "runs/failure/stage-timing.json", "revision": "e" * 64}
     card = {"category": "failure_signature", "error_signature": "schema-mismatch", "terminal_at": datetime.now(UTC).isoformat(),
             "evidence_sha256": source["revision"], "repo_scope": scope, "run_id": "original", "statement": "Schema mismatch at exit."}
-    row = memory.record_lesson_card(state, "demo", card, source)
+    row = memory.record_lesson_card(state, "demo", card, source)["card"]
     assert row is not None
     draft = tmp_path / "lesson.md"
     draft.write_text(shared_cases.lesson_draft(row), encoding="utf-8")
@@ -308,7 +308,7 @@ def test_lesson_publication_requires_review_and_recall_matches_both_scopes(libra
 
     broad = {**card, "run_id": "second", "repo_scope": {**scope, "verified_across_commits": True,
                                                         "applicability": {"workflow": "plan@1"}}}
-    other = memory.record_lesson_card(state, "demo", broad, source)
+    other = memory.record_lesson_card(state, "demo", broad, source)["card"]
     assert other is not None
     draft.write_text(shared_cases.lesson_draft(other), encoding="utf-8")
     _publish(library, draft, 0)

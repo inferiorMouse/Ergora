@@ -1,6 +1,7 @@
 """Derive a repair lesson from the completed observer's authenticated attempts."""
 
 import json
+import re
 
 from ergora.autopilot import _agent_receipts, _rounds, _settlement
 from ergora.autopilot.workspace import identity
@@ -9,7 +10,7 @@ from ergora.improvement import memory
 from ergora.storage.assets import parse_json
 
 
-def _eligible(attempt: dict) -> bool:
+def response_eligible(attempt: dict) -> bool:
     text = _agent_receipts.response_text(attempt["result"])
     if not text or not text.lstrip().startswith(("{", "[")):
         return True
@@ -17,9 +18,10 @@ def _eligible(attempt: dict) -> bool:
         if len(text.encode()) > _agent_receipts.MAX_RESULT_BYTES:
             return False
         payload = parse_json(text, "Resolution evidence", bounded=True, finite=True)
+        json.dumps(payload, ensure_ascii=False).encode()  # Reject escaped lone surrogates before trial projection.
     except json.JSONDecodeError:
         # Bracketed log prefixes such as "[OK] fixed" are plain text.
-        return text.lstrip().startswith("[") and not text.lstrip()[1:].lstrip().startswith("{")
+        return re.match(r"\s*\[[A-Za-z][\w.-]*\](?:\s|$)", text) is not None
     except (ValueError, RecursionError):
         return False
     return isinstance(payload, dict) and not _agent_receipts.evidence_exclusion(payload)
@@ -34,20 +36,39 @@ def _summary(attempt: dict) -> str:
     return cleaned if len(raw) <= 400 else raw[:397].decode(errors="ignore").rstrip() + "..."
 
 
-def _committed(receipt: dict, base: str) -> bool:
+def _change_rejection(receipt: dict, base: str) -> str | None:
     head = receipt.get("round_end_head")
+    if (receipt.get("git_observations_ok") is not True or not identity.verified_clean(receipt)
+            or receipt.get("native_interruption") or not _rounds.capture_complete(receipt)
+            or receipt.get("baseline_head") != base or not memory.valid_commit(head)
+            or not memory.valid_workspace_artifact(receipt.get("artifact_uri"), receipt.get("artifact_sha256"))):
+        return "incomplete-evidence"
+    if head == base or not (receipt.get("commits_since_baseline") or receipt.get("diff_paths")):
+        return "no-change"
+    return None
+
+
+def _host_rejection(run: dict, receipt: dict) -> str | None:
+    admission = run["admission"]
     check = receipt.get("acceptance_check")
-    return (receipt.get("git_observations_ok") is True and identity.verified_clean(receipt)
-            and not receipt.get("native_interruption")
-            and _rounds.capture_complete(receipt)
-            and (check is None or check.get("passed") is True)
-            and receipt.get("baseline_head") == base and memory.valid_commit(head) and head != base
-            and bool(receipt.get("commits_since_baseline") or receipt.get("diff_paths")))
+    command = run["acceptance_report"].get("acceptance_command")
+    if (admission.get("acceptance_command") is None or not admission.get("acceptance_command_sha256")
+            or check is None or command is None):
+        return "host-acceptance-not-configured"
+    head = receipt["round_end_head"]
+    spec = admission["acceptance_command"]
+    if (not isinstance(spec, dict) or not memory.valid_digest(admission["acceptance_command_sha256"])
+            or not isinstance(command, dict) or command.get("passed") is not True or command.get("integrity_errors")
+            or not isinstance(check, dict) or check.get("passed") is not True or check.get("executed") is not True
+            or check.get("sandboxed") is not True or check.get("exit_code") != 0 or check.get("timed_out") is not False
+            or check.get("mutated_workspace") is not False or check.get("needs_reconciliation")
+            or check.get("head") != head or check.get("post_head") != head
+            or any(command.get(k) != spec.get(k) or check.get(k) != spec.get(k) for k in ("argv", "isolation", "timeout_seconds"))):
+        return "host-acceptance-failed"
+    return None
 
 
 def _approved(writer: dict, review: dict) -> bool:
-    if not _eligible(writer) or not _eligible(review):
-        return False
     receipt = review["receipt"]
     start, end = writer.get("round"), review.get("round")
     return (type(start) is int and type(end) is int and 1 <= start <= end
@@ -59,9 +80,6 @@ def _approved(writer: dict, review: dict) -> bool:
 
 def _accepted_change(run: dict, writer: str, review: dict) -> bool:
     report = run["acceptance_report"]
-    command = report.get("acceptance_command")
-    if report.get("all_reviews_approved") is not True or (command is not None and command.get("passed") is not True):
-        return False
     settlement = run.get("settlement")
     trial = review["receipt"].get("trial")
     slots = _rounds.trial_slots(run)
@@ -72,40 +90,58 @@ def _accepted_change(run: dict, writer: str, review: dict) -> bool:
     # Incident projection already matched the settlement to the sealed capture and original trial.
     _settlement.verify_settled_incumbent(run, report)
     return (settlement["candidate_disposition"] == trial["candidate_disposition"] == "advance_incumbent"
-            and not trial.get("evidence_incomplete") and not settlement.get("evidence_incomplete")
             and not settlement.get("abandoned_ref") and not settlement.get("downgrade_reason"))
 
 
-def extract(run: dict, completed: dict, scope: dict) -> list[dict]:
-    """Use only the final accepted workspace change, never a benchmark seed or a discarded trial."""
-    if "benchmark" in run["config"].get("loop", {}):
-        return []
-    leaves, nodes = run["leaves"], run["node_states"]
-    writers = [leaf for leaf in leaves if identity.workspace_authorized(run["config"], leaf)
-               or nodes[leaf["path"]].get("workspace_receipt") is not None]
-    if len(writers) != 1 or writers[0]["role"] == "reviewer":
-        return []
-    writer, = writers
-    path = writer["path"]
-    receipt = nodes[path]["workspace_receipt"]
-    if not _committed(receipt, scope["commit"]):
-        return []
+def _reviewed_signal(run: dict, completed: dict, writer: dict, receipt: dict) -> tuple[list[dict], str | None]:
+    leaves, nodes, path = run["leaves"], run["node_states"], writer["path"]
     attempts = {leaf["path"]: completed["attempts"][nodes[leaf["path"]]["last_run_id"]] for leaf in leaves}
     ancestors = graph_contracts.ancestors_map(leaves)
     reviewers = [leaf["path"] for leaf in leaves if graph_contracts.is_required_reviewer(leaf)
                  and graph_contracts.is_independent_reviewer(writer, leaf) and path in ancestors[leaf["path"]]]
     upstream = sorted(leaf["path"] for leaf in leaves if leaf["path"] in ancestors[path]
                       and leaf["role"] != "reviewer" and "capability" not in leaf)
-    diagnosis = next((text for name in upstream if _eligible(attempts[name]) and (text := _summary(attempts[name]))),
+    diagnosis = next((text for name in upstream if response_eligible(attempts[name]) and (text := _summary(attempts[name]))),
                      _summary(attempts[path]))
+    if (not response_eligible(attempts[path]) or (run.get("settlement") or {}).get("evidence_incomplete")
+            or any(not response_eligible(attempts[name]) or (attempts[name]["receipt"].get("trial") or {}).get("evidence_incomplete")
+                   for name in reviewers)):
+        return [], "incomplete-evidence"
+    if run["acceptance_report"].get("all_reviews_approved") is not True:
+        return [], "review-not-approved"
+    reason = "review-not-approved"
     for name in sorted(reviewers):
         review = attempts[name]
-        if not _approved(attempts[path], review) or not _accepted_change(run, path, review):
+        if not _approved(attempts[path], review):
             continue
-        if diagnosis and (resolution := _summary(review)):
-            source = review["receipt"]
-            return [{"category": "verified_resolution", "base_commit": scope["commit"],
-                     "head_commit": receipt["round_end_head"], "review_attempt": source["agent_run_id"],
-                     "diagnosis": diagnosis, "resolution": resolution,
-                     "source": {"uri": source["result_relpath"], "revision": source["result_sha256"]}}]
-    return []
+        reason = "no-eligible-signal"
+        if not _accepted_change(run, path, review) or not diagnosis or not (resolution := _summary(review)):
+            continue
+        source = review["receipt"]
+        proof = {"head_commit": receipt["round_end_head"], "workspace_artifact_uri": receipt["artifact_uri"],
+                 "workspace_artifact_sha256": receipt["artifact_sha256"],
+                 "acceptance_command_sha256": run["admission"]["acceptance_command_sha256"],
+                 "review_attempt": source["agent_run_id"]}
+        return [{"category": "verified_resolution", "base_commit": receipt["baseline_head"],
+                 "head_commit": proof["head_commit"], "review_attempt": proof["review_attempt"],
+                 "resolution_proof": proof, "diagnosis": diagnosis, "resolution": resolution,
+                 "source": {"uri": source["result_relpath"], "revision": source["result_sha256"]}}], None
+    return [], reason
+
+
+def extract_with_reason(run: dict, completed: dict, scope: dict) -> tuple[list[dict], str | None]:
+    """Promote only a host-verified final change with independent approval."""
+    if "benchmark" in run["config"].get("loop", {}):
+        return [], "no-eligible-signal"
+    nodes = run["node_states"]
+    writers = [leaf for leaf in run["leaves"] if identity.workspace_authorized(run["config"], leaf)
+               or nodes[leaf["path"]].get("workspace_receipt") is not None]
+    if len(writers) != 1 or writers[0]["role"] == "reviewer":
+        return [], "no-eligible-signal"
+    writer, = writers
+    receipt = nodes[writer["path"]].get("workspace_receipt")
+    if not isinstance(receipt, dict):
+        return [], "incomplete-evidence"
+    if reason := _change_rejection(receipt, scope["commit"]) or _host_rejection(run, receipt):
+        return [], reason
+    return _reviewed_signal(run, completed, writer, receipt)

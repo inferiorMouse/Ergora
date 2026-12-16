@@ -212,7 +212,7 @@ def test_environment_requires_independent_witness():
 
 def _workspace():
     artifact = {"uri": "workspace/probe.md", "sha256": canonical_sha256("probe")}
-    capture = {"artifact_uri": artifact["uri"], "artifact_sha256": artifact["sha256"],
+    capture = {"git_observations_ok": True, "artifact_uri": artifact["uri"], "artifact_sha256": artifact["sha256"],
                "round_end_head": "b"*40, "round_start_head": "a"*40, "git_status_ok": True, "git_status_short": []}
     claim = {"hypothesis": "Reads fail before opening the file", "observed_contradiction": "The trace records a successful open",
              "evidence_sha256": artifact["sha256"]}
@@ -249,6 +249,8 @@ def test_distill_only_verified_diagnostic_and_keep_blind_isolation(lake):
     doc = lessons.distill_lessons(lake, evidence, recheck=lambda: evidence)["card"]
     card = memory.lesson_from_markdown(doc["text"], doc["source"])
     assert card and card["category"] == "falsified_constraints" and card["repo_scope"]["commit"] == "b"*40
+    assert card["review_sha256"] == verified["attempts"]["r"]["output_sha256"]
+    assert memory.lesson_from_markdown(doc["text"].replace(card["review_sha256"], "bad"), doc["source"]) is None
     assert datetime.fromisoformat(doc["expires_at"]) <= datetime.now(UTC) + timedelta(days=30)
     recalled = lessons.recall_lessons(lake, _PROJECT, repo_scope=card["repo_scope"])
     assert recalled["handles"] and "successful open" in recalled["text"]
@@ -262,7 +264,11 @@ def test_distill_only_verified_diagnostic_and_keep_blind_isolation(lake):
     assert "successful open" not in "\n".join(_task_context._context_lines(run, _NODE))
 
 
-@pytest.mark.parametrize("defect", ["approval", "digest", "author", "reviewer", "optional", "same-agent"])
+@pytest.mark.parametrize("defect", [
+    "approval", "digest", "author", "reviewer", "optional", "same-agent", "git_observations_ok", "native_interruption",
+    "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
+    "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
+])
 def test_unverified_diagnostic_produces_no_lesson(tmp_path, defect):
     run, verified = _workspace()
     if defect == "digest":
@@ -273,15 +279,21 @@ def test_unverified_diagnostic_produces_no_lesson(tmp_path, defect):
         run["leaves"][1]["review_requirement"] = "advisory"
     elif defect == "same-agent":
         run["leaves"][1]["ref"] = run["leaves"][0]["ref"]
-    else:
+    elif defect in {"author", "reviewer"}:
         aid = "w" if defect == "author" else "r"
         verified["attempts"][aid]["result"] = {"summary": "Everything passed"}
+    else:
+        node = run["node_states"][_NODE]
+        node["workspace_receipt"][defect] = defect != "git_observations_ok"
+        verified["attempts"]["w"]["ws_receipt_sha"] = canonical_sha256(node["workspace_receipt"])
+        payload = json.loads(verified["attempts"]["w"]["result"]["artifacts"]["response"])
+        assert not lessons.workspace_diagnostic_signals(node, payload, payload, verified["attempts"]["r"]["output_sha256"], None)
     signals = _incident_projection.extract_workspace_diagnostic_signals(tmp_path / _HOST, run, verified)
     assert not signals
-    assert lessons.select_lesson_signal(_evidence(signals)) == {"status": "no-new-lesson"}
+    assert lessons.select_lesson_signal(_evidence(signals)) == {"status": "no-new-lesson", "reason": "no-eligible-signal"}
 
 
-def test_archived_trial_requires_original_independent_review(tmp_path):
+def _trial():
     run, completed = _workspace()
     run["leaves"].append({"path": "plan", "role": "planner", "readonly_safe": True,
                           "permissions": {"read": ["workspace"]}})
@@ -293,6 +305,25 @@ def test_archived_trial_requires_original_independent_review(tmp_path):
     review["receipt"]["trial"] = trial
     record = {**trial, "round": 1, "review_sha256": review["output_sha256"], "verdict": "approve",
               "artifact_sha256": canonical_sha256("probe")}
+    return run, completed, record
+
+
+@pytest.mark.parametrize("role", ["w", "r"])
+@pytest.mark.parametrize("response", [
+    '{"evidence_incomplete":true,"pad":"' + "x"*33000 + '"}', "{broken", "[broken", r'{"bad":"\ud800"}',
+], ids=["large", "malformed", "array", "surrogate"])
+def test_trial_diagnostic_rejects_excluded_results_before_compact_parsing(tmp_path, role, response):
+    run, completed, record = _trial()
+    review = completed["attempts"]["r"]
+    completed["attempts"][role]["result"] = {"artifacts": {"response": response}}
+    review["output_sha256"] = review["receipt"]["result_sha256"] = canonical_sha256(review["result"])
+    run["settlement"] = {**record, "review_sha256": review["output_sha256"]}
+    assert not _incident_projection.extract_workspace_diagnostic_signals(tmp_path / _HOST, run, completed)
+
+
+def test_archived_trial_requires_original_independent_review(tmp_path):
+    run, completed, record = _trial()
+    review = completed["attempts"]["r"]
     run["round_history"] = [{"round": 1, "settlement": record, "node_states": run["node_states"]}]
     run["round"] = 2
     completed["attempts"]["w"]["result"] = {"summary": "Collected experiment data"}
@@ -446,7 +477,7 @@ def _lesson(lake, scope):
     source = {"uri": "runs/probe", "revision": canonical_sha256("probe")}
     card = {"category": "failure_signature", "run_id": _HOST, "repo_scope": scope, "statement": "Probe failed",
             "terminal_at": now(), "evidence_sha256": source["revision"]}
-    doc = memory.record_lesson_card(lake, _PROJECT, card, source)
+    doc = memory.record_lesson_card(lake, _PROJECT, card, source)["card"]
     assert doc
     return card, doc
 

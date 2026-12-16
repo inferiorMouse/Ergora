@@ -278,25 +278,6 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
 init_app = partial(init_git_repo, files={"app.py": "VALUE = 1\n"}, message="initial", branch="main")
 
 
-def _allow_local_landlock_abi1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On Linux kernels with Landlock ABI 1..3, run the real production launcher at host ABI for pipeline tests.
-
-    On Linux ABI >= 4 (e.g. Hosted Linux CI), leaves production Landlock ABI floor completely unpatched.
-    """
-    probe = landlock.probe_landlock()
-    if sys.platform != "linux" or not probe.supported or (probe.abi_version or 0) >= ws_sandbox._ACCEPTANCE_MIN_LANDLOCK_ABI:
-        return
-    abi = int(probe.abi_version or 1)
-    orig_build = landlock.build_acceptance_policy
-
-    def _abi_build(*args: Any, **kwargs: Any):
-        return orig_build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
-
-    landlock._probe_acceptance_child.cache_clear()
-    monkeypatch.setattr(ws_sandbox, "_ACCEPTANCE_MIN_LANDLOCK_ABI", abi)
-    monkeypatch.setattr(landlock, "build_acceptance_policy", _abi_build)
-
-
 @dataclass
 class _Development:
     state: State
@@ -335,7 +316,7 @@ def development(tmp_path: Path) -> _Development:
 
 @pytest.fixture
 def sandboxed(development: _Development, monkeypatch: pytest.MonkeyPatch) -> _Development:
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     return development
 
 
@@ -376,7 +357,7 @@ class TestAcceptanceCommand:
                 options=engine.StartOptions(auto_advance=False),
             )
 
-    @pytest.mark.parametrize("abi", [None, 3], ids=["unsupported", "below-minimum"])
+    @pytest.mark.parametrize("abi", [None, 1, 3], ids=["unsupported", "abi-1", "below-minimum"])
     def test_unavailable_sandbox_blocks_launch(self, development, monkeypatch, abi):
         probe = replace(landlock.probe_landlock(), supported=abi is not None, abi_version=abi)
         monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
@@ -936,7 +917,7 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     import time
 
 
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     repo = tmp_path / "repo"
     head = init_app(repo)
     (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
@@ -1338,7 +1319,7 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
     if sys.platform != "linux":
         return
 
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     init_app(repo)
@@ -1398,19 +1379,10 @@ def test_acceptance_admission_binding_size_cap_and_missing_record(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock, /proc marker scan, and POSIX permissions")
-def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
+def test_acceptance_rejects_hidden_changes_reaps_descendants_and_seals_after_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Assume-unchanged caught, setsid child killed via /proc, STOP reconciles, and post-deadline seals cleanly."""
-    import json
-    import subprocess
-    import time
-
-    from ergora.autopilot import engine
-    from ergora.configuration import projects
-    from ergora.storage.state import State
-
-    _allow_local_landlock_abi1(monkeypatch)
+    persistence.use_host_acceptance_abi(monkeypatch)
     repo = tmp_path / "repo"
     head = init_app(repo)
     run_dir = tmp_path / "run-direct"
@@ -1480,55 +1452,7 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
     with pytest.raises(ProcessLookupError):
         os.kill(sid_pid, 0)
 
-    # 3. Malformed leader record fails closed; STOP reconciles lingering materialization record without in_flight.
-    state = State(tmp_path / "home")
-    projects.create(state, "rec-proj", repo)
-    paused = engine.start_run(
-        state,
-        raw_config={"project": "rec-proj", "workflow": "dev-loop", "workspace_dir": str(repo), "goal": "Reconcile"},
-        options=engine.StartOptions(auto_advance=False),
-    )
-    pdir = state.root / "autopilot" / "runs" / paused["run_id"]
-    acc_dir = pdir / "artifacts" / "workspace"
-    acc_dir.mkdir(parents=True, exist_ok=True)
-    # 3a. Malformed leader JSON fails closed.
-    bad_leader = acc_dir / f"accept-{'3' * 32}.leader.json"
-    bad_leader.write_text("{corrupt", encoding="utf-8")
-    assert ws_recovery.has_pending_acceptance_artifacts(pdir) is True
-    rec_ok, rec_err = ws_recovery.reconcile_run_acceptance_artifacts(pdir)
-    assert rec_ok is False and rec_err is not None
-    bad_leader.unlink()
-
-    # 3b. Tampered external materialization path MUST be refused (not deleted!); run-owned path is cleaned on stop_run!
-    external_root = tmp_path / "ergora-accept-mat-evil-external"
-    external_root.mkdir()
-    (external_root / "keep.txt").write_text("do-not-delete", encoding="utf-8")
-    tampered_aid = "4" * 32
-    mat_rec = acc_dir / f"accept-{tampered_aid}.materialization.json"
-    mat_rec.write_text(json.dumps({"path": str(external_root)}), encoding="utf-8")
-    assert ws_recovery.has_pending_acceptance_artifacts(pdir) is True
-    rec_ok_ext, _ = ws_recovery.reconcile_run_acceptance_artifacts(pdir)
-    assert rec_ok_ext is False
-    assert (external_root / "keep.txt").exists()
-
-    scratch_parent = ws_supervision._acceptance_scratch_root(pdir)
-    stale_suffix = "deadbeef1234"
-    lingering_mat = scratch_parent / f"mat-{tampered_aid}-{stale_suffix}"
-    lingering_scratch = scratch_parent / f"scratch-{tampered_aid}-{stale_suffix}"
-    lingering_mat.mkdir(mode=0o700)
-    lingering_scratch.mkdir(mode=0o700)
-    (lingering_mat / "ro.txt").write_text("stale", encoding="utf-8")
-    (lingering_mat / "ro.txt").chmod(0o444)
-    ws_supervision._record_acceptance_materialization(
-        pdir, tampered_aid, stale_suffix, (lingering_mat, lingering_scratch, None),
-    )
-    stopped = engine.stop_run(state, paused["run_id"], reason="cleanup test")
-    assert stopped["status"] == "stopped"
-    assert not lingering_mat.exists()
-    assert not lingering_scratch.exists()
-    assert not mat_rec.exists()
-
-    # 4. Post-acceptance wall-deadline expiry skips optional repo_view cleanly; unverified post-status rendered.
+    # 3. Post-acceptance wall-deadline expiry skips optional repo_view cleanly; unverified post-status rendered.
     with monkeypatch.context() as mp:
         mp.setattr(
             ws_helper,
@@ -1577,6 +1501,58 @@ def test_assume_unchanged_setsid_marker_reconcile_and_post_deadline(
         }
     )
     assert any("(UNVERIFIED" in line for line in unverified_lines)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX permissions and Linux workspace recovery")
+def test_stop_reconciles_only_run_owned_acceptance_artifacts(tmp_path):
+    repo = tmp_path / "repo"
+    init_app(repo)
+    state = State(tmp_path / "home")
+    projects.create(state, "rec-proj", repo)
+    paused = engine.start_run(
+        state,
+        raw_config={"project": "rec-proj", "workflow": "dev-loop", "workspace_dir": str(repo), "goal": "Reconcile"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    pdir = state.root / "autopilot" / "runs" / paused["run_id"]
+    acc_dir = pdir / "artifacts" / "workspace"
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    # Malformed leader JSON fails closed.
+    bad_leader = acc_dir / f"accept-{'3' * 32}.leader.json"
+    bad_leader.write_text("{corrupt", encoding="utf-8")
+    assert ws_recovery.has_pending_acceptance_artifacts(pdir) is True
+    rec_ok, rec_err = ws_recovery.reconcile_run_acceptance_artifacts(pdir)
+    assert rec_ok is False and rec_err is not None
+    bad_leader.unlink()
+
+    # Tampered external materialization path MUST be refused (not deleted!); run-owned path is cleaned on stop_run!
+    external_root = tmp_path / "ergora-accept-mat-evil-external"
+    external_root.mkdir()
+    (external_root / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+    tampered_aid = "4" * 32
+    mat_rec = acc_dir / f"accept-{tampered_aid}.materialization.json"
+    mat_rec.write_text(json.dumps({"path": str(external_root)}), encoding="utf-8")
+    assert ws_recovery.has_pending_acceptance_artifacts(pdir) is True
+    rec_ok_ext, _ = ws_recovery.reconcile_run_acceptance_artifacts(pdir)
+    assert rec_ok_ext is False
+    assert (external_root / "keep.txt").exists()
+
+    scratch_parent = ws_supervision._acceptance_scratch_root(pdir)
+    stale_suffix = "deadbeef1234"
+    lingering_mat = scratch_parent / f"mat-{tampered_aid}-{stale_suffix}"
+    lingering_scratch = scratch_parent / f"scratch-{tampered_aid}-{stale_suffix}"
+    lingering_mat.mkdir(mode=0o700)
+    lingering_scratch.mkdir(mode=0o700)
+    (lingering_mat / "ro.txt").write_text("stale", encoding="utf-8")
+    (lingering_mat / "ro.txt").chmod(0o444)
+    ws_supervision._record_acceptance_materialization(
+        pdir, tampered_aid, stale_suffix, (lingering_mat, lingering_scratch, None),
+    )
+    stopped = engine.stop_run(state, paused["run_id"], reason="cleanup test")
+    assert stopped["status"] == "stopped"
+    assert not lingering_mat.exists()
+    assert not lingering_scratch.exists()
+    assert not mat_rec.exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock workspace producer test")

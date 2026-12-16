@@ -190,6 +190,10 @@ def _tool_bytes(state, observed, attempt):
     return {"tool_output_bytes": total, "repeated_read_bytes": repeated}
 
 
+class _MissingMetering(ValueError):
+    """An authenticated attempt lacks required provider usage."""
+
+
 def _attempt_tokens(telemetry: dict) -> int | None:
     """Only a verified normalized observation can establish a count, including zero."""
     count = telemetry.get("normalized_tokens", {}).get("normalized_total")
@@ -604,8 +608,8 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     observed = run_inspection.inspect_run(state, view["project"], attempt)
     tokens = _attempt_tokens(_require_intact_telemetry(observed, attempt))
     if receipt is not None:
-        if type(tokens) is not int or tokens < 0:
-            raise ValueError("Missing provider metering")
+        if tokens is None:
+            raise _MissingMetering("Missing provider metering")
         if _agent_receipts.effective_leaf_mode(view["config"], path, run=view) in ("task-mcp", "workspace-task-mcp"):
             _verify_restricted_mcp(state, observed, path, attempt, receipt)
         return tokens, None
@@ -614,10 +618,8 @@ def _failed_attempt(state, directory, view, leaf, node, events):
     if observed["input"]["request"]["task_sha256"] != node["last_task_sha256"] or end["error"] != node["summary"]:
         raise ValueError("Failed node differs from its original input or diagnostic")
     signal = _failed_signal(state, directory, view, leaf, observed, dispatch, end)
-    if type(tokens) is not int or tokens < 0:
-        if not lessons.allows_zero_token_failure("failed", [signal]):
-            raise ValueError("Missing provider metering")
-        return None, signal
+    if tokens is None and not lessons.allows_zero_token_failure("failed", [signal]):
+        raise _MissingMetering("Missing provider metering")
     return tokens, signal
 
 
@@ -796,7 +798,7 @@ def _failed_lesson(state, directory, run):
     signals, seen = [], {}
     retried, metered_retried, failed_attempts = _retry_costs(state, directory, run, leaves, raw)
     if not metered_retried:
-        raise ValueError("Missing provider metering for retried attempt")
+        raise _MissingMetering("Missing provider metering for retried attempt")
     for attempt in retried:
         if [name for name, _ in events.pop(attempt)] != _external_wait.expected_retried_events(failed_attempts.get(attempt)):
             raise ValueError("Duplicate or unresolved retried attempt")
@@ -829,10 +831,7 @@ def _failed_lesson(state, directory, run):
                 continue
             count, signal = _failed_attempt(state, directory, view, leaf, node, events.pop(attempt))
             seen[attempt] = identity
-            if count is None:
-                tokens = None
-            elif tokens is not None:
-                tokens += count
+            tokens = None if count is None or tokens is None else tokens + count
             if signal and view["round"] == run["round"]:
                 signals.append(signal)
     if events or not signals or _raw_events(directory, run) != raw:
@@ -863,8 +862,11 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         if run["status"] == "completed":
             completed = _completed(local, directory, run, project, snapshot, verified_excerpts=True)
             tokens = completed.get("agent_tokens", completed["tokens"])
-            signals = (_benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
-                       or _resolution_signals.extract(run, completed, scope))
+            signals = _benchmark_signals(directory, run) + _incident_projection.extract_workspace_diagnostic_signals(directory, run, completed)
+            if not signals:
+                signals, detail = _resolution_signals.extract_with_reason(run, completed, scope)
+                if not signals:
+                    result["reason"] = detail or "no-eligible-signal"
         else:
             tokens, signals = _failed_lesson(local, directory, run)
             backend, facts = signals[0]["backend"], scope["applicability"]
@@ -874,14 +876,13 @@ def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> d
         seconds = _seconds(run["execution_elapsed_seconds"])
         if _store.load_run_state(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
             return {**result, "reason": "snapshot-drift"}
-        zero_token_failure = lessons.allows_zero_token_failure(run["status"], signals)
-        valid_tokens = ((tokens is None or (type(tokens) is int and tokens >= 0)) if zero_token_failure
-                        else (type(tokens) is int and tokens > 0))
-        if not valid_tokens or seconds <= 0:
-            return {**result, "reason": "insufficient-evidence"}
+        if not lessons.has_usable_metering(run["status"], signals, tokens) or seconds <= 0:
+            return {**result, "reason": "missing-metering"}
         result.update(verified=True, repo_scope=scope, metered_tokens=tokens, wall_seconds=seconds, signals=signals,
                       fencing_epoch=run["fencing_epoch"], terminal_at=run["finished_at"],
                       evidence_sha256=signals[0]["source"]["revision"] if signals else run["manifest_digest"])
         return {**result, "projection_sha256": canonical_sha256(result)}
+    except _MissingMetering:
+        return {**result, "reason": "missing-metering"}
     except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
         return {**result, "reason": "insufficient-evidence"}

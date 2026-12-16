@@ -144,14 +144,25 @@ class _Revision(NamedTuple):
     expected_revision: int = 0
 
 
+def validate_workspace_correction(original: dict | None, corrected: dict | None, source: dict, replacement: dict) -> None:
+    """Keep the original candidate, evidence and scope across revisions of a workspace lesson."""
+    bindings = {"resolution_proof", "review_sha256"}
+    if not (bindings.intersection(original or {}) or bindings.intersection(corrected or {})):
+        return
+    if (not original or not corrected or source != replacement or corrected["repo_scope"] != original["repo_scope"]
+            or any(corrected.get(k) != original.get(k) for k in bindings)):
+        raise ValueError("Lesson correction cannot replace original workspace evidence")
+
+
 def _correction_expiry(db, document, expires_at):
     project, key = document["project"], document["id"]
     original, = db.execute("SELECT document FROM memories WHERE project=? AND id=? AND revision=1", (project, key)).fetchone()
     first = json.loads(original)
     card = lesson_from_markdown(first["text"], first["source"])
+    corrected = lesson_from_markdown(document["text"], document["source"])
+    validate_workspace_correction(card, corrected, first["source"], document["source"])
     if not card or lesson_id(project, card) != key:
         return expires_at
-    corrected = lesson_from_markdown(document["text"], document["source"])
     if corrected and lesson_id(project, corrected) != key:
         raise ValueError("Lesson correction cannot change original identity or terminal time")
     bound = lesson_deadline(card)
@@ -275,18 +286,50 @@ def lesson_recorded(state: State, project: str, card: dict) -> bool:
     return row is not None
 
 
+def valid_digest(value) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def valid_workspace_artifact(uri, digest) -> bool:
+    return _line(uri, 2048) and uri.startswith("workspace/") and valid_digest(digest)
+
+
+def valid_resolution_proof(proof, scope: dict, source: dict) -> bool:
+    if not isinstance(proof, dict) or proof.keys() != {
+        "head_commit", "workspace_artifact_uri", "workspace_artifact_sha256", "acceptance_command_sha256", "review_attempt",
+    }:
+        return False
+    attempt = proof["review_attempt"]
+    return (scope.get("applicability_class", "revision_bound") == "revision_bound"
+            and valid_commit(proof["head_commit"]) and proof["head_commit"] != scope["commit"]
+            and valid_workspace_artifact(proof["workspace_artifact_uri"], proof["workspace_artifact_sha256"])
+            and valid_digest(proof["acceptance_command_sha256"])
+            and _line(attempt, 64) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", attempt) is not None
+            and source["uri"] == f"runs/{attempt}/result.json")
+
+
 def _validate_card(card: dict, source: dict) -> None:
     validate_source(source)
     if (not {"category", "run_id", "repo_scope", "evidence_sha256", "statement", "terminal_at"} <= card.keys()
-            <= {"category", "run_id", "repo_scope", "evidence_sha256", "statement", "terminal_at", "error_signature"}
+            <= {"category", "run_id", "repo_scope", "evidence_sha256", "statement", "terminal_at", "error_signature", "resolution_proof", "review_sha256"}
             or card["category"] not in LESSON_CATEGORIES or not _line(card["statement"], 4096)
             or not _line(card["run_id"], 128) or not valid_lesson_scope(card["repo_scope"])
             or card["repo_scope"].keys() - {"project", "repo_identity", "commit", "applicability", "verified_across_commits",
                                           "applicability_class", "applicability_witness", "workflow_family", "causal_dimensions"}
-            or not _line(source["uri"], 2048) or not re.fullmatch("[0-9a-f]{64}", source["revision"])
+            or not _line(source["uri"], 2048) or not valid_digest(source["revision"])
             or source["revision"] != card["evidence_sha256"] or parse_expiry(card["terminal_at"]) is None
             or ("error_signature" in card and not _line(card["error_signature"], 512))):
         raise ValueError("Invalid atomic lesson or original evidence reference")
+    if card["category"] == "verified_resolution":
+        if not valid_resolution_proof(card.get("resolution_proof"), card["repo_scope"], source):
+            raise ValueError("Invalid resolution proof")
+    elif "resolution_proof" in card:
+        raise ValueError("Unexpected resolution proof")
+    if card["category"] == "falsified_constraints" and source["uri"].startswith("workspace/"):
+        if not valid_digest(card.get("review_sha256")):
+            raise ValueError("Missing workspace review digest")
+    elif "review_sha256" in card:
+        raise ValueError("Unexpected workspace review digest")
 
 
 def lesson_from_markdown(text: str, source: dict) -> dict | None:
@@ -304,7 +347,7 @@ def lesson_from_markdown(text: str, source: dict) -> dict | None:
 
 
 def record_lesson_card(state: State, project: str, card: dict, source: dict, *, expires_at: str | None = None,  # noqa: PLR0913, RUF100 - public call signature
-                       fencing_epoch: int | None = None) -> dict | None:
+                       fencing_epoch: int | None = None) -> dict:
     """Insert revision one once. Corrections, expiry and tombstones survive terminal retries."""
     state.project(project)
     _validate_card(card, source)
@@ -324,13 +367,13 @@ def record_lesson_card(state: State, project: str, card: dict, source: dict, *, 
     with state.transaction() as db:
         doc["observed"] = now()
         if expiry <= datetime.fromisoformat(doc["observed"]):
-            return None
+            return {"status": "expired"}
         if fencing_epoch is not None and not lesson_run_current(db, project, card["run_id"], fencing_epoch):
-            return None
+            return {"status": "snapshot-drift"}
         row = db.execute("""INSERT INTO memories SELECT ?, ?, 1, ?
             WHERE NOT EXISTS (SELECT 1 FROM memories WHERE project=? AND id=?)""",
             (project, key, json.dumps(doc), project, key))
-        return doc if row.rowcount else None
+        return {"status": "recorded", "card": doc} if row.rowcount else {"status": "duplicate"}
 
 
 def lesson_run_current(db: sqlite3.Connection, project: str, run_id: str, epoch: int) -> bool:

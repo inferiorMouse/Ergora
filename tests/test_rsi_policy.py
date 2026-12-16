@@ -348,7 +348,7 @@ def test_case_measurement_accepts_subtick_zero_latency_and_rejects_invalid_timin
             evaluation._case_measurement(observation, case, graph, limits, latency)
 
 
-def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, excerpts=True, process_exit=False):
+def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, excerpts=True, process_exit=False, metered=True):
     import os
     import subprocess
     import sys
@@ -372,7 +372,7 @@ def _terminal_review(base, monkeypatch, *, failed, owner=False, distill=False, e
     program.write_text(
         f"#!{sys.executable}\nimport json, pathlib, sys\n"
         "task = sys.stdin.read()\n"
-        "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':300,'output_tokens':40}}))\n"
+        f"if {metered!r}: " "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':300,'output_tokens':40}}))\n"
         f"fail = {failed!r} and '(round 2/2)' in task\n"
         f"if fail and {process_exit!r}: sys.exit(2)\n"
         "result = {} if fail else {'summary':'Checked', 'decision':'approve', 'artifacts':{'response':'Evidence'}}\n"
@@ -780,7 +780,7 @@ def test_retry_committed_after_recheck_fences_lesson_writes(base, monkeypatch, b
         return {"tokens": 5, "response": {"evidence_sha256": request["evidence_sha256"], "selected_fact": "failure_signature"}}
 
     monkeypatch.setattr(observer_input, "lesson_evidence", read_then_retry)
-    assert engine.distill_terminal_lessons(state, run["run_id"], budget=budget, send=send) == {"status": "no-new-lesson"}
+    assert engine.distill_terminal_lessons(state, run["run_id"], budget=budget, send=send) == {"status": "no-new-lesson", "reason": "snapshot-drift"}
     assert not memory.list_active_local(state, "demo")
     markers = list(state.root.rglob("lesson-*.json"))
     if boundary == "synthesized-insert":
@@ -962,7 +962,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     # Auto-distillation already recorded the deterministic lesson with zero LLM calls; repeat is a no-op.
     assert engine.distill_terminal_lessons(
         state, run["run_id"], send=lambda _: pytest.fail("timeout distillation must not call LLM")
-    ) == {"status": "no-new-lesson"}
+    ) == {"status": "no-new-lesson", "reason": "duplicate"}
     active = memory.list_active_local(state, "demo")
     assert len(active) == 1
     card = memory.lesson_from_markdown(active[0]["text"], active[0]["source"])
@@ -983,7 +983,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     persistence.replace_events(directory, json.loads(raw.replace("inactivity timeout", "fabricated timeout", 1)))
     assert observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)["verified"] is False
     persistence.replace_events(directory, events)
-    assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson"}  # type: ignore[arg-type]
+    assert lessons.select_lesson_signal(None) == {"status": "no-new-lesson", "reason": "insufficient-evidence"}  # type: ignore[arg-type]
 
     # On-disk telemetry.json tamper fails closed through runs.inspect_run() -> lesson_evidence().
     attempt_id = run["node_states"]["root/review"]["last_run_id"]
@@ -1008,7 +1008,7 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     assert crash_ev["verified"] is True and crash_ev["metered_tokens"] is None, crash_ev
     assert crash_ev["signals"][0]["ambiguous"] is True
     assert crash_ev["signals"][0]["signature"].endswith("/process_exit")
-    assert engine.distill_terminal_lessons(state, crash_run["run_id"]) == {"status": "no-new-lesson"}
+    assert engine.distill_terminal_lessons(state, crash_run["run_id"]) == {"status": "no-new-lesson", "reason": "synthesis-required"}
 
 
 def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_path):
@@ -1114,7 +1114,7 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
     # Default CLI distill without --backend performs zero LLM calls on ambiguous process_exit.
     monkeypatch.setattr(invocation, "invoke", lambda *a, **kw: pytest.fail("default distill must not invoke backend"))
     assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"]]) == 0
-    assert json.loads(capsys.readouterr().out) == {"status": "no-new-lesson"}
+    assert json.loads(capsys.readouterr().out) == {"status": "no-new-lesson", "reason": "synthesis-required"}
     assert not memory.list_active_local(state, "demo")
 
     # --model without --backend fails fast.
@@ -1166,7 +1166,7 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
     monkeypatch.setattr(invocation, "invoke", lambda *a, **kw: pytest.fail("duplicate distill must not invoke backend"))
     assert engine.distill_terminal_lessons(
         state, run["run_id"], synthesis=engine.DistillSynthesisOptions(backend="codex", model="gpt-6.2-sol")
-    ) == {"status": "no-new-lesson"}
+    ) == {"status": "no-new-lesson", "reason": "duplicate"}
 
 
 def _workspace_provider(monkeypatch, respond):
@@ -1216,7 +1216,8 @@ def _workspace_provider(monkeypatch, respond):
     monkeypatch.setattr(CodexBackend, "command", command)
 
 
-def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=False, files=0, responses=None):
+def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=False, files=0, responses=None,
+                   host=True, log="ok", approve=True, change=True):
     import subprocess
 
     from fixtures.git_support import commit_files, init_git_repo
@@ -1247,18 +1248,18 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
             return {"summary": "Diagnosed collective barrier deadlock", "artifacts": {"response": replies.get("diagnose", "root cause")}}
         if "Target Leaf: root/execute" in request.prompt or "Target Leaf: root/develop" in request.prompt:
             assert request.cwd == repo
-            candidate = commit_files(repo, "Fix abort path", {"model.py": "VALUE = 2\n"})
+            candidate = commit_files(repo, "Fix abort path", {"model.py": "VALUE = 2\n"}) if change else base_head
             if files:
                 drop, = (state.root / "autopilot" / "runs").glob("*/workspace-evidence/r*-*")
                 for index in range(files):
-                    (drop / f"{index:02d}.log").write_text("ok")
+                    (drop / f"{index:02d}.log").write_text(log)
             return {"summary": "Patched epoch abort path", "artifacts": {"response": replies.get("writer", "fixed")}}
         assert "Target Leaf: root/review" in request.prompt and candidate
         response = json.dumps({"evidence_incomplete": True}) if incomplete else "ok"
         if trial:
             payload = persistence.trial_review(candidate, base_head)["artifacts"]["response"]
             response = json.dumps({**json.loads(payload), "evidence_incomplete": True})
-        return {"summary": "Verified non-collective abort on real callers", "decision": "approve",
+        return {"summary": "Verified non-collective abort on real callers", "decision": "approve" if approve else "request-changes",
                 "artifacts": {"response": replies.get("reviewer", response)}}
 
     _workspace_provider(monkeypatch, respond)
@@ -1270,6 +1271,7 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
         "workspace_dir": str(repo),
         "auto_accept": True,
         "distill_lessons": not trial,
+        "budget": {"max_rounds": 1},
         "routing": {
             "backend": "codex",
             "model": "gpt-6.2-sol",
@@ -1278,7 +1280,15 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
             "backend_reason": "Offline workspace-loop distillation fixture",
         },
     }
+    if host is not None:
+        persistence.use_host_acceptance_abi(monkeypatch)
+        script = "import model; assert model.VALUE == 2" if change else "print('unchanged')"
+        config["acceptance_command"] = {"argv": [sys.executable, "-c", script if host else "raise SystemExit(1)"]}
     run = engine.start_run(state, raw_config=config)
+    if host is False or not approve:
+        assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+        options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], note="Human override")
+        run = engine.decide_run(state, run["run_id"], "approve", options)
     assert run["status"] == "completed", run.get("stop_reason")
     return state, run, base_head, candidate
 
@@ -1320,11 +1330,18 @@ def test_distill_workspace_resolution_from_original_review(base, monkeypatch, wo
     result = state.root / uri
     card, = memory.records(state, "demo")
     assert card["source"] == {"uri": uri, "revision": hashlib.sha256(result.read_bytes()).hexdigest()}
-    assert f"Verified resolution {head[:12]} (base {baseline[:12]}, review {attempt})" in card["text"]
+    assert f"Verified resolution {head} (base {baseline}, review {attempt})" in card["text"]
+    receipt, = [node["workspace_receipt"] for node in run["node_states"].values() if node.get("workspace_receipt")]
+    assert not receipt["captured_evidence_files"] and receipt["acceptance_check"]["passed"]
+    proof = {"head_commit": head, "review_attempt": attempt, "workspace_artifact_uri": receipt["artifact_uri"],
+             "workspace_artifact_sha256": receipt["artifact_sha256"],
+             "acceptance_command_sha256": run["admission"]["acceptance_command_sha256"]}
+    decoded = memory.lesson_from_markdown(card["text"], card["source"])
+    assert decoded and decoded["resolution_proof"] == evidence["signals"][0]["resolution_proof"] == proof
     assert f"{diagnosis} -> Verified non-collective abort on real callers" in card["text"]
     recalled = lessons.recall_lessons(state, "demo", repo_scope=run["initial_context"]["repo_scope"])
     assert [h["category"] for h in recalled["handles"]] == ["verified_resolution"]
-    assert engine.distill_terminal_lessons(state, run_id) == {"status": "no-new-lesson"}
+    assert engine.distill_terminal_lessons(state, run_id) == {"status": "no-new-lesson", "reason": "duplicate"}
 
     stored["leaves"].reverse()
     persistence.replace_document(directory, stored)
@@ -1341,6 +1358,8 @@ def _resolution_evidence(state, run):
 
     evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
     assert evidence["verified"]
+    if not evidence["signals"]:
+        assert evidence["reason"] == "incomplete-evidence"
     return evidence["signals"]
 
 
@@ -1358,7 +1377,7 @@ def test_verified_resolution_linked_worktree_uses_branch_baseline(base, monkeypa
     signal, = _resolution_evidence(state, run)
     assert (signal["category"], signal["base_commit"], signal["head_commit"]) == ("verified_resolution", baseline, head)
     card, = memory.records(state, "demo")
-    assert f"Verified resolution {head[:12]} (base {baseline[:12]}" in card["text"]
+    assert f"Verified resolution {head} (base {baseline}" in card["text"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
@@ -1393,3 +1412,93 @@ def test_verified_resolution_skips_incomplete_diagnosis(base, monkeypatch):
     state, run, _, _ = _workspace_run(base, monkeypatch, "troubleshoot-loop", responses=responses)
     signal, = _resolution_evidence(state, run)
     assert signal["diagnosis"] == "Patched epoch abort path"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
+@pytest.mark.parametrize("failed", [True, False])
+def test_missing_provider_metering_has_a_specific_reason(base, monkeypatch, failed):
+    from ergora.autopilot import engine, observer_input
+
+    state, run, snapshot = _terminal_review(base, monkeypatch, failed=failed, metered=False)
+    evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    assert evidence["reason"] == "missing-metering"
+    assert engine.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": "missing-metering"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.parametrize("log", [None, "EXIT_CODE=1", "EXIT_CODE=0"])
+def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatch, capsys, log):
+    import subprocess
+
+    from ergora.autopilot import engine, observer_input
+    from ergora.improvement import memory
+    from ergora.interfaces import cli
+
+    state, run, baseline, _ = _workspace_run(base, monkeypatch, "dev-loop", files=int(log is not None), log=log, host=None)
+    run_id = run["run_id"]
+    assert run["acceptance_report"]["all_reviews_approved"] and not memory.records(state, "demo")
+    evidence = observer_input.lesson_evidence(state, "demo", run_id, run["admission"]["coverage"]["root_digest"])
+    assert evidence["verified"] and not evidence["signals"] and evidence["reason"] == "host-acceptance-not-configured"
+    expected = {"status": "no-new-lesson", "reason": "host-acceptance-not-configured"}
+    assert engine.distill_terminal_lessons(state, run_id, send=lambda _: pytest.fail("unexpected synthesis")) == expected
+    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run_id]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+    assert not list(state.root.rglob("lesson-*.json"))
+    subprocess.run(["git", "checkout", "--detach", baseline], cwd=state.project("demo")["repo"], check=True)
+    next_run = engine.start_run(state, raw_config=run["config"], options=engine.StartOptions(auto_advance=False))
+    assert next_run["initial_context"]["repo_scope"]["commit"] == baseline
+    assert not next_run["initial_context"].get("recalled_lessons", {}).get("handles")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+@pytest.mark.parametrize(("options", "reason"), [
+    ({"host": False}, "host-acceptance-failed"), ({"approve": False}, "review-not-approved"),
+    ({"change": False}, "no-change"),
+])
+def test_resolution_requires_both_approvals_and_a_committed_change(base, monkeypatch, options, reason):
+    from ergora.autopilot import engine
+    from ergora.improvement import memory
+
+    state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop", **options)
+    assert not memory.records(state, "demo")
+    assert engine.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": reason}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_resolution_requires_matching_host_acceptance(base, monkeypatch):
+    from copy import deepcopy
+
+    from ergora.autopilot import _resolution_signals, observer_input
+
+    state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop")
+    completed = observer_input.read(state, "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
+    scope = run["initial_context"]["repo_scope"]
+
+    def extract(candidate):
+        return _resolution_signals.extract_with_reason(candidate, completed, scope)
+
+    assert extract(run)[0]
+    absent, failed = "host-acceptance-not-configured", "host-acceptance-failed"
+    for section, field, value, reason in [
+        ("admission", "acceptance_command", None, absent), ("admission", "acceptance_command_sha256", None, absent),
+        ("admission", "acceptance_command_sha256", "x"*64, failed), ("report", "acceptance_command", None, absent),
+        ("receipt", "acceptance_check", None, absent), ("receipt", "acceptance_check", [], failed),
+        ("report", "acceptance_command", [], failed), ("command", "passed", False, failed),
+        ("command", "integrity_errors", ["mismatch"], failed), ("check", "executed", False, failed),
+        ("command", "argv", ["wrong"], failed), ("check", "argv", ["wrong"], failed),
+        ("check", "sandboxed", False, failed), ("check", "passed", False, failed), ("check", "exit_code", 1, failed),
+        ("check", "timed_out", True, failed), ("check", "mutated_workspace", True, failed),
+        ("check", "needs_reconciliation", True, failed), ("check", "head", "f"*40, failed),
+        ("check", "post_head", "f"*40, failed), ("receipt", "artifact_uri", "wrong", "incomplete-evidence"),
+        ("receipt", "artifact_sha256", "e"*63, "incomplete-evidence"),
+        ("writer", "workspace_receipt", None, "incomplete-evidence"),
+        ("report", "all_reviews_approved", False, "review-not-approved"),
+    ]:
+        candidate = deepcopy(run)
+        writer = candidate["node_states"]["root/develop"]
+        receipt = writer["workspace_receipt"]
+        report = candidate["acceptance_report"]
+        sections = {"writer": writer, "receipt": receipt, "command": report["acceptance_command"],
+                    "check": receipt["acceptance_check"], "report": report, "admission": candidate["admission"]}
+        sections[section][field] = value
+        assert extract(candidate) == ([], reason), (section, field)

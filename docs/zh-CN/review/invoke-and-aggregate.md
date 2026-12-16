@@ -52,11 +52,11 @@ ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
   --adjudicate '{"finding_id":"FINDING_ID","disposition":"dismissed","reason":"调用方已拒绝空输入","evidence_ref":"caller.py:12"}'
 ```
 
-把 `FINDING_ID` 换成完整小写摘要。可重复使用 `--adjudicate`，也可用 `--adjudicate-file PATH` 传入不超过 65,536 字节的 JSON 数组。每次批准最多裁决 64 个不同的 P0/P1。可选的 `actor` 默认为 `operator`。下一轮核对决策日志并保留来源运行、决策标识和时间。简报压缩已解除阻断的问题和早期 P2，保留未清项与最近一轮观察的原始证据。
+把 `FINDING_ID` 换成完整小写摘要。可重复使用 `--adjudicate`，也可用 `--adjudicate-file PATH` 传入不超过 65,536 字节的 JSON 数组。每次批准最多裁决 64 个不同的 P0/P1。可选的 `actor` 默认为 `operator`。下一轮核对决策日志并保留来源运行、决策标识和时间。简报只为仍有阻断问题或本轮未清 P2 的审查保留原始证据。
 
 上报 P0/P1 前，先根据保护条件和调用方尝试反证。每个阻断问题都需写明非空白的 `trigger`，P2 可省略。精确展示分组保留不同触发条件。响应有误时保留异议和可用条目，并阻止验收。
 
-在 `artifacts.response` 的 `dispositions` 中逐一回应分派的未解决阻断问题，每项提供 `finding_id`、`state` 和非空的 `evidence_refs`。审查者只能通过 `verified` 解除阻断。不得对已裁决的问题再次提交处置。如需升级，须提交新问题，提供 `origin_id`、`basis: new-evidence` 和范围内的决定性证据。已声称修复但未核实时用 `fixed`，其余 `open`、`disputed`、`deferred` 也保持阻断。原问题未解决用 `basis: unresolved` 并关联原问题。修复引起的回归或范围内的新决定性证据分别用 `regression` 或 `new-evidence`，并填写 `justification`、`contract_violation`、`material_consequence` 和 `evidence_refs`。关联的 P2 升级必须有新证据。审查者不执行修复命令。
+在 `artifacts.response` 的 `dispositions` 中逐一回应分派的未解决阻断问题，每项提供 `finding_id`、`state` 和非空的 `evidence_refs`。审查者只能通过 `verified` 解除阻断。不得对已裁决的问题再次提交处置。如需升级，须提交新问题，提供 `origin_id`、`basis: new-evidence` 和范围内的决定性证据。已声称修复但未核实时用 `fixed`，其余 `open`、`disputed`、`deferred` 也保持阻断。再次上报未解决的阻断问题时，用 `basis: unresolved` 和当前 `origin_id`，同一来源仅可使用一次。新问题取代原问题。核实或裁决时，沿 `superseded_by` 找到当前标识，不得对 `superseded` 问题返回处置。修复引起的回归或范围内的新决定性证据分别用 `regression` 或 `new-evidence`，并填写 `justification`、`contract_violation`、`material_consequence` 和 `evidence_refs`。关联的 P2 升级必须有新证据。审查者不执行修复命令。
 
 ## 移交至领域或专项审查叶节点
 

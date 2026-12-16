@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import TypedDict
 
-from ergora.autopilot import _admission, _agent_receipts, _receipts, _rounds, _scheduler, _store
+from ergora.autopilot import _admission, _agent_receipts, _receipts, _resolution_signals, _rounds, _scheduler, _store
 from ergora.autopilot.workspace import identity, seal
 from ergora.definitions import graph_contracts, workflows
 from ergora.improvement import lessons
@@ -186,7 +186,10 @@ def _diagnostics(entry, pair, attempts, settlements):
     path, reviewer = pair
     nodes = entry["node_states"]
     node = nodes[path]
-    if not node.get("workspace_artifact") or not identity.verified_clean(node.get("workspace_receipt") or {}):
+    receipt = node.get("workspace_receipt")
+    if (not node.get("workspace_artifact") or not isinstance(receipt, dict) or not identity.verified_clean(receipt)
+            or receipt.get("git_observations_ok") is not True or receipt.get("native_interruption")
+            or not _rounds.capture_complete(receipt)):
         return []
     writer = attempts[node["last_run_id"]]
     review = attempts[nodes[reviewer]["last_run_id"]]
@@ -200,6 +203,8 @@ def _diagnostics(entry, pair, attempts, settlements):
             or writer["ws_receipt_sha"] != assets.canonical_sha256(node["workspace_receipt"])):
         return []
     if trial and trial["review_sha256"] != review["output_sha256"]:
+        return []
+    if not _resolution_signals.response_eligible(writer) or not _resolution_signals.response_eligible(review):
         return []
     producer = _agent_receipts.trial_payload(writer["result"])
     reviewer_payload = _agent_receipts.trial_payload(review["result"])

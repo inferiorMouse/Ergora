@@ -15,7 +15,7 @@ _SCHEMA = json.loads((DATA_ROOT / "schemas/review-ledger.json").read_text(encodi
 
 
 ADJUDICATION_DISPOSITIONS = frozenset({"dismissed", "accepted-risk"})
-CLEARED_STATES = frozenset({"verified", "dismissed", "accepted-risk"})
+CLEARED_STATES = frozenset({"verified", "dismissed", "accepted-risk", "superseded"})
 _FIELDS = {"finding_id", "disposition", "reason", "evidence_ref", "actor"}
 _PROVENANCE = {"source_run_id", "decision_id", "recorded_at"}
 
@@ -72,6 +72,12 @@ def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path
 def _check_target(states: dict[str, dict], fid: str) -> None:
     if fid not in states:
         raise ValueError(f"Unknown review finding_id {fid!r}")
+    if states[fid]["state"] == "superseded":
+        successor = states[fid]["superseded_by"]
+        target = successor
+        while states[target]["state"] == "superseded":
+            target = states[target]["superseded_by"]
+        raise ValueError(f"Finding {fid} was superseded by {successor}; adjudicate {target} instead")
     if states[fid]["severity"] not in ("P0", "P1"):
         raise ValueError(f"Finding adjudication applies only to P0/P1 blockers ({fid})")
     if states[fid]["state"] in CLEARED_STATES:
@@ -154,20 +160,38 @@ def location_fingerprint(row: dict) -> str | None:
     return canonical_sha256({"path": row["file"], "axis": row["axis"], "anchor_kind": row["anchor_kind"], "anchor": anchor})
 
 
+def _can_replace(previous: dict | None, finding: dict) -> bool:
+    # An unresolved blocker must retain a blocking successor.
+    return (previous is not None and previous["state"] not in CLEARED_STATES
+            and (previous["severity"] == "P2") == (finding["severity"] == "P2"))
+
+
+def _apply_review(states: dict[str, dict], review: dict) -> None:
+    for item in review["dispositions"]:
+        key = item["finding_id"]
+        if key not in states or review["reviewer_instance"] != states[key]["reviewer_instance"]:
+            raise ValueError("Disposition does not belong to this reviewer")
+        if states[key]["state"] == "superseded":
+            raise ValueError("Cannot return a disposition for a superseded finding")
+        states[key] = {**states[key], "state": item["state"], "resolution": item}
+    for finding in review["findings"]:
+        key = finding["finding_id"]
+        if key in states:
+            raise ValueError("Repeated review observation identity")
+        if finding.get("basis") == "unresolved":
+            origin = finding.get("origin_id")
+            if (not origin or not _can_replace(states.get(origin), finding)
+                    or states[origin]["reviewer_instance"] != review["reviewer_instance"]):
+                raise ValueError("Unresolved finding requires an active origin owned by this reviewer")
+            states[origin] = {**states[origin], "state": "superseded", "superseded_by": key}
+        states[key] = {**finding, "state": "open"}
+
+
 def latest(rounds: list[dict], adjudications: Sequence[dict] = ()) -> dict[str, dict]:
     states = {}
     for record in rounds:
         for review in record["reviews"]:
-            for item in review["dispositions"]:
-                key = item["finding_id"]
-                if key not in states or review["reviewer_instance"] != states[key]["reviewer_instance"]:
-                    raise ValueError("Disposition does not belong to this reviewer")
-                states[key] = {**states[key], "state": item["state"], "resolution": item}
-            for finding in review["findings"]:
-                key = finding["finding_id"]
-                if key in states:
-                    raise ValueError("Repeated review observation identity")
-                states[key] = {**finding, "state": "open"}
+            _apply_review(states, review)
     for item in adjudications:
         adj = _adjudication(item, allow_provenance=True)
         key = adj["finding_id"]
@@ -221,24 +245,29 @@ def _valid_new_blocker(row: dict, prior: dict, dispositions: dict) -> bool:
     basis = row.get("basis")
     if previous and previous["state"] in ADJUDICATION_DISPOSITIONS and basis != "new-evidence":
         return False
+    if basis == "unresolved":
+        return _can_replace(previous, row) and dispositions.get(origin, {}).get("state") != "verified"
     if row["severity"] == "P2":
         return True
-    if basis == "unresolved":
-        return bool(previous and previous["severity"] != "P2" and previous["state"] not in CLEARED_STATES
-                    and dispositions.get(origin, {}).get("state") != "verified")
     if previous and previous["severity"] == "P2" and basis != "new-evidence":
         return False
     return bool(basis in ("regression", "new-evidence") and row.get("justification") and row.get("evidence_refs")
                 and row.get("contract_violation") and row.get("material_consequence"))
 
 
+def _required(prior: dict) -> set[str]:
+    return {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] not in CLEARED_STATES}
+
+
 def validate_followup(document: dict, prior: dict, verdict: str) -> bool:
     items = document.get("dispositions", [])
     dispositions = {item["finding_id"]: item for item in items}
-    required = {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] not in CLEARED_STATES}
+    required = _required(prior)
     if len(items) != len(dispositions) or not required <= dispositions.keys() <= prior.keys():
         return False
-    if any(prior[key]["state"] in ADJUDICATION_DISPOSITIONS for key in dispositions):
+    origins = [row.get("origin_id") for row in document["findings"] if row.get("basis") == "unresolved"]
+    if (len(set(origins)) != len(origins)
+            or any(prior[key]["state"] in ADJUDICATION_DISPOSITIONS | {"superseded"} for key in dispositions)):
         return False
     if not all(_valid_new_blocker(row, prior, dispositions) for row in document["findings"]):
         return False
@@ -288,23 +317,27 @@ def display_sources(rounds: list[dict], adjudications: list[dict]) -> tuple[dict
     """Index a verified history by attempt and preserve original locations for later dispositions."""
     reviews = {(r["reviewer_instance"], r["run_id"]): r for r in rounds[-1]["reviews"]}
     decisions = {item["finding_id"]: item["disposition"] for item in adjudications}
-    return reviews, decisions, latest(rounds[:-1])
+    states = latest(rounds)
+    decisions.update({key: f"superseded by {row['superseded_by']}" for key, row in states.items() if row["state"] == "superseded"})
+    return reviews, decisions, states
 
 
 def _brief_findings(rounds: list[dict], path: str, adjudications: Sequence[dict]) -> tuple[list[dict], dict]:
     prior = assigned(rounds, path, adjudications=adjudications)
     recent = {row["finding_id"] for review in rounds[-1]["reviews"] for row in review["findings"]}
+    full = {key for key, item in prior.items() if item["state"] not in CLEARED_STATES
+            and (item["severity"] != "P2" or key in recent)}
     fields = ("finding_id", "reviewer_instance", "axis", "severity", "state", "file", "line", "summary",
-              "location_fingerprint", "adjudication")
+              "location_fingerprint", "adjudication", "superseded_by")
     rows = [
-        item if item["state"] not in CLEARED_STATES and (item["severity"] != "P2" or key in recent)
+        item if key in full
         else {field: item[field] for field in fields if field in item}
         for key, item in prior.items()
     ]
     evidence = {
         review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
-        if review["reviewer_instance"] == path and review["evidence"] and review["findings"]
-        and (record is rounds[-1] or any(prior[row["finding_id"]]["state"] not in CLEARED_STATES for row in review["findings"]))
+        if review["reviewer_instance"] == path and review["evidence"]
+        and any(row["finding_id"] in full for row in review["findings"])
     }
     return rows, evidence
 
@@ -321,8 +354,10 @@ def brief(ctx: dict, path: str) -> dict:
     return {"round": len(rounds) + 1, "previous_head": before["candidate_head"], "candidate_head": after["candidate_head"],
             "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": canonical_sha256(history),
             "prior_findings": rows, "original_evidence": evidence,
+            "required_dispositions": sorted(_required({row["finding_id"]: row for row in rows})),
             "instructions": "Return dispositions for every uncleared P0/P1: {finding_id,state,evidence_refs:[citation]}. "
             "Only verified clears a blocker for reviewers. Use open, fixed (claimed only), disputed or deferred otherwise. "
+            "Superseded findings are replaced by their successor finding_id; never return dispositions for them. "
             "Operator decisions dismissed and accepted-risk are cleared. Never reopen them via dispositions or basis=unresolved. "
             "Escalating these or P2 requires origin_id, basis=new-evidence and decisive in-scope proof. "
             "Request changes for remaining blockers. For new P0/P1 use basis=unresolved with origin_id, or "

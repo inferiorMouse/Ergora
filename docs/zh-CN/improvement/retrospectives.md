@@ -6,9 +6,22 @@
 
 启动时，自动驾驶按所选项目、提交和适用工作流检索本地有效的经验版本。系统冻结最多三个匹配句柄、整包摘要以及带有 `historical-advisory` 标题的文本。4,096 字节上限仅计入渲染文本的 UTF-8 字节。每个叶节点接收工作流通用卡片和匹配其准入后端的卡片。编译后的提示空间不足时可省略这些建议。无匹配时不向提示添加文字。检索不进行远端同步，重新打开运行时使用冻结的选择。
 
-在配置中设置 `distill_lessons: true`，系统会在完成或失败状态提交并释放运行锁后检查证据。对已有运行，可执行 `ergora workflow autopilot distill RUN_ID` 请求检查。经验证的约束反例、严格验证的最优候选改进，以及与原始尝试匹配的失败可生成一张本地经验卡。证据不合格或重复时返回 `no-new-lesson`，不调用模型或新增卡片。对含义不明确的进程退出，自动钩子和显式命令行检查均放弃生成卡片。SDK 调用方可同时提供计量回调与所有者剩余的观察预算，请求综合判断。共享经验卡仍须单独决定是否发布。
+在配置中设置 `distill_lessons: true`，系统会在完成或失败状态提交并释放运行锁后检查证据。对已有运行，可执行 `ergora workflow autopilot distill RUN_ID` 请求检查。经验证的约束反例、严格验证的最优候选改进，以及与原始尝试匹配的失败可生成一张本地经验卡。证据不合格或重复时返回 `no-new-lesson`，不调用模型或新增卡片。对含义不明确的进程退出，须通过命令行 `--backend` 或 SDK 显式启用综合判断。SDK 调用方可同时提供计量回调与所有者剩余的观察预算，请求综合判断。共享经验卡仍须单独决定是否发布。
 
-已完成的 `troubleshoot-loop` 或 `dev-loop` 即使没有基准提升或被证伪的约束，也能生成 `verified_resolution` 经验卡。观察器对照准入基线核验唯一写入节点的提交和工作区清洁状态，并要求独立的下游审查者批准。卡片将上游诊断（缺失时用写入节点摘要）与审查摘要配对，引用原始审查结果。召回沿用原运行的仓库范围。
+工作流可以在未配置 `acceptance_command` 的情况下完成。生成 `verified_resolution` 时，唯一的写入节点必须提交实际变更，工作区保持干净，证据采集完整。主机必须在沙箱中针对该提交执行准入命令，命令须通过且未改变工作区。所有必需审查均须批准，其中至少一项来自独立的下游审查者。人工批准和写入节点的日志都不能替代这两项检查。主机验收通过后无需另交日志。验证范围仅限命令实际检查的内容。
+
+观察器优先采用基准结果和工作区反例。修复卡将上游诊断或写入节点摘要与审查摘要配对，展示完整的基线和候选提交标识，在 `repo_scope.commit` 中保留基线，并引用原始审查结果及其摘要值。`resolution_proof` 绑定 `head_commit`、`workspace_artifact_uri`、`workspace_artifact_sha256`、`acceptance_command_sha256` 和 `review_attempt`。更正卡片时保留这些绑定。本地和共享召回都排除缺少证明的卡片。工作区反例单独保留 `review_sha256`。已冻结的提示保持不变。
+
+所有 `no-new-lesson` 响应都包含限定取值的 `reason`。例如，已核验但未配置主机验收的运行会返回 `{"status":"no-new-lesson","reason":"host-acceptance-not-configured"}`。
+
+| 检查对象 | 可能的原因 |
+|---|---|
+| 运行状态、原始回执和计量 | `unsettled`、`snapshot-drift`、`insufficient-evidence`、`missing-metering` |
+| 已提交的变更与批准 | `no-change`、`review-not-approved`、`host-acceptance-not-configured`、`host-acceptance-failed` |
+| 筛选和存储 | `no-eligible-signal`、`duplicate`、`expired` |
+| 可选的计量综合判断 | `synthesis-required`、`synthesis-unconfirmed` |
+
+证据采集不完整时，观察器返回 `incomplete-evidence`，提炼结果将其归入 `insufficient-evidence`。
 
 ## 观察已完成的运行并验证工作流提案
 

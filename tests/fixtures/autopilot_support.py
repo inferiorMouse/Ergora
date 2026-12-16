@@ -16,6 +16,27 @@ from ergora.storage.state import State
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 
 
+def use_host_acceptance_abi(monkeypatch):
+    """Exercise the launcher on ABI 1–3 without qualifying production network isolation."""
+    from ergora.runtime import landlock
+
+    probe = landlock.probe_landlock()
+    abi = probe.abi_version
+    if sys.platform != "linux" or not probe.supported or not abi or abi >= 4:
+        return
+    probe_sandbox = landlock.probe_acceptance_sandbox
+    build = landlock.build_acceptance_policy
+
+    def probe_host(**kwargs):
+        return probe_sandbox(**{**kwargs, "min_abi": abi})
+
+    def build_host(*args, **kwargs):
+        return build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
+
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", probe_host)
+    monkeypatch.setattr(landlock, "build_acceptance_policy", build_host)
+
+
 def make_project(tmp_path: Path, project_id: str = "demo-proj", *, notes="Step latency baseline: 420ms.\n") -> tuple[State, Path]:
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"

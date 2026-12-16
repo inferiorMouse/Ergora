@@ -4,6 +4,31 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
+## 计划 A 第二轮前加固
+
+修复卡要求候选提交通过主机命令验收，并获得独立的必需审查批准。工作流仍可在未配置命令的情况下完成。[经验资格和原因码](../improvement/retrospectives.md#运行边界上的本地经验)说明原始证明、更正和召回规则。观察器区分计量缺失和证据不完整。SQLite 在同一事务内判断写入、重复、过期和运行版本变化。
+
+再次上报的未解决问题取代来源问题。简报保留后继标识，只附带完整展示的问题所需的证据。审查者和操作人对当前阻断问题核实或裁决。同一行的多个问题共用单行标题。[复核步骤](../review/invoke-and-aggregate.md#复核既有异议)
+
+**同类排查** 对照失败特征、实测改进、修复卡及两种约束反例。两条工作区路径均核对完整采集和完整响应。工作区反例保留审查摘要值。本地和共享召回排除缺少证明的卡片，更正保留原始绑定。失败与基准规则保持不变。账本回放、分派、简报、准入、审批、结算和状态共用问题历史。未解决的后继问题不得将阻断问题降为 P2。
+
+本地 Linux 源码按下列五组通过 937 项测试，各组依次通过 462、364、87、6 和 18 项。预设与双语代码地图无漂移，Ruff 通过，Pyright 零错误、零警告，双语文档严格构建通过。
+
+```bash
+PYTHONPATH=src python3 -m pytest -q tests/test_repo_governance.py tests/test_architecture_boundaries.py tests/test_presets.py tests/test_review_packets.py tests/test_slice_metrics_and_recovery.py tests/test_experience_lake_and_lessons.py tests/test_shared_cases.py
+PYTHONPATH=src python3 -m pytest -q tests/test_rsi_policy.py tests/test_memory.py
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot.py -k 'adjudicat or review or distill or automatic_swap or compaction_advisory'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_handoff.py -k 'engineering_review_ledger or adjudicat or rotat or swap'
+PYTHONPATH=src python3 -m pytest -q tests/test_autopilot_storage_reliability.py -k 'acceptance or sandbox or landlock'
+```
+
+初次拒绝用例触发了额外的第二轮写入。限定为一轮后可单独核验人工决策。并行超时测试曾报告清理失败。保持原有时限和断言后，串行存储测试通过。本机 Linux 报告 Landlock ABI 1，生产准入拒绝执行。正向流水线测试仅替换公开探测和策略构建接口。生产 ABI 4 及以上环境、外部提供方、安装和托管 CI 尚未验证。
+
+```bash
+git grep -nE 'failure_signature|verified_resolution|verified_win|falsified_constraints|lesson_from_markdown|capture_complete\(|response_eligible\(' -- src/ergora/improvement/{lessons,memory,shared_cases}.py src/ergora/autopilot/{_incident_projection,_resolution_signals,observer_input}.py
+git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assigned|blocker_owners|brief|display_sources|settled|validate_[a-z_]+)\(' -- src/ergora/development/review src/ergora/autopilot src/ergora/interfaces
+```
+
 ## 逐条裁决与大型审查
 
 计划 A 的 A2A 切片允许操作人在最终批准时逐条排除 P0/P1 误报或接受风险。决策日志记录规范化列表的摘要。后续审查在准入时核验原始回执和日志，再检查其余阻断问题是否仍有对应的审查者。原报告保留审查结论。[操作步骤](../review/invoke-and-aggregate.md#复核既有异议)

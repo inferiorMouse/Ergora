@@ -1675,13 +1675,93 @@ def test_adjudication_cli_combines_bounded_inputs_and_canonicalizes(tmp_path):
         ledger.parse_adjudication_cli_args(None, path)
 
 
+def _brief_context(rounds, adjudications=()):
+    return {"prior_review": rounds, "prior_adjudications": adjudications, "extra": {},
+           "review_packet": {"repository": {"id": "repo", "base": "base", "head": "head", "diff_base": "base"},
+                             "packet_sha256": "packet", "requirements_sha256": "requirements", "head_changes": {}}}
+
+
+def _unresolved(key, origin):
+    followup = _observed_round(key, dispositions=[{"finding_id": origin * 64, "state": "open", "evidence_refs": ["lib.py:5"]}])
+    followup["reviews"][0]["findings"][0].update(basis="unresolved", origin_id=origin * 64)
+    return followup
+
+
+def test_unresolved_chain_has_one_active_successor_and_one_adjudication():
+    first, second, third = "a" * 64, "b" * 64, "c" * 64
+    rounds = [_observed_round("a"), _unresolved("b", "a")]
+    prior = ledger.latest(rounds)
+    assert prior[first]["state"] == "superseded" and prior[first]["superseded_by"] == second
+    brief = ledger.brief(_brief_context(rounds), _OWNER)
+    assert brief["required_dispositions"] == [second] and brief["original_evidence"] == {"b": ["b"]}
+    assert brief["prior_findings"][0]["superseded_by"] == second
+    with pytest.raises(ValueError, match=f"Finding {first} was superseded by {second}; adjudicate {second} instead"):
+        ledger.validate_adjudications(rounds, [], [_ADJ])
+    items = ledger.validate_adjudications(rounds, [], [{**_ADJ, "finding_id": second}])
+    ctx = _brief_context(rounds, items)
+    assert not ledger.blocker_owners(rounds, items)
+    assert ledger.brief(ctx, _OWNER)["required_dispositions"] == []
+    assert ledger.brief(ctx, _OWNER)["original_evidence"] == {}
+    clean = {"reviews": [{"reviewer_instance": _OWNER, "findings": [], "dispositions": []}]}
+    assert ledger.settled(ctx, {"review_ledger": {"rounds": [*rounds, clean], "adjudications": items}})
+
+    chain = [*rounds, _unresolved("c", "b")]
+    states = ledger.latest(chain)
+    assert states[second]["superseded_by"] == third
+    with pytest.raises(ValueError, match=f"superseded by {second}; adjudicate {third} instead"):
+        ledger.validate_adjudications(chain, [], [_ADJ])
+    _, labels, sources = ledger.display_sources(chain, [])
+    assert labels[second] == f"superseded by {third}" and sources[second]["run_id"] == "b"
+    assert [key for key, row in states.items() if row["state"] == "open"] == [third]
+    assert ledger.brief(_brief_context(chain), _OWNER)["original_evidence"] == {"c": ["c"]}
+
+
+def test_unresolved_followup_only_accepts_successor_verification():
+    rounds = [_observed_round("a"), _unresolved("b", "a")]
+    review = rounds[1]["reviews"][0]
+    prior = ledger.assigned(rounds[:1], _OWNER)
+    assert ledger.validate_followup(review, prior, "request-changes")
+    assert not ledger.validate_followup({**review, "findings": review["findings"] * 2}, prior, "request-changes")
+    downgrade = {**review["findings"][0], "severity": "P2"}
+    assert not ledger.validate_followup({**review, "findings": [downgrade]}, prior, "request-changes")
+    verify = {"finding_id": "b" * 64, "state": "verified", "evidence_refs": ["lib.py:5"]}
+    final = {"reviewer_instance": _OWNER, "findings": [], "dispositions": [verify], "evidence": []}
+    current = ledger.assigned(rounds, _OWNER)
+    assert ledger.validate_followup(final, current, "approve")
+    history = [*rounds, {**_observed_round("c"), "reviews": [final]}]
+    assert not ledger.blocker_owners(history)
+    assert ledger.settled(_brief_context(rounds), {"review_ledger": {"rounds": history}})
+    assert not ledger.brief(_brief_context(history), _OWNER)["original_evidence"]
+    final["dispositions"].append({**verify, "finding_id": "a" * 64})
+    assert not ledger.validate_followup(final, current, "approve")
+    with pytest.raises(ValueError, match="superseded"):
+        ledger.latest(history)
+
+
+@pytest.mark.parametrize("defect", ["unknown", "owner", "verified", "superseded"])
+def test_unresolved_replay_requires_active_owned_origin(defect):
+    rounds = [_observed_round("a")]
+    next_round = _unresolved("c", "a")
+    review = next_round["reviews"][0]
+    if defect == "unknown":
+        review["findings"][0]["origin_id"] = "d" * 64
+    elif defect == "verified":
+        review["dispositions"][0]["state"] = "verified"
+    else:
+        review["dispositions"] = []
+        if defect == "owner":
+            review["reviewer_instance"] = "root/other"
+        else:
+            rounds.append(_unresolved("b", "a"))
+    with pytest.raises(ValueError, match="active origin"):
+        ledger.latest([*rounds, next_round])
+
+
 def test_long_review_brief_retains_active_evidence_and_compacts_history():
     resolution = {"finding_id": "a" * 64, "state": "verified", "evidence_refs": ["lib.py:5"]}
     rounds = [_observed_round("a"), _observed_round("b", "P2", [resolution]), _observed_round("c"),
               _observed_round("d"), _observed_round("e", "P2")]
-    ctx = {"prior_review": rounds, "prior_adjudications": [{**_ADJ, "finding_id": "d" * 64}], "extra": {},
-           "review_packet": {"repository": {"id": "repo", "base": "base", "head": "head", "diff_base": "base"},
-                             "packet_sha256": "packet", "requirements_sha256": "requirements", "head_changes": {}}}
+    ctx = _brief_context(rounds, [{**_ADJ, "finding_id": "d" * 64}])
     brief = ledger.brief(ctx, _OWNER)
     verified, old_hint, active, dismissed, recent_hint = brief["prior_findings"]
     assert verified["state"] == "verified" and dismissed["adjudication"]["reason"] == _ADJ["reason"]
@@ -1689,7 +1769,7 @@ def test_long_review_brief_retains_active_evidence_and_compacts_history():
         assert compact["location_fingerprint"] == "f" * 64
         assert not {"fix", "trigger", "resolution", "run_id"} & compact.keys()
     assert active["trigger"] == recent_hint["trigger"] == "Empty input"
-    assert brief["original_evidence"] == {"b": ["b"], "c": ["c"], "e": ["e"]}
+    assert brief["original_evidence"] == {"c": ["c"], "e": ["e"]}
     peer = ledger.brief(ctx, "root/architecture")
     assert not peer["prior_findings"] and not peer["original_evidence"]
     assert peer["history_sha256"] == brief["history_sha256"]

@@ -503,7 +503,7 @@ def _finding_lines(findings: list[dict], decisions: dict) -> list[str]:
         lines.append(f"  {group['file']}")
         for cluster in _display_clusters(group["findings"]):
             if len(cluster) > 1:
-                lines.append(f"    Lines {cluster[0]['line']}-{cluster[-1]['line']}")
+                lines.append(f"    Line {cluster[0]['line']}" if cluster[0]["line"] == cluster[-1]["line"] else f"    Lines {cluster[0]['line']}-{cluster[-1]['line']}")
             for row in cluster:
                 severity, summary, fix = (_clean_inline(row[key]) for key in ("severity", "summary", "fix"))
                 leaves = ", ".join(map(_clean_inline, row["leaves"]))

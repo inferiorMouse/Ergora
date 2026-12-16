@@ -152,6 +152,10 @@ def _current(directory: Path) -> _Case | None:
     revision = max((int(path.name) for path in directory.iterdir() if _REVISION.fullmatch(path.name)), default=0)
     if revision == 0:
         return None
+    return _revision(directory, revision)
+
+
+def _revision(directory: Path, revision: int) -> _Case:
     selected = directory / str(revision)
     if not _directory(selected):
         raise ValueError("Shared case revision directory disappeared")
@@ -348,6 +352,13 @@ def publication_lock(library: Path):
     return file_lock(lock)
 
 
+def _check_lesson_revision(first: _Case, case: _Case) -> None:
+    source, replacement = first.metadata["sources"][0], case.metadata["sources"][0]
+    original = memory.lesson_from_markdown(first.body, source)
+    corrected = memory.lesson_from_markdown(case.body, replacement)
+    memory.validate_workspace_correction(original, corrected, source, replacement)
+
+
 def publish(library: Path, draft: Path, expected_revision: int, *, sha256: str) -> dict:
     if type(expected_revision) is not int or not 0 <= expected_revision < MAX_REVISION:
         raise ValueError("Shared case expected revision must be zero for creation or the current revision")
@@ -375,6 +386,8 @@ def publish(library: Path, draft: Path, expected_revision: int, *, sha256: str) 
             raise ValueError(f"Shared case revision changed; expected {expected_revision}, current {current_revision}")
         if current_revision == 0 and case.metadata["status"] == "withdrawn":
             raise ValueError("Shared case withdrawal requires a previously published revision")
+        if current and case.metadata["status"] != "withdrawn":
+            _check_lesson_revision(current if current_revision == 1 else _revision(directory, 1), case)
         directory.mkdir(mode=0o700, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=directory) as temporary:
             staged = Path(temporary)

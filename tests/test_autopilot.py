@@ -8604,6 +8604,11 @@ def test_review_finding_clusters_have_fixed_anchors_and_keep_originals(path):
         assert row["fix"] in rendered
     assert json.loads(run["node_states"][_CORRECTNESS]["response_excerpt"])["findings"] == rows
     assert len(autopilot_cli.group_review_findings(rows)[0]["findings"]) == 3
+    same_line = [{**row, "line": 256, "axis": axis} for row, axis in zip(rows[:2], ("correctness", "architecture"), strict=True)]
+    run["node_states"][_CORRECTNESS]["response_excerpt"] = json.dumps({"findings": same_line})
+    rendered = autopilot_cli.format_run_human(run)
+    assert ("    Line 256" in rendered.splitlines()) == (path == "shape.py")
+    assert "Lines 256-256" not in rendered
 
 
 @pytest.mark.parametrize("abi", [0, 1, 3, 4])

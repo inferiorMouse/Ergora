@@ -877,18 +877,22 @@ def _lesson_observation(state, *, ambiguous=False, **changes):
     return {**body, "projection_sha256": canonical_sha256(body)}
 
 
-@pytest.mark.parametrize("changes", [
-    {"signals": [], "terminal_status": "completed"}, {"terminal_status": "completed"}, {"terminal_status": "running"},
-    {"verified": False}, {"already_distilled": True}, {"terminal_status": "stopped"}, {"metered_tokens": None},
-    {"expires_at": "2000-01-01T00:00:00Z"}, {"evidence_sha256": "f" * 64},
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"signals": [], "terminal_status": "completed"}, "no-eligible-signal"),
+    ({"terminal_status": "completed"}, "no-eligible-signal"), ({"terminal_status": "running"}, "unsettled"),
+    ({"verified": False}, "insufficient-evidence"), ({"already_distilled": True}, "duplicate"),
+    ({"terminal_status": "stopped"}, "unsettled"), ({"metered_tokens": None}, "missing-metering"),
+    ({"expires_at": "2000-01-01T00:00:00Z"}, "expired"), ({"evidence_sha256": "f" * 64}, "no-eligible-signal"),
+    ({"signals": [], "reason": "arbitrary output"}, "insufficient-evidence"),
+    ({"verified": False, "reason": ["not a code"]}, "insufficient-evidence"),
 ])
-def test_no_lesson_needs_no_reservation_or_model(memories, changes):
+def test_no_lesson_needs_no_reservation_or_model(memories, changes, reason):
     from ergora.improvement import lessons
 
     evidence = _lesson_observation(memories, ambiguous=True, **changes)
     result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence,
                                      send=lambda _: pytest.fail("unexpected synthesis"))
-    assert result == {"status": "no-new-lesson"}
+    assert result == {"status": "no-new-lesson", "reason": reason}
     assert not memory.list_active_local(memories, "alpha")
     assert not (memories.root / "retrospectives").exists()
 
@@ -904,16 +908,17 @@ def test_duplicate_terminal_notifications_preserve_all_local_revisions(memories)
     with ThreadPoolExecutor(4) as pool:
         deliveries = list(pool.map(notify, range(8)))
     assert [row["status"] for row in deliveries].count("recorded") == 1
+    assert deliveries.count({"status": "no-new-lesson", "reason": "duplicate"}) == 7
     doc, = memory.list_active_local(memories, "alpha")
     assert doc["source"] == evidence["signals"][0]["source"]
     assert datetime.fromisoformat(doc["expires_at"]) - datetime.fromisoformat(evidence["terminal_at"]) == timedelta(days=30)
     lesson = memory.lesson_from_markdown(doc["text"], doc["source"])
     assert lesson and lesson["statement"] == "invalid_structured_result occurred under review on linux."
     memory.save(memories, "alpha", "corrected", doc["source"], doc["id"], 1)
-    assert notify(None)["status"] == "no-new-lesson"
+    assert notify(None) == {"status": "no-new-lesson", "reason": "duplicate"}
     assert len(memory.history(memories, "alpha", doc["id"])) == 2
     memory.delete(memories, "alpha", doc["id"], 2)
-    assert notify(None)["status"] == "no-new-lesson"
+    assert notify(None) == {"status": "no-new-lesson", "reason": "duplicate"}
     assert not memory.list_active_local(memories, "alpha")
 
 
@@ -944,7 +949,11 @@ def test_one_metered_reflection_with_both_passes(memories, outcome):
     assert len(calls[0]["passes"]) == 2 and calls[0]["mode"] == "read-only"
     assert 0 < calls[0]["timeout_seconds"] <= 120 and calls[0]["max_total_tokens"] == 100
     assert sum(row["status"] == "recorded" for row in results) == (outcome == "claim")
+    if outcome in {"abstain", "uncited", "unsupported", "timeout", "over-budget"}:
+        assert all(row["reason"] == "synthesis-unconfirmed" for row in results)
     if outcome == "claim":
+        assert lessons.distill_lessons(memories, evidence, budget=budget, send=send, recheck=recheck)["reason"] == "duplicate"
+        assert len(calls) == 1
         assert next(r["card"]["text"] for r in results if "card" in r).endswith("invalid_structured_result occurred under review on linux.")
     if outcome in {"abstain", "uncited", "unsupported"}:
         marker, = memories.root.rglob("lesson-*.json")
@@ -1004,7 +1013,7 @@ def test_recall_ranks_scope_signature_relevance_and_recency_before_applying_limi
         card = {"category": "failure_signature", "error_signature": signature, "evidence_sha256": digest, "run_id": name,
                 "terminal_at": (stamp - timedelta(hours=hours)).isoformat(), "statement": statement,
                 "repo_scope": {**scope, "commit": commit * 40, "verified_across_commits": commit == "2"}}
-        rows[name] = memory.record_lesson_card(memories, "alpha", card, {"uri": f"runs/{name}", "revision": digest})
+        rows[name] = memory.record_lesson_card(memories, "alpha", card, {"uri": f"runs/{name}", "revision": digest})["card"]
     result = lessons.recall_lessons(memories, "alpha", repo_scope=scope, goal="parser stalled", limit=100, now=stamp.isoformat())
     assert [h["sha256"] for h in result["handles"]] == [workflow_support.sha(rows[k]) for k in ("recent", "older", "relevant")]
 
@@ -1017,7 +1026,7 @@ def test_distillation_requires_current_source_before_spending_or_saving(memories
     def no_send(_):
         pytest.fail("Stale source authorized synthesis")
     for recheck in (None, lambda: _lesson_observation(memories, ambiguous=ambiguous, fencing_epoch=2)):
-        assert lessons.distill_lessons(memories, evidence, send=no_send, recheck=recheck) == {"status": "no-new-lesson"}
+        assert lessons.distill_lessons(memories, evidence, send=no_send, recheck=recheck) == {"status": "no-new-lesson", "reason": "snapshot-drift"}
     assert not memory.list_active_local(memories, "alpha")
     assert not list(memories.root.rglob("lesson-*.json"))
 
@@ -1076,7 +1085,7 @@ def test_ambiguous_synthesis_requires_owner_budget(memories):
     evidence = _lesson_observation(memories, ambiguous=True)
     result = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence,
                                      send=lambda _: pytest.fail("Synthesis spent without an owner budget"))
-    assert result == {"status": "no-new-lesson"}
+    assert result == {"status": "no-new-lesson", "reason": "synthesis-required"}
     assert not list(memories.root.rglob("lesson-*.json"))
     assert not memory.list_active_local(memories, "alpha")
 
@@ -1096,8 +1105,16 @@ def test_lesson_insert_rechecks_run_after_waiting_for_a_writer(memories):
             db.execute("UPDATE autopilot_runs SET fencing_epoch=2 WHERE run_id='original'")
             pending = pool.submit(lessons.distill_lessons, memories, evidence, recheck=read)
             assert observed.wait(timeout=5)
-        assert pending.result(timeout=5)["status"] == "no-new-lesson"
+        assert pending.result(timeout=5) == {"status": "no-new-lesson", "reason": "snapshot-drift"}
     assert not memory.list_active_local(memories, "alpha")
+
+
+def _resolution_signal(scope, head="2" * 64):
+    proof = {"head_commit": head, "workspace_artifact_uri": "workspace/ws-writer.md",
+             "workspace_artifact_sha256": "a" * 64, "acceptance_command_sha256": "b" * 64, "review_attempt": "review"}
+    return {"category": "verified_resolution", "base_commit": scope["commit"], "head_commit": head,
+            "review_attempt": "review", "resolution_proof": proof, "diagnosis": "Workers hung", "resolution": "Abort verified",
+            "source": {"uri": "runs/review/result.json", "revision": "c" * 64}}
 
 
 def test_verified_resolution_preserves_review_source_in_shared_recall(memories, tmp_path):
@@ -1106,13 +1123,14 @@ def test_verified_resolution_preserves_review_source_in_shared_recall(memories, 
     from ergora.improvement import lessons, shared_cases
 
     scope = {**_lesson_scope(), "commit": "1" * 64}
-    signal = {"category": "verified_resolution", "base_commit": scope["commit"], "head_commit": "2" * 64,
-              "review_attempt": "review", "diagnosis": "Workers hung at a barrier", "resolution": "Abort verified",
-              "source": {"uri": "runs/review/result.json", "revision": "c" * 64}}
+    signal = _resolution_signal(scope)
     evidence = _lesson_observation(memories, terminal_status="completed", repo_scope=scope, signals=[signal])
     with memories.transaction() as db:
         db.execute("UPDATE autopilot_runs SET status='completed' WHERE run_id='original'")
     card = lessons.distill_lessons(memories, evidence, recheck=lambda: evidence)["card"]
+    decoded = memory.lesson_from_markdown(card["text"], card["source"])
+    assert decoded and decoded["resolution_proof"] == signal["resolution_proof"]
+    assert scope["commit"] in decoded["statement"] and signal["head_commit"] in decoded["statement"]
     draft = tmp_path / "resolution.md"
     draft.write_text(shared_cases.lesson_draft(card), encoding="utf-8")
     library = tmp_path / "library"
@@ -1120,18 +1138,110 @@ def test_verified_resolution_preserves_review_source_in_shared_recall(memories, 
     digest = hashlib.sha256(draft.read_bytes()).hexdigest()
     record = shared_cases.publish(library, draft, expected_revision=0, sha256=digest)["record"]
     assert record["sources"] == [signal["source"]]
+    shared, = shared_cases.applicable_lesson_cards(library, scope, memory.observation_time(None))
+    assert shared[0] == decoded
+    revision = shared_cases.lesson_draft(card, revision=2)
+    for replacement in ("f"*64, "invalid"):
+        draft.write_text(revision.replace("a"*64, replacement), encoding="utf-8")
+        with pytest.raises(ValueError, match="original workspace evidence"):
+            shared_cases.publish(library, draft, expected_revision=1, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
     memory.delete(memories, "alpha", card["id"], card["revision"])
     recalled = lessons.recall_lessons(memories, "alpha", repo_scope={**scope, "shared_library": str(library)})
     handle, = recalled["handles"]
     assert handle["uri"] == f"shared-case://{card['id']}/1" and handle["category"] == "verified_resolution"
+    withdrawn = revision.removesuffix(card["text"]).replace('"status": "verified"', '"status": "withdrawn"')
+    draft.write_text(withdrawn + "Retired.", encoding="utf-8")
+    shared_cases.publish(library, draft, expected_revision=1, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
+    draft.write_text(shared_cases.lesson_draft(card, revision=3), encoding="utf-8")
+    shared_cases.publish(library, draft, expected_revision=2, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
+    restored, = shared_cases.applicable_lesson_cards(library, scope, memory.observation_time(None))
+    assert restored[0] == decoded
 
 
 @pytest.mark.parametrize(("status", "head"), [("failed", "2" * 40), ("completed", "1" * 40), ("completed", "2" * 7)])
 def test_resolution_requires_completed_change(memories, status, head):
     from ergora.improvement import lessons
 
-    signal = {"category": "verified_resolution", "base_commit": _lesson_scope()["commit"], "head_commit": head,
-              "review_attempt": "review", "diagnosis": "Hang", "resolution": "Abort verified",
-              "source": {"uri": "runs/review/result.json", "revision": "c" * 64}}
+    signal = _resolution_signal(_lesson_scope(), head)
     evidence = _lesson_observation(memories, terminal_status=status, signals=[signal])
-    assert lessons.select_lesson_signal(evidence) == {"status": "no-new-lesson"}
+    assert lessons.select_lesson_signal(evidence) == {"status": "no-new-lesson", "reason": "no-eligible-signal"}
+
+
+def _record_resolution(state):
+    from ergora.improvement import lessons
+
+    signal = _resolution_signal(_lesson_scope())
+    evidence = _lesson_observation(state, terminal_status="completed", signals=[signal])
+    return lessons.distill_lessons(state, evidence, recheck=lambda: evidence)["card"]
+
+
+def test_resolution_without_host_proof_is_not_recalled(memories, tmp_path):
+    import hashlib
+
+    from ergora.improvement import lessons, shared_cases
+
+    doc = _record_resolution(memories)
+    draft = shared_cases.lesson_draft(doc).removesuffix(doc["text"])
+    _, header, body = doc["text"].split("---\n")
+    metadata = json.loads(header)
+    del metadata["resolution_proof"]
+    historical = "---\n" + json.dumps(metadata) + "\n---\n" + body
+    assert memory.lesson_from_markdown(historical, doc["source"]) is None
+    doc["text"] = historical
+    with memories.transaction() as db:
+        db.execute("UPDATE memories SET document=? WHERE project='alpha' AND id=?", (json.dumps(doc), doc["id"]))
+    assert memory.list_active_local(memories, "alpha") == [doc]
+    assert not lessons.recall_lessons(memories, "alpha", repo_scope=_lesson_scope())["handles"]
+    library = tmp_path / "library"
+    library.mkdir()
+    path = tmp_path / "legacy.md"
+    path.write_text(draft + historical, encoding="utf-8")
+    shared_cases.publish(library, path, expected_revision=0, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    assert not list(shared_cases.applicable_lesson_cards(library, _lesson_scope(), memory.observation_time(None)))
+    scope = {**_lesson_scope(), "shared_library": str(library)}
+    assert not lessons.recall_lessons(memories, "alpha", repo_scope=scope)["handles"]
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("head_commit", "2"*12), ("head_commit", "1"*40), ("workspace_artifact_uri", "runs/report"),
+    ("workspace_artifact_sha256", "x"*64), ("acceptance_command_sha256", "a"*63),
+    ("review_attempt", "different"), ("review_attempt", "../review"), ("extra", True),
+])
+def test_resolution_rejects_inconsistent_provenance(memories, key, value):
+    from ergora.improvement import lessons
+
+    doc = _record_resolution(memories)
+    _, header, body = doc["text"].split("---\n")
+    metadata = json.loads(header)
+    metadata["resolution_proof"][key] = value
+    assert memory.lesson_from_markdown("---\n" + json.dumps(metadata) + "\n---\n" + body, doc["source"]) is None
+    signal = _resolution_signal(_lesson_scope())
+    signal["resolution_proof"][key] = value
+    evidence = _lesson_observation(memories, terminal_status="completed", signals=[signal])
+    assert lessons.select_lesson_signal(evidence)["reason"] == "no-eligible-signal"
+
+
+def test_resolution_correction_preserves_original_proof(memories):
+    from ergora.improvement import lessons
+
+    doc = _record_resolution(memories)
+    changed = doc["text"].replace("a"*64, "f"*64)
+    assert changed != doc["text"]
+    with pytest.raises(ValueError, match="original workspace evidence"):
+        memory.save(memories, "alpha", changed, doc["source"], doc["id"], 1)
+    corrected = doc["text"].replace("Workers hung", "Workers stalled")
+    memory.save(memories, "alpha", corrected, doc["source"], doc["id"], 1)
+    assert "Workers stalled" in lessons.recall_lessons(memories, "alpha", repo_scope=_lesson_scope())["text"]
+    signal = {**_resolution_signal(_lesson_scope()), "base_commit": "3"*40}
+    evidence = _lesson_observation(memories, terminal_status="completed", signals=[signal])
+    assert lessons.select_lesson_signal(evidence)["reason"] == "no-eligible-signal"
+
+
+def test_expired_insert_does_not_create_a_revision(memories):
+    doc = _record_resolution(memories)
+    card = memory.lesson_from_markdown(doc["text"], doc["source"])
+    assert card
+    outcome = memory.record_lesson_card(memories, "alpha", {**card, "run_id": "expired"}, doc["source"],
+                                        expires_at="2000-01-01T00:00:00Z")
+    assert outcome == {"status": "expired"}
+    assert memory.list_active_local(memories, "alpha") == [doc]
