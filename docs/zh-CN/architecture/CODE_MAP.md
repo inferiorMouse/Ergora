@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`287` 个文件（`101,209` 行）
+- **追踪 Python 模块**：`287` 个文件（`101,223` 行）
 - **子包列表**：`(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -405,7 +405,7 @@
 - **`src/ergora/graph/wake_evidence.py`**（366 行）
   - 公开符号：`validate_recipient()` (L35), `require_recipient_binding()` (L44), `wake_intent()` (L55), `require_assignment_bindings()` (L61), `require_training_assignment_wait()` (L70), `assignment_intent()` (L84)，…（另 17 项）
 
-## `improvement`（14 个文件，6,357 行）
+## `improvement`（14 个文件，6,363 行）
 
 - **`src/ergora/improvement/__init__.py`**（0 行）
 - **`src/ergora/improvement/case_markdown.py`**（45 行）
@@ -426,8 +426,8 @@
   - 公开符号：`is_public_unicast_ip()` (L58), `pinned_opener()` (L111), `validate_url()` (L251), `validate_request()` (L255), `text_content()` (L279), `get()` (L288)，…（另 5 项）
 - **`src/ergora/improvement/retrospectives.py`**（783 行）
   - 公开符号：`read_baseline_files()` (L124), `prepare()` (L166), `inspect_input()` (L213), `check()` (L279), `export()` (L295), `prepare_memory()` (L326)，…（另 8 项）
-- **`src/ergora/improvement/rsi_custody.py`**（652 行）
-  - 公开符号：`dismiss_advisory()` (L43), `is_advisory_dismissed()` (L56), `optimization_id()` (L65), `hypothesis_key()` (L77), `reserve_triage()` (L166), `reconcile_optimization()` (L294)，…（另 10 项）
+- **`src/ergora/improvement/rsi_custody.py`**（658 行）
+  - 公开符号：`dismiss_advisory()` (L43), `is_advisory_dismissed()` (L56), `optimization_id()` (L65), `hypothesis_key()` (L77), `reserve_triage()` (L169), `reconcile_optimization()` (L297)，…（另 10 项）
 - **`src/ergora/improvement/rsi_policy.py`**（660 行）
   - 公开符号：`class RsiCadencePolicy` (L36), `check_milestone_rsi_admission()` (L62), `validate_disjoint_public_suite()` (L106), `class ObserverBudget` (L111), `observe()` (L332), `measure_template_trial()` (L443)，…（另 1 项）
 - **`src/ergora/improvement/shared_cases.py`**（390 行）
@@ -435,7 +435,7 @@
 - **`src/ergora/improvement/skill_adoption.py`**（14 行）
   - 公开符号：`adopt()` (L8)
 
-## `interfaces`（21 个文件，8,064 行）
+## `interfaces`（21 个文件，8,072 行）
 
 - **`src/ergora/interfaces/__init__.py`**（0 行）
 - **`src/ergora/interfaces/autopilot_cli.py`**（1342 行）
@@ -454,8 +454,8 @@
   - 公开符号：`preview()` (L95)
 - **`src/ergora/interfaces/definitions_http.py`**（138 行）
   - 公开符号：`class DefinitionImportPayload` (L16), `class DefinitionRevisionPayload` (L20), `class WorkflowRevisionCheckPayload` (L27), `class DefinitionFilePayload` (L31), `class DefinitionDocumentPayload` (L38), `class CompositionSelectionPayload` (L43)，…（另 3 项）
-- **`src/ergora/interfaces/exp_cli.py`**（250 行）
-  - 公开符号：`register_exp_parser()` (L33), `render_advisory()` (L151), `handle_exp()` (L213), `maybe_emit_advisory()` (L234)
+- **`src/ergora/interfaces/exp_cli.py`**（258 行）
+  - 公开符号：`register_exp_parser()` (L33), `render_advisory()` (L151), `write_all()` (L204), `handle_exp()` (L222), `maybe_emit_advisory()` (L242)
 - **`src/ergora/interfaces/http_models.py`**（11 行）
   - 公开符号：`class Payload` (L6), `class RevisionPayload` (L10)
 - **`src/ergora/interfaces/improvement_http.py`**（307 行）

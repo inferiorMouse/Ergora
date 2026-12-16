@@ -201,13 +201,22 @@ def _write_receipt(path, encoded):
                 raise ValueError("Receipt output already exists with different content") from None
 
 
-def _emit_json(encoded):
+def write_all(buffer, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = buffer.write(view)
+        if not written:
+            raise OSError("No progress writing to stdout")
+        view = view[written:]
+
+
+def _emit_utf8(encoded):
     if write_utf8 := getattr(sys.stdout, "write_utf8", None):
-        write_utf8(encoded + b"\n")
+        write_utf8(encoded)
     elif buffer := getattr(sys.stdout, "buffer", None):
-        buffer.write(encoded + b"\n")
+        write_all(buffer, encoded)
     else:
-        print(encoded.decode("utf-8"))
+        print(encoded.decode("utf-8"), end="")
 
 
 def handle_exp(args):
@@ -218,14 +227,13 @@ def handle_exp(args):
         raise ValueError(f"Invalid experiment document: {error}") from error
     except sqlite3.Error as error:
         raise ValueError(f"Cannot access experiment evidence: {error}") from error
-    output = "" if args.json or args.operation in _RECEIPTS else yaml.safe_dump(result, allow_unicode=True, sort_keys=False)
-    if output and len(output.encode()) <= MAX_OUTPUT_BYTES:
-        print(output, end="")
-    else:
+    output = b"" if args.json or args.operation in _RECEIPTS else yaml.safe_dump(result, allow_unicode=True, sort_keys=False).encode("utf-8")
+    if not output or len(output) > MAX_OUTPUT_BYTES:
         encoded = canonical_json_bytes(result)
         if args.operation in _RECEIPTS and args.out is not None:
             _write_receipt(args.out, encoded)
-        _emit_json(encoded)
+        output = encoded + b"\n"
+    _emit_utf8(output)
     if args.operation == "show" and not args.json:
         maybe_emit_advisory(state, result)
     return int(args.operation == "adopt" and args.strict and result["status"] in {"rejected", "inconclusive"})

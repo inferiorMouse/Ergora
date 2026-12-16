@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from ergora.autopilot import observer_input
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
@@ -175,8 +176,7 @@ def _stage(incident, tmp_path):
     return state, doc, args
 
 
-@pytest.mark.parametrize("complete", [False, True])
-def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_path, capsys, complete):
+def _proposal_overhead(incident, tmp_path):
     state, packet, decision = incident
     # Measure the normalized record on a separate copy so rejected admissions start with empty tables.
     sample = State(tmp_path / "sample")
@@ -184,7 +184,31 @@ def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_pa
         source.backup(target)
     baseline = custody.triage_packet(sample, packet=packet, policy={"decision": decision})
     sweep = decision["proposal"]["sibling_sweep"]
-    overhead = len(canonical_json_bytes(baseline)) - len(sweep.encode())
+    return len(canonical_json_bytes(baseline)) - len(sweep.encode())
+
+
+def test_full_proposal_survives_retry_and_wider_revision(incident, tmp_path, capsys):
+    state, _, decision = incident
+    decision["proposal"]["sibling_sweep"] = "x" * (61_440 - _proposal_overhead(incident, tmp_path))
+    _, initial, args = _stage(incident, tmp_path)
+    assert len(canonical_json_bytes(initial)) == 61_440
+    for revision in (9, 15):
+        # Fail replay at proposals 3 and 9, crossing 9 -> 10 on the second build.
+        Path(args[-1]).write_text("import sys\nsys.exit('interrupted')\n")
+        assert "clean baseline" in _cli(state, capsys, *args, "--delta-cost=0", code=2)
+        interrupted, = custody.list_optimizations(state)["decisions"]
+        assert interrupted["status"] == "reconciliation_required"
+        custody.reconcile_optimization(state, optimization_id=initial["id"],
+                                       expected_revision=interrupted["revision"], resolution="retry")
+        _, retried, args = _stage(incident, tmp_path)
+        assert retried == {**initial, "resolution": "retry", "revision": revision}
+    assert _cli(state, capsys, *args, "--delta-cost=0", "--reported-cost-complete")["verdict"] == "eligible"
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_path, capsys, complete):
+    state, packet, decision = incident
+    overhead = _proposal_overhead(incident, tmp_path)
     limit = MAX_OUTPUT_BYTES - 4096
     for size in (64_883, limit + 1):
         decision["proposal"]["sibling_sweep"] = "x" * (size - overhead)
@@ -209,9 +233,12 @@ def test_proposal_reserves_space_for_verification_and_selection(incident, tmp_pa
     if complete:
         adopted = _cli(state, capsys, *adopt, verdict["revision"], "--approve")
         assert adopted["status"] == "adopted"
-        verdict = _cli(state, capsys, "revert", "--id", doc["id"], "--expected-revision", adopted["revision"],
-                       "--reason", "recurrence", "--json")
-        assert verdict["status"] == "reverted"
+        revert = ["revert", "--id", doc["id"], "--expected-revision", adopted["revision"], "--json", "--reason"]
+        reason = '"' * 1024
+        assert "2048" in _cli(state, capsys, *revert, reason + "x", code=2)
+        assert _cli(state, capsys, "decisions", "--json")["decisions"] == [adopted]
+        verdict = _cli(state, capsys, *revert, reason)
+        assert verdict["status"] == "reverted" and verdict["reason"] == reason
     assert _cli(state, capsys, "decisions", "--json") == {"decisions": [verdict], "truncated": False}
 
 
@@ -347,6 +374,45 @@ def test_receipt_authentication_rejects_rebound_blobs(staged, capsys, tmp_path, 
                  "--out", path, code=2)
     assert "Invalid verification signature" in error
     assert not path.exists() and custody.list_optimizations(state)["decisions"] == [current]
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_experiment_stdout_handles_short_writes(staged, monkeypatch, guarded):
+    state, doc, _ = staged
+    output = bytearray()
+
+    class ShortStream:
+        def __init__(self):
+            self.buffer = self
+
+        def write(self, data):
+            chunk = data[:7]
+            output.extend(chunk)
+            return len(chunk)
+
+        def flush(self):
+            pass
+
+    argv = ["--home", str(state.root), "exp", "decisions", "--json"]
+    monkeypatch.setattr(sys, "stdout", ShortStream())
+    assert (cli.main(argv) if guarded else exp_cli.handle_exp(cli.parser().parse_args(argv))) == 0
+    assert json.loads(output)["decisions"][0]["id"] == doc["id"]
+    assert output.endswith(b"\n")
+
+
+def test_strict_adoption_yaml_is_utf8(incident, tmp_path, capsys):
+    incident[2]["proposal"]["sibling_sweep"] = "核验"
+    state, doc, args = _stage(incident, tmp_path)
+    path = tmp_path / "signed"
+    signed = _cli(state, capsys, *args, "--delta-cost=0", "--out", path)
+    command = [sys.executable, "-u", "-m", "ergora", "--home", str(state.root), "exp", "adopt", "--id", doc["id"],
+               "--expected-revision", str(signed["revision"]), "--verification", str(path),
+               "--selected-digest", signed["selected_digest"], "--strict"]
+    result = subprocess.run(command, env={**os.environ, "PYTHONIOENCODING": "latin-1:strict"},
+                            capture_output=True, timeout=20, check=False)
+    assert (result.returncode, result.stderr) == (1, b"")
+    verdict = yaml.safe_load(result.stdout.decode("utf-8"))
+    assert verdict["status"] == "inconclusive" and verdict["sibling_sweep"] == "核验"
 
 
 @pytest.mark.parametrize("unbuffered", [False, True])

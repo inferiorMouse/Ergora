@@ -1668,7 +1668,7 @@ class _GuardedStdout:
             return len(data)
 
     def write_utf8(self, data: bytes) -> None:
-        """Keep canonical JSON independent of the process text encoding."""
+        """Keep experiment output independent of the process text encoding."""
         if self._broken:
             return
         buffer = getattr(self._stream, "buffer", None)
@@ -1676,7 +1676,7 @@ class _GuardedStdout:
             self.write(data.decode("utf-8"))
             return
         try:
-            buffer.write(data)
+            exp_cli.write_all(buffer, data)
         except OSError as error:
             self._handle_error(error)
 

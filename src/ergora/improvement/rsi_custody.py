@@ -111,8 +111,11 @@ def _load(db, oid, revision=...):
 def _save(db, doc, status, **fields):
     result = {**doc, **fields, "status": status, "revision": doc["revision"] + 1}
     encoded = _encode(result)
-    if status == "proposed" and len(encoded) > MAX_PROPOSAL_BYTES:
-        raise ValueError(f"RSI proposal exceeds {MAX_PROPOSAL_BYTES} bytes")
+    if status == "proposed":
+        admission = {**result, "revision": 0}
+        admission.pop("resolution", None)
+        if len(canonical_json_bytes(admission)) > MAX_PROPOSAL_BYTES:
+            raise ValueError(f"RSI proposal exceeds {MAX_PROPOSAL_BYTES} bytes")
     changed = db.execute("""UPDATE optimizations SET document=? WHERE id=? AND project=?
         AND json_extract(document,'$.revision')=?""", (encoded.decode(), doc["id"], doc["project"], doc["revision"]))
     if changed.rowcount != 1:
@@ -640,10 +643,13 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
 
 
 def revert_adoption(state, *, optimization_id, expected_revision, reason):
+    reason = _text(reason)
+    if len(canonical_json_bytes(reason)) > 2048 + 2:  # Include the two JSON string delimiters.
+        raise ValueError("Revert reason exceeds 2048 bytes after JSON escaping")
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
         _require_head(db, doc)
-        reverted = _save(db, doc, "reverted", reason=_text(reason), reverted_at=now(),
+        reverted = _save(db, doc, "reverted", reason=reason, reverted_at=now(),
                          selected_digest=doc["incumbent_digest"])
         head = _head(db, doc)
         if (not head or head["selected_digest"] != reverted["selected_digest"]
