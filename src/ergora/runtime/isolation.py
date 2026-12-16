@@ -89,7 +89,7 @@ def isolation_command(requested: str | None, paths: IsolationPaths, env: Mapping
     if supports_blackbox_landlock(probe):
         policy = landlock.build_policy("landlock-workspace", workspace=cwd, extra_readonly_paths=readonly,
                                        extra_writable_paths=nodes)
-        prefix = [sys.executable, "-I", landlock.__file__, *landlock.wrap_command(["/bin/true"], policy)[3:-1]]
+        prefix = [sys.executable, "-I", "-B", landlock.__file__, *landlock.wrap_command(["/bin/true"], policy)[3:-1]]
         if _profile_runs(prefix, cwd, env, deadline, probe_argv):
             return {**controls, "effective_isolation": "landlock", "abi_version": probe.abi_version,
                     "handled_access_fs": probe.handled_access_fs}, prefix

@@ -35,7 +35,6 @@
     "test_autopilot_handoff.py::engine._record_stop_locked": 1,
     "test_autopilot_storage_reliability.py::assets._darwin_renameatx_noreplace": 4,
     "test_autopilot_storage_reliability.py::assets._linux_renameat2_noreplace": 3,
-    "test_autopilot_storage_reliability.py::ws_cleanup._MAX_OPEN_CLEANUP_FDS": 1,
     "test_autopilot_storage_reliability.py::ws_evidence._link_exclusive_sealed": 1,
     "test_autopilot_storage_reliability.py::ws_helper._freeze_workspace_repo_view": 1,
     "test_autopilot_storage_reliability.py::ws_identity._MAX_MATERIALIZED_BYTES": 1,

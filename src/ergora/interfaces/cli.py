@@ -816,25 +816,6 @@ def _register_research_parser(commands) -> None:
             operation.add_argument("--allow-private", action="store_true")
 
 
-def _register_gpu_pool_parser(commands) -> None:
-    pool = commands.add_parser("gpu-pool", help="Manage local GPU leases")
-    pool_operations = pool.add_subparsers(dest="operation", required=True)
-    for name in ("inspect", "request", "cancel", "release", "reconcile", "close"):
-        operation = pool_operations.add_parser(name)
-        operation.add_argument("--config", required=True)
-        if name == "inspect":
-            operation.add_argument("--session-id", help="Inspect a lease in this original closed session")
-        if name == "request":
-            operation.add_argument("--request", required=True)
-        if name == "cancel":
-            operation.add_argument("--request-id", required=True)
-            operation.add_argument("--origin", required=True)
-        if name in ("inspect", "release", "reconcile"):
-            operation.add_argument("--lease-id", required=name != "inspect")
-        if name == "release":
-            operation.add_argument("--proof", required=True)
-
-
 def _register_aggregate_evidence(commands) -> None:
     operation = commands.add_parser("aggregate-evidence", help="Summarize a read-only telemetry and log archive")
     operation.add_argument("--archive-dir", required=True, type=Path)
@@ -897,7 +878,7 @@ def parser() -> argparse.ArgumentParser:
     _register_tools_parser(commands)
     _command_group(commands, "ui", "Open the console and manage its appearance", (_register_web_parser, ui_cli.register_ui_parsers))
     _command_group(commands, "ops", "Manage services, state, and resources", (
-        _register_state_parser, _register_services_parser, _register_gpu_pool_parser,
+        _register_state_parser, _register_services_parser, cluster_cli.register_gpu_pool_parser,
         cluster_cli.register_cluster_parser, _register_aggregate_evidence,
     ))
     exp_cli.register_exp_parser(commands)
@@ -912,33 +893,6 @@ def _emit(output, code: int = 0) -> int:
 
 def _read_utf8_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def _handle_gpu_pool(args) -> int:
-    from ergora.runtime import gpu_pool as local_gpu_pool
-    from ergora.storage.assets import decode_record, read_regular_bytes
-
-    def document(path):
-        return decode_record(read_regular_bytes(Path(path), max_bytes=local_gpu_pool.FRAME_LIMIT))
-
-    configuration = document(args.config)
-    if args.operation == "inspect" and (args.session_id is not None or args.lease_id is not None):
-        if args.session_id is None or args.lease_id is None:
-            raise ValueError("Closed release inspection requires both --session-id and --lease-id")
-        output = local_gpu_pool.observe_closed_release(configuration, args.session_id, args.lease_id)
-    else:
-        pool = local_gpu_pool.LocalGpuPool.connect(configuration)
-        operations = {
-            "inspect": pool.inspect,
-            "request": lambda: pool.request(document(args.request)),
-            "cancel": lambda: pool.cancel(args.request_id, document(args.origin)),
-            "release": lambda: pool.release(args.lease_id, document(args.proof)),
-            "reconcile": lambda: pool.reconcile(args.lease_id),
-            "close": pool.close,
-        }
-        output = operations[args.operation]()
-    code = 1 if output["status"] in ("unavailable", "rejected", "unknown") else 0
-    return _emit(output, code)
 
 
 def _handle_review(args) -> int:
@@ -1628,7 +1582,7 @@ _COMMAND_HANDLERS = {
     "cluster": cluster_cli.handle_cluster,
     "exp": exp_cli.handle_exp,
     "remote-github": cluster_cli.handle_remote_github,
-    "gpu-pool": _handle_gpu_pool,
+    "gpu-pool": cluster_cli.handle_gpu_pool,
     "review": _handle_review,
     "resolve": _handle_resolve,
     "handoff": _handle_handoff,
@@ -1658,15 +1612,24 @@ _COMMAND_HANDLERS = {
 }
 
 
-class _BrokenStdoutPipeError(Exception):
-    """Sentinel raised when writing or flushing CLI stdout loses its pipe reader."""
+class _InteractivePipeClosed(Exception):
+    """Stop before reading another command when the operator cannot see output."""
+
+
+def _interactive(args: argparse.Namespace) -> bool:
+    return args.command == "terminal" or (
+        args.command == "autopilot" and args.operation == "chat"
+        and args.message is None and args.output_format == "human"
+    )
 
 
 class _GuardedStdout:
-    """Translate a closed stdout pipe into the CLI's normal early exit."""
+    """Stop interactive sessions on pipe closure while preserving one-shot exit codes."""
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
+        self._broken = False
+        self.interactive = False
 
     def _is_broken_pipe(self, error: OSError) -> bool:
         if isinstance(error, BrokenPipeError):
@@ -1677,29 +1640,57 @@ class _GuardedStdout:
                 return stat.S_ISFIFO(os.fstat(self._stream.fileno()).st_mode)
         return False
 
+    def _handle_error(self, error: OSError) -> None:
+        if not self._is_broken_pipe(error):
+            raise error
+        self._broken = True
+        _silence_broken_stream(self._stream, sys.__stdout__)
+        if self.interactive:
+            raise _InteractivePipeClosed from error
+
     def write(self, data: str) -> int:
+        if self._broken:
+            return len(data)
         try:
-            return self._stream.write(data)
+            written = self._stream.write(data)
+            # A piped chat greeting can otherwise stay buffered across readline().
+            if self.interactive:
+                self._stream.flush()
+            return written
         except OSError as error:
-            if self._is_broken_pipe(error):
-                raise _BrokenStdoutPipeError() from error
-            raise
+            self._handle_error(error)
+            return len(data)
+
+    def write_utf8(self, data: bytes) -> None:
+        """Keep experiment output independent of the process text encoding."""
+        if self._broken:
+            return
+        buffer = getattr(self._stream, "buffer", None)
+        if buffer is None:
+            self.write(data.decode("utf-8"))
+            return
+        try:
+            exp_cli.write_all(buffer, data)
+        except OSError as error:
+            self._handle_error(error)
 
     def writelines(self, lines: Any) -> None:
+        if self._broken:
+            return
         try:
             self._stream.writelines(lines)
+            if self.interactive:
+                self._stream.flush()
         except OSError as error:
-            if self._is_broken_pipe(error):
-                raise _BrokenStdoutPipeError() from error
-            raise
+            self._handle_error(error)
 
     def flush(self) -> None:
+        if self._broken:
+            return
         try:
             self._stream.flush()
         except OSError as error:
-            if self._is_broken_pipe(error):
-                raise _BrokenStdoutPipeError() from error
-            raise
+            self._handle_error(error)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -1761,30 +1752,24 @@ def _resolve_argv(command_parser: argparse.ArgumentParser, argv: list[str]) -> t
             raise
 
 
-def _flush_exit_streams(original_stdout: Any) -> None:
-    try:
-        _flush_stdout()
-    except _BrokenStdoutPipeError:
-        _silence_broken_stream(original_stdout, sys.__stdout__)
-    _flush_stderr_safely()
-
-
 def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tuple[str, ...]) -> int:
     structured = _structured_start(command_parser, resolved_argv)
     token = _structured_errors.set(structured)
     original_stdout = sys.stdout
-    if original_stdout is not None:
-        sys.stdout = cast(Any, _GuardedStdout(original_stdout))
+    guard = _GuardedStdout(original_stdout) if original_stdout is not None else None
+    sys.stdout = cast(Any, guard)
     try:
         args = command_parser.parse_args(resolved_argv)
+        if guard is not None:
+            guard.interactive = _interactive(args)
         code = _COMMAND_HANDLERS[args.command](args)
         _flush_stdout()
         return code
-    except _BrokenStdoutPipeError:
-        _silence_broken_stream(original_stdout, sys.__stdout__)
+    except _InteractivePipeClosed:
         return 0
     except SystemExit:
-        _flush_exit_streams(original_stdout)
+        _flush_stdout()
+        _flush_stderr_safely()
         raise
     except (ValueError, OSError, RuntimeError) as error:
         if structured:

@@ -1,4 +1,4 @@
-"""CLI subcommands for pluggable cluster allocators and read-only remote GitHub tools."""
+"""CLI subcommands for local GPU leases, cluster allocators and read-only remote GitHub tools."""
 
 from __future__ import annotations
 
@@ -156,3 +156,49 @@ def handle_remote_github(args: Any) -> int:
     if args.operation == "refs":
         return _emit_json(tool.inspect_branch_refs(args.head_branch, args.base))
     raise ValueError(f"Unsupported remote-github operation: {args.operation!r}")
+
+
+def register_gpu_pool_parser(commands) -> None:
+    pool = commands.add_parser("gpu-pool", help="Manage local GPU leases")
+    pool_operations = pool.add_subparsers(dest="operation", required=True)
+    for name in ("inspect", "request", "cancel", "release", "reconcile", "close"):
+        operation = pool_operations.add_parser(name)
+        operation.add_argument("--config", required=True)
+        if name == "inspect":
+            operation.add_argument("--session-id", help="Inspect a lease in this original closed session")
+        if name == "request":
+            operation.add_argument("--request", required=True)
+        if name == "cancel":
+            operation.add_argument("--request-id", required=True)
+            operation.add_argument("--origin", required=True)
+        if name in ("inspect", "release", "reconcile"):
+            operation.add_argument("--lease-id", required=name != "inspect")
+        if name == "release":
+            operation.add_argument("--proof", required=True)
+
+
+def handle_gpu_pool(args) -> int:
+    from ergora.runtime import gpu_pool as local_gpu_pool
+    from ergora.storage.assets import decode_record, read_regular_bytes
+
+    def document(path):
+        return decode_record(read_regular_bytes(Path(path), max_bytes=local_gpu_pool.FRAME_LIMIT))
+
+    configuration = document(args.config)
+    if args.operation == "inspect" and (args.session_id is not None or args.lease_id is not None):
+        if args.session_id is None or args.lease_id is None:
+            raise ValueError("Closed release inspection requires both --session-id and --lease-id")
+        output = local_gpu_pool.observe_closed_release(configuration, args.session_id, args.lease_id)
+    else:
+        pool = local_gpu_pool.LocalGpuPool.connect(configuration)
+        operations = {
+            "inspect": pool.inspect,
+            "request": lambda: pool.request(document(args.request)),
+            "cancel": lambda: pool.cancel(args.request_id, document(args.origin)),
+            "release": lambda: pool.release(args.lease_id, document(args.proof)),
+            "reconcile": lambda: pool.reconcile(args.lease_id),
+            "close": pool.close,
+        }
+        output = operations[args.operation]()
+    code = 1 if output["status"] in ("unavailable", "rejected", "unknown") else 0
+    return _emit_json(output, code)

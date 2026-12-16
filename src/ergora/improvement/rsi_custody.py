@@ -6,9 +6,10 @@ import math
 import os
 import re
 import secrets
+import shutil
 import socket
 import sys
-import tempfile
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,9 +21,12 @@ from ergora.improvement.rsi_policy import ObserverBudget
 from ergora.runtime import process_identity, processes
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
-from ergora.storage.assets import read_regular_bytes
+from ergora.storage.assets import check_document_tree, fixed_directory, is_link, read_regular_bytes
+from ergora.storage.cleanup import remove_tree_at
 from ergora.storage.state import State, now
 
+# Leave space for verifier ownership, sealed digests, selection history and the inventory envelope.
+MAX_PROPOSAL_BYTES = MAX_OUTPUT_BYTES - 4096
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
                                "insufficient_budget", "no_material_benefit", "outside_authority", "inconclusive"})
 INTERVENTION_LAYERS = frozenset({"L1", "L2", "L3", "L4"})
@@ -106,31 +110,47 @@ def _load(db, oid, revision=...):
 
 def _save(db, doc, status, **fields):
     result = {**doc, **fields, "status": status, "revision": doc["revision"] + 1}
+    encoded = _encode(result)
+    if status == "proposed":
+        admission = {**result, "revision": 0}
+        admission.pop("resolution", None)
+        if len(canonical_json_bytes(admission)) > MAX_PROPOSAL_BYTES:
+            raise ValueError(f"RSI proposal exceeds {MAX_PROPOSAL_BYTES} bytes")
     changed = db.execute("""UPDATE optimizations SET document=? WHERE id=? AND project=?
-        AND json_extract(document,'$.revision')=?""", (_encode(result).decode(), doc["id"], doc["project"], doc["revision"]))
+        AND json_extract(document,'$.revision')=?""", (encoded.decode(), doc["id"], doc["project"], doc["revision"]))
     if changed.rowcount != 1:
         raise ValueError("Stale optimization revision")
     return result
 
 
-def _transition(state, oid, revision, allowed, status, **fields):
-    with state.transaction() as db:
-        doc = _load(db, oid, revision)
-        if doc["status"] not in allowed:
-            raise ValueError("Invalid optimization transition")
-        return _save(db, doc, status, **fields)
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _budget(policy):
+    if not isinstance(policy, dict) or policy.keys() - {"budget_ratio", "campaign_budget"}:
+        raise ValueError("Expected an observer policy with budget_ratio and optional campaign_budget")
     ratio = policy.get("budget_ratio", 0.05)
-    if type(ratio) not in (float, int) or not 0 < ratio <= 0.05:
-        raise ValueError("Observer budget must be positive and at most 5%")
+    if not _finite_number(ratio) or not 0 < ratio <= 0.05:
+        raise ValueError("Observer budget ratio must be finite, positive and at most 5%")
+    normalized = {} if ratio == 0.05 else {"budget_ratio": ratio}
     result = {"budget_ratio": ratio}
     if "campaign_budget" in policy:
         campaign = policy["campaign_budget"]
-        limit = ObserverBudget.from_task(campaign["wall_seconds"], campaign["tokens"], ratio, ratio)
+        if not isinstance(campaign, dict) or campaign.keys() != {"wall_seconds", "tokens"}:
+            raise ValueError("campaign_budget requires exactly wall_seconds and tokens")
+        wall, tokens = campaign["wall_seconds"], campaign["tokens"]
+        if type(tokens) is not int or tokens <= 0 or not _finite_number(tokens):
+            raise ValueError("campaign_budget.tokens must be a positive integer")
+        if not _finite_number(wall) or wall <= 0:
+            raise ValueError("campaign_budget.wall_seconds must be finite and positive")
+        limit = ObserverBudget.from_task(wall, tokens, ratio, ratio)
+        normalized["campaign_budget"] = {"wall_seconds": int(wall) if wall == int(wall) else wall, "tokens": tokens}
         result.update(wall_seconds=limit.wall_cap, tokens=limit.tokens)
-    return result
+    return result, canonical_sha256(normalized)
 
 
 def _validate_packet(project, packet):
@@ -147,52 +167,131 @@ def _validate_packet(project, packet):
 
 
 def reserve_triage(state, *, project, packet, policy=None):
+    return _reserve(state, project, packet, {} if policy is None else policy, read_projection=None)
+
+
+def _reserve(state, project, packet, policy, *, read_projection):
     milestone = _validate_packet(project, packet)
+    decision = None
+    if read_projection is not None and "decision" in policy:
+        decision = policy.pop("decision")
+        if not isinstance(decision, dict):
+            raise ValueError("Invalid triage decision")
+    budget, policy_digest = _budget(policy)
     state.project(project)
-    policy = {} if policy is None else policy
-    budget = _budget(policy)
-    policy_digest = canonical_sha256(policy)
+    fields = _decision_fields(state, packet, decision, read_projection) if decision is not None else {}
     oid = optimization_id(project, milestone, packet["incident_id"], policy_digest)
-    blob = blobs.put_blob(state, _encode(packet), "application/json")
+    payload = _encode(packet)
     doc = {"id": oid, "project": project, "incident_id": packet["incident_id"], "milestone_id": milestone,
-           "policy_digest": policy_digest, "packet_blob": blob, "budget": budget, "revision": 1,
+           "policy_digest": policy_digest, "packet_blob": sha256_bytes(payload), "budget": budget, "revision": 1,
            "status": "reserved", "execution_authorized": False,
            "triage": {"mode": "task-mcp", "triage_skill_role": "rsi_triage", "write": [], "shell": False, "network": []}}
     with state.transaction() as db:
-        inserted = db.execute("INSERT INTO optimizations VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
-                              (oid, project, _encode(doc).decode())).rowcount
-        if inserted:
-            return doc
-        prior = _load(db, oid)
-        if _interrupted(prior):
-            return _save(db, prior, "reconciliation_required", interrupted=prior["status"])
-        return prior
+        row = db.execute("SELECT document FROM optimizations WHERE id=?", (oid,)).fetchone()
+        if row:
+            doc = json.loads(row[0])
+            if fields and doc["status"] != "reserved":
+                if canonical_json_bytes({k: doc.get(k) for k in fields}) != canonical_json_bytes(fields):
+                    raise ValueError("Conflicting triage decision for the same incident and policy")
+                fields = {}
+            if _interrupted(doc):
+                return _save(db, doc, "reconciliation_required", interrupted=doc["status"])
+        else:
+            db.execute("INSERT INTO optimizations VALUES (?,?,?)", (oid, project, _encode(doc).decode()))
+        if read_projection is not None and decision is None and doc["status"] == "reserved":
+            tags = {g["decision"] for g in packet["incidents"]}
+            if "admitted" not in tags:
+                reason = "guard_worked" if tags == {"guard_worked"} else "insufficient_evidence"
+                fields = {"decision_kind": "NoChange", "reason": reason}
+        result = _record_decision(state, db, doc, fields) if fields else doc
+        # Publish only after eligibility and the expanded decision fit, under the same writer lock.
+        blobs.put_blob(state, payload, "application/json", db=db)
+        return result
+
+
+def _lease_expiry(started, timeout):
+    try:
+        return started + timedelta(seconds=3 * timeout + 60)
+    except OverflowError as error:
+        raise ValueError("Replay timeout exceeds the supported lease") from error
 
 
 def _lease(timeout):
-    started = datetime.now(UTC)
     pid = os.getpid()
     owner = {"pid": pid, "host": socket.gethostname(), "nonce": secrets.token_hex(16)}
     if sys.platform == "linux":
         owner.update(process_identity.identity(pid))
+    started = datetime.now(UTC)
     return {"verification_owner": owner, "verification_started_at": started.isoformat(),
-            "verification_lease_expires_at": (started + timedelta(seconds=3 * timeout + 60)).isoformat()}
+            "verification_lease_expires_at": _lease_expiry(started, timeout).isoformat()}
+
+
+def _local_linux_owner(owner):
+    return (sys.platform == "linux" and owner is not None and owner.get("host") == socket.gethostname()
+            and {"start_ticks", "boot_id"} <= owner.keys())
 
 
 def _interrupted(doc):
     if doc["status"] not in {"building", "verifying"} or "verification_blob" in doc:
         return False
     owner = doc.get("verification_owner")
-    if not owner or datetime.fromisoformat(doc["verification_lease_expires_at"]) <= datetime.now(UTC):
+    if not owner:
         return True
-    if owner["host"] != socket.gethostname() or sys.platform != "linux":
-        return False
+    if not _local_linux_owner(owner):
+        return datetime.fromisoformat(doc["verification_lease_expires_at"]) <= datetime.now(UTC)
     try:
-        return not process_identity.identity(owner["pid"]).items() <= owner.items()
+        live = process_identity.identity(owner["pid"])
     except (FileNotFoundError, ProcessLookupError, ValueError):
         return True
     except OSError:
         return False
+    return any(owner.get(key) != value for key, value in live.items())
+
+
+def _scratch_path(state, doc):
+    # Never accept a path from a persisted record. Each verification has a fresh owner nonce.
+    return state.root / "tmp" / ("rsi-" + canonical_sha256([doc["id"], doc["verification_owner"]]))
+
+
+def _remove_scratch(path, directory_fd):
+    if directory_fd is None:
+        def retry_readonly(remove, name, error):
+            target = Path(name)
+            if (not isinstance(error, PermissionError) or remove not in (os.unlink, os.rmdir)
+                    or not target.is_relative_to(path) or ".." in target.parts):
+                raise error
+            with fixed_directory(target.parent, "Replay scratch"):
+                if is_link(target) or target.stat().st_nlink > 1:
+                    raise error
+                target.chmod(0o700 if target.is_dir() else 0o600)
+                remove(target)
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=retry_readonly)
+        else:
+            # Python 3.11 supplies exc_info to the third argument instead of the exception.
+            shutil.rmtree(path, False, lambda remove, name, info: retry_readonly(remove, name, info[1]))
+    elif not remove_tree_at(directory_fd, path.name):
+        raise OSError("Could not safely remove replay scratch directory")
+
+
+@contextmanager
+def _scratch(state, doc):
+    path = _scratch_path(state, doc)
+    with fixed_directory(path.parent, "Replay scratch", create=True) as fd:
+        os.mkdir(path if fd is None else path.name, mode=0o700, dir_fd=fd)
+        try:
+            yield path
+        finally:
+            _remove_scratch(path, fd)
+
+
+def _cleanup_interrupted(state, doc):
+    if not _local_linux_owner(doc.get("verification_owner")):
+        return
+    path = _scratch_path(state, doc)
+    with suppress(FileNotFoundError), fixed_directory(path.parent, "Replay scratch") as fd:
+        _remove_scratch(path, fd)
 
 
 def reconcile_optimization(state, *, optimization_id, expected_revision, resolution):
@@ -200,8 +299,9 @@ def reconcile_optimization(state, *, optimization_id, expected_revision, resolut
         raise ValueError("Expected abort or retry")
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
-        if doc["status"] != "reconciliation_required":
+        if doc["status"] != "reconciliation_required" and not _interrupted(doc):
             raise ValueError("Expected interrupted optimization")
+        _cleanup_interrupted(state, doc)
         if resolution == "abort":
             return _save(db, doc, "rejected", resolution=resolution)
         reservation = {key: doc[key] for key in ("id", "project", "incident_id", "milestone_id", "policy_digest",
@@ -214,20 +314,30 @@ def _allowed(state, db, project, key, discriminator):
         AND json_extract(document,'$.hypothesis_key')=?
         AND json_extract(document,'$.status') IN ('rejected','reverted') LIMIT 1""", (project, _digest(key))).fetchone()
     if prior or discriminator is not None:
-        if not isinstance(discriminator, dict) or discriminator.get("kind") not in _DISCRIMINATORS:
-            raise ValueError("Reopening a negative hypothesis requires a causal discriminator")
-        digest = _digest(discriminator.get("evidence_digest"))
-        blobs.verify_blob(state, digest)
+        _verify_discriminator(state, discriminator)
+
+
+def _verify_discriminator(state, discriminator):
+    if (not isinstance(discriminator, dict) or discriminator.keys() != {"kind", "evidence_digest"}
+            or not isinstance(discriminator["kind"], str) or discriminator["kind"] not in _DISCRIMINATORS):
+        raise ValueError("Reopening a negative hypothesis requires a causal discriminator")
+    blobs.verify_blob(state, _digest(discriminator["evidence_digest"]))
 
 
 def _proposal(packet, proposal):
+    allowed = {"layer", "applicability_scope", "causal_signature", "target_identity", "intervention_class",
+               "canonical_intervention", "hypothesis_key", "cluster_key", "incumbent_digest", "sibling_sweep",
+               "causal_discriminator"}
+    if proposal.keys() - allowed:
+        raise ValueError("Unexpected proposal fields")
     layer = proposal.get("layer")
     if not isinstance(layer, str) or layer not in INTERVENTION_LAYERS:
         raise ValueError("Expected exactly one intervention layer")
     scope = proposal.get("applicability_scope")
     if not isinstance(scope, dict) or not scope or scope.keys() - {"workflow", "node", "project"}:
         raise ValueError("Unsupported applicability scope")
-    if scope.get("project", packet["project"]) != packet["project"] or not all(_text(v) for v in scope.values()):
+    scope = {k: _text(v) for k, v in scope.items()}
+    if scope.get("project", packet["project"]) != packet["project"]:
         raise ValueError("Invalid applicability scope")
     fields = {k: _text(proposal.get(k)) for k in ("causal_signature", "target_identity", "intervention_class")}
     change = _semantic(proposal.get("canonical_intervention"))
@@ -246,49 +356,49 @@ def _proposal(packet, proposal):
             "causal_discriminator": proposal.get("causal_discriminator")}
 
 
+def _decision_fields(state, packet, decision, read_projection):
+    kind = decision.get("decision_kind")
+    reason = decision.get("reason")
+    if kind == "NoChange" and decision.keys() == {"decision_kind", "reason"}:
+        if not isinstance(reason, str) or reason not in NO_CHANGE_REASONS:
+            raise ValueError("Expected NoChange with a valid reason")
+        return decision
+    if kind != "RsiProposal" or decision.keys() != {"decision_kind", "proposal"} or not isinstance(decision["proposal"], dict):
+        raise ValueError("Expected NoChange with a valid reason or one RsiProposal")
+    fields = _proposal(packet, decision["proposal"])
+    fields["evidence_refs"] = incident_clusters.verify_triage_evidence(
+        state, packet, fields["cluster_key"], read_projection=read_projection)
+    fields["failure_classes"] = sorted({item["taxonomy"] for item in packet["incidents"]})
+    return {"decision_kind": kind, **fields}
+
+
+def _record_decision(state, db, doc, fields):
+    if doc["status"] not in {"reserved", "diagnosing"}:
+        raise ValueError("Decision already recorded")
+    if fields["decision_kind"] == "NoChange":
+        return _save(db, doc, "no_change", **fields)
+    _allowed(state, db, doc["project"], fields["hypothesis_key"], fields["causal_discriminator"])
+    if doc["status"] == "reserved":
+        doc = _save(db, doc, "diagnosing")
+    return _save(db, doc, "proposed", **fields)
+
+
 def record_triage_decision(state, *, optimization_id, expected_revision, decision_kind, read_projection, **decision):
     incident_clusters.require_projection_reader(read_projection)
-    if decision_kind == "NoChange" and decision.get("reason") in NO_CHANGE_REASONS and set(decision) == {"reason"}:
-        return _transition(state, optimization_id, expected_revision, {"reserved", "diagnosing"}, "no_change",
-                           decision_kind=decision_kind, **decision)
-    if decision_kind != "RsiProposal" or set(decision) != {"proposal"} or not isinstance(decision["proposal"], dict):
-        raise ValueError("Expected NoChange with a valid reason or one RsiProposal")
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
     packet = json.loads(blobs.get_blob(state, doc["packet_blob"]))
-    fields = _proposal(packet, decision["proposal"])
-    fields.update(
-        evidence_refs=incident_clusters.verify_triage_evidence(
-            state, packet, fields["cluster_key"], read_projection=read_projection),
-        failure_classes=sorted({item["taxonomy"] for item in packet["incidents"]}),
-    )
+    fields = _decision_fields(state, packet, {"decision_kind": decision_kind, **decision}, read_projection)
     with state.transaction() as db:
-        current = _load(db, optimization_id, expected_revision)
-        if current["status"] not in {"reserved", "diagnosing"}:
-            raise ValueError("Decision already recorded")
-        _allowed(state, db, doc["project"], fields["hypothesis_key"], fields["causal_discriminator"])
-        if current["status"] == "reserved":
-            current = _save(db, current, "diagnosing")
-        return _save(db, current, "proposed", decision_kind=decision_kind, **fields)
+        return _record_decision(state, db, _load(db, optimization_id, expected_revision), fields)
 
 
 def triage_packet(state, *, packet, read_projection, project=None, policy=None):
     incident_clusters.require_projection_reader(read_projection)
+    if policy is not None and not isinstance(policy, dict):
+        raise ValueError("Expected a JSON policy object")
     policy = dict(policy or {})
-    decision = policy.pop("decision", None)
-    doc = reserve_triage(state, project=project or packet.get("project"), packet=packet, policy=policy)
-    if doc["status"] != "reserved":
-        return doc
-    if decision is None:
-        tags = {g["decision"] for g in packet["incidents"]}
-        if "admitted" in tags:
-            return doc
-        reason = "guard_worked" if tags == {"guard_worked"} else "insufficient_evidence"
-        decision = {"decision_kind": "NoChange", "reason": reason}
-    if not isinstance(decision, dict) or "decision_kind" not in decision:
-        raise ValueError("Invalid triage decision")
-    return record_triage_decision(state, optimization_id=doc["id"], expected_revision=doc["revision"],
-                                  read_projection=read_projection, **decision)
+    return _reserve(state, project or packet.get("project"), packet, policy, read_projection=read_projection)
 
 
 def list_optimizations(state, *, project=None):
@@ -340,9 +450,30 @@ def _sign(key, receipt):
     return hmac.digest(key, _encode(receipt), "sha256").hex()
 
 
+def _valid_ledger(ledger):
+    return (isinstance(ledger, dict) and ledger.keys() == {"incremental_cost", "avoided_failure"}
+            and _finite_number(ledger["incremental_cost"])
+            and isinstance(ledger["avoided_failure"], str) and bool(ledger["avoided_failure"].strip()))
+
+
+def _preflight(replay, timeout):
+    if not _finite_number(timeout) or timeout <= 0:
+        raise ValueError("Expected a finite positive replay timeout")
+    if not _finite_number(replay.delta_cost):
+        raise ValueError("Expected a finite --delta-cost")
+    if replay.ledger is not None:
+        check_document_tree({"ledger": replay.ledger}, "Verification receipt")
+        # Leave room for the signed bindings, verdict and all three child exit codes.
+        if len(_encode(replay.ledger)) > MAX_OUTPUT_BYTES - 1024:
+            raise ValueError("Ledger exceeds the signed receipt size limit")
+        if not _valid_ledger(replay.ledger):
+            raise ValueError("Expected a ledger with finite incremental_cost and non-empty avoided_failure")
+    # Check both timedelta and datetime overflow without starting the lease.
+    _lease_expiry(datetime.now(UTC), timeout)
+
+
 def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision, replay: CandidateReplay, timeout: float = 30):
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("Invalid replay timeout")
+    _preflight(replay, timeout)
     before, after, verifier = map(_artifact, (replay.before, replay.after, replay.verifier))
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
@@ -352,7 +483,8 @@ def verify_candidate_in_subprocess(state, *, optimization_id, expected_revision,
     selected, verifier_digest = blobs.put_blob(state, after), blobs.put_blob(state, verifier)
     with state.transaction() as db:
         building = _save(db, doc, "building")
-        verifying = _save(db, building, "verifying", candidate_digest=selected, verifier_digest=verifier_digest, **_lease(timeout))
+        lease = _lease(timeout)
+        verifying = _save(db, building, "verifying", candidate_digest=selected, verifier_digest=verifier_digest, **lease)
     try:
         return _verify(state, verifying, replay, (before, after, verifier), timeout)
     except BaseException:
@@ -368,9 +500,9 @@ def _verify(state, verifying, replay, artifacts, timeout):
     optimization_id, selected = verifying["id"], verifying["candidate_digest"]
     codes = {}
     immutable = True
-    with tempfile.TemporaryDirectory() as scratch:
+    with _scratch(state, verifying) as scratch:
         for phase, payload in (("before", before), ("after", after), ("control", after)):
-            codes[phase], unchanged = _run_replay(Path(scratch), phase, payload, verifier, timeout)
+            codes[phase], unchanged = _run_replay(scratch, phase, payload, verifier, timeout)
             immutable &= unchanged and _artifact(replay.verifier) == verifier
     receipt = {"optimization_id": optimization_id, "revision": verifying["revision"] + 1, "selected_digest": selected,
                "incumbent_digest": verifying["incumbent_digest"], "verifier_digest": verifying["verifier_digest"],
@@ -378,6 +510,7 @@ def _verify(state, verifying, replay, artifacts, timeout):
                "reported_cost_complete": replay.reported_cost_complete, "delta_cost": replay.delta_cost,
                "path_b_authorized": replay.path_b_authorized, "ledger": replay.ledger}
     # Seal after child cleanup. A lost response can recover this exact receipt without rerunning.
+    receipt["verdict"] = _verdict(receipt)
     key = secrets.token_bytes(32)
     signed = {**receipt, "signature": _sign(key, receipt)}
     receipt_digest = blobs.put_blob(state, _encode(signed), "application/json")
@@ -392,9 +525,7 @@ def _verify(state, verifying, replay, artifacts, timeout):
 
 def _valid_tradeoff(receipt, delta):
     ledger = receipt.get("ledger")
-    return (receipt.get("path_b_authorized") is True and isinstance(ledger, dict)
-            and type(ledger.get("incremental_cost")) in (int, float) and ledger["incremental_cost"] == delta
-            and isinstance(ledger.get("avoided_failure"), str) and bool(ledger["avoided_failure"].strip()))
+    return receipt.get("path_b_authorized") is True and _valid_ledger(ledger) and ledger["incremental_cost"] == delta
 
 
 def _verdict(receipt):
@@ -405,15 +536,18 @@ def _verdict(receipt):
     if receipt.get("exit_codes") != {"before": 1, "after": 0, "control": 0}:
         return "rejected"
     delta = receipt.get("delta_cost")
-    if type(delta) not in (float, int) or not math.isfinite(delta):
+    if not _finite_number(delta):
         return "inconclusive"
     return "eligible" if delta <= 0 or _valid_tradeoff(receipt, delta) else "rejected"
 
 
-def _authenticate(state, doc, verification, selected):
-    if doc["status"] not in {"verifying", "eligible"} or canonical_sha256(verification) != doc.get("verification_blob"):
+def _authenticate(state, doc, selected):
+    if doc["status"] not in {"verifying", "eligible"} or "verification_blob" not in doc:
         raise ValueError("Invalid verification receipt or state")
-    receipt = json.loads(blobs.get_blob(state, doc["verification_blob"]))
+    signed = json.loads(blobs.get_blob(state, doc["verification_blob"]))
+    if canonical_sha256(signed) != doc["verification_blob"]:
+        raise ValueError("Invalid verification receipt or state")
+    receipt = signed.copy()
     signature = _digest(receipt.pop("signature", None))
     if not hmac.compare_digest(_sign(blobs.get_blob(state, doc["key_blob"]), receipt), signature):
         raise ValueError("Invalid verification signature")
@@ -422,7 +556,19 @@ def _authenticate(state, doc, verification, selected):
     if selected != doc["candidate_digest"] or any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("Verification receipt binding mismatch")
     blobs.get_blob(state, selected)
-    return _verdict(receipt)
+    verdict = _verdict(receipt)
+    if receipt.get("verdict") != verdict:
+        raise ValueError("Verification verdict mismatch")
+    return verdict, signed
+
+
+def verification_receipt(state, *, optimization_id, expected_revision):
+    """Recover the signed handoff after losing the verifier output."""
+    doc = state.read_query(lambda db: _load(db, optimization_id, expected_revision))
+    if "verification_blob" not in doc:
+        raise ValueError("No sealed verification receipt")
+    _, signed = _authenticate(state, doc, doc["candidate_digest"])
+    return signed
 
 
 def _head(db, doc):
@@ -464,7 +610,9 @@ class Promotion:
 def record_verification_and_adopt(state, *, optimization_id, expected_revision, promotion: Promotion):
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
-    status = _authenticate(state, doc, promotion.verification_receipt, _digest(promotion.selected_digest))
+    if canonical_sha256(promotion.verification_receipt) != doc.get("verification_blob"):
+        raise ValueError("Invalid verification receipt or state")
+    status, _ = _authenticate(state, doc, _digest(promotion.selected_digest))
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] == "verifying":
@@ -493,10 +641,13 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
 
 
 def revert_adoption(state, *, optimization_id, expected_revision, reason):
+    reason = _text(reason)
+    if len(canonical_json_bytes(reason)) > 2048 + 2:  # Include the two JSON string delimiters.
+        raise ValueError("Revert reason exceeds 2048 bytes after JSON escaping")
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
         _require_head(db, doc)
-        reverted = _save(db, doc, "reverted", reason=_text(reason), reverted_at=now(),
+        reverted = _save(db, doc, "reverted", reason=reason, reverted_at=now(),
                          selected_digest=doc["incumbent_digest"])
         head = _head(db, doc)
         if (not head or head["selected_digest"] != reverted["selected_digest"]

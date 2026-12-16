@@ -20,7 +20,7 @@ import pytest
 from fixtures.autopilot_support import record_native_failure, trial_review
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.agents import backends, mcp_resources, mcp_scope, mcp_view, run_admission, run_inspection, runs
+from ergora.agents import backends, mcp, mcp_resources, mcp_scope, mcp_view, run_admission, run_inspection, runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.autopilot import (
@@ -98,10 +98,7 @@ def _stage_minimal_scope(tmp_path: Path) -> tuple[dict[str, Any], Path, Path]:
     raw = json.dumps(scope_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
     scope_path.write_bytes(raw)
     digest = __import__("hashlib").sha256(raw).hexdigest()
-    server = {
-        "command": sys.executable,
-        "args": ["-I", "-m", "ergora.agents.mcp", str(scope_path), digest, str(audit_path)],
-    }
+    server = mcp.launch({"path": str(scope_path), "sha256": digest}, audit_path)
     return server, scope_path, audit_path
 
 
@@ -1637,6 +1634,15 @@ def test_stop_interrupts_missing_commit_or_helper_error(tmp_path, monkeypatch, c
             tmp_path / "run", tmp_path / "repo", commit, stop_requested=lambda: calls == fail_at,
         )
     assert calls == fail_at
+
+
+def test_isolated_repo_helpers_disable_bytecode() -> None:
+    script = "import sys; print(sys.flags.isolated, sys.flags.dont_write_bytecode)"
+    native = ws_helper._run_bounded_repo_helper(script, [], max_out_bytes=64, deadline=None, stop_requested=None)
+    gated = ws_helper._run_bounded_repo_helper_windows(
+        script, [], dict(os.environ), ws_helper.HelperLimits(64, time.monotonic() + 30, None, None))
+    for ok, output, truncated, error in (native, gated):
+        assert ok and not truncated and output.strip() == b"1 1", error
 
 
 @_LINUX_WORKSPACE

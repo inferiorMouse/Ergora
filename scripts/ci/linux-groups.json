@@ -24,6 +24,7 @@
       "tests/test_console_role_matrix.py",
       "tests/test_docs_terminal_demos.py",
       "tests/test_document_corrections.py",
+      "tests/test_exp_custody_hardening.py",
       "tests/test_graph_receipts.py",
       "tests/test_large_artifacts.py",
       "tests/test_leaf_input_projections.py",
@@ -100,7 +101,8 @@
       "tests/test_services.py",
       "tests/test_task_mcp.py",
       "tests/test_workflow_definitions.py",
-      "tests/test_workflow_packages.py"
+      "tests/test_workflow_packages.py",
+      "tests/test_workspace_cleanup.py"
     ]
   ]
 }

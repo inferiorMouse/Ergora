@@ -1288,7 +1288,7 @@ print(json.dumps(dict(parameters=p, paired_samples=pairs, quality_passed=rejecti
     assert len(list((state.root / "graph-jobs").glob("*/submit-attempt.json"))) == 2
 
 
-def test_legacy_local_benchmark_request_bytes(monkeypatch):
+def test_local_benchmark_request_bytes(monkeypatch):
     from types import SimpleNamespace
 
     from ergora.autopilot import benchmark
@@ -1298,8 +1298,9 @@ def test_legacy_local_benchmark_request_bytes(monkeypatch):
     req = {"command": ["/worker/python", "/inputs/driver.py"], "timeout_seconds": 10}
     rule = {"benchmark": {"request": req, "capability": "job.local", "driver_sha256": "d"*64, "driver_arg": 1}}
     binding = {"capability": "job.local", "request": req, "intent": {**req, "working_directory": "/workspace", "provider": "local"}}
-    # Includes the literal launcher source frozen into previously issued requests.
-    assert canonical_sha256(benchmark.effective_binding(binding, rule, {"mode": "trial"})) == "83328aa5a8613fedcc4d7727a66138747266ce970c95e6a71f4821bbf5636ffb"
+    bound = benchmark.effective_binding(binding, rule, {"mode": "trial"})
+    assert bound["request"]["command"][:4] == ["/worker/python", "-I", "-B", "-c"]
+    assert canonical_sha256(bound) == "6b94f44ebac93314f4196e9ae4c73e8973e208006c3f7dd442d52f9b11991755"
 
 
 @pytest.mark.parametrize(("field", "value"), [

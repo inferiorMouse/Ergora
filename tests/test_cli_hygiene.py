@@ -80,6 +80,21 @@ def test_cli_help_with_closed_stdout_pipe_exits_cleanly(command: list[str]) -> N
     assert stderr == "", f"Help broken pipe emitted unexpected stderr: {stderr!r}"
 
 
+@pytest.mark.parametrize("command", (["workflow", "autopilot", "chat"], ["ui", "terminal"]))
+@pytest.mark.parametrize("unbuffered", [False, True])
+def test_interactive_closed_stdout_leaves_queued_stop_unread(tmp_path, command, unbuffered):
+    argv = [sys.executable, *(["-u"] if unbuffered else []), "-m", "ergora", "--home", str(tmp_path), *command]
+    reader, writer = os.pipe()
+    os.close(reader)
+    source, queue = os.pipe()
+    with os.fdopen(writer, "wb") as output, os.fdopen(source, "rb") as commands:
+        with os.fdopen(queue, "wb", buffering=0) as pending:
+            pending.write(b"stop\n")
+            result = subprocess.run(argv, stdin=commands, stdout=output, stderr=subprocess.PIPE, timeout=15, check=False)
+        assert (result.returncode, result.stderr) == (0, b"")
+        assert commands.read() == b"stop\n"
+
+
 def test_cli_main_catches_in_process_broken_pipe_without_stderr(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

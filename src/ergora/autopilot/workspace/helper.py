@@ -219,7 +219,7 @@ def _run_bounded_repo_helper_windows(snippet: str, args: list[str], env: dict[st
     from contextlib import nullcontext
 
     job_ctx: Any = windows_job.Job() if sys.platform == "win32" else nullcontext(None)
-    cmd = [sys.executable, "-I", "-S", "-c", _WINDOWS_GATE_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
+    cmd = [sys.executable, "-I", "-B", "-S", "-c", _WINDOWS_GATE_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
     output, errors, failures = [], [], []
     readers = []
     try:
@@ -330,7 +330,7 @@ def _run_bounded_repo_helper(
     if os.name != "posix":
         return _run_bounded_repo_helper_windows(snippet, args, env, limits)
     # -I -S prevents candidate-cwd module shadowing, user site hooks, and PYTHON* env injection.
-    cmd = [sys.executable, "-I", "-S", "-c", _POSIX_ISOLATED_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
+    cmd = [sys.executable, "-I", "-B", "-S", "-c", _POSIX_ISOLATED_BOOTSTRAP, str(IMPORT_ROOT), snippet, *args]
     owner = _HelperOwner()
     if sys.platform == "linux":
         process, control_w, cleanup_r, startup_outcome, _, _, _ = subreaper.spawn_linux_subreaper_process(

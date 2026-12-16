@@ -323,15 +323,27 @@ git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assign
 
 ## 故障决策
 
-运行 `ergora exp triage --packet incident/incident-packet.json` 重新核验封存包，并为已准入的故障预留记录。宿主把只读 Task MCP 合约和观察预算写入现有 v2 优化表。使用内置 `ergora-rsi-triage` 技能读取原始事件切片，通过 `--policy` 传入带有 `decision` 字段的 JSON 对象。两次调用使用相同预算设置。可选的 `campaign_budget` 包含 `tokens` 和 `wall_seconds`，份额上限为 5%。此命令不会调用模型服务或启动构建。
+运行 `ergora exp triage --packet incident/incident-packet.json` 重新核验封存包，并为已准入的故障预留记录。宿主把只读 Task MCP 合约和观察预算写入现有 v2 优化表。使用内置 `ergora-rsi-triage` 技能读取原始事件切片，通过 `--policy` 传入带有 `decision` 字段的 JSON 对象。两次调用使用相同预算设置。可选的 `campaign_budget` 包含 `tokens` 和 `wall_seconds`，份额上限为 5%。分诊先校验预算和决策，再预留记录。重复提交规范化后相同的决策会返回原记录。同一事件和策略下提交不同的提案或理由会失败。此命令不会调用模型服务或启动构建。
 
 决策包含 `decision_kind`。选择 `NoChange` 时填写 `reason`，选择 `RsiProposal` 时提供单个 `proposal`。按技能所列字段填写，适用范围可限定项目、工作流或节点。重新提出被拒绝或已回退的假设，需要提供因果变化类型和已存证据摘要。用 `ergora exp decisions` 查看修订号和暂存的构建参数。中断后如无法确认执行结果，需要先核对记录。
 
-用 `ergora exp verify --id "$id" --expected-revision "$revision" --verifier check.py --before incumbent.py --after candidate.py --delta-cost 0 --reported-cost-complete --json > receipt.json` 保存签名回执。示例假定成本核算完整且增量为零。核验程序接收冻结文件路径以及 `replay` 或 `control`。复现原故障时应无诊断输出并返回 1，两次候选检查均应返回 0。宿主在本地保存制品和签名回执。Python 隔离模式和进程清理不提供操作系统沙箱。应保护状态目录，并由候选作者之外的人员管理核验程序。
+用 `ergora exp verify --id "$id" --expected-revision "$revision" --verifier check.py --before incumbent.py --after candidate.py --delta-cost 0 --reported-cost-complete --out receipt.json` 保存签名回执。示例假定成本核算完整且增量为零。核验程序接收冻结文件路径以及 `replay` 或 `control`。复现原故障时应无诊断输出并返回 1，两次候选检查均应返回 0。宿主在本地保存制品和签名回执。Python 隔离模式和进程清理不提供操作系统沙箱。应保护状态目录，并由候选作者之外的人员管理核验程序。
 
-使用 `ergora exp adopt` 提交回执、选定摘要和预期修订号，批准需加 `--approve`。成本增加时还需显式授权，并记录增量成本和避免的故障。选择和回退只更新本地托管记录。宿主改动通过 `config.inputs.extra.selected_digest` 绑定到后续运行。用 `ergora exp assess` 检查有效暴露。复发时系统建议降级，用 `ergora exp revert` 指定原因和预期修订号恢复原选择。
+核验输出包含判定结果的签名 JSON。若待采纳的回执丢失，用 `ergora exp decisions` 查出当前修订号，再运行 `ergora exp receipt --id "$id" --expected-revision "$revision" --out receipt.json`。命令会保留已有的不同内容文件。
 
-重新分诊会保留仍在执行的核验。宿主确认进程退出、租约到期或核验中断后，用 `ergora exp decisions` 取得处于 `reconciliation_required` 的记录和最新修订号。运行 `ergora exp reconcile --id "$id" --expected-revision "$revision" --resolution retry` 重新预留，或选择 `abort` 拒绝此次优化。重新提出假设和批准采用时都会校验证据的全部字节。评估和回退只接受当前选择的记录标识，即使两次选择的内容摘要相同。
+使用 `ergora exp adopt --verification receipt.json` 提交记录标识、选定摘要和预期修订号，批准需加 `--approve`。加上 `--strict` 后，若判定为拒绝或证据不足，命令会记录结果并以状态码 1 退出。成本增加时还需显式授权，并记录增量成本和避免的故障。选择和回退只更新本地托管记录。宿主改动通过 `config.inputs.extra.selected_digest` 绑定到后续运行。用 `ergora exp assess` 检查有效暴露。复发时系统建议降级，用 `ergora exp revert` 指定原因和预期修订号恢复原选择。
+
+中断后用 `ergora exp decisions` 取得最新修订号。在 Linux 上，恢复命令可直接识别已退出的本机核验进程并清理其专属临时目录，也会拒绝打断仍存活的核验进程。远端恢复依赖租约到期。运行 `ergora exp reconcile --id "$id" --expected-revision "$revision" --resolution retry` 重新预留，或选择 `abort` 拒绝此次优化。重新提出假设和批准采用时都会校验证据的全部字节。评估和回退只接受当前选择的记录标识，即使两次选择的内容摘要相同。
+
+仓库搜索会跳过前 64 KiB 含 NUL 的文件，从文件中部恢复时也会检查。符号读取接受声明范围内的绝对行号或字节偏移，`truncated` 为真时可继续翻页。恢复测试强制终止了 Linux 核验进程，覆盖重试和中止两种处理。Linux CI 分组已登记托管测试文件。
+
+检查、分诊和忽略提示中的命令会保留选定的状态目录。检查和分诊共用一个输出目录，其名称取决于聚类、项目、运行和里程碑。Task MCP 为 Python 声明建立索引时会抑制目标源码的转义警告。Task MCP 启动器、制品查询、本地基准包装进程、两种工作区辅助进程、隔离探测和 Linux 子进程回收器均在隔离模式下显式禁止写入字节码。
+
+分诊在同一事务内检查完整决定并保存事件包。提案的 60 KiB 限额不计恢复决定，修订号固定按一位数计算，重试时可用额度不变。完整记录仍限 64 KiB。回退原因经 JSON 转义后最多占 2,048 个 UTF-8 字节。核验前会拒绝格式错误的成本记录，原修订号仍可重试。制品准备完毕后，写事务在记录核验状态时启动租约。Linux 上，即使租约已到期，进程启动时间和系统启动标识均匹配的本机核验进程仍保留控制权。正常退出和中断恢复都能清理只读子目录。`exp` 以 UTF-8 输出 JSON 和 YAML，单次写入不完整时会继续写入剩余字节。标准输出管道关闭后，严格采用命令仍会返回已记录的失败状态码。
+
+本轮 Linux 源码验证覆盖 12 个测试文件，通过 948 项，跳过 4 项仅限 Windows 的进程测试。其中 Task MCP 通过 253 项，托管与分诊通过 37 项，核验与恢复通过 37 项，实验记录与经验通过 35 项，仓库治理与架构通过 120 项。其余 6 个文件通过 466 项，覆盖制品查询、后端、作业、进程、工作区和统一图循环。
+
+### 早期试点与验证记录
 
 离线试点使用合成故障回执和预先提供的分诊决定。原审核重试复现了相同输入摘要。修复后，剩余 140 字节时保留可核验的尝试前缀，剩余八字节时拒绝分派。保存的原模块、修正模块和正常对照分别在独立子进程中返回 1、0 和 0。本地决策从暴露不足到一次正常运行，再到两次有效运行中一次复发，最后回退。未调用真实模型服务，未在生产环境采纳或部署。
 

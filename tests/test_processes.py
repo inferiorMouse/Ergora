@@ -1379,6 +1379,7 @@ def test_linux_subreaper_detached_spawner_restarts_then_rejects_expired_request(
     proc, control, cleanup, outcome, *_ = spawn(argv, tmp_path, dict(os.environ), **_wrapper_options())
     try:
         assert outcome == "ok"
+        assert isinstance(proc.args, list) and proc.args[:4] == [sys.executable, "-I", "-B", "-c"]
     finally:
         confirmed = subreaper.stop_linux_subreaper_process(proc, control, cleanup_r=cleanup)
         proc.wait(timeout=5)

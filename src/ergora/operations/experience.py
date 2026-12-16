@@ -482,8 +482,13 @@ def triage_packet(state, *, packet, project=None, policy=None, budget_ratio=None
                               milestone=packet["milestone"])
     if fresh != packet:
         raise ValueError("Incident packet differs from verified source evidence")
+    if policy is not None and not isinstance(policy, dict):
+        raise ValueError("Expected a JSON policy object")
+    policy = dict(policy or {})
     if budget_ratio is not None:
-        policy = {**(policy or {}), "budget_ratio": budget_ratio}
+        if "budget_ratio" in policy and policy["budget_ratio"] != budget_ratio:
+            raise ValueError("Conflicting observer budget ratios")
+        policy["budget_ratio"] = budget_ratio
     return rsi_custody.triage_packet(state, project=project, packet=packet, policy=policy,
                                      read_projection=observer_input.read_incident_projection)
 

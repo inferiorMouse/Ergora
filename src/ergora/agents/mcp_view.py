@@ -427,18 +427,21 @@ class ResourceView:
         if unknown := options.keys() - mcp_paging.ReadOptions.__annotations__.keys():
             raise TypeError(f"Unknown read options: {sorted(unknown)}")
         start_line, end_line = options.get("start_line"), options.get("end_line")
+        if offset is not None and (start_line is not None or end_line is not None):
+            raise ValueError("Cannot combine start_line/end_line with offset")
+        mcp_paging._validate_line_bounds(start_line, end_line)
         if (symbol := options.get("symbol")) is not None:
-            if offset is not None or start_line is not None or end_line is not None:
-                raise ValueError("Cannot combine symbol with offset, start_line or end_line")
-            start_line, end_line = self._symbol_range(path, symbol)
-        return self._read_range(path, offset, max_bytes, start_line, end_line)
+            first, last = self._symbol_range(path, symbol)
+            if any(line is not None and not first <= line <= last for line in (start_line, end_line)):
+                raise ValueError(f"Read lines outside symbol range [{first}, {last}]")
+            start_line, end_line = start_line or first, end_line or last
+        return self._read_range(path, offset, max_bytes, (start_line, end_line))
 
     def _read_range(self, path: str, offset: int | None, max_bytes: int | None,
-                    start_line: int | None, end_line: int | None) -> dict:
+                    lines: tuple[int | None, int | None]) -> dict:
         canonical = self._resolve_read_uri(path)
+        start_line, end_line = lines
         line_mode = start_line is not None or end_line is not None
-        if line_mode and offset is not None:
-            raise ValueError("Cannot combine start_line/end_line with offset")
         if max_bytes is not None:
             contracts.validate(max_bytes, {"type": "integer", "minimum": 1, "maximum": git_blobs._PAGE_BYTES}, "Read page size")
         effective_max_bytes = git_blobs._PAGE_BYTES if max_bytes is None else max_bytes
@@ -447,11 +450,8 @@ class ResourceView:
         if isinstance(content, mcp_resources._GitBlobResource):
             details = {**details, "sha256": content.sha256}
         size = details["size"]
-        if line_mode:
-            mcp_paging._validate_line_bounds(start_line, end_line)
-        else:
-            byte_start = 0 if offset is None else offset
-            contracts.validate(byte_start, {"type": "integer", "minimum": 0, "maximum": size}, "Read offset")
+        if offset is not None:
+            contracts.validate(offset, {"type": "integer", "minimum": 0, "maximum": size}, "Read offset")
 
         block_cache: dict[int, bytes] = {}
         read_block = self._block_reader(content, size, block_cache)
@@ -460,6 +460,11 @@ class ResourceView:
         )
         if line_mode:
             byte_start, requested_end, start_line_at_offset = mcp_paging._resolve_line_range(line_index, start_line, end_line, read_block)
+            if offset is not None:
+                if not byte_start <= offset <= requested_end:
+                    raise ValueError(f"Read offset outside symbol byte range [{byte_start}, {requested_end}]")
+                byte_start = offset
+                start_line_at_offset = mcp_paging._start_line_for_byte_offset(offset, size, line_index, read_block)
             snap_lines = True
         else:
             byte_start = 0 if offset is None else offset
@@ -493,6 +498,7 @@ class ResourceView:
             size=size,
             window=window,
             window_truncated=window_truncated,
+            range_end=requested_end if end_line is not None else None,
             peek_byte=peek_byte,
             limit=self.max_response_bytes,
             enforce_limit=self._enforce_response_limit,

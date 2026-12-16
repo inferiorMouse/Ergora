@@ -179,7 +179,7 @@ def spawn_linux_subreaper_process(
             if lock_fd is not None:
                 pass_fds.append(lock_fd)
             wrapper_argv = [
-                sys.executable, "-I", "-c", _SUBREAPER_BOOTSTRAP_CODE,
+                sys.executable, "-I", "-B", "-c", _SUBREAPER_BOOTSTRAP_CODE,
                 package_root, str(os.getpid()), str(req_fd), str(control_r), str(startup_w), str(cleanup_w),
             ]
             popen_kwargs: dict[str, Any] = {

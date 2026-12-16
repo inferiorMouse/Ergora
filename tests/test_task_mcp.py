@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
@@ -62,6 +63,17 @@ from ergora.storage.state import State
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 READ = {"read": ["definitions", "workspace"], "write": [], "shell": False, "network": []}
 LIMITS = {"depth": 8, "instances": 128, "concurrency": 4, "material_bytes": 262144}
+
+
+def test_task_mcp_isolated_launcher_disables_bytecode(tmp_path):
+    scope = {"path": str(tmp_path / "scope"), "sha256": "a" * 64}
+    audit = tmp_path / "audit"
+    config = task_mcp.launch(scope, audit)
+    assert config["args"][:4] == ["-I", "-B", "-m", "ergora.agents.mcp"]
+    assert mcp_cleanup.launch_scope(config) == (Path(scope["path"]), scope["sha256"], audit)
+    config["args"].remove("-B")
+    with pytest.raises(ValueError, match="launcher"):
+        mcp_cleanup.launch_scope(config)
 
 
 def _wire_size(payload: dict) -> int:
@@ -1851,7 +1863,7 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path)
     config = task_mcp.launch(scope, audit)
     # Exercise this checkout even when the isolated interpreter has a different installed wheel.
     entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp',run_name='__main__')"
-    config["args"] = ["-I", "-c", entry, str(IMPORT_ROOT), *config["args"][3:]]
+    config["args"] = ["-I", "-B", "-c", entry, str(IMPORT_ROOT), *config["args"][-3:]]
 
     async def read(stderr):
         async with (
@@ -1913,7 +1925,7 @@ def test_external_scope_slice_query_and_audit_over_stdio(scoped, tmp_path):
     document = json.loads(path.read_bytes())
     config = task_mcp.launch(scope, tmp_path / "audit")
     entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp',run_name='__main__')"
-    config["args"] = ["-I", "-c", entry, str(IMPORT_ROOT), *config["args"][3:]]
+    config["args"] = ["-I", "-B", "-c", entry, str(IMPORT_ROOT), *config["args"][-3:]]
     sql = "SELECT max(us) AS slowest FROM durations"
 
     async def exercise(stderr):
@@ -2603,7 +2615,7 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
             import json, os, subprocess, sys
 
             mcp_python, scope_path, scope_sha, audit_path = sys.argv[1:5]
-            mcp_cmd = [mcp_python, "-I", "-m", "ergora.agents.mcp", scope_path, scope_sha, audit_path]
+            mcp_cmd = [mcp_python, "-I", "-B", "-m", "ergora.agents.mcp", scope_path, scope_sha, audit_path]
             child = subprocess.Popen(mcp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             assert child.stdin is not None and child.stdout is not None
             def send(msg):
@@ -4199,12 +4211,9 @@ def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceili
     assert utf8_hit["preview"].startswith("...") and utf8_hit["preview"].endswith("...")
     assert "NEEDLE" in utf8_hit["preview"] and "\ufffd" not in utf8_hit["preview"]
 
-    # Binary / non-UTF-8 surrounding bytes decode safely via errors="replace" without blowing page limit.
-    bin_hits = by_uri["repo/03_binary.bin"]
-    assert [h["line"] for h in bin_hits] == [2, 3]
-    assert "prefix NEEDLE" in bin_hits[0]["preview"] and "\ufffd" in bin_hits[0]["preview"]
-    assert bin_hits[1]["preview"].startswith("...") and "NEEDLE" in bin_hits[1]["preview"]
-    assert "\ufffd" in bin_hits[1]["preview"]
+    # NUL marks the entire file, including matches beyond its first block.
+    assert "repo/03_binary.bin" not in by_uri
+    assert page["skipped_files"] == [{"uri": "repo/03_binary.bin", "size": len(binary_multiline), "reason": "binary"}]
 
     # Genuinely malformed bytes at exact clip boundaries emit replacement chars instead of being dropped.
     edge_hits = by_uri["repo/04_malformed_edges.bin"]
@@ -4224,7 +4233,7 @@ def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceili
 def test_grep_shrinks_single_hit_preview_when_long_escaped_uri_fits_list_admission(
     tmp_path: Path, limit: int, rel_path: str, match_at_end: bool,
 ):
-    payload = (b"\x00" * 70_000 + b"X") if match_at_end else (b"X" + b"\x00" * 70_000)
+    payload = (b"\x01" * 70_000 + b"X") if match_at_end else (b"X" + b"\x01" * 70_000)
     scope_doc = _seal_repo_view(
         tmp_path,
         f"grep-tight-{limit}-{'end' if match_at_end else 'start'}",
@@ -4304,7 +4313,7 @@ def test_grep_reuses_verified_blocks_per_call_and_detects_preview_block_tamperin
     assert resumed_page["hits"][0]["offset"] == 3 * git_blobs._PAGE_BYTES - 10
     assert 1 <= resumed_peak <= 3
 
-    # Mutate block 0 (reached ONLY by preview, not by the [65536, 65636) scan); next grep call must detect it.
+    # Mutate block 0 used by the sniff and preview. The next call must detect it.
     target = Path(scope_doc["repo_view"]["root"]) / "dense.txt"
     target.chmod(0o600)
     with target.open("r+b") as stream:
@@ -6815,6 +6824,17 @@ def test_undelivered_repository_read_precedes_incomplete_attachment(tmp_path):
         mcp_audit.verify_reads(doc, json.dumps(event).encode(), delivered_output_digests=frozenset())
 
 
+def test_python_outline_does_not_emit_target_escape_warnings(tmp_path):
+    source = b"def pattern():\n    return '\\-\\ '\n"
+    document = _seal_repo_view(tmp_path, "escapes", {"pattern.py": source}, max_response_bytes=4096)
+    with mcp_view.ResourceView(document) as view, warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always")
+        outline = view.outline("repo/pattern.py")
+        assert outline["parser"] == "python" and outline["symbols"][0]["name"] == "pattern"
+        assert view.read("repo/pattern.py", symbol="pattern")["content"] == source.decode()
+        assert not emitted
+
+
 def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, monkeypatch):
     source = (
         "raise RuntimeError('must not execute')\r\n"
@@ -6850,8 +6870,9 @@ def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, m
         assert view.read(path, symbol="nested") == view.read(path, start_line=5, end_line=6)
         assert view.read(path, symbol="First.run.nested", max_bytes=12) == view.read(
             path, start_line=5, end_line=6, max_bytes=12)
-    for expr in ({"offset": 0}, {"start_line": 1}, {"end_line": 7}):
-        with pytest.raises(ValueError, match="Cannot combine"):
+    assert view.read(path, symbol="First", end_line=7) == view.read(path, start_line=2, end_line=7)
+    for expr in ({"offset": 0}, {"start_line": 1}, {"end_line": 8}):
+        with pytest.raises(ValueError, match="outside symbol"):
             view.read(path, symbol="First", **expr)
     for uri, name in [(path, "run"), ("repo/dup.py", "f")]:
         with pytest.raises(ValueError, match="Ambiguous"):
@@ -6924,7 +6945,10 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": leaf["path"], "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
     with mcp_view.ResourceView(scope) as view:
-        task_mcp._build_server(view)
+        tools = asyncio.run(task_mcp._build_server(view).list_tools())
+        description = next(tool.description or "" for tool in tools if tool.name == "read")
+        assert description.count("Use symbol") == 1 and "context/" in description
+        assert "outline" not in description and "repo/" not in description and "packet/" not in description
         assert view.read("context/0000", symbol="Model.forward")["content"] == "    def forward(self):\n        return 7\n"
         assert view.read("context/0001", start_line=3)["content"] == "## Method\n"
     raw = json.loads(config.read_bytes())
@@ -6982,6 +7006,9 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         server = task_mcp._build_server(view)
         tool = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == "read")
         assert "symbol" in tool.input_schema["properties"] and "packet/" in (tool.description or "")
+        description = tool.description or ""
+        assert description.count("Use symbol") == 1
+        assert "outline" not in description and "repo/" not in description
         result = json.loads(_tool_text(asyncio.run(server.call_tool("read", {"path": path, "symbol": "total"}))))
         assert result["content"] == "def total():\n    return 'π'\n"
         assert result["commit"] == options["head"] and result["packet_sha256"] == meta["packet_sha256"]
@@ -6992,3 +7019,64 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
             mcp_audit.verify_reads(view.document, json.dumps(event).encode())
         assert view._read_spans == {}
+
+@pytest.mark.parametrize("git", [False, True])
+def test_grep_binary_resume_and_text_cursor(scoped, tmp_path, git):
+    mesh = b"hit" + b"." * 8192 + b"\0" + b"." * 70000 + b"hit"
+    files = {"a.stl": mesh, "b.txt": b"hit hit"}
+    if git:
+        desc = _snapshot(tmp_path, _checkout(tmp_path / "mesh", files))
+        view = _open_git_view(_frozen_git_scope(scoped, tmp_path, desc))
+    else:
+        view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "mesh", files))
+    with view:
+        for cursor in (0, 65536, len(mesh) - 1):
+            first = view.grep("hit", cursor=cursor, max_hits=1, max_scan_bytes=len(mesh) + 7 if git else 7)
+            assert first["skipped_files"] == [{"uri": "repo/a.stl", "size": len(mesh), "reason": "binary"}]
+            assert first["scanned_bytes"] == 7 and first["next_cursor"] == len(mesh) + 1
+            last = view.grep("hit", cursor=first["next_cursor"])
+            assert last["next_cursor"] is None and "skipped_files" not in last
+            assert [(h["uri"], h["offset"]) for h in first["hits"] + last["hits"]] == [
+                ("repo/b.txt", 0), ("repo/b.txt", 4),
+            ]
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_grep_classifies_binary_shorter_than_literal(scoped, tmp_path, git):
+    files = {"binary": b"\0x", "text": b"ab"}
+    if git:
+        desc = _snapshot(tmp_path, _checkout(tmp_path / "short", files))
+        view = _open_git_view(_frozen_git_scope(scoped, tmp_path, desc))
+    else:
+        view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "short", files))
+    with view:
+        page = view.grep("abc")
+        assert page["skipped_files"] == [{"uri": "repo/binary", "size": 2, "reason": "binary"}]
+        assert page["hits"] == [] and page["next_cursor"] is None
+
+
+def test_symbol_pages_are_absolute_and_bounded(tmp_path):
+    prefix = b"# preamble\r\n"
+    body = "def f():\r\n    x = 'ππππππππππ'\r\n    return x\r\n".encode()
+    path = "repo/sample.py"
+    with mcp_view.ResourceView(_seal_repo_view(tmp_path, "sym", {"sample.py": prefix + body + b"other = 1\n"})) as view:
+        first = view.read(path, symbol="f", max_bytes=13)
+        assert first["truncated"] and first["next_line"] == 3
+        assert view.read(path, symbol="f", start_line=first["next_line"])["content"].encode() == body.split(b"\n", 1)[1]
+        assert view.read(path, symbol="f", start_line=3, end_line=3)["content"].encode() == body.splitlines(True)[1]
+        page = first
+        chunks = []
+        while True:
+            assert page["offset"] == len(prefix) + sum(map(len, chunks))
+            chunks.append(page["content"].encode())
+            if not page["truncated"]:
+                break
+            page = view.read(path, symbol="f", offset=page["next_offset"], max_bytes=13)
+        assert b"".join(chunks) == body and not page["eof"]
+        end = len(prefix) + len(body)
+        assert view.read(path, symbol="f", offset=end)["content"] == ""
+        for bad in (len(prefix) - 1, end + 1):
+            with pytest.raises(ValueError, match="symbol byte range"):
+                view.read(path, symbol="f", offset=bad)
+        with pytest.raises(ValueError, match="Cannot combine"):
+            view.read(path, symbol="f", offset=len(prefix), start_line=2)

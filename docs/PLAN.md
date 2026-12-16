@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+Step 4C passed 565 integration checks. [Incident decisions](delivery/graph-execution.md#incident-decisions) store proposals and packets atomically, preserve retry limits and complete UTF-8 experiment output.
+
 [Project Skills and reviewer rotation](delivery/graph-execution.md#project-skills-and-reviewer-rotation) checks sealed transcripts across waits and retries, preserves verified reads after STOP and isolates packet snapshots and oversized Skills.
 
 [Incident and research checks](delivery/graph-execution.md#incident-and-research-checks) recheck live receipts before recording a proposal, pin public research probes to validated addresses and gate URL observation controls by tool capability.

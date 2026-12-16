@@ -235,22 +235,24 @@ class RepositorySearch:
     contents: dict
     max_response_bytes: int
 
-    def _record_cold_skip(
+    def _record_skip(
         self,
         uri: str,
-        size: int,
+        reason: str,
         state: tuple[Any, Any, int],
         bounds: tuple[int, int],
     ) -> bool:
         hits, skipped_files, scanned = state
         max_scan_bytes, cursor_bound = bounds
-        skip = {"uri": uri, "size": size, "reason": "exceeds_max_scan_bytes"}
+        skip = {"uri": uri, "size": self.repo_files[uri]["size"], "reason": reason}
         candidate = {
             "hits": hits, "scanned_bytes": max_scan_bytes,
             "next_cursor": cursor_bound, "skipped_files": [*skipped_files, skip],
         }
-        if mcp_paging._serialized_response_bytes(candidate) > self.max_response_bytes and (hits or skipped_files or scanned):
-            return False
+        if mcp_paging._serialized_response_bytes(candidate) > self.max_response_bytes:
+            if hits or skipped_files or scanned:
+                return False
+            raise ValueError("Skipped file metadata exceeds the grep page limit")
         skipped_files.append(skip)
         return True
 
@@ -286,14 +288,11 @@ class RepositorySearch:
 
     def _load_git_search_blob(
         self,
-        uri: str,
         resource: mcp_resources._GitBlobResource,
         query: _GrepQuery,
         state: tuple[Any, Any, Any],
-        cursor_bound: int,
     ) -> tuple[str, bytes | None]:
         hits, skipped_files, counters = state
-        size = self.repo_files[uri]["size"]
         has_progress = bool(hits or skipped_files or counters[0])
         budget = git_blobs._ColdBlobBudget(
             remaining_bytes=query.max_scan_bytes - counters[1],
@@ -303,15 +302,10 @@ class RepositorySearch:
             allow_timeout_defer=has_progress,
         )
         status, fetched = resource.store.read_blob_with_budget(resource.oid, resource.size, budget)
-        if status == "defer":
-            return "defer", None
-        if status == "skip":
-            recorded = self._record_cold_skip(uri, size, (hits, skipped_files, counters[0]), (query.max_scan_bytes, cursor_bound))
-            return ("skip_done" if recorded else "defer"), None
         if status == "cold":
-            counters[1] += size
+            counters[1] += resource.size
             counters[2] += 1
-        return "ready", fetched
+        return status, fetched
 
     def _search_file(
         self,
@@ -324,17 +318,29 @@ class RepositorySearch:
         hits, skipped_files, counters = state
         size = self.repo_files[uri]["size"]
         pos = max(0, query.cursor - base)
+        if pos >= size:
+            return None
+        if query.max_scan_bytes - counters[0] < len(query.needle):
+            return base + pos
         resource = mcp_resources.repo_resource(self.contents, uri)
-        full_blob: bytes | None = None
+        full_blob = None
         block_cache: dict[int, bytes] = {}
+        # Sniff the original first block even on resume. Keep Git cold reads separately metered.
+        if isinstance(resource, mcp_resources._GitBlobResource):
+            status, full_blob = self._load_git_search_blob(resource, query, state)
+            if status == "defer":
+                return base + pos
+            prefix = full_blob[:git_blobs._PAGE_BYTES] if full_blob is not None else None
+        else:
+            prefix = resource.read_cached(0, min(size, git_blobs._PAGE_BYTES), block_cache)
+        if prefix is None or b"\0" in prefix:
+            reason = "exceeds_max_scan_bytes" if prefix is None else "binary"
+            recorded = self._record_skip(uri, reason, (hits, skipped_files, counters[0]), (query.max_scan_bytes, cursor_bound))
+            return None if recorded else base + pos
         while pos + len(query.needle) <= size:
             width = min(git_blobs._PAGE_BYTES, size - pos, query.max_scan_bytes - counters[0])
             if width < len(query.needle):
-                return base + pos
-            if isinstance(resource, mcp_resources._GitBlobResource) and full_blob is None:
-                outcome, full_blob = self._load_git_search_blob(uri, resource, query, state, cursor_bound)
-                if outcome != "ready":
-                    return (base + pos) if outcome == "defer" else None
+                break
             if full_blob is not None:
                 raw = full_blob[pos:pos + width]
             else:
@@ -347,7 +353,7 @@ class RepositorySearch:
             if stop_at is not None:
                 return base + stop_at
             pos += width - len(query.needle) + 1
-        return None
+        return base + pos if pos + len(query.needle) <= size else None
 
     def page(self, query: _GrepQuery):
         hits: list[dict] = []
