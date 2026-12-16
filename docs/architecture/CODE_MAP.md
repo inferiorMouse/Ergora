@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `294` files (`102,391` lines)
+- **Tracked Python modules**: `294` files (`102,541` lines)
 - **Packages**: `(root)`, `agents`, `autopilot`, `configuration`, `data`, `definitions`, `development`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `issues`, `operations`, `runtime`, `storage`
 
 ## `(root)` (4 files, 33 lines)
@@ -405,7 +405,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/graph/wake_evidence.py`** (371 lines) — Recipient bindings, guarded readback grants, recovery proofs, and original check evidence.
   - Public: `validate_recipient()` (L35), `require_recipient_binding()` (L44), `wake_intent()` (L55), `require_assignment_bindings()` (L61), `require_training_assignment_wait()` (L70), `assignment_intent()` (L84), ... (+17 more)
 
-## `improvement` (15 files, 6,697 lines)
+## `improvement` (15 files, 6,807 lines)
 
 - **`src/ergora/improvement/__init__.py`** (0 lines)
 - **`src/ergora/improvement/case_markdown.py`** (45 lines) — Bounded shared-case Markdown decoding for publication and frozen readers.
@@ -428,8 +428,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `source_url()` (L112), `validate_route()` (L122), `validate_observation()` (L134), `check_observation_host()` (L141), `validate_target()` (L148), `admit_research_request()` (L168), ... (+2 more)
 - **`src/ergora/improvement/retrospectives.py`** (783 lines) — Source-bound proposals; original inputs, memory, versions and adoption stay authoritative.
   - Public: `read_baseline_files()` (L124), `prepare()` (L166), `inspect_input()` (L213), `check()` (L279), `export()` (L295), `prepare_memory()` (L326), ... (+8 more)
-- **`src/ergora/improvement/rsi_custody.py`** (505 lines) — Revision-checked incident decisions and candidate selection in the v2 evidence store.
-  - Public: `dismiss_advisory()` (L39), `is_advisory_dismissed()` (L52), `optimization_id()` (L61), `hypothesis_key()` (L73), `reserve_triage()` (L149), `reconcile_optimization()` (L198), ... (+9 more)
+- **`src/ergora/improvement/rsi_custody.py`** (615 lines) — Revision-checked incident decisions and candidate selection in the v2 evidence store.
+  - Public: `dismiss_advisory()` (L40), `is_advisory_dismissed()` (L53), `optimization_id()` (L62), `hypothesis_key()` (L74), `reserve_triage()` (L160), `reconcile_optimization()` (L269), ... (+10 more)
 - **`src/ergora/improvement/rsi_policy.py`** (660 lines) — Milestone cadence and public evaluation suite rules for RSI.
   - Public: `class RsiCadencePolicy` (L36), `check_milestone_rsi_admission()` (L62), `validate_disjoint_public_suite()` (L106), `class ObserverBudget` (L111), `observe()` (L332), `measure_template_trial()` (L443), ... (+1 more)
 - **`src/ergora/improvement/shared_cases.py`** (390 lines) — Explicit local case lookup and append-only Markdown publication.
@@ -437,7 +437,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/improvement/skill_adoption.py`** (19 lines) — Compare evaluated Skill candidates and explicitly adopt them.
   - Public: `adopt()` (L8)
 
-## `interfaces` (25 files, 8,189 lines)
+## `interfaces` (25 files, 8,229 lines)
 
 - **`src/ergora/interfaces/__init__.py`** (0 lines)
 - **`src/ergora/interfaces/_tui_input.py`** (148 lines) — Terminal input syntax, command catalog and results.
@@ -464,8 +464,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `preview()` (L119)
 - **`src/ergora/interfaces/definitions_http.py`** (146 lines) — Agent definition, workflow definition, and composition HTTP routes.
   - Public: `class DefinitionImportPayload` (L16), `class DefinitionRevisionPayload` (L20), `class WorkflowRevisionCheckPayload` (L27), `class DefinitionFilePayload` (L31), `class DefinitionDocumentPayload` (L38), `class CompositionSelectionPayload` (L43), ... (+3 more)
-- **`src/ergora/interfaces/exp_cli.py`** (202 lines) — Inspect experiment evidence and manage staged RSI decisions.
-  - Public: `register_exp_parser()` (L31), `render_advisory()` (L131), `handle_exp()` (L168), `maybe_emit_advisory()` (L186)
+- **`src/ergora/interfaces/exp_cli.py`** (242 lines) — Inspect experiment evidence and manage staged RSI decisions.
+  - Public: `register_exp_parser()` (L33), `render_advisory()` (L151), `handle_exp()` (L206), `maybe_emit_advisory()` (L226)
 - **`src/ergora/interfaces/http_models.py`** (11 lines) — Shared strict request models for the local control-plane HTTP routers.
   - Public: `class Payload` (L6), `class RevisionPayload` (L10)
 - **`src/ergora/interfaces/improvement_http.py`** (359 lines) — Improvement, retrospective, memory, skill, evaluation, and research HTTP routes.
