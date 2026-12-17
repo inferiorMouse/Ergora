@@ -3,6 +3,7 @@
     [
       "tests/test_adapter_telemetry.py",
       "tests/test_agent_definitions.py",
+      "tests/test_autopilot_admission_and_routing.py",
       "tests/test_cluster_allocators.py",
       "tests/test_deepseek_backend.py",
       "tests/test_handoff.py",
@@ -19,6 +20,7 @@
     ],
     [
       "tests/test_agents.py",
+      "tests/test_autopilot_cli_tui_and_contracts.py",
       "tests/test_budget_jobs.py",
       "tests/test_ci_runner.py",
       "tests/test_compaction_index.py",

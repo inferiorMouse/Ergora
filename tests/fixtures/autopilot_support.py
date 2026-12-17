@@ -10,10 +10,30 @@ from typing import Any
 
 from fixtures import workflow_support
 
+from ergora.autopilot.state import _projections
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
 from ergora.storage.state import State
 
+RUN_FORMAT = {
+    "schema_version": 1, "kind": "autopilot-run", "dependency_graph_version": 2,
+    "render_policy": workflows.RENDER_POLICY, "projection_policy": _projections.PROJECTION_POLICY_V1,
+}
+DEMO_BASELINE_SHA = "a" * 64
+DEMO_SOURCE_SHA = "b" * 64
+DEMO_FLOW_MAP_RESPONSE = json.dumps(
+    {
+        "schema_version": 1,
+        "kind": "training-flow-map",
+        "baseline_sha256": DEMO_BASELINE_SHA,
+        "source_sha256": DEMO_SOURCE_SHA,
+        "map": "Step 1: forward -> backward -> optimizer overlap boundary verified",
+    },
+    sort_keys=True,
+)
+REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
+                  "goal": "Review candidate changes", "auto_accept": True}
+CORRECTNESS = "root/correctness"
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 
 
@@ -141,6 +161,23 @@ def install_benchmark(state: State, stage: Path, capability: str = "job.local", 
     doc["inputs"].append(port)
     source = workflow_support.write_bundle(stage / doc["id"], doc, "Review original measurements.\nRedundant rule.\n")
     return workflow_support.ref(workflows.import_bundle(state, source), "workflow")
+
+
+def install_flow_workflow(state: State, stage: Path, *, reviewed: bool = False) -> str:
+    """Keep the nested flow/map address for prompt and checkpoint tests."""
+    flow = workflow_support.leaf("map", analysis_agent(state, stage, "performance-analyst"))
+    flow["role"] = "performance-analyst"
+    inner = workflow_support.definition("test-map-only", [flow])
+    installed = workflows.import_bundle(state, workflow_support.write_bundle(stage / inner["id"], inner))
+    nodes = [workflow_support.child("flow", workflow_support.ref(installed, "workflow"))]
+    if reviewed:
+        reviewers = workflows.install_preset(state, "training-optimization-loop")["agents"]
+        reviewer = next(item for item in reviewers if item["id"] == "ergora-measurement-reviewer")
+        nodes.append({**workflow_support.leaf("review", reviewer), "depends_on": ["flow"], "review_requirement": "required"})
+    identity = "test-reviewed-flow" if reviewed else "test-flow"
+    doc = workflow_support.definition(identity, nodes)
+    workflows.import_bundle(state, workflow_support.write_bundle(stage / identity, doc))
+    return identity
 
 
 def install_training_dag(state: State, stage: Path, *, require_flow_map: bool = True) -> str:
@@ -342,3 +379,38 @@ def native_development_config(repo):
             "workspace_dir": str(repo), "budget": {"max_rounds": 1},
             "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
                         "allow_provider_switch": True, "backend_reason": "Local process fixture"}}
+
+
+def install_asymmetric_dag_workflow(
+    state: State,
+    tmp_path: Path,
+    workflow_id: str = "asymmetric-backfill-dag",
+    *,
+    slow_first: bool = False,
+) -> str:
+    agent = agents.import_bundle(state, workflow_support.EXAMPLES / "agents/architecture-reviewer")
+    agent_ref = workflow_support.ref(agent, "agent")
+    fast_a = workflow_support.leaf("fast-a", agent_ref)
+    fast_b = {**workflow_support.leaf("fast-b", agent_ref), "depends_on": ["fast-a"]}
+    slow_c = workflow_support.leaf("slow-c", agent_ref)
+    final_join = {**workflow_support.leaf("final-join", agent_ref), "depends_on": ["fast-b", "slow-c"]}
+    leaves = [slow_c, fast_a, fast_b, final_join] if slow_first else [fast_a, fast_b, slow_c, final_join]
+    doc = workflow_support.definition(workflow_id, leaves)
+    bundle_dir = workflow_support.write_bundle(tmp_path / f"{workflow_id}-bundle", doc, "Asymmetric DAG sliding-window test workflow.\n")
+    workflows.import_bundle(state, bundle_dir)
+    return workflow_id
+
+
+def prepare_review_inputs(state, run):
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.dispatch import _dispatch
+    from ergora.autopilot.policy import _types
+    from ergora.autopilot.state import _store
+
+    directory, frozen = _store.load_run_state(state, run["run_id"])
+    with _store.state_lock(directory):
+        tickets = _dispatch.prepare_tickets_locked(
+            _types.ExecContext(state, directory), frozen, frozen["leaves"], verify_leaves=_scheduler.verify_dispatch_leaves,
+        )
+    assert tickets
+    return tickets

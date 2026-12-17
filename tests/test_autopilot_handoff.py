@@ -43,10 +43,15 @@ from ergora.storage import assets
 from ergora.storage.state import State
 
 
-def _training_project(tmp_path: Path) -> tuple[State, Path]:
+def _handoff_project(tmp_path: Path) -> tuple[State, Path]:
     state, repo = make_project(tmp_path, notes="Baseline step time: 420ms.\n")
     (repo / "src").mkdir()
     (repo / "src" / "trainer.py").write_text("def step():\n    return 1\n", encoding="utf-8")
+    return state, repo
+
+
+def _training_project(tmp_path: Path) -> tuple[State, Path]:
+    state, repo = _handoff_project(tmp_path)
     install_training_dag(state, tmp_path / "workflows")
     return state, repo
 
@@ -107,6 +112,51 @@ print(json.dumps({{"type": "result", "structured_output": result, "is_error": Fa
     )
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
+    return prompt_log
+
+
+def _install_inprocess_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reviewer_verdict: str = "approve",
+    request_first_revision: bool = False, reviewer_response: str = "Verified paired A/B plan and invariant coverage",
+    review=None,
+) -> Path:
+    """Substitute only the model call. Native receipt publication and replay still read disk."""
+    from ergora.agents.backend_adapters import registry as agent_backends
+
+    prompt_log = tmp_path / "stub-prompts.jsonl"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
+
+    def invoke(binding, role, prompt, cwd, output, *args, **kwargs):
+        tool = binding["tool"]
+        assert tool in ("codex", "claude-code")
+        with prompt_log.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"tool": "claude" if tool == "claude-code" else tool, "prompt": prompt}) + "\n")
+        if tool == "codex":
+            flow = "Target Leaf: root/flow/map " in prompt
+            response = _DEMO_FLOW_MAP_RESPONSE if flow else "Proposed bounded overlap candidate with zero semantic drift"
+            result = {"summary": "Structured proposal candidate ready for paired measurement", "artifacts": {"response": response}}
+            events = [{"type": "turn.started"}, {"type": "turn.completed"}]
+        else:
+            revise = request_first_revision and "(round 1/" in prompt
+            result = review(prompt) if review else {
+                "summary": "Supply the missing measurement" if revise else "Independent review approved candidate and measurement plan",
+                "decision": "request-changes" if revise else reviewer_verdict,
+                "artifacts": {"response": reviewer_response},
+            }
+            events = [{"type": "result", "structured_output": result, "is_error": False}]
+        output.mkdir()
+        protocol = output.with_suffix(".protocol")
+        protocol.mkdir()
+        (protocol / "prompt.txt").write_bytes(prompt.encode())
+        raw = json.dumps(result).encode()
+        (output / "result.json").write_bytes(raw)
+        (output / "stdout.txt").write_bytes(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+        return invocation.record_telemetry(
+            {"status": "succeeded", "result_sha256": hashlib.sha256(raw).hexdigest()},
+            output, agent_backends.for_binding(binding),
+        )
+
+    monkeypatch.setattr(invocation, "invoke", invoke)
     return prompt_log
 
 
@@ -216,13 +266,13 @@ def _omit_review_requirements(doc: dict[str, Any]) -> None:
         doc["pending_decision"]["all_reviews_approved"] = True
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize(("requirement", "approved"), [("advisory", False), ("required", True)])
 def test_resume_final_checkpoint_respects_review_requirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, approved: bool,
 ) -> None:
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     run = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
     assert run["status"] == "awaiting_acceptance"
@@ -243,13 +293,13 @@ def test_resume_final_checkpoint_respects_review_requirement(
         assert accepted["acceptance_report"]["all_reviews_approved"] is False
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize("transition", ["checkpoint", "decision", "advance"])
 def test_final_acceptance_rejects_conflicting_review_requirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transition: str,
 ) -> None:
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "advisory")
     run_id = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))["run_id"]
 
@@ -272,7 +322,7 @@ def test_final_acceptance_rejects_conflicting_review_requirement(
 
 @pytest.mark.usefixtures("supported_headless_preflight")
 def test_advance_rejects_missing_frozen_reviewer(tmp_path: Path) -> None:
-    state, _ = _training_project(tmp_path)
+    state, _ = _handoff_project(tmp_path)
     omitted = "root/architecture"
 
     def review(request: dict[str, Any]) -> dict[str, Any]:
@@ -307,10 +357,10 @@ def test_advance_rejects_missing_frozen_reviewer(tmp_path: Path) -> None:
     assert engine.inspect_run(state, run["run_id"])["fencing_epoch"] == saved["fencing_epoch"]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_final_checkpoint_verifies_frozen_manifest_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "advisory")
     run_id = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))["run_id"]
     run_dir = state.root / "autopilot" / "runs" / run_id
@@ -321,10 +371,10 @@ def test_final_checkpoint_verifies_frozen_manifest_digest(tmp_path: Path, monkey
         engine.set_checkpoint(state, run_id, "final_accept", mode="auto")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_handoff_binds_advisory_review_to_frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "advisory")
     run = _run_accepted_proposal(state, workflow=workflow)
     run_id = run["run_id"]
@@ -354,13 +404,13 @@ def test_handoff_binds_advisory_review_to_frozen_manifest(tmp_path: Path, monkey
             handoff.export_execution_handoff(state, run_id, kind="development-work")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize(("requirement", "auto_accept"), [("advisory", False), ("required", True)])
 def test_handoff_rejects_missing_review_requirements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str, auto_accept: bool,
 ) -> None:
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     run_id = _run_accepted_proposal(state, auto_accept=auto_accept, workflow=workflow)["run_id"]
     mutate_run(state, run_id, _omit_review_requirements)
@@ -376,10 +426,10 @@ def _build_nested_dict(levels: int) -> dict[str, Any]:
     return node
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     # Pure read-only 0-reviewer workflow auto-completes when auto_accept=True, but execution handoff still fails closed.
     auto_run = engine.start_run(
         state, raw_config=_training_run_config(auto_accept=True, workflow=install_reader(state, tmp_path, "plan")),
@@ -415,10 +465,10 @@ def test_zero_review_specialist_requires_human_acceptance(tmp_path: Path, monkey
     assert handoff.inspect_handoff(state, run_id, exported["handoff_id"]) == exported
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state, workflow=install_reader(state, tmp_path, "plan"))
     run_id = run["run_id"]
     state_path = state.root / "autopilot" / "runs" / run_id
@@ -462,10 +512,10 @@ def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: 
     assert persistence.document(state_path) == old_auto_bytes
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for real on-disk leaf receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_measured_zero_review_cannot_use_cached_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state, repo = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, repo = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     evidence = repo / "measured.txt"
     evidence.write_text("Original operator-attested timing.\n", encoding="utf-8")
     run = engine.start_run(
@@ -547,14 +597,14 @@ def test_export_training_and_development_handoffs_from_accepted_runs(
     (real_gp / "sub").mkdir(parents=True)
     sym_gp = tmp_path / "sym-gp"
     sym_gp.symlink_to(real_gp)
-    for bad_out in (
-        sym_gp,
-        sym_gp / "sub" / "nested-out",
-        tmp_path / "exports" / ".." / "escaped",
-        stored_path.parent,
-        stored_path.parent / "sub-dir",
+    for bad_out, reason in (
+        (sym_gp, "Refusing symlink"),
+        (sym_gp / "sub" / "nested-out", "Refusing symlink"),
+        (tmp_path / "exports" / ".." / "escaped", "traversal segments"),
+        (stored_path.parent, "inside the run's internal handoffs directory"),
+        (stored_path.parent / "sub-dir", "inside the run's internal handoffs directory"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=reason):
             handoff.export_execution_handoff(state, train_run["run_id"], kind="training-experiment", output_dir=bad_out)
 
     # Auto-accepted development-work handoff with explicit scope and strict allowed_paths validation
@@ -591,13 +641,13 @@ def test_export_training_and_development_handoffs_from_accepted_runs(
         handoff.export_execution_handoff(state, dev_run["run_id"], kind="development-work")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for acceptance provenance checks")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_export_rejects_ineligible_statuses_and_forged_acceptance_provenance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     awaiting = engine.start_run(state, raw_config=_training_run_config(auto_accept=False))
     with pytest.raises(ValueError, match="not eligible for execution handoff"):
@@ -680,13 +730,13 @@ def test_export_rejects_ineligible_statuses_and_forged_acceptance_provenance(
             handoff.export_execution_handoff(state, rid, kind="training-experiment")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends & symlinks")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_export_rejects_manifest_tamper_leaf_substitution_and_verdict_forgery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     # Custom in-memory leaf_runner has no on-disk receipt -> fails closed
     custom_run = engine.start_run(
@@ -733,7 +783,7 @@ def test_export_rejects_manifest_tamper_leaf_substitution_and_verdict_forgery(
     manifest_json = state.root / "autopilot" / "runs" / rid / "manifest" / "manifest.json"
     orig_manifest = manifest_json.read_bytes()
     manifest_json.write_text('{"tampered": true}\n', encoding="utf-8")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Composition bundle at /: Additional properties are not allowed.*tampered"):
         handoff.export_execution_handoff(state, rid, kind="training-experiment")
     manifest_json.write_bytes(orig_manifest)
 
@@ -805,13 +855,13 @@ def test_export_rejects_manifest_tamper_leaf_substitution_and_verdict_forgery(
         handoff.export_execution_handoff(state, rid, kind="training-experiment")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends & symlinks")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_list_and_inspect_handoff_path_traversal_nested_gates_and_run_binding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     run = _run_accepted_proposal(state, auto_accept=True)
     run_id = run["run_id"]
@@ -886,12 +936,12 @@ def test_list_and_inspect_handoff_path_traversal_nested_gates_and_run_binding(
         handoff.list_handoffs(state, run_id)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_handoff_cli_uses_recorded_receipts_and_reports_verification_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ):
     state, repo = _training_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
+    prompt_log = _install_inprocess_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state)
     run_id = run["run_id"]
     dispatched = prompt_log.read_bytes()
@@ -933,13 +983,13 @@ def test_handoff_cli_uses_recorded_receipts_and_reports_verification_failure(
     assert prompt_log.read_bytes() == dispatched
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_attach_execution_evidence_attestation_and_next_round_normalize_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     state, repo = _training_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
+    prompt_log = _install_inprocess_backends(tmp_path, monkeypatch)
 
     run = _run_accepted_proposal(state, auto_accept=True)
     ho = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
@@ -1042,13 +1092,10 @@ def test_attach_execution_evidence_attestation_and_next_round_normalize_config(
     assert norm_deep["inputs"]["extra"]["correctness_passed"] is False
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends & symlinks")
-def test_evidence_packet_verification_and_fail_closed_security_guards(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
+@pytest.fixture
+def evidence_target(tmp_path, monkeypatch):
     state, repo = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     run = _run_accepted_proposal(state, auto_accept=True)
     ho = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
@@ -1056,8 +1103,7 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
     ev_dir = tmp_path / "ev-root" / "sub"
     ev_dir.mkdir(parents=True)
     ev_file = ev_dir / "metrics.txt"
-    orig_ev = b"step_ms=368.5\n"
-    ev_file.write_bytes(orig_ev)
+    ev_file.write_bytes(b"step_ms=368.5\n")
 
     packet = handoff.attach_execution_evidence(
         state,
@@ -1065,7 +1111,13 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
         ho["handoff_id"],
         handoff.EvidenceSubmission(evidence_files=[ev_file], metrics={"step_ms": 368.5}, correctness_passed=True),
     )
-    packet_path = Path(packet["path"])
+    return state, repo, run, ho, ev_file, Path(packet["path"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_evidence_packet_verification_and_mismatch(tmp_path, evidence_target):
+    _, _, _, _, ev_file, packet_path = evidence_target
+    orig_ev = ev_file.read_bytes()
     pkt_orig = packet_path.read_bytes()
     pkt_doc = json.loads(pkt_orig.decode("utf-8"))
 
@@ -1087,12 +1139,12 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
     # Symlinked packet_path, .. traversal in packet_path, and directory packet_path fail closed
     sym_pkt = tmp_path / "sym-pkt.json"
     sym_pkt.symlink_to(packet_path)
-    for bad_pkt in (
-        sym_pkt,
-        packet_path.parent / ".." / packet_path.parent.name / packet_path.name,
-        packet_path.parent,
+    for bad_pkt, reason in (
+        (sym_pkt, "Refusing symlink"),
+        (packet_path.parent / ".." / packet_path.parent.name / packet_path.name, "traversal segments"),
+        (packet_path.parent, "Expected a regular file"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=reason):
             handoff.verify_evidence_packet(bad_pkt)
 
     # Re-signed packet tampering (context_files injection, /./ & // dupes, schema) fails closed
@@ -1141,7 +1193,12 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
             handoff.verify_evidence_packet(packet_path)
     packet_path.write_bytes(pkt_orig)
 
-    # Fail-closed attach_execution_evidence guards: NaN/Inf, depth>56, secrets, symlinks (incl. grandparent), .., dir, >4MiB
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_attach_execution_evidence_fails_closed(tmp_path, evidence_target):
+    state, repo, run, ho, ev_file, packet_path = evidence_target
+    original_packet = packet_path.read_bytes()
+    ev_dir = ev_file.parent
     repo_ev = repo / "notes.md"
     for bad_metrics in ({"x": float("nan")}, {"x": float("inf")}, {"nested": [float("-inf")]}):
         with pytest.raises(ValueError, match="Non-finite"):
@@ -1175,16 +1232,16 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
     oversized = tmp_path / "oversized.bin"
     oversized.write_bytes(b"x" * (_types.MAX_EVIDENCE_FILE_BYTES + 1))
 
-    for bad_files in (
-        [],
-        [repo_ev, repo_ev],
-        [sym_direct],
-        [sym_gp / "sub" / "metrics.txt"],
-        [ev_dir / ".." / "sub" / "metrics.txt"],
-        [ev_dir],
-        [oversized],
+    for bad_files, reason in (
+        ([], "evidence_files must be a list of 1 to"),
+        ([repo_ev, repo_ev], "Duplicate evidence file path"),
+        ([sym_direct], "Refusing symlink"),
+        ([sym_gp / "sub" / "metrics.txt"], "Refusing symlink"),
+        ([ev_dir / ".." / "sub" / "metrics.txt"], "traversal segments"),
+        ([ev_dir], "Expected a regular file"),
+        ([oversized], "File exceeds 4194304 byte limit"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=reason):
             handoff.attach_execution_evidence(
                 state,
                 run["run_id"],
@@ -1201,6 +1258,7 @@ def test_evidence_packet_verification_and_fail_closed_security_guards(
         )
     with pytest.raises(ValueError, match="EvidenceSubmission"):
         handoff.attach_execution_evidence(state, run["run_id"], ho["handoff_id"], {"bad": True})  # type: ignore[arg-type]
+    assert packet_path.read_bytes() == original_packet
 
 
 @pytest.mark.parametrize("reader", ["evidence-file", "packet", "handoff", "verified-evidence"])
@@ -1231,11 +1289,11 @@ def test_retained_handoff_path_must_still_identify_the_opened_file(tmp_path, mon
             _handoff_evidence._load_evidence_packet_json(path)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize("stage", ["exploratory", None])
 def test_evidence_packet_stage_binding(tmp_path, monkeypatch, stage):
     state, repo = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     # 0) Confirm NO parallel self-attesting Tier-3 receipt writer exists on handoff
     assert not hasattr(handoff, "record_trusted_readback_receipt")
@@ -1268,11 +1326,11 @@ def test_evidence_packet_stage_binding(tmp_path, monkeypatch, stage):
             handoff.verify_evidence_packet(packet)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize("with_evidence", [False, True])
 def test_measured_adoption_requires_trusted_readback(tmp_path, monkeypatch, with_evidence):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     if not with_evidence:
         runs = state.root / "autopilot" / "runs"
         with pytest.raises(ValueError, match="measured-adoption requires frozen execution evidence"):
@@ -1335,13 +1393,13 @@ def test_measured_adoption_requires_trusted_readback(tmp_path, monkeypatch, with
 
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for handoff security probes")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_handoff_rejects_unverified_receipts_and_requires_a_reviewer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     # Probe 4A: Tier-2 --evidence-file + review_stage="measured-adoption" with forged acceptance_report
     raw_ev = tmp_path / "probe4a-ev.txt"
@@ -1445,15 +1503,15 @@ def _write_forged_handoff_for_run(state: State, run_doc: dict[str, Any], handoff
     return path
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for frozen task cross-checks")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize("trust,reason", [
     ("preserve", "disagree on the measured-adoption review stage|admission.evidence_trust"),
     ("alter", "admission.evidence_trust"),
     ("remove", "frozen leaf .* declares review_stage='measured-adoption'"),
 ])
 def test_handoff_cross_checks_frozen_task_trust(tmp_path, monkeypatch, trust, reason):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
 
     # Probe 4A-5: Tier-2 measured-adoption run tampered to strip review_stage from config, initial_context,
     # and acceptance_report — with admission.evidence_trust intact, altered, AND stripped completely.
@@ -1521,11 +1579,11 @@ def _start_owner_run(
     return json.loads(capsys.readouterr().out)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends for Autopilot start")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize("workflow", ["test-training-dag", "evidence-report"])
 def test_proposal_cli_keeps_ordinary_run_when_owner_receipts_are_not_requested(tmp_path, monkeypatch, capsys, workflow):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _training_project(tmp_path) if workflow == "test-training-dag" else _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     monkeypatch.setattr(_owner_receipts, "clock_domain", lambda: pytest.fail("Ordinary start probed owner clock"))
     source = tmp_path / "proposal.json"
     source.write_text(json.dumps(_training_run_config(auto_accept=True, workflow=workflow)), encoding="utf-8")
@@ -1656,7 +1714,7 @@ def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_pat
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner receipts require a verifiable Linux clock domain")
 def test_owner_run_reconciles_original_result_and_stops_after_clock_domain_changes(tmp_path, monkeypatch, capsys):
     state, _ = _training_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
+    prompt_log = _install_inprocess_backends(tmp_path, monkeypatch)
     admitted = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
@@ -1681,15 +1739,17 @@ def test_owner_run_reconciles_original_result_and_stops_after_clock_domain_chang
 @pytest.mark.parametrize("keep_marker", [True, False])
 def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tmp_path, monkeypatch, capsys, keep_marker):
     state, _ = _training_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
+    prompt_log = _install_inprocess_backends(tmp_path, monkeypatch)
     admitted = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
     marker = run_dir / "manifest" / "autopilot-owner.json"
-    original_invoke = _invocation._invoke_agent_backend
+    # require_ticket runs before invocation.invoke. Remove receipts at dispatch
+    # and use the in-process invocation log as an independent no-launch check.
+    dispatch = _invocation.execute_dispatch_unlocked
     attempted = []
 
-    def invoke_after_receipt_loss(ctx, ticket, stop_fn):
+    def invoke_after_receipt_loss(ctx, ticket, *, stop_requested):
         saved = persistence.document(run_dir)
         step = saved["owner_history"][-1]
         assert step["change"] == "reservation"
@@ -1701,17 +1761,17 @@ def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tm
             if not keep_marker:
                 marker.rename(tmp_path / "unavailable-marker.json")
             try:
-                result = original_invoke(ctx, ticket, stop_fn)
+                result, elapsed = dispatch(ctx, ticket, stop_requested=stop_requested)
                 assert result.status == "failed"
                 assert result.error is not None and "requires its original owner receipts" in result.error
                 assert not prompt_log.exists()
-                return result
+                return result, elapsed
             finally:
                 persistence.replace_document(run_dir, saved)
                 if not keep_marker:
                     (tmp_path / "unavailable-marker.json").rename(marker)
 
-    monkeypatch.setattr(_invocation, "_invoke_agent_backend", invoke_after_receipt_loss)
+    monkeypatch.setattr(_invocation, "execute_dispatch_unlocked", invoke_after_receipt_loss)
     failed = engine.advance_run(state, run_id)
     assert failed["status"] == "failed"
     assert attempted == [failed["node_states"]["root/flow/map"]["last_run_id"]]
@@ -1722,7 +1782,7 @@ def test_owner_run_ticket_refuses_native_launch_when_owner_receipts_disappear(tm
 @pytest.mark.parametrize(("keep_owner_clock", "keep_marker"), [(True, True), (False, True), (False, False)])
 def test_owner_run_loss_cannot_downgrade_to_legacy_handoff(tmp_path, monkeypatch, capsys, keep_owner_clock, keep_marker):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     run = _start_owner_run(state, tmp_path, capsys, auto_advance=True)
     run_id = run["run_id"]
     while run["status"] in ("awaiting_decision", "awaiting_acceptance"):
@@ -1842,7 +1902,7 @@ def test_owner_run_binds_retained_revision_and_acceptance_after_interruption(tmp
 @pytest.mark.parametrize("outcome", ["retry", "input-conflict", "native-conflict", "locator-conflict", "wrong-node", "expired"])
 def test_owner_run_retries_only_the_unchanged_unsent_reservation(tmp_path, monkeypatch, capsys, outcome):
     state, _ = _training_project(tmp_path)
-    prompt_log = _install_stub_backends(tmp_path, monkeypatch)
+    prompt_log = _install_inprocess_backends(tmp_path, monkeypatch)
     admitted = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_id = admitted["run_id"]
     run_dir, _ = _store.load_run_state(state, run_id)
@@ -1923,8 +1983,8 @@ def _book_owner_tickets(ctx, run_id):
 def _owner_window_with_completed_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[_types.ExecContext, dict[str, Any]]:
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     config = _training_run_config(workflow="engineering-review")
     config["budget"]["max_concurrency"] = 2
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True, auto_advance=False))
@@ -1988,7 +2048,7 @@ def owner_at_final_gate(tmp_path, monkeypatch, capsys) -> tuple[State, dict[str,
     if sys.platform != "linux":
         pytest.skip("Owner receipts require a verifiable Linux clock domain")
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     paused = _start_owner_run(state, tmp_path, capsys, auto_advance=True)
     pending = engine.decide_run(
         state, paused["run_id"], "approve", engine.DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"]),
@@ -2063,7 +2123,7 @@ def test_owner_handoff_rejects_an_automatic_acceptance_source(owner_at_final_gat
 def test_owner_handoff_uses_frozen_input_and_rejects_replaced_context(owner_at_final_gate, monkeypatch):
     state, pending = owner_at_final_gate
     run_id = _approve_owner(state, pending)["run_id"]
-    monkeypatch.setattr(_task_context, "_opening_task", lambda *_a, **_kw: pytest.fail("Rebuilt a bound text-only task"))
+    monkeypatch.setattr(_task_context, "shared_task_prefix", lambda *_a, **_kw: pytest.fail("Rebuilt a bound text-only task"))
     exported = handoff.export_execution_handoff(state, run_id, kind="training-experiment")
     assert handoff.inspect_handoff(state, run_id, exported["handoff_id"]) == exported
     mutate_run(state, run_id, lambda run: run["initial_context"].update(goal="replacement"))
@@ -2176,7 +2236,7 @@ def test_native_source_rejects_dangling_artifact_link(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Owner openings require the Linux monotonic clock domain")
 def test_owner_opening_binds_render_policy_before_dispatch(tmp_path, monkeypatch, capsys):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     run = _start_owner_run(state, tmp_path, capsys, auto_advance=False)
     run_dir = _store.run_dir(state, run["run_id"])
     steps = persistence.document(run_dir)["owner_history"]
@@ -2218,8 +2278,8 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
     from ergora.autopilot.coordination import observer_input
     from ergora.definitions import agents
 
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     nodes = []
     for name, role in (("validation-implementer", "implementer"), ("architecture-reviewer", "reviewer")):
         agent = agents.import_bundle(state, ws.EXAMPLES / "agents" / name)
@@ -2301,8 +2361,8 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
 
     from ergora.agents.attempts import invocation
 
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow, auto_accept=True)
     config["mode"] = "task-mcp"
@@ -2341,9 +2401,17 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
         return backend(*args, task_mcp=task_mcp, **kwargs)
 
     monkeypatch.setattr(invocation, "invoke", model)
+    prefix = _task_context.shared_task_prefix
+
+    def without_index(*args, **kwargs):
+        opening = prefix(*args, **kwargs)
+        header, marker, _ = opening.partition(b"\nOperator Evidence (read by URI through task-mcp):")
+        assert marker
+        return header + b"\n"
+
     with monkeypatch.context() as dispatch:
         if omit_index:
-            dispatch.setattr(_task_context, "_operator_evidence_lines", lambda run, leaf_path: [])
+            dispatch.setattr(_task_context, "shared_task_prefix", without_index)
         accepted = engine.advance_run(state, run["run_id"])
     assert accepted["status"] == "completed", accepted["stop_reason"]
     if omit_index:
@@ -2357,15 +2425,15 @@ def test_handoff_binds_scoped_evidence_to_original_attempt(tmp_path, monkeypatch
         handoff.export_execution_handoff(state, run["run_id"], kind="development-work")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize(("damage", "reason"), [
     ("deleted", "missing"), ("corrupted", "SHA-256 mismatch"), ("digest", "SHA-256 mismatch"),
     ("input", "inspect_run verification"), ("verdict", "differs from on-disk result verdict"),
     ("forged_runner", "differs from on-disk result verdict"),
 ])
 def test_final_gate_rechecks_original_receipt_after_reload(tmp_path, monkeypatch, damage, reason):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch, reviewer_verdict="request-changes")
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch, reviewer_verdict="request-changes")
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
     config["budget"]["max_rounds"] = 1
@@ -2405,14 +2473,14 @@ def test_final_gate_rechecks_original_receipt_after_reload(tmp_path, monkeypatch
     assert reason in rechecked["pending_decision"]["summary"]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize(("decision", "requirement", "released"), [
     ("approve", "required", True), ("undecided", "required", False),
     ("request-changes", "required", False), ("approve", "advisory", False),
 ])
 def test_checkpoint_release_uses_original_review_policy(tmp_path, monkeypatch, decision, requirement, released):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch, reviewer_verdict=decision)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch, reviewer_verdict=decision)
     workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
     config = _training_run_config(workflow=workflow)
     config["budget"]["max_rounds"] = 1
@@ -2504,7 +2572,7 @@ def test_committed_revision_repairs_before_auto_advance(owner_at_final_gate, mon
 
 
 def test_revision_cannot_replay_an_unknown_carryover_selection(tmp_path):
-    state, _ = _training_project(tmp_path)
+    state, _ = _handoff_project(tmp_path)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
     config["inputs"]["carryover_blockers"] = [{
@@ -2541,8 +2609,8 @@ def test_revision_cannot_replay_an_unknown_carryover_selection(tmp_path):
     ("test-training-dag", "training-experiment"),
 ])
 def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, capsys, workflow, kind):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch, reviewer_response=json.dumps({
+    state, _ = _training_project(tmp_path) if workflow == "test-training-dag" else _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch, reviewer_response=json.dumps({
         "findings": [], "evidence": ["Candidate plan"], "limitations": [],
     }))
     config = _training_run_config(workflow=workflow, auto_accept=True)
@@ -2590,7 +2658,7 @@ def test_writable_workflow_rejected_before_owner_allocation(tmp_path):
 
     from ergora.definitions import agents
 
-    state, _ = _training_project(tmp_path)
+    state, _ = _handoff_project(tmp_path)
     agent = agents.import_bundle(state, workflow_support.EXAMPLES / "agents/architecture-reviewer")
     leaf = workflow_support.leaf("edit", workflow_support.ref(agent, "agent"))
     leaf["permissions"]["write"] = ["workspace"]
@@ -2616,10 +2684,10 @@ def test_scheduler_propagates_infrastructure_failure(tmp_path, monkeypatch, erro
     assert raised.value is error
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_measured_approval_rejects_forged_native_verdict(tmp_path, monkeypatch):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch, reviewer_verdict="request-changes")
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch, reviewer_verdict="request-changes")
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow, extra={"review_stage": "measured-adoption"})
     config["budget"]["max_rounds"] = 1
@@ -2638,10 +2706,10 @@ def test_measured_approval_rejects_forged_native_verdict(tmp_path, monkeypatch):
     assert engine.inspect_run(state, run_id)["status"] == "awaiting_acceptance"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_final_gate_rejects_same_leaf_receipt_from_another_run(tmp_path, monkeypatch):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
     first = engine.start_run(state, raw_config=config)
@@ -2656,7 +2724,7 @@ def test_final_gate_rejects_same_leaf_receipt_from_another_run(tmp_path, monkeyp
 
 
 def test_live_runner_cannot_authorize_reopened_synthetic_receipts(tmp_path):
-    state, _ = _training_project(tmp_path)
+    state, _ = _handoff_project(tmp_path)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
 
     class Reviewer:
@@ -2723,11 +2791,11 @@ def test_owner_acceptance_and_export_verify_native_provenance(owner_at_final_gat
         handoff.export_execution_handoff(state, accepted["run_id"], kind="training-experiment")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize(("field", "reason"), [("policy", "Agent policy"), ("project_revision", "project revision")])
 def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, field, reason):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     paused = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
     assert paused.get("render_policy") == workflow_definitions.RENDER_POLICY and "owner_clock" not in paused
@@ -2753,10 +2821,10 @@ def test_native_provenance_at_acceptance_and_handoff(tmp_path, monkeypatch, fiel
         handoff.export_execution_handoff(state, run_id, kind="development-work")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stubs produce original Agent receipts")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_after_leaf_checkpoint_requires_the_original_result(tmp_path, monkeypatch):
-    state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = _training_run_config(workflow=workflow)
     config["checkpoints"] = {"review": {"mode": "human", "when": "after"}}
@@ -2779,10 +2847,10 @@ def test_after_leaf_checkpoint_requires_the_original_result(tmp_path, monkeypatc
     assert released["status"] == "running" and released["node_states"]["root/review"]["after_approved_round"] == 1
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub backends")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 def test_handoff_requires_original_ceiling_decision(tmp_path, monkeypatch):
     state, _ = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     run = _run_accepted_proposal(state)
     mutate_run(state, run["run_id"], lambda doc: doc.update(
         loop_stop_reason="ceiling_reached", decision_card={"relaxations": []},
@@ -2797,7 +2865,7 @@ def test_native_reviewer_uses_binding_admitted_before_upgrade(tmp_path, monkeypa
     from ergora.agents.backend_adapters.codex import CodexBackend
     from ergora.configuration import projects
 
-    state, _ = _training_project(tmp_path)
+    state, _ = _handoff_project(tmp_path)
 
     native_command = CodexBackend.command
 
@@ -2871,7 +2939,7 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
     from ergora.autopilot.attempts import _receipts
     from ergora.definitions import agents
 
-    state, _ = _training_project(tmp_path)
+    state, _ = _handoff_project(tmp_path)
 
     def command(self, request):
         program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
@@ -2909,7 +2977,7 @@ def test_selective_revision_retains_original_receipts_through_handoff_and_observ
     from ergora.autopilot.coordination import observer_input
 
     state, _ = _training_project(tmp_path)
-    prompts = _install_stub_backends(tmp_path, monkeypatch, request_first_revision=True)
+    prompts = _install_inprocess_backends(tmp_path, monkeypatch, request_first_revision=True)
     config = _training_run_config()
     config["loop"] = {"revise_from": "root/kernel/assess"}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True))
@@ -2968,7 +3036,7 @@ def test_frozen_operator_evidence_rejects_missing_or_invalid_blob(tmp_path, blob
 def test_frozen_operator_evidence_rejects_nonfinite_numbers(tmp_path):
     blob = b"[NaN]"
     (tmp_path / "operator-evidence.json").write_bytes(blob)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Non-finite JSON number in Frozen operator evidence: NaN"):
         _evidence.expand(tmp_path, {"initial_context": {"evidence_blob_sha256": hashlib.sha256(blob).hexdigest()}})
 
 
@@ -2984,7 +3052,7 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
     repo, _, options = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
     config = {"project": "demo", "workflow": workflow, "goal": "Inspect frozen material",
               "auto_accept": True, "routing": _training_run_config()["routing"]}
@@ -3036,16 +3104,32 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
         engine.inspect_run(state, run["run_id"])
 
 
+@pytest.fixture(scope="module")
+def ledger_source(tmp_path_factory):
+    from fixtures.review_support import make_packet_source
+
+    # Only source Git objects, requirements and input evidence are staged. Each
+    # case edits a private copy and admits both candidates through packets.prepare.
+    return make_packet_source(tmp_path_factory.mktemp("ledger-source"))
+
+
 @pytest.fixture
-def review_ledger_candidates(tmp_path, monkeypatch):
-    from fixtures.review_support import make_packet_source, packet_commit, packet_git
+def review_ledger_candidates(tmp_path, monkeypatch, ledger_source):
+    from fixtures.review_support import packet_commit, packet_git
 
     from ergora.review import packets
 
-    repo, _, options = make_packet_source(tmp_path)
+    source, _, template = ledger_source
+    repo = shutil.copytree(source, tmp_path / "source")
+    options = copy.deepcopy(template)
+
+    def local(path):
+        return shutil.copyfile(path, tmp_path / path.name)
+
+    options["requirements"] = local(template["requirements"])
+    options["evidence"] = [local(path) for path in template["evidence"]]
     state = State(tmp_path / "state")
     projects.create(state, "demo-proj", repo)
-    _install_stub_backends(tmp_path, monkeypatch)
     config = _training_run_config(workflow="engineering-review", auto_accept=True)
     config["budget"].update(wall_seconds=360, leaf_timeout_seconds=60)
     config["inputs"] = {}
@@ -3054,43 +3138,52 @@ def review_ledger_candidates(tmp_path, monkeypatch):
 
     disputed = {**row, "trigger": "Entry receives negative size", "summary": "Reject negative size", "fix": "Check sign"}
 
-    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer_cli=None, owner=False):
+    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer=None, owner=False, native=False):
         directory = tmp_path / f"packet-{index}"
         if index > 1:
             (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
             packet_git(repo, "add", ".")
             options["head"] = packet_commit(repo, f"Change candidate {index}")
         packets.prepare(repo, destination=directory, **options)
-        clean = {"findings": [], "evidence": [], "limitations": []}
-        write_stub_cli(tmp_path / "stub-bin", "claude", reviewer_cli or f"""import sys, json
-prompt = sys.stdin.read()
-owner = 'Target Leaf: root/correctness ' in prompt
-response = {clean!r}
-if {prior is not None}:
-    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
-    assert 'src/train.py' in brief['remediation_paths']
-    if owner:
-        finding, *others = brief['prior_findings']
-        if {dispute!r}:
-            cleared, = others
-            assert cleared['state'] == 'dismissed' and 'trigger' not in cleared and 'fix' not in cleared
-            assert cleared['adjudication']['evidence_ref'] == 'caller.py:1'
-            assert brief['original_evidence'][finding['run_id']] == ['src/train.py:1']
-        else:
-            assert not others
-        assert finding['trigger'] == 'Empty batch underflows'
-        response['findings'] = {list(followup_findings)!r}
-        response['dispositions'] = [dict(finding_id=finding['finding_id'], state={state_name!r}, evidence_refs=['src/train.py:1'])]
-    else:
-        assert brief['prior_findings'] == [] and not brief['original_evidence']
-        assert 'Empty batch underflows' not in prompt
-elif owner:
-    response['findings'] = {[row, disputed] if dispute else [row]!r}
-    response['evidence'] = ['src/train.py:1']
-decision = 'request-changes' if owner and {state_name!r} != 'verified' else 'approve'
-result = dict(decision=decision, summary="Reviewed candidate", artifacts=dict(response=json.dumps(response)))
-print(json.dumps({{"type": "result", "structured_output": result, "is_error": False}}))
+
+        def default_review(prompt):
+            is_owner = 'Target Leaf: root/correctness ' in prompt
+            response = dict(findings=[], evidence=[], limitations=[])
+            if prior is not None:
+                brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+                assert 'src/train.py' in brief['remediation_paths']
+                if is_owner:
+                    finding, *others = brief['prior_findings']
+                    if dispute:
+                        cleared, = others
+                        assert cleared['state'] == 'dismissed' and 'trigger' not in cleared and 'fix' not in cleared
+                        assert cleared['adjudication']['evidence_ref'] == 'caller.py:1'
+                        assert brief['original_evidence'][finding['run_id']] == ['src/train.py:1']
+                    else:
+                        assert not others
+                    assert finding['trigger'] == 'Empty batch underflows'
+                    response['findings'] = list(followup_findings)
+                    response['dispositions'] = [dict(finding_id=finding['finding_id'], state=state_name, evidence_refs=['src/train.py:1'])]
+                else:
+                    assert brief['prior_findings'] == [] and not brief['original_evidence']
+                    assert 'Empty batch underflows' not in prompt
+            elif is_owner:
+                response['findings'] = [row, disputed] if dispute else [row]
+                response['evidence'] = ['src/train.py:1']
+            decision = 'request-changes' if is_owner and state_name != 'verified' else 'approve'
+            return dict(decision=decision, summary="Reviewed candidate", artifacts=dict(response=json.dumps(response)))
+
+        if native:
+            import inspect
+
+            _install_stub_backends(tmp_path, monkeypatch)
+            write_stub_cli(tmp_path / "stub-bin", "claude", f"""import json, sys
+{inspect.getsource(_large_followup_reply)}
+result = _large_followup_reply(sys.stdin.read(), 'owner-boundary-1', {str(tmp_path / 'reviewers')!r})
+print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
 """)
+        else:
+            _install_inprocess_backends(tmp_path, monkeypatch, review=reviewer or default_review)
         return engine.start_run(state, raw_config=config,
             options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance, owner_receipts=owner))
 
@@ -3145,41 +3238,40 @@ def _check_review_storage(state, run, case):
         assert _owner_receipts.confirm_acceptance(directory, loaded) == canonical_sha256(doc["owner_history"])
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("case", ["mixed", "bytes", "tree"])
 def test_engineering_review_ledger_persists_contract_gap(review_ledger_candidates, case):
     state, config, _, start = review_ledger_candidates
     config["budget"].update(max_prompt_bytes=262_144, max_rounds=1)
-    reviewer = f"""import json, sys
-prompt = sys.stdin.read()
-axis = prompt.split('Target Leaf: root/')[1].split()[0]
-owner = axis == 'correctness'
-row = dict(axis=axis, file='src/train.py', line=1, summary='Size', fix='Guard')
-response = dict(findings=[], evidence=[], limitations=[])
-decision = 'approve'
-if {case == 'tree'} and owner:
-    brief = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())[0] if '"re_review":' in prompt else None
-    prior = brief['prior_findings'] if brief else []
-    full = len(prior) == 440
-    response['findings'] = [dict(row, line=i+1, severity='P2', evidence_refs=['x'] * (128 if full else 1))
-                            for i in range(256 if full else 220)]
-    if full:
-        response['dispositions'] = [dict(finding_id=item['finding_id'], state='verified', evidence_refs=['x'] * 128)
-                                    for item in prior]
-elif {case == 'mixed'} or (owner and {case == 'bytes'}):
-    decision = 'request-changes'
-    response.update(findings=[dict(row, severity='P1', trigger='Empty')], evidence=['x' * (2097152 if owner else 750000)])
-text = 'LGTM' if owner and {case == 'mixed'} else json.dumps(response)
-result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=text))
-print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
-"""
+
+    def reviewer(prompt):
+        axis = prompt.split('Target Leaf: root/')[1].split()[0]
+        owner = axis == 'correctness'
+        row = dict(axis=axis, file='src/train.py', line=1, summary='Size', fix='Guard')
+        response = dict(findings=[], evidence=[], limitations=[])
+        decision = 'approve'
+        if case == 'tree' and owner:
+            brief = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())[0] if '"re_review":' in prompt else None
+            prior = brief['prior_findings'] if brief else []
+            full = len(prior) == 440
+            response['findings'] = [dict(row, line=i+1, severity='P2', evidence_refs=['x'] * (128 if full else 1))
+                                    for i in range(256 if full else 220)]
+            if full:
+                response['dispositions'] = [dict(finding_id=item['finding_id'], state='verified', evidence_refs=['x'] * 128)
+                                            for item in prior]
+        elif case == 'mixed' or (owner and case == 'bytes'):
+            decision = 'request-changes'
+            response.update(findings=[dict(row, severity='P1', trigger='Empty')], evidence=['x' * (2097152 if owner else 750000)])
+        text = 'LGTM' if owner and case == 'mixed' else json.dumps(response)
+        return dict(decision=decision, summary='Reviewed', artifacts=dict(response=text))
+
     prior = None
     if case == "tree":
         for index in (1, 2):
-            first = start(index, prior, "open", reviewer_cli=reviewer)
+            first = start(index, prior, "open", reviewer=reviewer)
             assert first["status"] == "completed", first.get("stop_reason")
             prior = first["run_id"]
-    run = start(3 if prior else 1, prior, "open", reviewer_cli=reviewer)
+    run = start(3 if prior else 1, prior, "open", reviewer=reviewer)
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     report = engine.inspect_run(State(state.root), run["run_id"])["acceptance_report"]
     assert report == run["acceptance_report"] and "review_ledger" not in report
@@ -3194,37 +3286,36 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
     assert engine.decide_run(state, run["run_id"], "abort")["status"] == "aborted"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_compacts_adjudications_for_remaining_owner(review_ledger_candidates):
     state, config, _, start = review_ledger_candidates
     config["budget"].update(max_prompt_bytes=196_608, max_rounds=1)
     reason = "🧪" * 2048
-    reviewer = f"""import json, sys
-prompt = sys.stdin.read()
-response = dict(findings=[], evidence=[], limitations=[])
-decision = 'approve'
-if 'Target Leaf: root/correctness ' in prompt:
-    if '"re_review":' in prompt:
-        brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
-        assert len(json.dumps(brief, ensure_ascii=False).encode()) < 98304
-        cleared = [r['adjudication'] for r in brief['prior_findings'] if r['state'] == 'dismissed']
-        assert len(cleared) == 64
-        assert all(d['reason_sha256'] == '{hashlib.sha256(reason.encode()).hexdigest()}' and
-                   len(d['reason'].encode()) <= 240 and d['decision_id'] for d in cleared)
-        fid, = brief['required_dispositions']
-        response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['src/train.py:1'])]
-    else:
-        decision = 'request-changes'
-        response['findings'] = [dict(axis='correctness', file='src/train.py', line=i, summary='Size',
-                                     fix='Guard', trigger='Empty', severity='P1') for i in range(1, 66)]
-result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
-print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
-"""
-    first = start(1, None, "open", reviewer_cli=reviewer)
+
+    def reviewer(prompt):
+        response = dict(findings=[], evidence=[], limitations=[])
+        decision = 'approve'
+        if 'Target Leaf: root/correctness ' in prompt:
+            if '"re_review":' in prompt:
+                brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+                assert len(json.dumps(brief, ensure_ascii=False).encode()) < 98304
+                cleared = [r['adjudication'] for r in brief['prior_findings'] if r['state'] == 'dismissed']
+                assert len(cleared) == 64
+                assert all(d['reason_sha256'] == hashlib.sha256(reason.encode()).hexdigest() and
+                           len(d['reason'].encode()) <= 240 and d['decision_id'] for d in cleared)
+                fid, = brief['required_dispositions']
+                response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['src/train.py:1'])]
+            else:
+                decision = 'request-changes'
+                response['findings'] = [dict(axis='correctness', file='src/train.py', line=i, summary='Size',
+                                             fix='Guard', trigger='Empty', severity='P1') for i in range(1, 66)]
+        return dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+
+    first = start(1, None, "open", reviewer=reviewer)
     ids = list(first["acceptance_report"]["review_ledger"]["states"])
     items = [dict(finding_id=fid, disposition="dismissed", reason=reason, evidence_ref="x") for fid in ids[:-1]]
     engine.decide_run(state, first["run_id"], "approve", engine.DecisionOptions(finding_adjudications=items))
-    second = start(2, first["run_id"], "verified", reviewer_cli=reviewer)
+    second = start(2, first["run_id"], "verified", reviewer=reviewer)
     assert second["status"] == "completed", second.get("stop_reason")
     history = second["acceptance_report"]["review_ledger"]
     assert history["states"][ids[-1]] == "verified"
@@ -3233,7 +3324,7 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
 
 def test_publication_tree_limits_leave_no_handoff_or_evidence_files(tmp_path, monkeypatch):
     state, repo = _training_project(tmp_path)
-    _install_stub_backends(tmp_path, monkeypatch)
+    _install_inprocess_backends(tmp_path, monkeypatch)
     rid = _run_accepted_proposal(state, auto_accept=True)["run_id"]
     directory = _store.run_dir(state, rid) / "handoffs"
     output = tmp_path / "exports"
@@ -3253,40 +3344,46 @@ def test_publication_tree_limits_leave_no_handoff_or_evidence_files(tmp_path, mo
     assert {file: file.read_bytes() for file in directory.iterdir()} == before and not list(output.glob("*"))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+def _large_followup_reply(prompt, case, calls):
+    axis = prompt.split('Target Leaf: root/')[1].split()[0]
+    with open(calls, 'a') as stream:
+        print(axis, file=stream)
+    response = dict(findings=[], evidence=[], limitations=[])
+    decision = 'approve'
+    if '"re_review":' in prompt:
+        brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+        assert len(brief['required_dispositions']) == 200
+
+        def citations(i):
+            if case == 'owner-boundary-1':
+                return 118 if i < 125 else 117
+            return 128 if case == 'max-refs' else 1
+
+        response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'] * citations(i))
+                                    for i, fid in enumerate(brief['required_dispositions'])]
+        if case == 'dissent' and axis == 'correctness':
+            decision = 'request-changes'
+            response['dispositions'][0]['state'] = 'open'
+    else:
+        decision = 'request-changes'
+        response['findings'] = [dict(axis=axis, file='src/train.py', line=i, summary='Check size', fix='Check sign',
+                                     severity='P1', trigger='Negative size', evidence_refs=['a'] * 25)
+                                for i in range(1, 201)]
+    return dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("case", ["approve", "abort", "human", "measured-adoption", "dissent", "owner-1", "owner-4", "max-refs", "owner-boundary-1"])
 def test_engineering_review_ledger_large_followup(review_ledger_candidates, case, tmp_path, capsys):
     state, config, _, start = review_ledger_candidates
     config["budget"].update(max_prompt_bytes=196_608, max_rounds=1)
     calls = tmp_path / "reviewers"
-    reviewer = f"""import json, sys
-prompt = sys.stdin.read()
-axis = prompt.split('Target Leaf: root/')[1].split()[0]
-with open({str(calls)!r}, 'a') as stream:
-    print(axis, file=stream)
-response = dict(findings=[], evidence=[], limitations=[])
-decision = 'approve'
-if '"re_review":' in prompt:
-    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
-    assert len(brief['required_dispositions']) == 200
-    def citations(i):
-        if {case == 'owner-boundary-1'}:
-            return 118 if i < 125 else 117
-        return {128 if case == 'max-refs' else 1}
-    response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'] * citations(i))
-                                for i, fid in enumerate(brief['required_dispositions'])]
-    if {case == 'dissent'} and axis == 'correctness':
-        decision = 'request-changes'
-        response['dispositions'][0]['state'] = 'open'
-else:
-    decision = 'request-changes'
-    response['findings'] = [dict(axis=axis, file='src/train.py', line=i, summary='Check size', fix='Check sign',
-                                 severity='P1', trigger='Negative size', evidence_refs=['a'] * 25)
-                            for i in range(1, 201)]
-result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
-print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
-"""
-    first = start(1, None, "open", reviewer_cli=reviewer)
+
+    def reviewer(prompt):
+        return _large_followup_reply(prompt, case, calls)
+
+    native = case == "owner-boundary-1"
+    first = start(1, None, "open", reviewer=reviewer, native=native)
     history = first["acceptance_report"]["review_ledger"]
     assert len(history["states"]) == 800 and set(history["states"].values()) == {"open"}
     config["auto_accept"] = case in ("dissent", "measured-adoption")
@@ -3297,7 +3394,7 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
     owner = case.startswith("owner-")
     if owner:
         config["budget"].update(max_concurrency=int(case[-1]), leaf_timeout_seconds=360)
-    run = start(2, first["run_id"], "verified", reviewer_cli=reviewer, owner=owner)
+    run = start(2, first["run_id"], "verified", reviewer=reviewer, native=native, owner=owner)
     run_id = run["run_id"]
     assert ("owner_clock" in run) == owner
     if case == "human":
@@ -3344,7 +3441,7 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
     assert json.loads(capsys.readouterr().out)["status"] == terminal["status"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_large_followup_adjudications(review_ledger_candidates, tmp_path):
     from fixtures.review_support import install_review_fork
 
@@ -3355,22 +3452,21 @@ def test_engineering_review_ledger_large_followup_adjudications(review_ledger_ca
     for index, axis in enumerate(("correctness", "spec", "logic"), 1):
         if index > 1:
             config["workflow"] = install_review_fork(state, tmp_path / axis, name=f"review-{axis}", rename=axis)
-        reviewer = f"""import json, sys
-prompt = sys.stdin.read()
-response = dict(findings=[], evidence=[], limitations=[])
-decision = 'approve'
-if {index} < 3 and 'Target Leaf: root/{axis} ' in prompt:
-    decision = 'request-changes'
-    row = dict(axis='{axis}', file='src/train.py', summary='Check size', fix='Check sign',
-               severity='P1', trigger='Negative size')
-    if {index} == 2:
-        row.update(basis='regression', justification='Changed expression', evidence_refs=['src/train.py:1'],
-                   contract_violation='Size must be positive', material_consequence='Invalid allocation')
-    response['findings'] = [dict(row, line=i) for i in range(1, 65)]
-result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
-print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
-"""
-        run = start(index, prior, "open", reviewer_cli=reviewer)
+
+        def reviewer(prompt, index=index, axis=axis):
+            response = dict(findings=[], evidence=[], limitations=[])
+            decision = 'approve'
+            if index < 3 and f'Target Leaf: root/{axis} ' in prompt:
+                decision = 'request-changes'
+                row = dict(axis=axis, file='src/train.py', summary='Check size', fix='Check sign',
+                           severity='P1', trigger='Negative size')
+                if index == 2:
+                    row.update(basis='regression', justification='Changed expression', evidence_refs=['src/train.py:1'],
+                               contract_violation='Size must be positive', material_consequence='Invalid allocation')
+                response['findings'] = [dict(row, line=i) for i in range(1, 65)]
+            return dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+
+        run = start(index, prior, "open", reviewer=reviewer)
         assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
         prior = run["run_id"]
         history = run["acceptance_report"]["review_ledger"]
@@ -3390,37 +3486,36 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
     _check_review_storage(state, accepted, "adjudications")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("evidence_bytes", [270_000, 240_000, 0], ids=["large", "control", "many-citations"])
 def test_engineering_review_ledger_large_cleared_history(review_ledger_candidates, evidence_bytes):
     state, config, _, start = review_ledger_candidates
     config["budget"]["max_prompt_bytes"] = 196_608
-    reviewer = f"""import json, sys
-prompt = sys.stdin.read()
-axis = prompt.split('Target Leaf: root/')[1].split()[0]
-response = dict(findings=[], evidence=[], limitations=[])
-decision = 'approve'
-if '"re_review":' in prompt:
-    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
-    assert not brief['required_dispositions']
-else:
-    row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
-    if {evidence_bytes}:
-        decision = 'request-changes'
-        response.update(findings=[dict(row, severity='P1', trigger='Negative size')], evidence=['x' * {evidence_bytes}])
-    else:
-        response['findings'] = [dict(row, severity='P2', line=i, evidence_refs=['a'] * 128) for i in range(1, 85)]
-result = dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
-print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
-"""
-    first = start(1, None, "open", reviewer_cli=reviewer)
+
+    def reviewer(prompt):
+        axis = prompt.split('Target Leaf: root/')[1].split()[0]
+        response = dict(findings=[], evidence=[], limitations=[])
+        decision = 'approve'
+        if '"re_review":' in prompt:
+            brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+            assert not brief['required_dispositions']
+        else:
+            row = dict(axis=axis, file='src/train.py', line=1, summary='Check size', fix='Check sign')
+            if evidence_bytes:
+                decision = 'request-changes'
+                response.update(findings=[dict(row, severity='P1', trigger='Negative size')], evidence=['x' * evidence_bytes])
+            else:
+                response['findings'] = [dict(row, severity='P2', line=i, evidence_refs=['a'] * 128) for i in range(1, 85)]
+        return dict(decision=decision, summary='Reviewed', artifacts=dict(response=json.dumps(response)))
+
+    first = start(1, None, "open", reviewer=reviewer)
     history = first["acceptance_report"]["review_ledger"]
     assert len(history["states"]) == (4 if evidence_bytes else 336)
     if evidence_bytes:
         items = [{"finding_id": key, "disposition": "dismissed", "reason": "Guarded", "evidence_ref": "caller.py:1"}
                  for key in history["states"]]
         engine.decide_run(state, first["run_id"], "approve", engine.DecisionOptions(finding_adjudications=items))
-    second = start(2, first["run_id"], "verified", reviewer_cli=reviewer)
+    second = start(2, first["run_id"], "verified", reviewer=reviewer)
     assert second["status"] == "completed", second.get("stop_reason")
     settled = second["acceptance_report"]["review_ledger"]
     assert settled["rounds"][:-1] == history["rounds"]
@@ -3428,7 +3523,7 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
     _check_review_storage(state, second, str(evidence_bytes))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_non_owner_review_rejects_shadow_dependencies(review_ledger_candidates):
     state, _, _, start = review_ledger_candidates
     run_id = start(1, None, "open")["run_id"]
@@ -3443,7 +3538,7 @@ def test_non_owner_review_rejects_shadow_dependencies(review_ledger_candidates):
         observer_input.read(state, accepted["project"], run_id, accepted["admission"]["coverage"]["root_digest"])
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_path, review_ledger_candidates):
     from fixtures.review_support import install_review_fork
 
@@ -3479,7 +3574,7 @@ def test_engineering_review_ledger_reopens_native_dissent_across_candidates(tmp_
     assert engine.inspect_run(state, first["run_id"])["acceptance_report"]["review_ledger"] == original
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_candidates, tmp_path, capsys):
     state, _, _, start = review_ledger_candidates
     first = start(1, None, "open", dispute=True)
@@ -3538,7 +3633,7 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
             start(index, run_id, "verified", advance=False)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("number", [True, 1.0, 2])
 def test_engineering_review_ledger_rejects_changed_run_round(review_ledger_candidates, number):
     state, _, _, start = review_ledger_candidates
@@ -3557,7 +3652,7 @@ def test_engineering_review_ledger_rejects_changed_run_round(review_ledger_candi
         start(2, run_id, "verified", advance=False)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_rejects_malformed_plans(review_ledger_candidates, capsys):
     state, _, _, start = review_ledger_candidates
     run_id = start(1, None, "open")["run_id"]
@@ -3574,7 +3669,7 @@ def test_engineering_review_ledger_rejects_malformed_plans(review_ledger_candida
             engine.decide_run(state, run_id, "approve", engine.DecisionOptions(expected_decision_id=decision))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("field", ["last_run_id", "output_sha256", "last_input_digest"])
 def test_engineering_review_ledger_status_missing_binding(review_ledger_candidates, capsys, field):
     state, _, _, start = review_ledger_candidates
@@ -3619,7 +3714,7 @@ def test_engineering_review_ledger_status_preserves_linked_scope(
     assert not lock.exists() and scope.samefile(other) and scope.stat().st_nlink == 2
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_rejects_unreadable_projection_before_commit(review_ledger_candidates):
     state, _, _, start = review_ledger_candidates
     first = start(1, None, "open")
@@ -3636,7 +3731,7 @@ def test_engineering_review_ledger_rejects_unreadable_projection_before_commit(r
     assert engine.inspect_run(State(state.root), directory.name)["acceptance_report"] == second["acceptance_report"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_rejects_first_round_prior_adjudications(review_ledger_candidates):
     from ergora.review import ledger
 
@@ -3667,7 +3762,7 @@ def test_engineering_review_ledger_rejects_first_round_prior_adjudications(revie
         start(2, first["run_id"], "verified", advance=False)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("change", ["swap", True, 1.0])
 def test_engineering_review_ledger_rejects_changed_findings(review_ledger_candidates, capsys, change):
     state, _, _, start = review_ledger_candidates
@@ -3698,7 +3793,7 @@ def test_engineering_review_ledger_rejects_changed_findings(review_ledger_candid
     assert pending["status"] == "awaiting_acceptance" and not pending["decision_history"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_engineering_review_ledger_plain_approval_retains_blocker(review_ledger_candidates):
     state, _, _, start = review_ledger_candidates
     first = start(1, None, "open")
@@ -3709,7 +3804,7 @@ def test_engineering_review_ledger_plain_approval_retains_blocker(review_ledger_
     assert list(second["acceptance_report"]["review_ledger"]["states"].values()) == ["disputed"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_finding_adjudication_requires_final_approval(review_ledger_candidates):
     state, config, _, start = review_ledger_candidates
     config["checkpoints"] = {"correctness": {"mode": "human", "when": "before"}}
@@ -3758,7 +3853,7 @@ def test_declared_handoff_stage_precedes_role_and_name_without_changing_receipts
     }
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates):
     state, _, _, start = review_ledger_candidates
     first = start(1, None, "open")
@@ -3804,7 +3899,7 @@ def test_non_owner_followup_rejects_forged_adjudication(review_ledger_candidates
     assert not engine.inspect_run(state, run_id)["decision_history"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 def test_non_owner_status_omits_ids_for_unknown_adjudication(review_ledger_candidates):
     state, _, _, start = review_ledger_candidates
     first = start(1, None, "open")
@@ -3822,7 +3917,7 @@ def test_non_owner_status_omits_ids_for_unknown_adjudication(review_ledger_candi
         assert unknown["finding_id"] not in summary and "Simplify the guard" in summary
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local CLI receipt replay")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize(("mutation", "error"), [
     ("malformed-plan", "Invalid decision planned_events"),
     ("reversed-order", "Committed decision history contradicts the event log"),
