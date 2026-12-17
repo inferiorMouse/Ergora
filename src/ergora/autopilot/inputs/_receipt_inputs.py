@@ -52,7 +52,7 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
             # Even a report without attachments must replay host rejections against its native audit.
-            or (native and (evidence_report.is_evidence_report_leaf(run, leaf)
+            or (native and (evidence_report.is_evidence_report_leaf(leaf)
                             or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
@@ -128,7 +128,7 @@ def requires_leaf_envelope(
 ) -> bool:
     return (
         "owner_clock" in run
-        or evidence_report.is_evidence_report_leaf(run, leaf)
+        or evidence_report.is_evidence_report_leaf(leaf)
         or requires_mcp_receipt(run, leaf)
         or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None
     )
@@ -262,18 +262,17 @@ def task_header(
     if len(run["leaves"]) > 1:
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
     lines.extend([run_line, f"Projection Policy: {run['projection_policy']}"])
-    if evidence_report.is_evidence_report_leaf(run, leaf):
-        # Preserve structured task semantics when embedding JSON in a larger text packet.
-        context = run["initial_context"]
-        task = context.get("task_text") or (context.get("task_file") or {}).get("text") or context.get("goal")
-        if task and task.lstrip().startswith("{"):
-            public = evidence_report.public_audience_from_task(task, inputs_extra=context.get("extra"))
-            lines.append("Audience: public" if public else "Audience: internal")
     return lines
 
 
 def _verify_task_envelope(envelope: object, run: dict, leaf: dict, dispatch_round: int, eff_budget: dict) -> None:
     path = leaf["path"]
+    if evidence_report.is_evidence_report_leaf(leaf):
+        public = evidence_report.public_audience_from_initial_context(run["initial_context"])
+        if not isinstance(envelope, dict) or envelope.get("public_audience") is not public:
+            raise ReceiptVerificationError(path, "report audience differs from frozen operator inputs")
+    elif isinstance(envelope, dict) and "public_audience" in envelope:
+        raise ReceiptVerificationError(path, "unexpected report audience on a non-report leaf")
     spilled_upstream = envelope.get("spilled_upstream") if isinstance(envelope, dict) else None
     workspace_artifacts = envelope.get("workspace_artifacts") if isinstance(envelope, dict) else None
     mode = effective_leaf_mode(run["config"], path, run=run)

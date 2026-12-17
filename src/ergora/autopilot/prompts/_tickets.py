@@ -353,7 +353,7 @@ def _dispatch_ticket(
                 workspace_baseline_head=baseline_head,
             )
     is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
-    report = evidence_report.is_evidence_report_leaf(run, leaf)
+    report = evidence_report.is_evidence_report_leaf(leaf)
     return DispatchTicket(
         result_schema=_control_flow.route_schema(run, leaf),
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
@@ -392,7 +392,7 @@ def _dispatch_ticket(
         required_coverage=_agent_receipts.compaction_coverage(run, leaf),
         trial_review=is_trial_review,
         evidence_report=report,
-        public_audience=report and evidence_report.public_audience_from_task(task, inputs_extra=run["initial_context"].get("extra")),
+        public_audience=report and evidence_report.public_audience_from_initial_context(run["initial_context"]),
         expected_trial_candidate=expected_trial_candidate,
         expected_trial_comparator=expected_trial_comparator,
         acceptance_command=_completion.load_admitted_acceptance_command(run_dir, run),

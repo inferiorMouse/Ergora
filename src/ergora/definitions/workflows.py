@@ -1728,7 +1728,8 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     keys = set(envelope) if isinstance(envelope, dict) else set()
     if (
         not isinstance(envelope, dict)
-        or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {"spilled_upstream", "workspace_artifacts"}
+        or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {"spilled_upstream", "workspace_artifacts", "public_audience"}
+        or ("public_audience" in keys and type(envelope["public_audience"]) is not bool)
         or not isinstance(envelope["parent_run_id"], str)
         or re.fullmatch(r"[a-f0-9]{12,64}", envelope["parent_run_id"]) is None
         or envelope["instance"] != request["instance"]
@@ -1759,9 +1760,7 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     if "spilled_upstream" in envelope:
         _validate_spilled_upstream_envelope(envelope["spilled_upstream"], upstream_by_instance)
     if "workspace_artifacts" in envelope:
-        _validate_workspace_artifacts_envelope(
-            envelope["workspace_artifacts"], upstream_by_instance, envelope["dispatch_round"],
-        )
+        _validate_workspace_artifacts_envelope(envelope["workspace_artifacts"], upstream_by_instance, envelope["dispatch_round"])
     return envelope
 
 
@@ -2183,7 +2182,8 @@ def _inspect_snapshot(source: Path, *, leaf_input: bool, material: bool,
             **({"inventory_root": str(inventory_root)} if inventory is not None else {}),
             **({"owner_run_id": owner_run_id} if owner_run_id is not None else {}),
             **({"leaf_envelope": envelope} if material and envelope is not None else {}),
-            **({"prompt": prompt.decode(), "task": task.decode()} if material and prompt is not None and task is not None else {})}
+            **({"prompt": prompt.decode(), "task": task.decode("utf-8-sig")}
+               if material and prompt is not None and task is not None else {})}
 
 
 def inspect_input(source: Path, *, material: bool = False, expected_digest: str | None = None,

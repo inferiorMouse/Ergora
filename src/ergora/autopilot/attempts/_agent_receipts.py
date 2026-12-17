@@ -49,7 +49,7 @@ from ergora.autopilot.state._rounds import check_review_entry, load_round_histor
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report
 from ergora.definitions.agents import MAX_RESULT_BYTES as MAX_RESULT_BYTES
-from ergora.definitions.agents import response_text
+from ergora.definitions.agents import SUMMARY_FIELDS, response_text
 from ergora.review import findings, ledger
 from ergora.storage.assets import decode_record, parse_json
 from ergora.storage.state import State
@@ -79,7 +79,7 @@ def extract_dict_fields(document: dict[str, Any]) -> tuple[str, str | None, str 
     summary = next(
         (
             str(document[k]).strip()[:MAX_SUMMARY_CHARS]
-            for k in ("summary", "response", "message", "conclusion", "report")
+            for k in SUMMARY_FIELDS
             if isinstance(document.get(k), str) and document[k].strip()
         ),
         "",
@@ -341,7 +341,7 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
     number = dispatch["round"]
     view = next(({**run, **row} for row in run.get("round_history", ()) if row["round"] == number), run)
     reviewing, candidate, comparator = expected_trial_review_commits(view, leaf)
-    report = evidence_report.is_evidence_report_leaf(run, leaf)
+    report = evidence_report.is_evidence_report_leaf(leaf)
     if report and type(dispatch.get("public_audience")) is not bool:
         raise ValueError("Missing original report audience")
     return RunVerificationPolicy(
@@ -358,8 +358,7 @@ def verify_report_audience(supplied: dict, policy: RunVerificationPolicy) -> Non
     """A dispatch flag cannot change the audience of its authenticated input."""
     if not isinstance(supplied.get("task"), str):
         raise ValueError("Missing frozen report task")
-    extra = (supplied.get("leaf_envelope") or {}).get("inputs_extra")
-    public = evidence_report.public_audience_from_task(supplied["task"], inputs_extra=extra)
+    public = evidence_report.public_audience_from_input(supplied["task"], supplied.get("leaf_envelope"))
     if public is not policy.public_audience:
         raise ValueError("Report audience differs from the frozen input")
 
@@ -537,8 +536,8 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
     """Recheck host contracts before exposing any actionable trial claims."""
     reviewing, candidate, comparator = expected_trial_review_commits(run, leaf)
     try:
-        if evidence_report.is_evidence_report_leaf(run, leaf):
-            public = evidence_report.public_audience_from_task(task, inputs_extra=envelope.get("inputs_extra"))
+        if evidence_report.is_evidence_report_leaf(leaf):
+            public = evidence_report.public_audience_from_input(task, envelope)
             evidence_report.validate_evidence_report_document(document, public_audience=public)
         if reviewing:
             return validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)

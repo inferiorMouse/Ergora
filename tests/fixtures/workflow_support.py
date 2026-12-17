@@ -78,6 +78,23 @@ def grant(**limits) -> dict:
     return {"schema_version": 1, "permissions": deepcopy(READ), "limits": {**LIMITS, **limits}}
 
 
+def install_report_with_nested_review(state: State, stage: Path) -> str:
+    def preset(name):
+        root = workflows.install_preset(state, name)["root"]
+        return workflows.get(state, root["id"], root["version"])["definition"]
+
+    review = preset("engineering-review")
+    reviewer = next(node for node in review["nodes"] if node["id"] == "architecture")
+    nested = definition("nested-review", [reviewer])
+    nested["response_contract"] = review["response_contract"]
+    reference = ref(workflows.import_bundle(state, write_bundle(stage / "nested", nested)), "workflow")
+    report = preset("evidence-report")
+    parent = definition("reviewed-report", [child("review", reference), *report["nodes"]])
+    parent["response_contract"] = report["response_contract"]
+    workflows.import_bundle(state, write_bundle(stage / "parent", parent))
+    return parent["id"]
+
+
 def make_base(tmp_path: Path) -> tuple[State, dict, Path]:
     state = State(tmp_path / "state")
     agent = agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer")

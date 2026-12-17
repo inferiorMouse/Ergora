@@ -21,6 +21,7 @@ import ergora.agents.mcp.view as mcp_view
 from ergora.agents.workflows import flow_map
 from ergora.autopilot.coordination import _scheduler
 from ergora.autopilot.inputs import _views
+from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS
 from ergora.autopilot.state import _store
 from ergora.definitions import agents, evidence_report, skills, workflows
 from ergora.improvement import retrospectives
@@ -1491,11 +1492,15 @@ def test_report_allows_embedded_images_fonts_fragments_and_citations():
 @pytest.mark.parametrize("task,extra,public", [
     (None, None, False), ("Review workspace", {}, False), ("audience: public", None, True),
     (b'{"audience":"external"}', None, True), ('{"inputs":{"public":true}}', None, True),
+    (b'\xef\xbb\xbf{"audience":"external"}', None, True), ('\ufeff{"audience":"external"}', None, True),
+    ('{"audience": "public", "note": "Explain audience: internal"}', None, True),
+    ('{"note":"audience: public"}', None, False), ('{"public":false,"audience":"external"}', None, True),
     ('{"inputs":{"audience":"private"}}', None, False), ('{"note":"public report"}', None, False),
     ('{"task":"audience: public\\nSummarize"}', None, True),
     ('{"task":"public report","audience":"internal"}', None, False),
     ("AUDIENCE=external", None, True), ("audience=internal public report", None, False),
-    ("audience: private audience=public", None, False), ("Write a public release", None, True),
+    ("audience: private audience=public", None, True), ("Write a public release", None, True),
+    ("Audience: internal\nExplain audience: public", None, False), ("Audience: public\nAudience: internal", None, True),
     ("External summary", None, True), ("not public view", None, False), ("non-public report", None, False),
     ("no external audience", None, False), ("audience=private", {"public": True}, True),
     ("external report", {"public": False}, False), ('{"public":true}', {"audience": "internal"}, False),
@@ -1503,6 +1508,37 @@ def test_report_allows_embedded_images_fonts_fragments_and_citations():
 ])
 def test_report_audience_follows_only_frozen_directives(task, extra, public):
     assert evidence_report.public_audience_from_task(task, inputs_extra=extra) is public
+
+
+@pytest.mark.parametrize("context,public", [
+    ({"task_text": '{"topic":"q3"}', "goal": "Audience: public Q3 summary"}, True),
+    ({"task_text": "Audience: private", "task_file": {"text": "External report"}}, True),
+    ({"task_text": "public report", "goal": "Audience: internal"}, True),
+    ({"task_file": {"text": "Audience: external"}, "extra": {"public": False}}, False),
+    ({"extra": {"audience": "private", "public": True}}, True),
+    ({key: [{"text": "Audience: public"}] for key in ("context_files", "evidence_files", "source_excerpts", "upstream")}, False),
+])
+def test_report_audience_combines_only_operator_fields(context, public):
+    assert evidence_report.public_audience_from_initial_context(context) is public
+
+
+@pytest.mark.parametrize("field", ["summary", "response", "message", "conclusion", "report", "extra", "named"])
+@pytest.mark.parametrize("value,reason", [
+    ("ghp_" + "a" * 20, "leaked_secret"), ("/home/alice/secret.py", "private_path_in_public_report"),
+])
+def test_report_checks_untruncated_summaries_even_when_shadowed(field, value, reason):
+    document = {"summary": "Ready", **report_document()}
+    text = "x" * MAX_SUMMARY_CHARS + " " + value
+    extras = ()
+    if field == "extra":
+        extras = (text,)
+    elif field == "named":
+        extras = ("safe", (field, text))
+    else:
+        document[field] = text
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match=reason) as caught:
+        evidence_report.validate_evidence_report_document(document, summary="Safe", extra_summaries=extras, public_audience=True)
+    assert caught.value.field == ("summary" if field == "extra" else field)
 
 
 @pytest.mark.parametrize("field", [

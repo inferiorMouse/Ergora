@@ -122,10 +122,13 @@ def _custom_result_doc(raw_payload: Any) -> dict[str, Any]:
     return {"artifacts": {"response": raw_payload if isinstance(raw_payload, str) else ""}}
 
 
-def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, document: dict) -> LeafOutcome:
+def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, document: dict, *, result_doc: dict) -> LeafOutcome:
     if ticket.evidence_report:
         try:
-            evidence_report.validate_evidence_report_document(document, public_audience=ticket.public_audience)
+            evidence_report.validate_evidence_report_document(
+                document, summary=result_doc.get("summary"), extra_summaries=(outcome.summary,),
+                public_audience=ticket.public_audience,
+            )
         except evidence_report.InvalidEvidenceReportError as error:
             msg = str(error)[:MAX_SUMMARY_CHARS]
             return LeafOutcome(status="failed", summary=msg, error=msg, response_excerpt=outcome.response_excerpt,
@@ -192,7 +195,7 @@ def _invoke_custom_runner(
     if outcome.status != "succeeded":
         return outcome
     document = _custom_result_doc(result_doc.get("result"))
-    outcome = _validate_custom_response(ticket, outcome, document)
+    outcome = _validate_custom_response(ticket, outcome, document, result_doc=result_doc)
     if ticket.workspace_dir is not None and outcome.status == "succeeded":
         outcome = _outcomes.apply_external_wait(outcome, document)
         if outcome.external_wait_handoff is not None:

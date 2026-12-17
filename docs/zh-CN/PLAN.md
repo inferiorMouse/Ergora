@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-[第 8A 步](delivery/foundation-hardening.md#第-8a-步)统一独立调用和自动驾驶的报告校验，按受众检查脱敏，要求完整读取关键证据，并限定分叉提示大小。合入前仍需集成复核。
+[第 8A 步第二轮修复](delivery/foundation-hardening.md#第-8a-步)按叶子契约校验报告，冻结操作员指定的受众，在截断前检查所有摘要来源。合入前仍需集成复核。
 
 [第六步目录重组](delivery/foundation-hardening.md#第六步目录重组)将审查代码移入 `review`，新增目录依赖无环检查。六组 Linux 源码测试通过 5,415 项，跳过 146 项。
 

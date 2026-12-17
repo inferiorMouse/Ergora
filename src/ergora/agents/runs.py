@@ -139,7 +139,7 @@ def _apply_post_validation(
     """Validate the original result once before persisting success or invoking caller checks."""
     composition = saved["composition"]
     leaf = next(item for item in composition["instances"] if item["path"] == saved["request"]["instance"])
-    report = evidence_report.is_evidence_report_leaf({"workflow": composition}, leaf)
+    report = evidence_report.is_evidence_report_leaf(leaf)
     if not report and post_validate is None:
         return
     expected_sha = document.get("result_sha256")
@@ -150,9 +150,7 @@ def _apply_post_validation(
     if not isinstance(parsed, dict):
         raise ValueError("Completed native result.json must decode to a JSON object")
     if report:
-        public = evidence_report.public_audience_from_task(
-            saved["task"], inputs_extra=(saved.get("leaf_envelope") or {}).get("inputs_extra"),
-        )
+        public = evidence_report.public_audience_from_input(saved["task"], saved.get("leaf_envelope"))
         try:
             evidence_report.validate_evidence_report_document(parsed, public_audience=public)
         except evidence_report.InvalidEvidenceReportError as error:

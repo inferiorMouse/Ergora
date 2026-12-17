@@ -10,6 +10,7 @@ from ergora.configuration import validation as contracts
 from ergora.storage.state import State
 
 MAX_RESULT_BYTES = 8_388_608
+SUMMARY_FIELDS = ("summary", "response", "message", "conclusion", "report")
 
 
 def response_text(document: dict[str, Any]) -> str | None:

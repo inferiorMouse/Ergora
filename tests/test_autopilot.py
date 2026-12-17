@@ -10134,6 +10134,8 @@ def test_report_grants_repo_spilled_context_and_packet_together(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
 @pytest.mark.parametrize("inputs,summary,response,diagnostic", [
     ({}, "Reported", "{}", b"field=artifacts.response, reason=expected_four_fields"),
+    ({"task_text": "Audience: public Q3 summary", "context_files": ["notes.md"]}, "/home/alice/private.py", REPORT_RESPONSE,
+     b"field=summary, reason=private_path_in_public_report"),
     ({"extra": {"audience": "external"}}, "/home/alice/private.py", REPORT_RESPONSE, b"field=summary, reason=private_path_in_public_report"),
     ({"task_text": '{"inputs": {"public": true}}'}, "Reported", REPORT_RESPONSE.replace("Results", "file:///Users/bob/data"),
      b"field=markdown, reason=private_path_in_public_report"),
@@ -10141,7 +10143,7 @@ def test_report_grants_repo_spilled_context_and_packet_together(tmp_path):
 def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, monkeypatch, source_task_mcp, inputs, summary, response, diagnostic):
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 
-    state, _ = _make_project(tmp_path)
+    state, _ = _make_project(tmp_path, notes="Audience: internal\nContext only")
     responses = iter([(summary, response), ("Reported", REPORT_RESPONSE)])
 
     def command(self, request):
@@ -10159,6 +10161,9 @@ def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, m
     assert done["status"] == "completed", done["stop_reason"]
     receipt = _agent_receipts.verify_agent_leaf(state, done, done["leaves"][0])
     assert diagnostic in receipt.task
+    if inputs.get("context_files"):
+        assert b"Audience: internal" in receipt.task
+        assert receipt.supplied_input["leaf_envelope"]["public_audience"] is True
 
 
 @pytest.mark.parametrize("inputs,blocked", [
@@ -10183,3 +10188,81 @@ def test_custom_report_uses_frozen_audience_and_preserves_rejected_excerpt(tmp_p
         assert outcome.failure_diagnostic == {"field": "summary", "reason": "private_path_in_public_report"}
     else:
         assert outcome.status == "succeeded", outcome.error
+
+
+def test_autopilot_report_root_keeps_nested_engineering_review_contract(tmp_path):
+    from fixtures.workflow_support import install_report_with_nested_review
+
+    state, _ = _make_project(tmp_path)
+    name = install_report_with_nested_review(state, tmp_path)
+    config = {"project": "demo-proj", "workflow": name, "workflow_version": "1.0.0", "goal": "Review", "mode": "text-only"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    tickets = {ticket.leaf["path"]: ticket for ticket in _prepare_review_inputs(state, run)}
+    review, author = tickets["root/review/architecture"], tickets["root/author"]
+    assert review.leaf["response_contract"] == "engineering-review-v1" and not review.evidence_report
+    assert author.leaf["response_contract"] == "evidence-report-v1" and author.evidence_report
+    reply = {"summary": "Reviewed", "decision": "approve", "artifacts": CLEAN_REVIEW}
+    ctx = _types.ExecContext(state, _store.run_dir(state, run["run_id"]), leaf_runner=lambda _: {"status": "succeeded", "result": reply})
+    outcome = _invocation._invoke_custom_runner(ctx, review, lambda: False)
+    assert outcome.status == "succeeded" and outcome.verdict == "approve", outcome.error
+    rejected = _invocation._invoke_custom_runner(ctx, author, lambda: False)
+    assert rejected.failure_kind == "invalid_evidence_report"
+    assert rejected.failure_diagnostic == {"field": "artifacts.response", "reason": "expected_four_fields"}
+    supplied = workflow_definitions.inspect_input(review.input_dir, material=True)
+    supplied["leaf_envelope"] = {"public_audience": False}
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="unexpected report audience"):
+        _agent_receipts.read_bound_leaf_task(supplied, run, review.leaf, 1, ctx.run_dir)
+
+
+@pytest.mark.parametrize("task,goal", [("Audience: public", "Report"), ('{"topic":"q3"}', "Audience: public Q3 summary")])
+def test_report_binds_operator_audience_despite_inline_material(tmp_path, task, goal):
+    state, repo = _make_project(tmp_path, notes="Audience: internal\nContext only")
+    evidence = repo / "analysis.txt"
+    evidence.write_text("Audience: internal\nEvidence only", encoding="utf-8")
+    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "text-only",
+              "goal": goal, "inputs": {"task_text": task, "context_files": ["notes.md"]}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, evidence_files=(evidence,)))
+    ticket, = _prepare_review_inputs(state, run)
+    supplied = workflow_definitions.inspect_input(ticket.input_dir, material=True)
+    assert "Context only" in supplied["task"] and "Evidence only" in supplied["task"]
+    assert ticket.public_audience is True and supplied["leaf_envelope"]["public_audience"] is True
+    document = {"summary": "Ready", **persistence.report_document(markdown="/home/alice/secret.py")}
+    directory = _store.run_dir(state, run["run_id"])
+    ctx = _types.ExecContext(state, directory, leaf_runner=lambda _: {"status": "succeeded", "result": document})
+    outcome = _invocation._invoke_custom_runner(ctx, ticket, lambda: False)
+    assert outcome.failure_diagnostic == {"field": "markdown", "reason": "private_path_in_public_report"}
+
+    leaf = ticket.leaf
+    policy = _agent_receipts.host_verification_policy(run, leaf, {"round": 1, "public_audience": True})
+    _agent_receipts.verify_report_audience(supplied, policy)
+    _, raw = _agent_receipts.read_bound_leaf_task(supplied, run, leaf, 1, directory)
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="private_path_in_public_report"):
+        _agent_receipts._verified_response(run, leaf, document, raw, supplied["leaf_envelope"])
+    supplied["leaf_envelope"]["public_audience"] = False
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="audience"):
+        _agent_receipts.read_bound_leaf_task(supplied, run, leaf, 1, directory)
+    with pytest.raises(ValueError, match="audience differs"):
+        _agent_receipts.verify_report_audience(supplied, policy)
+    del supplied["leaf_envelope"]["public_audience"]
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="audience"):
+        _agent_receipts.read_bound_leaf_task(supplied, run, leaf, 1, directory)
+
+
+@pytest.mark.parametrize("field", ["top", "message", "conclusion", "report", "response"])
+def test_custom_report_rejects_untruncated_summary_sources(tmp_path, field):
+    state, _ = _make_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Public report"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    ticket, = _prepare_review_inputs(state, run)
+    ctx = _types.ExecContext(state, _store.run_dir(state, run["run_id"]), leaf_runner=lambda _: reply)
+    for prefix in ("", "x" * engine.MAX_SUMMARY_CHARS + " "):
+        for value, reason in (("ghp_" + "a" * 20, "leaked_secret"), ("/home/alice/secret.py", "private_path_in_public_report")):
+            reply = {"status": "succeeded", "result": persistence.report_document()}
+            if field == "top":
+                reply["summary"] = prefix + value
+            else:
+                reply["result"][field] = prefix + value
+            outcome = _invocation._invoke_custom_runner(ctx, ticket, lambda: False)
+            assert outcome.failure_kind == "invalid_evidence_report"
+            assert outcome.failure_diagnostic == {"field": "summary" if field == "top" else field, "reason": reason}
+            assert value not in outcome.summary

@@ -5,10 +5,11 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Iterable
 from html.parser import HTMLParser
 from typing import Any
 
-from ergora.definitions.agents import MAX_RESULT_BYTES, response_text
+from ergora.definitions.agents import MAX_RESULT_BYTES, SUMMARY_FIELDS, response_text
 from ergora.definitions.graph_contracts import EVIDENCE_REPORT_CONTRACT
 from ergora.storage.assets import parse_json
 
@@ -35,14 +36,8 @@ class InvalidEvidenceReportError(ValueError):
         ) if value is not None}
 
 
-def is_evidence_report_workflow(workflow: Any) -> bool:
-    return isinstance(workflow, dict) and workflow.get("response_contract") == EVIDENCE_REPORT_CONTRACT
-
-
-def is_evidence_report_leaf(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
-    return "capability" not in leaf and (
-        leaf.get("response_contract") == EVIDENCE_REPORT_CONTRACT or is_evidence_report_workflow(run.get("workflow"))
-    )
+def is_evidence_report_leaf(leaf: dict[str, Any]) -> bool:
+    return "capability" not in leaf and leaf.get("response_contract") == EVIDENCE_REPORT_CONTRACT
 
 
 def _structured_audience(obj: Any) -> bool | None:
@@ -55,11 +50,11 @@ def _structured_audience(obj: Any) -> bool | None:
     return None
 
 
-def public_audience_from_task(task_text: str | bytes | None, *, inputs_extra: dict[str, Any] | None = None) -> bool:
-    """Resolve operator intent from frozen inputs, never from rendered Skills."""
-    if (choice := _structured_audience(inputs_extra)) is not None:
-        return choice
-    text = task_text.decode("utf-8") if isinstance(task_text, bytes) else task_text or ""
+_DIRECTIVE = r"audience\s*[:=]\s*(public|external|private|internal)"
+
+
+def _task_audience(task: str | bytes) -> bool | None:
+    text = task.decode("utf-8-sig") if isinstance(task, bytes) else task.lstrip("\ufeff")
     try:
         obj = json.loads(text)
     except (ValueError, RecursionError):
@@ -70,14 +65,38 @@ def public_audience_from_task(task_text: str | bytes | None, *, inputs_extra: di
         if (choice := _structured_audience(obj.get("inputs"))) is not None:
             return choice
         if not isinstance(obj.get("task"), str):
-            return False
-        text = obj["task"]
-    directives = re.findall(r"\baudience\s*[:=]\s*(public|external|internal|private)\b", text.lower())
-    if directives:
-        return not {"private", "internal"}.intersection(directives)
-    return bool(re.search(
+            return None
+        text = obj["task"].lstrip("\ufeff")
+    for pattern in (rf"^\s*{_DIRECTIVE}\s*$", rf"\b{_DIRECTIVE}\b"):
+        if directives := re.findall(pattern, text, re.I | re.M):
+            return any(value.lower() in {"public", "external"} for value in directives)
+    if re.search(
         r"(?<!\bnot\s)(?<!\bnon-)(?<!\bno\s)\b(?:public|external)\s+(?:report|view|audience|release|summary)\b", text, re.I,
-    ))
+    ):
+        return True
+    return None
+
+
+def public_audience_from_task(task_text: str | bytes | None, *, inputs_extra: dict[str, Any] | None = None) -> bool:
+    if (choice := _structured_audience(inputs_extra)) is not None:
+        return choice
+    return _task_audience(task_text or "") is True
+
+
+def public_audience_from_initial_context(initial_context: dict[str, Any]) -> bool:
+    """Resolve only operator instructions before rendering attachments or upstream results."""
+    if (choice := _structured_audience(initial_context.get("extra"))) is not None:
+        return choice
+    fields = (initial_context.get("task_text"), (initial_context.get("task_file") or {}).get("text"),
+              initial_context.get("goal"))
+    return any(_task_audience(text) is True for text in fields if text)
+
+
+def public_audience_from_input(task: str | bytes, envelope: dict[str, Any] | None) -> bool:
+    """Use the verified envelope when present. Standalone tasks carry their own instructions."""
+    if isinstance(envelope, dict) and type(envelope.get("public_audience")) is bool:
+        return envelope["public_audience"]
+    return public_audience_from_task(task, inputs_extra=(envelope or {}).get("inputs_extra"))
 
 
 _CSP = {
@@ -347,11 +366,18 @@ def _check_sources(sources: Any, public: bool) -> None:
 
 
 def validate_evidence_report_document(
-    document: dict[str, Any], *, summary: str | None = None, public_audience: bool = False,
+    document: dict[str, Any], *, summary: str | None = None,
+    extra_summaries: Iterable[str | tuple[str, str]] = (), public_audience: bool = False,
 ) -> dict[str, Any]:
-    summary_text = summary if summary is not None else document.get("summary")
-    if isinstance(summary_text, str):
-        _check_text("summary", summary_text, public_audience)
+    if isinstance(summary, str):
+        _check_text("summary", summary, public_audience)
+    for key in SUMMARY_FIELDS:
+        value = document.get(key)
+        if isinstance(value, str) and value:
+            _check_text(key, value, public_audience)
+    for item in extra_summaries:
+        field, text = ("summary", item) if isinstance(item, str) else item
+        _check_text(field, text, public_audience)
     payload = _payload(document)
     if not _nonempty(payload["markdown"]):
         raise InvalidEvidenceReportError("markdown", "expected_nonempty_string")

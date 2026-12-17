@@ -3703,6 +3703,7 @@ def test_standalone_and_nested_report_validation_at_native_boundary(tmp_path, mo
     for index, (instance, task, summary, response, reason) in enumerate([
         ("root/author", b"Report", "Done", "{}", "expected_four_fields"),
         ("root/author", b"Report", path, REPORT_RESPONSE, None),
+        ("root/author", b'\xef\xbb\xbf{"audience":"external"}', path, REPORT_RESPONSE, "private_path_in_public_report"),
         ("root/author", b'{"inputs":{"audience":"external"}}', path, REPORT_RESPONSE, "private_path_in_public_report"),
         ("root/author", b"Audience: public", "Done", REPORT_RESPONSE.replace("Results", path), "private_path_in_public_report"),
         (nested, b"Report", "Done", "ordinary prose", "invalid_json"),
@@ -3714,6 +3715,9 @@ def test_standalone_and_nested_report_validation_at_native_boundary(tmp_path, mo
             workflows.prepare_input(state.root, root["id"], root["version"], instance, grant, task, source, 100_000)
         else:
             workflows.prepare_input_from_manifest(manifest, instance, task, source, 100_000)
+        saved = workflows.inspect_input(source, material=True)
+        assert saved["task"] == task.decode("utf-8-sig")
+        assert saved["request"]["task_sha256"] == hashlib.sha256(task).hexdigest()
         result = agent_runs.run_input(state, "demo", source, mode="text-only")
         if reason:
             assert result["status"] == "failed" and result["failure_kind"] == "invalid_evidence_report", result
@@ -3723,3 +3727,40 @@ def test_standalone_and_nested_report_validation_at_native_boundary(tmp_path, mo
             assert result["status"] == "succeeded", result
         raw = (state.root / "runs" / result["id"] / "result.json").read_bytes()
         assert hashlib.sha256(raw).hexdigest() == result["result_sha256"] and json.loads(raw) == reply
+
+
+def test_native_report_root_keeps_nested_engineering_review_contract(tmp_path, monkeypatch):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import CLEAN_REVIEW, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.definitions import workflows
+
+    state, _ = project(tmp_path)
+    name = workflow_support.install_report_with_nested_review(state, tmp_path)
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, name, "1.0.0", workflow_support.grant(), manifest)
+
+    def command(self, request):
+        reply = {"summary": "Reviewed", "artifacts": CLEAN_REVIEW}
+        if request.role == "reviewer":
+            reply["decision"] = "approve"
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+
+    def run(instance):
+        source = tmp_path / instance
+        workflows.prepare_input_from_manifest(manifest, instance, b"Review", source, 100_000)
+        return agent_runs.run_input(state, "demo", source, mode="text-only")
+
+    review = run("root/review/architecture")
+    assert review["status"] == "succeeded", review
+    author = run("root/author")
+    assert author["failure_kind"] == "invalid_evidence_report"
+    assert author["failure_diagnostic"]["reason"] == "expected_four_fields"
+
+    envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                "inputs_extra": {}, "upstream": [], "public_audience": 1}
+    with pytest.raises(ValueError, match="Invalid frozen leaf envelope"):
+        workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", tmp_path / "bad", 100_000, leaf_envelope=envelope)

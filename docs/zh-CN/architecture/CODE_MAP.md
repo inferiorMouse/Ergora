@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`289` 个文件（`108,222` 行）
+- **追踪 Python 模块**：`289` 个文件（`108,251` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -16,7 +16,7 @@
 - **`src/ergora/identity.py`**（19 行）
   - 公开符号：`canonical_json_bytes()` (L7), `canonical_sha256()` (L12), `sha256_bytes()` (L17)
 
-## `agents`（4 个文件，1,539 行）
+## `agents`（4 个文件，1,537 行）
 
 - **`src/ergora/agents/candidate_checks.py`**（257 行）
   - 公开符号：`main()` (L251)
@@ -24,8 +24,8 @@
   - 公开符号：`task_identity()` (L53), `prepare_graph_task()` (L90), `prepare()` (L125), `verify()` (L138), `prepare_finding()` (L235), `report()` (L388)，…（另 1 项）
 - **`src/ergora/agents/run_inspection.py`**（353 行）
   - 公开符号：`runs()` (L28), `confirm_original_input()` (L35), `confirm_original_result()` (L50), `inspect_run()` (L208), `output()` (L298)
-- **`src/ergora/agents/runs.py`**（443 行）
-  - 公开符号：`run_agent()` (L36), `run_input()` (L171), `run_workspace()` (L241)
+- **`src/ergora/agents/runs.py`**（441 行）
+  - 公开符号：`run_agent()` (L36), `run_input()` (L169), `run_workspace()` (L239)
 
 ## `agents/attempts`（4 个文件，1,919 行）
 
@@ -160,9 +160,9 @@
 - **`src/ergora/autopilot/supervisor.py`**（763 行）
   - 公开符号：`class OpenSessionOptions` (L64), `class TurnContext` (L75), `validate_session_id()` (L83), `load_session()` (L143), `list_sessions()` (L152), `open_session()` (L186)，…（另 4 项）
 
-## `autopilot/attempts`（7 个文件，2,340 行）
+## `autopilot/attempts`（7 个文件，2,339 行）
 
-- **`src/ergora/autopilot/attempts/_agent_receipts.py`**（663 行）
+- **`src/ergora/autopilot/attempts/_agent_receipts.py`**（662 行）
   - 公开符号：`class VerifiedLeafReceipt` (L59), `classify_verdict_token()` (L67), `extract_dict_fields()` (L78), `extract_structured_fields()` (L101), `matches_policy()` (L115), `class InvalidTrialFeedbackError` (L144)，…（另 14 项）
 - **`src/ergora/autopilot/attempts/_completion.py`**（388 行）
   - 公开符号：`verify_completed_workspace_leaf()` (L19), `load_admitted_acceptance_command()` (L107), `acceptance_report_matches()` (L130), `producer_acceptance_passed()` (L135), `verify_completed_acceptance_command()` (L164), `verify_report_reviewer_verdicts()` (L210)，…（另 8 项）
@@ -187,14 +187,14 @@
 - **`src/ergora/autopilot/coordination/observer_input.py`**（851 行）
   - 公开符号：`read()` (L167), `read_incident_projection()` (L177), `lesson_evidence()` (L807)
 
-## `autopilot/dispatch`（3 个文件，1,417 行）
+## `autopilot/dispatch`（3 个文件，1,420 行）
 
 - **`src/ergora/autopilot/dispatch/_dispatch.py`**（237 行）
   - 公开符号：`prepare_tickets_locked()` (L192)
 - **`src/ergora/autopilot/dispatch/_external_wait.py`**（638 行）
   - 公开符号：`cancelled_external_wait()` (L25), `suspend_live()` (L42), `suspend_on_recovery()` (L61), `suspend_entry_on_recovery()` (L87), `class PausedHeadMismatchError` (L98), `verify_paused_workspace_head()` (L102)，…（另 11 项）
-- **`src/ergora/autopilot/dispatch/_invocation.py`**（542 行）
-  - 公开符号：`execute_dispatch_unlocked()` (L494)
+- **`src/ergora/autopilot/dispatch/_invocation.py`**（545 行）
+  - 公开符号：`execute_dispatch_unlocked()` (L497)
 
 ## `autopilot/exports`（5 个文件，1,311 行）
 
@@ -205,7 +205,7 @@
 - **`src/ergora/autopilot/exports/_handoff_payloads.py`**（236 行）
 - **`src/ergora/autopilot/exports/_handoff_receipts.py`**（294 行）
 
-## `autopilot/inputs`（9 个文件，3,849 行）
+## `autopilot/inputs`（9 个文件，3,848 行）
 
 - **`src/ergora/autopilot/inputs/_admission.py`**（642 行）
   - 公开符号：`build_advisory_blocker_item()` (L30), `evaluate_evidence_trust()` (L143), `evaluate_run_evidence_trust()` (L178), `admission_report()` (L206), `frozen_review_requirement()` (L272), `require_unique_leaf_paths()` (L281)，…（另 14 项）
@@ -215,7 +215,7 @@
   - 公开符号：`diff_index()` (L217), `check_workspace_capture_exclusions_for_receipt()` (L252)
 - **`src/ergora/autopilot/inputs/_provenance.py`**（587 行）
   - 公开符号：`control_bindings()` (L41), `bind_context()` (L58), `read_admitted_leaf_bindings()` (L66), `declared_leaf_binding()` (L93), `decision_record_details()` (L176), `decision_events()` (L186)，…（另 6 项）
-- **`src/ergora/autopilot/inputs/_receipt_inputs.py`**（474 行）
+- **`src/ergora/autopilot/inputs/_receipt_inputs.py`**（473 行）
   - 公开符号：`class ReceiptVerificationError` (L29), `effective_leaf_mode()` (L38), `requires_mcp_receipt()` (L48), `extended_wall_grant()` (L109), `requires_leaf_envelope()` (L126), `mcp_identity()` (L137)，…（另 9 项）
 - **`src/ergora/autopilot/inputs/_review_rotation.py`**（154 行）
   - 公开符号：`require_allowed_backend()` (L26), `rotate_review_models()` (L105), `achieved_rotation()` (L131), `review_route()` (L138), `review_ledger()` (L145)
@@ -243,7 +243,7 @@
 - **`src/ergora/autopilot/policy/slice_metrics.py`**（272 行）
   - 公开符号：`development_policy()` (L38), `class SliceEndpoints` (L136), `preflight_advisory()` (L166), `change_metrics()` (L208), `current_metrics()` (L234), `budget_exceeded()` (L239)，…（另 2 项）
 
-## `autopilot/prompts`（8 个文件，2,998 行）
+## `autopilot/prompts`（8 个文件，3,001 行）
 
 - **`src/ergora/autopilot/prompts/_capacity.py`**（126 行）
   - 公开符号：`compute_leaf_prompt_budget()` (L15), `freeze_packet_diff_delivery_plan()` (L46), `compute_initial_prompt_budgets()` (L77), `prompt_headroom_diagnostics()` (L93), `check_initial_prompt_capacity()` (L112)
@@ -251,7 +251,7 @@
   - 公开符号：`extract_flow_map_identities()` (L45), `class FlowMapBlockError` (L66), `extract_advisory_blockers_for_leaf()` (L272)
 - **`src/ergora/autopilot/prompts/_project_skills.py`**（286 行）
   - 公开符号：`prepare_manifest()` (L265)
-- **`src/ergora/autopilot/prompts/_staging.py`**（199 行）
+- **`src/ergora/autopilot/prompts/_staging.py`**（202 行）
 - **`src/ergora/autopilot/prompts/_task_context.py`**（502 行）
   - 公开符号：`verify_settled_workspace_captures_for_leaf()` (L204), `shared_task_prefix()` (L420)
 - **`src/ergora/autopilot/prompts/_tasks.py`**（511 行）
@@ -367,14 +367,14 @@
 - **`src/ergora/data/drivers/mini.py`**（67 行）
   - 公开符号：`class ManagedLocalEnvironment` (L17), `main()` (L29)
 
-## `definitions`（8 个文件，4,762 行）
+## `definitions`（8 个文件，4,789 行）
 
-- **`src/ergora/definitions/agents.py`**（111 行）
-  - 公开符号：`response_text()` (L15), `result_schema()` (L21), `validate_result()` (L29), `validate_admission()` (L44), `inspect_bundle()` (L54), `library()` (L61)，…（另 7 项）
+- **`src/ergora/definitions/agents.py`**（112 行）
+  - 公开符号：`response_text()` (L16), `result_schema()` (L22), `validate_result()` (L30), `validate_admission()` (L45), `inspect_bundle()` (L55), `library()` (L62)，…（另 7 项）
 - **`src/ergora/definitions/bundles.py`**（601 行）
   - 公开符号：`read_json()` (L43), `convert_document()` (L50), `resource_changes_from_directory()` (L85), `check_path_spellings()` (L111), `inspect_bundle()` (L121), `shared_skill_sources()` (L176)，…（另 2 项）
-- **`src/ergora/definitions/evidence_report.py`**（371 行）
-  - 公开符号：`class InvalidEvidenceReportError` (L24), `is_evidence_report_workflow()` (L38), `is_evidence_report_leaf()` (L42), `public_audience_from_task()` (L58), `validate_evidence_report_document()` (L349)
+- **`src/ergora/definitions/evidence_report.py`**（397 行）
+  - 公开符号：`class InvalidEvidenceReportError` (L25), `is_evidence_report_leaf()` (L39), `public_audience_from_task()` (L80), `public_audience_from_initial_context()` (L86), `public_audience_from_input()` (L95), `validate_evidence_report_document()` (L368)
 - **`src/ergora/definitions/graph_contracts.py`**（520 行）
   - 公开符号：`response_binding()` (L17), `preset_id()` (L21), `preset_version()` (L27), `preset_leaf_path()` (L33), `has_workspace_permission()` (L42), `has_context_resource()` (L49)，…（另 20 项）
 - **`src/ergora/definitions/packages.py`**（316 行）
