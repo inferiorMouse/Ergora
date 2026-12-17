@@ -1483,6 +1483,12 @@ def test_report_forbids_style_elements_in_foreign_content(insert):
     r'<style>p{background:u\72l(./x.png)}</style>', '<style>/* unclosed</style>',
     """<style>p{content:'unclosed}</style>""", '<style>p{content:"unclosed}</style>',
     '<svg><style>body{background:url(&#x68;ttps://example.org/x.png)}</style></svg>',
+    '<svg><rect fill="url(palette.svg#series)"/></svg>',
+    '<svg><rect filter="url(https://example.org/f.svg#x)"/></svg>',
+    '<svg><path stroke="&#x55;RL(https://example.org/p.svg#g)"/></svg>',
+    '<svg><path mask="u&#x09;rl(mask.svg#m)"/></svg>',
+    r'<svg><path marker-end="u\72l(arrow.svg#a)"/></svg>',
+    """<svg><path cursor="image-set('pointer.png' 1x)"/></svg>""",
     '<math><style>body{background:&#x75;rl(plot.png)}</style></math>',
     '<style>p{content:"a</foo>b";background:url("https://example.org/x.png")}</style>',
     '<style>p{color:red}',
@@ -1508,9 +1514,41 @@ def test_report_allows_embedded_images_fonts_fragments_and_citations():
     @font-face{src:url('data:font/woff2;base64,AA==')}</style>
     <img src="data:image/png;base64,AA==" srcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
     <link rel="preload" as="image" imagesrcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
-    <svg><use href="#icon"></use></svg>
+    <svg><use href="#icon"></use><rect fill="url(#grad)"/></svg>
     <a href="https://example.com/pr/1">PR</a><a href="http://example.org">Site</a><a href="#findings">Findings</a>"""
     assert evidence_report.validate_evidence_report_document(report_document(html=head + body + _OFFLINE_END))["html"]
+
+
+@pytest.mark.parametrize("insert", [
+    "<code>&#47;home&#47;alice&#47;secret.py</code>",
+    '<span title="&#47;home&#47;alice&#47;secret.py">Details</span>',
+    '<img title="&#47;home&#47;alice&#47;secret.py"/>',
+])
+def test_report_checks_decoded_html_paths_for_public_audiences(insert):
+    html = _OFFLINE_HEAD + insert + _OFFLINE_END
+    document = report_document(html=html)
+    validate = evidence_report.validate_evidence_report_document
+    assert validate(document, public_audience=False)["html"] == html
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report") as caught:
+        validate(document, public_audience=True)
+    assert caught.value.field == "html"
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("insert", ["<code>{}</code>", '<img title="{}"/>'])
+def test_report_rejects_decoded_html_secrets_for_every_audience(insert, public):
+    html = _OFFLINE_HEAD + insert.format("ghp&#95;" + "a" * 20) + _OFFLINE_END
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="leaked_secret"):
+        evidence_report.validate_evidence_report_document(report_document(html=html), public_audience=public)
+
+
+def test_report_checks_adjacent_decoded_chunks_through_eof():
+    parser = evidence_report._OfflineHTML(public_audience=True)
+    parser.feed(_OFFLINE_HEAD + "&#47;<code>home/alice/secret.py</code>" + _OFFLINE_END)
+    parser.feed("&#47;")
+    parser.feed("home/alice/secret.py")
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report"):
+        parser.close()
 
 
 @pytest.mark.parametrize("task,extra,public", [

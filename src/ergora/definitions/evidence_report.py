@@ -226,6 +226,11 @@ def _check_css(css: str) -> None:
         raise InvalidEvidenceReportError("html", "unsafe_css")
 
 
+_SVG_URL_ATTRIBUTES = {
+    "fill", "stroke", "filter", "clip-path", "mask", "marker-start", "marker-mid", "marker-end", "cursor",
+}
+
+
 def _check_attribute(tag: str, name: str, value: str) -> None:
     if name.startswith("on"):
         raise InvalidEvidenceReportError("html", "event_handler")
@@ -237,8 +242,10 @@ def _check_attribute(tag: str, name: str, value: str) -> None:
         href and tag in {"a", "area"} and compact.startswith("data:")
     ):
         raise InvalidEvidenceReportError("html", "active_uri")
-    if name == "style":
+    if name == "style" or name in _SVG_URL_ATTRIBUTES:
         _check_css(value)
+    if name in _SVG_URL_ATTRIBUTES and compact != value and ("url(" in compact or "image-set(" in compact):
+        _check_css(compact)
     if name in {"srcset", "imagesrcset"}:
         targets = _srcset_targets(value)
     elif name in {"src", "poster", "background"} or (href and tag in _ASSETS):
@@ -250,13 +257,22 @@ def _check_attribute(tag: str, name: str, value: str) -> None:
 
 
 class _OfflineHTML(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, public_audience: bool) -> None:
         super().__init__()
+        self.public_audience = public_audience
         self.structure: list[str] = []
         self.metadata: set[str] = set()
         self.foreign_depth = 0
         self.in_style = False
-        self._style_chunks: list[str] = []
+        self._text_chunks: list[str] = []
+
+    def _flush_text(self) -> None:
+        if self._text_chunks:
+            text = "".join(self._text_chunks)
+            self._text_chunks.clear()
+            _check_text("html", text, self.public_audience)
+            if self.in_style:
+                _check_css(text)
 
     def _meta(self, attrs: dict[str, str]) -> None:
         raw_equiv = attrs.get("http-equiv", "").lower()
@@ -274,6 +290,7 @@ class _OfflineHTML(HTMLParser):
             self.metadata.add("csp")
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._flush_text()
         if tag in {"svg", "math"}:
             self.foreign_depth += 1
         if tag == "style" and self.foreign_depth > 0:
@@ -286,13 +303,14 @@ class _OfflineHTML(HTMLParser):
         for name, value in attrs:
             if name in values:
                 raise InvalidEvidenceReportError("html", "duplicate_attribute")
-            _check_attribute(tag, name, value or "")
-            values[name] = value or ""
+            attr_val = value or ""
+            _check_text("html", attr_val, self.public_audience)
+            _check_attribute(tag, name, attr_val)
+            values[name] = attr_val
         if tag == "meta":
             self._meta(values)
         if tag == "style":
             self.in_style = True
-            self._style_chunks = []
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _STRUCTURE or tag == "style":
@@ -300,25 +318,26 @@ class _OfflineHTML(HTMLParser):
         super().handle_startendtag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
+        self._flush_text()
         if tag in {"svg", "math"} and self.foreign_depth:
             self.foreign_depth -= 1
         if tag in _STRUCTURE:
             self.structure.append("/" + tag)
-        if tag == "style" and self.in_style:
-            raw_css = "".join(self._style_chunks)
-            self._style_chunks = []
+        if tag == "style":
             self.in_style = False
-            _check_css(raw_css)
 
     def handle_data(self, data: str) -> None:
-        if self.in_style:
-            self._style_chunks.append(data)
+        self._text_chunks.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush_text()
 
 
-def _check_html(html: str) -> None:
+def _check_html(html: str, public_audience: bool) -> None:
     if _RAW_TAG.search(html):
         raise InvalidEvidenceReportError("html", "forbidden_tag")
-    parser = _OfflineHTML()
+    parser = _OfflineHTML(public_audience)
     try:
         parser.feed(html)
         parser.close()
@@ -409,7 +428,7 @@ def validate_evidence_report_document(
         if not _nonempty(html):
             raise InvalidEvidenceReportError("html", "expected_document_or_empty_string")
         _check_text("html", html, public_audience)
-        _check_html(html)
+        _check_html(html, public_audience)
     _check_sources(payload["sources"], public_audience)
     limitations = payload["limitations"]
     if not isinstance(limitations, list) or not all(map(_nonempty, limitations)):

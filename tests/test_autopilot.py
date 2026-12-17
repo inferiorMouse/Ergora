@@ -10139,6 +10139,11 @@ def test_report_grants_repo_spilled_context_and_packet_together(tmp_path):
     ({"extra": {"audience": "external"}}, "/home/alice/private.py", REPORT_RESPONSE, b"field=summary, reason=private_path_in_public_report"),
     ({"task_text": '{"inputs": {"public": true}}'}, "Reported", REPORT_RESPONSE.replace("Results", "file:///Users/bob/data"),
      b"field=markdown, reason=private_path_in_public_report"),
+    ({"extra": {"public": True}}, "Reported", persistence.report_document(html=(
+        '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+        """<meta http-equiv="Content-Security-Policy" content="default-src 'none'"></head>"""
+        '<body><code>&#47;home&#47;alice&#47;secret.py</code></body></html>'
+    ))["artifacts"]["response"], b"field=html, reason=private_path_in_public_report"),
 ])
 def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, monkeypatch, source_task_mcp, inputs, summary, response, diagnostic):
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend

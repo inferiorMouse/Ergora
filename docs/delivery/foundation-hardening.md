@@ -6,6 +6,10 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Step 8A
 
+R5 checks both serialized HTML and decoded text and attribute values. It rejects credentials for every audience and private paths in public reports. Nine SVG presentation attributes now follow the offline CSS policy, which permits same-document fragments. The native replay test reproduced acceptance of an encoded private path before the fix. All five rejection and retry cases passed after the fix.
+
+Both code maps, preset synchronization, Ruff and Pyright passed. The preset, Agent, architecture and repository governance suites passed 669 cases and skipped eight optional ForgeKernel and mini-swe-agent integrations.
+
 R2 removes the root contract fallback so a nested engineering review can return its own response under a report root. Task decoding strips the UTF-8 BOM while the digest covers the original bytes. Autopilot freezes the audience in each report leaf envelope and checks it against the operator’s structured inputs, task text, task file and goal on replay. Attachments and upstream results cannot set the audience. The host checks the full runner summary and every field eligible for summary extraction before accepting the bounded excerpt.
 
 Standalone `workflow run-input` and Autopilot enforce `evidence-report-v1` on the host before recording success. They check the four [report](../review/evidence-reports.md) fields and offline HTML. Nested workflows bind their contract to their own Agent leaves. The host checks the summary and all report text for credentials and uses frozen task instructions and structured parameters to reject private paths in public reports. Autopilot rechecks the original result and rejection reason on replay. Report leaves in Task MCP mode retain their grant and audit even without attachments. The inspector can receive a frozen repository, paged context and a review packet together.
