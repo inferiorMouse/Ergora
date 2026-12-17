@@ -436,9 +436,12 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     new = observed - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
     if escapes:
         new.add("quality_escape")
-    evaluable = hits if doc.get("target_taxonomy") == "quality_escape" else count + pending_hits
+    # Operator-reported escapes have no independently inspected denominator.
+    passive = doc.get("target_taxonomy") == "quality_escape"
+    evaluable = 0 if passive else count + pending_hits
     return {"new_quality_escapes": len(escapes), "exposure_unverifiable": doc["artifact_kind"] == "file" and not count and not pending,
             "eligible_exposures": count, "pending_exposures": pending, "verified_completions": completed,
-            "target_evaluable": evaluable, "target_recurrences": hits,
+            "measurement_scope": "passive_recurrence_only" if passive else "observed_runs",
+            "target_evaluable": evaluable, "target_recurrences": hits, "recurrence_alarm": hits > 0,
             "target_failure_rate": hits / evaluable if evaluable else None,
             "verified_completion_rate": completed / count if count else None, "new_failure_classes": sorted(new)}

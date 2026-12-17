@@ -342,6 +342,12 @@ def _metrics(state, run, digest, group):
     return incident_clusters.adoption_metrics(state, doc, run, observer_input.read_incident_projection)
 
 
+def _assert_passive_recurrences(metrics, hits):
+    assert metrics["measurement_scope"] == "passive_recurrence_only"
+    assert metrics["target_recurrences"] == hits and metrics["recurrence_alarm"] is (hits > 0)
+    assert metrics["target_evaluable"] == 0 and metrics["target_failure_rate"] is None
+
+
 def _loop(lab):
     state, reviewer, _ = lab
     writer = wf.ref(agents.import_bundle(state, wf.EXAMPLES / "agents/validation-implementer"), "agent")
@@ -369,7 +375,8 @@ def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
     assert packet["incidents"][0]["decision"] == "admitted"
     assert _propose(state, packet, "agent", reviewer["digest"], 0.01)["status"] == "proposed"
     metrics = _metrics(state, ids, reviewer["digest"], group)
-    assert metrics["target_recurrences"] == 2
+    assert metrics["measurement_scope"] == "observed_runs"
+    assert metrics["target_recurrences"] == metrics["target_evaluable"] == 2 and metrics["target_failure_rate"] == 1
     assert metrics["eligible_exposures"] == 2 and metrics["verified_completion_rate"] == 0
     assert metrics["new_failure_classes"] == ["quality_non_convergence"]
     wf.imported(lab, wf.definition("axes", [wf.leaf(name, reviewer) for name in ("logic", "design", "tests", "style")]))
@@ -381,6 +388,7 @@ def test_producer_exhaustion_and_review_only_denominators(lab, capsys):
     assert diff["b"]["finding_counts"] is None and not diff["b"]["failures"]
     metrics = _metrics(state, [review["run_id"]], reviewer["digest"], group)
     assert metrics["eligible_exposures"] == metrics["verified_completion_rate"] == 1
+    assert metrics["target_evaluable"] == 1 and metrics["target_failure_rate"] == 0
 
 
 @requires_landlock
@@ -435,23 +443,35 @@ def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, caps
     assert experience.show_run(state, rid)["quality_feedback"] == [pending_feedback]
     engine.record_host_check_receipt(state, rid, _host_check(), expected_round=1)
     recurrence = _exp(state, capsys, *assess)
-    assert recurrence["target_evaluable"] == recurrence["target_recurrences"] == recurrence["pending_exposures"] == 1
+    _assert_passive_recurrences(recurrence, 1)
+    assert recurrence["pending_exposures"] == 1
     assert recurrence["status"] == "demotion_recommended" and recurrence["assessment"] == "recurrence"
     assert recurrence["eligible_exposures"] == recurrence["new_quality_escapes"] == 0
     feedback(rid, "unrelated")
     other = _exp(state, capsys, *assess)
+    _assert_passive_recurrences(other, 1)
+    assert other["assessment"] == "recurrence" and other["status"] == "demotion_recommended"
     assert other["new_quality_escapes"] == int(node == _LEAF)
     assert other["new_failure_classes"] == (["quality_escape"] if node == _LEAF else [])
     options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
     engine.decide_run(state, rid, "approve", options)
     assert not experience.show_run(state, rid)["quality_feedback"]
     unconfirmed = _exp(state, capsys, *assess)
-    assert unconfirmed["eligible_exposures"] == 1 and unconfirmed["target_evaluable"] == 0
+    _assert_passive_recurrences(unconfirmed, 0)
+    assert unconfirmed["eligible_exposures"] == 1
     assert unconfirmed["assessment"] == "insufficient_exposure"
+    if node == _LEAF:
+        feedback(rid, "unrelated")
+        unrelated = _exp(state, capsys, *assess)
+        _assert_passive_recurrences(unrelated, 0)
+        assert unrelated["assessment"] == "insufficient_exposure" and unrelated["new_quality_escapes"] == 1
+        assert unrelated["status"] == "demotion_recommended"
     feedback(rid)
     settled = _exp(state, capsys, *assess)
-    assert settled["target_evaluable"] == settled["target_recurrences"] == settled["eligible_exposures"] == 1
-    assert settled["assessment"] == "recurrence" and settled["pending_exposures"] == settled["new_quality_escapes"] == 0
+    _assert_passive_recurrences(settled, 1)
+    assert settled["eligible_exposures"] == 1
+    assert settled["assessment"] == "recurrence" and settled["pending_exposures"] == 0
+    assert settled["new_quality_escapes"] == int(node == _LEAF)
 
 
 def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
@@ -492,7 +512,7 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
         data = _exp(state, capsys, "read", ref["run_id"], "--ref", ref["ref_id"])
         assert data["source_trust"] == "operator_feedback_evidence" and data["slice_sha256"] == ref["sha256"]
     metrics = _metrics(state, targets, reviewer["digest"], group)
-    assert metrics["target_recurrences"] == metrics["target_evaluable"] == 3
+    _assert_passive_recurrences(metrics, 3)
     assert metrics["eligible_exposures"] == 3 and metrics["new_failure_classes"] == ["quality_escape"]
     verify = incident_clusters.verify_triage_evidence
     reader = observer_input.read_incident_projection

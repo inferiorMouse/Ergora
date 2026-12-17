@@ -666,12 +666,16 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
     metrics = incident_clusters.adoption_metrics(state, doc, after_runs, read_projection)
     status = doc["status"]
     assessment = "insufficient_exposure"
-    if metrics["target_evaluable"]:
-        assessment = "recurrence" if metrics["target_failure_rate"] else "clean"
+    if metrics["target_recurrences"] > 0:
+        status, assessment = "demotion_recommended", "recurrence"
+    elif metrics["target_evaluable"]:
+        assessment = "clean"
         if status != "demotion_recommended":
-            status = "demotion_recommended" if assessment == "recurrence" else "observed"
+            status = "observed"
     if metrics["new_quality_escapes"]:
-        status, assessment = "demotion_recommended", "quality_escape"
+        status = "demotion_recommended"
+        if metrics["measurement_scope"] == "observed_runs":
+            assessment = "quality_escape"
     with state.transaction() as db:
         current = _load(db, optimization_id, doc["revision"])
         _require_head(db, current)
