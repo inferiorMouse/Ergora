@@ -437,7 +437,7 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
 
 
 @pytest.mark.parametrize('name', [
-    'ergora-pretraining-reviewer', 'ergora-posttraining-reviewer', 'ergora-dev-refactor',
+    'ergora-pretraining-reviewer', 'ergora-posttraining-reviewer',
     'ergora-root-cause-diagnosis', 'ergora-design-rfc-review', 'ergora-mr-compaction',
 ])
 def test_shared_skill_materializes_all_published_files(name, tmp_path):
@@ -746,7 +746,6 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
-    shared_refactor = _PRESETS_ROOT / 'skills' / 'ergora-dev-refactor'
     manifest = _manifest(state, root, tmp_path / 'manifest')
     _remove_definition_libraries(state)
 
@@ -782,12 +781,12 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
         assert leaf['invocation_minimum'] == expected_min
         assert leaf['material_bytes'] == len(leaf['prompt'].encode())
 
-    # Single rule ownership: ergora-dev-refactor attaches ONLY to develop; review keeps one verdict schema.
-    dev_skills = {r['id']: r for r in develop['resources'] if r['kind'] == 'skill'}
-    rev_skills = {r['id']: r for r in review['resources'] if r['kind'] == 'skill'}
-    assert set(dev_skills) == {'ergora-dev-refactor-skill', 'ergora-dev-implementer-skill', 'ergora-workspace-navigation-skill'}
-    assert dev_skills['ergora-dev-refactor-skill']['text'] == (shared_refactor / 'SKILL.md').read_text(encoding='utf-8')
-    assert set(rev_skills) == {'ergora-dev-reviewer-skill'}
+        embedded = _PRESETS_ROOT / 'agents' / agent_id / 'skills' / agent_id
+        attached = {r['skill']['name']: r for r in leaf['resources'] if r['kind'] == 'skill'}
+        assert set(attached) == ({agent_id, 'ergora-workspace-navigation'} if leaf is develop else {agent_id})
+        assert attached[agent_id]['digest'] == digest_tree(embedded)[0]
+        assert attached[agent_id]['instruction_sha256'] == sha256((embedded / 'SKILL.md').read_bytes()).hexdigest()
+
     # Scoped port compilation & frozen Task MCP resource scope work cleanly for both leaves.
     for path, port in (
         ('root/develop', {'task': 'Add currency formatting via canonical helper.'}),

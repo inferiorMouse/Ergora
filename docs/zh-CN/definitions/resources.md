@@ -102,4 +102,4 @@ HTTP 入口为 `POST /api/agent-definitions/{id}/{version}/files/read`，请求�
 
 继续阅读：[创建与修订专长 Agent 定义](agents.md) · [修订与分享精确工作流版本](workflows/revisions.md)。
 
-开发与重构可使用共享 Skill `ergora-dev-refactor`。它要求实施者追踪实际调用者，评估删除或复用现有实现，从真实入口完成变更，并保留与候选绑定的验证回执。[Skill 原文](../../../src/ergora/data/presets/skills/ergora-dev-refactor/SKILL.md)
+[内嵌的 `ergora-dev-implementer` 技能](../../../src/ergora/data/presets/agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md)同时覆盖开发与重构。它指导实施者追踪真实调用方、评估复用或删除方案，并在实际提交上验证结果，无需额外挂载技能。

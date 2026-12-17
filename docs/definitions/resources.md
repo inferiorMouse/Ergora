@@ -102,4 +102,4 @@ The existing [offline backup and recovery](../install/upgrades.md#upgrades-and-p
 
 Continue: [Create and revise specialist Agent definitions](agents.md) · [Revise and share exact workflow versions](workflows/revisions.md).
 
-Use the shared `ergora-dev-refactor` Skill for development and refactoring. It asks the implementer to trace a live caller, consider removal or reuse, work through the real entry point, and retain candidate-bound verification receipts. [Skill](../../src/ergora/data/presets/skills/ergora-dev-refactor/SKILL.md)
+The [embedded `ergora-dev-implementer` Skill](../../src/ergora/data/presets/agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md) covers both development and refactoring. It guides the writer through live callers, reuse or removal, and verification at the observed revision. No extra Skill attachment is needed.

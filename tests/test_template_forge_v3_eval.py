@@ -288,7 +288,7 @@ def test_standalone_control_cannot_inherit_the_same_deduplicated_implementer_ski
     root = workflows.install_preset(state, "dev-loop")["root"]
     definition = workflows.get(state, root["id"], root["version"])["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
-    skill = "ergora-dev-refactor"
+    skill = "ergora-workspace-navigation"
     attachments = tmp / "attached"
     workflows.stage_leaf_skills(attachments, {"root/develop": [skill]}, indexed_leaves=set())
     arms = {}

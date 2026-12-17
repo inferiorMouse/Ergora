@@ -1,5 +1,3 @@
-Closed-loop development workflow: `develop` plans from live code, implements one minimal atomic slice with real-caller tests (or executes an explicitly requested diagnosis-only / no-change or verified environment-blocked run), leaves a clean git tree, and drops HEAD-stamped verification receipts; `review` independently audits host-captured `workspace/ws-*.md`, `workspace/evidence-*/INDEX.md`, and frozen `repo/` at `round_end_head` in read-only mode via Task MCP.
+`develop` owns the requested milestone in the granted workspace. `review` independently audits the frozen candidate and host-captured evidence with read-only Task MCP. Honor the task, constraints, delivered Skills and applicable Feedback & Revision Notes.
 
-Both leaves must honor requirements, constraints, live guidance in `Feedback & Revision Notes`, and any explicitly delivered domain Skills.
-
-Return `approve` from `review` only when requirements, delivered domain-Skill criteria, single-source reuse, failure-path safety, real-caller tests (or requested diagnosis-only / verified environment-blocked proof), clean git status, and HEAD-matched verification receipts are independently verified; otherwise return `request-changes` citing exact `file:line` or receipt blockers and the minimal next-round fix.
+Return revisions to `develop` in the same workspace. Review approval covers only the verified outcome and grants no release authority.

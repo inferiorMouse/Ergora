@@ -44,7 +44,7 @@ from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.autopilot import handoff, supervisor
-from ergora.autopilot.attempts import _agent_receipts, _outcomes
+from ergora.autopilot.attempts import _agent_receipts, _outcomes, _routing
 from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.inputs import _admission, _grants, _views
 from ergora.autopilot.policy import profiles
@@ -1444,25 +1444,31 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
     # Evict generated narrative before operator guidance or unresolved blockers.
     develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
     composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
+    guidance = {"round": 1, "source": "user", "note": "RETAIN_ORIGINAL_GOAL"}
+    blocker = {"round": 1, "source": "independent-reviewer", "note": "P1 preserve verification", "binding": True}
+    latest = {"round": 2, "source": "independent-reviewer", "note": "LATEST_KEEP_ME"}
+    retained = _tasks.build_leaf_task({**run, "feedback_notes": [guidance, blocker, latest]}, develop_leaf)
+    limit = _routing._compiled_prompt_bytes(composition, develop_leaf["path"], retained)
     tight_run = {
         **run,
-        "config": {**run["config"], "budget": {**run["config"]["budget"], "max_prompt_bytes": 16_000}},
+        "config": {**run["config"], "budget": {**run["config"]["budget"], "max_prompt_bytes": limit}},
         "feedback_notes": [
-            {"round": 1, "source": "user", "note": "RETAIN_ORIGINAL_GOAL"},
-            {"round": 1, "source": "loop-feedback", "note": "OLD_METRICS" + ("旧" * 6000)},
-            {"round": 1, "source": "independent-reviewer", "note": "P1 preserve verification", "binding": True},
+            guidance,
+            {"round": 1, "source": "loop-feedback", "note": "OLD_METRICS"},
+            blocker,
             {"round": 1, "source": "independent-reviewer", "note": '{"measured_delta_summary":"OLD_GPU in P0 power state"}'},
-            {"round": 1, "source": "independent-reviewer", "note": "OLD_" + ("旧" * 3000)},
-            {"round": 2, "source": "independent-reviewer", "note": "LATEST_KEEP_ME"},
+            {"round": 1, "source": "independent-reviewer", "note": "OLD_旧"},
+            latest,
         ],
     }
     fitted = _tasks._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
+    assert fitted.content == retained.content
     fitted_text = fitted.content.decode("utf-8")
     assert "RETAIN_ORIGINAL_GOAL" in fitted_text and "P1 preserve verification" in fitted_text
     assert "LATEST_KEEP_ME" in fitted_text
     assert "OLD_" not in fitted_text
     for note in ({"source": "user"}, {"source": "independent-reviewer", "severity": "P0"}):
-        tight_run["feedback_notes"] = [{"round": 1, **note, "note": "mandatory " * 3000}]
+        tight_run["feedback_notes"] = [{"round": 1, **note, "note": "旧" * limit}]
         with pytest.raises(workflow_definitions.PromptCapacityError):
             _tasks._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
 

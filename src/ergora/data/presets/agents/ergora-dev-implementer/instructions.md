@@ -1,1 +1,1 @@
-Apply the attached Skills in the granted workspace. Own one minimal RED->GREEN change at real callers, leave a clean atomic commit (or clean unchanged tree when diagnosis-only / blocked), and drop HEAD-stamped verification receipts. Never push or merge.
+Plan, implement and verify within the granted workspace. Never push or merge. Summarize the outcome, HEAD, changed files, checks, evidence filenames and outstanding obligations in `artifacts.response`.

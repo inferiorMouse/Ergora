@@ -153,7 +153,18 @@ Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付�
 
 当前根定义 `ergora-template-forge` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 
-运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。
+运行 `ergora workflow install-preset dev-loop` 安装 `dev-loop`。通过 `--workspace-dir` 授予干净的 Git 工作区，并提供任务和必需的检查项。`ergora-dev-loop` 采用 `workspace-loop` 默认预算、262,144 字节的材料上限和 `revise_from: root/develop`。
+
+`ergora-dev-implementer` 在 `workspace-task-mcp` 模式下使用内嵌的开发与重构技能。它按实际配置核对相关调用方，并将原始命令输出保存到 `$ERGORA_ROUND_EVIDENCE_DIR`。任务结果决定所需的证据。
+
+| 结果 | 证据 |
+|---|---|
+| 修复 | 能区分故障的复现或等效证据、基线之后的干净提交、提交后通过的必需检查 |
+| 诊断 | 任务要求的观测结果、仍有的不确定性、干净且 HEAD 不变的工作区 |
+| 受阻 | 已核实且超出执行者权限的障碍、失败回执、可独立完成的工作及解除阻塞的条件 |
+| 无需修改 | 干净且 HEAD 不变的工作区，以及能证明已满足要求的基线检查通过回执 |
+
+必需的 `ergora-dev-reviewer` 通过只读 `task-mcp` 对照任务核验宿主的 Git 观测、捕获的证据和在 `round_end_head` 冻结的 `repo/`，在 `result.decision` 中返回 `approve` 或 `request-changes`。
 
 安装 `troubleshoot-loop` 后，`root/develop` 在工作区排查原因、复现并修复故障。`root/review` 独立检查根因证据和修复结果。两者都继承 `ergora-root-cause-diagnosis`，修订从 `root/develop` 开始。
 

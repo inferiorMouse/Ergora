@@ -153,7 +153,18 @@ Install with `ergora workflow install-preset template-forge`, grant a clean `--w
 
 The current root `ergora-template-forge` carries the shared method at `skills/ergora-template-forge/SKILL.md` with a 262,144-byte material budget and `workspace-loop` runtime defaults. Live model quality and promotion require separate evaluation on the frozen suite.
 
-Install `dev-loop` with `ergora workflow install-preset dev-loop`. Grant a clean git workspace (`--workspace-dir`), supply the task, and run the closed loop (`ergora-dev-loop`, `revise_from: root/develop`, `workspace-loop` runtime defaults, 262,144-byte material budget). The workspace implementer (`ergora-dev-implementer`, `codex` `gpt-6.3-astra` `high`, `workspace-task-mcp`, attaching the shared `ergora-dev-refactor` Skill plus its embedded `ergora-dev-implementer` Skill) dynamically plans from live callers, implements one minimal single-source slice with RED->GREEN tests (or honors an explicit diagnosis-only / no-change task), commits cleanly, and writes post-commit HEAD-stamped verification logs into `$ERGORA_ROUND_EVIDENCE_DIR`. The required read-only reviewer (`ergora-dev-reviewer`, `gemini-4-neon-xhigh`, `task-mcp`) verifies host-captured `workspace/ws-*.md` and the automatic `repo/` snapshot at `round_end_head` (including untouched-file peer `grep`, HEAD-stamp parity, failure-path/rollback checks, and clean git status) before returning `result.decision` (`approve` or `request-changes`).
+Install `dev-loop` with `ergora workflow install-preset dev-loop`. Grant a clean Git workspace with `--workspace-dir` and supply the task and required checks. The `ergora-dev-loop` workflow uses `workspace-loop` defaults, a 262,144-byte material budget and `revise_from: root/develop`.
+
+The `ergora-dev-implementer` agent uses its embedded development and refactoring Skill in `workspace-task-mcp`. It checks relevant callers under their actual configurations and saves raw command output in `$ERGORA_ROUND_EVIDENCE_DIR`. The evidence depends on what the task requires.
+
+| Outcome | Evidence |
+|---|---|
+| Repair | A discriminating reproduction or equivalent evidence, a clean commit beyond the baseline and passing post-commit checks |
+| Diagnosis | Requested observations, remaining uncertainty and a clean, unchanged HEAD |
+| Blocked | A verified obstacle outside the writer's authority, the failure receipt, any separable work and an unblock condition |
+| No change | A clean, unchanged HEAD and a passing baseline check demonstrating the requested behavior |
+
+The required `ergora-dev-reviewer` uses read-only `task-mcp` to compare the task with the host's Git observations, captured evidence and frozen `repo/` at `round_end_head`. It returns `approve` or `request-changes` in `result.decision`.
 
 Install `troubleshoot-loop` for workspace diagnosis, reproduction and repair at `root/develop`. The independent `root/review` checks the cause and fix. Both inherit `ergora-root-cause-diagnosis`. Revisions return to `root/develop`.
 

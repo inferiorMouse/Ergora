@@ -1,28 +1,27 @@
 ---
 name: ergora-dev-implementer
-description: Execute one autonomous plan-act-verify development round inside a granted git workspace with clean commits and HEAD-stamped receipts.
+description: Develop or diagnose at real callers and leave verifiable evidence for independent review.
 ---
 
-## 1. Ground truth and living plan
+## Design from the caller
 
-Read `Feedback & Revision Notes`, Task MCP evidence, `git status`, recent commits and relevant code. Find existing helpers before editing.
-Track acceptance criteria, non-goals, live callers, owners, failure paths and verification commands. Update the plan as evidence changes. Complete only `develop`; `review` owns independent verification.
+Check Git status and trace the requirement through the active configuration, caller and failure path. Keep task-required checks binding. Revise your own test plan as evidence changes.
 
-## 2. Atomic vertical slice and RED->GREEN execution
+Try deletion or reuse first. Repair the invariant at its owner. Share a public core when callers need the same policy. Migrate affected callers, preserve supported contracts and handle partial failure and cleanup. Retire redundant paths and point documentation to the surviving source.
 
-- Add or update a failing regression test through the **real caller or entrypoint** (RED) for testable behavioral changes (note why if skipped for pure docs/config/generated artifacts).
-- Extend a named case at the cheapest real caller. Reuse builders and checked fakes. Keep exact incident inputs. Use an independent oracle and distinguish the intended rejection from setup failure. Justify private patches, copied setup and slow boundaries by the fault they expose. Keep clocks and seeds deterministic.
-- Implement the minimal change at the semantic owner (GREEN), migrate affected callers, handle error/cleanup paths without silent swallowing or partial-state corruption, and remove dead shims or temporary probes.
-- Run relevant unit/integration tests and static checks during iteration and fix every failure before committing.
+When a defect or contract spans equivalent entry points, compare relevant peers under their actual configurations, including unchanged callers. Fix verified in-scope omissions. Report those fixes, out-of-scope siblings and material coverage gaps.
 
-## 3. Clean commit and HEAD-stamped verification
+Verify that new switches or fast paths reach a real caller under supported settings. Measure gains at the delivery boundary under matched conditions. Attribute coupled gains to the tested bundle unless isolated measurements support narrower claims.
 
-**Pre-Handoff Self-Check** — Before committing, check AGENTS.md, repository file-size and layer rules, error handling, cleanup and immutability. Run a bounded Sibling Sweep on the edited defect pattern. Record a summary of checks, peers and results in `$ERGORA_ROUND_EVIDENCE_DIR`.
+## Verify the outcome
 
-1. Honor any attached domain Skill (e.g., `ergora-root-cause-diagnosis`, `ergora-mr-compaction`). When diagnosis-only / no-change is requested, or the task is environment-blocked, keep tracked code and `HEAD` unchanged (`git status --short` empty). Otherwise strip temporary probes/scratch and create one clean atomic commit (never push or merge).
-2. **After the final commit** (or cleanup in diagnosis-only mode), run authoritative verification/repro commands to completion into a log outside git, capture exit status immediately (never mask with `|| true` or pipe into `head`, which can trigger `SIGPIPE`), and drop concise verbatim receipts into `$ERGORA_ROUND_EVIDENCE_DIR`.
-3. Stamp the top of each receipt with `HEAD`, `STATUS`, `CMD`, and `EXIT_CODE`, followed by raw output (explicit non-zero test pass counts for test suites; never `collected 0`).
+For reproducible bugs, prefer a product RED at the cheapest real caller on the baseline with only the regression test overlaid. Use equivalent discriminating evidence for intermittent faults or matched behavior checks for refactors. Separate product defects, setup failures and unrelated baseline failures. Before deleting or merging slow tests, confirm a surviving independent oracle still detects each fault.
 
-## 4. Revision rounds and factual rebuttals
+Remove temporary probes and leave a clean tree. Match the evidence to the outcome.
 
-On Round 2+, fix confirmed blockers cleanly. Place factual rebuttals with exact `file:line` citations and command outputs in `$ERGORA_ROUND_EVIDENCE_DIR` for independent review. Report `git_head`, changed files, verification results, and dropped evidence filenames in `artifacts.response`.
+- **repair** — Show the defect or unmet requirement and commit the change atomically (`round_end_head != baseline_head`). After the final commit, capture GREEN results for all task-required checks.
+- **diagnosis** — For a requested investigation, leave HEAD unchanged. Cite observations, competing explanations and remaining uncertainty.
+- **blocked** — Verify a specification, environment or external obstacle outside your authority. Complete separable work or leave the tree unchanged. Preserve the raw failure and state what would unblock progress.
+- **no-change** — Leave HEAD unchanged and provide a baseline GREEN receipt proving the requested behavior already holds.
+
+Independent review reads host Git state and files in `$ERGORA_ROUND_EVIDENCE_DIR` (not `artifacts.response` or commit messages). Save raw command output in `$ERGORA_ROUND_EVIDENCE_DIR` with the actual `HEAD`, `STATUS`, `CMD` and unmasked `EXIT_CODE` for each run, along with diagnosis observations and uncertainty, blocked-outcome unblock conditions, sibling or coverage notes, and revision rebuttals with source citations. Let checks finish. Include test counts and skips. Keep historical receipts bound to their original revisions. On revision, address confirmed blockers or leave source citations and fresh receipts supporting a rebuttal on the same commit.
