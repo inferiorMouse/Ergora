@@ -3,7 +3,7 @@
 import hashlib
 import math
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -374,8 +374,20 @@ def _rank(candidate, target, goal):
             -len(relevant), -observed.timestamp(), uri)
 
 
+def _render_cards(cards: list[tuple[dict, str]]) -> dict:
+    handles, parts = [], []
+    size = len(HEADER.encode())
+    for handle, part in cards:
+        end = size + len(part.encode())
+        handles.append({**handle, "text_span": [size, end]})
+        parts.append(part)
+        size = end
+    rendered = HEADER + "".join(parts) if parts else ""
+    return {"handles": tuple(handles), "text": rendered, "sha256": hashlib.sha256(rendered.encode()).hexdigest()}
+
+
 def _bundle(candidates, limit, max_bytes):
-    handles, parts, seen = [], [], set()
+    cards, seen = [], set()
     size = len(HEADER.encode())
     for card, uri, revision, digest, source in candidates:
         key = (card["evidence_sha256"], card["category"])
@@ -383,24 +395,42 @@ def _bundle(candidates, limit, max_bytes):
         cost = len(part.encode())
         if key in seen or size + cost > max_bytes:
             continue
-        handles.append({"uri": uri, "revision": revision, "sha256": digest, "category": key[1], "evidence_sha256": key[0],
-                        "text_span": [size, size + cost], "backend": card["repo_scope"]["applicability"].get("backend")})
-        parts.append(part)
+        handle = {"uri": uri, "revision": revision, "sha256": digest, "category": key[1], "evidence_sha256": key[0],
+                  "backend": card["repo_scope"]["applicability"].get("backend")}
+        cards.append((handle, part))
         size += cost
         seen.add(key)
-        if len(handles) == limit:
+        if len(cards) == limit:
             break
-    rendered = HEADER + "".join(parts) if parts else ""
-    return {"handles": tuple(handles), "text": rendered, "sha256": hashlib.sha256(rendered.encode()).hexdigest()}
+    return _render_cards(cards)
 
 
-def text_for_backend(bundle: dict, backend: str | None) -> str:
-    """Deliver whole selected cards. Historical bundles carried only workflow-wide text."""
-    selected = [h for h in bundle["handles"] if h.get("backend") in (None, backend)]
-    if len(selected) == len(bundle["handles"]):
-        return bundle["text"]
+def _select_cards(bundle: dict, backend: str | None) -> dict:
     raw = bundle["text"].encode()
-    return HEADER + "".join(raw[start:end].decode() for start, end in (h["text_span"] for h in selected)) if selected else ""
+    cards = []
+    for handle in bundle["handles"]:
+        if handle.get("backend") in (None, backend):
+            start, end = handle["text_span"]
+            cards.append((handle, raw[start:end].decode()))
+    return _render_cards(cards)
+
+
+def neutral_premise_cards(recalled: dict) -> dict:
+    """Freeze one shared Round-1 bundle with only workflow-wide cards and their new byte spans."""
+    return _select_cards(recalled, None)
+
+
+def text_for_backend(bundle: dict, backend: str | None = None) -> str:
+    """Omit backend-specific advice unless an explicit matching backend was requested."""
+    if backend is not None and all(h.get("backend") in (None, backend) for h in bundle["handles"]):
+        return bundle["text"]
+    return _select_cards(bundle, backend)["text"]
+
+
+def common_premise_digest(components: Mapping[str, object]) -> str:
+    """Bind shared facts across blind critics, independent of routing and role instructions."""
+    fields = ("objective", "brief", "constraints", "inventory", "evidence_manifest", "research_dossier", "experiment_ledger")
+    return canonical_sha256({key: components[key] for key in fields if key in components})
 
 
 def recall_lessons(state: State, project: str, *, repo_scope: dict, goal: str = "", limit: int = 3,  # noqa: PLR0913, RUF100 - admission API

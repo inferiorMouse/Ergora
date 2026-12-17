@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from html.parser import HTMLParser
 from typing import Any
 
@@ -436,3 +436,80 @@ def validate_evidence_report_document(
     for index, text in enumerate(limitations):
         _check_text(f"limitations[{index}]", text, public_audience)
     return payload
+
+
+def _source_locations(source: Mapping[str, Any]) -> set[str]:
+    return {source[key] for key in ("uri", "path", "reference") if _nonempty(source.get(key))}
+
+
+def _source_pin(source: Mapping[str, Any]) -> str | None:
+    """An omitted pin is empty. Invalid or contradictory pins cannot resolve."""
+    pins = set()
+    for key in ("identity", "sha256", "file_sha256", "digest"):
+        if key not in source or (key == "identity" and source[key] == "not supplied"):
+            continue
+        value = source[key]
+        if not _nonempty(value):
+            return None
+        digest = re.fullmatch(r"(?:sha256[:=]\s*)?([0-9a-f]{64})", value, re.I)
+        pins.add(digest[1].lower() if digest else value)
+    return next(iter(pins), "") if len(pins) <= 1 else None
+
+
+def _frozen_records(
+    sources: Iterable[Mapping[str, Any] | str] | Mapping[str, Any],
+) -> Iterable[tuple[str | None, Mapping[str, Any]]]:
+    if isinstance(sources, Mapping):
+        # Attachment inventories are keyed by URI. A plain reference-to-digest index also suffices.
+        for reference, item in sources.items():
+            if isinstance(reference, str):
+                yield reference, item if isinstance(item, Mapping) else {"sha256": item}
+    else:
+        for item in sources:
+            yield None, {"reference": item} if isinstance(item, str) else item
+
+
+def assess_report_sources(
+    document: dict[str, Any], *, frozen_sources: Iterable[Mapping[str, Any] | str] | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve references in a response envelope or decoded report without fetching or grading claims."""
+    report = validate_evidence_report_document(document) if "artifacts" in document else document
+    by_location: dict[str, set[int]] = {}
+    by_id: dict[str, set[int]] = {}
+    id_only = set()
+    pins = []
+    for index, (reference, record) in enumerate(_frozen_records(frozen_sources)):
+        pins.append(_source_pin(record))
+        locations = _source_locations(record)
+        if reference:
+            locations.add(reference)
+        for location in locations:
+            by_location.setdefault(location, set()).add(index)
+        if _nonempty(record.get("id")):
+            by_id.setdefault(record["id"], set()).add(index)
+            if not locations:
+                id_only.add(index)
+
+    resolved, unresolved = [], []
+    for source in report["sources"]:
+        # A report-local citation label need not be a run ID. Bound locators must agree on one record.
+        matches = [by_location.get(source[key], set()) for key in ("uri", "path") if key in source]
+        if "reference" in source:
+            ref = source["reference"]
+            matches.append(by_location.get(ref, set()) | by_id.get(ref, set()))
+        if source.get("id") in by_id:
+            ids = by_id[source["id"]]
+            if matches and not any(matches) and "uri" not in source and "path" not in source:
+                # An ID-only record can use a descriptive reference in the v1 response.
+                matches = [ids & id_only]
+            else:
+                matches.append(ids)
+        candidates = set.intersection(*matches) if matches else set()
+        claimed = _source_pin(source)
+        versions = {pins[i] for i in candidates if pins[i] is not None and claimed in ("", pins[i])}
+        if len(versions) == 1:
+            resolved.append(source)
+        else:
+            unresolved.append(source)
+    status = "unverified" if not resolved else "partial_refs" if unresolved else "verified_refs"
+    return {"resolved_sources": resolved, "unresolved_sources": unresolved, "evidentiary_status": status}

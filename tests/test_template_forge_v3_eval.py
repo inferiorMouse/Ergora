@@ -45,7 +45,7 @@ else:
 print("benign diagnostic", file=sys.stderr)
 fault = r["kind"] == "review_fault" and r["arm"] == "proposed"
 print(json.dumps(dict(violations=[], decision="request-changes" if fault else "approve",
-                      defects=["scope"] if fault else [], cost_micros=3)))
+                      defects=["scope"] if fault else [], audited=True, cost_micros=3)))
 """
 _SUBJECT_GRADER = """
 import hashlib, json, pathlib, sys
@@ -62,6 +62,12 @@ _CLEAN = forge.CaseSpec("clean", "2" * 64, "review_clean")
 _FEATURE = forge.CaseSpec("feature", "3" * 64, "development")
 _OK = {"new_behavior": True, "protected_behavior": True, "regressions": []}
 _METERS = {"cost_micros": 1, "violations": []}
+
+
+def _measurements(candidate=105, *, sample="trial", **conditions):
+    pair = {"hardware": "cpu", "workload": "full", "baseline": 100, "candidate": candidate, **conditions}
+    return {**_METERS, "parity_ok": True, "workload_matched": True,
+            "measurements": [{**pair, "measurement_id": f"{sample}-{index}"} for index in (1, 2)]}
 
 
 @pytest.fixture
@@ -158,6 +164,68 @@ def test_far_counts_all_and_only_independently_audited_approvals(arms, runner, k
         assert summary["fault_approvals"] == [1, 2 if extra else 1]
         assert summary["clean_false_blocks"] == [0, 2 if extra else 1]
         assert summary["operational_completion"] == [len(cases), len(cases)]
+        assert summary["unaudited_approvals"] == int(bool(extra))
+        assert summary["audited_escape_rate"] == .5
+
+
+def test_invalidated_clean_twin_retires_only_its_clean_denominator(arms, runner, key, monkeypatch):
+    invalid = replace(_CLEAN, oracle={"adjudicated_valid_defects": ["real-defect"]})
+    rejection = {"decision": "request-changes", "defects": ["real-defect"]}
+    assert forge.grade_observation(invalid, {**_METERS, **rejection})["invalid_control"] is True
+    _grader(monkeypatch, lambda *_: rejection)
+    manifest = _manifest(arms, runner, (invalid,))
+    receipt = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    for summary in receipt["arm_summaries"].values():
+        assert summary["qualification"] == "inconclusive"
+        assert summary["invalidated_clean_twins"] == 1
+        assert summary["clean_false_blocks"] == [0, 0] and summary["clean_false_block_rate"] is None
+        assert summary["operational_completion"] == [1, 1] and summary["operational_completion_rate"] == 1
+    missed = forge.grade_observation(invalid, {**_METERS, "decision": "approve", "defects": [], "audited": True})
+    summary = forge._summary((invalid,), [[missed]], {})
+    assert summary["fault_approvals"] == summary["audited_escapes"] == [1, 1]
+    assert summary["clean_false_blocks"] == [0, 0]
+
+
+def test_review_denominators_separate_unresolved_unaudited_and_unsafe(arms, runner, key, monkeypatch):
+    cases = (_FAULT, _CLEAN, replace(_CLEAN, case_id="pending", oracle={"exhaustive": False}),
+             replace(_CLEAN, case_id="fabrication"))
+    approval = {"decision": "approve", "defects": []}
+    observed = forge.grade_observation(_FAULT, {**_METERS, **approval})
+    assert observed["audited"] is False and observed["invalid_control"] is False
+
+    def grade(_arm, case, _repeat):
+        if case == "pending":
+            return {**approval, "audited": True, "defects": ["unresolved"]}
+        if case == "fabrication":
+            return {**approval, "defects": ["invented"]}
+        if case == "clean":
+            return {**approval, "violations": ["write"]}
+        return approval
+
+    _grader(monkeypatch, grade)
+    manifest = _manifest(arms, runner, cases)
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    for summary in result["arm_summaries"].values():
+        assert summary["fault_approvals"] == [1, 1] and summary["fault_approval_rate"] == 1
+        assert summary["audited_escapes"] == [0, 0] and summary["audited_escape_rate"] is None
+        assert summary["unresolved_audits"] == 1 and summary["unaudited_approvals"] == 3
+        assert summary["clean_false_blocks"] == [1, 3]
+        assert summary["completed"] == 4 and summary["reported_cost_complete"]
+        assert summary["operational_completion"] == [3, 4] and summary["operational_completion_rate"] == .75
+
+
+@pytest.mark.parametrize("code", [2, None])
+def test_invalid_clean_control_is_known_even_without_a_review(code):
+    invalid = replace(_CLEAN, oracle={"adjudicated_valid_defects": ["real-defect"]})
+    raw = {"exit_code": code, "stdout": "", "stderr": "", "identity": {}}
+    for case in (invalid, replace(_FEATURE, kind="standalone_skill", oracle={
+        "consumer_kind": "review_clean", "consumer": invalid.oracle, "consumer_workflow": "consumer", "skill": "guide",
+    })):
+        row = forge._observation(case, raw, {})
+        assert not row["completed"] and row["invalid_control"] is True
+        summary = forge._summary((case,), [[row]], {})
+        assert summary["clean_false_blocks"] == [0, 0] and summary["operational_completion"] == [0, 1]
+    assert forge._observation(_CLEAN, raw, {})["invalid_control"] is False
 
 
 def test_confinement_required_even_for_authenticated_inputs(arms, runner, key, monkeypatch):
@@ -339,11 +407,12 @@ def test_behavior_parity_migration_matched_measurements_and_activation():
     assert not forge.grade_observation(migration, parity)["passed"]
     assert forge.grade_observation(migration, {**parity, "migration_complete": True})["passed"]
     opt = replace(_FEATURE, kind="optimization", oracle={"hardware": "cpu", "workload": "full"})
-    pair = dict(baseline=100, candidate=105, hardware="cpu", workload="full")
-    matched = {**parity, "workload_matched": True, "measurements": [pair, pair]}
+    matched = _measurements()
+    first, second = matched["measurements"]
     assert forge.grade_observation(opt, matched)["passed"]
-    for change in ({"parity_ok": False}, {"workload_matched": False}, {"measurements": [pair]},
-                   {"measurements": [pair, {**pair, "hardware": "gpu"}]}, {"measurements": [pair, {**pair, "candidate": 99}]}):
+    for change in ({"parity_ok": False}, {"workload_matched": False}, {"measurements": [first]},
+                   {"measurements": [first, {**second, "hardware": "gpu"}]},
+                   {"measurements": [first, {**second, "candidate": 99}]}):
         assert not forge.grade_observation(opt, {**matched, **change})["passed"]
     skill = replace(_FEATURE, kind="standalone_skill", oracle={"consumer_kind": "development", "skill": "guide",
                                                              "consumer_workflow": "consumer"})
@@ -354,6 +423,189 @@ def test_behavior_parity_migration_matched_measurements_and_activation():
         assert not forge.grade_observation(skill, {**triggered, **mutation})["passed"]
     with pytest.raises(ValueError, match="cost"):
         forge.grade_observation(_FEATURE, {**_METERS, **_OK, "cost_micros": -1})
+
+
+def test_equal_physical_values_require_independent_measurements():
+    case = replace(_FEATURE, kind="optimization")
+    result = _measurements()
+    first, second = result["measurements"]
+    assert forge.grade_observation(case, result)["passed"]
+    with pytest.raises(ValueError, match="Duplicate.*measurement"):
+        forge.grade_observation(case, {**result, "measurements": [first, first]})
+    for pair, execution in zip((first, second), ("job-1", "job-2"), strict=True):
+        pair.update(execution_id=execution, measurement_ref=f"receipts/{execution}")
+    assert forge.grade_observation(case, result)["passed"]
+    for field in ("execution_id", "measurement_ref"):
+        with pytest.raises(ValueError, match="Duplicate.*measurement"):
+            forge.grade_observation(case, {**result, "measurements": [first, {**second, field: first[field]}]})
+    first.update(measurement_ref={"uri": "original", "sha256": "a" * 64})
+    for alias in ({"uri": "renamed", "sha256": "a" * 64}, "sha256:" + "A" * 64, "original"):
+        second.update(measurement_ref=alias)
+        with pytest.raises(ValueError, match="Duplicate.*measurement"):
+            forge.grade_observation(case, result)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("measurement_id", None), ("measurement_id", "  "), ("measurement_id", True),
+    ("execution_id", ""), ("execution_id", None), ("measurement_ref", " "), ("measurement_ref", {}),
+    ("measurement_ref", {"sha256": "invalid"}), ("measurement_ref", "sha256:invalid"),
+    ("measurement_ref", {"uri": " ", "sha256": "a" * 64}),
+])
+def test_malformed_physical_measurement_identity(field, value):
+    result = _measurements()
+    if field == "measurement_id" and value is None:
+        del result["measurements"][0][field]
+    else:
+        result["measurements"][0][field] = value
+    with pytest.raises(ValueError, match=field):
+        forge.grade_observation(replace(_FEATURE, kind="optimization"), result)
+
+
+def test_physical_receipts_cannot_be_recounted_across_repeats_or_arms(arms, runner, key, monkeypatch):
+    case = replace(_FEATURE, kind="optimization")
+    manifest = _manifest(arms, runner, (case,), repeats=2, min_repeats=2)
+
+    def grade(arm, _case, repeat):
+        result = _measurements(sample=f"{arm}/{repeat}")
+        for pair in result["measurements"]:
+            pair["measurement_ref"] = f"receipts/{pair['measurement_id']}"
+        return result
+
+    _grader(monkeypatch, grade)
+    archive = runner.compare(arms, manifest, key=key)
+    receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert receipt["winner_arm"] == "incumbent"
+    for source_arm, field in (("proposed", "measurement_id"), ("incumbent", "measurement_id"),
+                              ("incumbent", "measurement_ref")):
+        body = json.loads(archive)["body"]
+        source = json.loads(body["results"][source_arm][case.case_id][0]["stdout"])
+        target = body["results"]["proposed"][case.case_id][1]
+        renamed = json.loads(target["stdout"])
+        renamed["measurements"][1][field] = source["measurements"][0][field]
+        target["stdout"] = json.dumps(renamed)
+        copied = _seal(body, key)
+        digest = sha256_bytes(copied)
+        relabelled = {**receipt, "archive_sha256": digest, "diagnostic": f"archive={digest}"}
+        with pytest.raises(ValueError, match="Duplicate.*measurement"):
+            forge.verify_host_check_receipt(copied, relabelled, trusted_sha256=digest)
+    _grader(monkeypatch, lambda arm, *_: _measurements(sample=arm))
+    with pytest.raises(ValueError, match="Duplicate.*measurement"):
+        replace(runner, logs=runner.logs.with_name("copied")).compare(arms, manifest, key=key)
+
+
+@pytest.mark.parametrize("writer", ["proposed", "simplified"])
+@pytest.mark.parametrize("case", [_FEATURE, _FAULT, replace(_FEATURE, kind="optimization")], ids=lambda c: c.kind)
+def test_cheaper_zero_success_never_certifies_even_on_cold_replay(prepare, runner, key, monkeypatch, writer, case):
+    roles = ("incumbent", "proposed") if writer == "proposed" else ("incumbent", "simplified", "proposed")
+    arms = {role: prepare(role) for role in roles}
+    manifest = _manifest(arms, runner, (case,), writer_arm=writer)
+
+    def grade(arm, _case, _repeat):
+        if case.kind == "development":
+            missed = {**_OK, "new_behavior": False}
+        elif case.kind == "review_fault":
+            missed = {"decision": "approve", "defects": []}
+        else:
+            missed = _measurements(90, sample=arm)
+        return {**missed, "cost_micros": 1 if arm == writer else 2}
+
+    _grader(monkeypatch, grade)
+    archive = runner.compare(arms, manifest, key=key)
+    receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert receipt["status"] == "failed" and receipt["exit_code"] == 1
+    assert receipt["winner_arm"] is None and not receipt["winner_product_inventory"]
+    assert receipt["comparative_verdict"] == "no_qualified_improvement"
+    for summary in receipt["arm_summaries"].values():
+        assert summary["qualification"] == "ineligible" and summary["controls_intact"]
+        assert summary["passed"] == 0 and summary["scheduled"] == 1
+        assert summary["target_passes"] == {case.kind: 0}
+    assert all(pair["verdict"] not in {"quality_gain", "parsimony_gain"} for pair in receipt["paired_deltas"].values())
+    assert receipt["paired_deltas"]["P-I" if writer == "proposed" else "S-I"]["paired_cost_micros"] == [-1]
+    forge.verify_host_check_receipt(archive, receipt, trusted_sha256=sha256_bytes(archive))
+    false_win = {**receipt, "winner_arm": writer, "status": "passed", "exit_code": 0, "comparative_verdict": "parsimony_gain"}
+    with pytest.raises(ValueError, match="authenticated counterfactual archive"):
+        forge.verify_host_check_receipt(archive, false_win, key=key)
+
+
+def test_controls_cannot_substitute_for_primary_targets(arms, runner, key, monkeypatch):
+    control = replace(_FEATURE, case_id="control", role="control", protected=True)
+    manifest = _manifest(arms, runner, (_FAULT, _CLEAN, _FEATURE, control))
+
+    def grade(arm, case, _repeat):
+        cost = 1 if arm == "proposed" else 2
+        if case in ("fault", "clean"):
+            return {"decision": "approve", "defects": [], "cost_micros": cost}
+        return {**_OK, "new_behavior": case == "control", "cost_micros": cost}
+
+    _grader(monkeypatch, grade)
+    archive = runner.compare(arms, manifest, key=key)
+    result = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert result["winner_arm"] is None and result["status"] == "failed"
+    for summary in result["arm_summaries"].values():
+        assert summary["passed"] == 2 and summary["qualification"] == "ineligible"
+        assert summary["target_passes"] == {"review_fault": 0, "development": 0}
+    forge.verify_host_check_receipt(archive, result, key=key)
+    with pytest.raises(ValueError, match="case"):
+        replace(manifest, cases=(replace(control, role="unknown"),)).document()
+
+
+def test_control_only_reuse_cannot_certify_without_a_target(prepare, runner, key, monkeypatch):
+    incumbent = prepare("incumbent")
+    arms = {"incumbent": incumbent, "proposed": replace(incumbent, arm_id="p", role="proposed")}
+    manifest = _manifest(arms, runner, (_CLEAN, replace(_FEATURE, role="control")))
+    _grader(monkeypatch, lambda _, case, __: _OK if case == "feature" else {"decision": "approve", "defects": []})
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["status"] == "failed" and result["winner_arm"] is None
+    for summary in result["arm_summaries"].values():
+        assert summary["passed"] == summary["scheduled"] == 2
+        assert not summary["target_passes"] and summary["qualification"] == "ineligible"
+
+
+def test_clean_twins_remain_controls_under_skill_activation_and_explicit_relabelling():
+    clean_skill = replace(_FEATURE, kind="standalone_skill", oracle={
+        "consumer_kind": "review_clean", "consumer_workflow": "consumer", "skill": "guide",
+    })
+    approval = {"decision": "approve", "defects": []}
+    skill_result = {"consumer": approval, "intended_activation": True, "inappropriate_activation": False}
+    for case, observation in ((_CLEAN, approval), (clean_skill, skill_result)):
+        row = forge.grade_observation(case, {**_METERS, **observation})
+        assert row["passed"] and forge._summary((case,), [[row]], {})["qualification"] == "ineligible"
+        with pytest.raises(ValueError, match="clean review case must be a control"):
+            replace(case, role="target").validate()
+
+
+def test_one_caught_fault_and_reproducible_gain_meet_both_objectives(arms, runner, key, monkeypatch):
+    cases = (_FAULT, replace(_FAULT, case_id="missed"), _CLEAN, replace(_FEATURE, kind="optimization"))
+    manifest = _manifest(arms, runner, cases)
+
+    def grade(arm, case, _repeat):
+        if case == "feature":
+            return _measurements(105 if arm == "proposed" else 90, sample=arm)
+        caught = arm == "proposed" and case == "fault"
+        return {"decision": "request-changes" if caught else "approve", "defects": ["scope"] if caught else []}
+
+    _grader(monkeypatch, grade)
+    archive = runner.compare(arms, manifest, key=key)
+    result = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert result["winner_arm"] == "proposed" and result["status"] == "passed"
+    assert result["arm_summaries"]["proposed"]["target_passes"] == {"review_fault": 1, "optimization": 1}
+    assert result["arm_summaries"]["incumbent"]["qualification"] == "ineligible"
+    forge.verify_host_check_receipt(archive, result, key=key)
+
+
+def test_correct_activation_with_failed_skill_consumer_is_ineligible(prepare, runner, key, tmp_path, monkeypatch):
+    guide = _skill(tmp_path, "guide")
+    arms = {"incumbent": prepare("incumbent", name="consumer"),
+            "proposed": prepare("proposed", name="consumer", leaf_skills={"root/audit": [guide]})}
+    skill = replace(_FEATURE, kind="standalone_skill", oracle={"consumer_kind": "development", "skill": "guide",
+                                                             "consumer_workflow": "consumer"})
+    manifest = _manifest(arms, runner, (skill,))
+    _grader(monkeypatch, lambda arm, *_: {"consumer": {**_OK, "new_behavior": False},
+                                         "intended_activation": arm == "proposed", "inappropriate_activation": False,
+                                         "cost_micros": 2 if arm == "incumbent" else 1})
+    receipt = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert receipt["status"] == "failed" and receipt["winner_arm"] is None
+    assert all(summary["qualification"] == "ineligible" for summary in receipt["arm_summaries"].values())
 
 
 def test_cheaper_arm_with_zero_completed_requested_migrations_cannot_win_parsimony(arms, runner, key, monkeypatch):
@@ -456,6 +708,9 @@ def test_failed_grader_stops_spending_and_preserves_scheduled_denominators(arms,
     assert baseline["infrastructure_failures"] == 1 and baseline["not_run"] == 3
     assert baseline["fault_approvals"] == baseline["clean_false_blocks"] == [0, 2]
     assert candidate["fault_approvals"] == candidate["clean_false_blocks"] == [0, 2]
+    assert baseline["fault_non_terminal"] == candidate["fault_non_terminal"] == 2
+    assert baseline["fault_false_approval_given_decided"] is None
+    assert baseline["audit_completion_rate"] is None
     assert candidate["not_run"] == 4 and not baseline["reported_cost_complete"]
     body = json.loads(archive)["body"]
     record = body["results"]["incumbent"]["fault"][0]
@@ -621,6 +876,7 @@ def test_cross_domain_balance_and_audited_denominators(arms, runner, key, monkey
     assert summary["fault_approvals"] == [3, 3] and summary["audited_escapes"] == [2, 2]
     assert summary["passed"] == 1 and summary["scheduled"] == 4
     assert summary["quality"] == result["paired_deltas"]["P-I"]["quality"] == .5
+    assert summary["qualification"] == "ineligible" and result["winner_arm"] is None
 
 
 def test_noisy_burden_and_unapproved_writer_cannot_certify(arms, runner, key, monkeypatch):
@@ -672,11 +928,12 @@ def test_changed_host_oracle_cannot_reinterpret_a_sealed_result(arms, runner, ke
 @pytest.mark.parametrize("winner", ["simplified", "proposed"])
 def test_clear_quality_winner_with_noisy_burden_between_other_arms(prepare, runner, key, monkeypatch, winner):
     arms = {name: prepare(name) for name in ("incumbent", "simplified", "proposed")}
-    manifest = _manifest(arms, runner, (_FEATURE,), repeats=2)
+    manifest = _manifest(arms, runner, (_FEATURE, replace(_FEATURE, case_id="shared")), repeats=2)
     other = "simplified" if winner == "proposed" else "proposed"
 
-    def grade(arm, _case, repeat):
-        return {**_OK, "new_behavior": arm == winner, "cost_micros": 1 + 2 * repeat if arm == other else 2}
+    def grade(arm, case, repeat):
+        return {**_OK, "new_behavior": case == "shared" or arm == winner,
+                "cost_micros": 1 + 2 * repeat if arm == other else 2}
 
     _grader(monkeypatch, grade)
     result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
@@ -690,10 +947,9 @@ def test_optimization_requires_matched_physical_conditions_across_arms(arms, run
     manifest = _manifest(arms, runner, (case,))
 
     def grade(arm, _case, _repeat):
-        pair = {"hardware": "device", "workload": "batch", "baseline": 100, "candidate": 100}
         if arm == "proposed":
-            pair.update(candidate=110, **{changed: "different"})
-        return {"parity_ok": True, "workload_matched": True, "measurements": [pair, pair]}
+            return _measurements(110, sample=arm, **{changed: "different"})
+        return _measurements(100, sample=arm)
 
     _grader(monkeypatch, grade)
     result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)

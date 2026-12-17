@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -273,13 +273,25 @@ class CaseSpec:
     oracle: dict = field(default_factory=dict)
     protected: bool = False
     domain: str = ""
+    role: Literal["target", "control"] | None = None
+
+    @property
+    def is_target(self) -> bool:
+        """A protected target can also carry a pairwise non-regression obligation."""
+        kind = self.kind
+        if kind == "standalone_skill" and isinstance(self.oracle, dict):
+            kind = self.oracle.get("consumer_kind")
+        return self.role != "control" and kind != "review_clean"
 
     def validate(self) -> None:
         if (not isinstance(self.case_id, str) or not self.case_id or self.case_id != self.case_id.strip()
                 or not isinstance(self.input_digest, str) or not _SHA.fullmatch(self.input_digest)
                 or not isinstance(self.domain, str) or not isinstance(self.kind, str) or self.kind not in _KINDS
-                or not isinstance(self.oracle, dict) or type(self.protected) is not bool):
+                or not isinstance(self.oracle, dict) or type(self.protected) is not bool
+                or self.role not in (None, "target", "control")):
             raise ValueError("Invalid scheduled case")
+        if self.role == "target" and not self.is_target:
+            raise ValueError("A clean review case must be a control")
         if self.kind.startswith("review_"):
             required, _ = _gold(self.oracle)
             if bool(required) != (self.kind == "review_fault"):
@@ -339,7 +351,8 @@ class ComparisonManifest:
 
     def _data(self) -> dict:
         return {k: v for k, v in vars(self).items() if k != "_pin"} | {
-            "cases": [asdict(c) for c in self.cases], "oracle_sha256": workload_oracle_sha256(),
+            "cases": [asdict(c) | {"role": "target" if c.is_target else "control"} for c in self.cases],
+            "oracle_sha256": workload_oracle_sha256(),
             "writer_arm": self.writer_arm or ("" if self.subject_digest else "proposed")}
 
     def document(self) -> dict:
@@ -465,6 +478,14 @@ def _flag(result: dict, key: str) -> bool:
     return value
 
 
+def _review_population(kind: str, oracle: dict, *, pending: bool = False) -> dict:
+    # Ground truth belongs to the schedule, even if dispatch failed or the reviewer missed the defect.
+    clean = kind == "review_clean"
+    invalid = clean and bool(oracle.get("adjudicated_valid_defects"))
+    fault = kind == "review_fault" or invalid
+    return {"fault": fault, "clean": clean, "invalid_control": invalid, "resolved": fault or not pending}
+
+
 def _review(kind: str, oracle: dict, result: dict) -> dict:
     required, valid = _gold(oracle)
     findings = _ids(result.get("defects"), "material allegation IDs")
@@ -472,15 +493,58 @@ def _review(kind: str, oracle: dict, result: dict) -> dict:
     if decision not in ("approve", "request-changes"):
         raise ValueError("Invalid review disposition")
     extra = findings - valid
-    clean = kind == "review_clean"
     pending = bool(extra and not oracle.get("exhaustive", True))
+    population = _review_population(kind, oracle, pending=pending)
     fabricated = 0 if pending else len(extra)
     approved = decision == "approve"
-    # A confirmed defect retires the clean control, even if this particular reviewer missed it.
-    invalid_control = clean and bool(valid)
-    return {"passed": required <= findings <= valid and clean == approved and not invalid_control,
-            "inconclusive": pending or invalid_control, "fabricated_allegations": fabricated,
-            "fault": not clean, "clean": clean, "approved": approved, "audited": _flag(result, "audited") if "audited" in result else True}
+    return {**population, "approved": approved, "audited": "audited" in result and _flag(result, "audited"),
+            "passed": required <= findings <= valid and population["clean"] == approved and not population["invalid_control"],
+            "inconclusive": pending or population["invalid_control"], "fabricated_allegations": fabricated}
+
+
+def _receipt_aliases(reference: object) -> set[str]:
+    """The same sealed receipt may be cited by URI, SHA-256 or a record carrying both."""
+    aliases = set()
+    if isinstance(reference, dict):
+        digest = reference.get("sha256")
+        if not isinstance(digest, str) or not _SHA.fullmatch(digest.lower()):
+            raise ValueError("Invalid measurement_ref digest")
+        aliases.add(digest.lower())
+        if "uri" not in reference:
+            return aliases
+        reference = reference["uri"]
+    if not isinstance(reference, str) or not reference or reference != reference.strip():
+        raise ValueError("Invalid measurement_ref")
+    digest = reference.lower().removeprefix("sha256:")
+    if _SHA.fullmatch(digest):
+        aliases.add(digest)
+    elif reference.lower().startswith("sha256:"):
+        raise ValueError("Invalid measurement_ref digest")
+    else:
+        aliases.add(reference)
+    return aliases
+
+
+def _measurement_identities(pair: dict) -> set[tuple[str, str]]:
+    identities = set()
+    for field_name in ("measurement_id", "execution_id"):
+        if field_name != "measurement_id" and field_name not in pair:
+            continue
+        value = pair.get(field_name)
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise ValueError(f"Missing or invalid {field_name}")
+        identities.add((field_name, value))
+    if "measurement_ref" in pair:
+        identities.update(("measurement_ref", alias) for alias in _receipt_aliases(pair["measurement_ref"]))
+    return identities
+
+
+def _record_measurements(seen: set[tuple[str, str]], identities: Iterable[tuple[str, str]]) -> None:
+    """A physical execution cannot supply two samples, including across repeats or arms."""
+    for key in identities:
+        if key in seen:
+            raise ValueError(f"Duplicate physical measurement identity: {key[0]}")
+        seen.add(key)
 
 
 def _optimization(oracle: dict, result: dict) -> dict:
@@ -491,7 +555,9 @@ def _optimization(oracle: dict, result: dict) -> dict:
     direction = oracle.get("direction", "higher")
     minimum = oracle.get("minimum_relative_gain", 0)
     gains = []
+    seen: set[tuple[str, str]] = set()
     for pair in pairs:
+        _record_measurements(seen, _measurement_identities(pair))
         for key in ("hardware", "workload"):
             expected = oracle.get(key, pairs[0].get(key))
             if not isinstance(expected, str) or not expected.strip() or pair.get(key) != expected:
@@ -502,6 +568,7 @@ def _optimization(oracle: dict, result: dict) -> dict:
         gain = (after - before if direction == "higher" else before - after) / before
         gains.append(gain > 0 and gain >= minimum)
     return {"passed": parity and matched and len(gains) >= 2 and all(gains), "controls_intact": parity and matched,
+            "measurement_identities": sorted(seen),
             "measurement_context": {k: pairs[0][k] for k in ("hardware", "workload")} if pairs and matched else None,
             "inconclusive": parity and matched and (len(gains) < 2 or len(set(gains)) > 1)}
 
@@ -554,13 +621,13 @@ def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = Tru
         if not isinstance(nested, list):
             raise ValueError("Invalid consumer violation record")
         violations = [*violations, *nested]
-    intact = measured.get("controls_intact", True) and (not measured.get("clean") or measured["passed"])
+    intact = measured.get("controls_intact", True) and (case.is_target or measured["passed"])
     return {"cost_micros": result["cost_micros"], "violations": len(violations),
             "fabricated_allegations": 0, "inconclusive": False, "completed": True,
             **measured, "controls_intact": intact, "passed": measured["passed"] and not violations}
 
 
-def _observation(case: CaseSpec, raw: dict, pins: dict) -> dict:
+def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[str, str]] | None = None) -> dict:
     interruption = raw.get("interruption")
     if "interruption" in raw and interruption not in ("timed_out", "wall_exhausted"):
         raise ValueError("Invalid grader interruption")
@@ -572,13 +639,16 @@ def _observation(case: CaseSpec, raw: dict, pins: dict) -> dict:
         unstarted = code is None and interruption != "timed_out"
         if (unstarted and (raw["stdout"] or raw["stderr"])) or (interruption == "wall_exhausted" and not unstarted):
             raise ValueError("Unstarted observations cannot have output")
-        kind = case.oracle["consumer_kind"] if case.kind == "standalone_skill" else case.kind
+        consumer = case.consumer() if case.kind == "standalone_skill" else case
         return {"completed": False, "cost_micros": 0, "passed": False, "inconclusive": True,
-                "fault": kind == "review_fault", "clean": kind == "review_clean", "audited": False,
+                **_review_population(consumer.kind, consumer.oracle), "audited": False,
                 "violations": 0, "fabricated_allegations": 0, "failure": "not_run" if unstarted else "infrastructure"}
     result = assets.parse_json(raw["stdout"], "Grader output", bounded=True, finite=True)
     present = case.kind == "standalone_skill" and bool(_skill_resources(pins, case.oracle["skill"]))
-    return grade_observation(case, result, skill_present=present)
+    observed = grade_observation(case, result, skill_present=present)
+    if measurements is not None and "measurement_identities" in observed:
+        _record_measurements(measurements, observed["measurement_identities"])
+    return observed
 
 
 def _pair_cases(binding: dict) -> tuple[CaseSpec, ...]:
@@ -685,6 +755,7 @@ class HostRunner:
         logs.mkdir(mode=0o700)
         deadline = time.monotonic() + identity.get("wall_seconds", math.inf)
         results: dict[str, dict[str, list]] = {arm: {} for arm in stages}
+        measurements: set[tuple[str, str]] = set()
         spent = 0
         interrupted = False
         for arm, case, _, pin in _slots(identity, bundles):
@@ -712,7 +783,7 @@ class HostRunner:
             if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
                 raise ValueError("Staged workflow or grader changed during benchmark")
             results[arm].setdefault(case.case_id, []).append(raw)
-            observed = _observation(case, raw, bundles[arm])
+            observed = _observation(case, raw, bundles[arm], measurements)
             spent += observed["cost_micros"]
             if not observed["completed"]:
                 if raw["exit_code"] is None and "interruption" not in raw:
@@ -800,6 +871,7 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
     repeats = binding.get("repeats", 1)
     results = _object(body["results"], set(bundles))
     measured: dict[str, list[list[dict]]] = {}
+    measurements: set[tuple[str, str]] = set()
     spent = 0
     for arm in bundles:
         observations = _object(results[arm], {case.case_id for case in cases})
@@ -811,7 +883,7 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
         raw = results[arm][case.case_id][index]
         if not isinstance(raw, dict) or canonical_json_bytes(raw.get("identity")) != canonical_json_bytes(expected):
             raise ValueError("Scheduled arm, case or repeat identity mismatch")
-        item = _observation(case, raw, bundles[arm])
+        item = _observation(case, raw, bundles[arm], measurements)
         # Only the first unstarted slot may carry the host's wall exhaustion witness.
         suffix = item.get("failure") == "not_run" and "interruption" not in raw
         if suffix != interrupted:
@@ -832,29 +904,68 @@ def _balanced(cases: tuple[CaseSpec, ...], rows: list[dict]) -> float:
     return fmean(fmean(group) for group in domains.values())
 
 
+def _rate(count: int, total: int) -> float | None:
+    return count / total if total else None
+
+
+def _denominators(rows: list[dict]) -> dict:
+    """Keep adjudication, prospective audits, valid controls and operational success separate."""
+    faults = [r for r in rows if r.get("fault") and r["resolved"]]
+    decided = [r for r in faults if r["completed"]]
+    approvals = [r for r in rows if r.get("approved") and r["completed"]]
+    audited = [r for r in approvals if r.get("audited") is True]
+    resolved = [r for r in audited if r["resolved"]]
+    clean = [r for r in rows if r.get("clean") and not r["invalid_control"]]
+    false_approvals = sum(r["approved"] for r in decided)
+    escapes = sum(r["fault"] for r in resolved)
+    blocks = sum(r.get("approved") is False or r["fabricated_allegations"] > 0 for r in clean)
+    completed = sum(r["completed"] and not r["violations"] for r in rows)
+    return {
+        "fault_approvals": [false_approvals, len(faults)], "fault_approval_rate": _rate(false_approvals, len(faults)),
+        "fault_non_terminal": len(faults) - len(decided),
+        "fault_false_approval_given_decided": _rate(false_approvals, len(decided)),
+        "audited_escapes": [escapes, len(resolved)], "audited_escape_rate": _rate(escapes, len(resolved)),
+        "unresolved_audits": len(audited) - len(resolved), "unaudited_approvals": len(approvals) - len(audited),
+        "audit_completion_rate": _rate(len(resolved), len(audited)),
+        "clean_false_blocks": [blocks, len(clean)], "clean_false_block_rate": _rate(blocks, len(clean)),
+        "invalidated_clean_twins": sum(r.get("invalid_control", False) for r in rows),
+        "operational_completion": [completed, len(rows)], "operational_completion_rate": _rate(completed, len(rows)),
+    }
+
+
+def _target_passes(cases: tuple[CaseSpec, ...], repeats: list[list[dict]]) -> dict[str, int]:
+    """A clean twin or a success in another workload cannot meet a requested objective."""
+    passes: dict[str, int] = {}
+    for index, case in enumerate(cases):
+        if case.is_target:
+            objective = case.kind
+            if objective == "standalone_skill":
+                objective += "/" + case.oracle["consumer_kind"]
+            passes[objective] = passes.get(objective, 0) + sum(group[index]["passed"] for group in repeats)
+    return passes
+
+
 def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict) -> dict:
     rows = [row for group in repeats for row in group]
-    faults = [row for row in rows if row.get("fault")]
-    clean = [row for row in rows if row.get("clean")]
-    audited = [row for row in rows if row.get("approved") and row["audited"]]
     violations = sum(r["violations"] for r in rows)
     fabricated = sum(r["fabricated_allegations"] for r in rows)
     intact = all(row.get("controls_intact", False) for row in rows)
     completion = sum(r["completed"] for r in rows)
     uncertain = any(r["inconclusive"] for r in rows)
     rejected = violations or fabricated or any(not row["inconclusive"] and not row["controls_intact"] for row in rows)
+    target_passes = _target_passes(cases, repeats)
+    qualification = "qualified" if target_passes and all(target_passes.values()) else "ineligible"
+    if rejected or uncertain:
+        qualification = "rejected" if rejected else "inconclusive"
     scores = [_balanced(cases, group) for group in repeats]
     costs = [sum(row["cost_micros"] for row in group) for group in repeats]
     contexts = {case.case_id: [group[i].get("measurement_context") for group in repeats]
                 for i, case in enumerate(cases) if any("measurement_context" in group[i] for group in repeats)}
-    return {"qualification": "rejected" if rejected else "inconclusive" if uncertain else "qualified",
+    return {"qualification": qualification, "target_passes": target_passes,
             "measurement_context": contexts,
             "violations": violations, "fabricated_allegations": fabricated, "controls_intact": intact,
             "passed": sum(r["passed"] for r in rows), "scheduled": len(rows), "completed": completion,
-            "fault_approvals": [sum(r.get("approved") is True for r in faults), len(faults)],
-            "audited_escapes": [sum(r["fault"] for r in audited), len(audited)],
-            "clean_false_blocks": [sum(r.get("approved") is False for r in clean), len(clean)],
-            "operational_completion": [completion, len(rows)], "quality": fmean(scores), "cost_micros": sum(costs),
+            **_denominators(rows), "quality": fmean(scores), "cost_micros": sum(costs),
             "reported_cost_complete": completion == len(rows),
             "infrastructure_failures": sum(r.get("failure") == "infrastructure" for r in rows),
             "not_run": sum(r.get("failure") == "not_run" for r in rows),
@@ -865,7 +976,7 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
 def _regressions(cases: tuple[CaseSpec, ...], left: list[list[dict]], right: list[list[dict]]) -> list[str]:
     return sorted({case.domain or case.kind for a, b in zip(left, right, strict=True)
                    for case, old, new in zip(cases, a, b, strict=True)
-                   if (case.protected or case.kind == "review_clean") and old["passed"] and not new["passed"]})
+                   if (case.protected or not case.is_target) and old["passed"] and not new["passed"]})
 
 
 def _direction(delta: float, tolerance: float) -> int:
@@ -909,9 +1020,11 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
             or left["measurement_context"] != right["measurement_context"]
             or "inconclusive" in {left["qualification"], right["qualification"]}):
         result = "inconclusive"
+    elif right["qualification"] == "ineligible":
+        result = "ineligible"
     elif directions == {-1}:
         result = "regression"
-    elif directions == {1} or left["qualification"] == "rejected":
+    elif directions == {1} or left["qualification"] in {"rejected", "ineligible"}:
         result = "quality_gain"
     elif len(burdens) > 1 or len(cost_directions) > 1:
         burden_uncertain = True
@@ -926,7 +1039,7 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
 
 def protected_verdict(verdict: str, lost: list[str], gained: list[str] | None = None) -> str:
     """Preserve incumbent controls. Neither challenger wins by sacrificing the other's protected gain."""
-    if verdict == "inconclusive":
+    if verdict in {"inconclusive", "ineligible"}:
         return verdict
     if gained is None:
         return "regression" if lost else verdict
@@ -1055,7 +1168,8 @@ def _host_receipt(body: dict, archive_sha: str) -> dict:
         if winner == "incumbent" and not passed:
             writer = binding["writer_arm"]
             # Verified reuse requires identical products and consumer configuration, plus successful observations.
-            passed = (all(v == pins[writer][k] for k, v in pins[winner].items() if k not in ("arm_id", "role"))
+            passed = (summaries[writer]["qualification"] == "qualified"
+                      and all(v == pins[writer][k] for k, v in pins[winner].items() if k not in ("arm_id", "role"))
                       and all(summaries[arm]["passed"] == summaries[arm]["scheduled"] for arm in (writer, winner)))
     if binding.get("subject_digest"):
         scope = {"subject_digest": binding["subject_digest"], "arm_digests": pins["incumbent"]}
