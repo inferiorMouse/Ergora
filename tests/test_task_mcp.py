@@ -6,7 +6,6 @@ import builtins
 import hashlib
 import hmac
 import importlib.util
-import json
 import os
 import shlex
 import shutil
@@ -22,11 +21,53 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
+from json import dumps, loads
 from pathlib import Path
 
 import pytest
+from fixtures.task_mcp_support import (
+    READ,
+    add_skill_attachment,
+    checkout,
+    commit_text,
+    external_grant,
+    external_scope,
+    frozen_git_scope,
+    global_hint_scope,
+    grep_view,
+    install_fan_in_workflow,
+    json_lines,
+    make_claim_scope,
+    make_mounted_resources,
+    make_scoped,
+    make_snapshot_scope,
+    native_attachment_reads,
+    open_scope,
+    read_step,
+    read_transcript,
+    record_result,
+    record_review,
+    repo_manifest,
+    review_input,
+    run_client,
+    run_review,
+    seal_repo_view,
+    snapshot,
+    stdio_session,
+    synthetic_read_scope,
+    tool_text,
+    touch_mcp,
+    truncate_first_tool_output,
+    valid_cleanup_events,
+    valid_native_events,
+    valid_read_events,
+)
+from fixtures.task_mcp_support import (
+    git as run_git,
+)
 from fixtures.workflow_support import canonical as _canonical_bytes
 from fixtures.workflow_support import sha as _json_digest
+from pytest import mark, raises
 
 import ergora.agents.attempts.invocation as agents
 import ergora.agents.mcp.audit as mcp_audit
@@ -37,7 +78,6 @@ import ergora.agents.mcp.server as task_mcp
 import ergora.agents.mcp.view as mcp_view
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
-import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
 from ergora._paths import IMPORT_ROOT
 from ergora.agents import run_inspection
@@ -45,110 +85,90 @@ from ergora.agents.attempts import run_admission, run_delivery
 from ergora.agents.backend_adapters import antigravity
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
+from ergora.agents.backend_adapters.registry import for_binding
+from ergora.agents.mcp.audit import IncompleteResourceCoverageError, verify_native, verify_reads
+from ergora.agents.mcp.scope import freeze as freeze_scope
+from ergora.agents.mcp.server import launch as launch_server
+from ergora.agents.mcp.view import ResourceView
 from ergora.agents.repository import git_blobs, git_object_store, git_proxy, git_worker, repo_views
+from ergora.agents.repository.repo_views import materialize_repo_view, verify_repo_materialization
 from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.inputs import _grants, _snapshots, _views
 from ergora.autopilot.prompts import _capacity, _task_context, _upstream
 from ergora.autopilot.state import _store
+from ergora.definitions.workflows import OperatorEvidence, inspect_input
 from ergora.evidence import git_commands, mcp_cleanup
+from ergora.evidence.mcp_cleanup import parse_audit_events, verify_cleanup
 from ergora.interfaces.cli import main
 from ergora.runtime import landlock
 from ergora.runtime.process import process_identity, processes
-from ergora.storage.assets import digest_tree
 from ergora.storage.git import GitLimits
 from ergora.storage.state import State
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-READ = {"read": ["definitions", "workspace"], "write": [], "shell": False, "network": []}
-LIMITS = {"depth": 8, "instances": 128, "concurrency": 4, "material_bytes": 262144}
+_linux_stdio = pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+_landlock = pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
 
 
 def test_task_mcp_isolated_launcher_disables_bytecode(tmp_path):
     scope = {"path": str(tmp_path / "scope"), "sha256": "a" * 64}
     audit = tmp_path / "audit"
-    config = task_mcp.launch(scope, audit)
+    config = launch_server(scope, audit)
     assert config["args"][:4] == ["-I", "-B", "-m", "ergora.agents.mcp.server"]
     assert mcp_cleanup.launch_scope(config) == (Path(scope["path"]), scope["sha256"], audit)
     config["args"].remove("-B")
-    with pytest.raises(ValueError, match="launcher"):
+    with raises(ValueError, match="launcher"):
         mcp_cleanup.launch_scope(config)
+
+
+def _sha256(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _read_json(path):
+    return loads(Path(path).read_bytes())
+
+
+def _assert_fields(document, **expected):
+    """Require each named field, including exact JSON boolean and null types."""
+    for key, value in expected.items():
+        actual = document[key]
+        if value is None or isinstance(value, bool):
+            assert actual is value, key
+        else:
+            assert actual == value, key
+
+
+def _input_cli(state, prepared, command, *args):
+    return main(["--home", str(state.root), "workflow", command, "demo", prepared["path"], *args])
 
 
 def _wire_size(payload: dict) -> int:
     """Count the SDK's indented JSON text including ASCII escapes."""
-    return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
+    return len(dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
 
 
-def _repo_manifest(descriptor) -> Path:
-    return Path(descriptor["root"]) / f".ergora-view-{descriptor['materialization_sha256']}.json"
+scoped = pytest.fixture(make_scoped)
 
 
-def _tool_text(result) -> str:
-    from mcp.types import TextContent
-
-    block = result.content[0]
-    assert isinstance(block, TextContent)
-    return block.text
+@pytest.fixture(name="state")
+def _scoped_state(scoped):
+    return scoped[0]
 
 
-@pytest.fixture
-def scoped(tmp_path, request):
-    if sys.platform != "linux" or importlib.util.find_spec("mcp") is None:
-        pytest.skip("Creating fixed task MCP scopes requires Linux and the task-mcp extra")
-    repo = tmp_path / "repo"
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
-    state = State(tmp_path / "state")
-    projects.create(state, "demo", repo)
-    source = tmp_path / "agent"
-    shutil.copytree(EXAMPLES / "agents/architecture-reviewer", source)
-    appendix = source / "skills/architecture-evidence/references"
-    appendix.mkdir()
-    leaf_bytes = b"\xff\0Leaf attachment.\r\n"
-    (appendix / "leaf.bin").write_bytes(leaf_bytes * getattr(request, "param", 1))
-    (source / "undeclared.txt").write_text("This same-directory file is not a resource.")
-    doc = json.loads((source / "agent.json").read_text())
-    doc["resources"][-1]["digest"] = digest_tree(source / "skills/architecture-evidence")[0]
-    (source / "agent.json").write_text(json.dumps(doc))
-    agent = agent_definitions.import_bundle(state, source)
-    sibling_source = tmp_path / "sibling"
-    shutil.copytree(source, sibling_source)
-    doc["id"] = "sibling-reviewer"
-    (sibling_source / "agent.json").write_text(json.dumps(doc))
-    sibling = agent_definitions.import_bundle(state, sibling_source)
+@pytest.fixture(name="prepared")
+def _scoped_input(scoped):
+    return scoped[1]
 
-    def ref(document, kind):
-        return {"kind": kind, "id": document["definition"]["id"], "version": "1.0.0", "digest": document["digest"]}
 
-    def node(identity, document, kind):
-        return {"id": identity, "ref": ref(document, kind), "depends_on": [], "inputs": {"task": {"input": "task"}},
-                **({"role": "reviewer", "permissions": deepcopy(READ)} if kind == "agent" else {})}
-
-    def workflow(identity, nodes):
-        directory = tmp_path / identity
-        skill = directory / "skills" / (identity + "-skill")
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").write_bytes(f"---\nname: {identity}-skill\ndescription: Scoped ancestor resource\n---\nRead {identity} instructions.\n".encode())
-        (skill / "attachment.txt").write_bytes((identity + " ancestor attachment. 资料\r\n").encode())
-        (directory / "workflow.json").write_text(json.dumps({"schema_version": 1, "id": identity, "version": "1.0.0",
-            "description": "Scoped resource workflow", "permissions": READ, "limits": LIMITS,
-            "inputs": ["task"], "outputs": {"result": {"node": nodes[0]["id"], "output": "result"}}, "nodes": nodes,
-            "resources": [{"id": identity + "-skill", "kind": "skill", "path": "skills/" + skill.name,
-                           "digest": digest_tree(skill)[0]}]}))
-        return workflows.import_bundle(state, directory)
-
-    inner = workflow("inner", [node("review", agent, "agent")])
-    workflow("outer", [node("inner", inner, "workflow"), node("sibling", sibling, "agent")])
-    source = tmp_path / "input"
-    workflows.prepare_input(state.root, "outer", "1.0.0", "root/inner/review",
-                            {"schema_version": 1, "permissions": READ, "limits": LIMITS}, b"Review the exact input.", source, 30000)
-    prepared = workflows.inspect_input(source, material=True)
-    scope = mcp_scope.freeze(prepared, "a" * 32, tmp_path / "scope.json")
-    return state, prepared, scope
+@pytest.fixture(name="scope")
+def _scoped_resources(scoped):
+    return scoped[2]
 
 
 def test_all_ancestors_and_skill_attachments_are_fixed_without_exposing_siblings_or_unlisted_files(scoped):
     _, prepared, scope = scoped
-    view = mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"])
+    view = open_scope(scope)
     names = [item["uri"] for item in view.list()["files"]]
     for uri in ("definitions/workflow/outer/1.0.0/skills/outer-skill/attachment.txt",
                 "definitions/workflow/inner/1.0.0/skills/inner-skill/attachment.txt"):
@@ -163,30 +183,28 @@ def test_all_ancestors_and_skill_attachments_are_fixed_without_exposing_siblings
     assert view.read(binary) == read
 
 
-@pytest.mark.parametrize("path", ["../scope.json", "/etc/passwd", "C:/secret", "\\\\server\\share", "definitions/../index.json",
+@mark.parametrize("path", ["../scope.json", "/etc/passwd", "C:/secret", "\\\\server\\share", "definitions/../index.json",
                                   "definitions//agent", "definitions\0private", "workspace/README.md",
                                   "definitions/agent/sibling-reviewer/1.0.0/instructions.md"])
-def test_tool_paths_cannot_escape_or_read_other_input_assets(scoped, path):
-    _, _, scope = scoped
-    view = mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"])
+def test_tool_paths_cannot_escape_or_read_other_input_assets(scope, path):
+    view = open_scope(scope)
     for operation in (view.read, view.list):
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Task MCP resource requires a portable relative path|Unknown task resource"):
             operation(path)
 
 
 def test_unknown_long_resource_skips_closest_match_and_bounds_error(claim_scope, monkeypatch):
     _, path, scope = claim_scope
-    view = mcp_view.ResourceView.load(path, scope["sha256"])
+    view = ResourceView.load(path, scope["sha256"])
     monkeypatch.setattr(mcp_view, "get_close_matches", lambda *a, **kw: pytest.fail("unexpected closest-match lookup"))
-    with pytest.raises(ValueError, match="Unknown task resource") as unknown:
+    with raises(ValueError, match="Unknown task resource") as unknown:
         view.read("x" * 4096)
     assert "x" * 256 in str(unknown.value) and "x" * 257 not in str(unknown.value)
     assert "..." in str(unknown.value) and "Call list()" in str(unknown.value)
 
 
-def test_pages_reassemble_exact_bytes_and_keep_complete_metadata(scoped):
-    _, _, scope = scoped
-    view = mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"])
+def test_pages_reassemble_exact_bytes_and_keep_complete_metadata(scope):
+    view = open_scope(scope)
     page, names, offset = None, [], 0
     while page is None or page["next_offset"] is not None:
         page = view.list(offset=offset, max_entries=1)
@@ -199,23 +217,21 @@ def test_pages_reassemble_exact_bytes_and_keep_complete_metadata(scoped):
         page = view.read(uri, offset=offset, max_bytes=3)
         content.extend(page["content"].encode("utf-8") if page["encoding"] == "utf-8" else base64.b64decode(page["content"]))
         offset = page["next_offset"]
-    assert bytes(content) == view.contents[uri] and hashlib.sha256(content).hexdigest() == page["sha256"]
-    with pytest.raises(ValueError):
+    assert bytes(content) == view.contents[uri] and _sha256(content) == page["sha256"]
+    with raises(ValueError, match="Read offset at /: -1 is less than the minimum of 0"):
         view.read(uri, offset=-1)
-    with pytest.raises(ValueError):
+    with raises(ValueError, match="Read page size at /: True is not of type"):
         view.read(uri, max_bytes=True)
-    with pytest.raises(ValueError):
+    with raises(ValueError, match="List page size at /: 101 is greater than the maximum of 100"):
         view.list(max_entries=101)
 
 
-@pytest.mark.parametrize("scoped", [6_000], indirect=True)
-def test_standalone_scope_uses_verified_original_snapshot(scoped, tmp_path, monkeypatch, capsys):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+@mark.parametrize("scoped", [6_000], indirect=True)
+def test_standalone_scope_uses_verified_original_snapshot(scoped, tmp_path, monkeypatch, capsys, source_task_mcp):
     from mcp.types import CallToolResult, TextContent
 
     state, prepared, inline = scoped
-    original = mcp_view.ResourceView.load(Path(inline["path"]), inline["sha256"])
+    original = open_scope(inline)
     binary = next(uri for uri in original.contents if uri.endswith("/leaf.bin"))
     cross_block = {"path": binary, "offset": 65_530, "max_bytes": 20}
     expected = original.read(**cross_block)
@@ -224,53 +240,46 @@ def test_standalone_scope_uses_verified_original_snapshot(scoped, tmp_path, monk
         assert not result.is_error
         block, = result.content
         assert isinstance(block, TextContent)
-        return json.loads(block.text)
+        return loads(block.text)
 
     async def read_native(config, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**config), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            tools = await session.list_tools()
-            assert sorted(tool.name for tool in tools.tools) == ["list", "read"]
-            listing = await session.call_tool("list", {})
+        async with stdio_session(config, stderr) as session:
+            assert sorted(session.tools) == ["list", "read"]
+            listing = await session.raw_call("list", {})
             assert decode_text_result(listing) == original.list()
-            assert (await session.call_tool("read", {"path": "workspace/README.md"})).is_error
-            ranged = await session.call_tool("read", cross_block)
+            assert (await session.raw_call("read", {"path": "workspace/README.md"})).is_error
+            ranged = await session.raw_call("read", cross_block)
             assert decode_text_result(ranged) == expected
             for entry in original.list()["files"]:
                 if entry["inlined_in_prompt"]:
                     continue
                 uri, offset = entry["uri"], 0
                 while offset is not None:
-                    result = await session.call_tool("read", {"path": uri, "offset": offset})
+                    result = await session.raw_call("read", {"path": uri, "offset": offset})
                     page = decode_text_result(result)
                     assert page == original.read(uri, offset)
                     offset = page["next_offset"]
 
     def local_agent(*args, task_mcp, **kwargs):
-        with (tmp_path / "snapshot-native.stderr").open("w", encoding="utf-8") as stderr:
-            asyncio.run(read_native(task_mcp, stderr))
+        run_client(read_native, tmp_path / "snapshot-native.stderr", task_mcp)
         return {"status": "succeeded", "returncode": 0}
 
     monkeypatch.setattr(agents, "invoke", local_agent)
-    assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"],
-                 "--mode", "task-mcp", "--input-digest", prepared["digest"]]) == 0
-    run = json.loads(capsys.readouterr().out)
+    assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp", "--input-digest", prepared["digest"]) == 0
+    run = loads(capsys.readouterr().out)
     assert not run["formal_execution_authorized"] and run["policy"]["requested_permissions"] == READ
     scope = run["task_mcp"]["scope"]
     scope_path = Path(scope["path"])
-    document = json.loads(scope_path.read_bytes())
+    document = _read_json(scope_path)
     assert document["input_digest"] == prepared["digest"] == scope["input_digest"]
     assert all("asset_path" in entry and "content_base64" not in entry for entry in document["files"].values())
     assert scope_path.stat().st_size < Path(inline["path"]).stat().st_size // 4
     native_audit = Path(run["task_mcp"]["native"]["receipt"]).read_bytes()
-    coverage = mcp_audit.verify_reads(document, native_audit)["attachments"]
+    coverage = verify_reads(document, native_audit)["attachments"]
     assert {uri for uri, row in coverage.items() if row["size"] == row["covered_bytes"]} == {
         entry["uri"] for entry in original.list()["files"] if not entry["inlined_in_prompt"]
     }
-    assert mcp_cleanup.verify_cleanup(native_audit, scope["sha256"])["state"] == "closed"
+    assert verify_cleanup(native_audit, scope["sha256"])["state"] == "closed"
 
     detached = tmp_path / "detached"
     detached.mkdir()
@@ -279,13 +288,13 @@ def test_standalone_scope_uses_verified_original_snapshot(scoped, tmp_path, monk
     shutil.copytree(snapshot, cold_snapshot)
     cold_scope = detached / scope_path.name
     shutil.copyfile(scope_path, cold_scope)
-    assert workflows.inspect_input(cold_snapshot)["digest"] == prepared["digest"]
-    view = mcp_view.ResourceView.load(cold_scope, scope["sha256"])
+    assert inspect_input(cold_snapshot)["digest"] == prepared["digest"]
+    view = ResourceView.load(cold_scope, scope["sha256"])
     assert view.list() == original.list() and view.read(**cross_block) == expected
     mismatched_scope = cold_scope.with_name("0" * 32 + ".scope.json")
     shutil.copyfile(cold_scope, mismatched_scope)
-    with pytest.raises(ValueError, match="original run"):
-        mcp_view.ResourceView.load(mismatched_scope, scope["sha256"])
+    with raises(ValueError, match="original run"):
+        ResourceView.load(mismatched_scope, scope["sha256"])
 
     changed = cold_snapshot / "assets" / document["files"][binary]["asset_path"]
     with changed.open("r+b") as stream:
@@ -293,16 +302,15 @@ def test_standalone_scope_uses_verified_original_snapshot(scoped, tmp_path, monk
         value = stream.read(1)[0]
         stream.seek(65_536)
         stream.write(bytes([value ^ 0xff]))
-    with pytest.raises(ValueError, match="block changed"):
+    with raises(ValueError, match="block changed"):
         view.read(**cross_block)
-    with pytest.raises(ValueError, match="scope identity"):
-        mcp_view.ResourceView.load(cold_scope, scope["sha256"])
-    assert mcp_view.ResourceView.load(Path(inline["path"]), inline["sha256"]).read(**cross_block) == expected
+    with raises(ValueError, match="scope identity"):
+        ResourceView.load(cold_scope, scope["sha256"])
+    assert open_scope(inline).read(**cross_block) == expected
 
 
-@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
-def test_modified_resource_links_and_special_files_are_rejected(scoped, tmp_path, kind):
-    _, prepared, _ = scoped
+@mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
+def test_modified_resource_links_and_special_files_are_rejected(prepared, tmp_path, kind):
     agent = next(item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
     ref = agent["ref"]
     file = Path(prepared["path"]) / "assets/agent-definitions/objects" / ref["digest"] / "instructions.md"
@@ -314,13 +322,17 @@ def test_modified_resource_links_and_special_files_are_rejected(scoped, tmp_path
         os.link(outside, file)
     else:
         os.mkfifo(file)
-    with pytest.raises((OSError, ValueError)):
-        mcp_scope.freeze(prepared, "b" * 32, tmp_path / "refused-scope.json")
+    reason = {
+        "symlink": "Task MCP trees cannot contain symlinks or reparse points",
+        "hardlink": "Task MCP resources must be ordinary files without hard links",
+        "fifo": "Task MCP bundles cannot contain special files",
+    }[kind]
+    with raises((OSError, ValueError), match=reason):
+        freeze_scope(prepared, "b" * 32, tmp_path / "refused-scope.json")
     assert not (tmp_path / "refused-scope.json").exists()
 
 
-def test_replaced_file_between_inventory_and_open_is_not_followed(scoped, tmp_path, monkeypatch):
-    _, prepared, _ = scoped
+def test_replaced_file_between_inventory_and_open_is_not_followed(prepared, tmp_path, monkeypatch):
     original = mcp_cleanup.fixed_scope_bytes
     called = False
     def replaced(root, name, expected):
@@ -334,55 +346,52 @@ def test_replaced_file_between_inventory_and_open_is_not_followed(scoped, tmp_pa
             target.symlink_to(outside)
         return original(root, name, expected)
     monkeypatch.setattr(mcp_cleanup, "fixed_scope_bytes", replaced)
-    with pytest.raises(OSError):
-        mcp_scope.freeze(prepared, "b" * 32, tmp_path / "refused-scope.json")
+    with raises(OSError, match="Too many levels of symbolic links"):
+        freeze_scope(prepared, "b" * 32, tmp_path / "refused-scope.json")
     assert called and not (tmp_path / "refused-scope.json").exists()
 
 
-def test_actual_official_sdk_stdio_roundtrip_and_missing_server(scoped, tmp_path):
-    _, _, scope = scoped
+def test_actual_official_sdk_stdio_roundtrip_and_missing_server(scope, tmp_path, source_task_mcp):
     audit = tmp_path / "preflight.jsonl"
-    result = asyncio.run(task_mcp.probe(task_mcp.launch(scope, audit), tmp_path / "probe.stderr"))
+    result = asyncio.run(task_mcp.probe(launch_server(scope, audit), tmp_path / "probe.stderr"))
     assert result["initialized"] and result["tools"] == ["list", "read"]
-    assert mcp_audit.verify_native(audit, scope["sha256"])["ready"]
-    events = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert verify_native(audit, scope["sha256"])["ready"]
+    events = [loads(line) for line in audit.read_text().splitlines()]
     start = next(event for event in events if event.get("event") == "started")
     assert not any("KEY" in key or "TOKEN" in key or key == "PYTHONPATH" for key in start["environment_keys"])
     assert any(event.get("event") == "closed" for event in events)
-    with pytest.raises(ValueError, match="preflight failed"):
+    with raises(ValueError, match="preflight failed"):
         asyncio.run(task_mcp.probe({"command": str(tmp_path / "missing"), "args": []}, tmp_path / "failed.stderr"))
 
 
-def test_probe_reports_nested_transport_error_and_failed_stage(scoped, tmp_path, monkeypatch):
+def test_probe_reports_nested_transport_error_and_failed_stage(scope, tmp_path, monkeypatch, source_task_mcp):
     from mcp import ClientSession
 
     async def broken_list(self):
         raise ExceptionGroup("transport", [ExceptionGroup("reader", [OSError("pipe closed")])])
 
     monkeypatch.setattr(ClientSession, "list_tools", broken_list)
-    _, _, scope = scoped
     stderr = tmp_path / "attempt.mcp-preflight.stderr"
-    with pytest.raises(ValueError) as error:
-        asyncio.run(task_mcp.probe(task_mcp.launch(scope, tmp_path / "preflight.jsonl"), stderr))
+    with raises(ValueError) as error:
+        asyncio.run(task_mcp.probe(launch_server(scope, tmp_path / "preflight.jsonl"), stderr))
     for detail in ("tools/list", "transport", "reader", "OSError", "pipe closed"):
         assert detail in str(error.value)
         assert detail in stderr.read_text()
 
 
-@pytest.mark.parametrize(("platform", "message"), [("win32", "Linux or WSL2"), ("linux", "Linux Landlock LSM")])
+@mark.parametrize(("platform", "message"), [("win32", "Linux or WSL2"), ("linux", "Linux Landlock LSM")])
 def test_antigravity_task_mcp_requires_linux_landlock(monkeypatch, platform, message):
     backend = AntigravityBackend({"tool": "antigravity-cli"})
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(False, None, platform, "", 0, "off"))
-    with pytest.raises(ValueError, match=message):
+    with raises(ValueError, match=message):
         backend.check_mode("task-mcp")
     policy = backend.composition_policy("task-mcp")["capabilities"]
     assert policy["backend_sandbox"]["status"] == policy["task_mcp"]["status"] == "unsupported"
 
 
-@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
-def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, monkeypatch):
-    _, prepared, _ = scoped
+@_landlock
+def test_antigravity_task_mcp_private_registration_and_hook(prepared, tmp_path, monkeypatch):
     host = tmp_path / "account"
     account = host / ".gemini/antigravity-cli"
     ambient = host / ".gemini/config"
@@ -398,31 +407,31 @@ def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, mo
     protocol.mkdir()
     audit = protocol / "native.jsonl"
     adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
-    scope = mcp_scope.freeze(
+    scope = freeze_scope(
         prepared, "a" * 32, tmp_path / "agy-scope.json", max_response_bytes=adapter.max_task_mcp_response_bytes(),
     )
-    server = task_mcp.launch(scope, audit)
+    server = launch_server(scope, audit)
     request = Invocation("reviewer", "Inspect.", cwd, protocol, 10, None, "task-mcp", server)
     try:
         argv, stdin = adapter.command(request)
-        notice = json.loads(stdin)["message"]["content"].split("\n\n", 1)[0]
+        notice = loads(stdin)["message"]["content"].split("\n\n", 1)[0]
         assert "mcp_ergora_task_list, mcp_ergora_task_read" in notice and "operator-evidence/0001" in notice
         assert argv[argv.index("--agent") + 1] == "ergora-task-mcp"
         assert "--disable-slash-commands" in argv and "--sandbox" not in argv
-        settings = json.loads(argv[argv.index("--settings") + 1])
+        settings = loads(argv[argv.index("--settings") + 1])
         assert settings["toolPermission"] == "request-review"
         assert settings["permissions"]["allow"] == ["mcp(ergora_task/list)", "mcp(ergora_task/read)"]
         assert set(settings["permissions"]["deny"]) == {
             "command(*)", "read_file(*)", "read_file(/)", "write_file(*)", "write_file(/)",
             "read_url(*)", "download_url(*)", "execute_url(*)", "unsandboxed(*)",
         }
-        policy = json.loads(Path(argv[argv.index("--policy-json") + 1]).read_bytes())
+        policy = _read_json(argv[argv.index('--policy-json') + 1])
         scratch = Path(policy["workspace"]).parent
         private = scratch / "home/.gemini"
         config = private / "config"
         registry = config / "mcp_config.json"
         assert stat.S_IMODE(registry.stat().st_mode) == 0o600 and not registry.is_symlink()
-        assert json.loads(registry.read_bytes()) == {"mcpServers": {"ergora_task": {
+        assert _read_json(registry) == {"mcpServers": {"ergora_task": {
             **server, "enabledTools": ["list", "read"], "tools": {"list": {"eager": True}, "read": {"eager": True}},
             "timeoutSeconds": 10,
         }}}
@@ -436,33 +445,33 @@ def test_antigravity_task_mcp_private_registration_and_hook(scoped, tmp_path, mo
             assert stat.S_IMODE(copy.stat().st_mode) == 0o400 and not copy.samefile(account / name)
         assert not any(Path(p).is_relative_to(host) for p in policy["readonly_paths"] + policy["writable_paths"])
         assert list(cwd.iterdir()) == []
-        hook, = json.loads((config / "hooks.json").read_bytes()).values()
+        hook, = _read_json(config / 'hooks.json').values()
         rule, = hook["PreToolUse"]
         assert rule["matcher"] == "*"
         command = shlex.split(rule["hooks"][0]["command"])
         allow = {"mcp_ergora_task_list", "mcp_ergora_task_read", "finish"}
         for name in (*allow, "manage_task", "list_resources", "read_resource", "run_command", "read_file",
                      "write_to_file", "mcp_other_read", "mcp_ergora_task_reader", None):
-            result = subprocess.run(command, input=json.dumps({"toolCall": {"name": name}}),
+            result = subprocess.run(command, input=dumps({"toolCall": {"name": name}}),
                                     text=True, capture_output=True, check=True)
-            assert json.loads(result.stdout)["decision"] == ("allow" if name in allow else "deny")
+            assert loads(result.stdout)["decision"] == ("allow" if name in allow else "deny")
     finally:
         adapter.cleanup_invocation(request)
     assert not scratch.exists()
     assert all(file.read_bytes() == b"ambient fixture\n" for file in ambient.iterdir())
     assert not (host / ".gemini/agents").exists()
     audit.write_text("existing receipt")
-    with pytest.raises(FileExistsError) as blocked:
+    with raises(FileExistsError) as blocked:
         adapter.command(request)
     assert blocked.value.filename == str(audit) and audit.read_text() == "existing receipt"
     (cwd / "workspace-file").touch()
-    with pytest.raises(ValueError, match="empty isolated working directory"):
+    with raises(ValueError, match="empty isolated working directory"):
         adapter.command(request)
 
 
-@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.usefixtures("landlocked_task_mcp")
+@_landlock
+@mark.parametrize("shared", [False, True])
+@mark.usefixtures("landlocked_task_mcp")
 def test_antigravity_task_mcp_leaf_reads_frozen_attachments_under_landlock(
         scoped, mounted_resources, tmp_path, monkeypatch, shared):
     state, prepared, _ = scoped
@@ -481,7 +490,7 @@ def test_antigravity_task_mcp_leaf_reads_frozen_attachments_under_landlock(
         source = owner / "inputs" / "leaf"
         workflows.prepare_input_from_manifest(manifest, prepared["request"]["instance"], b"Review.", source, 30000,
             inventory_root=owner, manifest_digest=chosen["digest"])
-        prepared = workflows.inspect_input(source, material=True)
+        prepared = inspect_input(source, material=True)
         decoy = manifest / "manifest.json"
     expected_tools = ["grep", "list", "outline", "query", "read"] if shared else ["list", "read"]
     fake = tmp_path / "agy"
@@ -557,28 +566,28 @@ emit("result", conversation_id="test", status="SUCCESS", num_turns=1, response=r
     )
     assert run["status"] == "succeeded", run.get("error")
     scope = run["task_mcp"]["scope"]
-    document = json.loads(Path(scope["path"]).read_bytes())
+    document = _read_json(scope['path'])
     assert all(("relative_path" if shared else "asset_path") in file for file in document["files"].values())
     receipt = run["task_mcp"]["native"]
     audit = Path(receipt["receipt"])
     assert run["task_mcp"]["preflight"]["initialized"]
-    assert receipt == mcp_audit.verify_native(audit, scope["sha256"]) and receipt["ready"]
-    coverage = mcp_audit.verify_reads(document, audit.read_bytes())["attachments"]
+    assert receipt == verify_native(audit, scope["sha256"]) and receipt["ready"]
+    coverage = verify_reads(document, audit.read_bytes())["attachments"]
     assert coverage and all(item["covered_bytes"] == item["size"] for item in coverage.values())
-    assert set(json.loads(Path(run["result"]).read_bytes())["artifacts"]["response"].split()) == {
+    assert set(_read_json(run['result'])["artifacts"]["response"].split()) == {
         document["files"][uri]["sha256"] for uri in coverage
     }
-    assert mcp_cleanup.verify_cleanup(audit.read_bytes(), scope["sha256"])["state"] == "closed"
+    assert verify_cleanup(audit.read_bytes(), scope["sha256"])["state"] == "closed"
     assert decoy.is_file() and list(host.iterdir()) == []
 
 
-@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux Landlock")
-@pytest.mark.parametrize("change", ["command", "scope-digest", "asset-link"])
+@_landlock
+@mark.parametrize("change", ["command", "scope-digest", "asset-link"])
 def test_antigravity_task_mcp_refuses_unbound_files_before_launch(snapshot_scope, tmp_path, monkeypatch, change):
     prepared, run_id, path, _ = snapshot_scope
     path.unlink()
     adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
-    digest = mcp_scope.freeze(
+    digest = freeze_scope(
         prepared, run_id, path, reference_input=True, max_response_bytes=adapter.max_task_mcp_response_bytes(),
     )["sha256"]
     cwd, protocol, account = (tmp_path / name for name in ("empty", "protocol", "account"))
@@ -586,57 +595,47 @@ def test_antigravity_task_mcp_refuses_unbound_files_before_launch(snapshot_scope
         directory.mkdir()
     monkeypatch.setenv("HOME", str(account))
     audit = protocol / "native.jsonl"
-    server = task_mcp.launch({"path": str(path), "sha256": digest}, audit)
+    server = launch_server({"path": str(path), "sha256": digest}, audit)
     if change == "command":
         server["command"] = "/bin/sh"
     elif change == "scope-digest":
         path.write_bytes(path.read_bytes() + b" ")
     else:
-        entry = next(iter(json.loads(path.read_bytes())["files"].values()))
+        entry = next(iter(_read_json(path)["files"].values()))
         asset = path.with_name(run_id + ".input") / "assets" / entry["asset_path"]
         target = asset.rename(tmp_path / "external-file")
         asset.symlink_to(target)
-    with pytest.raises(ValueError, match="Task MCP scope launcher|digest mismatch|symlink"):
+    with raises(ValueError, match="Task MCP scope launcher|digest mismatch|symlink"):
         adapter.command(Invocation("reviewer", "Inspect.", cwd, protocol, 10, None, "task-mcp", server))
     assert list(protocol.iterdir()) == [] and list(cwd.iterdir()) == []
 
 
-def test_attachment_delivery_requires_continuous_actual_read_ranges(scoped, tmp_path):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    _, _, scope = scoped
+def test_attachment_delivery_requires_continuous_actual_read_ranges(scope, tmp_path, source_task_mcp):
     audit = tmp_path / 'resource-ranges.jsonl'
-    document = json.loads(Path(scope['path']).read_bytes())
+    document = _read_json(scope['path'])
     attachments = [uri for uri in document['files'] if uri.endswith(('attachment.txt', 'leaf.bin'))]
 
     async def exercise(stderr):
-        async with (
-            stdio_client(StdioServerParameters(**task_mcp.launch(scope, audit)), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
+        async with stdio_session(launch_server(scope, audit), stderr) as session:
             for uri in attachments:
                 # Overlapping responses do not fill the missing byte at 3.
                 for offset, size in ((0, 3), (0, 3), (4, 65536)):
-                    response = await session.call_tool('read', {'path': uri, 'offset': offset, 'max_bytes': size})
+                    response = await session.raw_call('read', {'path': uri, 'offset': offset, 'max_bytes': size})
                     assert not response.is_error
-            with pytest.raises(ValueError, match='not completely read'):
-                mcp_audit.verify_reads(document, audit.read_bytes())
+            with raises(ValueError, match='not completely read'):
+                verify_reads(document, audit.read_bytes())
             for uri in attachments:
-                response = await session.call_tool('read', {'path': uri, 'offset': 3, 'max_bytes': 1})
+                response = await session.raw_call('read', {'path': uri, 'offset': 3, 'max_bytes': 1})
                 assert not response.is_error
-        return mcp_audit.verify_reads(document, audit.read_bytes())
+        return verify_reads(document, audit.read_bytes())
 
-    with (tmp_path / "resource-ranges.stderr").open("w", encoding="utf-8") as stderr:
-        coverage = asyncio.run(exercise(stderr))['attachments']
+    coverage = run_client(exercise, tmp_path / "resource-ranges.stderr")['attachments']
     assert coverage.keys() == set(attachments)
     assert all(item['size'] == item['covered_bytes'] for item in coverage.values())
 
 
-@pytest.mark.parametrize("entry", ("cli", "http"))
-@pytest.mark.parametrize("explicit", [False, True])
+@mark.parametrize("entry", ("cli", "http"))
+@mark.parametrize("explicit", [False, True])
 def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(scoped, monkeypatch, capsys, entry, explicit):
     state, prepared, _ = scoped
     async def preflight(*args):
@@ -647,8 +646,8 @@ def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(sc
     monkeypatch.setattr(agents, "invoke", model)
     if entry == "cli":
         mode = ["--mode", "task-mcp"] if explicit else []
-        assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"], *mode]) == 1
-        run = json.loads(capsys.readouterr().out)
+        assert _input_cli(state, prepared, "run-input", *mode) == 1
+        run = loads(capsys.readouterr().out)
     else:
         client_module = pytest.importorskip("fastapi.testclient")
         from ergora.interfaces.http.web import create_app
@@ -672,12 +671,12 @@ def test_task_mcp_reports_missing_dependency_or_platform_before_a_model_call(mon
         expected = "optional dependency"
     else:
         expected = "requires Linux"
-    with pytest.raises(ValueError, match=expected):
+    with raises(ValueError, match=expected):
         mcp_scope.check_available()
 
 
-@pytest.mark.parametrize("backend", ["codex", "claude-code"])
-@pytest.mark.parametrize("transport_failure", [True, False])
+@mark.parametrize("backend", ["codex", "claude-code"])
+@mark.parametrize("transport_failure", [True, False])
 def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resource_rejection_can_recover(
         scoped, monkeypatch, capsys, backend, transport_failure, source_task_mcp):
     from fixtures.full_stage_resources import read_all
@@ -692,10 +691,10 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
         running = run_inspection.runs(state, "demo")[0]
         audit = state.root / "runs" / (running["id"] + ".mcp-native.jsonl")
         with capsys.disabled():
-            asyncio.run(read_all(task_mcp.launch(running["task_mcp"]["scope"], audit)))
+            asyncio.run(read_all(launch_server(running["task_mcp"]["scope"], audit)))
         # Shapes captured from the actual CLIs: both final results are valid.
         if backend == "codex":
-            Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
+            Path(argv[argv.index("--output-last-message") + 1]).write_text(dumps(result), encoding="utf-8")
             events = [{"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "ergora_task",
                 "tool": "read", "status": "failed", "result": None if transport_failure else {
                     "content": [{"type": "text", "text": "Error executing tool read"}]},
@@ -711,20 +710,19 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
                          "io.modelcontextprotocol/serverInfo": {"name": "ergora-task", "version": "1"}}}},
                 {"type": "result", "is_error": False, "structured_output": result}]
         output.mkdir()
-        (output / "stdout.txt").write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        (output / "stdout.txt").write_text("".join(dumps(event) + "\n" for event in events), encoding="utf-8")
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(task_mcp, "probe", preflight)
     monkeypatch.setattr(processes, "run", native)
-    code = main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"],
-                 "--mode", "task-mcp", "--backend", backend])
-    run = json.loads(capsys.readouterr().out)
+    code = _input_cli(state, prepared, "run-input", "--mode", "task-mcp", "--backend", backend)
+    run = loads(capsys.readouterr().out)
     assert code == (1 if transport_failure else 0)
     assert run["status"] == ("failed" if transport_failure else "succeeded") and run["finished"]
     if transport_failure:
         assert "transport" in run["error"].lower() and not (Path(run["output"]) / "result.json").exists()
     else:
-        assert json.loads(Path(run["result"]).read_text()) == result
+        assert loads(Path(run["result"]).read_text()) == result
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
@@ -739,14 +737,13 @@ def test_broken_optional_sdk_import_is_a_finished_failure_before_model_call(scop
 
     monkeypatch.setattr(builtins, "__import__", imported)
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Broken SDK must not call the model"))
-    assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"],
-                 "--mode", "task-mcp"]) == 1
-    run = json.loads(capsys.readouterr().out)
+    assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp") == 1
+    run = loads(capsys.readouterr().out)
     assert run["status"] == "failed" and run["finished"] and "working mcp 2.3.0" in run["error"]
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
-@pytest.mark.parametrize("event", [
+@mark.parametrize("event", [
     {"type": "assistant", "message": {}},
     {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__ergora_task__read"}]}},
 ])
@@ -760,22 +757,20 @@ def test_malformed_native_stream_finishes_durably(scoped, monkeypatch, capsys, e
         output.mkdir()
         result = {"type": "result", "is_error": False, "structured_output": {
             "summary": "claim", "artifacts": {"response": "claim"}, "decision": "approve"}}
-        (output / "stdout.txt").write_text(json.dumps(event) + "\n" + json.dumps(result) + "\n", encoding="utf-8")
+        (output / "stdout.txt").write_text(dumps(event) + "\n" + dumps(result) + "\n", encoding="utf-8")
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
     monkeypatch.setattr(task_mcp, "probe", preflight)
     monkeypatch.setattr(processes, "run", native)
-    assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"],
-                 "--mode", "task-mcp", "--backend", "claude-code"]) == 1
-    run = json.loads(capsys.readouterr().out)
+    assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp", "--backend", "claude-code") == 1
+    run = loads(capsys.readouterr().out)
     assert run["status"] == "failed" and run["finished"] and "Invalid structured" in run["error"]
     assert not (Path(run["output"]) / "result.json").exists()
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
-@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
-def test_replaced_scope_links_and_fifo_fail_without_blocking(scoped, tmp_path, kind):
-    _, _, scope = scoped
+@mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
+def test_replaced_scope_links_and_fifo_fail_without_blocking(scope, tmp_path, kind, source_task_mcp):
     target = Path(scope["path"])
     original = tmp_path / "original-scope.json"
     target.rename(original)
@@ -804,15 +799,14 @@ def test_interrupt_during_preflight_is_a_durable_cancelled_run(scoped, monkeypat
 
     monkeypatch.setattr(task_mcp, "probe", interrupted)
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Interrupted preflight must not call the model"))
-    assert main(["--home", str(state.root), "workflow", "run-input", "demo", prepared["path"],
-                 "--mode", "task-mcp"]) == 1
-    run = json.loads(capsys.readouterr().out)
+    assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp") == 1
+    run = loads(capsys.readouterr().out)
     assert run["status"] == "cancelled" and run["finished"]
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
-@pytest.mark.parametrize("backend", ["codex", "claude-code"])
-@pytest.mark.parametrize("mode", ["text-only", "task-mcp"])
+@mark.parametrize("backend", ["codex", "claude-code"])
+@mark.parametrize("mode", ["text-only", "task-mcp"])
 def test_capability_check_has_complete_ceilings_and_resources_without_starting_a_run(scoped, monkeypatch, capsys, backend, mode):
     state, prepared, _ = scoped
     revision = state.project("demo")["revision"]
@@ -823,12 +817,16 @@ def test_capability_check_has_complete_ceilings_and_resources_without_starting_a
     monkeypatch.setattr(mcp_scope, "freeze", not_called)
     monkeypatch.setattr(task_mcp, "probe", not_called)
     monkeypatch.setattr(agents, "invoke", not_called)
-    assert main(["--home", str(state.root), "workflow", "check-input", "demo", prepared["path"],
-                 "--mode", mode, "--backend", backend, "--model", "selected-model", "--backend-reason", "Review diversity"]) == 0
-    admission = json.loads(capsys.readouterr().out)
+    assert _input_cli(state, prepared, "check-input", "--mode", mode, "--backend", backend, "--model", "selected-model", "--backend-reason", "Review diversity") == 0
+    admission = loads(capsys.readouterr().out)
     policy = admission["policy"]
-    assert admission["kind"] == "composition-admission" and admission["formal_execution_authorized"] is False
-    assert admission["binding"] == {"tool": backend, "model": "selected-model"} and admission["backend_reason"] == "Review diversity"
+    _assert_fields(
+        admission,
+        kind='composition-admission',
+        formal_execution_authorized=False,
+        binding={'tool': backend, 'model': 'selected-model'},
+        backend_reason='Review diversity',
+    )
     assert policy["requested_permissions"] == READ
     assert [item["path"] for item in policy["permission_ceilings"]] == ["supplied-grant", "root", "root/inner", "root/inner/review"]
     assert all(item["permissions"] == READ for item in policy["permission_ceilings"])
@@ -847,10 +845,9 @@ def test_capability_check_has_complete_ceilings_and_resources_without_starting_a
     assert state.project("demo")["revision"] == revision
 
 
-def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verify_reads(scoped, tmp_path):
-    _, _, scope = scoped
-    scope_doc = json.loads(Path(scope["path"]).read_text(encoding="utf-8"))
-    view = mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"])
+def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verify_reads(scope, tmp_path):
+    scope_doc = loads(Path(scope["path"]).read_text(encoding="utf-8"))
+    view = open_scope(scope)
     listed = view.list()["files"]
     assert listed
     inlined = {item["uri"] for item in listed if item["inlined_in_prompt"] is True}
@@ -860,8 +857,8 @@ def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verif
 
     def _audit_for(document: dict, uris: set[str]) -> bytes:
         lines = [
-            json.dumps({
-                "scope_sha256": hashlib.sha256(json.dumps(document, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+            dumps({
+                "scope_sha256": _sha256(dumps(document, sort_keys=True, ensure_ascii=False).encode()),
                 "method": "tools/call",
                 "success": True,
                 "tool": "read",
@@ -878,7 +875,7 @@ def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verif
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     # Reading only inlined_in_prompt=False URIs satisfies verify_reads() 1:1 without rereading inlined prompt text.
-    verified = mcp_audit.verify_reads(scope_doc, _audit_for(scope_doc, attachments))
+    verified = verify_reads(scope_doc, _audit_for(scope_doc, attachments))
     assert set(verified["attachments"]) == attachments
     assert {
         "definitions/workflow/outer/1.0.0/skills/outer-skill/attachment.txt",
@@ -888,28 +885,17 @@ def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verif
 
     # Nested references/SKILL.md inside a Skill directory is NOT inlined in prompt.txt (unlike top-level SKILL.md).
     nested_scope = deepcopy(scope_doc)
-    nested_uri = "definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/references/SKILL.md"
-    nested_bytes = b"# Nested reference named SKILL.md\n"
-    nested_scope["files"][nested_uri] = {
-        "size": len(nested_bytes),
-        "sha256": hashlib.sha256(nested_bytes).hexdigest(),
-        "content_base64": base64.b64encode(nested_bytes).decode("ascii"),
-        "sources": deepcopy(
-            nested_scope["files"][
-                "definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/references/leaf.bin"
-            ]["sources"]
-        ),
-    }
-    nested_raw = json.dumps(nested_scope, sort_keys=True).encode("utf-8")
+    nested_uri = add_skill_attachment(nested_scope, "SKILL.md", b"# Nested reference named SKILL.md\n")
+    nested_raw = dumps(nested_scope, sort_keys=True).encode("utf-8")
     nested_path = tmp_path / "nested-skill-scope.json"
     nested_path.write_bytes(nested_raw)
-    nested_view = mcp_view.ResourceView.load(nested_path, hashlib.sha256(nested_raw).hexdigest())
+    nested_view = ResourceView.load(nested_path, _sha256(nested_raw))
     nested_by_uri = {item["uri"]: item["inlined_in_prompt"] for item in nested_view.list()["files"]}
     assert nested_by_uri["definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/SKILL.md"] is True
     assert nested_by_uri[nested_uri] is False
-    with pytest.raises(ValueError, match="references/SKILL.md"):
-        mcp_audit.verify_reads(nested_scope, _audit_for(nested_scope, attachments))
-    nested_verified = mcp_audit.verify_reads(nested_scope, _audit_for(nested_scope, attachments | {nested_uri}))
+    with raises(ValueError, match="references/SKILL.md"):
+        verify_reads(nested_scope, _audit_for(nested_scope, attachments))
+    nested_verified = verify_reads(nested_scope, _audit_for(nested_scope, attachments | {nested_uri}))
     assert set(nested_verified["attachments"]) == attachments | {nested_uri}
 
     # MCP server tool metadata also surfaces inlined_in_prompt guidance to models.
@@ -942,15 +928,13 @@ def test_check_input_cli_and_http_distinguish_omitted_vs_explicit_codex_config(s
     )
     monkeypatch.setenv("EXPLICIT_GW_KEY", "secret-val-do-not-print")
 
-    assert main(["--home", str(state.root), "workflow", "check-input", "demo", prepared["path"],
-                 "--mode", "text-only", "--backend", "codex"]) == 0
+    assert _input_cli(state, prepared, "check-input", "--mode", "text-only", "--backend", "codex") == 0
     without_cfg_raw = capsys.readouterr().out
-    without_cfg = json.loads(without_cfg_raw)
+    without_cfg = loads(without_cfg_raw)
 
-    assert main(["--home", str(state.root), "workflow", "check-input", "demo", prepared["path"],
-                 "--mode", "text-only", "--backend", "codex", "--codex-config", str(explicit)]) == 0
+    assert _input_cli(state, prepared, "check-input", "--mode", "text-only", "--backend", "codex", "--codex-config", str(explicit)) == 0
     with_cfg_raw = capsys.readouterr().out
-    with_cfg = json.loads(with_cfg_raw)
+    with_cfg = loads(with_cfg_raw)
 
     assert without_cfg_raw != with_cfg_raw
     assert without_cfg["inference_routing"]["source"] == "default-ignore-user-config"
@@ -995,131 +979,59 @@ def test_check_input_cli_and_http_distinguish_omitted_vs_explicit_codex_config(s
     assert state.project("demo")["revision"] == revision
 
 
-def _synthetic_read_scope() -> tuple[dict, str, str, int]:
-    uri = "definitions/agent/demo/1.0.0/skills/demo-skill/references/note.txt"
-    payload = b"Attachment payload.\n"
-    digest = hashlib.sha256(payload).hexdigest()
-    scope = {
-        "files": {
-            uri: {
-                "sha256": digest,
-                "size": len(payload),
-                "sources": [{"uri": "definitions/agent/demo/1.0.0/skills/demo-skill"}],
-            },
-        },
-    }
-    return scope, uri, digest, len(payload)
-
-
-def _valid_native_events(scope_sha: str, *, note: str = "ok") -> list[dict]:
-    return [
-        {"scope_sha256": scope_sha, "method": "initialize", "success": True, "note": note},
-        {
-            "scope_sha256": scope_sha,
-            "method": "tools/list",
-            "success": True,
-            "tools": ["list", "read"],
-            "protocol_version": "2025-03-26",
-            "note": note,
-        },
-    ]
-
-
-def _valid_cleanup_events(scope_sha: str, *, note: str = "ok") -> list[dict]:
-    identity = {
-        "pid": 999_999_999,
-        "start_ticks": "0",
-        "boot_id": "00000000-0000-0000-0000-000000000000",
-    }
-    return [
-        {
-            "event": "started",
-            "scope_sha256": scope_sha,
-            "pid": identity["pid"],
-            "identity": identity,
-            "note": note,
-        },
-        {"event": "closed", "scope_sha256": scope_sha, "pid": identity["pid"], "note": note},
-    ]
-
-
-def _valid_read_events(uri: str, digest: str, size: int, *, note: str = "ok") -> list[dict]:
-    return [
-        {
-            "method": "tools/call",
-            "success": True,
-            "tool": "read",
-            "note": note,
-            "read": {"uri": uri, "sha256": digest, "size": size, "offset": 0, "bytes": size},
-        },
-    ]
-
-
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@mark.parametrize("newline", ["\n", "\r\n"])
 def test_mcp_audit_verifiers_accept_unescaped_unicode_separators_in_strings(tmp_path: Path, newline: str):
     scope_sha = "a" * 64
     unicode_note = "line\u2028paragraph\u2029nel\u0085escaped\x0b\x0cend"
 
-    native_raw = (
-        newline.join(json.dumps(event, ensure_ascii=False) for event in _valid_native_events(scope_sha, note=unicode_note))
-        + newline
-    ).encode("utf-8")
+    native_raw = json_lines(valid_native_events(scope_sha, note=unicode_note), separator=newline, end=newline, ensure_ascii=False)
     assert b"\xe2\x80\xa8" in native_raw and b"\xe2\x80\xa9" in native_raw and b"\xc2\x85" in native_raw
     audit_path = tmp_path / "native-unicode.jsonl"
     audit_path.write_bytes(native_raw)
-    native = mcp_audit.verify_native(audit_path, scope_sha)
-    assert native["ready"] is True
-    assert native["handshake_observed"] is True
-    assert native["protocol_version"] == "2025-03-26"
-    assert native["tools"] == ["list", "read"]
-    assert native["receipt"] == str(audit_path)
-    assert native["receipt_sha256"] == hashlib.sha256(native_raw).hexdigest()
+    native = verify_native(audit_path, scope_sha)
+    _assert_fields(
+        native,
+        ready=True,
+        handshake_observed=True,
+        protocol_version='2025-03-26',
+        tools=['list', 'read'],
+        receipt=str(audit_path),
+        receipt_sha256=_sha256(native_raw),
+    )
 
-    cleanup_raw = (
-        newline.join(json.dumps(event, ensure_ascii=False) for event in _valid_cleanup_events(scope_sha, note=unicode_note))
-        + newline
-    ).encode("utf-8")
-    cleanup = mcp_cleanup.verify_cleanup(cleanup_raw, scope_sha)
-    assert cleanup["state"] == "closed"
-    assert cleanup["audit_sha256"] == hashlib.sha256(cleanup_raw).hexdigest()
+    cleanup_raw = json_lines(valid_cleanup_events(scope_sha, note=unicode_note), separator=newline, end=newline, ensure_ascii=False)
+    cleanup = verify_cleanup(cleanup_raw, scope_sha)
+    _assert_fields(cleanup, state='closed', audit_sha256=_sha256(cleanup_raw))
 
-    scope_doc, uri, digest, size = _synthetic_read_scope()
-    reads_raw = (
-        newline.join(
-            json.dumps(event, ensure_ascii=False) for event in _valid_read_events(uri, digest, size, note=unicode_note)
-        )
-        + newline
-    ).encode("utf-8")
-    reads = mcp_audit.verify_reads(scope_doc, reads_raw)
+    scope_doc, uri, digest, size = synthetic_read_scope()
+    reads_raw = json_lines(valid_read_events(uri, digest, size, note=unicode_note), separator=newline, end=newline, ensure_ascii=False)
+    reads = verify_reads(scope_doc, reads_raw)
     assert reads["attachments"][uri] == {"sha256": digest, "size": size, "covered_bytes": size}
 
 
-@pytest.mark.parametrize("separator", ["\r", "\x0b", "\x0c", "\u0085", "\u2028", "\u2029"])
+@mark.parametrize("separator", ["\r", "\x0b", "\x0c", "\u0085", "\u2028", "\u2029"])
 def test_mcp_audit_verifiers_reject_non_lf_record_separators(tmp_path: Path, separator: str):
     scope_sha = "b" * 64
-    scope_doc, uri, digest, size = _synthetic_read_scope()
+    scope_doc, uri, digest, size = synthetic_read_scope()
 
-    native_raw = (
-        separator.join(json.dumps(event, ensure_ascii=False) for event in _valid_native_events(scope_sha)) + "\n"
-    ).encode("utf-8")
+    reason = "invalid non-LF record separator" if separator == "\r" else "Extra data: line 1"
+    native_raw = json_lines(valid_native_events(scope_sha), separator=separator, ensure_ascii=False)
     audit_path = tmp_path / "bad-sep-native.jsonl"
     audit_path.write_bytes(native_raw)
-    with pytest.raises(ValueError):
-        mcp_audit.verify_native(audit_path, scope_sha)
+    with raises(ValueError, match=reason):
+        verify_native(audit_path, scope_sha)
 
-    cleanup_raw = (
-        separator.join(json.dumps(event, ensure_ascii=False) for event in _valid_cleanup_events(scope_sha)) + "\n"
-    ).encode("utf-8")
-    with pytest.raises(ValueError):
-        mcp_cleanup.verify_cleanup(cleanup_raw, scope_sha)
+    cleanup_raw = json_lines(valid_cleanup_events(scope_sha), separator=separator, ensure_ascii=False)
+    with raises(ValueError, match=reason):
+        verify_cleanup(cleanup_raw, scope_sha)
 
     read_pair = [
         {"method": "initialize", "success": True},
-        *_valid_read_events(uri, digest, size),
+        *valid_read_events(uri, digest, size),
     ]
-    reads_raw = (separator.join(json.dumps(event, ensure_ascii=False) for event in read_pair) + "\n").encode("utf-8")
-    with pytest.raises(ValueError):
-        mcp_audit.verify_reads(scope_doc, reads_raw)
+    reads_raw = json_lines(read_pair, separator=separator, ensure_ascii=False)
+    with raises(ValueError, match=reason):
+        verify_reads(scope_doc, reads_raw)
 
 
 def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
@@ -1128,9 +1040,7 @@ def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
     import ergora.storage.assets as storage_assets
 
     scope_sha = "c" * 64
-    original_raw = (
-        "\n".join(json.dumps(event) for event in _valid_native_events(scope_sha)) + "\n"
-    ).encode("utf-8")
+    original_raw = json_lines(valid_native_events(scope_sha))
     audit_path = tmp_path / "native.jsonl"
     audit_path.write_bytes(original_raw)
 
@@ -1149,34 +1059,34 @@ def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
     monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("verify_native must not call Path.read_bytes"))
     monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: pytest.fail("verify_native must not call Path.read_text"))
 
-    receipt = mcp_audit.verify_native(audit_path, scope_sha)
+    receipt = verify_native(audit_path, scope_sha)
     assert read_calls == 1
-    assert receipt["receipt_sha256"] == hashlib.sha256(original_raw).hexdigest()
-    assert receipt["receipt_sha256"] != hashlib.sha256(b'{"tampered": true}\n').hexdigest()
+    assert receipt["receipt_sha256"] == _sha256(original_raw)
+    assert receipt["receipt_sha256"] != _sha256(b'{"tampered": true}\n')
 
     monkeypatch.undo()
 
     # Missing file preserves the expected missing-receipt error.
-    with pytest.raises(ValueError, match="receipt is missing"):
-        mcp_audit.verify_native(tmp_path / "missing.jsonl", scope_sha)
+    with raises(ValueError, match="receipt is missing"):
+        verify_native(tmp_path / "missing.jsonl", scope_sha)
 
     # Directory is rejected with ValueError.
     directory = tmp_path / "audit-dir"
     directory.mkdir()
-    with pytest.raises(ValueError):
-        mcp_audit.verify_native(directory, scope_sha)
+    with raises(ValueError, match="Expected a regular file: audit-dir"):
+        verify_native(directory, scope_sha)
 
     # Oversized (> 1_000_000 bytes) audit is rejected across verify_native, verify_cleanup, and verify_reads.
     oversized_bytes = b'{"scope_sha256":"' + scope_sha.encode("ascii") + b'","pad":"' + (b"x" * 1_000_001) + b'"}\n'
     oversized_path = tmp_path / "oversized.jsonl"
     oversized_path.write_bytes(oversized_bytes)
-    with pytest.raises(ValueError):
-        mcp_audit.verify_native(oversized_path, scope_sha)
-    with pytest.raises(ValueError):
-        mcp_cleanup.verify_cleanup(oversized_bytes, scope_sha)
-    scope_doc, _, _, _ = _synthetic_read_scope()
-    with pytest.raises(ValueError):
-        mcp_audit.verify_reads(scope_doc, oversized_bytes)
+    with raises(ValueError, match="File exceeds 1000000 byte limit"):
+        verify_native(oversized_path, scope_sha)
+    with raises(ValueError, match="Task MCP lifecycle exceeds 1000000 byte limit"):
+        verify_cleanup(oversized_bytes, scope_sha)
+    scope_doc, _, _, _ = synthetic_read_scope()
+    with raises(ValueError, match="Native resource read audit exceeds 1000000 byte limit"):
+        verify_reads(scope_doc, oversized_bytes)
 
     if os.name == "posix":
         # Symlink to valid audit file is refused without following.
@@ -1184,20 +1094,20 @@ def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
         real_target.write_bytes(original_raw)
         link_path = tmp_path / "symlink-audit.jsonl"
         link_path.symlink_to(real_target)
-        with pytest.raises(ValueError):
-            mcp_audit.verify_native(link_path, scope_sha)
+        with raises(ValueError, match="Refusing symlink path: symlink-audit"):
+            verify_native(link_path, scope_sha)
 
         # Dangling symlink is refused without following.
         dangling = tmp_path / "dangling-audit.jsonl"
         dangling.symlink_to(tmp_path / "nonexistent-target.jsonl")
-        with pytest.raises(ValueError):
-            mcp_audit.verify_native(dangling, scope_sha)
+        with raises(ValueError, match="Refusing symlink path: dangling-audit"):
+            verify_native(dangling, scope_sha)
 
         # FIFO is refused immediately without blocking.
         fifo_path = tmp_path / "fifo-audit.jsonl"
         os.mkfifo(fifo_path)
-        with pytest.raises(ValueError):
-            mcp_audit.verify_native(fifo_path, scope_sha)
+        with raises(ValueError, match="Expected a regular file: fifo-audit"):
+            verify_native(fifo_path, scope_sha)
 
         # Unix domain socket (ENXIO on Linux open) translates to ValueError, matching pre-patch is_file().
         import tempfile
@@ -1207,8 +1117,8 @@ def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 sock.bind(str(sock_path))
-                with pytest.raises(ValueError, match="receipt is missing or oversized"):
-                    mcp_audit.verify_native(sock_path, scope_sha)
+                with raises(ValueError, match="receipt is missing or oversized"):
+                    verify_native(sock_path, scope_sha)
             finally:
                 sock.close()
 
@@ -1219,11 +1129,11 @@ def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
         raise PermissionError(errno.EACCES, "Permission denied", str(path))
 
     monkeypatch.setattr(storage_assets, "read_regular_bytes", deny_read)
-    with pytest.raises(PermissionError):
-        mcp_audit.verify_native(audit_path, scope_sha)
+    with raises(PermissionError):
+        verify_native(audit_path, scope_sha)
 
 
-@pytest.mark.parametrize(
+@mark.parametrize(
     "case,inject",
     [
         ("duplicate-key", lambda base: base[:-1] + ',"extra":1,"extra":2}\n'),
@@ -1238,27 +1148,33 @@ def test_mcp_audit_verifiers_reject_strict_json_violations_on_otherwise_valid_au
     tmp_path: Path, case: str, inject,
 ):
     scope_sha = "d" * 64
-    scope_doc, uri, digest, size = _synthetic_read_scope()
+    scope_doc, uri, digest, size = synthetic_read_scope()
 
-    native_lines = [json.dumps(event) for event in _valid_native_events(scope_sha)]
+    native_lines = [dumps(event) for event in valid_native_events(scope_sha)]
     bad_native_bytes = (native_lines[0] + "\n" + inject(native_lines[1])).encode("utf-8")
     audit_path = tmp_path / f"strict-native-{case}.jsonl"
     audit_path.write_bytes(bad_native_bytes)
-    with pytest.raises(ValueError):
-        mcp_audit.verify_native(audit_path, scope_sha)
+    reason = {
+        "duplicate-key": "Duplicate JSON key",
+        "nan": "Non-finite JSON number",
+        "infinity": "Non-finite JSON number",
+        "neg-infinity": "Non-finite JSON number",
+    }.get(case, "exceeds 64 levels / 100000 values")
+    with raises(ValueError, match=reason):
+        verify_native(audit_path, scope_sha)
 
-    cleanup_lines = [json.dumps(event) for event in _valid_cleanup_events(scope_sha)]
+    cleanup_lines = [dumps(event) for event in valid_cleanup_events(scope_sha)]
     bad_cleanup_bytes = (cleanup_lines[0] + "\n" + inject(cleanup_lines[1])).encode("utf-8")
-    with pytest.raises(ValueError):
-        mcp_cleanup.verify_cleanup(bad_cleanup_bytes, scope_sha)
+    with raises(ValueError, match=reason):
+        verify_cleanup(bad_cleanup_bytes, scope_sha)
 
-    read_line = json.dumps(_valid_read_events(uri, digest, size)[0])
+    read_line = dumps(valid_read_events(uri, digest, size)[0])
     bad_read_bytes = inject(read_line).encode("utf-8")
-    with pytest.raises(ValueError):
-        mcp_audit.verify_reads(scope_doc, bad_read_bytes)
+    with raises(ValueError, match=reason):
+        verify_reads(scope_doc, bad_read_bytes)
 
 
-@pytest.mark.parametrize(
+@mark.parametrize(
     "case,mutate,expected_match",
     [
         ("blank-line", lambda raw: raw + b"\n", None),
@@ -1278,34 +1194,32 @@ def test_mcp_audit_verifiers_fail_closed_on_malformed_records(
     tmp_path: Path, case: str, mutate, expected_match: str | None,
 ):
     scope_sha = "d" * 64
-    scope_doc, uri, digest, size = _synthetic_read_scope()
+    scope_doc, uri, digest, size = synthetic_read_scope()
 
-    valid_native = ("\n".join(json.dumps(event) for event in _valid_native_events(scope_sha)) + "\n").encode("utf-8")
-    valid_cleanup = ("\n".join(json.dumps(event) for event in _valid_cleanup_events(scope_sha)) + "\n").encode("utf-8")
-    valid_reads = ("\n".join(json.dumps(event) for event in _valid_read_events(uri, digest, size)) + "\n").encode(
-        "utf-8",
-    )
+    valid_native = json_lines(valid_native_events(scope_sha))
+    valid_cleanup = json_lines(valid_cleanup_events(scope_sha))
+    valid_reads = json_lines(valid_read_events(uri, digest, size))
 
     baseline_path = tmp_path / f"valid-{case}.jsonl"
     baseline_path.write_bytes(valid_native)
-    assert mcp_audit.verify_native(baseline_path, scope_sha)["ready"] is True
-    assert mcp_cleanup.verify_cleanup(valid_cleanup, scope_sha)["state"] == "closed"
-    assert uri in mcp_audit.verify_reads(scope_doc, valid_reads)["attachments"]
+    assert verify_native(baseline_path, scope_sha)["ready"] is True
+    assert verify_cleanup(valid_cleanup, scope_sha)["state"] == "closed"
+    assert uri in verify_reads(scope_doc, valid_reads)["attachments"]
 
     audit_path = tmp_path / f"bad-{case}.jsonl"
     audit_path.write_bytes(mutate(valid_native))
-    with pytest.raises(ValueError, match=expected_match):
-        mcp_audit.verify_native(audit_path, scope_sha)
-    with pytest.raises(ValueError, match=expected_match):
-        mcp_cleanup.verify_cleanup(mutate(valid_cleanup), scope_sha)
-    with pytest.raises(ValueError, match=expected_match):
-        mcp_audit.verify_reads(scope_doc, mutate(valid_reads))
+    with raises(ValueError, match=expected_match):
+        verify_native(audit_path, scope_sha)
+    with raises(ValueError, match=expected_match):
+        verify_cleanup(mutate(valid_cleanup), scope_sha)
+    with raises(ValueError, match=expected_match):
+        verify_reads(scope_doc, mutate(valid_reads))
 
 
 def test_mcp_audit_verifiers_reject_malformed_field_types(tmp_path: Path):
     scope_sha = "e" * 64
     one_byte_uri = "definitions/agent/demo/1.0.0/skills/demo-skill/references/one.txt"
-    one_byte_digest = hashlib.sha256(b"x").hexdigest()
+    one_byte_digest = _sha256(b'x')
     scope_doc = {
         "files": {
             one_byte_uri: {
@@ -1319,48 +1233,39 @@ def test_mcp_audit_verifiers_reject_malformed_field_types(tmp_path: Path):
     # String "false" must not be treated as truthy success in verify_native.
     bad_native = tmp_path / "truthy-str.jsonl"
     bad_native.write_text(
-        json.dumps({"scope_sha256": scope_sha, "method": "tools/list", "success": "false", "tools": ["list", "read"]})
+        dumps({"scope_sha256": scope_sha, "method": "tools/list", "success": "false", "tools": ["list", "read"]})
         + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="tools/list did not succeed"):
-        mcp_audit.verify_native(bad_native, scope_sha)
+    with raises(ValueError, match="tools/list did not succeed"):
+        verify_native(bad_native, scope_sha)
 
     # Missing pid / non-dict identity must fail closed with ValueError (never KeyError/TypeError).
-    for bad_cleanup in (
-        [{"event": "started", "scope_sha256": scope_sha}, {"event": "closed", "scope_sha256": scope_sha}],
-        [
-            {"event": "started", "scope_sha256": scope_sha, "pid": True, "identity": {"pid": True}},
-            {"event": "closed", "scope_sha256": scope_sha, "pid": True},
-        ],
-        [
-            {"event": "started", "scope_sha256": scope_sha, "pid": 42, "identity": "not-a-dict"},
-            {"event": "closed", "scope_sha256": scope_sha, "pid": 42},
-        ],
+    missing_lifecycle = "Original task MCP server has no complete closed lifecycle"
+    for fields, reason in (
+        ({}, missing_lifecycle),
+        ({"pid": True, "identity": {"pid": True}}, missing_lifecycle),
+        ({"pid": 42, "identity": "not-a-dict"}, "lifecycle differs from its original process"),
     ):
-        raw = ("\n".join(json.dumps(event) for event in bad_cleanup) + "\n").encode("utf-8")
-        with pytest.raises(ValueError):
-            mcp_cleanup.verify_cleanup(raw, scope_sha)
+        closed = {"pid": fields["pid"]} if fields else {}
+        raw = json_lines([
+            {"event": "started", "scope_sha256": scope_sha, **fields},
+            {"event": "closed", "scope_sha256": scope_sha, **closed},
+        ])
+        with raises(ValueError, match=reason):
+            verify_cleanup(raw, scope_sha)
 
-    # Non-dict read payload, bool size (True == 1), or truthy string success must fail closed with ValueError.
-    for bad_read in (
-        {"method": "tools/call", "success": True, "tool": "read", "read": "not-a-dict"},
-        {
-            "method": "tools/call",
-            "success": True,
-            "tool": "read",
-            "read": {"uri": one_byte_uri, "sha256": one_byte_digest, "size": True, "offset": 0, "bytes": 1},
-        },
-        {
-            "method": "tools/call",
-            "success": "false",
-            "tool": "read",
-            "read": {"uri": one_byte_uri, "sha256": one_byte_digest, "size": 1, "offset": 0, "bytes": 1},
-        },
+    # JSON booleans and integers compare equal in Python but are not interchangeable on the wire.
+    read = {"uri": one_byte_uri, "sha256": one_byte_digest, "size": 1, "offset": 0, "bytes": 1}
+    mismatch = "Native resource read differs from its fixed scope"
+    for payload, success, reason in (
+        ("not-a-dict", True, mismatch),
+        ({**read, "size": True}, True, mismatch),
+        (read, "false", "Required scoped resource was not completely read"),
     ):
-        raw = (json.dumps(bad_read) + "\n").encode("utf-8")
-        with pytest.raises(ValueError):
-            mcp_audit.verify_reads(scope_doc, raw)
+        raw = json_lines([{"method": "tools/call", "success": success, "tool": "read", "read": payload}])
+        with raises(ValueError, match=reason):
+            verify_reads(scope_doc, raw)
 
 
 def test_verify_cleanup_rejects_forged_pid_and_identity_before_liveness_check(monkeypatch: pytest.MonkeyPatch):
@@ -1378,12 +1283,12 @@ def test_verify_cleanup_rejects_forged_pid_and_identity_before_liveness_check(mo
             {"event": "started", "scope_sha256": scope_sha, "pid": started_pid, "identity": identity},
             {"event": "closed", "scope_sha256": scope_sha, "pid": closed_pid},
         ]
-        return ("\n".join(json.dumps(event) for event in events) + "\n").encode("utf-8")
+        return json_lines(events)
 
     # Baseline on Linux proves the unmutated live identity really triggers the live-process refusal.
     if sys.platform == "linux":
-        with pytest.raises(ValueError, match="still alive"):
-            mcp_cleanup.verify_cleanup(_encode(live_pid, live_identity, live_pid), scope_sha)
+        with raises(ValueError, match="still alive"):
+            verify_cleanup(_encode(live_pid, live_identity, live_pid), scope_sha)
 
     forged_cases = [
         # Float pid variants on a live process must not bypass liveness check via int/float equality.
@@ -1420,31 +1325,20 @@ def test_verify_cleanup_rejects_forged_pid_and_identity_before_liveness_check(mo
         lambda pid: pytest.fail(f"verify_cleanup must reject forged pid/identity before probing /proc for {pid!r}"),
     )
     for case, started_pid, identity, closed_pid in forged_cases:
-        with pytest.raises(ValueError) as exc_info:
-            mcp_cleanup.verify_cleanup(_encode(started_pid, identity, closed_pid), scope_sha)
+        with raises(ValueError) as exc_info:
+            verify_cleanup(_encode(started_pid, identity, closed_pid), scope_sha)
         assert "still alive" not in str(exc_info.value), f"{case} unexpectedly reached liveness check"
 
 
-@pytest.fixture
-def snapshot_scope(scoped, tmp_path: Path):
-    _, prepared, _ = scoped
-    run_id = "a" * 32
-    runs = tmp_path / "sym_case" / "runs"
-    runs.mkdir(parents=True)
-    snapshot = runs / f"{run_id}.input"
-    shutil.copytree(prepared["path"], snapshot)
-    prepared = {**prepared, "path": str(snapshot)}
-    path = runs / f"{run_id}.scope.json"
-    scope = mcp_scope.freeze(prepared, run_id, path, reference_input=True)
-    return prepared, run_id, path, scope["sha256"]
+snapshot_scope = pytest.fixture(make_snapshot_scope)
 
 
-@pytest.mark.parametrize("operation", ["load", "read", "freeze"])
+@mark.parametrize("operation", ["load", "read", "freeze"])
 def test_snapshot_rejects_symlink_above_runs(scoped, snapshot_scope, operation: str):
     import errno
 
     prepared, run_id, path, digest = snapshot_scope
-    view = mcp_view.ResourceView.load(path, digest)
+    view = ResourceView.load(path, digest)
     if operation == "load":
         # An inline scope has no asset reads that could mask an unsafe scope-file open.
         _, _, inline = scoped
@@ -1457,43 +1351,43 @@ def test_snapshot_rejects_symlink_above_runs(scoped, snapshot_scope, operation: 
     original = case.with_name("original_case")
     case.rename(original)
     case.symlink_to(original, target_is_directory=True)
-    with pytest.raises(OSError) as exc_info:
+    with raises(OSError) as exc_info:
         if operation == "load":
-            mcp_view.ResourceView.load(path, digest)
+            ResourceView.load(path, digest)
         elif operation == "read":
             view.read(next(iter(view.contents)))
         else:
-            mcp_scope.freeze(prepared, run_id, path, reference_input=True)
+            freeze_scope(prepared, run_id, path, reference_input=True)
     assert exc_info.value.errno in {errno.ELOOP, errno.ENOTDIR}
 
 
 def test_snapshot_accepts_traverse_only_ancestor_above_runs(snapshot_scope):
     prepared, run_id, path, digest = snapshot_scope
-    original = mcp_view.ResourceView.load(path, digest)
+    original = ResourceView.load(path, digest)
     uri = next(name for name in original.contents if name.endswith("/leaf.bin"))
     expected = original.read(uri)
     ancestor = path.parent.parent
     ancestor.chmod(0o111)
     try:
-        view = mcp_view.ResourceView.load(path, digest)
+        view = ResourceView.load(path, digest)
         assert view.read(uri) == expected
         path.unlink()
-        frozen = mcp_scope.freeze(prepared, run_id, path, reference_input=True)
+        frozen = freeze_scope(prepared, run_id, path, reference_input=True)
         assert frozen["sha256"] == digest
     finally:
         ancestor.chmod(0o700)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux snapshot reads")
+@mark.skipif(sys.platform != "linux", reason="Requires Linux snapshot reads")
 def test_snapshot_rejects_non_directory_ancestor(tmp_path: Path):
     ancestor = tmp_path / "not-a-directory"
     ancestor.touch()
-    with pytest.raises(NotADirectoryError) as exc_info:
-        mcp_view.ResourceView.load(ancestor / "runs" / "scope.json", "0" * 64)
+    with raises(NotADirectoryError) as exc_info:
+        ResourceView.load(ancestor / "runs" / "scope.json", "0" * 64)
     assert exc_info.value.filename == ancestor.name
 
 
-@pytest.mark.parametrize("reference_input", [False, True])
+@mark.parametrize("reference_input", [False, True])
 def test_freeze_rejects_symlinked_assets(snapshot_scope, reference_input: bool):
     prepared, run_id, path, _ = snapshot_scope
     path.unlink()
@@ -1503,52 +1397,52 @@ def test_freeze_rejects_symlinked_assets(snapshot_scope, reference_input: bool):
     if reference_input:
         leaf = {"path": prepared["request"]["instance"], "resources": []}
         prepared = {**prepared, "composition": {"instances": [leaf]}}
-        with pytest.raises(NotADirectoryError) as exc_info:
-            mcp_scope.freeze(prepared, run_id, path, reference_input=True)
+        with raises(NotADirectoryError) as exc_info:
+            freeze_scope(prepared, run_id, path, reference_input=True)
         assert exc_info.value.filename == assets.name
     else:
-        with pytest.raises(ValueError, match="real directory without symlinks"):
-            mcp_scope.freeze(prepared, run_id, path)
+        with raises(ValueError, match="real directory without symlinks"):
+            freeze_scope(prepared, run_id, path)
     assert not path.exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux pinned audit reads")
+@mark.skipif(sys.platform != "linux", reason="Requires Linux pinned audit reads")
 def test_verify_native_rejects_symlinked_receipt_parent(tmp_path: Path):
     scope_sha = "c" * 64
     real_parent = tmp_path / "receipts"
     real_parent.mkdir()
     receipt = real_parent / "native.jsonl"
-    receipt.write_text("".join(json.dumps(event) + "\n" for event in _valid_native_events(scope_sha)), encoding="utf-8")
-    assert mcp_audit.verify_native(receipt, scope_sha)["ready"]
+    receipt.write_text("".join(dumps(event) + "\n" for event in valid_native_events(scope_sha)), encoding="utf-8")
+    assert verify_native(receipt, scope_sha)["ready"]
     link = tmp_path / "linked-receipts"
     link.symlink_to(real_parent, target_is_directory=True)
-    with pytest.raises(ValueError, match="Refusing symlink or non-directory ancestor"):
-        mcp_audit.verify_native(link / receipt.name, scope_sha)
+    with raises(ValueError, match="Refusing symlink or non-directory ancestor"):
+        verify_native(link / receipt.name, scope_sha)
 
 
 def test_snapshot_scope_rejects_parent_traversal(snapshot_scope):
     _, _, path, digest = snapshot_scope
-    with pytest.raises(ValueError, match="without traversal segments"):
-        mcp_view.ResourceView.load(path.parent / ".." / "runs" / path.name, digest)
+    with raises(ValueError, match="without traversal segments"):
+        ResourceView.load(path.parent / ".." / "runs" / path.name, digest)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux snapshot reads")
+@mark.skipif(sys.platform != "linux", reason="Requires Linux snapshot reads")
 def test_snapshot_scope_rejects_drive_relative_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.chdir(tmp_path)
     path = Path("C:relative") / "scope.json"
     path.parent.mkdir()
     data = b"{}"
     path.write_bytes(data)
-    with pytest.raises(ValueError, match="without traversal segments"):
-        mcp_view.ResourceView.load(path, hashlib.sha256(data).hexdigest())
+    with raises(ValueError, match="without traversal segments"):
+        ResourceView.load(path, _sha256(data))
 
 
-@pytest.mark.parametrize("kind", ["hardlink", "fifo", "symlink"])
+@mark.parametrize("kind", ["hardlink", "fifo", "symlink"])
 def test_snapshot_rejects_replaced_asset_leaf(snapshot_scope, monkeypatch: pytest.MonkeyPatch, kind: str):
     import errno
 
     _, run_id, path, digest = snapshot_scope
-    view = mcp_view.ResourceView.load(path, digest)
+    view = ResourceView.load(path, digest)
     uri = next(name for name in view.contents if name.endswith("/leaf.bin"))
     asset = path.with_name(f"{run_id}.input") / "assets" / view.document["files"][uri]["asset_path"]
     original = asset.rename(asset.with_name("original.bin"))
@@ -1568,20 +1462,20 @@ def test_snapshot_rejects_replaced_asset_leaf(snapshot_scope, monkeypatch: pytes
         monkeypatch.setattr(os, "open", check_nonblocking)
 
     if kind == "symlink":
-        with pytest.raises(OSError) as read_error:
+        with raises(OSError) as read_error:
             view.read(uri)
         assert read_error.value.errno == errno.ELOOP
-        with pytest.raises(OSError) as load_error:
-            mcp_view.ResourceView.load(path, digest)
+        with raises(OSError) as load_error:
+            ResourceView.load(path, digest)
         assert load_error.value.errno == errno.ELOOP
     else:
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="ordinary files without hard links"):
             view.read(uri)
-        with pytest.raises(ValueError):
-            mcp_view.ResourceView.load(path, digest)
+        with raises(ValueError, match="ordinary files without hard links"):
+            ResourceView.load(path, digest)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux snapshot reads and descriptor inspection")
+@mark.skipif(sys.platform != "linux", reason="Requires Linux snapshot reads and descriptor inspection")
 def test_snapshot_scope_closes_descriptors_when_fdopen_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import errno
 
@@ -1596,27 +1490,27 @@ def test_snapshot_scope_closes_descriptors_when_fdopen_fails(tmp_path: Path, mon
     before = len(os.listdir("/proc/self/fd"))
     monkeypatch.setattr(os, "fdopen", fail_fdopen)
     for _ in range(5):
-        with pytest.raises(RuntimeError, match="injected fdopen failure"):
-            mcp_view.ResourceView.load(path, "0" * 64)
-        with pytest.raises(OSError) as closed:
+        with raises(RuntimeError, match="injected fdopen failure"):
+            ResourceView.load(path, "0" * 64)
+        with raises(OSError) as closed:
             os.fstat(opened[-1])
         assert closed.value.errno == errno.EBADF
     assert len(os.listdir("/proc/self/fd")) == before
 
 
-@pytest.mark.parametrize("missing_flag", ["O_PATH", "O_DIRECTORY", "O_NOFOLLOW"])
+@mark.parametrize("missing_flag", ["O_PATH", "O_DIRECTORY", "O_NOFOLLOW"])
 def test_snapshot_scope_requires_linux_descriptors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                   missing_flag: str):
     with monkeypatch.context() as platform:
         platform.setattr(sys, "platform", "linux")
         platform.delattr(os, missing_flag, raising=False)
-        with pytest.raises(ValueError, match="require Linux no-follow directory descriptors"):
-            mcp_view.ResourceView.load(tmp_path / "scope.json", "0" * 64)
+        with raises(ValueError, match="require Linux no-follow directory descriptors"):
+            ResourceView.load(tmp_path / "scope.json", "0" * 64)
 
 
 def test_snapshot_block_reassembles_short_reads_and_rejects_eof(snapshot_scope, monkeypatch: pytest.MonkeyPatch):
     _, _, path, digest = snapshot_scope
-    view = mcp_view.ResourceView.load(path, digest)
+    view = ResourceView.load(path, digest)
     uri = next(name for name in view.contents if name.endswith("/leaf.bin"))
     expected = view.read(uri)
     pread = os.pread
@@ -1627,30 +1521,30 @@ def test_snapshot_block_reassembles_short_reads_and_rejects_eof(snapshot_scope, 
     monkeypatch.setattr(os, "pread", short_read)
     assert view.read(uri) == expected
     monkeypatch.setattr(os, "pread", lambda fd, count, offset: b"")
-    with pytest.raises(ValueError, match="snapshot resource size changed"):
+    with raises(ValueError, match="snapshot resource size changed"):
         view.read(uri)
 
 
-@pytest.mark.parametrize("reference_input", [False, True])
+@mark.parametrize("reference_input", [False, True])
 def test_operator_evidence_read_pages_and_provenance(scoped, tmp_path, reference_input):
     state, direct, _ = scoped
     run_id = "b" * 32
     source = tmp_path / (run_id + ".input")
     raw = "证据\r\n".encode()
-    evidence = (workflows.OperatorEvidence("metrics.txt", raw), workflows.OperatorEvidence("metrics.txt", b"second"),
-                workflows.OperatorEvidence("metrics.txt", raw))
+    evidence = (OperatorEvidence("metrics.txt", raw), OperatorEvidence("metrics.txt", b"second"),
+                OperatorEvidence("metrics.txt", raw))
     request = direct["request"]
     workflows.prepare_input(state.root, "outer", "1.0.0", request["instance"], request["grant"], b"Read evidence.",
                             source, 30_000, operator_evidence=evidence)
-    with pytest.raises(ValueError, match="through task-mcp"):
+    with raises(ValueError, match="through task-mcp"):
         run_admission.check_input(state, "demo", source, mode="text-only")
-    prepared = workflows.inspect_input(source, material=True)
+    prepared = inspect_input(source, material=True)
     scope_path = tmp_path / (run_id + ".scope.json")
-    scope = mcp_scope.freeze(prepared, run_id, scope_path, reference_input=reference_input)
-    view = mcp_view.ResourceView.load(scope_path, scope["sha256"])
+    scope = freeze_scope(prepared, run_id, scope_path, reference_input=reference_input)
+    view = ResourceView.load(scope_path, scope["sha256"])
     assert scope["input_digest"] == prepared["digest"]
     for ordinal, item in enumerate(evidence, 1):
-        digest = hashlib.sha256(item.content).hexdigest()
+        digest = _sha256(item.content)
         uri = f"operator-evidence/{ordinal:04d}/{digest}.txt"
         page = view.list("operator-evidence", offset=ordinal - 1, max_entries=1)
         assert page["next_offset"] == (ordinal if ordinal < len(evidence) else None)
@@ -1662,11 +1556,11 @@ def test_operator_evidence_read_pages_and_provenance(scoped, tmp_path, reference
         assert view.read(uri)["content"].encode() == item.content
     first = view.list("operator-evidence")["files"][0]["uri"]
     split = view.read(first, max_bytes=1)
-    assert split["encoding"] == "base64" and split["next_offset"] == 1
+    _assert_fields(split, encoding='base64', next_offset=1)
     tail = view.read(first, offset=1)
-    assert tail["encoding"] == "base64" and tail["next_offset"] is None
+    _assert_fields(tail, encoding='base64', next_offset=None)
     assert base64.b64decode(split["content"]) + base64.b64decode(tail["content"]) == raw
-    with pytest.raises(ValueError, match="Unknown task resource"):
+    with raises(ValueError, match="Unknown task resource"):
         view.read(first.replace("0001", "0004"))
 
 
@@ -1681,14 +1575,14 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
     selected = workflows.prepare_manifest(state.root, "panels", "1.0.0", grant(), manifest)
     shared = [bytes([65 + i]) * size for i, size in enumerate([55_000] * 26 + [45_257])]
     publications = []
-    write = workflows._publish_frozen_bytes
+    publish_directory = workflows.publish_directory
 
-    def publish(path, data, **options):
+    def publish(member, path, **options):
         if path.parent == owner / "attachments":
-            publications.append(len(data))
-        return write(path, data, **options)
+            publications.append(member.stat().st_size)
+        return publish_directory(member, path, **options)
 
-    monkeypatch.setattr(workflows, "_publish_frozen_bytes", publish)
+    monkeypatch.setattr(workflows, "publish_directory", publish)
     runs = directory / "runs"
     runs.mkdir()
     audits = []
@@ -1696,7 +1590,7 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
     legacy_bytes = 0
     for index, (role, unique_size) in enumerate(zip(roles, (1699, 2036, 1503), strict=True), 1):
         bodies = [*shared, b"!" * unique_size]
-        evidence = tuple(workflows.OperatorEvidence("sample.txt", body) for body in bodies)
+        evidence = tuple(OperatorEvidence("sample.txt", body) for body in bodies)
         task = b"Read every attachment."
         path = "root/" + role
         legacy = directory / ("full-" + role)
@@ -1714,12 +1608,12 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
         snapshot = runs / (run_id + ".input")
         workflows.bind_input_inventory(snapshot, original)
         shutil.copytree(prepared, snapshot, copy_function=workflows.copy_input_member)
-        reopened = workflows.inspect_input(snapshot, material=True)
+        reopened = inspect_input(snapshot, material=True)
         assert reopened["digest"] == original["digest"]
         assert reopened["prompt"].encode() == (legacy / "prompt.txt").read_bytes()
         scope_path = runs / (run_id + ".scope.json")
-        scope = mcp_scope.freeze(reopened, run_id, scope_path)
-        view = mcp_view.ResourceView.load(scope_path, scope["sha256"])
+        scope = freeze_scope(reopened, run_id, scope_path)
+        view = ResourceView.load(scope_path, scope["sha256"])
         assert all(set(entry) == {"sha256", "size", "relative_path", "sources"} for entry in view.document["files"].values())
         assert {p.name for p in snapshot.iterdir()} == {p.name for p in prepared.iterdir()} == {
             "request.json", "task.txt", "prompt.txt",
@@ -1729,7 +1623,7 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
         events = []
         expected = {}
         for ordinal, (entry, body) in enumerate(zip(entries, bodies, strict=True), 1):
-            digest = hashlib.sha256(body).hexdigest()
+            digest = _sha256(body)
             uri = workflows.operator_evidence_uri(ordinal, digest)
             assert entry["uri"] == uri and entry["sources"][0]["ordinal"] == ordinal
             assert entry["sources"][0]["name"] == "sample.txt" and not entry["inlined_in_prompt"]
@@ -1739,20 +1633,20 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
                 page = view.read(uri, offset=offset, max_bytes=20_000)
                 data = page["content"].encode()
                 assert data == body[offset:offset + 20_000]
-                events.append(json.dumps({"scope_sha256": scope["sha256"], "method": "tools/call", "success": True,
+                events.append(dumps({"scope_sha256": scope["sha256"], "method": "tools/call", "success": True,
                     "tool": "read", "read": {"uri": uri, "sha256": digest, "size": len(body),
                                              "offset": offset, "bytes": len(data)}}).encode())
                 offset += len(data)
         audit = b"\n".join(events)
-        assert mcp_audit.verify_reads(view.document, audit)["attachments"] == expected
-        with pytest.raises(ValueError, match="not completely read"):
-            mcp_audit.verify_reads(view.document, b"\n".join(events[:1] + events[2:]))
-        with pytest.raises(ValueError, match="not completely read"):
-            mcp_audit.verify_reads(view.document, json.dumps({"scope_sha256": scope["sha256"], "method": "tools/call",
+        assert verify_reads(view.document, audit)["attachments"] == expected
+        with raises(ValueError, match="not completely read"):
+            verify_reads(view.document, b"\n".join(events[:1] + events[2:]))
+        with raises(ValueError, match="not completely read"):
+            verify_reads(view.document, dumps({"scope_sha256": scope["sha256"], "method": "tools/call",
                                                            "success": True, "tool": "list"}).encode())
         if audits:
-            with pytest.raises(ValueError, match="different task scope"):
-                mcp_audit.verify_reads(view.document, audits[-1])
+            with raises(ValueError, match="different task scope"):
+                verify_reads(view.document, audits[-1])
         audits.append(audit)
         sizes.append(sum(row["covered_bytes"] for row in expected.values()))
     assert sizes == [1_476_956, 1_477_293, 1_476_760]
@@ -1765,138 +1659,95 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
     assert legacy_bytes - sum(publications) == 7_381_523
 
 
-@pytest.fixture
-def claim_scope(base):
-    from fixtures.workflow_support import definition, grant, imported, leaf
-
-    state, agent, root = base
-    imported(base, definition("review", [leaf("left", agent), leaf("right", agent)]))
-    owner = root / "review-run"
-    manifest = owner / "manifest"
-    chosen = workflows.prepare_manifest(state.root, "review", "1.0.0", grant(), manifest)
-    run_id = "1" * 32
-    snapshot = owner / (run_id + ".input")
-    evidence = tuple(workflows.OperatorEvidence("data.txt", b) for b in (b"the first", b"the other"))
-    workflows.prepare_input_from_manifest(manifest, "root/left", b"Review.", snapshot, 30_000,
-        manifest_digest=chosen["digest"], inventory_root=owner, operator_evidence=evidence)
-    path = owner / (run_id + ".scope.json")
-    scope = mcp_scope.freeze(workflows.inspect_input(snapshot, material=True), run_id, path)
-    return owner, path, scope
+claim_scope = pytest.fixture(make_claim_scope)
 
 
 def test_native_inventory_locator_rejects_escape_and_reads_absolute_receipts(claim_scope, tmp_path):
     import shutil
 
     owner, path, _ = claim_scope
-    scope = json.loads(path.read_bytes())
+    scope = _read_json(path)
     snapshot = path.with_name(scope["run_id"] + ".input")
     storage = tmp_path / "runs"
     storage.mkdir()
     native = storage / snapshot.name
-    prepared = workflows.inspect_input(snapshot)
+    prepared = inspect_input(snapshot)
     shutil.copytree(snapshot, native)
     workflows.bind_input_inventory(native, prepared)
     locator = native.with_suffix(".inventory.json")
-    location = json.loads(locator.read_bytes())
+    location = _read_json(locator)
     assert location["root"] == "control:" + owner.relative_to(tmp_path).as_posix()
     original = {"root": str(owner), "input_digest": prepared["digest"]}
 
     def replace_location(record):
         locator.chmod(0o600)
-        locator.write_text(json.dumps(record))
+        locator.write_text(dumps(record))
         locator.chmod(0o400)
 
     replace_location(original)
-    view = mcp_view.ResourceView({**scope, "inventory_root": str(owner)}, scope=storage / path.name)
+    view = ResourceView({**scope, "inventory_root": str(owner)}, scope=storage / path.name)
     assert view.read(view.list("operator-evidence")["files"][0]["uri"])["content"] == "the first"
     for relative in ("../" + owner.name, str(owner), "dir/../" + owner.name, r"C:\outside"):
         replace_location({**original, "root": "control:" + relative})
-        with pytest.raises(ValueError, match="relative path"):
-            workflows.inspect_input(native)
+        with raises(ValueError, match="relative path"):
+            inspect_input(native)
     if os.name != "nt":
         (tmp_path / "alias").symlink_to(owner, target_is_directory=True)
         replace_location({**original, "root": "control:alias"})
-        with pytest.raises(ValueError, match="symlink"):
-            workflows.inspect_input(native)
+        with raises(ValueError, match="symlink"):
+            inspect_input(native)
 
 
 def test_reopened_scope_checks_original_leaf_and_verifies_replaced_pages(claim_scope):
     owner, path, scope = claim_scope
-    view = mcp_view.ResourceView.load(path, scope["sha256"])
+    view = ResourceView.load(path, scope["sha256"])
     first, second = view.list("operator-evidence")["files"]
     assert first["uri"] != second["uri"] and first["sha256"] != second["sha256"]
     assert view.read(first["uri"])["content"] == "the first"
     assert view.read(second["uri"])["content"] == "the other"
     for changed in ({"instance": "root/right"}, {"input_digest": "0" * 64},
                     {"files": {first["uri"]: view.document["files"][first["uri"]]}}):
-        with pytest.raises(ValueError, match="authorized leaf|selected digest"):
-            mcp_view.ResourceView({**view.document, **changed}, scope=path)
+        with raises(ValueError, match="authorized leaf|selected digest"):
+            ResourceView({**view.document, **changed}, scope=path)
     body = owner / view.document["files"][first["uri"]]["relative_path"]
     body.chmod(0o600)
     body.unlink()
     body.write_bytes(b"the other")
-    with pytest.raises(ValueError):
+    with raises(ValueError, match="Published attachment is writable"):
         view.read(first["uri"])
-    with pytest.raises(ValueError):
-        mcp_view.ResourceView.load(path, scope["sha256"])
+    with raises(ValueError, match="Published attachment is writable"):
+        ResourceView.load(path, scope["sha256"])
 
 
-@pytest.mark.skipif(sys.platform != "linux" or not importlib.util.find_spec("mcp"), reason="Native task MCP requires Linux and the SDK")
-def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-    from mcp.types import TextContent
-
+@mark.skipif(sys.platform != "linux" or not importlib.util.find_spec("mcp"), reason="Native task MCP requires Linux and the SDK")
+def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path, source_task_mcp):
     _, path, scope = claim_scope
-    view = mcp_view.ResourceView.load(path, scope["sha256"])
+    view = ResourceView.load(path, scope["sha256"])
     uri = view.list("operator-evidence")["files"][0]["uri"]
     typo = uri + "x"
-    with pytest.raises(ValueError, match="Unknown task resource") as unknown:
+    with raises(ValueError, match="Unknown task resource") as unknown:
         view.read(typo)
     assert repr(typo) in str(unknown.value) and "Call list()" in str(unknown.value)
     assert f"Closest available URI: {uri}" in str(unknown.value)
     audit = tmp_path / "audit.jsonl"
-    config = task_mcp.launch(scope, audit)
-    # Exercise this checkout even when the isolated interpreter has a different installed wheel.
-    entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp.server',run_name='__main__')"
-    config["args"] = ["-I", "-B", "-c", entry, str(IMPORT_ROOT), *config["args"][-3:]]
+    config = launch_server(scope, audit)
 
     async def read(stderr):
-        async with (
-            stdio_client(StdioServerParameters(**config), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
-            refused = await session.call_tool("read", {"path": typo})
-            assert refused.is_error and isinstance(refused.content[0], TextContent)
-            assert str(unknown.value) in refused.content[0].text
-            listing = await session.call_tool("list", {"path": "operator-evidence"})
-            assert isinstance(listing.content[0], TextContent)
-            files = json.loads(listing.content[0].text)["files"]
+        async with stdio_session(config, stderr) as session:
+            assert str(unknown.value) in await session.error("read", path=typo)
+            files = await session.files(path="operator-evidence")
             for row, body in zip(files, ("the first", "the other"), strict=True):
-                result = await session.call_tool("read", {"path": row["uri"]})
-                assert isinstance(result.content[0], TextContent)
-                assert json.loads(result.content[0].text)["content"] == body
+                assert (await session.read(row["uri"]))["content"] == body
 
-    with (tmp_path / "stdio.stderr").open("w", encoding="utf-8") as stderr:
-        asyncio.run(read(stderr))
-    assert mcp_audit.verify_native(audit, scope["sha256"])["ready"]
-    coverage = mcp_audit.verify_reads(json.loads(path.read_bytes()), audit.read_bytes())
+    run_client(read, tmp_path / "stdio.stderr")
+    assert verify_native(audit, scope["sha256"])["ready"]
+    coverage = verify_reads(_read_json(path), audit.read_bytes())
     assert len(coverage["attachments"]) == 2
 
 
-def test_external_scope_slice_query_and_audit_over_stdio(scoped, tmp_path):
+def test_external_scope_slice_query_and_audit_over_stdio(prepared, tmp_path, source_task_mcp):
     import sqlite3
 
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-    from mcp.types import TextContent
-
-    from ergora.evidence.mcp_cleanup import parse_audit_events
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
-    _, prepared, _ = scoped
     root = tmp_path / "grant"
     root.mkdir()
     log = root / "large"
@@ -1909,226 +1760,195 @@ def test_external_scope_slice_query_and_audit_over_stdio(scoped, tmp_path):
         db.execute("CREATE TABLE durations(us INTEGER)")
         db.executemany("INSERT INTO durations VALUES (?)", [(3,), (21,)])
         db.commit()
-    store = LocalReadOnlyArtifactStore()
     tables = tmp_path / "tables"
     grants = {}
     for name, media in (("profile", "application/vnd.sqlite3"), ("large", "text/plain")):
-        handle = store.register(root, name, media_type=media, block_table_dir=tables, provenance={})
-        grants["external/" + name] = {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}
+        grants["external/" + name] = external_grant(root, tables, name, media)
     path = tmp_path / "external.scope.json"
-    scope = mcp_scope.freeze(prepared, "b" * 32, path, external_artifacts=grants)
-    document = json.loads(path.read_bytes())
-    config = task_mcp.launch(scope, tmp_path / "audit")
-    entry = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('ergora.agents.mcp.server',run_name='__main__')"
-    config["args"] = ["-I", "-B", "-c", entry, str(IMPORT_ROOT), *config["args"][-3:]]
+    scope = freeze_scope(prepared, "b" * 32, path, external_artifacts=grants)
+    document = _read_json(path)
+    config = launch_server(scope, tmp_path / "audit")
     sql = "SELECT max(us) AS slowest FROM durations"
 
     async def exercise(stderr):
-        async with (
-            stdio_client(StdioServerParameters(**config), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            assert sorted(t.name for t in (await session.list_tools()).tools) == ["list", "query", "read"]
+        async with stdio_session(config, stderr) as session:
+            assert sorted(session.tools) == ["list", "query", "read"]
 
-            async def call(name, args):
-                result = await session.call_tool(name, args)
-                assert not result.is_error and isinstance(result.content[0], TextContent)
-                return json.loads(result.content[0].text)
-
-            listing = await call("list", {"path": "external"})
+            listing = await session.call("list", path="external")
             assert listing["files"][0] == {"uri": "external/large", "kind": "external_artifact", "size": size,
                                            "sha256": grants["external/large"]["handle"]["sha256"],
                                            "media_type": "text/plain", "format_hint": None, "has_derived_index": False,
                                            "inlined_in_prompt": False}
             assert [r["uri"] for r in listing["files"]] == sorted(grants)
             args = {"path": "external/large", "offset": width - 3, "max_bytes": 6}
-            page = await call("read", args)
-            assert page["content"] == "across" and page["next_offset"] == width + 3
-            result = await call("query", {"uri": "external/profile", "adapter": "sqlite_ro", "query": sql})
+            page = await session.call("read", **args)
+            _assert_fields(page, content='across', next_offset=width + 3)
+            result = await session.call("query", uri="external/profile", adapter="sqlite_ro", query=sql)
             assert result["result"] == {"columns": ["slowest"], "rows": [[21]], "truncated": False}
             receipt = result["receipt"]
-            assert receipt["query_sha256"] == _json_digest(sql)
-            assert receipt["output_sha256"] == _json_digest(result["result"])
-            assert receipt["artifact_sha256"] == grants["external/profile"]["handle"]["sha256"]
+            _assert_fields(
+                receipt,
+                query_sha256=_json_digest(sql),
+                output_sha256=_json_digest(result['result']),
+                artifact_sha256=grants['external/profile']['handle']['sha256'],
+            )
             with log.open("r+b") as writer:
                 writer.seek(width + 4)
                 writer.write(b"!")
-            assert (await session.call_tool("read", args)).is_error
-            for row in (await call("list", {}))["files"]:
+            assert (await session.raw_call("read", args)).is_error
+            for row in await session.files():
                 if row["uri"] in document["files"] and not row["inlined_in_prompt"]:
-                    await call("read", {"path": row["uri"]})
+                    await session.read(row["uri"])
             return receipt
 
-    with (tmp_path / "sdk.stderr").open("w", encoding="utf-8") as stderr:
-        receipt = asyncio.run(exercise(stderr))
+    receipt = run_client(exercise, tmp_path / "sdk.stderr")
     raw = (tmp_path / "audit").read_bytes()
     events = parse_audit_events(raw, "Task MCP audit")
     delivery, = [e["read"] for e in events if e.get("read", {}).get("kind") == "external_artifact"]
-    assert (delivery["offset"], delivery["bytes"], delivery["slice_sha256"]) == (
-        width - 3, 6, hashlib.sha256(b"across").hexdigest())
+    _assert_fields(delivery, offset=width - 3, bytes=6, slice_sha256=_sha256(b'across'))
     recorded, = [e for e in events if e.get("tool") == "query"]
     assert recorded["receipt"] == receipt
-    with pytest.raises(ValueError, match="tools/list"):
-        mcp_audit.verify_native(tmp_path / "audit", scope["sha256"])
-    native = mcp_audit.verify_native(tmp_path / "audit", scope["sha256"], expected_tools=document["tools"])
+    with raises(ValueError, match="tools/list"):
+        verify_native(tmp_path / "audit", scope["sha256"])
+    native = verify_native(tmp_path / "audit", scope["sha256"], expected_tools=document["tools"])
     assert native["tools"] == ["list", "query", "read"]
-    assert mcp_cleanup.verify_cleanup(raw, scope["sha256"])["state"] == "closed"
+    assert verify_cleanup(raw, scope["sha256"])["state"] == "closed"
     for key, value in (("output_sha256", "1" * 64), ("target", "derived_index"), ("output_bytes", True)):
         bad = {**recorded, "receipt": {**receipt, key: value}}
         if key != "output_sha256":
             bad["receipt_sha256"] = _json_digest(bad["receipt"])
-        with pytest.raises(ValueError, match="receipt"):
-            parse_audit_events(json.dumps(bad).encode(), "Task MCP audit")
+        with raises(ValueError, match="receipt"):
+            parse_audit_events(dumps(bad).encode(), "Task MCP audit")
     for field, value in (("uri", "external/missing"), ("artifact_sha256", "1" * 64)):
         forged = {**receipt, field: value}
         bad = {**recorded, "receipt": forged, "receipt_sha256": _json_digest(forged)}
-        with pytest.raises(ValueError, match="fixed scope"):
-            mcp_audit.verify_reads(document, json.dumps(bad).encode())
-    coverage = mcp_audit.verify_reads(document, raw)["attachments"]
+        with raises(ValueError, match="fixed scope"):
+            verify_reads(document, dumps(bad).encode())
+    coverage = verify_reads(document, raw)["attachments"]
     assert coverage and not coverage.keys() & grants.keys()
     assert all(item["covered_bytes"] == item["size"] for item in coverage.values())
 
 
-def test_external_grant_admission_and_query_attempt_quota(scoped, tmp_path, monkeypatch):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
-    _, prepared, _ = scoped
+def test_external_grant_admission_and_query_attempt_quota(prepared, tmp_path):
     (tmp_path / "source").write_text("one\ntwo\n")
-    handle = LocalReadOnlyArtifactStore().register(tmp_path, "source", media_type="text/plain", provenance={},
-                                                 block_table_dir=tmp_path / "tables")
-    descriptor = {"handle": handle, "grant_root": str(tmp_path), "block_table_dir": str(tmp_path / "tables")}
+    descriptor = external_grant(tmp_path, tmp_path / "tables", "source")
     path = tmp_path / "mounted.json"
     def freeze(grants):
-        return mcp_scope.freeze(prepared, "d" * 32, path, external_artifacts=grants)
-    with pytest.raises(ValueError):
+        return freeze_scope(prepared, "d" * 32, path, external_artifacts=grants)
+    with raises(ValueError, match="Combined external artifacts exceed handle limit"):
         freeze({f"external/{i}": descriptor for i in range(33)})
-    with pytest.raises(ValueError, match="relative path"):
+    with raises(ValueError, match="relative path"):
         freeze({"../source": descriptor})
     scope = freeze({"external/log": descriptor})
-    monkeypatch.setattr(mcp_view, "_MAX_QUERIES", 2)
     def reopen():
-        return mcp_view.ResourceView.load(path, scope["sha256"])
-    with pytest.raises(ValueError, match="Unknown external"):
+        return ResourceView.load(path, scope["sha256"])
+    with raises(ValueError, match="Unknown external"):
         reopen().query("unknown", "structured_filter", {"mode": "lines"})
-    with pytest.raises(ValueError, match="Unsupported artifact adapter"):
+    with raises(ValueError, match="Unsupported artifact adapter"):
         reopen().query("external/log", "unknown", {"mode": "lines"})
+    # Pre-consume the first 254 durable slots. Two new servers must claim the last two independently.
+    budget = path.with_name("d" * 32 + ".queries")
+    for slot in range(254):
+        (budget / str(slot)).touch(exist_ok=False)
     for _ in range(2):
         assert reopen().query("external/log", "structured_filter", {"mode": "lines"})["result"]["matches"] == ["one", "two"]
-    with pytest.raises(ValueError, match="count limit"):
+    with raises(ValueError, match="count limit"):
         reopen().query("external/log", "structured_filter", {"mode": "lines"})
 
 
 def test_external_descriptors_have_their_own_byte_budget(scoped, tmp_path, monkeypatch):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
     _, prepared, inline = scoped
     inline_bytes = Path(inline["path"]).stat().st_size
     (tmp_path / "events").write_bytes(b"event\n")
-    handle = LocalReadOnlyArtifactStore().register(tmp_path, "events", media_type="text/plain",
-                                                 block_table_dir=tmp_path / "tables", provenance={})
-    descriptor = {"handle": handle, "grant_root": str(tmp_path), "block_table_dir": str(tmp_path / "tables")}
+    descriptor = external_grant(tmp_path, tmp_path / "tables", "events")
+    handle = descriptor["handle"]
     grants = {"external/events": descriptor}
     path = tmp_path / "full-scope.json"
-    from ergora.evidence import mcp_cleanup
 
     monkeypatch.setattr(mcp_cleanup, "MAX_INLINE_SCOPE_BYTES", inline_bytes)
     handle["provenance"]["note"] = ""
-    handle["provenance"]["note"] = "x" * (mcp_cleanup.EXTERNAL_DESCRIPTOR_BYTES - len(json.dumps(grants).encode()))
-    scope = mcp_scope.freeze(prepared, "e" * 32, path, external_artifacts=grants)
+    handle["provenance"]["note"] = "x" * (mcp_cleanup.EXTERNAL_DESCRIPTOR_BYTES - len(dumps(grants).encode()))
+    scope = freeze_scope(prepared, "e" * 32, path, external_artifacts=grants)
     assert inline_bytes < path.stat().st_size <= mcp_cleanup.MAX_SCOPE_BYTES
-    view = mcp_view.ResourceView.load(path, scope["sha256"])
+    view = ResourceView.load(path, scope["sha256"])
     assert view.query("external/events", "structured_filter", {"mode": "lines"})["result"]["matches"] == ["event"]
     handle["provenance"]["note"] += "x"
-    with pytest.raises(ValueError, match="descriptor budget"):
-        mcp_scope.freeze(prepared, "f" * 32, tmp_path / "oversized.json", external_artifacts=grants)
+    with raises(ValueError, match="descriptor budget"):
+        freeze_scope(prepared, "f" * 32, tmp_path / "oversized.json", external_artifacts=grants)
     handle["provenance"].clear()
     handle["format_hint"] = "m" * git_blobs._PAGE_BYTES
-    with pytest.raises(ValueError, match="list page"):
-        mcp_scope.freeze(prepared, "f" * 32, tmp_path / "oversized.json", external_artifacts=grants)
+    with raises(ValueError, match="list page"):
+        freeze_scope(prepared, "f" * 32, tmp_path / "oversized.json", external_artifacts=grants)
 
 
-@pytest.fixture
-def mounted_resources(scoped, tmp_path):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
-    state, _, _ = scoped
-    repo = Path(state.project("demo")["repo"])
-
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=Tester",
-                                        "-c", "user.email=tester@example.com", "-c", "commit.gpgsign=false", *args])
-
-    (repo / "app").write_bytes(b"x" * 65535 + b"Match MATCH")
-    (repo / "notes").write_bytes(b"match" * 150)
-    (repo / "link").symlink_to(tmp_path)
-    git("add", "app", "notes", "link")
-    git("commit", "-qm", "Add files")
-    git("update-index", "--add", "--cacheinfo", "160000," + git("rev-parse", "HEAD").decode().strip() + ",nested")
-    git("commit", "-qm", "Record nested repository")
-    commit = git("rev-parse", "HEAD").decode().strip()
-    (repo / "notes").write_text("uncommitted change")
-    view = repo_views.materialize_repo_view(repo, commit, tmp_path / "snapshot")
-    store = LocalReadOnlyArtifactStore()
-    root, tables = tmp_path / "resources", tmp_path / "tables"
-    root.mkdir()
-    (root / "events").write_text("one\ntwo\n")
-    handle = store.register(root, "events", media_type="text/plain", provenance={}, block_table_dir=tables)
-    grants = {"external/events": {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}}
-    return view, grants
+mounted_resources = pytest.fixture(make_mounted_resources)
 
 
-def test_frozen_repository_pages_search_limits_and_tampering(scoped, mounted_resources, tmp_path, monkeypatch):
-    _, prepared, _ = scoped
+def _collect_grep(view, literal, *, limit, reload_scope=None, **options):
+    hits, scanned, pages = [], 0, 0
+    cursor = 0
+    while cursor is not None:
+        current = ResourceView(reload_scope) if reload_scope else view
+        page = current.grep(literal, cursor=cursor, **options)
+        assert _wire_size(page) <= limit, (cursor, _wire_size(page), page["scanned_bytes"], page["next_cursor"])
+        if "max_scan_bytes" in options:
+            assert page["scanned_bytes"] <= options["max_scan_bytes"]
+        if "max_hits" in options:
+            assert len(page["hits"]) <= options["max_hits"]
+        hits.extend(page["hits"])
+        scanned += page["scanned_bytes"]
+        assert page["next_cursor"] is None or page["next_cursor"] > cursor
+        cursor = page["next_cursor"]
+        pages += 1
+    return hits, scanned, pages
+
+
+def test_frozen_repository_pages_search_limits_and_tampering(prepared, mounted_resources, tmp_path, monkeypatch):
     repo, _ = mounted_resources
-    scope = mcp_scope.freeze(prepared, "b" * 32, tmp_path / "repo.scope.json", repo_view=repo)
-    view = mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"])
+    scope = freeze_scope(prepared, "b" * 32, tmp_path / "repo.scope.json", repo_view=repo)
+    view = open_scope(scope)
     listing = view.list("repo", max_entries=1)
     item, = listing["files"]
-    assert (item["uri"], item["kind"], item["commit"]) == ("repo/app", "repo_file", repo["commit"])
+    _assert_fields(item, uri='repo/app', kind='repo_file', commit=repo['commit'])
     assert [row["uri"] for row in view.list("repo", listing["next_offset"])["files"]] == ["repo/notes"]
     assert view.read("repo/app", 65535)["content"] == "Match MATCH"
     assert view.read("repo/notes")["content"] == "match" * 150
     assert set(view.repo_files) == {"repo/app", "repo/notes"}
     assert repo["mode"] == "git-objects"
-    assert [p.name for p in Path(repo["root"]).iterdir()] == [_repo_manifest(repo).name]
+    assert [p.name for p in Path(repo["root"]).iterdir()] == [repo_manifest(repo).name]
     for bad in ("repo/link", "repo/nested", "repo/.git/config", "repo/../notes", repo["root"] + "/app"):
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Unknown task resource|Task MCP resource requires a portable relative path"):
             view.read(bad)
-    hits, cursor = [], 0
-    while cursor is not None:
-        page = view.grep("match", ignore_case=True, cursor=cursor, max_scan_bytes=32770, max_hits=7)
-        assert page["scanned_bytes"] <= 32770 and len(page["hits"]) <= 7
-        assert _wire_size(page) <= 65536
-        hits.extend((row["uri"], row["offset"]) for row in page["hits"])
-        assert page["next_cursor"] is None or page["next_cursor"] > cursor
-        cursor = page["next_cursor"]
+    rows, _, _ = _collect_grep(view, "match", limit=65_536, ignore_case=True, max_scan_bytes=32770, max_hits=7)
+    hits = [(row["uri"], row["offset"]) for row in rows]
     assert hits == [("repo/app", 65535), ("repo/app", 65541), *(("repo/notes", i * 5) for i in range(150))]
     assert len(view.grep("match")["hits"]) == 100
     cases: tuple[dict, ...] = ({"max_hits": 101}, {"max_scan_bytes": (8 << 20) + 1}, {"cursor": -1})
     for invalid in cases:
-        with pytest.raises(ValueError):
+        reason = {"max_hits": "Hit count at /: 101 is greater", "max_scan_bytes": "Scan bytes at /: 8388609 is greater",
+                  "cursor": "Search cursor at /: -1 is less"}[next(iter(invalid))]
+        with raises(ValueError, match=reason):
             view.grep("match", **invalid)
     view.close()
     # Force the same fallback used for oversized blobs and detect on-disk tampering.
     with monkeypatch.context() as bounded:
         bounded.setattr(git_blobs, "_GIT_LRU_SINGLE_MAX", 1)
-        sealed = repo_views.materialize_repo_view(Path(repo["repository"]), repo["commit"], tmp_path / "sealed-snap")
+        sealed = materialize_repo_view(Path(repo["repository"]), repo["commit"], tmp_path / "sealed-snap")
     assert set(sealed["files"]) == {"app", "notes"}
-    with pytest.raises(ValueError):
-        mcp_scope.freeze(prepared, "c" * 32, tmp_path / "bad.scope.json", repo_view={
+    with raises(ValueError, match="Repository descriptor differs from its materialization"):
+        freeze_scope(prepared, "c" * 32, tmp_path / "bad.scope.json", repo_view={
             **sealed, "files": {".Git/config": sealed["files"]["app"]}})
-    sealed_scope = mcp_scope.freeze(prepared, "d" * 32, tmp_path / "sealed.scope.json", repo_view=sealed)
-    sealed_view = mcp_view.ResourceView.load(Path(sealed_scope["path"]), sealed_scope["sha256"])
+    sealed_scope = freeze_scope(prepared, "d" * 32, tmp_path / "sealed.scope.json", repo_view=sealed)
+    sealed_view = open_scope(sealed_scope)
     source = Path(sealed["root"]) / "app"
     source.chmod(0o600)
     with source.open("r+b") as stream:
         stream.write(b"y")
     source.chmod(0o400)
-    with pytest.raises(ValueError, match="block changed"):
+    with raises(ValueError, match="block changed"):
         sealed_view.grep("y")
-    with pytest.raises(ValueError, match="identity"):
-        mcp_view.ResourceView.load(Path(sealed_scope["path"]), sealed_scope["sha256"])
+    with raises(ValueError, match="identity"):
+        open_scope(sealed_scope)
 
 
 def test_materialized_repo_selection_and_origin(scoped, mounted_resources, tmp_path):
@@ -2136,20 +1956,20 @@ def test_materialized_repo_selection_and_origin(scoped, mounted_resources, tmp_p
     original, _ = mounted_resources
     repository = Path(original["repository"])
     historical = subprocess.check_output(["git", "-C", str(repository), "rev-parse", "HEAD^"]).decode().strip()
-    view = repo_views.materialize_repo_view(repository, historical, tmp_path / "selected", paths=["notes"])
-    assert view["mode"] == "git-objects" and view["paths"] == ["notes"] and view["commit"] == historical
-    selected_scope = mcp_scope.freeze(prepared, "e" * 32, tmp_path / "selected.scope.json", repo_view=view)
-    with mcp_view.ResourceView.load(Path(selected_scope["path"]), selected_scope["sha256"]) as mounted:
+    view = materialize_repo_view(repository, historical, tmp_path / "selected", paths=["notes"])
+    _assert_fields(view, mode='git-objects', paths=['notes'], commit=historical)
+    selected_scope = freeze_scope(prepared, "e" * 32, tmp_path / "selected.scope.json", repo_view=view)
+    with open_scope(selected_scope) as mounted:
         assert set(mounted.repo_files) == {"repo/notes"}
     run_admission.check_input(state, "demo", Path(prepared["path"]), repo_view=view)
     for changed in ({"commit": original["commit"]}, {"tree_sha": "0" * 40}, {"overlay_sha256": "e" * 64}, {"paths": []}):
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Repository descriptor differs from its materialization"):
             run_admission.check_input(state, "demo", Path(prepared["path"]), repo_view={**view, **changed})
-    with pytest.raises(ValueError, match="no ordinary files"):
-        repo_views.materialize_repo_view(repository, historical, tmp_path / "absent", paths=["notes", "absent"])
-    empty = repo_views.materialize_repo_view(repository, historical, tmp_path / "empty", paths=[])
-    empty_scope = mcp_scope.freeze(prepared, "f" * 32, tmp_path / "empty.scope.json", repo_view=empty)
-    with mcp_view.ResourceView.load(Path(empty_scope["path"]), empty_scope["sha256"]) as empty_view:
+    with raises(ValueError, match="no ordinary files"):
+        materialize_repo_view(repository, historical, tmp_path / "absent", paths=["notes", "absent"])
+    empty = materialize_repo_view(repository, historical, tmp_path / "empty", paths=[])
+    empty_scope = freeze_scope(prepared, "f" * 32, tmp_path / "empty.scope.json", repo_view=empty)
+    with open_scope(empty_scope) as empty_view:
         assert empty_view.repo_files == {}
     # Even a self-consistent local manifest must match the registered Git objects on admission.
     root = tmp_path / "unverified"
@@ -2157,10 +1977,10 @@ def test_materialized_repo_selection_and_origin(scoped, mounted_resources, tmp_p
     record = {k: v for k, v in view.items() if k != "materialization_sha256"}
     record.update(root=str(root), tree_sha=original["tree_sha"])
     fabricated = {**record, "materialization_sha256": _json_digest(record)}
-    marker = _repo_manifest(fabricated)
+    marker = repo_manifest(fabricated)
     marker.write_bytes(_canonical_bytes(record))
     marker.chmod(0o400)
-    with pytest.raises(ValueError, match="reserved Git objects"):
+    with raises(ValueError, match="reserved Git objects"):
         run_admission.check_input(state, "demo", Path(prepared["path"]), repo_view=fabricated)
 
 
@@ -2175,8 +1995,8 @@ def test_repository_publication_stays_in_pinned_parent(mounted_resources, tmp_pa
         parent.mkdir()
         publish(staged, destination, dir_fd=dir_fd)
     monkeypatch.setattr(repo_views, "rename_exclusive", moved)
-    with pytest.raises(ValueError, match="changed during publication"):
-        repo_views.materialize_repo_view(Path(view["repository"]), view["commit"], parent / "snapshot", paths=["app"])
+    with raises(ValueError, match="changed during publication"):
+        materialize_repo_view(Path(view["repository"]), view["commit"], parent / "snapshot", paths=["app"])
     assert not (parent / "snapshot").exists()
     published_files = list((renamed / "snapshot").iterdir())
     assert len(published_files) == 1 and published_files[0].name.startswith(".ergora-view-")
@@ -2191,10 +2011,10 @@ def test_audit_limit_retains_capacity_and_close(tmp_path):
         writer = task_mcp._AuditWriter(stream, "a" * 64)
         writer.record(event="started")
         writer.record(method="tools/list", success=True, tools=["grep", "list", "outline", "read"])
-        with pytest.raises(ValueError, match="capacity"):
+        with raises(ValueError, match="capacity"):
             while True:
                 writer.record(method="tools/call", tool="grep", success=True)
-        with pytest.raises(ValueError, match="capacity"):
+        with raises(ValueError, match="capacity"):
             writer.record(method="tools/call", tool="read", success=True)
         stream.write(writer.closed)
     raw = mcp_audit.read_audit(path)
@@ -2204,7 +2024,7 @@ def test_audit_limit_retains_capacity_and_close(tmp_path):
     assert mcp_audit.native_receipt(raw, path, "a" * 64, expected_tools=["grep", "list", "outline", "read"])["audit_capacity_reached"]
 
 
-def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task_mcp, tmp_path):
+def test_grep_audit_capacity_closes_stdio(prepared, mounted_resources, source_task_mcp, tmp_path):
     from mcp_types import (
         CLIENT_CAPABILITIES_META_KEY,
         CLIENT_INFO_META_KEY,
@@ -2212,9 +2032,8 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
     )
     from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
-    _, prepared, _ = scoped
     repo, _ = mounted_resources
-    scope = mcp_scope.freeze(prepared, "b" * 32, tmp_path / "grep.scope.json", repo_view=repo)
+    scope = freeze_scope(prepared, "b" * 32, tmp_path / "grep.scope.json", repo_view=repo)
     audit = tmp_path / "grep.jsonl"
     # Reduce the ceiling in this child so a few real pages reach the terminal boundary.
     script = ("import sys; from pathlib import Path; import ergora.agents.mcp.server as mcp; from ergora.evidence import mcp_cleanup; "
@@ -2232,11 +2051,11 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
                     params.update(name="grep", arguments={"literal": "MATCH", "max_hits": 1})
                 request = {"jsonrpc": "2.0", "id": ordinal, "method": "tools/call" if ordinal else "tools/list",
                            "params": params}
-                child.stdin.write(json.dumps(request).encode() + b"\n")
+                child.stdin.write(dumps(request).encode() + b"\n")
                 child.stdin.flush()
                 assert select.select([child.stdout], [], [], 10)[0], "Server blocked on an open client pipe"
                 reply = child.stdout.readline()
-                if not reply or "error" in json.loads(reply):
+                if not reply or "error" in loads(reply):
                     break
             assert child.wait(timeout=5) == 0
         finally:
@@ -2244,10 +2063,10 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
                 child.kill()
     raw = mcp_audit.read_audit(audit)
     assert len(raw) <= 3200 and b'"audit_capacity"' in raw and b'"tool": "grep"' in raw
-    assert mcp_cleanup.verify_cleanup(raw, scope["sha256"])["state"] == "closed"
+    assert verify_cleanup(raw, scope["sha256"])["state"] == "closed"
 
 
-@pytest.mark.parametrize("backend,event", [
+@mark.parametrize("backend,event", [
     ("codex", {"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "other", "tool": "read"}}),
     ("codex", {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "ergora_task", "tool": "grep"}}),
     ("codex", {"type": "item.completed", "item": {"type": "command_execution"}}),
@@ -2255,86 +2074,81 @@ def test_grep_audit_capacity_closes_stdio(scoped, mounted_resources, source_task
     ("claude-code", {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {
         "type": "server_tool_use", "name": "web_search", "id": "2"}}}),
 ])
-def test_restricted_transcript_requires_granted_tools(scoped, tmp_path, backend, event):
-    from ergora.agents.backend_adapters.registry import for_binding
-
-    _, _, scope = scoped
-    config = task_mcp.launch(scope, tmp_path / "audit")
+def test_restricted_transcript_requires_granted_tools(scope, tmp_path, backend, event):
+    config = launch_server(scope, tmp_path / "audit")
     request = Invocation("reviewer", "Review.", tmp_path, tmp_path, 10, {}, "task-mcp", config)
     result = {"summary": "Reviewed"}
-    (tmp_path / "result.json").write_text(json.dumps(result))
+    (tmp_path / "result.json").write_text(dumps(result))
     allowed = ({"type": "item.completed", "item": {"type": "agent_message"}} if backend == "codex" else
                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "9", "name": "StructuredOutput"}]}})
     def transcript(events):
-        (tmp_path / "stdout.txt").write_text("".join(json.dumps(e) + "\n" for e in [
+        (tmp_path / "stdout.txt").write_text("".join(dumps(e) + "\n" for e in [
             *events, {"type": "result", "structured_output": result}]))
     adapter = for_binding({"tool": backend})
     transcript([allowed])
     assert adapter.read_result(tmp_path, request) == result
     transcript([event, allowed])
-    with pytest.raises(ValueError, match="outside the Task MCP grant"):
+    with raises(ValueError, match="outside the Task MCP grant"):
         adapter.read_result(tmp_path, request)
     for altered in ({"command": "other"}, {"env": {}}, {"args": config["args"] + ["extra"]}):
-        with pytest.raises(ValueError, match="launcher"):
+        with raises(ValueError, match="launcher"):
             mcp_cleanup.launch_tools({**config, **altered})
 
 
-@pytest.mark.parametrize(("external", "repository"), [(False, False), (True, False), (False, True), (True, True)])
-def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resources, tmp_path, monkeypatch, external, repository):
-    from ergora.agents.backend_adapters.registry import for_binding
+@mark.parametrize(("external", "repository"), [(False, False), (True, False), (False, True), (True, True)])
+def test_native_adapters_select_exact_frozen_operations(prepared, mounted_resources, tmp_path, monkeypatch, external, repository):
     from ergora.data.drivers.deepseek import verify_mcp_tools
 
-    _, prepared, _ = scoped
     repo, grants = mounted_resources
-    scope = mcp_scope.freeze(prepared, "b" * 32, tmp_path / "tools.json",
+    scope = freeze_scope(prepared, "b" * 32, tmp_path / "tools.json",
                             external_artifacts=grants if external else None, repo_view=repo if repository else None)
     expected = sorted(["list", "read"] + (["grep", "outline"] if repository else []) + (["query"] if external else []))
     cwd, protocol = tmp_path / "empty", tmp_path / "protocol"
     cwd.mkdir()
     protocol.mkdir()
-    launch = task_mcp.launch(scope, protocol / "native.jsonl")
+    launch = launch_server(scope, protocol / "native.jsonl")
     invocation = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", launch)
     codex, _ = for_binding({"tool": "codex"}).command(invocation)
     assert 'features.shell_tool=false' in codex
-    assert "mcp_servers.ergora_task.enabled_tools=" + json.dumps(expected) in codex
+    assert "mcp_servers.ergora_task.enabled_tools=" + dumps(expected) in codex
     claude, _ = for_binding({"tool": "claude-code"}).command(invocation)
     assert claude[claude.index("--tools") + 1] == ""
     assert [name for name in claude if name.startswith("mcp__")] == ["mcp__ergora_task__" + t for t in expected]
     deepseek, _ = for_binding({"tool": "deepseek-harness", "python": sys.executable}).command(invocation)
-    sdk = json.loads(Path(deepseek[-1]).read_bytes())
-    assert sdk["task_tools"] == expected and sdk["task_mcp"] == launch
+    sdk = _read_json(deepseek[-1])
+    _assert_fields(sdk, task_tools=expected, task_mcp=launch)
     for tool in ("list", "read", "query", "grep", "outline"):
         events = [{"type": "tool/call", "data": {"name": "mcp__ergora_task__" + tool, "callId": "call-1"}},
                   {"type": "tool/result", "data": {"message": {"toolCallId": "call-1"}}}]
         if tool in expected:
             verify_mcp_tools(events, sdk["task_tools"])
         else:
-            with pytest.raises(ValueError, match="outside"):
+            with raises(ValueError, match="outside"):
                 verify_mcp_tools(events, sdk["task_tools"])
 
     if landlock.probe_landlock().supported:
         monkeypatch.setenv("HOME", str(tmp_path / "account"))
         adapter = AntigravityBackend({"tool": "antigravity-cli", "executable": sys.executable})
-        agy_scope = mcp_scope.freeze(
+        agy_scope = freeze_scope(
             prepared, "b" * 32, tmp_path / "agy-tools.json",
             external_artifacts=grants if external else None, repo_view=repo if repository else None,
             max_response_bytes=adapter.max_task_mcp_response_bytes(),
         )
-        agy_launch = task_mcp.launch(agy_scope, protocol / "agy-native.jsonl")
+        agy_launch = launch_server(agy_scope, protocol / "agy-native.jsonl")
         agy_invocation = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", agy_launch)
         try:
             argv, _ = adapter.command(agy_invocation)
-            policy = json.loads(Path(argv[argv.index("--policy-json") + 1]).read_bytes())
-            settings = json.loads(argv[argv.index("--settings") + 1])
+            policy = _read_json(argv[argv.index('--policy-json') + 1])
+            settings = loads(argv[argv.index("--settings") + 1])
             assert settings["permissions"]["allow"] == [f"mcp(ergora_task/{t})" for t in expected]
             cfg = Path(policy["workspace"]).parent / "home/.gemini/config"
-            registry = json.loads((cfg / "mcp_config.json").read_bytes())["mcpServers"]["ergora_task"]
+            registry = _read_json(cfg / 'mcp_config.json')["mcpServers"]["ergora_task"]
             assert registry["enabledTools"] == list(registry["tools"]) == expected
             hook = (cfg / "ergora-task-mcp-hook.py").read_text()
             for tool in ("query", "grep"):
                 assert ("mcp_ergora_task_" + tool in hook) == (tool in expected)
             if repository:
-                assert str(_repo_manifest(repo)) in policy["readonly_paths"]
+                assert str(repo_manifest(repo)) in policy["readonly_paths"]
                 assert repo["git_dir"] not in policy["readonly_paths"]
                 assert repo["repository"] not in policy["readonly_paths"]
                 sock_path = Path(registry["env"][git_proxy.GIT_STORE_SOCKET_ENV])
@@ -2356,29 +2170,21 @@ def test_native_adapters_select_exact_frozen_operations(scoped, mounted_resource
             adapter.cleanup_invocation(agy_invocation)
 
 
-def test_preflight_stop_closes_the_original_server(scoped, source_task_mcp, tmp_path):
-    _, _, scope = scoped
+def test_preflight_stop_closes_the_original_server(scope, source_task_mcp, tmp_path):
     audit = tmp_path / "stopped.jsonl"
     def stopped():
         return audit.exists() and audit.stat().st_size > 0
-    with pytest.raises(ValueError, match="Parent stopped"):
-        asyncio.run(task_mcp.probe(task_mcp.launch(scope, audit), tmp_path / "stderr",
+    with raises(ValueError, match="Parent stopped"):
+        asyncio.run(task_mcp.probe(launch_server(scope, audit), tmp_path / "stderr",
                                    stop_requested=stopped, remaining=lambda: 10))
-    assert mcp_cleanup.verify_cleanup(mcp_audit.read_audit(audit), scope["sha256"])["state"] == "closed"
+    assert verify_cleanup(mcp_audit.read_audit(audit), scope["sha256"])["state"] == "closed"
 
 
 def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp_path, monkeypatch, source_task_mcp):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-    from mcp.types import TextContent
-
-    from ergora.autopilot.coordination import observer_input
-    from ergora.evidence.mcp_cleanup import parse_audit_events
-
     state, prepared, inline = scoped
     repo, grants = mounted_resources
     baseline = tmp_path / "ordinary.scope.json"
-    repeated = mcp_scope.freeze(prepared, "a" * 32, baseline, external_artifacts=None, repo_view=None)
+    repeated = freeze_scope(prepared, "a" * 32, baseline, external_artifacts=None, repo_view=None)
     assert baseline.read_bytes() == Path(inline["path"]).read_bytes() and repeated["sha256"] == inline["sha256"]
     before_prompt = (Path(prepared["path"]) / "prompt.txt").read_bytes()
     instance, parent = prepared["request"]["instance"], "d" * 32
@@ -2387,44 +2193,31 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
     workflows.prepare_input_from_manifest(manifest, instance, b"Review the exact input.", source, 30000,
         input_origin="operator-supplied", leaf_envelope={"parent_run_id": parent, "instance": instance,
         "dispatch_round": 2, "inputs_extra": {}, "upstream": []})
-    original = workflows.inspect_input(source, material=True)
+    original = inspect_input(source, material=True)
     assert original["prompt"].encode() == before_prompt
-    with pytest.raises(ValueError, match="text-only"):
+    with raises(ValueError, match="text-only"):
         agent_runs.run_input(state, "demo", source, mode="text-only", repo_view=repo)
-    with pytest.raises(ValueError, match="registered repository"):
+    with raises(ValueError, match="registered repository"):
         agent_runs.run_input(state, "demo", source, repo_view={**repo, "repository": str(tmp_path)})
 
     async def native(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            listed_tools = {t.name: t for t in (await session.list_tools()).tools}
+        async with stdio_session(server, stderr) as session:
+            listed_tools = session.tools
             assert sorted(listed_tools) == ["grep", "list", "outline", "query", "read"]
             grep_desc = (listed_tools["grep"].description or "").lower()
             assert "line" in grep_desc and "preview" in grep_desc
 
-            async def call(tool, args):
-                response = await session.call_tool(tool, args)
-                block = response.content[0]
-                assert isinstance(block, TextContent) and not response.is_error, block
-                return json.loads(block.text)
-
-            for item in (await call("list", {}))["files"]:
-                if item.get("sources") and not item["inlined_in_prompt"]:
-                    await call("read", {"path": item["uri"]})
-            assert (await call("read", {"path": "repo/app", "offset": 65535}))["content"] == "Match MATCH"
-            assert (await call("grep", {"literal": "MATCH"}))["hits"] == [
+            await session.attachments(sources_only=True)
+            assert (await session.read("repo/app", offset=65535))["content"] == "Match MATCH"
+            assert (await session.call("grep", literal="MATCH"))["hits"] == [
                 {"uri": "repo/app", "offset": 65541, "line": 1, "preview": "..." + "x" * 149 + "Match MATCH"},
             ]
-            assert (await call("query", {"uri": "external/events", "adapter": "structured_filter",
-                                         "query": {"mode": "lines"}}))["result"]["matches"] == ["one", "two"]
+            query = await session.call("query", uri="external/events", adapter="structured_filter", query={"mode": "lines"})
+            assert query["result"]["matches"] == ["one", "two"]
 
     def invoke(*args, task_mcp, **kwargs):
         assert args[2].encode() == before_prompt
-        with (tmp_path / "sdk.stderr").open("w") as stderr:
-            asyncio.run(native(task_mcp, stderr))
+        run_client(native, tmp_path / "sdk.stderr", task_mcp)
         return {"status": "succeeded", "returncode": 0}
 
     monkeypatch.setattr(agents, "invoke", invoke)
@@ -2448,15 +2241,18 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
     assert verified["cleanup"]["audit_sha256"] == verified["native"]["receipt_sha256"]
     assert verified["coverage"]["attachments"] and verified["cleanup"]["state"] == "closed"
     audit = Path(verified["native"]["receipt"])
-    assert mcp_audit.verify_native(audit, verified["scope_sha256"]) == verified["native"]
+    assert verify_native(audit, verified["scope_sha256"]) == verified["native"]
     for changes in ({"parent_run_id": "e" * 32}, {"dispatch_round": 3}, {"instance": "root/sibling"},
                     {"grant_sha256": _json_digest({"external_artifacts": {}, "repo_view": None})}, {"input_digest": "1" * 64}):
-        with pytest.raises(ValueError):
+        reason = {"grant_sha256": "Task MCP scope differs from the reserved input or frozen grant",
+                  "input_digest": "Composition input differs from the explicitly selected digest"}.get(
+                      next(iter(changes)), "Task MCP attempt differs from the original run, round or leaf input")
+        with raises(ValueError, match=reason):
             verify(**changes)
     probe_audit = Path(run["task_mcp"]["preflight"]["receipt"]["receipt"])
     probe_raw = probe_audit.read_bytes()
     probe_audit.write_bytes(b"\n".join(probe_raw.splitlines()[:-1]) + b"\n")
-    with pytest.raises(ValueError, match="closed lifecycle"):
+    with raises(ValueError, match="closed lifecycle"):
         verify()
     probe_audit.write_bytes(probe_raw)
     raw = audit.read_bytes()
@@ -2466,17 +2262,17 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
     assert all(op["attempt"] == run["id"] and op["commit"] == repo["commit"] for op in operations)
     for op in operations:
         assert len(op["arguments_sha256"]) == len(op["output_sha256"]) == 64
-    original_scope = json.loads(Path(run["task_mcp"]["scope"]["path"]).read_bytes())
+    original_scope = _read_json(run['task_mcp']['scope']['path'])
     changed = deepcopy(events)
     next(e for e in changed if e.get("tool") == "grep")["operation"]["output_sha256"] = "0" * 64
-    with pytest.raises(ValueError, match="audit receipt"):
-        mcp_audit.verify_reads(original_scope, b"\n".join(json.dumps(e).encode() for e in changed))
+    with raises(ValueError, match="audit receipt"):
+        verify_reads(original_scope, b"\n".join(dumps(e).encode() for e in changed))
     audit.write_bytes(raw[:raw.rfind(b"\n", 0, -1) + 1])
-    with pytest.raises(ValueError, match="audit"):
+    with raises(ValueError, match="audit"):
         verify()
     audit.write_bytes(raw)
     (tmp_path / "resources/events").write_text("xne\ntwo\n")
-    with pytest.raises(ValueError, match="changed"):
+    with raises(ValueError, match="changed"):
         verify()
 
 
@@ -2487,22 +2283,20 @@ def test_repository_search_resumes_at_scan_and_response_boundaries(scoped, tmp_p
     limit = 8 << 20
     data = b"." * (limit - 2) + b"Find" * 130
     repository = Path(state.project("demo")["repo"])
-    git = ["git", "-C", str(repository), "-c", "user.email=test@example.org", "-c", "user.name=Tester",
-           "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "commit", "--allow-empty", "-qm", "Initial"], check=True)
-    commit = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
-    blob = subprocess.check_output([*git, "hash-object", "-w", "--stdin"], input=data).decode().strip()
-    repo = repo_views.materialize_repo_view(repository, commit, root, paths=[name], overlay={name: blob})
+    run_git(repository, "commit", "--allow-empty", "-qm", "Initial")
+    commit = run_git(repository, "rev-parse", "HEAD")
+    blob = run_git(repository, "hash-object", "-w", "--stdin", data=data)
+    repo = materialize_repo_view(repository, commit, root, paths=[name], overlay={name: blob})
     admitted = run_admission.check_input(state, "demo", Path(prepared["path"]), repo_view=repo)
     assert admitted["policy"]["capabilities"]["workspace_read"]["overlay_sha256"] == repo["overlay_sha256"]
     denied = deepcopy(prepared)
     leaf = next(item for item in denied["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
     leaf["permissions"]["read"].remove("workspace")
     path = tmp_path / "repo.json"
-    with pytest.raises(ValueError, match="workspace read grant"):
-        mcp_scope.freeze(denied, "c" * 32, path, repo_view=repo)
-    scope = mcp_scope.freeze(prepared, "c" * 32, path, repo_view=repo)
-    view = mcp_view.ResourceView.load(path, scope["sha256"])
+    with raises(ValueError, match="workspace read grant"):
+        freeze_scope(denied, "c" * 32, path, repo_view=repo)
+    scope = freeze_scope(prepared, "c" * 32, path, repo_view=repo)
+    view = ResourceView.load(path, scope["sha256"])
     page = view.grep("find", ignore_case=True)
     assert not page["hits"] and 0 < page["scanned_bytes"] <= limit and page["next_cursor"] <= limit - 2
     offsets = []
@@ -2513,14 +2307,33 @@ def test_repository_search_resumes_at_scan_and_response_boundaries(scoped, tmp_p
     assert offsets == list(range(limit - 2, len(data), 4))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
-def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted_resources, tmp_path, monkeypatch, source_task_mcp):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+def _approve_pending(state, rid):
+    pending = engine.advance_run(State(state.root), rid)
+    assert pending["status"] == "awaiting_acceptance", pending.get("stop_reason") or pending["node_states"]
+    decision = pending["pending_decision"]["decision_id"]
+    engine.decide_run(state, rid, "approve", engine.DecisionOptions(expected_decision_id=decision))
+    return pending
 
-    from ergora.autopilot.coordination import engine
 
-    state, _, _ = scoped
+def _export_review(state, rid):
+    record = handoff.export_execution_handoff(state, rid, kind="development-work")
+
+    def reopen():
+        return handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+
+    return reopen
+
+
+def _flip_first_byte(path):
+    path.chmod(0o600)
+    data = bytearray(path.read_bytes())
+    data[0] ^= 0x01
+    path.write_bytes(bytes(data))
+    path.chmod(0o400)
+
+
+@_linux_stdio
+def test_autopilot_owner_retains_spilled_context_and_pinned_tree(state, mounted_resources, tmp_path, monkeypatch, source_task_mcp):
     repository = Path(state.project("demo")["repo"])
     view, _ = mounted_resources
     trace = repository / "trace.log"
@@ -2535,68 +2348,45 @@ def test_autopilot_owner_retains_spilled_context_and_pinned_tree(scoped, mounted
     trace.unlink()
 
     async def read_resources(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            assert sorted(item.name for item in (await session.list_tools()).tools) == ["grep", "list", "outline", "query", "read"]
-            listing = await session.call_tool("list", {})
-            for entry in json.loads(_tool_text(listing))["files"]:
-                if entry.get("sources") and not entry["inlined_in_prompt"]:
-                    assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
+        async with stdio_session(server, stderr) as session:
+            assert sorted(session.tools) == ["grep", "list", "outline", "query", "read"]
+            await session.attachments(sources_only=True)
             for uri, offset, expected in ((spilled["uri"], 65536, "end"), ("repo/notes", 0, "match" * 150)):
-                result = await session.call_tool("read", {"path": uri, "offset": offset})
-                assert json.loads(_tool_text(result))["content"] == expected
+                assert (await session.read(uri, offset=offset))["content"] == expected
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
         assert 5300 < timeout <= 5400 and str(state.root) not in prompt
         assert spilled["uri"] in prompt and view["commit"] in prompt
-        with (tmp_path / "client.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
-            asyncio.run(read_resources(task_mcp, stderr))
-        protocol = output.with_suffix(".protocol")
-        protocol.mkdir()
-        (protocol / "prompt.txt").write_bytes(prompt.encode())
-        output.mkdir()
-        raw = json.dumps({"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
-        (output / "result.json").write_bytes(raw)
-        doc = {
-            "status": "succeeded",
-            "returncode": 0,
-            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-            "result_sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
+        run_client(read_resources, tmp_path / "client.stderr", task_mcp)
+        raw = dumps({"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
+        return record_result(binding, output, prompt, raw)
 
     monkeypatch.setattr(agents, "invoke", invoke)
     rid = run["run_id"]
-    pending = engine.advance_run(State(state.root), rid)
-    assert pending["status"] == "awaiting_acceptance", pending.get("stop_reason") or pending["node_states"]
-    engine.decide_run(state, rid, "approve", engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"]))
-    record = handoff.export_execution_handoff(state, rid, kind="development-work")
-    original = handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    pending = _approve_pending(state, rid)
+    reopen = _export_review(state, rid)
+    original = reopen()
     receipt, = original["leaf_receipts"]
     assert receipt["grant_sha256"] == pending["node_states"]["root/review"]["grant_sha256"]
     audit = state.root / "runs" / (receipt["agent_run_id"] + ".mcp-native.jsonl")
     native = audit.read_bytes()
     audit.write_bytes(native.splitlines(keepends=True)[0])
-    with pytest.raises(ValueError):
-        handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    with raises(ValueError, match="Required native task MCP tools/list did not succeed"):
+        reopen()
     audit.write_bytes(native)
     retained = state.root / "autopilot/runs" / rid / "artifacts" / spilled["uri"]
     retained.chmod(0o600)
     retained.write_bytes(b"b" * spilled["handle"]["size_bytes"])
     retained.chmod(0o400)
-    with pytest.raises(ValueError, match="changed"):
-        handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    with raises(ValueError, match="changed"):
+        reopen()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
-def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path: Path, source_task_mcp):
+@_linux_stdio
+def test_processes_run_allows_clean_task_mcp_child_closed_event(scope, tmp_path: Path, source_task_mcp):
     """Clean CLI exit gives a Task MCP descendant a short SIGTERM grace window to flush its closed event."""
     import textwrap
 
-    _, _, scope = scoped
     scope_path = Path(scope["path"])
     scope_sha = scope["sha256"]
     audit_path = tmp_path / "run.mcp-native.jsonl"
@@ -2635,9 +2425,9 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
     result = processes.run([sys.executable, str(fake_cli), mcp_python, str(scope_path), scope_sha, str(audit_path)], tmp_path, out_dir, 30)
     assert result["status"] == "succeeded" and result["returncode"] == 0, (out_dir / "stderr.txt").read_text(encoding="utf-8")
     raw = audit_path.read_bytes()
-    cleanup = mcp_cleanup.verify_cleanup(raw, scope_sha)
+    cleanup = verify_cleanup(raw, scope_sha)
     assert cleanup["state"] == "closed"
-    receipt = mcp_audit.verify_native(audit_path, scope_sha)
+    receipt = verify_native(audit_path, scope_sha)
     assert receipt["ready"] is True
 
     # Also verify supervised=True in an isolated child process (to avoid mutating pytest's subreaper flag).
@@ -2664,7 +2454,7 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
-    assert mcp_cleanup.verify_cleanup(sup_audit.read_bytes(), scope_sha)["state"] == "closed"
+    assert verify_cleanup(sup_audit.read_bytes(), scope_sha)["state"] == "closed"
 
     # Non-zero exit still escalates immediately to SIGKILL (no grace delay) and kills SIGTERM-ignoring descendants.
     stubborn = tmp_path / "stubborn.py"
@@ -2675,44 +2465,26 @@ def test_processes_run_allows_clean_task_mcp_child_closed_event(scoped, tmp_path
         encoding="utf-8",
     )
     bad = processes.run([sys.executable, str(stubborn)], tmp_path, tmp_path / "bad-out", 10)
-    assert bad["status"] == "failed" and bad["returncode"] == 1
+    _assert_fields(bad, status='failed', returncode=1)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
+@_linux_stdio
 def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_queryable_via_task_mcp(
-    scoped, tmp_path: Path, monkeypatch, source_task_mcp,
+    state, tmp_path: Path, monkeypatch, source_task_mcp,
 ):
     """A >2 MiB review packet spills oversized diff entries to sealed ArtifactHandles readable & queryable via Task MCP."""
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot.coordination import engine
     from ergora.review import packets as review_packets
 
-    state, _, _ = scoped
     repo = Path(state.project("demo")["repo"])
-    git_env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Tester",
-        "GIT_AUTHOR_EMAIL": "tester@example.com",
-        "GIT_COMMITTER_NAME": "Tester",
-        "GIT_COMMITTER_EMAIL": "tester@example.com",
-    }
-    big_file = repo / "large_module.py"
-    big_file.write_text("HEADER = 'base'\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "large_module.py"], check=True, env=git_env)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, env=git_env)
-    base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    base_sha = commit_text(repo, "large_module.py", "HEADER = 'base'\n", "base")
 
     # Build a >2.2 MiB diff (36+ 64 KiB chunks, exceeding the 32-attachment inline Task MCP ceiling).
     filler_line = "VALUE = '" + ("x" * 100) + "'\n"
     needle = "DEEP_SENTINEL_BUG_MARKER_2026 = 99991\n"
     body = (filler_line * 21_500) + needle + (filler_line * 100)
     assert len(body.encode("utf-8")) > 2_300_000
-    big_file.write_text(body, encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "large_module.py"], check=True, env=git_env)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "large-change"], check=True, env=git_env)
-    head_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    head_sha = commit_text(repo, "large_module.py", body, "large-change")
 
     req_file = tmp_path / "req.md"
     req_file.write_text("# Review Request\nFind the deep sentinel bug.\n", encoding="utf-8")
@@ -2728,7 +2500,7 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
     )
 
     # 1. Explicit mode=text-only still fails closed for an oversized (>2 MiB) packet.
-    with pytest.raises(ValueError, match="exceed"):
+    with raises(ValueError, match="exceed"):
         engine.start_run(
             state,
             raw_config={"project": "demo", "workflow": "inner", "goal": "Review large diff", "mode": "text-only"},
@@ -2753,124 +2525,56 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
 
     # 3. Real Task MCP server exposes both read() and query() over evidence/0000 (finding needle past 2 MiB).
     async def exercise_mcp(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            tool_names = sorted(item.name for item in (await session.list_tools()).tools)
+        async with stdio_session(server, stderr) as session:
+            tool_names = sorted(session.tools)
             assert tool_names == ["list", "query", "read"]
-            listing = json.loads(_tool_text(await session.call_tool("list", {})))["files"]
-            for entry in listing:
-                if entry.get("sources") and not entry["inlined_in_prompt"]:
-                    assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
-            ev_entry = next(entry for entry in listing if entry["uri"] == "evidence/0000")
-            assert ev_entry["size"] == diff_item["size"]
-            head_page = json.loads(_tool_text(await session.call_tool("read", {"path": "evidence/0000", "offset": 0, "max_bytes": 512})))
-            assert "large_module.py" in head_page["content"] and head_page["next_offset"] == 512
-            q_res = await session.call_tool(
-                "query",
-                {
-                    "uri": "evidence/0000",
-                    "adapter": "structured_filter",
-                    "query": {"mode": "regex", "pattern": "DEEP_SENTINEL_BUG_MARKER_2026"},
-                },
-            )
-            assert not q_res.is_error, q_res.content
-            q_payload = json.loads(_tool_text(q_res))
-            assert q_payload["receipt"]["artifact_sha256"] == diff_item["handle"]["sha256"]
-            assert any("DEEP_SENTINEL_BUG_MARKER_2026" in str(m) for m in q_payload["result"]["matches"])
+            listing = await session.attachments(sources_only=True)
+            entry = next(entry for entry in listing if entry["uri"] == "evidence/0000")
+            assert entry["size"] == diff_item["size"]
+            page = await session.read("evidence/0000", offset=0, max_bytes=512)
+            assert "large_module.py" in page["content"] and page["next_offset"] == 512
+            assert await session.search_artifact("evidence/0000", "DEEP_SENTINEL_BUG_MARKER_2026", diff_item["handle"]["sha256"])
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
         assert "evidence/0000" in prompt and diff_item["handle"]["sha256"] in prompt
-        with (tmp_path / "ev-client.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
-            asyncio.run(exercise_mcp(task_mcp, stderr))
-        protocol = output.with_suffix(".protocol")
-        protocol.mkdir()
-        (protocol / "prompt.txt").write_bytes(prompt.encode())
-        output.mkdir()
-        raw = json.dumps({"summary": "Found sentinel", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
-        (output / "result.json").write_bytes(raw)
-        doc = {
-            "status": "succeeded",
-            "returncode": 0,
-            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-            "result_sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
+        run_client(exercise_mcp, tmp_path / "ev-client.stderr", task_mcp)
+        raw = dumps({"summary": "Found sentinel", "decision": "approve", "artifacts": {"response": "Approved"}}).encode()
+        return record_result(binding, output, prompt, raw)
 
     monkeypatch.setattr(agents, "invoke", invoke)
     rid = run["run_id"]
-    pending = engine.advance_run(State(state.root), rid)
-    assert pending["status"] == "awaiting_acceptance", pending.get("stop_reason") or pending["node_states"]
-    engine.decide_run(state, rid, "approve", engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"]))
-    record = handoff.export_execution_handoff(state, rid, kind="development-work")
-    assert handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    _approve_pending(state, rid)
+    reopen = _export_review(state, rid)
+    assert reopen()
 
     # 4. Tampering one byte of the sealed spilled evidence or flipping sealed_readonly fails closed everywhere.
     run_dir = state.root / "autopilot/runs" / rid
     assert _grants.external_context(run_dir, run["initial_context"], verify=True)
     bad_ctx = deepcopy(run["initial_context"])
     bad_ctx["spilled_evidence"][0]["handle"]["sealed_readonly"] = False
-    with pytest.raises(ValueError, match="differs from its frozen source"):
+    with raises(ValueError, match="differs from its frozen source"):
         _grants.external_context(run_dir, bad_ctx, verify=True)
-    with pytest.raises(ValueError, match="malformed|handle object"):
+    with raises(ValueError, match="malformed|handle object"):
         _grants.external_context(run_dir, {**run["initial_context"], "spilled_evidence": ["bad"]}, verify=True)
     spilled_path = run_dir / "artifacts/evidence/0000"
-    spilled_path.chmod(0o600)
-    data = bytearray(spilled_path.read_bytes())
-    data[0] ^= 0x01
-    spilled_path.write_bytes(bytes(data))
-    spilled_path.chmod(0o400)
-    with pytest.raises(ValueError, match="changed|digest"):
+    _flip_first_byte(spilled_path)
+    with raises(ValueError, match="changed|digest"):
         _grants.external_context(run_dir, run["initial_context"], verify=True)
-    with pytest.raises(ValueError, match="changed|digest"):
-        handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    with raises(ValueError, match="changed|digest"):
+        reopen()
 
 
-def _install_fan_in_workflow(state: State, tmp_path: Path, name: str) -> tuple[str, str]:
-    source = tmp_path / f"{name}-agent"
-    shutil.copytree(EXAMPLES / "agents/architecture-reviewer", source)
-    doc = json.loads((source / "agent.json").read_text(encoding="utf-8"))
-    doc["id"] = f"{name}-reviewer"
-    doc["roles"] = ["planner", "reviewer"]
-    doc["resources"] = [r for r in doc["resources"] if r["kind"] != "skill"]
-    (source / "agent.json").write_text(json.dumps(doc), encoding="utf-8")
-    agent = agent_definitions.import_bundle(state, source)
-    ref = {"kind": "agent", "id": agent["definition"]["id"], "version": "1.0.0", "digest": agent["digest"]}
-    wf_dir = tmp_path / f"{name}-wf"
-    wf_dir.mkdir()
-    nodes = [
-        {"id": "spec-a", "ref": ref, "role": "planner", "permissions": deepcopy(READ),
-         "depends_on": [], "inputs": {"task": {"input": "task"}}},
-        {"id": "spec-b", "ref": ref, "role": "planner", "permissions": deepcopy(READ),
-         "depends_on": [], "inputs": {"task": {"input": "task"}}},
-        {"id": "synth", "ref": ref, "role": "reviewer", "permissions": deepcopy(READ),
-         "depends_on": ["spec-a", "spec-b"], "inputs": {"task": {"input": "task"}}},
-    ]
-    (wf_dir / "workflow.json").write_text(json.dumps({
-        "schema_version": 1, "id": name, "version": "1.0.0", "description": "Fan-in spill test workflow",
-        "permissions": READ, "limits": LIMITS, "inputs": ["task"],
-        "outputs": {"result": {"node": "synth", "output": "result"}}, "nodes": nodes, "resources": [],
-    }), encoding="utf-8")
-    wf = workflows.import_bundle(state, wf_dir)
-    return name, wf["digest"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
-@pytest.mark.parametrize("owner_receipts", [True, False])
+@_linux_stdio
+@mark.parametrize("owner_receipts", [True, False])
 def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
-    scoped, tmp_path: Path, monkeypatch, source_task_mcp, owner_receipts: bool,
+    state, tmp_path: Path, monkeypatch, source_task_mcp, owner_receipts: bool,
 ):
     """Oversized multi-specialist upstream outputs spill to sealed ArtifactHandles in task-mcp mode."""
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
 
     from ergora.autopilot.attempts import _agent_receipts
     from ergora.autopilot.coordination import engine, observer_input
 
-    state, _, _ = scoped
-    wf_id, wf_digest = _install_fan_in_workflow(state, tmp_path, f"fanin-{'owner' if owner_receipts else 'std'}")
+    wf_id, wf_digest = install_fan_in_workflow(state, tmp_path, f"fanin-{'owner' if owner_receipts else 'std'}")
     filler = "Analysis finding line " + ("z" * 80) + "\n"
     spec_a_body = "# Kernel Specialist\n" + (filler * 460) + "SENTINEL_ALPHA_KERNEL_OPT = 42\n"
     spec_b_body = "# Memory Specialist\n" + (filler * 450) + "SENTINEL_BETA_MEMORY_OPT = 99\n"
@@ -2879,14 +2583,10 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
     observed_synth: dict[str, object] = {}
 
     async def exercise_synth_mcp(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            tool_names = sorted(item.name for item in (await session.list_tools()).tools)
+        async with stdio_session(server, stderr) as session:
+            tool_names = sorted(session.tools)
             assert tool_names == ["list", "query", "read"]
-            listing = json.loads(_tool_text(await session.call_tool("list", {"path": "upstream"})))["files"]
+            listing = await session.files(path="upstream")
             assert len(listing) >= 1
             uris = [entry["uri"] for entry in listing]
             observed_synth["uris"] = uris
@@ -2894,65 +2594,31 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
             for entry in listing:
                 uri = entry["uri"]
                 assert uri.startswith("upstream/run-") and uri.endswith(".md")
-                page = json.loads(_tool_text(await session.call_tool("read", {"path": uri, "offset": 0, "max_bytes": 512})))
+                page = await session.read(uri, offset=0, max_bytes=512)
                 assert page["content"] and page["next_offset"] == 512
-                q_res = await session.call_tool(
-                    "query",
-                    {
-                        "uri": uri,
-                        "adapter": "structured_filter",
-                        "query": {"mode": "regex", "pattern": "SENTINEL_ALPHA_KERNEL_OPT"},
-                    },
-                )
-                assert not q_res.is_error, q_res.content
-                q_payload = json.loads(_tool_text(q_res))
-                assert q_payload["receipt"]["artifact_sha256"] == entry["sha256"]
-                if any("SENTINEL_ALPHA_KERNEL_OPT" in str(m) for m in q_payload["result"]["matches"]):
+                if await session.search_artifact(uri, "SENTINEL_ALPHA_KERNEL_OPT", entry["sha256"]):
                     found_alpha = True
             assert found_alpha
 
-    async def touch_mcp(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
-
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
         if "Target Leaf: root/spec-a" in prompt:
-            with (tmp_path / f"spec-a-{owner_receipts}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
-                asyncio.run(touch_mcp(task_mcp, stderr))
-            raw = json.dumps({"summary": "Kernel specialist findings", "artifacts": {"response": spec_a_body}}).encode()
+            run_client(touch_mcp, tmp_path / f"spec-a-{owner_receipts}.stderr", task_mcp)
+            raw = dumps({"summary": "Kernel specialist findings", "artifacts": {"response": spec_a_body}}).encode()
         elif "Target Leaf: root/spec-b" in prompt:
-            with (tmp_path / f"spec-b-{owner_receipts}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
-                asyncio.run(touch_mcp(task_mcp, stderr))
-            raw = json.dumps({"summary": "Memory specialist findings", "artifacts": {"response": spec_b_body}}).encode()
+            run_client(touch_mcp, tmp_path / f"spec-b-{owner_receipts}.stderr", task_mcp)
+            raw = dumps({"summary": "Memory specialist findings", "artifacts": {"response": spec_b_body}}).encode()
         else:
             assert "Target Leaf: root/synth" in prompt
             assert len(prompt.encode("utf-8")) <= 65_536
             assert "Verified Response Spilled to Task MCP" in prompt
             assert "SENTINEL_ALPHA_KERNEL_OPT" not in prompt
             observed_synth["prompt_bytes"] = len(prompt.encode("utf-8"))
-            with (tmp_path / f"synth-{owner_receipts}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
-                asyncio.run(exercise_synth_mcp(task_mcp, stderr))
-            raw = json.dumps({
+            run_client(exercise_synth_mcp, tmp_path / f"synth-{owner_receipts}.stderr", task_mcp)
+            raw = dumps({
                 "summary": "Synthesized both specialists", "decision": "approve",
                 "artifacts": {"response": "Approved synthesis after reading spilled upstream artifacts."},
             }).encode()
-        protocol = output.with_suffix(".protocol")
-        protocol.mkdir()
-        (protocol / "prompt.txt").write_bytes(prompt.encode())
-        output.mkdir()
-        (output / "result.json").write_bytes(raw)
-        (output / "stdout.txt").write_bytes(b"")
-        doc = {
-            "status": "succeeded",
-            "returncode": 0,
-            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-            "result_sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
+        return record_result(binding, output, prompt, raw, transcript=b"")
 
     monkeypatch.setattr(agents, "invoke", invoke)
     run = engine.start_run(
@@ -2975,8 +2641,8 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
     assert observed_synth.get("uris")
 
     # Cold verification succeeds across handoff, observer_input, and _agent_receipts.
-    record = handoff.export_execution_handoff(state, rid, kind="development-work")
-    assert handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
+    reopen = _export_review(state, rid)
+    assert reopen()
     observed = observer_input.read(State(state.root), "demo", rid, wf_digest)
     assert observed["run"] == rid
 
@@ -2985,96 +2651,51 @@ def test_task_mcp_spills_oversized_upstream_leaf_responses_and_verifies_cold(
     spilled_files = sorted((run_dir / "artifacts/upstream").glob("run-*.md"))
     assert spilled_files
     spilled_path = spilled_files[0]
-    spilled_path.chmod(0o600)
-    data = bytearray(spilled_path.read_bytes())
-    data[0] ^= 0x01
-    spilled_path.write_bytes(bytes(data))
-    spilled_path.chmod(0o400)
+    _flip_first_byte(spilled_path)
     synth_leaf = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/synth")
-    with pytest.raises(ValueError, match="changed|digest"):
+    with raises(ValueError, match="changed|digest"):
         _agent_receipts.verify_agent_leaf(State(state.root), run, synth_leaf)
-    with pytest.raises(ValueError, match="changed|digest"):
-        handoff.inspect_handoff(State(state.root), rid, record["handoff_id"])
-    with pytest.raises(ValueError, match="changed|digest"):
+    with raises(ValueError, match="changed|digest"):
+        reopen()
+    with raises(ValueError, match="changed|digest"):
         observer_input.read(State(state.root), "demo", rid, wf_digest)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP requires Linux")
-def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tmp_path: Path, monkeypatch, source_task_mcp):
+@_linux_stdio
+def test_text_only_and_manifest_overflow_fail_closed_without_spilling(state, tmp_path: Path, monkeypatch, source_task_mcp):
     """text-only mode and sub-manifest prompt ceilings still fail closed with PromptCapacityError."""
-    from mcp import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    from ergora.autopilot.coordination import engine
-
-    state, _, _ = scoped
-    wf_id, _ = _install_fan_in_workflow(state, tmp_path, "fanin-failclosed")
+    wf_id, _ = install_fan_in_workflow(state, tmp_path, "fanin-failclosed")
     big_body = "Finding " + ("q" * 45_000)
-
-    async def touch_mcp(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp=None, **kwargs):
         if task_mcp is not None:
-            with (tmp_path / f"fc-{output.name}.stderr").open("w", encoding="utf-8", newline="\n") as stderr:
-                asyncio.run(touch_mcp(task_mcp, stderr))
-        raw = json.dumps({"summary": "Big specialist output", "artifacts": {"response": big_body}}).encode()
-        protocol = output.with_suffix(".protocol")
-        protocol.mkdir()
-        (protocol / "prompt.txt").write_bytes(prompt.encode())
-        output.mkdir()
-        (output / "result.json").write_bytes(raw)
-        (output / "stdout.txt").write_bytes(b"")
-        doc = {
-            "status": "succeeded",
-            "returncode": 0,
-            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-            "result_sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        return agents.record_telemetry(doc, output, agents.agent_backends.for_binding(binding))
+            run_client(touch_mcp, tmp_path / f"fc-{output.name}.stderr", task_mcp)
+        raw = dumps({"summary": "Big specialist output", "artifacts": {"response": big_body}}).encode()
+        return record_result(binding, output, prompt, raw, transcript=b"")
 
     monkeypatch.setattr(agents, "invoke", invoke)
-    # 1. text-only never spills and fails closed on upstream prompt capacity overflow.
-    run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo", "workflow": wf_id, "goal": "Overflow in text-only",
-            "mode": "text-only", "budget": {"max_prompt_bytes": 65_536}, "auto_accept": True,
-        },
-    )
-    assert run["status"] == "failed"
-    assert "prompt limit" in (run.get("stop_reason") or "").lower()
-    assert not (state.root / "autopilot/runs" / run["run_id"] / "artifacts/upstream").exists()
+    def start(goal, *, mode="task-mcp", limit=65_536, advance=True):
+        return engine.start_run(
+            state,
+            raw_config={"project": "demo", "workflow": wf_id, "goal": goal, "mode": mode,
+                        "budget": {"max_prompt_bytes": limit}, "auto_accept": True},
+            options=engine.StartOptions(auto_advance=advance),
+        )
 
-    # 2. task-mcp where even compact manifest cannot fit leaves zero spilled files and fails closed.
-    probe_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo", "workflow": wf_id, "goal": "Tight manifest ceiling check",
-            "mode": "task-mcp", "budget": {"max_prompt_bytes": 65_536}, "auto_accept": True,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
+    def assert_no_spill(run):
+        assert run["status"] == "failed", run.get("stop_reason")
+        assert "prompt limit" in (run.get("stop_reason") or "").lower()
+        assert not (state.root / "autopilot/runs" / run["run_id"] / "artifacts/upstream").exists()
+
+    assert_no_spill(start("Overflow in text-only", mode="text-only"))
+    probe_run = start("Tight manifest ceiling check", advance=False)
     composition = workflows.inspect_manifest(
         state.root / "autopilot/runs" / probe_run["run_id"] / "manifest", material=True,
     )["composition"]
     synth_leaf = next(leaf for leaf in probe_run["leaves"] if leaf["path"] == "root/synth")
     base_bytes = _capacity.compute_leaf_prompt_budget(probe_run, composition, synth_leaf)["base_compiled_bytes"]
-    tight_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo", "workflow": wf_id, "goal": "Tight manifest ceiling check",
-            "mode": "task-mcp", "budget": {"max_prompt_bytes": base_bytes + 128}, "auto_accept": True,
-        },
-    )
-    assert tight_run["status"] == "failed", tight_run.get("stop_reason")
-    assert "prompt limit" in (tight_run.get("stop_reason") or "").lower()
-    assert not (state.root / "autopilot/runs" / tight_run["run_id"] / "artifacts/upstream").exists()
+    assert_no_spill(start("Tight manifest ceiling check", limit=base_bytes + 128))
 
     # 3. Spill candidate filter excludes tool leaves, net-negative tiny responses, and >16 MiB cumulative spills.
     from ergora.autopilot.attempts import _agent_receipts
@@ -3093,26 +2714,15 @@ def test_text_only_and_manifest_overflow_fail_closed_without_spilling(scoped, tm
     assert _upstream._eligible_spill_candidates([e_tool, e_tiny, e_big]) == [2]
 
     # Cumulative byte cap check (monkeypatched cap) fails closed with PromptCapacityError without writing files.
-    cap_run = engine.start_run(
-        state,
-        raw_config={
-            "project": "demo", "workflow": wf_id, "goal": "Cumulative spill cap check",
-            "mode": "task-mcp", "budget": {"max_prompt_bytes": 65_536}, "auto_accept": True,
-        },
-        options=engine.StartOptions(auto_advance=False),
-    )
+    cap_run = start("Cumulative spill cap check", advance=False)
     with monkeypatch.context() as mp:
         mp.setattr(_grants, "MAX_SPILLED_UPSTREAM_BYTES", 40_000)
         cap_done = engine.advance_run(state, cap_run["run_id"])
-    assert cap_done["status"] == "failed"
-    assert "prompt limit" in (cap_done.get("stop_reason") or "").lower()
-    assert not (state.root / "autopilot/runs" / cap_run["run_id"] / "artifacts/upstream").exists()
+    assert_no_spill(cap_done)
 
 
 def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
     import sqlite3
-
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 
     limit = 9_216
     bounded_desc = task_mcp._read_tool_description(limit)
@@ -3134,7 +2744,7 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
     for idx in range(55):
         payloads[f"long/{'segment-' * 10}{idx:03d}.txt"] = (f"line-{idx} hit\n" * 4).encode("utf-8")
 
-    scope_doc = _seal_repo_view(tmp_path, "repo-view", payloads, max_response_bytes=limit)
+    scope_doc = seal_repo_view(tmp_path, "repo-view", payloads, max_response_bytes=limit)
 
     # Register quote-heavy text and SQLite external artifacts for query() ceiling checks.
     grant_root = tmp_path / "external-grant"
@@ -3149,14 +2759,12 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
             [(i, f'row-{i} "quoted\\text"\t中文') for i in range(600)],
         )
         db.commit()
-    store = LocalReadOnlyArtifactStore()
     external = {}
     for name, media in (("quotes.txt", "text/plain"), ("quotes.sqlite", "application/vnd.sqlite3")):
-        handle = store.register(grant_root, name, media_type=media, block_table_dir=tables_dir, provenance={})
-        external["external/" + name] = {"handle": handle, "grant_root": str(grant_root), "block_table_dir": str(tables_dir)}
+        external["external/" + name] = external_grant(grant_root, tables_dir, name, media)
 
     scope_doc.update(tools=["grep", "list", "outline", "query", "read"], external_artifacts=external)
-    view = mcp_view.ResourceView(scope_doc)
+    view = ResourceView(scope_doc)
 
     # 1. read() pagination under max_response_bytes=9216 for escaped ASCII, multi-byte UTF-8, and binary.
     for rel, expected_enc in (
@@ -3180,7 +2788,7 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
             pages += 1
         assert pages >= 2
         assert bytes(reassembled) == payloads[rel]
-        assert hashlib.sha256(reassembled).hexdigest() == page["sha256"] == scope_doc["repo_view"]["files"][rel]["sha256"]
+        assert _sha256(reassembled) == page["sha256"] == scope_doc["repo_view"]["files"][rel]["sha256"]
 
     # 2. list() pagination under max_response_bytes=9216 returns every entry without loss.
     listed_uris: list[str] = []
@@ -3203,15 +2811,7 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
         while (idx := raw.find(b"hit", pos)) >= 0:
             expected_hits.append({"uri": "repo/" + rel, "offset": idx, "line": 1 + raw.count(b"\n", 0, idx)})
             pos = idx + 1
-    collected_hits: list[dict] = []
-    cursor: int | None = 0
-    grep_pages = 0
-    while cursor is not None:
-        page = view.grep("hit", cursor=cursor)
-        assert _wire_size(page) <= limit, (cursor, _wire_size(page), page["scanned_bytes"], page["next_cursor"])
-        collected_hits.extend(page["hits"])
-        cursor = page["next_cursor"]
-        grep_pages += 1
+    collected_hits, _, grep_pages = _collect_grep(view, "hit", limit=limit)
     assert grep_pages >= 2
     assert [{"uri": h["uri"], "offset": h["offset"], "line": h["line"]} for h in collected_hits] == expected_hits
     assert all(
@@ -3230,55 +2830,14 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
     assert sq["result"]["rows"] and sq["result"]["truncated"] is True
 
     for bad_limit in (True, 0, 999_999):
-        with pytest.raises(ValueError, match="max_output_bytes"):
+        with raises(ValueError, match="max_output_bytes"):
             view.query("external/quotes.txt", "structured_filter", {"mode": "lines"}, max_output_bytes=bad_limit)
-
-
-def _json_lines(events) -> bytes:
-    return b"".join(json.dumps(event).encode() + b"\n" for event in events)
-
-
-def _read_transcript(cwd, cid, outputs, response="ok"):
-    tool = "mcp_ergora_task_read"
-    events = [{"event": "init", "conversation_id": cid, "init": {"cwd": str(cwd), "agent": "ergora-task-mcp"}}]
-    for step, text in enumerate(outputs, 1):
-        info = {"name": tool}
-        if text is not None:
-            info["output"] = text
-        events.append({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": cid, "step_index": step, "state": "DONE",
-                "step_type": "tool", "tool_name": tool, "tool_info": info,
-            },
-        })
-    events.append({
-        "event": "result", "conversation_id": cid,
-        "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1, "response": response},
-    })
-    return _json_lines(events)
-
-
-def _record_review(output, prompt, transcript=None):
-    protocol = output.with_suffix(".protocol")
-    protocol.mkdir()
-    (protocol / "prompt.txt").write_bytes(prompt.encode())
-    output.mkdir()
-    if transcript is not None:
-        (output / "stdout.txt").write_bytes(transcript)
-    result = json.dumps({"summary": "ok", "decision": "approve", "artifacts": {"response": "ok"}}).encode()
-    (output / "result.json").write_bytes(result)
-    return {
-        "status": "succeeded", "returncode": 0,
-        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-        "result_sha256": hashlib.sha256(result).hexdigest(),
-    }
 
 
 def test_antigravity_truncated_read_needs_intact_rereads_across_entire_gap(scoped, tmp_path):
     _, prepared, _ = scoped
     evidence = b"E" * 65_504
-    digest = hashlib.sha256(evidence).hexdigest()
+    digest = _sha256(evidence)
     uri = f"operator-evidence/0001/{digest}.txt"
     identity = {"size": len(evidence), "sha256": digest}
     scope = {
@@ -3290,7 +2849,7 @@ def test_antigravity_truncated_read_needs_intact_rereads_across_entire_gap(scope
             "sources": [{"kind": "operator_evidence", "ordinal": 1, "name": "report.txt", **identity}],
         }},
     }
-    scope_sha = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    scope_sha = _sha256(dumps(scope, sort_keys=True, ensure_ascii=False).encode())
     common = {"pid": 12345, "scope_sha256": scope_sha, "success": True}
     audit = [{**common, "method": "tools/list", "tools": ["list", "read"]}]
     outputs = []
@@ -3312,11 +2871,11 @@ def test_antigravity_truncated_read_needs_intact_rereads_across_entire_gap(scope
             "operation": operation, "operation_sha256": _json_digest(operation),
             "read": {"uri": uri, **identity, "offset": offset, "bytes": length},
         })
-        outputs.append(json.dumps(response, indent=2))
+        outputs.append(dumps(response, indent=2))
         return operation["output_sha256"]
 
     def delivered():
-        (tmp_path / "stdout.txt").write_bytes(_read_transcript(tmp_path, "cid-trunc-replay", outputs, "done"))
+        (tmp_path / "stdout.txt").write_bytes(read_transcript(tmp_path, "cid-trunc-replay", outputs, "done"))
         return AntigravityBackend.native_read_output_digests(tmp_path)
 
     full = record_read(0, 65_504)
@@ -3329,38 +2888,14 @@ def test_antigravity_truncated_read_needs_intact_rereads_across_entire_gap(scope
     tail = record_read(25_000, 40_504)
     digests = delivered()
     assert full not in digests and digests == {head, tail}
-    with pytest.raises(ValueError, match="Required scoped resource was not completely read"):
-        mcp_audit.verify_reads(scope, _json_lines(audit), delivered_output_digests=digests)
+    with raises(ValueError, match="Required scoped resource was not completely read"):
+        verify_reads(scope, json_lines(audit), delivered_output_digests=digests)
 
     record_read(7_500, 8_750)
     record_read(16_250, 8_750)
-    coverage = mcp_audit.verify_reads(scope, _json_lines(audit), delivered_output_digests=delivered())
+    coverage = verify_reads(scope, json_lines(audit), delivered_output_digests=delivered())
     assert coverage["attachments"][uri]["covered_bytes"] == 65_504
     assert "intact native read responses" in coverage["basis"]
-
-
-async def _native_attachment_reads(server, stderr):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    read_texts = []
-    async with (
-        stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-        ClientSession(reader, writer) as session,
-    ):
-        await session.initialize()
-        await session.list_tools()
-        for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
-            if entry["inlined_in_prompt"]:
-                continue
-            offset = 0
-            while offset is not None:
-                result = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
-                assert not result.is_error
-                text = _tool_text(result)
-                read_texts.append(text)
-                offset = json.loads(text)["next_offset"]
-    return read_texts
 
 
 def test_antigravity_receipts_enforce_native_delivery_only_for_bounded_scopes(
@@ -3369,30 +2904,23 @@ def test_antigravity_receipts_enforce_native_delivery_only_for_bounded_scopes(
     state, direct, _ = scoped
     request = direct["request"]
     source_dir = tmp_path / "run-input"
-    workflows.prepare_input(
-        state.root, "outer", "1.0.0", request["instance"], request["grant"], b"Review evidence.", source_dir, 30_000,
-    )
-    digest = workflows.inspect_input(source_dir, material=True)["digest"]
+    prepared = review_input(scoped, source_dir, b"Review evidence.")
+    digest = prepared["digest"]
     binding = {"tool": "antigravity-cli", "executable": sys.executable}
 
     def run(*, historical):
         def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
-            with (tmp_path / f"native-{output.name}.stderr").open("w", encoding="utf-8") as stderr:
-                texts = asyncio.run(_native_attachment_reads(task_mcp, stderr))
+            texts = run_client(native_attachment_reads, tmp_path / f"native-{output.name}.stderr", task_mcp)
             outputs = [None] * len(texts) if historical else texts
-            return _record_review(output, prompt, _read_transcript(cwd, "cid-run", outputs))
+            return record_review(output, prompt, read_transcript(cwd, "cid-run", outputs))
 
         with monkeypatch.context() as patch:
             patch.setattr(agents, "invoke", invoke)
             if historical:
                 # Only capture omits the ceiling. Reopen the receipt with the current backend.
                 patch.setattr(AntigravityBackend, "max_task_mcp_response_bytes", lambda self: None)
-            receipt = agent_runs.run_input(
-                state, "demo", source_dir, timeout=30, mode="task-mcp", binding_override=binding,
-                allow_provider_switch=True, reason="Verify native receipt", input_digest=digest,
-            )
-        assert receipt["status"] == "succeeded", receipt.get("error")
-        return receipt["id"], json.loads(Path(receipt["task_mcp"]["scope"]["path"]).read_bytes())
+            receipt = run_review(state, source_dir, binding, digest, "Verify native receipt")
+        return receipt["id"], _read_json(receipt['task_mcp']['scope']['path'])
 
     def verify(run_id):
         return run_delivery.verify_task_mcp_receipt(
@@ -3402,12 +2930,8 @@ def test_antigravity_receipts_enforce_native_delivery_only_for_bounded_scopes(
     bounded_id, bounded = run(historical=False)
     assert bounded["max_response_bytes"] == 9_216
     assert "intact native read responses" in verify(bounded_id)
-    stdout = state.root / "runs" / bounded_id / "stdout.txt"
-    events = [json.loads(line) for line in stdout.read_bytes().splitlines()]
-    first = next(event["step_update"] for event in events if event["event"] == "step_update")
-    first["tool_info"]["output"] = "The tool's output was truncated due to being too long."
-    stdout.write_bytes(_json_lines(events))
-    with pytest.raises(ValueError, match="Required scoped resource was not completely read"):
+    truncate_first_tool_output(state, bounded_id)
+    with raises(ValueError, match="Required scoped resource was not completely read"):
         verify(bounded_id)
 
     historical_id, historical = run(historical=True)
@@ -3435,100 +2959,68 @@ def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_option
     workflows.prepare_input_from_manifest(
         manifest, "root/plan", b'{"goal":"Verify optional card native delivery"}', source_dir, 65_536,
     )
-    digest = workflows.inspect_input(source_dir, material=True)["digest"]
+    digest = inspect_input(source_dir, material=True)["digest"]
     binding = {
         "tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "executable": sys.executable,
     }
 
     async def read_one_optional_card(server, stderr):
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
 
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
-            listed = json.loads(_tool_text(await session.call_tool("list", {})))["files"]
+        async with stdio_session(server, stderr) as session:
+            listed = await session.files()
             card = next(entry for entry in listed if entry.get("optional_reference") is True)
-            result = await session.call_tool("read", {"path": card["uri"], "start_line": 1, "end_line": 5})
-            assert not result.is_error
-            return card["uri"], [_tool_text(result)]
+            await session.read(card["uri"], start_line=1, end_line=5)
+            return card["uri"], session.read_texts
 
     read_uri = {}
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
-        with (tmp_path / f"native-{output.name}.stderr").open("w", encoding="utf-8") as stderr:
-            uri, texts = asyncio.run(read_one_optional_card(task_mcp, stderr))
+        uri, texts = run_client(read_one_optional_card, tmp_path / f"native-{output.name}.stderr", task_mcp)
         read_uri["uri"] = uri
-        return _record_review(output, prompt, _read_transcript(cwd, "cid-opt", texts))
+        return record_review(output, prompt, read_transcript(cwd, "cid-opt", texts))
 
     monkeypatch.setattr(agents, "invoke", invoke)
-    receipt = agent_runs.run_input(
-        state, "demo", source_dir, timeout=30, mode="task-mcp", binding_override=binding,
-        allow_provider_switch=True, reason="Verify optional native receipt", input_digest=digest,
-    )
-    assert receipt["status"] == "succeeded", receipt.get("error")
+    receipt = run_review(state, source_dir, binding, digest, "Verify optional native receipt")
     verified = run_delivery.verify_task_mcp_receipt(
         state, "demo", receipt["id"], input_digest=digest, instance="root/plan",
     )
     assert read_uri["uri"] in verified["coverage"]["optional_references_read"]
     assert verified["coverage"]["optional_references_read"][read_uri["uri"]]["read_bytes"] > 0
 
-    stdout = state.root / "runs" / receipt["id"] / "stdout.txt"
-    events = [json.loads(line) for line in stdout.read_bytes().splitlines()]
-    first = next(event["step_update"] for event in events if event["event"] == "step_update")
-    first["tool_info"]["output"] = "The tool's output was truncated due to being too long."
-    stdout.write_bytes(_json_lines(events))
-    with pytest.raises(ValueError, match="Optional reference read lacks intact native delivery"):
+    truncate_first_tool_output(state, receipt["id"])
+    with raises(ValueError, match="Optional reference read lacks intact native delivery"):
         run_delivery.verify_task_mcp_receipt(
             state, "demo", receipt["id"], input_digest=digest, instance="root/plan",
         )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+@_linux_stdio
 def test_operator_evidence_selector_resolution_audit_and_fail_closed(
     scoped, tmp_path: Path, monkeypatch, source_task_mcp,
 ):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    from ergora.evidence.mcp_cleanup import parse_audit_events
-
     state, direct, _ = scoped
     request = direct["request"]
     evidence = (
-        workflows.OperatorEvidence("notes.txt", b"first notes body"),
-        workflows.OperatorEvidence("notes.txt", b"second notes body"),
-        workflows.OperatorEvidence("summary.txt", b"third summary body"),
+        OperatorEvidence("notes.txt", b"first notes body"),
+        OperatorEvidence("notes.txt", b"second notes body"),
+        OperatorEvidence("summary.txt", b"third summary body"),
     )
     source_dir = tmp_path / "selector-input"
-    workflows.prepare_input(
-        state.root, "outer", "1.0.0", request["instance"], request["grant"],
-        b"Inspect sealed operator evidence.", source_dir, 30_000, operator_evidence=evidence,
-    )
-    prepared = workflows.inspect_input(source_dir, material=True)
+    prepared = review_input(scoped, source_dir, b"Inspect sealed operator evidence.", evidence)
     expected_canonical = {
         ordinal: (
             f"operator-evidence/{ordinal:04d}",
-            f"operator-evidence/{ordinal:04d}/{hashlib.sha256(item.content).hexdigest()}.txt",
-            hashlib.sha256(item.content).hexdigest(),
+            f"operator-evidence/{ordinal:04d}/{_sha256(item.content)}.txt",
+            _sha256(item.content),
             item.content,
         )
         for ordinal, item in enumerate(evidence, 1)
     }
 
     async def exercise(server, stderr):
-        read_outputs: list[str] = []
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
+        async with stdio_session(server, stderr) as session:
 
-            ev_list = json.loads(_tool_text(await session.call_tool("list", {"path": "operator-evidence"})))["files"]
+            ev_list = await session.files(path="operator-evidence")
             assert [entry["selector"] for entry in ev_list] == [
                 "operator-evidence/0001", "operator-evidence/0002", "operator-evidence/0003",
             ]
@@ -3537,63 +3029,31 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
             # Read each operator evidence item strictly by exact scope-local selector (including duplicate display names).
             for ordinal in (1, 2, 3):
                 selector, canonical_uri, digest, raw = expected_canonical[ordinal]
-                res = await session.call_tool("read", {"path": selector})
-                assert not res.is_error, res.content
-                text = _tool_text(res)
-                page = json.loads(text)
-                assert page["uri"] == canonical_uri and page["sha256"] == digest
+                page = await session.read(selector)
+                _assert_fields(page, uri=canonical_uri, sha256=digest)
                 assert page["content"].encode("utf-8") == raw
-                read_outputs.append(text)
 
-            # Read remaining non-inlined skill attachments so verify_task_mcp_receipt checks complete coverage.
-            for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
-                if entry["inlined_in_prompt"] or entry["uri"].startswith("operator-evidence/"):
-                    continue
-                res = await session.call_tool("read", {"path": entry["uri"]})
-                assert not res.is_error
-                read_outputs.append(_tool_text(res))
-
-            # Unknown ordinal and mistyped 65-hex URI fail closed; fuzzy hint suggests canonical URI + selector only.
-            bad_ordinal = await session.call_tool("read", {"path": "operator-evidence/0099"})
-            assert bad_ordinal.is_error
-            assert "Unknown task resource" in _tool_text(bad_ordinal)
-            assert "first notes" not in _tool_text(bad_ordinal) and "second notes" not in _tool_text(bad_ordinal)
-
-            _, canonical_2, _, _ = expected_canonical[2]
-            mistyped_65_hex = canonical_2.replace(".txt", "a.txt")
-            bad_hash = await session.call_tool("read", {"path": mistyped_65_hex})
-            assert bad_hash.is_error
-            err_text = _tool_text(bad_hash)
-            assert "Unknown task resource" in err_text
-            assert f"Closest available URI: {canonical_2} (selector: operator-evidence/0002)" in err_text
-            assert "second notes body" not in err_text
-
-            # Mistyped short selector surfaces canonical URI + exact selector suggestion without auto-selecting.
-            _, canonical_1, _, _ = expected_canonical[1]
-            bad_short = await session.call_tool("read", {"path": "operator-evidence/001"})
-            assert bad_short.is_error
-            short_err = _tool_text(bad_short)
-            assert "Unknown task resource" in short_err
-            assert f"Closest available URI: {canonical_1} (selector: operator-evidence/0001)" in short_err
-            assert "first notes body" not in short_err
-        return read_outputs
+            await session.attachments(skip_evidence=True)
+            error = await session.error("read", path="operator-evidence/0099")
+            assert "Unknown task resource" in error and "first notes" not in error and "second notes" not in error
+            for typo, ordinal in ((expected_canonical[2][1].replace(".txt", "a.txt"), 2), ("operator-evidence/001", 1)):
+                selector, uri, _, raw = expected_canonical[ordinal]
+                error = await session.error("read", path=typo)
+                assert "Unknown task resource" in error
+                assert f"Closest available URI: {uri} (selector: {selector})" in error
+                assert raw.decode() not in error
+            return session.read_texts
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
-        with (tmp_path / "selector.stderr").open("w", encoding="utf-8") as stderr:
-            read_outputs = asyncio.run(exercise(task_mcp, stderr))
-        return _record_review(output, prompt, _read_transcript(cwd, "cid-sel", read_outputs))
+        read_outputs = run_client(exercise, tmp_path / "selector.stderr", task_mcp)
+        return record_review(output, prompt, read_transcript(cwd, "cid-sel", read_outputs))
 
     monkeypatch.setattr(agents, "invoke", invoke)
-    run = agent_runs.run_input(
-        state, "demo", source_dir, timeout=30, mode="task-mcp",
-        binding_override={"tool": "antigravity-cli", "executable": sys.executable},
-        allow_provider_switch=True, reason="Verify operator evidence selectors",
-        input_digest=prepared["digest"],
-    )
-    assert run["status"] == "succeeded", run.get("error")
+    run = run_review(state, source_dir, {"tool": "antigravity-cli", "executable": sys.executable},
+                      prepared["digest"], "Verify operator evidence selectors")
 
     scope_info = run["task_mcp"]["scope"]
-    scope_doc = json.loads(Path(scope_info["path"]).read_bytes())
+    scope_doc = _read_json(scope_info['path'])
     audit_path = Path(run["task_mcp"]["native"]["receipt"])
     audit_raw = audit_path.read_bytes()
     audit_events = parse_audit_events(audit_raw, "Selector audit")
@@ -3617,8 +3077,8 @@ def test_operator_evidence_selector_resolution_audit_and_fail_closed(
     ]
     assert len(failed_reads) == 3
 
-    assert mcp_audit.verify_native(audit_path, scope_info["sha256"])["ready"] is True
-    assert mcp_audit.verify_reads(scope_doc, audit_raw)["attachments"].keys() >= {
+    assert verify_native(audit_path, scope_info["sha256"])["ready"] is True
+    assert verify_reads(scope_doc, audit_raw)["attachments"].keys() >= {
         expected_canonical[i][1] for i in (1, 2, 3)
     }
     verified = run_delivery.verify_task_mcp_receipt(
@@ -3642,27 +3102,8 @@ def test_antigravity_native_read_digests_unicode_sep_errors_and_turn_boundaries(
     pre_payload = {**ok_payload, "content": "before-init"}
     post_payload = {**ok_payload, "content": "after-result"}
 
-    def read_step(idx: int, payload: dict, *, step_cid: str | None = cid, top_cid: str | None = None,
-                  error: object = None, ensure_ascii: bool = True) -> dict:
-        tool_info: dict[str, object] = {
-            "name": "mcp_ergora_task_read",
-            "output": json.dumps(payload, ensure_ascii=ensure_ascii),
-        }
-        if error is not None:
-            tool_info["error"] = error
-        step: dict[str, object] = {
-            "step_index": idx,
-            "state": "DONE",
-            "step_type": "tool",
-            "tool_name": "mcp_ergora_task_read",
-            "tool_info": tool_info,
-        }
-        if step_cid is not None:
-            step["conversation_id"] = step_cid
-        event: dict[str, object] = {"event": "step_update", "step_update": step}
-        if top_cid is not None:
-            event["conversation_id"] = top_cid
-        return event
+    def step(idx, payload, *, step_cid=cid, top_cid=None, error=None, ensure_ascii=True):
+        return read_step(step_cid, idx, dumps(payload, ensure_ascii=ensure_ascii), error=error, top_cid=top_cid)
 
     init_ev = {"event": "init", "conversation_id": cid, "init": {"cwd": str(tmp_path), "agent": "ergora-task-mcp"}}
     result_ev = {
@@ -3674,18 +3115,18 @@ def test_antigravity_native_read_digests_unicode_sep_errors_and_turn_boundaries(
     def write_raw(name: str, events: list[dict]) -> Path:
         out = tmp_path / name
         out.mkdir()
-        raw = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode("utf-8")
+        raw = json_lines(events, ensure_ascii=False)
         (out / "stdout.txt").write_bytes(raw)
         return out
 
     # Unescaped U+2028/U+2029 stays LF-framed; error steps and outside-turn steps earn zero credit.
     out_ok = write_raw("ok", [
-        read_step(0, pre_payload),
+        step(0, pre_payload),
         init_ev,
-        read_step(1, ok_payload, ensure_ascii=False),
-        read_step(2, err_payload, error={"type": "TOOL_ERROR", "message": "failed"}),
+        step(1, ok_payload, ensure_ascii=False),
+        step(2, err_payload, error={"type": "TOOL_ERROR", "message": "failed"}),
         result_ev,
-        read_step(3, post_payload),
+        step(3, post_payload),
     ])
     raw_bytes = (out_ok / "stdout.txt").read_bytes()
     assert "\u2028".encode() in raw_bytes and "\u2029".encode() in raw_bytes
@@ -3696,51 +3137,36 @@ def test_antigravity_native_read_digests_unicode_sep_errors_and_turn_boundaries(
     assert _json_digest(post_payload) not in digests
 
     # Mismatched top-level or nested conversation_id fails closed.
-    out_bad_top = write_raw("bad-top", [init_ev, read_step(1, ok_payload, top_cid="cid-foreign"), result_ev])
-    with pytest.raises(ValueError, match="unknown conversation"):
+    out_bad_top = write_raw("bad-top", [init_ev, step(1, ok_payload, top_cid="cid-foreign"), result_ev])
+    with raises(ValueError, match="unknown conversation"):
         AntigravityBackend.native_read_output_digests(out_bad_top)
 
-    out_bad_step = write_raw("bad-step", [init_ev, read_step(1, ok_payload, step_cid="cid-foreign"), result_ev])
-    with pytest.raises(ValueError, match="unknown conversation"):
+    out_bad_step = write_raw("bad-step", [init_ev, step(1, ok_payload, step_cid="cid-foreign"), result_ev])
+    with raises(ValueError, match="unknown conversation"):
         AntigravityBackend.native_read_output_digests(out_bad_step)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="External artifact block verification uses Linux descriptors")
+@mark.skipif(sys.platform != "linux", reason="External artifact block verification uses Linux descriptors")
 def test_bounded_query_validation_slot_preservation_and_shared_deadline(tmp_path: Path, monkeypatch):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
     grant_root = tmp_path / "grant"
     grant_root.mkdir()
     tables_dir = tmp_path / "tables"
     (grant_root / "rows.txt").write_bytes(b"alpha\nbeta\n")
-    handle = LocalReadOnlyArtifactStore().register(
-        grant_root, "rows.txt", media_type="text/plain", block_table_dir=tables_dir, provenance={},
-    )
+    grant = external_grant(grant_root, tables_dir, "rows.txt")
+    handle = grant["handle"]
     run_id = "1" * 32
     scope_path = tmp_path / f"{run_id}.scope.json"
     queries_dir = tmp_path / f"{run_id}.queries"
     queries_dir.mkdir(mode=0o700)
-    scope_doc = {
-        "schema_version": 1,
-        "kind": "task-mcp-scope",
-        "run_id": run_id,
-        "input_digest": "2" * 64,
-        "instance": "root/review",
-        "tools": ["list", "query", "read"],
-        "max_response_bytes": 9_216,
-        "external_artifacts": {
-            "external/rows.txt": {"handle": handle, "grant_root": str(grant_root), "block_table_dir": str(tables_dir)},
-        },
-        "files": {},
-    }
-    view = mcp_view.ResourceView(scope_doc, scope=scope_path)
+    scope_doc = external_scope(run_id, "2" * 64, {"external/rows.txt": grant})
+    view = ResourceView(scope_doc, scope=scope_path)
 
     # Invalid max_output_bytes and timeout_seconds fail BEFORE claiming any .queries slot.
     for bad_output in (True, 0, 999_999):
-        with pytest.raises(ValueError, match="max_output_bytes"):
+        with raises(ValueError, match="max_output_bytes"):
             view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, max_output_bytes=bad_output)
     for bad_timeout in (True, 0, -1, 31, float("nan")):
-        with pytest.raises(ValueError, match="timeout_seconds"):
+        with raises(ValueError, match="timeout_seconds"):
             view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, timeout_seconds=bad_timeout)
     assert list(queries_dir.iterdir()) == []
 
@@ -3801,15 +3227,13 @@ def test_bounded_query_validation_slot_preservation_and_shared_deadline(tmp_path
         }
 
     monkeypatch.setattr(mcp_view, "query_artifact", slow_query_artifact)
-    with pytest.raises(ValueError, match="Artifact query timed out"):
+    with raises(ValueError, match="Artifact query timed out"):
         view.query("external/rows.txt", "structured_filter", {"mode": "lines"}, timeout_seconds=1.0)
     assert exhaust_calls == 1
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="External artifact block verification uses Linux descriptors")
+@mark.skipif(sys.platform != "linux", reason="External artifact block verification uses Linux descriptors")
 def test_resource_view_rejects_oversized_list_entry_beyond_page_zero_and_null_width(tmp_path: Path):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
     def def_source(idx: int) -> dict:
         return {
             "instance": f"root/branch-{idx:03d}/leaf",
@@ -3821,7 +3245,7 @@ def test_resource_view_rejects_oversized_list_entry_beyond_page_zero_and_null_wi
 
     body = b"small"
     body_b64 = base64.b64encode(body).decode("ascii")
-    body_sha = hashlib.sha256(body).hexdigest()
+    body_sha = _sha256(body)
     files = {
         f"a-{i:03d}.txt": {"size": len(body), "sha256": body_sha, "content_base64": body_b64, "sources": [def_source(0)]}
         for i in range(40)
@@ -3843,17 +3267,16 @@ def test_resource_view_rejects_oversized_list_entry_beyond_page_zero_and_null_wi
         "max_response_bytes": 4_096,
         "files": files,
     }
-    with pytest.raises(ValueError, match="Task resource metadata exceeds the list page limit"):
-        mcp_view.ResourceView(doc_oversized)
+    with raises(ValueError, match="Task resource metadata exceeds the list page limit"):
+        ResourceView(doc_oversized)
 
     # External entry whose serialized size fits next_offset=1 by 1-2 bytes but exceeds next_offset=null/1000.
     grant_root = tmp_path / "grant"
     grant_root.mkdir()
     tables_dir = tmp_path / "tables"
     (grant_root / "item.txt").write_bytes(b"hello")
-    handle = LocalReadOnlyArtifactStore().register(
-        grant_root, "item.txt", media_type="text/plain", block_table_dir=tables_dir, provenance={},
-    )
+    grant = external_grant(grant_root, tables_dir, "item.txt")
+    handle = grant["handle"]
     base_entry = {
         "uri": "ext/",
         "kind": "external_artifact",
@@ -3874,69 +3297,36 @@ def test_resource_view_rejects_oversized_list_entry_beyond_page_zero_and_null_wi
     tight_entry = {**base_entry, "uri": uri}
     assert _wire_size({"files": [tight_entry], "next_offset": 1}) == 4_095
     assert _wire_size({"files": [tight_entry], "next_offset": None}) == 4_098
-    doc_tight = {
-        "schema_version": 1,
-        "kind": "task-mcp-scope",
-        "run_id": "6" * 32,
-        "input_digest": "7" * 64,
-        "instance": "root/review",
-        "tools": ["list", "query", "read"],
-        "max_response_bytes": 4_096,
-        "external_artifacts": {
-            uri: {"handle": handle, "grant_root": str(grant_root), "block_table_dir": str(tables_dir)},
-        },
-        "files": {},
-    }
-    with pytest.raises(ValueError, match="Task resource metadata exceeds the list page limit"):
-        mcp_view.ResourceView(doc_tight)
+    doc_tight = external_scope("6" * 32, "7" * 64, {uri: grant}, limit=4_096)
+    with raises(ValueError, match="Task resource metadata exceeds the list page limit"):
+        ResourceView(doc_tight)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+@_linux_stdio
 def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
     scoped, tmp_path: Path, monkeypatch, source_task_mcp,
 ):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    from ergora.autopilot.coordination import observer_input
-
     state, direct, _ = scoped
     request = direct["request"]
     source_dir = tmp_path / "binding-check-input"
-    workflows.prepare_input(
-        state.root, "outer", "1.0.0", request["instance"], request["grant"], b"Check binding.", source_dir, 30_000,
-    )
-    prepared = workflows.inspect_input(source_dir, material=True)
+    prepared = review_input(scoped, source_dir, b"Check binding.")
 
     async def read_all(server, stderr):
-        async with (
-            stdio_client(StdioServerParameters(**server), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            await session.list_tools()
-            for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
-                if not entry["inlined_in_prompt"]:
-                    assert not (await session.call_tool("read", {"path": entry["uri"]})).is_error
+        async with stdio_session(server, stderr) as session:
+            await session.attachments()
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, *, task_mcp, **kwargs):
-        with (tmp_path / "binding-native.stderr").open("w", encoding="utf-8") as stderr:
-            asyncio.run(read_all(task_mcp, stderr))
-        return _record_review(output, prompt)
+        run_client(read_all, tmp_path / "binding-native.stderr", task_mcp)
+        return record_review(output, prompt)
 
     monkeypatch.setattr(agents, "invoke", invoke)
-    run = agent_runs.run_input(
-        state, "demo", source_dir, timeout=30, mode="task-mcp",
-        binding_override={"tool": "codex"}, allow_provider_switch=True, reason="Test binding guard",
-        input_digest=prepared["digest"],
-    )
-    assert run["status"] == "succeeded", run.get("error")
+    run = run_review(state, source_dir, {"tool": "codex"}, prepared["digest"], "Test binding guard")
     run_id = run["id"]
     with state.connect() as db:
-        original_doc = json.loads(db.execute("SELECT document FROM agent_runs WHERE id=?", (run_id,)).fetchone()[0])
+        original_doc = loads(db.execute("SELECT document FROM agent_runs WHERE id=?", (run_id,)).fetchone()[0])
 
     leaf = next(i for i in prepared["composition"]["instances"] if i["path"] == request["instance"])
-    snapshot_prepared = workflows.inspect_input(state.root / "runs" / (run_id + ".input"), material=True)
+    snapshot_prepared = inspect_input(state.root / "runs" / (run_id + ".input"), material=True)
 
     missing_binding = object()
     malformed_bindings = (
@@ -3956,47 +3346,13 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
         else:
             mutated["binding"] = bad_binding
         with state.connect() as db:
-            db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(mutated), run_id))
-        with pytest.raises(ValueError, match="Invalid run binding"):
+            db.execute("UPDATE agent_runs SET document=? WHERE id=?", (dumps(mutated), run_id))
+        with raises(ValueError, match="Invalid run binding"):
             run_delivery.verify_task_mcp_receipt(
                 state, "demo", run_id, input_digest=prepared["digest"], instance=request["instance"],
             )
-        with pytest.raises(ValueError, match="Invalid run binding"):
+        with raises(ValueError, match="Invalid run binding"):
             observer_input._resources(state, {"run": mutated, "input": snapshot_prepared}, leaf, run_id, "workspace-task-mcp")
-
-
-def _seal_repo_view(tmp_path: Path, name: str, payloads: dict[str, bytes], *, max_response_bytes: int = 65_536):
-    repo_root = tmp_path / name
-    repo_root.mkdir()
-    repo_files: dict[str, dict] = {}
-    for rel, raw in payloads.items():
-        target = repo_root / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
-        target.chmod(0o400)
-        repo_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-    repo_record = {
-        "repository": str((tmp_path / f"{name}-origin").resolve()),
-        "root": str(repo_root.resolve()),
-        "commit": "a" * 40,
-        "paths": None,
-        "files": repo_files,
-    }
-    repo_view = {**repo_record, "materialization_sha256": _json_digest(repo_record)}
-    manifest = _repo_manifest(repo_view)
-    manifest.write_bytes(_canonical_bytes(repo_record))
-    manifest.chmod(0o400)
-    return {
-        "schema_version": 1,
-        "kind": "task-mcp-scope",
-        "run_id": "d" * 32,
-        "input_digest": "e" * 64,
-        "instance": "root/review",
-        "tools": ["grep", "list", "outline", "read"],
-        "max_response_bytes": max_response_bytes,
-        "repo_view": repo_view,
-        "files": {},
-    }
 
 
 def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
@@ -4047,7 +3403,7 @@ def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
     first_boundary_file = first_boundary_prefix + first_boundary_line
     assert first_boundary_file[65_534:65_539] == b"ToKeN"
 
-    scope_doc = _seal_repo_view(
+    scope_doc = seal_repo_view(
         tmp_path,
         "grep-lines",
         {
@@ -4057,7 +3413,7 @@ def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
             "04_boundary.txt": first_boundary_file,
         },
     )
-    view = mcp_view.ResourceView(scope_doc)
+    view = ResourceView(scope_doc)
 
     # 1. Exact 1-based line numbers (consistent across LF, CRLF, and bare CR), original-case preview, and 160/161 clipping.
     full_hits = view.grep("token", ignore_case=True)["hits"]
@@ -4084,15 +3440,12 @@ def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
     mb_hits = [hit for hit in full_hits if hit["uri"] == "repo/03_multiblock.txt"]
     assert (mb_hits[0]["offset"], mb_hits[0]["line"], mb_hits[0]["preview"]) == (65_548, 2_342, "post-split TOKEN")
     straddle_hit = mb_hits[-2]
-    assert straddle_hit["offset"] == 131_070
-    assert straddle_hit["line"] == 2_373
+    _assert_fields(straddle_hit, offset=131070, line=2373)
     assert straddle_hit["preview"].startswith("...") and straddle_hit["preview"].endswith("ToKeN after-boundary")
     assert (mb_hits[-1]["line"], mb_hits[-1]["preview"]) == (2_374, "final TOKEN")
 
     boundary_hit, = [hit for hit in full_hits if hit["uri"] == "repo/04_boundary.txt"]
-    assert boundary_hit["offset"] == 65_534
-    assert boundary_hit["line"] == 4
-    assert boundary_hit["preview"] == "..." + "z" * 151 + "ToKeN end"
+    _assert_fields(boundary_hit, offset=65534, line=4, preview='...' + 'z' * 151 + 'ToKeN end')
 
     # Multi-line literal stays strictly single-line in preview, including when starting on the LF of CRLF (and split across blocks).
     nl_hit, = view.grep("alpha\nbeta")["hits"]
@@ -4117,28 +3470,19 @@ def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
     }
 
     # 2. Mid-file cursor pagination resume matches unpaginated scan identically across every boundary.
-    def collect_all(active_view: mcp_view.ResourceView, *, max_hits: int = 100, max_scan_bytes: int = git_blobs._SCAN_BYTES,
-                    reload_each_page: bool = False) -> tuple[list[dict], int]:
-        collected: list[dict] = []
-        cursor: int | None = 0
-        pages = 0
-        while cursor is not None:
-            current = mcp_view.ResourceView(scope_doc) if reload_each_page else active_view
-            page = current.grep("token", ignore_case=True, cursor=cursor, max_hits=max_hits, max_scan_bytes=max_scan_bytes)
-            assert page["scanned_bytes"] <= max_scan_bytes
-            assert _wire_size(page) <= current.max_response_bytes
-            collected.extend(page["hits"])
-            assert page["next_cursor"] is None or page["next_cursor"] > cursor
-            cursor = page["next_cursor"]
-            pages += 1
-        return collected, pages
+    def collect_all(active_view, *, max_hits=100, max_scan_bytes=git_blobs._SCAN_BYTES, reload_each_page=False):
+        hits, _, pages = _collect_grep(
+            active_view, "token", limit=active_view.max_response_bytes, ignore_case=True,
+            max_hits=max_hits, max_scan_bytes=max_scan_bytes, reload_scope=scope_doc if reload_each_page else None,
+        )
+        return hits, pages
 
     assert collect_all(view, max_hits=1)[0] == full_hits
     assert collect_all(view, max_hits=2, max_scan_bytes=1_024)[0] == full_hits
     assert collect_all(view, max_hits=1, max_scan_bytes=32_770, reload_each_page=True)[0] == full_hits
 
     tight_doc = {**scope_doc, "max_response_bytes": 4_096}
-    tight_view = mcp_view.ResourceView(tight_doc)
+    tight_view = ResourceView(tight_doc)
     tight_hits, tight_pages = collect_all(tight_view, max_hits=100)
     assert tight_pages >= 2
     assert tight_hits == full_hits
@@ -4165,7 +3509,7 @@ def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceili
         b"\xff\xfe\x80\x81 prefix NEEDLE \xc0\xc1\xff\x00\n"
         + b"\xff\xfe" * 35_000 + b"NEEDLE" + b"\x80\x81" * 500
     )
-    scope_doc = _seal_repo_view(
+    scope_doc = seal_repo_view(
         tmp_path,
         "grep-ceiling",
         {
@@ -4176,16 +3520,15 @@ def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceili
         },
         max_response_bytes=limit,
     )
-    view = mcp_view.ResourceView(scope_doc)
+    view = ResourceView(scope_doc)
 
-    hits: list[dict] = []
-    cursor: int | None = 0
+    hits = []
+    cursor = 0
     while cursor is not None:
         page = view.grep("NEEDLE", cursor=cursor)
         assert _wire_size(page) <= limit
         hits.extend(page["hits"])
         cursor = page["next_cursor"]
-
     by_uri: dict[str, list[dict]] = {}
     for hit in hits:
         by_uri.setdefault(hit["uri"], []).append(hit)
@@ -4218,31 +3561,31 @@ def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceili
     assert edge_hits[1]["preview"] == "...\ufffd" + "a" * 153 + "NEEDLE"
 
 
-@pytest.mark.parametrize(
+@mark.parametrize(
     ("limit", "rel_path"),
     [
         (4_096, "/".join(["界" * 60] * 10)),
         (9_216, "/".join(["😀" * 60] * 12)),
     ],
 )
-@pytest.mark.parametrize("match_at_end", [False, True])
+@mark.parametrize("match_at_end", [False, True])
 def test_grep_shrinks_single_hit_preview_when_long_escaped_uri_fits_list_admission(
     tmp_path: Path, limit: int, rel_path: str, match_at_end: bool,
 ):
     payload = (b"\x01" * 70_000 + b"X") if match_at_end else (b"X" + b"\x01" * 70_000)
-    scope_doc = _seal_repo_view(
+    scope_doc = seal_repo_view(
         tmp_path,
         f"grep-tight-{limit}-{'end' if match_at_end else 'start'}",
         {rel_path: payload},
         max_response_bytes=limit,
     )
-    view = mcp_view.ResourceView(scope_doc)
+    view = ResourceView(scope_doc)
 
     page = view.grep("X")
     assert _wire_size(page) <= limit
     hit, = page["hits"]
     expected_offset = 70_000 if match_at_end else 0
-    assert (hit["uri"], hit["offset"], hit["line"]) == ("repo/" + rel_path, expected_offset, 1)
+    _assert_fields(hit, uri='repo/' + rel_path, offset=expected_offset, line=1)
     assert "X" in hit["preview"] and len(hit["preview"]) < mcp_search._GREP_PREVIEW_BYTES
     if match_at_end:
         assert hit["preview"].startswith("...") and hit["preview"].endswith("X")
@@ -4253,8 +3596,8 @@ def test_grep_shrinks_single_hit_preview_when_long_escaped_uri_fits_list_admissi
 def test_grep_reuses_verified_blocks_per_call_and_detects_preview_block_tampering(tmp_path: Path):
     payload = b"x" * 131_072
     sparse = b"MATCH" + b"." * (6 * git_blobs._PAGE_BYTES - 10) + b"MATCH"
-    scope_doc = _seal_repo_view(tmp_path, "grep-cache", {"dense.txt": payload, "sparse.txt": sparse})
-    view = mcp_view.ResourceView(scope_doc)
+    scope_doc = seal_repo_view(tmp_path, "grep-cache", {"dense.txt": payload, "sparse.txt": sparse})
+    view = ResourceView(scope_doc)
     resource = view.contents["repo/dense.txt"]
     assert isinstance(resource, mcp_resources._SnapshotResource)
 
@@ -4272,42 +3615,33 @@ def test_grep_reuses_verified_blocks_per_call_and_detects_preview_block_tamperin
     assert len(read_calls) == 2
 
     # Sparse 6-block scan in a single call must evict old blocks via _prune_block_cache (constant peak <= 3 blocks).
-    sparse_resource = view.contents["repo/sparse.txt"]
-    assert isinstance(sparse_resource, mcp_resources._SnapshotResource)
-    peak_cached = 0
-    original_read_cached = sparse_resource.read_cached
+    def track_cache(resource):
+        assert isinstance(resource, mcp_resources._SnapshotResource)
+        read_cached = resource.read_cached
+        sizes = []
 
-    def tracking_read_cached(start: int, end: int, cache: dict[int, bytes]) -> bytes:
-        nonlocal peak_cached
-        result = original_read_cached(start, end, cache)
-        peak_cached = max(peak_cached, len(cache))
-        return result
+        def track(start, end, cache):
+            result = read_cached(start, end, cache)
+            sizes.append(len(cache))
+            return result
 
-    sparse_resource.read_cached = tracking_read_cached  # type: ignore[method-assign]
+        resource.read_cached = track
+        return sizes
+
+    sizes = track_cache(view.contents["repo/sparse.txt"])
     sparse_page = view.grep("MATCH", cursor=len(payload))
     assert sparse_page["next_cursor"] is None and len(sparse_page["hits"]) == 2
-    assert 1 <= peak_cached <= 3
+    assert 1 <= max(sizes) <= 3
 
     # Resumed scan at cursor=B-1 with a hit at 3*B-10 whose preview reaches block 3 must still peak at <= 3 blocks.
     resumed_sparse = b"." * (3 * git_blobs._PAGE_BYTES - 10) + b"X" + b"." * (3 * git_blobs._PAGE_BYTES + 9)
-    resumed_doc = _seal_repo_view(tmp_path, "grep-cache-resumed", {"resumed.txt": resumed_sparse})
-    resumed_view = mcp_view.ResourceView(resumed_doc)
-    resumed_resource = resumed_view.contents["repo/resumed.txt"]
-    assert isinstance(resumed_resource, mcp_resources._SnapshotResource)
-    resumed_peak = 0
-    orig_resumed_cached = resumed_resource.read_cached
-
-    def track_resumed(start: int, end: int, cache: dict[int, bytes]) -> bytes:
-        nonlocal resumed_peak
-        result = orig_resumed_cached(start, end, cache)
-        resumed_peak = max(resumed_peak, len(cache))
-        return result
-
-    resumed_resource.read_cached = track_resumed  # type: ignore[method-assign]
+    resumed_doc = seal_repo_view(tmp_path, "grep-cache-resumed", {"resumed.txt": resumed_sparse})
+    resumed_view = ResourceView(resumed_doc)
+    resumed_sizes = track_cache(resumed_view.contents["repo/resumed.txt"])
     resumed_page = resumed_view.grep("X", cursor=git_blobs._PAGE_BYTES - 1)
     assert resumed_page["next_cursor"] is None and len(resumed_page["hits"]) == 1
     assert resumed_page["hits"][0]["offset"] == 3 * git_blobs._PAGE_BYTES - 10
-    assert 1 <= resumed_peak <= 3
+    assert 1 <= max(resumed_sizes) <= 3
 
     # Mutate block 0 used by the sniff and preview. The next call must detect it.
     target = Path(scope_doc["repo_view"]["root"]) / "dense.txt"
@@ -4315,13 +3649,11 @@ def test_grep_reuses_verified_blocks_per_call_and_detects_preview_block_tamperin
     with target.open("r+b") as stream:
         stream.write(b"y")
     target.chmod(0o400)
-    with pytest.raises(ValueError, match="block changed"):
+    with raises(ValueError, match="block changed"):
         view.grep("x", cursor=65_536, max_scan_bytes=100)
 
 
 def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
     limit = 9_216
     split_crlf = b"a" * 65_535 + b"\r\nline2\n"
     assert split_crlf[65_535:65_537] == b"\r\n"
@@ -4332,7 +3664,7 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
     multiline_utf8 = "".join(f"line-{i:04d} 中文测试 \"escaped\" \\val\n" for i in range(1, 401)).encode("utf-8")
     mixed_corrupt = b"good-1\ngood-2\n\xff\xfe-bad-line\ngood-4\n"
 
-    scope_doc = _seal_repo_view(
+    scope_doc = seal_repo_view(
         tmp_path,
         "line-native",
         {
@@ -4350,18 +3682,25 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
         },
         max_response_bytes=limit,
     )
-    view = mcp_view.ResourceView(scope_doc)
+    view = ResourceView(scope_doc)
 
     # 1. Empty file: total_lines=0, eof=True; start_line=1 allowed, start_line=2 rejected.
     empty_cases: tuple[dict, ...] = ({}, {"start_line": 1}, {"start_line": 1, "end_line": 5}, {"offset": 0})
     for call_kwargs in empty_cases:
         empty_page = view.read("repo/empty.txt", **call_kwargs)
-        assert empty_page["content"] == ""
-        assert empty_page["encoding"] == "utf-8"
-        assert (empty_page["start_line"], empty_page["end_line"], empty_page["total_lines"]) == (None, None, 0)
-        assert empty_page["next_line"] is None and empty_page["next_offset"] is None and empty_page["eof"] is True
+        _assert_fields(
+            empty_page,
+            content='',
+            encoding='utf-8',
+            start_line=None,
+            end_line=None,
+            total_lines=0,
+            next_line=None,
+            next_offset=None,
+            eof=True,
+        )
         assert "unread_ranges" not in empty_page
-    with pytest.raises(ValueError, match="exceeds file line count"):
+    with raises(ValueError, match="exceeds file line count"):
         view.read("repo/empty.txt", start_line=2)
 
     # 2. Trailing newline vs no trailing newline, CRLF, bare CR, end_line clamping & default start_line=1.
@@ -4374,56 +3713,60 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
         uri = "repo/" + rel
         total = len(expected_lines)
         p1 = view.read(uri, end_line=1)
-        assert (p1["content"], p1["start_line"], p1["end_line"], p1["total_lines"], p1["next_line"], p1["eof"]) == (
-            expected_lines[0], 1, 1, total, 2, False,
-        )
+        _assert_fields(p1, content=expected_lines[0], start_line=1, end_line=1, total_lines=total, next_line=2, eof=False)
         p_rest = view.read(uri, start_line=2, end_line=999)
-        assert p_rest["content"] == "".join(expected_lines[1:])
-        assert (p_rest["start_line"], p_rest["end_line"], p_rest["total_lines"], p_rest["next_line"], p_rest["eof"]) == (
-            2, total, total, None, True,
+        _assert_fields(
+            p_rest,
+            content=''.join(expected_lines[1:]),
+            start_line=2,
+            end_line=total,
+            total_lines=total,
+            next_line=None,
+            eof=True,
         )
-        with pytest.raises(ValueError, match="exceeds file line count"):
+        with raises(ValueError, match="exceeds file line count"):
             view.read(uri, start_line=total + 1)
 
     # 3. Validation errors: bool, <=0, end_line < start_line, combining start_line/end_line with offset.
-    invalid_ranges: tuple[dict, ...] = (
-        {"start_line": 0},
-        {"start_line": -3},
-        {"start_line": True},
-        {"end_line": 0},
-        {"end_line": False},
-        {"start_line": 2, "end_line": 1},
-        {"start_line": 1, "offset": 0},
-        {"end_line": 1, "offset": 0},
-    )
-    for bad_kwargs in invalid_ranges:
-        with pytest.raises(ValueError):
+    for bad_kwargs, reason in (
+        ({"start_line": 0}, "Read start_line at /: 0 is less"),
+        ({"start_line": -3}, "Read start_line at /: -3 is less"),
+        ({"start_line": True}, "Read start_line at /: True is not of type"),
+        ({"end_line": 0}, "Read end_line at /: 0 is less"),
+        ({"end_line": False}, "Read end_line at /: False is not of type"),
+        ({"start_line": 2, "end_line": 1}, "Read end_line must be greater than or equal to start_line"),
+        ({"start_line": 1, "offset": 0}, "Cannot combine start_line/end_line with offset"),
+        ({"end_line": 1, "offset": 0}, "Cannot combine start_line/end_line with offset"),
+    ):
+        with raises(ValueError, match=reason):
             view.read("repo/lf_trailing.txt", **bad_kwargs)
 
     # 4. Split CRLF right across the 64 KiB block boundary: start_line=2 seeks cleanly to byte 65537.
     split_l2 = view.read("repo/split_crlf.txt", start_line=2)
-    assert split_l2["offset"] == 65_537 and split_l2["content"] == "line2\n"
-    assert (split_l2["start_line"], split_l2["end_line"], split_l2["total_lines"], split_l2["eof"]) == (2, 2, 2, True)
+    _assert_fields(split_l2, offset=65537, content='line2\n', start_line=2, end_line=2, total_lines=2, eof=True)
 
     # Unbounded view (omitted max_response_bytes) snaps UTF-8 and never splits the cross-block CRLF.
     unbounded_doc = {k: v for k, v in scope_doc.items() if k != "max_response_bytes"}
-    unbounded_view = mcp_view.ResourceView(unbounded_doc)
+    unbounded_view = ResourceView(unbounded_doc)
     unbounded_p1 = unbounded_view.read("repo/split_crlf.txt")
-    assert unbounded_p1["offset"] == 0 and unbounded_p1["next_offset"] == 65_535
-    assert unbounded_p1["line_truncated"] is True and unbounded_p1["next_line"] is None
+    _assert_fields(unbounded_p1, offset=0, next_offset=65535, line_truncated=True, next_line=None)
     unbounded_p2 = unbounded_view.read("repo/split_crlf.txt", offset=unbounded_p1["next_offset"])
-    assert unbounded_p2["content"] == "\r\nline2\n" and unbounded_p2["eof"] is True
+    _assert_fields(unbounded_p2, content='\r\nline2\n', eof=True)
     assert unbounded_p1["content"].encode() + unbounded_p2["content"].encode() == split_crlf
 
     # Explicit max_response_bytes=65536 strictly enforces the serialized ceiling even on a 65536-byte line.
-    explicit_64k = mcp_view.ResourceView({**scope_doc, "max_response_bytes": 65_536})
+    explicit_64k = ResourceView({**scope_doc, "max_response_bytes": 65_536})
     p64 = explicit_64k.read("repo/long_over_64k.txt")
     assert _wire_size(p64) <= 65_536
     assert p64["line_truncated"] is True and p64["next_offset"] < 65_536
 
+    _check_line_snapping(view, scope_doc, limit, multiline_utf8, long_single_utf8, long_single_over_64k)
+
+
+def _check_line_snapping(view, scope_doc, limit, multiline_utf8, long_single_utf8, long_single_over_64k):
     # 5. Complete-line snapping under max_response_bytes=9216 (and 4096): zero mid-line splits, exact reassembly.
     for page_limit in (9_216, 4_096):
-        paged_view = mcp_view.ResourceView({**scope_doc, "max_response_bytes": page_limit})
+        paged_view = ResourceView({**scope_doc, "max_response_bytes": page_limit})
         reassembled = bytearray()
         next_line: int | None = 1
         pages = 0
@@ -4432,16 +3775,19 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
                 "repo/multiline.txt", start_line=next_line,
             )
             assert _wire_size(page) <= page_limit
-            assert page["encoding"] == "utf-8" and page["total_lines"] == 400
+            _assert_fields(page, encoding='utf-8', total_lines=400)
             assert page["content"].endswith("\n") and "line_truncated" not in page
             assert page["start_line"] == next_line
             assert page["content"].count("\n") == page["end_line"] - page["start_line"] + 1
             reassembled.extend(page["content"].encode("utf-8"))
             if page["eof"]:
-                assert page["next_line"] is None and page["next_offset"] is None
+                _assert_fields(page, next_line=None, next_offset=None)
             else:
-                assert page["next_line"] == page["end_line"] + 1
-                assert page["next_offset"] == page["offset"] + len(page["content"].encode("utf-8"))
+                _assert_fields(
+                    page,
+                    next_line=page['end_line'] + 1,
+                    next_offset=page['offset'] + len(page['content'].encode('utf-8')),
+                )
             next_line = page["next_line"]
             pages += 1
         assert pages >= 3 and bytes(reassembled) == multiline_utf8
@@ -4467,7 +3813,7 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
             reassembled.extend(chunk)
             if page.get("line_truncated"):
                 saw_truncated = True
-                assert page["next_line"] is None and page["eof"] is False
+                _assert_fields(page, next_line=None, eof=False)
                 assert page["next_offset"] is not None and page["next_offset"] > page["offset"]
                 assert not (chunk.endswith(b"\r") and expected_raw[page["next_offset"]:page["next_offset"] + 1] == b"\n")
                 page = view.read(uri, offset=page["next_offset"])
@@ -4475,7 +3821,7 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
                 saw_line_resume = True
                 page = view.read(uri, start_line=page["next_line"])
             else:
-                assert page["eof"] is True and page["next_offset"] is None
+                _assert_fields(page, eof=True, next_offset=None)
                 break
         assert saw_truncated and bytes(reassembled) == expected_raw
         if rel == "long_over_64k.txt":
@@ -4484,109 +3830,54 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
     # 7. Binary & mixed-corrupt files: graceful base64 fallback on bad lines, clean UTF-8 on valid lines.
     bin_page = view.read("repo/binary.bin")
     assert _wire_size(bin_page) <= limit
-    assert bin_page["encoding"] == "base64" and bin_page["eof"] is False
-    assert (bin_page["start_line"], bin_page["end_line"], bin_page["total_lines"], bin_page["next_line"]) == (
-        None, None, None, None,
-    )
+    _assert_fields(bin_page, encoding='base64', eof=False, start_line=None, end_line=None, total_lines=None, next_line=None)
     bin_line_fallback = view.read("repo/mixed_corrupt.txt", start_line=3, end_line=3)
     assert bin_line_fallback["encoding"] == "base64"
     assert base64.b64decode(bin_line_fallback["content"]) == b"\xff\xfe-bad-line\n"
     good_before = view.read("repo/mixed_corrupt.txt", start_line=1, end_line=2)
-    assert good_before["encoding"] == "utf-8" and good_before["content"] == "good-1\ngood-2\n"
-    assert (good_before["start_line"], good_before["end_line"], good_before["total_lines"], good_before["next_line"]) == (
-        1, 2, 4, 3,
+    _assert_fields(
+        good_before,
+        encoding='utf-8',
+        content='good-1\ngood-2\n',
+        start_line=1,
+        end_line=2,
+        total_lines=4,
+        next_line=3,
     )
     good_after = view.read("repo/mixed_corrupt.txt", start_line=4, end_line=4)
-    assert good_after["encoding"] == "utf-8" and good_after["content"] == "good-4\n" and good_after["eof"] is True
-
-    # 8. External artifacts: <= 10 MiB supports line-native read & tamper detection; > 10 MiB rejects start_line cleanly.
-    if sys.platform == "linux":
-        grant_root = tmp_path / "ext-grant"
-        grant_root.mkdir()
-        tables = tmp_path / "ext-tables"
-        spilled = grant_root / "spilled.txt"
-        spilled.write_bytes(b"ext-1\next-2\next-3\n")
-        huge = grant_root / "huge.log"
-        with huge.open("wb") as stream:
-            stream.truncate(11_000_000)
-            stream.seek(0)
-            stream.write(b"first-huge-line\nsecond-huge-line\n")
-        store = LocalReadOnlyArtifactStore()
-        ext_scope = {
-            "schema_version": 1,
-            "kind": "task-mcp-scope",
-            "run_id": "e" * 32,
-            "input_digest": "f" * 64,
-            "instance": "root/review",
-            "tools": ["list", "query", "read"],
-            "max_response_bytes": limit,
-            "external_artifacts": {
-                "external/spilled.txt": {
-                    "handle": store.register(grant_root, "spilled.txt", media_type="text/plain", block_table_dir=tables, provenance={}),
-                    "grant_root": str(grant_root),
-                    "block_table_dir": str(tables),
-                },
-                "external/huge.log": {
-                    "handle": store.register(grant_root, "huge.log", media_type="text/plain", block_table_dir=tables, provenance={}),
-                    "grant_root": str(grant_root),
-                    "block_table_dir": str(tables),
-                },
-            },
-            "files": {},
-        }
-        ext_view = mcp_view.ResourceView(ext_scope)
-        sp_p = ext_view.read("external/spilled.txt", start_line=2, end_line=2)
-        assert (sp_p["content"], sp_p["start_line"], sp_p["end_line"], sp_p["total_lines"], sp_p["next_line"]) == (
-            "ext-2\n", 2, 2, 3, 3,
-        )
-        # Tampering after line index creation is still caught on subsequent reads.
-        spilled.write_bytes(b"ext-1\nTAMPR\next-3\n")
-        with pytest.raises(ValueError, match="block|changed"):
-            ext_view.read("external/spilled.txt", start_line=2, end_line=2)
-        # > 10 MiB external artifact rejects explicit start_line cleanly but still supports default/offset reads.
-        with pytest.raises(ValueError, match="10 MiB"):
-            ext_view.read("external/huge.log", start_line=1)
-        huge_p = ext_view.read("external/huge.log")
-        assert huge_p["offset"] == 0 and huge_p["total_lines"] is None and huge_p["next_line"] is None
-        assert huge_p["start_line"] == 1 and huge_p["eof"] is False
+    _assert_fields(good_after, encoding='utf-8', content='good-4\n', eof=True)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
-def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdio(
-    scoped, tmp_path: Path, source_task_mcp,
-):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+@mark.skipif(sys.platform != "linux", reason="External artifact handles require Linux")
+def test_external_line_paging_and_tamper_detection(tmp_path):
+    grant_root = tmp_path / "ext-grant"
+    grant_root.mkdir()
+    tables = tmp_path / "ext-tables"
+    spilled = grant_root / "spilled.txt"
+    spilled.write_bytes(b"ext-1\next-2\next-3\n")
+    huge = grant_root / "huge.log"
+    with huge.open("wb") as stream:
+        stream.truncate(11_000_000)
+        stream.seek(0)
+        stream.write(b"first-huge-line\nsecond-huge-line\n")
+    grants = {"external/" + name: external_grant(grant_root, tables, name) for name in ("spilled.txt", "huge.log")}
+    ext_view = ResourceView(external_scope("e" * 32, "f" * 64, grants))
+    sp_p = ext_view.read("external/spilled.txt", start_line=2, end_line=2)
+    _assert_fields(sp_p, content='ext-2\n', start_line=2, end_line=2, total_lines=3, next_line=3)
+    # Tampering after line index creation is still caught on subsequent reads.
+    spilled.write_bytes(b"ext-1\nTAMPR\next-3\n")
+    with raises(ValueError, match="block|changed"):
+        ext_view.read("external/spilled.txt", start_line=2, end_line=2)
+    # > 10 MiB external artifact rejects explicit start_line cleanly but still supports default/offset reads.
+    with raises(ValueError, match="10 MiB"):
+        ext_view.read("external/huge.log", start_line=1)
+    huge_p = ext_view.read("external/huge.log")
+    _assert_fields(huge_p, offset=0, total_lines=None, next_line=None, start_line=1, eof=False)
 
-    from ergora.evidence.mcp_cleanup import parse_audit_events
 
-    state, direct, _ = scoped
-    request = direct["request"]
-    # 23+ KiB multi-line evidence (reproducing the >8.5 KiB multi-page incident), empty evidence, and 20+ KiB single line.
-    ev_multiline = "".join(f"metric_row_{i:04d} latency_ms={100 + i * 0.1:.1f} rank=0\n" for i in range(1, 601)).encode("utf-8")
-    assert len(ev_multiline) > 23_000
-    ev_empty = b""
-    ev_long_line = (b"single_long_token_" * 1_200)
-    assert len(ev_long_line) > 20_000 and b"\n" not in ev_long_line
-
-    source_dir = tmp_path / "line-cov-input"
-    workflows.prepare_input(
-        state.root, "outer", "1.0.0", request["instance"], request["grant"],
-        b"Inspect paged required evidence.", source_dir, 30_000,
-        operator_evidence=(
-            workflows.OperatorEvidence("metrics.txt", ev_multiline),
-            workflows.OperatorEvidence("empty.txt", ev_empty),
-            workflows.OperatorEvidence("wide.txt", ev_long_line),
-        ),
-    )
-    prepared = workflows.inspect_input(source_dir, material=True)
-    run_id = "f" * 32
-    scope_path = tmp_path / f"{run_id}.scope.json"
-    scope = mcp_scope.freeze(prepared, run_id, scope_path, max_response_bytes=9_216)
-    scope_doc = json.loads(scope_path.read_bytes())
-
+def _check_out_of_order_line_gaps(scope_path, scope, scope_doc):
     # Part 1: Direct ResourceView out-of-order reads, partial-line gap, and >16 gap coalescing.
-    direct_view = mcp_view.ResourceView.load(scope_path, scope["sha256"])
+    direct_view = ResourceView.load(scope_path, scope["sha256"])
     # Inlined resource does NOT report unread_ranges.
     inlined_uri = next(item["uri"] for item in direct_view.list()["files"] if item["inlined_in_prompt"])
     assert "unread_ranges" not in direct_view.read(inlined_uri)
@@ -4613,7 +3904,7 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
     assert r_fill["unread_ranges"] == []
 
     # Adversarial 25 disjoint gaps coalesce cleanly to <= 16 entries and stay strictly within 4096 bytes.
-    tight_view = mcp_view.ResourceView({**scope_doc, "max_response_bytes": 4_096})
+    tight_view = ResourceView({**scope_doc, "max_response_bytes": 4_096})
     gap_page = None
     for line_no in range(2, 60, 2):
         gap_page = tight_view.read("operator-evidence/0001", start_line=line_no, end_line=line_no)
@@ -4622,17 +3913,37 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
     assert len(gap_page["unread_ranges"]) == 16
     assert gap_page["unread_ranges"][0] == [1, 1] and gap_page["unread_ranges"][-1][1] == 600
 
+
+@_linux_stdio
+def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdio(
+    scoped, tmp_path: Path, source_task_mcp,
+):
+    # 23+ KiB multi-line evidence (reproducing the >8.5 KiB multi-page incident), empty evidence, and 20+ KiB single line.
+    ev_multiline = "".join(f"metric_row_{i:04d} latency_ms={100 + i * 0.1:.1f} rank=0\n" for i in range(1, 601)).encode("utf-8")
+    assert len(ev_multiline) > 23_000
+    ev_empty = b""
+    ev_long_line = (b"single_long_token_" * 1_200)
+    assert len(ev_long_line) > 20_000 and b"\n" not in ev_long_line
+
+    source_dir = tmp_path / "line-cov-input"
+    prepared = review_input(scoped, source_dir, b"Inspect paged required evidence.", (
+        OperatorEvidence("metrics.txt", ev_multiline),
+        OperatorEvidence("empty.txt", ev_empty),
+        OperatorEvidence("wide.txt", ev_long_line),
+    ))
+    run_id = "f" * 32
+    scope_path = tmp_path / f"{run_id}.scope.json"
+    scope = freeze_scope(prepared, run_id, scope_path, max_response_bytes=9_216)
+    scope_doc = _read_json(scope_path)
+
+    _check_out_of_order_line_gaps(scope_path, scope, scope_doc)
+
     # Part 2: Full end-to-end stdio MCP round-trip with line-native paging + verify_reads + Antigravity digest crosscheck.
     audit_path = tmp_path / "line-cov.mcp-native.jsonl"
 
     async def exercise(stderr):
-        read_texts: list[str] = []
-        async with (
-            stdio_client(StdioServerParameters(**task_mcp.launch(scope, audit_path)), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            tools = {t.name: t for t in (await session.list_tools()).tools}
+        async with stdio_session(launch_server(scope, audit_path), stderr, limit=9_216) as session:
+            tools = session.tools
             read_props = list(tools["read"].input_schema["properties"])
             assert read_props[:3] == ["path", "start_line", "end_line"]
 
@@ -4644,68 +3955,40 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
                 args = {"path": "operator-evidence/0001"} if cur_line is None else {
                     "path": "operator-evidence/0001", "start_line": cur_line,
                 }
-                res = await session.call_tool("read", args)
-                assert not res.is_error, res.content
-                raw_text = _tool_text(res)
-                read_texts.append(raw_text)
-                page = json.loads(raw_text)
-                assert len(raw_text.encode()) <= 9_216
+                page = await session.call("read", **args)
                 rebuilt_multi.extend(page["content"].encode("utf-8"))
                 page_count += 1
                 if page["eof"]:
-                    assert page["next_line"] is None and page["unread_ranges"] == []
+                    _assert_fields(page, next_line=None, unread_ranges=[])
                     break
                 assert page["unread_ranges"] == [[page["next_line"], 600]]
                 cur_line = page["next_line"]
             assert page_count >= 3 and bytes(rebuilt_multi) == ev_multiline
 
             # Verify empty required evidence fails verify_reads BEFORE reading, then passes AFTER reading.
-            for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
-                if entry["inlined_in_prompt"] or entry["uri"].startswith("operator-evidence/"):
-                    continue
-                offset: int | None = 0
-                while offset is not None:
-                    res = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
-                    assert not res.is_error
-                    raw_text = _tool_text(res)
-                    read_texts.append(raw_text)
-                    offset = json.loads(raw_text)["next_offset"]
-
-            # Page wide single-line evidence via offset=next_offset when line_truncated=True.
+            await session.attachments(skip_evidence=True, paginate=True)
+            # Wide lines resume by byte offset.
             rebuilt_wide = bytearray()
-            w_res = await session.call_tool("read", {"path": "operator-evidence/0003"})
-            assert not w_res.is_error
+            w_page = await session.read("operator-evidence/0003")
             while True:
-                raw_text = _tool_text(w_res)
-                read_texts.append(raw_text)
-                w_page = json.loads(raw_text)
-                assert len(raw_text.encode()) <= 9_216
                 rebuilt_wide.extend(w_page["content"].encode("utf-8"))
                 if w_page["eof"]:
                     assert w_page["unread_ranges"] == []
                     break
-                assert w_page["line_truncated"] is True and w_page["next_line"] is None
-                assert w_page["unread_ranges"] == [[1, 1]]
-                w_res = await session.call_tool("read", {"path": "operator-evidence/0003", "offset": w_page["next_offset"]})
-                assert not w_res.is_error
+                _assert_fields(w_page, line_truncated=True, next_line=None, unread_ranges=[[1, 1]])
+                w_page = await session.read("operator-evidence/0003", offset=w_page["next_offset"])
             assert bytes(rebuilt_wide) == ev_long_line
 
             # Still missing empty operator-evidence/0002 -> verify_reads fails closed!
-            with pytest.raises(ValueError, match="operator-evidence/0002"):
-                mcp_audit.verify_reads(scope_doc, audit_path.read_bytes())
+            with raises(ValueError, match="operator-evidence/0002"):
+                verify_reads(scope_doc, audit_path.read_bytes())
 
             # Now read empty operator-evidence/0002 -> unread_ranges=[], total_lines=0, eof=True.
-            e_res = await session.call_tool("read", {"path": "operator-evidence/0002"})
-            assert not e_res.is_error
-            e_text = _tool_text(e_res)
-            read_texts.append(e_text)
-            e_page = json.loads(e_text)
-            assert (e_page["total_lines"], e_page["eof"], e_page["unread_ranges"]) == (0, True, [])
+            page = await session.read("operator-evidence/0002")
+            _assert_fields(page, total_lines=0, eof=True, unread_ranges=[])
+            return session.read_texts
 
-        return read_texts
-
-    with (tmp_path / "line-cov.stderr").open("w", encoding="utf-8") as stderr:
-        read_texts = asyncio.run(exercise(stderr))
+    read_texts = run_client(exercise, tmp_path / "line-cov.stderr")
 
     audit_raw = audit_path.read_bytes()
     events = parse_audit_events(audit_raw, "Line-paged audit")
@@ -4714,25 +3997,20 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
     assert any(e["read"]["offset"] > 0 for e in read_events)
     assert all(e["operation"]["offset"] == e["read"]["offset"] for e in read_events)
 
-    assert mcp_audit.verify_native(audit_path, scope["sha256"], expected_tools=scope_doc["tools"])["ready"]
-    assert mcp_cleanup.verify_cleanup(audit_raw, scope["sha256"])["state"] == "closed"
+    assert verify_native(audit_path, scope["sha256"], expected_tools=scope_doc["tools"])["ready"]
+    assert verify_cleanup(audit_raw, scope["sha256"])["state"] == "closed"
 
     # Cross-check intact native read digests (simulating Antigravity stdout.txt).
-    delivered = frozenset(_json_digest(json.loads(text)) for text in read_texts)
-    coverage = mcp_audit.verify_reads(scope_doc, audit_raw, delivered_output_digests=delivered)["attachments"]
+    delivered = frozenset(_json_digest(loads(text)) for text in read_texts)
+    coverage = verify_reads(scope_doc, audit_raw, delivered_output_digests=delivered)["attachments"]
     assert len(coverage) == 6
     assert all(item["covered_bytes"] == item["size"] for item in coverage.values())
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
+@_linux_stdio
 def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
     scoped, tmp_path: Path, source_task_mcp,
 ):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    from ergora.evidence.mcp_cleanup import parse_audit_events
-
     limit = 4_096
     payloads = {
         "README.md": b"intro TOKEN top\n",
@@ -4742,23 +4020,11 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
         "src_extra/c.py": b"sibling TOKEN must not match repo/src\n",
         "tests/test_a.py": b"test TOKEN elsewhere\n",
     }
-    scope_doc = _seal_repo_view(tmp_path, "scoped-grep", payloads, max_response_bytes=limit)
-    view = mcp_view.ResourceView(scope_doc)
+    scope_doc = seal_repo_view(tmp_path, "scoped-grep", payloads, max_response_bytes=limit)
+    view = ResourceView(scope_doc)
 
-    def collect(path: str = "", **kwargs) -> tuple[list[dict], int, int]:
-        hits: list[dict] = []
-        cursor: int | None = 0
-        scanned = 0
-        pages = 0
-        while cursor is not None:
-            page = view.grep("TOKEN", path=path, cursor=cursor, **kwargs)
-            assert _wire_size(page) <= limit
-            hits.extend(page["hits"])
-            scanned += page["scanned_bytes"]
-            assert page["next_cursor"] is None or page["next_cursor"] > cursor
-            cursor = page["next_cursor"]
-            pages += 1
-        return hits, scanned, pages
+    def collect(path="", **options):
+        return _collect_grep(view, "TOKEN", limit=limit, path=path, **options)
 
     all_hits, _, _ = collect()
     repo_hits, _, _ = collect("repo")
@@ -4776,18 +4042,18 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
     assert src_hits == [h for h in all_hits if h["uri"].startswith("repo/src/")]
     assert all(h["uri"] in ("repo/src/a.py", "repo/src/sub/b.py") for h in src_hits)
     assert src_scanned > 0
-    full_src_page = mcp_view.ResourceView({**scope_doc, "max_response_bytes": 65_536}).grep("TOKEN", path="repo/src")
+    full_src_page = ResourceView({**scope_doc, "max_response_bytes": 65_536}).grep("TOKEN", path="repo/src")
     assert full_src_page["scanned_bytes"] == len(payloads["src/a.py"]) + len(payloads["src/sub/b.py"])
 
     # Exact single-file scope + small max_hits pagination.
     file_hits, _, file_pages = collect("repo/src/sub/b.py", max_hits=1)
     assert file_pages == 2
     assert file_hits == [{"uri": "repo/src/sub/b.py", "offset": 12, "line": 2, "preview": "sub-2 TOKEN nested"}]
-    with pytest.raises(ValueError):
+    with raises(ValueError, match="Search cursor at /: 26 is greater than the maximum of 25"):
         view.grep("TOKEN", path="repo/src/sub/b.py", cursor=len(payloads["src/sub/b.py"]) + 1)
 
     # Empty repo_view accepts path="" and path="repo".
-    empty_repo_view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "empty-grep", {}, max_response_bytes=limit))
+    empty_repo_view = ResourceView(seal_repo_view(tmp_path, "empty-grep", {}, max_response_bytes=limit))
     for p in ("", "repo"):
         assert empty_repo_view.grep("TOKEN", path=p) == {"hits": [], "scanned_bytes": 0, "next_cursor": None}
 
@@ -4809,47 +4075,33 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
         "repo/nonexistent",
         "a" * 1_200,
     ):
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Task MCP resource requires a portable relative path|Unknown repository path|Expected a valid repository path"):
             view.grep("TOKEN", path=bad_path)
-    with pytest.raises(ValueError, match="did you mean 'repo/src/a.py'"):
+    with raises(ValueError, match="did you mean 'repo/src/a.py'"):
         view.grep("TOKEN", path="src/a.py")
-    with pytest.raises(ValueError):
+    with raises(ValueError, match="Expected a valid repository path"):
         view.grep("TOKEN", path=123)  # type: ignore[arg-type]
 
     # End-to-end stdio MCP round-trip verifying tool schema, scoped grep, error handling, and audit receipts.
     scope_path = tmp_path / "scoped-grep.scope.json"
-    scope_bytes = json.dumps(scope_doc, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    scope_bytes = dumps(scope_doc, sort_keys=True, ensure_ascii=False).encode("utf-8")
     scope_path.write_bytes(scope_bytes)
-    scope_sha = hashlib.sha256(scope_bytes).hexdigest()
+    scope_sha = _sha256(scope_bytes)
     audit_path = tmp_path / "scoped-grep.mcp-native.jsonl"
 
     async def exercise(stderr):
-        cfg = task_mcp.launch({"path": str(scope_path), "sha256": scope_sha}, audit_path)
-        async with (
-            stdio_client(StdioServerParameters(**cfg), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-            tools = {t.name: t for t in (await session.list_tools()).tools}
+        cfg = launch_server({"path": str(scope_path), "sha256": scope_sha}, audit_path)
+        async with stdio_session(cfg, stderr) as session:
+            tools = session.tools
             assert "path" in tools["grep"].input_schema["properties"]
             assert "symbol" in tools["read"].input_schema["properties"]
-            outline = await session.call_tool("outline", {"path": "repo/nav.py"})
-            assert not outline.is_error and json.loads(_tool_text(outline))["symbols"][0]["name"] == "f"
-            selected = await session.call_tool("read", {"path": "repo/nav.py", "symbol": "f"})
-            assert not selected.is_error and json.loads(_tool_text(selected))["content"] == "def f():\n    return 1\n"
+            assert (await session.call("outline", path="repo/nav.py"))["symbols"][0]["name"] == "f"
+            assert (await session.read("repo/nav.py", symbol="f"))["content"] == "def f():\n    return 1\n"
+            assert (await session.call("grep", literal="TOKEN", path="repo/src/sub"))["hits"] == file_hits
+            assert (await session.call("grep", literal="TOKEN", path=""))["hits"]
+            await session.error("grep", literal="TOKEN", path="../escape")
 
-            res_scoped = await session.call_tool("grep", {"literal": "TOKEN", "path": "repo/src/sub"})
-            assert not res_scoped.is_error
-            assert json.loads(_tool_text(res_scoped))["hits"] == file_hits
-
-            res_empty = await session.call_tool("grep", {"literal": "TOKEN", "path": ""})
-            assert not res_empty.is_error and json.loads(_tool_text(res_empty))["hits"]
-
-            res_bad = await session.call_tool("grep", {"literal": "TOKEN", "path": "../escape"})
-            assert res_bad.is_error
-
-    with (tmp_path / "scoped-grep.stderr").open("w", encoding="utf-8") as stderr:
-        asyncio.run(exercise(stderr))
+    run_client(exercise, tmp_path / "scoped-grep.stderr")
 
     audit_raw = audit_path.read_bytes()
     events = parse_audit_events(audit_raw, "Scoped grep audit")
@@ -4857,24 +4109,22 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
     assert "read" not in outline_event
     symbol_event, = [e for e in events if e.get("tool") == "read"]
     assert symbol_event["read"]["offset"] == 9 and symbol_event["read"]["bytes"] == len(b"def f():\n    return 1\n")
-    assert mcp_audit.verify_reads(scope_doc, audit_raw)["attachments"] == {}
+    assert verify_reads(scope_doc, audit_raw)["attachments"] == {}
     symbol_event["read"]["slice_sha256"] = "0" * 64
     symbol_event["receipt_sha256"] = _json_digest(symbol_event["read"])
-    with pytest.raises(ValueError, match="fixed scope"):
-        mcp_audit.verify_reads(scope_doc, b"".join(_canonical_bytes(e) + b"\n" for e in events))
+    with raises(ValueError, match="fixed scope"):
+        verify_reads(scope_doc, b"".join(_canonical_bytes(e) + b"\n" for e in events))
     grep_ops = [e["operation"] for e in events if e.get("tool") == "grep"]
     assert [(op["success"], op["uri"]) for op in grep_ops] == [
         (True, "repo/src/sub"),
         (True, "repo"),
         (False, "../escape"),
     ]
-    assert mcp_audit.verify_native(audit_path, scope_sha, expected_tools=scope_doc["tools"])["ready"]
-    assert mcp_cleanup.verify_cleanup(audit_raw, scope_sha)["state"] == "closed"
+    assert verify_native(audit_path, scope_sha, expected_tools=scope_doc["tools"])["ready"]
+    assert verify_cleanup(audit_raw, scope_sha)["state"] == "closed"
 
 
-def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(scoped, tmp_path: Path):
-    from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-
+def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds(scoped, tmp_path: Path):
     state, direct, _ = scoped
     request = direct["request"]
 
@@ -4883,23 +4133,23 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(s
     workflows.prepare_input(
         state.root, "outer", "1.0.0", request["instance"], request["grant"],
         b"Check empty file verification.", empty_input, 30_000,
-        operator_evidence=(workflows.OperatorEvidence("empty.txt", b""),),
+        operator_evidence=(OperatorEvidence("empty.txt", b""),),
     )
     run_id = "9" * 32
     run_input = tmp_path / f"{run_id}.input"
     shutil.copytree(empty_input, run_input)
-    empty_prepared = workflows.inspect_input(run_input, material=True)
+    empty_prepared = inspect_input(run_input, material=True)
     empty_scope_path = tmp_path / f"{run_id}.scope.json"
-    empty_scope = mcp_scope.freeze(empty_prepared, run_id, empty_scope_path, reference_input=True, max_response_bytes=9_216)
-    empty_view = mcp_view.ResourceView.load(empty_scope_path, empty_scope["sha256"])
+    empty_scope = freeze_scope(empty_prepared, run_id, empty_scope_path, reference_input=True, max_response_bytes=9_216)
+    empty_view = ResourceView.load(empty_scope_path, empty_scope["sha256"])
     empty_uri = empty_view._evidence_selectors["operator-evidence/0001"]
     (run_input / "assets" / empty_uri).unlink()
-    with pytest.raises((ValueError, FileNotFoundError)):
+    with raises((ValueError, FileNotFoundError), match="No such file or directory"):
         empty_view.read("operator-evidence/0001")
     assert empty_uri not in empty_view._read_spans
 
     # 2. Malformed byte before newline is NOT trimmed as incomplete UTF-8; 1-byte line-mode refuses split CRLF/UTF-8.
-    edge_doc = _seal_repo_view(
+    edge_doc = seal_repo_view(
         tmp_path,
         "edge-utf8",
         {
@@ -4911,13 +4161,13 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(s
         },
         max_response_bytes=4_096,
     )
-    edge_view = mcp_view.ResourceView(edge_doc)
+    edge_view = ResourceView(edge_doc)
     bad_line = edge_view.read("repo/bad_tail.txt", start_line=1, end_line=1)
     assert bad_line["encoding"] == "base64" and base64.b64decode(bad_line["content"]) == b"ok\xff\n"
     assert bad_line["next_offset"] == 4 and "line_truncated" not in bad_line
-    with pytest.raises(ValueError, match="too small"):
+    with raises(ValueError, match="too small"):
         edge_view.read("repo/crlf_start.txt", start_line=1, max_bytes=1)
-    with pytest.raises(ValueError, match="too small"):
+    with raises(ValueError, match="too small"):
         edge_view.read("repo/utf8_start.txt", start_line=1, max_bytes=1)
     # Malformed lead byte (b"\xc3A\n") is not a valid split UTF-8 char and falls back cleanly to base64.
     bad_lead = edge_view.read("repo/bad_lead.txt", start_line=1, max_bytes=1)
@@ -4930,45 +4180,32 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(s
     # 3. Non-monotone unread_ranges transition: closing a gap makes 2 complete lines fit even when 1 line exceeds limit.
     non_mono_body = ("x" * 3_640 + "\n" + "\n" + "z" * 80 + "\n" + "d\n" + "e\n").encode("utf-8")
     nm_input = tmp_path / "non-mono-input"
-    workflows.prepare_input(
-        state.root, "outer", "1.0.0", request["instance"], request["grant"],
-        b"Test non-monotone gap closure.", nm_input, 30_000,
-        operator_evidence=(workflows.OperatorEvidence("gap.txt", non_mono_body),),
-    )
+    prepared = review_input(scoped, nm_input, b"Test non-monotone gap closure.", (OperatorEvidence("gap.txt", non_mono_body),))
     nm_scope_path = tmp_path / "non-mono.scope.json"
-    mcp_scope.freeze(workflows.inspect_input(nm_input, material=True), "8" * 32, nm_scope_path, max_response_bytes=4_096)
-    nm_doc = json.loads(nm_scope_path.read_bytes())
-    mixed_uri = "definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/references/mixed.bin"
-    mixed_raw = b"a\n\xff\n"
-    nm_doc["files"][mixed_uri] = {
-        "size": len(mixed_raw),
-        "sha256": hashlib.sha256(mixed_raw).hexdigest(),
-        "content_base64": base64.b64encode(mixed_raw).decode("ascii"),
-        "sources": deepcopy(
-            nm_doc["files"]["definitions/agent/architecture-reviewer/1.0.0/skills/architecture-evidence/references/leaf.bin"]["sources"]
-        ),
-    }
-    nm_view = mcp_view.ResourceView(nm_doc)
+    freeze_scope(prepared, "8" * 32, nm_scope_path, max_response_bytes=4_096)
+    nm_doc = _read_json(nm_scope_path)
+    mixed_uri = add_skill_attachment(nm_doc, "mixed.bin", b"a\n\xff\n")
+    nm_view = ResourceView(nm_doc)
     nm_view.read("operator-evidence/0001", start_line=3, end_line=4)
     p12 = nm_view.read("operator-evidence/0001", start_line=1)
     assert _wire_size(p12) <= 4_096
-    assert (p12["start_line"], p12["end_line"]) == (1, 2)
+    _assert_fields(p12, start_line=1, end_line=2)
     assert "line_truncated" not in p12 and p12["unread_ranges"] == [[5, 5]]
 
     # 4. Base64 page on required mixed resource reports unread_ranges=[] once complete.
     m1 = nm_view.read(mixed_uri, start_line=1, end_line=1)
-    assert m1["encoding"] == "utf-8" and m1["unread_ranges"] == [[2, 2]]
+    _assert_fields(m1, encoding='utf-8', unread_ranges=[[2, 2]])
     m2 = nm_view.read(mixed_uri, start_line=2, end_line=2)
-    assert m2["encoding"] == "base64" and m2["unread_ranges"] == []
+    _assert_fields(m2, encoding='base64', unread_ranges=[])
 
     # 5. Scope admission rejects a 65-CJK-tail unreadable URI but admits a 63-CJK-tail readable UTF-8 URI.
     long_rel = "/".join(["界" * 80] * 7 + ["界" * 65])
-    unreadable_doc = _seal_repo_view(tmp_path, "unreadable-uri", {long_rel: b"X"}, max_response_bytes=4_096)
-    with pytest.raises(ValueError, match="Task MCP read response metadata exceeds response byte limit"):
-        mcp_view.ResourceView(unreadable_doc)
+    unreadable_doc = seal_repo_view(tmp_path, "unreadable-uri", {long_rel: b"X"}, max_response_bytes=4_096)
+    with raises(ValueError, match="Task MCP read response metadata exceeds response byte limit"):
+        ResourceView(unreadable_doc)
     readable_rel = "/".join(["界" * 80] * 7 + ["界" * 63])
-    readable_view = mcp_view.ResourceView(
-        _seal_repo_view(tmp_path, "readable-uri", {readable_rel: b"X"}, max_response_bytes=4_096)
+    readable_view = ResourceView(
+        seal_repo_view(tmp_path, "readable-uri", {readable_rel: b"X"}, max_response_bytes=4_096)
     )
     readable_page = readable_view.read("repo/" + readable_rel)
     assert readable_page["content"] == "X" and _wire_size(readable_page) <= 4_096
@@ -4976,83 +4213,56 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds_and_external_blocks(s
     # 6. Failed grep with falsy non-string path records uri=None, and long unknown path error is bounded.
     bad_grep_audit = task_mcp._audit_call(edge_view, "grep", False, {"content": []}, {"literal": "x", "path": False})
     assert bad_grep_audit["operation"]["uri"] is None
-    with pytest.raises(ValueError, match=r"\.\.\.") as long_grep_err:
+    with raises(ValueError, match=r"\.\.\.") as long_grep_err:
         edge_view.grep("x", path="repo/" + "😀" * 1_090)
     assert len(str(long_grep_err.value).encode("utf-8")) < 2_048
 
-    # 7. External line indexing streams each storage block once (not 64 KiB at a time) and uses exact 10 MiB cutoff.
-    if sys.platform == "linux":
-        grant_root = tmp_path / "ext-block-grant"
-        grant_root.mkdir()
-        tables = tmp_path / "ext-block-tables"
-        big_block_file = grant_root / "oneblock.txt"
-        big_block_file.write_bytes(b"line1\n" + b"a" * 200_000 + b"\nline3\n")
-        exact_10m_plus = grant_root / "ten_million_one.txt"
-        with exact_10m_plus.open("wb") as stream:
-            stream.truncate(10_000_001)
-            stream.seek(0)
-            stream.write(b"row1\nrow2\n")
-        over_10mib = grant_root / "over_10mib.txt"
-        with over_10mib.open("wb") as stream:
-            stream.truncate((10 << 20) + 1)
-            stream.seek(0)
-            stream.write(b"row1\n")
-        store = LocalReadOnlyArtifactStore()
-        ext_doc = {
-            "schema_version": 1,
-            "kind": "task-mcp-scope",
-            "run_id": "7" * 32,
-            "input_digest": "6" * 64,
-            "instance": "root/review",
-            "tools": ["list", "query", "read"],
-            "max_response_bytes": 9_216,
-            "external_artifacts": {
-                "external/oneblock.txt": {
-                    "handle": store.register(
-                        grant_root, "oneblock.txt", media_type="text/plain",
-                        block_table_dir=tables, provenance={}, block_bytes=262_144,
-                    ),
-                    "grant_root": str(grant_root),
-                    "block_table_dir": str(tables),
-                },
-                "external/ten_million_one.txt": {
-                    "handle": store.register(grant_root, "ten_million_one.txt", media_type="text/plain", block_table_dir=tables, provenance={}),
-                    "grant_root": str(grant_root),
-                    "block_table_dir": str(tables),
-                },
-                "external/over_10mib.txt": {
-                    "handle": store.register(grant_root, "over_10mib.txt", media_type="text/plain", block_table_dir=tables, provenance={}),
-                    "grant_root": str(grant_root),
-                    "block_table_dir": str(tables),
-                },
-            },
-            "files": {},
-        }
-        ext_view = mcp_view.ResourceView(ext_doc)
-        ext_res = ext_view.external["external/oneblock.txt"]
-        calls: list[tuple[int, int]] = []
-        orig_ext_read = ext_res.read
 
-        def counting_ext_read(start: int, end: int) -> bytes:
-            calls.append((start, end))
-            return orig_ext_read(start, end)
+@mark.skipif(sys.platform != "linux", reason="External artifact handles require Linux")
+def test_external_line_index_reads_each_block_once_at_size_limit(tmp_path):
+    grant_root = tmp_path / "ext-block-grant"
+    grant_root.mkdir()
+    tables = tmp_path / "ext-block-tables"
+    big_block_file = grant_root / "oneblock.txt"
+    big_block_file.write_bytes(b"line1\n" + b"a" * 200_000 + b"\nline3\n")
+    exact_10m_plus = grant_root / "ten_million_one.txt"
+    with exact_10m_plus.open("wb") as stream:
+        stream.truncate(10_000_001)
+        stream.seek(0)
+        stream.write(b"row1\nrow2\n")
+    over_10mib = grant_root / "over_10mib.txt"
+    with over_10mib.open("wb") as stream:
+        stream.truncate((10 << 20) + 1)
+        stream.seek(0)
+        stream.write(b"row1\n")
+    grants = {
+        "external/oneblock.txt": external_grant(grant_root, tables, "oneblock.txt", block_bytes=262_144),
+        "external/ten_million_one.txt": external_grant(grant_root, tables, "ten_million_one.txt"),
+        "external/over_10mib.txt": external_grant(grant_root, tables, "over_10mib.txt"),
+    }
+    ext_view = ResourceView(external_scope("7" * 32, "6" * 64, grants))
+    ext_res = ext_view.external["external/oneblock.txt"]
+    calls: list[tuple[int, int]] = []
+    orig_ext_read = ext_res.read
 
-        ext_res.read = counting_ext_read  # type: ignore[method-assign]
-        p_l3 = ext_view.read("external/oneblock.txt", start_line=3, end_line=3)
-        assert p_l3["content"] == "line3\n"
-        # Indexing performed 1 single 262144-byte storage-block read (not 4 separate 64 KiB reads).
-        assert calls[0] == (0, big_block_file.stat().st_size)
-        assert len(calls) <= 3
+    def counting_ext_read(start: int, end: int) -> bytes:
+        calls.append((start, end))
+        return orig_ext_read(start, end)
 
-        # 10,000,001 bytes (< 10 MiB) succeeds with start_line=1; 10 MiB + 1 rejects with "10 MiB".
-        assert ext_view.read("external/ten_million_one.txt", start_line=1, end_line=2)["content"] == "row1\nrow2\n"
-        with pytest.raises(ValueError, match="10 MiB"):
-            ext_view.read("external/over_10mib.txt", start_line=1)
+    ext_res.read = counting_ext_read  # type: ignore[method-assign]
+    p_l3 = ext_view.read("external/oneblock.txt", start_line=3, end_line=3)
+    assert p_l3["content"] == "line3\n"
+    # Indexing performed 1 single 262144-byte storage-block read (not 4 separate 64 KiB reads).
+    assert calls[0] == (0, big_block_file.stat().st_size)
+    assert len(calls) <= 3
+
+    # 10,000,001 bytes (< 10 MiB) succeeds with start_line=1; 10 MiB + 1 rejects with "10 MiB".
+    assert ext_view.read("external/ten_million_one.txt", start_line=1, end_line=2)["content"] == "row1\nrow2\n"
+    with raises(ValueError, match="10 MiB"):
+        ext_view.read("external/over_10mib.txt", start_line=1)
 
 
-
-def test_git_objects_repo_view_lifts_4096_file_limit_with_compact_scope_and_fast_grep(scoped, tmp_path):
-    _, prepared, _ = scoped
+def test_git_objects_repo_view_lifts_4096_file_limit_with_compact_scope_and_fast_grep(prepared, tmp_path):
     repo = tmp_path / "monorepo"
     repo.mkdir()
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
@@ -5076,29 +4286,20 @@ def test_git_objects_repo_view_lifts_4096_file_limit_with_compact_scope_and_fast
     commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "refs/heads/main"]).decode().strip()
 
     snap = tmp_path / "mono-snap"
-    descriptor = repo_views.materialize_repo_view(repo, commit, snap)
+    descriptor = materialize_repo_view(repo, commit, snap)
     assert descriptor["mode"] == "git-objects"
-    assert len(json.dumps(descriptor).encode("utf-8")) < 1024
-    assert [p.name for p in snap.iterdir()] == [_repo_manifest(descriptor).name]
+    assert len(dumps(descriptor).encode("utf-8")) < 1024
+    assert [p.name for p in snap.iterdir()] == [repo_manifest(descriptor).name]
 
-    scope = mcp_scope.freeze(prepared, "1" * 32, tmp_path / "mono.scope.json", repo_view=descriptor)
-    with mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+    scope = freeze_scope(prepared, "1" * 32, tmp_path / "mono.scope.json", repo_view=descriptor)
+    with open_scope(scope) as view:
         assert len(view.repo_files) == total_files
         first_page = view.list("repo", max_entries=10)
         assert len(first_page["files"]) == 10 and first_page["next_offset"] == 10
         target_uri = "repo/dir_49/file_4999.txt"
         read_page = view.read(target_uri, start_line=1, end_line=2)
-        assert read_page["content"] == "line1_4999\nNEEDLE_AT_END\n"
-        assert read_page["sha256"] == hashlib.sha256(b"line1_4999\nNEEDLE_AT_END\n").hexdigest()
-        hits = []
-        cursor: int | None = 0
-        pages = 0
-        while cursor is not None:
-            grep_page = view.grep("NEEDLE_AT_END", cursor=cursor)
-            pages += 1
-            hits.extend(grep_page["hits"])
-            assert grep_page["next_cursor"] is None or grep_page["next_cursor"] > cursor
-            cursor = grep_page["next_cursor"]
+        _assert_fields(read_page, content='line1_4999\nNEEDLE_AT_END\n', sha256=_sha256(b'line1_4999\nNEEDLE_AT_END\n'))
+        hits, _, pages = _collect_grep(view, "NEEDLE_AT_END", limit=view.max_response_bytes or 65_536)
         assert pages > 1
         assert len(hits) == 1
         assert hits[0]["uri"] == target_uri
@@ -5109,31 +4310,20 @@ def test_git_objects_repo_view_lifts_4096_file_limit_with_compact_scope_and_fast
     assert store._proc_box[0] is None
 
 
-def test_git_objects_overlay_aware_grep_and_multiline_fallback(scoped, tmp_path):
-    _, prepared, _ = scoped
-    repo = tmp_path / "overlay-repo"
-    repo.mkdir()
-    git = ["git", "-C", str(repo), "-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "init", "-q"], check=True)
-    (repo / "keep.py").write_text("STALE_TOKEN\nline1\nline2\n", encoding="utf-8")
-    (repo / "override.py").write_text("STALE_TOKEN\nold\n", encoding="utf-8")
-    subprocess.run([*git, "add", "keep.py", "override.py"], check=True)
-    subprocess.run([*git, "commit", "-qm", "base"], check=True)
-    commit = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+def test_git_objects_overlay_aware_grep_and_multiline_fallback(prepared, tmp_path):
+    repo = checkout(tmp_path / "overlay-repo", {
+        "keep.py": b"STALE_TOKEN\nline1\nline2\n", "override.py": b"STALE_TOKEN\nold\n",
+    })
+    commit = run_git(repo, "rev-parse", "HEAD")
+    override_blob = run_git(repo, "hash-object", "-w", "--stdin", data=b"FRESH_OVERLAY_TOKEN\nupdated\n")
+    added_blob = run_git(repo, "hash-object", "-w", "--stdin", data=b"FRESH_OVERLAY_TOKEN\nadded\n")
 
-    override_blob = subprocess.check_output(
-        [*git, "hash-object", "-w", "--stdin"], input=b"FRESH_OVERLAY_TOKEN\nupdated\n",
-    ).decode().strip()
-    added_blob = subprocess.check_output(
-        [*git, "hash-object", "-w", "--stdin"], input=b"FRESH_OVERLAY_TOKEN\nadded\n",
-    ).decode().strip()
-
-    descriptor = repo_views.materialize_repo_view(
+    descriptor = materialize_repo_view(
         repo, commit, tmp_path / "ov-snap",
         overlay={"override.py": override_blob, "added.py": added_blob},
     )
-    scope = mcp_scope.freeze(prepared, "2" * 32, tmp_path / "ov.scope.json", repo_view=descriptor)
-    with mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+    scope = freeze_scope(prepared, "2" * 32, tmp_path / "ov.scope.json", repo_view=descriptor)
+    with open_scope(scope) as view:
         stale_hits = view.grep("STALE_TOKEN")["hits"]
         assert [h["uri"] for h in stale_hits] == ["repo/keep.py"]
         fresh_hits = view.grep("FRESH_OVERLAY_TOKEN")["hits"]
@@ -5141,36 +4331,24 @@ def test_git_objects_overlay_aware_grep_and_multiline_fallback(scoped, tmp_path)
         multiline_hits = view.grep("line1\nline2")["hits"]
         assert [h["uri"] for h in multiline_hits] == ["repo/keep.py"]
         overridden = view.read("repo/override.py")
-        assert overridden["content"] == "FRESH_OVERLAY_TOKEN\nupdated\n"
-        assert overridden["sha256"] == hashlib.sha256(b"FRESH_OVERLAY_TOKEN\nupdated\n").hexdigest()
+        _assert_fields(
+            overridden,
+            content='FRESH_OVERLAY_TOKEN\nupdated\n',
+            sha256=_sha256(b'FRESH_OVERLAY_TOKEN\nupdated\n'),
+        )
 
 
-def test_git_objects_linked_worktree_landlock_and_fail_closed_missing_commit(scoped, tmp_path, monkeypatch):
-    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-    from ergora.agents.backend_adapters.base import Invocation
-    from ergora.runtime import landlock
-
-    _, prepared, _ = scoped
-    main_repo = tmp_path / "main-repo"
-    main_repo.mkdir()
-    git = ["-c", "user.email=t@e", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", "-C", str(main_repo), *git, "init", "-q"], check=True)
-    (main_repo / "base.py").write_text("BASE_LINE\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(main_repo), *git, "add", "base.py"], check=True)
-    subprocess.run(["git", "-C", str(main_repo), *git, "commit", "-qm", "base"], check=True)
-
+def test_git_objects_linked_worktree_landlock_and_fail_closed_missing_commit(prepared, tmp_path, monkeypatch):
+    main_repo = checkout(tmp_path / "main-repo", {"base.py": b"BASE_LINE\n"})
     wt = tmp_path / "linked-wt"
-    subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-q", str(wt)], check=True)
-    (wt / "wt_only.py").write_text("WORKTREE_TOKEN\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(wt), *git, "add", "wt_only.py"], check=True)
-    subprocess.run(["git", "-C", str(wt), *git, "commit", "-qm", "wt commit"], check=True)
-    wt_commit = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"]).decode().strip()
+    run_git(main_repo, "worktree", "add", "-q", wt)
+    wt_commit = commit_text(wt, "wt_only.py", "WORKTREE_TOKEN\n", "wt commit")
 
-    descriptor = repo_views.materialize_repo_view(wt, wt_commit, tmp_path / "wt-snap")
+    descriptor = materialize_repo_view(wt, wt_commit, tmp_path / "wt-snap")
     assert descriptor["mode"] == "git-objects"
     assert "common_dir" in descriptor and descriptor["common_dir"] != descriptor["git_dir"]
-    scope = mcp_scope.freeze(prepared, "3" * 32, tmp_path / "wt.scope.json", repo_view=descriptor)
-    with mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+    scope = freeze_scope(prepared, "3" * 32, tmp_path / "wt.scope.json", repo_view=descriptor)
+    with open_scope(scope) as view:
         assert view.read("repo/wt_only.py")["content"] == "WORKTREE_TOKEN\n"
         assert [h["uri"] for h in view.grep("WORKTREE_TOKEN")["hits"]] == ["repo/wt_only.py"]
 
@@ -5180,20 +4358,20 @@ def test_git_objects_linked_worktree_landlock_and_fail_closed_missing_commit(sco
         cwd, protocol = tmp_path / "empty-cwd", tmp_path / "proto"
         cwd.mkdir()
         protocol.mkdir()
-        agy_scope = mcp_scope.freeze(
+        agy_scope = freeze_scope(
             prepared, "4" * 32, tmp_path / "wt-agy.scope.json",
             repo_view=descriptor, max_response_bytes=adapter.max_task_mcp_response_bytes(),
         )
-        agy_launch = task_mcp.launch(agy_scope, protocol / "agy.jsonl")
+        agy_launch = launch_server(agy_scope, protocol / "agy.jsonl")
         inv = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", agy_launch)
         try:
             argv, _ = adapter.command(inv)
-            policy = json.loads(Path(argv[argv.index("--policy-json") + 1]).read_bytes())
+            policy = _read_json(argv[argv.index('--policy-json') + 1])
             assert descriptor["git_dir"] not in policy["readonly_paths"]
             assert descriptor["common_dir"] not in policy["readonly_paths"]
             assert str(wt.resolve()) not in policy["readonly_paths"]
             cfg = Path(policy["workspace"]).parent / "home/.gemini/config"
-            registry = json.loads((cfg / "mcp_config.json").read_bytes())["mcpServers"]["ergora_task"]
+            registry = _read_json(cfg / 'mcp_config.json')["mcpServers"]["ergora_task"]
             sock_path = Path(registry["env"][git_proxy.GIT_STORE_SOCKET_ENV])
             assert sock_path.parent == Path(policy["workspace"]) / "git-proxy"
             assert (sock_path.parent.stat().st_mode & 0o777) == 0o700
@@ -5202,100 +4380,72 @@ def test_git_objects_linked_worktree_landlock_and_fail_closed_missing_commit(sco
             adapter.cleanup_invocation(inv)
 
     # Prune an unreachable commit and verify fail-closed detection.
-    (wt / "ephemeral.py").write_text("EPHEMERAL\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(wt), *git, "add", "ephemeral.py"], check=True)
-    subprocess.run(["git", "-C", str(wt), *git, "commit", "-qm", "ephemeral"], check=True)
-    eph_commit = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"]).decode().strip()
-    eph_desc = repo_views.materialize_repo_view(wt, eph_commit, tmp_path / "eph-snap")
-    eph_scope = mcp_scope.freeze(prepared, "5" * 32, tmp_path / "eph.scope.json", repo_view=eph_desc)
-    subprocess.run(["git", "-C", str(wt), "reset", "--hard", "-q", wt_commit], check=True)
-    subprocess.run(["git", "-C", str(main_repo), "reflog", "expire", "--expire=now", "--all"], check=True)
-    subprocess.run(["git", "-C", str(main_repo), "gc", "--prune=now", "-q"], check=True)
-    with pytest.raises(ValueError):
-        repo_views.verify_repo_materialization(eph_desc, check_git=True)
-    with pytest.raises(ValueError):
-        mcp_view.ResourceView.load(Path(eph_scope["path"]), eph_scope["sha256"])
+    eph_commit = commit_text(wt, "ephemeral.py", "EPHEMERAL\n", "ephemeral")
+    eph_desc = materialize_repo_view(wt, eph_commit, tmp_path / "eph-snap")
+    eph_scope = freeze_scope(prepared, "5" * 32, tmp_path / "eph.scope.json", repo_view=eph_desc)
+    run_git(wt, "reset", "--hard", "-q", wt_commit)
+    run_git(main_repo, "reflog", "expire", "--expire=now", "--all")
+    run_git(main_repo, "gc", "--prune=now", "-q")
+    with raises(ValueError, match="Git commit differs from its pinned inventory"):
+        verify_repo_materialization(eph_desc, check_git=True)
+    with raises(ValueError, match="Git commit differs from its pinned inventory"):
+        open_scope(eph_scope)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Audited native Task MCP requires Linux")
-def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(scoped, mounted_resources, source_task_mcp, tmp_path):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    _, prepared, _ = scoped
+@_linux_stdio
+def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(prepared, mounted_resources, source_task_mcp, tmp_path):
     repo, _ = mounted_resources
     work = Path(repo["repository"])
-    (work / "nav.py").write_text("class First:\n    def run(self):\n        return 1\n")
-    subprocess.run(["git", "add", "nav.py"], cwd=work, check=True)
-    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-qm", "navigation"], cwd=work, check=True)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work).decode().strip()
-    repo = repo_views.materialize_repo_view(work, commit, tmp_path / "selected", paths=["nav.py", "notes"])
+    commit = commit_text(work, "nav.py", "class First:\n    def run(self):\n        return 1\n", "navigation")
+    repo = materialize_repo_view(work, commit, tmp_path / "selected", paths=["nav.py", "notes"])
     assert repo["mode"] == "git-objects"
     run_id = "6" * 32
     scope_path = tmp_path / f"{run_id}.scope.json"
     audit_path = tmp_path / f"{run_id}.mcp-native.jsonl"
-    scope = mcp_scope.freeze(prepared, run_id, scope_path, repo_view=repo)
-    launch_cfg = task_mcp.launch(scope, audit_path)
+    scope = freeze_scope(prepared, run_id, scope_path, repo_view=repo)
+    launch_cfg = launch_server(scope, audit_path)
 
-    async def exercise():
-        with (tmp_path / "stderr.txt").open("w", encoding="utf-8") as stderr:
-            async with (
-                stdio_client(StdioServerParameters(**launch_cfg), errlog=stderr) as (reader, writer),
-                ClientSession(reader, writer) as session,
-            ):
-                await session.initialize()
-                await session.list_tools()
-                listed = await session.call_tool("list", {"path": "repo"})
-                assert not listed.is_error
-                assert (await session.call_tool("outline", {"path": "repo/app"})).is_error
-                outline = await session.call_tool("outline", {"path": "repo/nav.py"})
-                assert not outline.is_error
-                selected = await session.call_tool("read", {"path": "repo/nav.py", "symbol": "First.run"})
-                assert json.loads(_tool_text(selected))["content"] == "    def run(self):\n        return 1\n"
-                read_res = await session.call_tool("read", {"path": "repo/notes", "start_line": 1, "end_line": 1})
-                assert not read_res.is_error
-                grep_res = await session.call_tool("grep", {"literal": "match"})
-                assert not grep_res.is_error
-                for entry in json.loads(_tool_text(await session.call_tool("list", {})))["files"]:
-                    if not entry.get("inlined_in_prompt") and entry.get("sources"):
-                        offset = 0
-                        while offset is not None:
-                            r = await session.call_tool("read", {"path": entry["uri"], "offset": offset})
-                            assert not r.is_error
-                            offset = json.loads(_tool_text(r))["next_offset"]
+    async def exercise(stderr):
+        async with stdio_session(launch_cfg, stderr) as session:
+            await session.files(path="repo")
+            await session.error("outline", path="repo/app")
+            await session.call("outline", path="repo/nav.py")
+            assert (await session.read("repo/nav.py", symbol="First.run"))["content"] == "    def run(self):\n        return 1\n"
+            await session.read("repo/notes", start_line=1, end_line=1)
+            await session.call("grep", literal="match")
+            await session.attachments(sources_only=True, paginate=True)
 
-    asyncio.run(exercise())
+    run_client(exercise, tmp_path / "stderr.txt")
     raw = mcp_audit.read_audit(audit_path)
-    receipt = mcp_audit.verify_native(audit_path, scope["sha256"])
+    receipt = verify_native(audit_path, scope["sha256"])
     assert receipt["ready"] is True
-    assert mcp_cleanup.verify_cleanup(raw, scope["sha256"])["state"] == "closed"
+    assert verify_cleanup(raw, scope["sha256"])["state"] == "closed"
     doc = mcp_cleanup.read_scope(scope_path, scope["sha256"])
-    from ergora.evidence.mcp_cleanup import parse_audit_events
     events = parse_audit_events(raw, "Git navigation")
     reads = [e for e in events if e.get("read")]
     digests = frozenset(e["operation"]["output_sha256"] for e in reads)
-    coverage = mcp_audit.verify_reads(doc, raw, delivered_output_digests=digests)
+    coverage = verify_reads(doc, raw, delivered_output_digests=digests)
     assert coverage["attachments"] and not any(uri.startswith("repo/") for uri in coverage["attachments"])
     symbol = next(e for e in reads if e["read"]["uri"] == "repo/nav.py")
-    with pytest.raises(ValueError, match="intact native delivery"):
-        mcp_audit.verify_reads(doc, raw, delivered_output_digests=digests - {symbol["operation"]["output_sha256"]})
+    with raises(ValueError, match="intact native delivery"):
+        verify_reads(doc, raw, delivered_output_digests=digests - {symbol["operation"]["output_sha256"]})
 
     def encode(rows):
         return b"".join(_canonical_bytes(e) + b"\n" for e in rows)
 
-    with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
-        mcp_audit.verify_reads(doc, encode(e for e in events if not e.get("read")))
+    with raises(IncompleteResourceCoverageError):
+        verify_reads(doc, encode(e for e in events if not e.get("read")))
     outline = next(e for e in events if e.get("tool") == "outline" and e["success"])
     original = deepcopy(outline)
     outline["operation"]["uri"] = "repo/app"
     outline["operation_sha256"] = _json_digest(outline["operation"])
-    with pytest.raises(ValueError, match="Outline differs"):
-        mcp_audit.verify_reads(doc, encode(events))
+    with raises(ValueError, match="Outline differs"):
+        verify_reads(doc, encode(events))
     outline.update(original)
     symbol["read"]["slice_sha256"] = "0" * 64
     symbol["receipt_sha256"] = _json_digest(symbol["read"])
-    with pytest.raises(ValueError, match="fixed scope"):
-        mcp_audit.verify_reads(doc, encode(events))
+    with raises(ValueError, match="fixed scope"):
+        verify_reads(doc, encode(events))
 
 
 _requires_task_mcp = pytest.mark.skipif(
@@ -5309,45 +4459,14 @@ _BETA = b"BETA_CONTENT_LONGER\n"
 _COLD = b"FILLER_BIG_DATA\n" * 16_000
 
 
-def _git(repo, *args, data=None):
-    command = ["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
-               "-c", "commit.gpgsign=false", *args]
-    return subprocess.check_output(command, input=data).decode().strip()
-
-
-def _checkout(repo, files, *, git_dir=None):
-    repo.mkdir(parents=True, exist_ok=True)
-    options = ["--separate-git-dir", git_dir] if git_dir else []
-    _git(repo, "init", "-q", *options)
-    for name, content in files.items():
-        path = repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-qm", "init")
-    return repo
-
-
-def _snapshot(tmp_path, repo, **options):
-    return repo_views.materialize_repo_view(repo, _git(repo, "rev-parse", "HEAD"), tmp_path / "snapshot", **options)
-
-
-def _frozen_git_scope(scoped, tmp_path, desc, **options):
-    return mcp_scope.freeze(scoped[1], "8" * 32, tmp_path / "git.scope.json", repo_view=desc, **options)
-
-
-def _open_git_view(scope):
-    return mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"])
-
-
 @pytest.fixture
 def literal_repo(tmp_path):
-    repo = _checkout(tmp_path / "literal", {
+    repo = checkout(tmp_path / "literal", {
         "sub[1]/target.py": _TARGET, "secret_other.py": _EXCLUDED, "big_base.py": _BASE,
     })
-    overlay = _git(repo, "hash-object", "-w", "--stdin", data=b"TINY_OVERLAY_HIT\n")
-    desc = _snapshot(tmp_path, repo, paths=["sub[1]", "big_base.py"], overlay={"big_base.py": overlay})
-    oids = {name: _git(repo, "rev-parse", "HEAD:" + name)
+    overlay = run_git(repo, "hash-object", "-w", "--stdin", data=b"TINY_OVERLAY_HIT\n")
+    desc = snapshot(tmp_path, repo, paths=["sub[1]", "big_base.py"], overlay={"big_base.py": overlay})
+    oids = {name: run_git(repo, "rev-parse", "HEAD:" + name)
             for name in ("sub[1]", "sub[1]/target.py", "secret_other.py", "big_base.py")}
     return desc, oids
 
@@ -5355,13 +4474,13 @@ def literal_repo(tmp_path):
 @pytest.fixture
 def literal_scope(scoped, tmp_path, literal_repo):
     desc, _ = literal_repo
-    return _frozen_git_scope(scoped, tmp_path, desc)
+    return frozen_git_scope(scoped, tmp_path, desc)
 
 
 def test_git_objects_literal_selection_and_overlay_bound_physical_reads(literal_repo, literal_scope):
     desc, _ = literal_repo
     assert mcp_cleanup.verify_git_repo_store_grant(desc) == (Path(desc["git_dir"]), None)
-    with _open_git_view(literal_scope) as view:
+    with open_scope(literal_scope) as view:
         hits = view.grep("LITERAL_DIR_HIT", path="repo/sub[1]")["hits"]
         assert [h["uri"] for h in hits] == ["repo/sub[1]/target.py"]
         assert [h["uri"] for h in view.grep("TINY_OVERLAY_HIT")["hits"]] == ["repo/big_base.py"]
@@ -5370,15 +4489,15 @@ def test_git_objects_literal_selection_and_overlay_bound_physical_reads(literal_
 
 
 def test_git_line_index_is_packed_and_bounded_during_construction(literal_scope):
-    with _open_git_view(literal_scope) as view:
+    with open_scope(literal_scope) as view:
         resource = view.contents["repo/sub[1]/target.py"]
         assert isinstance(resource, mcp_resources._GitBlobResource)
         assert resource.line_index.line_offsets.typecode == "I"
-    with pytest.raises(ValueError, match="memory bound"):
+    with raises(ValueError, match="memory bound"):
         git_blobs._build_line_index(65_536 * 4, lambda s, e: b"a\n" * ((e - s) // 2), max_entries=2)
 
 
-@pytest.mark.parametrize(("read_changes", "operation_changes"), [
+@mark.parametrize(("read_changes", "operation_changes"), [
     pytest.param({"slice_sha256": "f" * 64}, {}, id="slice-digest"),
     pytest.param({}, {"offset": 1}, id="operation-offset"),
     pytest.param({"uri": "repo/does_not_exist.py"}, {"uri": "repo/does_not_exist.py"}, id="missing-file"),
@@ -5388,7 +4507,7 @@ def test_git_read_audit_rejects_resigned_forgeries(literal_scope, read_changes, 
     scope = mcp_cleanup.read_scope(Path(literal_scope["path"]), literal_scope["sha256"])
     read = {
         "uri": "repo/sub[1]/target.py", "kind": "repo_file", "size": len(_TARGET), "offset": 0, "bytes": 7,
-        "sha256": hashlib.sha256(_TARGET).hexdigest(), "slice_sha256": hashlib.sha256(_TARGET[:7]).hexdigest(),
+        "sha256": _sha256(_TARGET), "slice_sha256": _sha256(_TARGET[:7]),
     }
     operation = {
         "attempt": "8" * 32, "commit": scope["repo_view"]["commit"], "tool": "read", "success": True,
@@ -5403,7 +4522,7 @@ def test_git_read_audit_rejects_resigned_forgeries(literal_scope, read_changes, 
         return list(mcp_audit._scoped_reads(scope, [event]))
 
     assert scoped_reads(read, operation) == [("repo/sub[1]/target.py", None, "0" * 64)]
-    with pytest.raises(ValueError, match="fixed scope"):
+    with raises(ValueError, match="fixed scope"):
         scoped_reads({**read, **read_changes}, {**operation, **operation_changes})
 
 
@@ -5421,8 +4540,8 @@ def test_git_objects_reject_corrupt_tree_then_same_size_blob_then_pruned_member(
     assert swapped != raw
     tree.chmod(0o644)
     tree.write_bytes(zlib.compress(swapped))
-    with pytest.raises(ValueError, match="object ID"):
-        _open_git_view(literal_scope)
+    with raises(ValueError, match="object ID"):
+        open_scope(literal_scope)
     tree.write_bytes(original)
     tree.chmod(0o444)
 
@@ -5432,19 +4551,19 @@ def test_git_objects_reject_corrupt_tree_then_same_size_blob_then_pruned_member(
     assert len(forged) == len(_TARGET)
     blob.chmod(0o644)
     blob.write_bytes(zlib.compress(f"blob {len(forged)}\0".encode() + forged))
-    with _open_git_view(literal_scope) as view, pytest.raises(ValueError, match="object ID"):
+    with open_scope(literal_scope) as view, raises(ValueError, match="object ID"):
         view.read("repo/sub[1]/target.py")
-    with _open_git_view(literal_scope) as view, pytest.raises(ValueError, match="object ID"):
+    with open_scope(literal_scope) as view, raises(ValueError, match="object ID"):
         view.grep("LITERAL_DIR_HIT", path="repo/sub[1]")
     blob.write_bytes(original)
     blob.unlink()
-    with pytest.raises(ValueError, match="authorized|authorization"):
-        repo_views.verify_repo_materialization(desc, check_git=True)
+    with raises(ValueError, match="authorized|authorization"):
+        verify_repo_materialization(desc, check_git=True)
 
 
 @pytest.fixture
 def budget_repo(tmp_path):
-    return _checkout(tmp_path / "budget", {
+    return checkout(tmp_path / "budget", {
         "01_cold_big.txt": _COLD, "02_small_target.txt": b"LATER_FILE_HIT\n",
         "src/keep.py": b"SELECTED_KEEP\n", "weird\\sibling.txt": b"UNSELECTED\n",
     })
@@ -5452,27 +4571,27 @@ def budget_repo(tmp_path):
 
 @pytest.fixture
 def budget_desc(budget_repo, tmp_path):
-    return _snapshot(tmp_path, budget_repo, paths=["01_cold_big.txt", "02_small_target.txt"])
+    return snapshot(tmp_path, budget_repo, paths=["01_cold_big.txt", "02_small_target.txt"])
 
 
 def _tree(repo, *entries):
-    return _git(repo, "mktree", data="".join(f"{mode} {oid}\t{name}\n" for mode, oid, name in entries).encode())
+    return run_git(repo, "mktree", data="".join(f"{mode} {oid}\t{name}\n" for mode, oid, name in entries).encode())
 
 
 def test_git_selection_only_rejects_invalid_components_inside_grant(scoped, tmp_path, budget_repo):
-    desc = _snapshot(tmp_path, budget_repo, paths=["src"])
-    with _open_git_view(_frozen_git_scope(scoped, tmp_path, desc)) as view:
+    desc = snapshot(tmp_path, budget_repo, paths=["src"])
+    with open_scope(frozen_git_scope(scoped, tmp_path, desc)) as view:
         assert list(view.repo_files) == ["repo/src/keep.py"]
-    oid = _git(budget_repo, "rev-parse", "HEAD:src/keep.py")
+    oid = run_git(budget_repo, "rev-parse", "HEAD:src/keep.py")
     src = _tree(budget_repo, ("100644 blob", oid, "keep.py"), ("100644 blob", oid, "bad\\inside.py"))
     root = _tree(budget_repo, ("040000 tree", src, "src"))
-    commit = _git(budget_repo, "commit-tree", root, "-m", "bad inside selected dir")
-    with pytest.raises(ValueError, match="Invalid Git tree entry path component"):
-        repo_views.materialize_repo_view(budget_repo, commit, tmp_path / "bad", paths=["src"])
+    commit = run_git(budget_repo, "commit-tree", root, "-m", "bad inside selected dir")
+    with raises(ValueError, match="Invalid Git tree entry path component"):
+        materialize_repo_view(budget_repo, commit, tmp_path / "bad", paths=["src"])
 
 
 def test_git_grep_skips_oversized_cold_blob_without_fetching(scoped, tmp_path, budget_desc):
-    with _open_git_view(_frozen_git_scope(scoped, tmp_path, budget_desc)) as view:
+    with open_scope(frozen_git_scope(scoped, tmp_path, budget_desc)) as view:
         page = view.grep("LATER_FILE_HIT", max_scan_bytes=65_536)
         assert page["next_cursor"] is None
         assert [h["uri"] for h in page["hits"]] == ["repo/02_small_target.txt"]
@@ -5492,7 +4611,7 @@ def test_concurrent_git_index_builds_charge_cache_once(scoped, tmp_path, budget_
         barrier.wait(timeout=5)
         return build(*args, **kwargs)
 
-    with _open_git_view(_frozen_git_scope(scoped, tmp_path, budget_desc)) as view:
+    with open_scope(frozen_git_scope(scoped, tmp_path, budget_desc)) as view:
         store = view._git_store
         assert store is not None
         entry = view.repo_files["repo/02_small_target.txt"]
@@ -5520,9 +4639,9 @@ def tail_files():
 
 
 def test_git_grep_near_eof_charges_entire_cold_blob(scoped, tmp_path, tail_files):
-    repo = _checkout(tmp_path / "tail", tail_files)
-    desc = _snapshot(tmp_path, repo, paths=["01_a.txt", "02_b.txt"])
-    with _open_git_view(_frozen_git_scope(scoped, tmp_path, desc)) as view:
+    repo = checkout(tmp_path / "tail", tail_files)
+    desc = snapshot(tmp_path, repo, paths=["01_a.txt", "02_b.txt"])
+    with open_scope(frozen_git_scope(scoped, tmp_path, desc)) as view:
         first = view.grep("TAIL_MARKER", cursor=len(tail_files["01_a.txt"]) - 30, max_scan_bytes=120_000)
         assert [h["uri"] for h in first["hits"]] == ["repo/01_a.txt"]
         assert first["next_cursor"] is not None
@@ -5533,11 +4652,11 @@ def test_git_grep_near_eof_charges_entire_cold_blob(scoped, tmp_path, tail_files
 
 
 def test_git_grep_defers_first_hit_when_skip_records_fill_page(scoped, tmp_path, tail_files):
-    repo = _checkout(tmp_path / "tail", tail_files)
+    repo = checkout(tmp_path / "tail", tail_files)
     paths = [name for name in tail_files if name.startswith(("03_", "04_"))]
-    desc = _snapshot(tmp_path, repo, paths=paths)
-    scope = _frozen_git_scope(scoped, tmp_path, desc, max_response_bytes=4096)
-    with _open_git_view(scope) as view:
+    desc = snapshot(tmp_path, repo, paths=paths)
+    scope = frozen_git_scope(scoped, tmp_path, desc, max_response_bytes=4096)
+    with open_scope(scope) as view:
         first = view.grep("EXACT_ONCE_HIT", cursor=0, max_scan_bytes=65_536)
         assert _wire_size(first) <= 4096 and first["hits"] == []
         assert len(first["skipped_files"]) == 23
@@ -5551,75 +4670,75 @@ def test_git_grep_defers_first_hit_when_skip_records_fill_page(scoped, tmp_path,
 @_requires_task_mcp
 def test_git_objects_oversize_falls_back_to_sealed_files(budget_repo, tmp_path, monkeypatch):
     monkeypatch.setattr(git_blobs, "_GIT_LRU_SINGLE_MAX", 4096)
-    commit = _git(budget_repo, "rev-parse", "HEAD")
+    commit = run_git(budget_repo, "rev-parse", "HEAD")
     paths = ["01_cold_big.txt"]
-    with pytest.raises(git_blobs._OversizedGitBlobError):
+    with raises(git_blobs._OversizedGitBlobError):
         repo_views._build_git_object_record(budget_repo.resolve(), commit, tmp_path / "direct", {"paths": paths})
-    desc = _snapshot(tmp_path, budget_repo, paths=paths)
+    desc = snapshot(tmp_path, budget_repo, paths=paths)
     assert desc.get("mode") != "git-objects" and "01_cold_big.txt" in desc["files"]
 
 
 @_requires_task_mcp
 def test_git_pending_directory_prefixes_count_towards_inventory_limit(tmp_path, monkeypatch):
-    repo = _checkout(tmp_path / "wide", {"p" * 40 + f"_{i}/f.txt": b"ok\n" for i in range(6)})
+    repo = checkout(tmp_path / "wide", {"p" * 40 + f"_{i}/f.txt": b"ok\n" for i in range(6)})
     monkeypatch.setattr(git_object_store, "_GIT_MAX_PATH_BYTES", 100)
-    with pytest.raises(ValueError, match="bounded inventory"):
-        _snapshot(tmp_path, repo)
+    with raises(ValueError, match="bounded inventory"):
+        snapshot(tmp_path, repo)
 
 
 @pytest.fixture
 def inventory_repo(tmp_path):
-    return _checkout(tmp_path / "inventory", {"a.txt": _ALPHA, "b.txt": _BETA, "sub/nested.txt": b"NESTED_HIT\n"})
+    return checkout(tmp_path / "inventory", {"a.txt": _ALPHA, "b.txt": _BETA, "sub/nested.txt": b"NESTED_HIT\n"})
 
 
 @pytest.fixture
 def inventory(tmp_path, inventory_repo):
-    desc = _snapshot(tmp_path, inventory_repo)
+    desc = snapshot(tmp_path, inventory_repo)
     assert "inventory_sha256" in desc
-    return desc, _git(inventory_repo, "rev-parse", "HEAD:a.txt"), _git(inventory_repo, "rev-parse", "HEAD:b.txt")
+    return desc, run_git(inventory_repo, "rev-parse", "HEAD:a.txt"), run_git(inventory_repo, "rev-parse", "HEAD:b.txt")
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize(("name", "second_mode", "paths"), [
+@mark.parametrize(("name", "second_mode", "paths"), [
     ("dup.txt", "100644 blob", None),
     ("clash", "040000 tree", ["clash/child.txt"]),
     ("link_clash", "120000 blob", None),
 ])
 def test_git_rejects_duplicate_tree_entries(tmp_path, inventory_repo, name, second_mode, paths):
-    a_oid = _git(inventory_repo, "rev-parse", "HEAD:a.txt")
-    b_oid = _git(inventory_repo, "rev-parse", "HEAD:b.txt")
+    a_oid = run_git(inventory_repo, "rev-parse", "HEAD:a.txt")
+    b_oid = run_git(inventory_repo, "rev-parse", "HEAD:b.txt")
     if second_mode == "040000 tree":
         b_oid = _tree(inventory_repo, ("100644 blob", a_oid, "child.txt"))
     root = _tree(inventory_repo, ("100644 blob", a_oid, name), (second_mode, b_oid, name))
-    commit = _git(inventory_repo, "commit-tree", root, "-m", "duplicate")
-    with pytest.raises(ValueError, match="Duplicate or conflicting Git tree entry"):
-        repo_views.materialize_repo_view(inventory_repo, commit, tmp_path / "snapshot", paths=paths)
+    commit = run_git(inventory_repo, "commit-tree", root, "-m", "duplicate")
+    with raises(ValueError, match="Duplicate or conflicting Git tree entry"):
+        materialize_repo_view(inventory_repo, commit, tmp_path / "snapshot", paths=paths)
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize(("path", "source"), [("sub", "a.txt"), ("a.txt/child.txt", "b.txt")])
+@mark.parametrize(("path", "source"), [("sub", "a.txt"), ("a.txt/child.txt", "b.txt")])
 def test_git_rejects_overlay_file_directory_collisions(tmp_path, inventory_repo, path, source):
-    oid = _git(inventory_repo, "rev-parse", "HEAD:" + source)
-    with pytest.raises(ValueError, match="collision between file and directory"):
-        _snapshot(tmp_path, inventory_repo, overlay={path: oid})
+    oid = run_git(inventory_repo, "rev-parse", "HEAD:" + source)
+    with raises(ValueError, match="collision between file and directory"):
+        snapshot(tmp_path, inventory_repo, overlay={path: oid})
 
 
 @_requires_task_mcp
 def test_git_inventory_verification_streams_past_sealed_file_limit(inventory, monkeypatch):
     desc, _, _ = inventory
     monkeypatch.setattr(repo_views, "MAX_REPO_BYTES", 10)
-    repo_views.verify_repo_materialization(desc, check_git=True, verify_blobs=True)
+    verify_repo_materialization(desc, check_git=True, verify_blobs=True)
 
 
 @_requires_task_mcp
 def test_git_inventory_verification_spans_multiple_pipe_chunks(tmp_path):
-    repo = _checkout(tmp_path / "stream", {"large.bin": b"ABCD1234" * 20_000})
-    repo_views.verify_repo_materialization(_snapshot(tmp_path, repo), check_git=True, verify_blobs=True)
+    repo = checkout(tmp_path / "stream", {"large.bin": b"ABCD1234" * 20_000})
+    verify_repo_materialization(snapshot(tmp_path, repo), check_git=True, verify_blobs=True)
 
 
 def test_git_grep_preview_survives_cache_eviction_without_refetch(scoped, tmp_path, inventory, monkeypatch):
     desc, _, _ = inventory
-    with _open_git_view(_frozen_git_scope(scoped, tmp_path, desc)) as view:
+    with open_scope(frozen_git_scope(scoped, tmp_path, desc)) as view:
         store = view._git_store
         assert store is not None
         preview = mcp_search._grep_preview_parts
@@ -5639,7 +4758,7 @@ def test_git_grep_preview_survives_cache_eviction_without_refetch(scoped, tmp_pa
 @pytest.fixture
 def bare_store(tmp_path):
     store = tmp_path / "bare"
-    _git(tmp_path, "--git-dir", store, "init", "--bare", "-q")
+    run_git(tmp_path, "--git-dir", store, "init", "--bare", "-q")
     return store.resolve()
 
 
@@ -5647,20 +4766,20 @@ def bare_store(tmp_path):
 def test_git_store_cannot_contain_its_live_checkout(tmp_path, bare_store):
     checkout = bare_store / "checkout"
     checkout.mkdir()
-    _git(bare_store, "config", "core.bare", "false")
-    _git(bare_store, "config", "core.worktree", checkout)
+    run_git(bare_store, "config", "core.bare", "false")
+    run_git(bare_store, "config", "core.worktree", checkout)
     (checkout / ".git").write_text(f"gitdir: {bare_store}\n")
     (checkout / "secret.txt").write_bytes(b"LIVE_SECRET\n")
-    _git(checkout, "add", "secret.txt")
-    _git(checkout, "commit", "-qm", "init")
-    with pytest.raises(ValueError, match="live working tree"):
-        _snapshot(tmp_path, checkout)
-    with pytest.raises(ValueError, match="live working tree"):
+    run_git(checkout, "add", "secret.txt")
+    run_git(checkout, "commit", "-qm", "init")
+    with raises(ValueError, match="live working tree"):
+        snapshot(tmp_path, checkout)
+    with raises(ValueError, match="live working tree"):
         mcp_cleanup.verify_git_store_isolation(bare_store, None, worktree=checkout)
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize(("relative", "contents", "error"), [
+@mark.parametrize(("relative", "contents", "error"), [
     ("worktrees/nested/gitdir", "../../nested-checkout/.git\n", "live working tree"),
     ("worktrees/broken", None, "missing its gitdir pointer"),
     ("config", "[broken\n", "core.worktree"),
@@ -5672,37 +4791,37 @@ def test_git_store_rejects_unsafe_worktree_metadata(bare_store, relative, conten
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents)
-    with pytest.raises(ValueError, match=error):
+    with raises(ValueError, match=error):
         mcp_cleanup.verify_git_store_isolation(bare_store, None)
 
 
 @_requires_task_mcp
-def test_git_store_bounds_linked_worktree_count(tmp_path, bare_store, monkeypatch):
-    monkeypatch.setattr(mcp_cleanup, "_MAX_WORKTREES", 2)
-    for i in range(3):
+def test_git_store_bounds_linked_worktree_count(tmp_path, bare_store):
+    for i in range(1025):
         admin = bare_store / "worktrees" / f"w{i}"
         admin.mkdir(parents=True)
         (admin / "gitdir").write_text(f"{tmp_path / f'ext-wt-{i}' / '.git'}\n")
-    with pytest.raises(ValueError, match="bounded"):
+    with raises(ValueError, match="bounded"):
         mcp_cleanup.verify_git_store_isolation(bare_store, None)
 
 
 @_requires_task_mcp
 def test_git_worktree_discovery_bounds_config_output(tmp_path, monkeypatch):
-    _git(tmp_path, "init", "-q")
-    _git(tmp_path, "config", "core.worktree", tmp_path)
+    run_git(tmp_path, "init", "-q")
+    # A real 64 KiB worktree path fails chdir before Git can return the config value.
+    run_git(tmp_path, "config", "core.worktree", tmp_path)
     monkeypatch.setattr(mcp_cleanup, "_MAX_GIT_CONFIG_STDOUT_BYTES", 8)
     store = (tmp_path / ".git").resolve()
-    with pytest.raises(ValueError, match="bounded limit"):
+    with raises(ValueError, match="bounded limit"):
         mcp_cleanup._git_recorded_worktrees(store, store)
 
 
 @_requires_task_mcp
 def test_bare_git_repository_verifies_without_checkout(tmp_path, inventory_repo):
     bare = tmp_path / "bare.git"
-    _git(tmp_path, "clone", "-q", "--bare", inventory_repo, bare)
-    desc = repo_views.materialize_repo_view(bare, _git(inventory_repo, "rev-parse", "HEAD"), tmp_path / "snap")
-    repo_views.verify_repo_materialization(desc, check_git=True, verify_blobs=True)
+    run_git(tmp_path, "clone", "-q", "--bare", inventory_repo, bare)
+    desc = materialize_repo_view(bare, run_git(inventory_repo, "rev-parse", "HEAD"), tmp_path / "snap")
+    verify_repo_materialization(desc, check_git=True, verify_blobs=True)
 
 
 def _reject_landlock_grant(scoped, tmp_path, monkeypatch, desc, grant):
@@ -5711,10 +4830,10 @@ def _reject_landlock_grant(scoped, tmp_path, monkeypatch, desc, grant):
     runtime, home = tmp_path / "runtime", tmp_path / "home"
     for path in (cwd, protocol, runtime / "tmp", home / ".gemini/config", home / ".gemini/antigravity-cli"):
         path.mkdir(parents=True)
-    scope = _frozen_git_scope(scoped, tmp_path, desc, max_response_bytes=9_216)
-    launch = task_mcp.launch(scope, protocol / "audit.jsonl")
+    scope = frozen_git_scope(scoped, tmp_path, desc, max_response_bytes=9_216)
+    launch = launch_server(scope, protocol / "audit.jsonl")
     invocation = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", launch)
-    with ExitStack() as rollback, pytest.raises(ValueError, match="overlaps raw Git metadata"):
+    with ExitStack() as rollback, raises(ValueError, match="overlaps raw Git metadata"):
         antigravity._task_mcp_landlock(invocation, runtime, home, [grant], rollback)
 
 
@@ -5726,29 +4845,29 @@ def landlock_grant(scoped, tmp_path, monkeypatch):
 
 
 def test_landlock_rejects_parent_of_selected_repository(landlock_grant, tmp_path, budget_repo):
-    landlock_grant(_snapshot(tmp_path, budget_repo, paths=["src"]), budget_repo.parent)
+    landlock_grant(snapshot(tmp_path, budget_repo, paths=["src"]), budget_repo.parent)
 
 
 def test_landlock_protects_raw_store_after_sealed_fallback(landlock_grant, tmp_path, monkeypatch):
-    repo = _checkout(tmp_path / "fallback", {"small.txt": b"hi\n"})
+    repo = checkout(tmp_path / "fallback", {"small.txt": b"hi\n"})
     with monkeypatch.context() as patch:
         patch.setattr(git_blobs, "_GIT_LRU_SINGLE_MAX", 1)
-        desc = _snapshot(tmp_path, repo)
+        desc = snapshot(tmp_path, repo)
     assert "files" in desc
     landlock_grant(desc, repo / ".git")
 
 
 def test_landlock_protects_separate_checkout_with_uncommitted_files(landlock_grant, tmp_path):
-    checkout = _checkout(tmp_path / "holder/work", {"ok.txt": b"OK\n"}, git_dir=tmp_path / "store")
-    (checkout / "uncommitted.txt").write_bytes(b"SECRET\n")
-    landlock_grant(_snapshot(tmp_path, checkout), checkout.parent)
+    repo = checkout(tmp_path / "holder/work", {"ok.txt": b"OK\n"}, git_dir=tmp_path / "store")
+    (repo / "uncommitted.txt").write_bytes(b"SECRET\n")
+    landlock_grant(snapshot(tmp_path, repo), repo.parent)
 
 
 def test_landlock_rejects_trailing_space_grant_alias(landlock_grant, tmp_path):
-    repo = _checkout(tmp_path / "parent/src", {"ok.txt": b"SPACE_OK\n"})
+    repo = checkout(tmp_path / "parent/src", {"ok.txt": b"SPACE_OK\n"})
     decoy = repo.with_name("src ")
     decoy.mkdir()
-    landlock_grant(_snapshot(tmp_path, repo), decoy)
+    landlock_grant(snapshot(tmp_path, repo), decoy)
 
 
 def _redirect(path, target):
@@ -5759,31 +4878,31 @@ def _redirect(path, target):
 
 
 def test_landlock_protects_symlinked_object_store(landlock_grant, tmp_path):
-    repo = _checkout(tmp_path / "symlink", {"a.txt": b"SYM_OBJ\n"})
+    repo = checkout(tmp_path / "symlink", {"a.txt": b"SYM_OBJ\n"})
     objects = _redirect(repo / ".git/objects", tmp_path / "outside/objects")
-    desc = _snapshot(tmp_path, repo)
+    desc = snapshot(tmp_path, repo)
     assert objects.resolve() in mcp_cleanup.resolve_git_physical_store_dirs(Path(desc["git_dir"]), None)
     landlock_grant(desc, objects.parent)
 
 
 def test_landlock_protects_shared_clone_alternates(landlock_grant, tmp_path):
-    base = _checkout(tmp_path / "source", {"base.txt": b"ALT_BASE\n"})
+    base = checkout(tmp_path / "source", {"base.txt": b"ALT_BASE\n"})
     clone = tmp_path / "holder/clone"
     clone.parent.mkdir()
-    _git(tmp_path, "clone", "-q", "--shared", base, clone)
-    desc = _snapshot(tmp_path, clone)
+    run_git(tmp_path, "clone", "-q", "--shared", base, clone)
+    desc = snapshot(tmp_path, clone)
     assert (base / ".git/objects").resolve() in mcp_cleanup.resolve_git_physical_store_dirs(Path(desc["git_dir"]), None)
     landlock_grant(desc, base / ".git")
 
 
-@pytest.mark.parametrize("grant", ["pack", "fanout"])
+@mark.parametrize("grant", ["pack", "fanout"])
 def test_git_store_tracks_both_redirected_pack_and_loose_fanout(scoped, tmp_path, monkeypatch, grant):
-    repo = _checkout(tmp_path / "redirect", {"x.txt": b"LOOSE_FANOUT_DATA\n"})
+    repo = checkout(tmp_path / "redirect", {"x.txt": b"LOOSE_FANOUT_DATA\n"})
     objects = repo / ".git/objects"
     loose = next(path for path in objects.iterdir() if len(path.name) == 2 and path.is_dir())
     pack = _redirect(objects / "pack", tmp_path / "pack/pack")
     fanout = _redirect(loose, tmp_path / "fanout" / loose.name)
-    desc = _snapshot(tmp_path, repo)
+    desc = snapshot(tmp_path, repo)
     dirs = mcp_cleanup.resolve_git_physical_store_dirs(Path(desc["git_dir"]), None)
     assert {pack.resolve(), fanout.resolve()} <= set(dirs)
     if landlock.probe_landlock().supported:
@@ -5791,9 +4910,9 @@ def test_git_store_tracks_both_redirected_pack_and_loose_fanout(scoped, tmp_path
 
 
 def test_git_store_protects_symlinked_config_parent(scoped, tmp_path, monkeypatch):
-    repo = _checkout(tmp_path / "meta", {"m.txt": b"META_OK\n"})
+    repo = checkout(tmp_path / "meta", {"m.txt": b"META_OK\n"})
     config = _redirect(repo / ".git/config", tmp_path / "external/config")
-    desc = _snapshot(tmp_path, repo)
+    desc = snapshot(tmp_path, repo)
     assert config.parent.resolve() in mcp_cleanup.resolve_git_physical_store_dirs(Path(desc["git_dir"]), None)
     if landlock.probe_landlock().supported:
         _reject_landlock_grant(scoped, tmp_path, monkeypatch, desc, config.parent)
@@ -5802,14 +4921,17 @@ def test_git_store_protects_symlinked_config_parent(scoped, tmp_path, monkeypatc
 @_requires_task_mcp
 def test_git_shared_common_dir_reads_alternates_once(inventory_repo, monkeypatch):
     calls = []
-    read = mcp_cleanup._read_alternates_entries
-
-    def count(path):
-        calls.append(path)
-        return read(path)
-
-    monkeypatch.setattr(mcp_cleanup, "_read_alternates_entries", count)
     store = (inventory_repo / ".git").resolve()
+    alternates = store / "objects/info/alternates"
+    alternates.write_bytes(b"")
+    read = mcp_cleanup.read_regular_bytes
+
+    def count(path, **kwargs):
+        if path == alternates:
+            calls.append(path.parent.parent)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(mcp_cleanup, "read_regular_bytes", count)
     mcp_cleanup.resolve_git_physical_store_dirs(store, store)
     assert calls == [store / "objects"]
 
@@ -5817,13 +4939,13 @@ def test_git_shared_common_dir_reads_alternates_once(inventory_repo, monkeypatch
 @_requires_task_mcp
 def test_git_rejects_quoted_alternates(bare_store, tmp_path):
     (bare_store / "objects/info/alternates").write_text(f'"{tmp_path / "quoted"}"\n')
-    with pytest.raises(ValueError, match="Unsupported quoted"):
+    with raises(ValueError, match="Unsupported quoted"):
         mcp_cleanup.resolve_git_physical_store_dirs(bare_store, None)
 
 
 @_requires_task_mcp
 def test_git_follows_alternates_already_seen_as_loose_symlinks(tmp_path):
-    _git(tmp_path, "init", "-q")
+    run_git(tmp_path, "init", "-q")
     store = (tmp_path / ".git").resolve()
     objects = store / "objects"
     loose, first, second = tmp_path / "loose", tmp_path / "first", tmp_path / "second"
@@ -5839,9 +4961,9 @@ def test_git_follows_alternates_already_seen_as_loose_symlinks(tmp_path):
 
 @pytest.fixture
 def redirected_worktree(tmp_path):
-    repo = _checkout(tmp_path / "main", {"n.txt": b"NESTED_OK\n"})
+    repo = checkout(tmp_path / "main", {"n.txt": b"NESTED_OK\n"})
     wt = tmp_path / "linked"
-    _git(repo, "worktree", "add", "-q", "--detach", wt)
+    run_git(repo, "worktree", "add", "-q", "--detach", wt)
     store = repo / ".git"
     refs = _redirect(store / "refs", tmp_path / "refs")
     admin = next((store / "worktrees").iterdir())
@@ -5870,22 +4992,22 @@ def redirected_worktree(tmp_path):
 @_requires_task_mcp
 def test_linked_worktree_isolation_protects_main_and_redirected_metadata(redirected_worktree, tmp_path):
     repo, wt = redirected_worktree
-    dirs = mcp_cleanup.resolve_repo_isolation_dirs(_snapshot(tmp_path, wt))
+    dirs = mcp_cleanup.resolve_repo_isolation_dirs(snapshot(tmp_path, wt))
     assert {repo.resolve(), wt.resolve()} <= set(dirs)
 
 
 @_requires_task_mcp
 def test_git_empty_selection_still_authenticates_root_tree(redirected_worktree, tmp_path):
     repo, wt = redirected_worktree
-    commit = _git(wt, "rev-parse", "HEAD")
-    desc = repo_views.materialize_repo_view(repo, commit, tmp_path / "empty", paths=[])
+    commit = run_git(wt, "rev-parse", "HEAD")
+    desc = materialize_repo_view(repo, commit, tmp_path / "empty", paths=[])
     corrupt = "0" * len(desc["tree_sha"])
     with (
         closing(git_object_store._GitObjectStore(Path(desc["git_dir"]))) as store,
-        pytest.raises(ValueError, match="differs from its reserved Git objects"),
+        raises(ValueError, match="differs from its reserved Git objects"),
     ):
         store.index_objects(commit, [], {}, corrupt)
-    with closing(git_object_store._GitObjectStore(Path(desc["git_dir"]))) as store, store._lock, pytest.raises(ValueError):
+    with closing(git_object_store._GitObjectStore(Path(desc["git_dir"]))) as store, store._lock, raises(ValueError, match="Git tree differs from its pinned inventory"):
         store._walk_verified_tree(corrupt, None, [])
 
 
@@ -5893,7 +5015,7 @@ def test_git_empty_selection_still_authenticates_root_tree(redirected_worktree, 
 def test_sealed_isolation_protects_checkout_root_and_requires_live_source(tmp_path, inventory_repo):
     dirs = mcp_cleanup.resolve_repo_isolation_dirs({"mode": "sealed-files", "repository": str(inventory_repo / "sub")})
     assert inventory_repo.resolve() in dirs
-    with pytest.raises(ValueError, match="unavailable for Landlock isolation"):
+    with raises(ValueError, match="unavailable for Landlock isolation"):
         mcp_cleanup.resolve_repo_isolation_dirs({"repository": str(tmp_path / "deleted-source-repo"), "files": {}})
 
 
@@ -5906,7 +5028,7 @@ def protected_checkout(tmp_path):
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize("grant", ["direct", "nested", "grant\u2028alias", "grant\ralias", "submount"])
+@mark.parametrize("grant", ["direct", "nested", "grant\u2028alias", "grant\ralias", "submount"])
 def test_landlock_rejects_bind_mount_aliases(protected_checkout, tmp_path, monkeypatch, grant):
     source = protected_checkout / "src"
     mounts = [tmp_path / name for name in ("direct", "nested/peek", "grant\u2028alias", "grant\ralias")]
@@ -5921,7 +5043,7 @@ def test_landlock_rejects_bind_mount_aliases(protected_checkout, tmp_path, monke
     ]
     parsed = antigravity._parse_mountinfo_entries(os.fsencode("\n".join(records)))
     monkeypatch.setattr(antigravity, "_read_mountinfo", lambda: parsed)
-    with pytest.raises(ValueError, match="overlaps raw Git metadata"):
+    with raises(ValueError, match="overlaps raw Git metadata"):
         antigravity._check_landlock_excludes_git_store((protected_checkout,), [tmp_path / grant])
 
 
@@ -5930,7 +5052,7 @@ def test_landlock_checks_hard_links_and_keeps_user_prefix_in_scope(protected_che
     grant = tmp_path / "hardlink-grant"
     grant.mkdir()
     os.link(protected_checkout / "src/secret.txt", grant / "linked_secret.txt")
-    with pytest.raises(ValueError, match="hard link"):
+    with raises(ValueError, match="hard link"):
         antigravity._check_landlock_excludes_git_store((protected_checkout,), [grant])
     roots = (protected_checkout / "src", protected_checkout, protected_checkout / ".git")
     assert antigravity._minimal_non_overlapping_roots(roots) == [protected_checkout]
@@ -5942,38 +5064,38 @@ def test_landlock_checks_hard_links_and_keeps_user_prefix_in_scope(protected_che
 def test_separate_dotgit_parent_cannot_impersonate_main_checkout(tmp_path):
     parent = tmp_path / "holder"
     parent.mkdir()
-    repo = _checkout(tmp_path / "real", {"f.txt": b"REAL_MAIN\n", "sub/nested.txt": b"REAL_NESTED\n"},
+    repo = checkout(tmp_path / "real", {"f.txt": b"REAL_MAIN\n", "sub/nested.txt": b"REAL_NESTED\n"},
                      git_dir=parent / ".git")
     linked = tmp_path / "linked"
-    _git(repo, "worktree", "add", "-q", linked, "-b", "lk")
+    run_git(repo, "worktree", "add", "-q", linked, "-b", "lk")
     os.link(repo / "f.txt", parent / "f.txt")
     (parent / "sub").symlink_to(repo / "sub")
-    with pytest.raises(ValueError, match="Cannot locate main checkout"):
-        _snapshot(tmp_path, linked)
+    with raises(ValueError, match="Cannot locate main checkout"):
+        snapshot(tmp_path, linked)
 
 
 @_requires_task_mcp
 def test_git_index_device_drift_preserves_main_checkout_protection(tmp_path):
-    main = _checkout(tmp_path / "main", {"f.txt": b"DRIFT_OK\n"})
+    main = checkout(tmp_path / "main", {"f.txt": b"DRIFT_OK\n"})
     linked = tmp_path / "linked"
-    _git(main, "worktree", "add", "-q", linked, "-b", "lk")
+    run_git(main, "worktree", "add", "-q", linked, "-b", "lk")
     index = main / ".git/index"
     raw = bytearray(index.read_bytes())
     # The device field follows the index header and the first entry's ctime and mtime.
     device = struct.unpack_from(">I", raw, 12 + 16)[0]
     struct.pack_into(">I", raw, 12 + 16, device ^ 0x1F)
     index.write_bytes(raw)
-    assert main.resolve() in mcp_cleanup.resolve_repo_isolation_dirs(_snapshot(tmp_path, linked))
+    assert main.resolve() in mcp_cleanup.resolve_repo_isolation_dirs(snapshot(tmp_path, linked))
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize("path", [b"../escape/f.txt", b"/abs/f.txt"])
+@mark.parametrize("path", [b"../escape/f.txt", b"/abs/f.txt"])
 def test_git_index_paths_cannot_escape(path):
     assert mcp_cleanup._safe_index_rel_parts(path) is None
 
 
 @_requires_task_mcp
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs")
+@mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs")
 def test_git_fifo_index_does_not_block_checkout_discovery(tmp_path):
     index = tmp_path / "index"
     os.mkfifo(index)
@@ -5983,18 +5105,18 @@ def test_git_fifo_index_does_not_block_checkout_discovery(tmp_path):
 @_requires_task_mcp
 def test_separate_store_requires_authoritative_worktree_preserving_trailing_spaces(tmp_path):
     store = tmp_path / "nonbare-store "
-    main = _checkout(tmp_path / "nonbare-main ", {"f.txt": b"SEP_MAIN\n"}, git_dir=store)
+    main = checkout(tmp_path / "nonbare-main ", {"f.txt": b"SEP_MAIN\n"}, git_dir=store)
     linked = tmp_path / "linked"
-    _git(main, "worktree", "add", "-q", linked, "-b", "linked")
-    with pytest.raises(ValueError, match="Cannot locate main checkout"):
-        _snapshot(tmp_path, linked)
-    with pytest.raises(ValueError, match="Cannot locate main checkout"):
+    run_git(main, "worktree", "add", "-q", linked, "-b", "linked")
+    with raises(ValueError, match="Cannot locate main checkout"):
+        snapshot(tmp_path, linked)
+    with raises(ValueError, match="Cannot locate main checkout"):
         mcp_cleanup.resolve_repo_isolation_dirs({"mode": "sealed-files", "repository": str(store)})
-    _git(tmp_path, "--git-dir", store, "config", "core.worktree", main)
-    desc = _snapshot(tmp_path, linked)
+    run_git(tmp_path, "--git-dir", store, "config", "core.worktree", main)
+    desc = snapshot(tmp_path, linked)
     assert {main.resolve(), store.resolve()} <= set(mcp_cleanup.resolve_repo_isolation_dirs(desc))
-    _git(tmp_path, "--git-dir", store, "config", "--unset", "core.worktree")
-    with pytest.raises(ValueError, match="Cannot locate main checkout"):
+    run_git(tmp_path, "--git-dir", store, "config", "--unset", "core.worktree")
+    with raises(ValueError, match="Cannot locate main checkout"):
         mcp_cleanup.resolve_repo_isolation_dirs(desc)
 
 
@@ -6018,11 +5140,11 @@ def _proxy_inventory(client, desc):
 def test_git_proxy_refuses_existing_paths_and_shared_directories(literal_repo, proxy_path):
     desc, _ = literal_repo
     proxy_path.write_bytes(b"keep-me")
-    with pytest.raises(ValueError, match="already exists"):
+    with raises(ValueError, match="already exists"):
         git_proxy.GitObjectProxyServer(desc, proxy_path)
     assert proxy_path.read_bytes() == b"keep-me"
     proxy_path.parent.chmod(0o770)
-    with pytest.raises(ValueError, match="private and owned"):
+    with raises(ValueError, match="private and owned"):
         git_proxy.GitObjectProxyServer(desc, proxy_path.with_name("new.sock"))
 
 
@@ -6036,12 +5158,12 @@ def test_git_proxy_binds_granted_objects_and_descriptor(literal_repo, proxy_path
         assert "sub[1]/target.py" in objects and "secret_other.py" not in objects
         assert client.read_blob_bytes(target, len(_TARGET)) == _TARGET
         for path, body in (("secret_other.py", _EXCLUDED), ("big_base.py", _BASE)):
-            with pytest.raises(ValueError, match="ungranted blob"):
+            with raises(ValueError, match="ungranted blob"):
                 client.read_blob_bytes(oids[path], len(body))
         for token, binding in (("0" * 64, desc), (proxy.token, {"materialization_sha256": "f" * 64})):
-            with pytest.raises(ValueError, match="mutual authentication"):
+            with raises(ValueError, match="mutual authentication"):
                 _proxy_inventory(_proxy_client(proxy_path, token, binding), desc)
-        with pytest.raises(ValueError, match="descriptor mismatch"):
+        with raises(ValueError, match="descriptor mismatch"):
             client.index_objects(desc["commit"], None, {}, desc["tree_sha"])
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw:
             git_proxy._connect_unix_socket(raw, proxy_path)
@@ -6049,10 +5171,10 @@ def test_git_proxy_binds_granted_objects_and_descriptor(literal_repo, proxy_path
                 "op": "inventory", "materialization_sha256": desc["materialization_sha256"],
                 "nonce": "a" * 32, "mac": "é" * 64,
             }
-            raw.sendall(json.dumps(request, ensure_ascii=False).encode() + b"\n")
-            assert json.loads(raw.recv(4096)) == {"ok": False, "error": "unauthorized"}
+            raw.sendall(dumps(request, ensure_ascii=False).encode() + b"\n")
+            assert loads(raw.recv(4096)) == {"ok": False, "error": "unauthorized"}
         client.close()
-        with pytest.raises(ValueError, match="closed"):
+        with raises(ValueError, match="closed"):
             client.read_blob_bytes(target, len(_TARGET))
 
 
@@ -6076,7 +5198,7 @@ def test_git_proxy_close_drains_accepted_partial_request(literal_repo, proxy_pat
             start = time.monotonic()
             proxy.close()
         assert time.monotonic() - start < 1.5
-        with pytest.raises(ValueError, match="closed"):
+        with raises(ValueError, match="closed"):
             proxy._store.read_blob_bytes(oids["sub[1]/target.py"], len(_TARGET))
 
 
@@ -6084,9 +5206,9 @@ def test_git_proxy_close_drains_accepted_partial_request(literal_repo, proxy_pat
 def test_git_proxy_pages_large_unicode_selection_by_escaped_wire_size(proxy_path, tmp_path, monkeypatch):
     files = {f"dir_{i:03d}_" + "a" * 52 + f"/文件_{i:03d}_αβγ.txt": f"row-{i}\n".encode() for i in range(260)}
     paths = list(files)
-    assert len(json.dumps(paths).encode()) > 16_384
-    repo = _checkout(tmp_path / "many", files)
-    desc = _snapshot(tmp_path, repo, paths=paths)
+    assert len(dumps(paths).encode()) > 16_384
+    repo = checkout(tmp_path / "many", files)
+    desc = snapshot(tmp_path, repo, paths=paths)
     monkeypatch.setattr(git_proxy, "_PROXY_FRAME_LIMIT", 4096)
     with (
         closing(git_proxy.GitObjectProxyServer(desc, proxy_path)) as proxy,
@@ -6101,7 +5223,7 @@ def _inventory_reply(path, desc, token, objects, *, next_offset=None, signed=Tru
         connection, _ = listener.accept()
         connection.settimeout(3)
         with connection, connection.makefile("rb") as stream:
-            request = json.loads(stream.readline(8192))
+            request = loads(stream.readline(8192))
             reply = {
                 "ok": True, "nonce": request["nonce"], "materialization_sha256": desc["materialization_sha256"],
                 "commit": desc["commit"], "tree_sha": desc["tree_sha"], "offset": 0,
@@ -6123,7 +5245,7 @@ def _inventory_reply(path, desc, token, objects, *, next_offset=None, signed=Tru
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize(("signed", "next_offset", "error"), [
+@mark.parametrize(("signed", "next_offset", "error"), [
     (False, None, "mutual authentication"),
     (True, 1, "invalid inventory cursor"),
 ])
@@ -6131,22 +5253,22 @@ def test_git_proxy_rejects_forged_or_advancing_empty_page(budget_desc, proxy_pat
     token = ("2" if signed else "1") * 64
     with (
         _inventory_reply(proxy_path, budget_desc, token, [], signed=signed, next_offset=next_offset),
-        pytest.raises(ValueError, match=error),
+        raises(ValueError, match=error),
     ):
         _proxy_inventory(_proxy_client(proxy_path, token, budget_desc), budget_desc)
 
 
 def test_git_proxy_valid_signature_cannot_substitute_inventory(scoped, tmp_path, proxy_path, inventory, monkeypatch):
     desc, a_oid, b_oid = inventory
-    scope = _frozen_git_scope(scoped, tmp_path, desc)
+    scope = frozen_git_scope(scoped, tmp_path, desc)
     token = "a" * 64
     rows = [
         ["a.txt", b_oid, len(_BETA)], ["b.txt", a_oid, len(_ALPHA)], ["sub/nested.txt", a_oid, len(_ALPHA)],
     ]
     monkeypatch.setenv(git_proxy.GIT_STORE_SOCKET_ENV, str(proxy_path))
     monkeypatch.setenv(git_proxy.GIT_STORE_AUTH_ENV, token)
-    with _inventory_reply(proxy_path, desc, token, rows), pytest.raises(ValueError, match="sealed descriptor"):
-        _open_git_view(scope)
+    with _inventory_reply(proxy_path, desc, token, rows), raises(ValueError, match="sealed descriptor"):
+        open_scope(scope)
 
 
 @_requires_task_mcp
@@ -6175,7 +5297,7 @@ def test_git_proxy_line_limit_includes_final_newline():
     sender, receiver = socket.socketpair()
     with sender, receiver:
         sender.sendall(b"0123456789abcdef\n")
-        with pytest.raises(ValueError, match="exceeded limit"):
+        with raises(ValueError, match="exceeded limit"):
             git_proxy._sock_read_line(receiver, bytearray(), max_bytes=16, deadline=time.monotonic() + 2)
 
 
@@ -6189,39 +5311,41 @@ def test_git_proxy_survives_deep_json_and_bounds_read_and_close_under_lock(proxy
             git_proxy._connect_unix_socket(conn, proxy_path)
             conn.settimeout(2)
             conn.sendall(b"[" * 2000 + b"]" * 2000 + b"\n")
-            assert json.loads(conn.recv(4096))["ok"] is False
+            assert loads(conn.recv(4096))["ok"] is False
         with proxy._store._lock:
             start = time.monotonic()
             client = _proxy_client(proxy_path, proxy.token, desc)
-            with pytest.raises(ValueError, match="proxy error|timed out|rejected|mutual authentication"):
+            with raises(ValueError, match="proxy error|timed out|rejected|mutual authentication"):
                 client.read_blob_bytes(a_oid, len(_ALPHA))
             assert time.monotonic() - start < 2
             start = time.monotonic()
-            with pytest.raises(ValueError, match="worker I/O remained active"):
+            with raises(ValueError, match="worker I/O remained active"):
                 proxy.close()
             assert time.monotonic() - start < 2
 
 
 @contextmanager
 def _proxied_view(scoped, tmp_path, monkeypatch, desc):
-    scope = _frozen_git_scope(scoped, tmp_path, desc)
+    scope = frozen_git_scope(scoped, tmp_path, desc)
     path = tmp_path / "view.sock"
     with closing(git_proxy.GitObjectProxyServer(desc, path)) as proxy:
         monkeypatch.setenv(git_proxy.GIT_STORE_SOCKET_ENV, str(path))
         monkeypatch.setenv(git_proxy.GIT_STORE_AUTH_ENV, proxy.token)
-        with _open_git_view(scope) as view:
+        with open_scope(scope) as view:
             assert isinstance(view._git_store, git_proxy._RemoteGitObjectStore)
             yield view, view._git_store, proxy
 
 
-@pytest.mark.parametrize(("max_reads", "delay"), [(8, 0), (512, 0.05)], ids=["read-limit", "page-deadline"])
+@mark.parametrize(("max_reads", "delay"), [(8, 0), (512, 0.05)], ids=["read-limit", "page-deadline"])
 def test_git_proxy_grep_resumes_cold_pages(scoped, tmp_path, monkeypatch, max_reads, delay):
     files = {f"f_{i:02d}.txt": f"file {i:02d} filler payload line\n".encode() for i in range(25)}
     files["f_24.txt"] += b"PROXY_TARGET_HIT\n"
-    desc = _snapshot(tmp_path, _checkout(tmp_path / "cold", files))
-    monkeypatch.setattr(mcp_search, "_GIT_GREP_MAX_COLD_READS", max_reads)
+    desc = snapshot(tmp_path, checkout(tmp_path / "cold", files))
     if delay:
+        assert max_reads == mcp_search._GIT_GREP_MAX_COLD_READS
         monkeypatch.setattr(mcp_search, "_GIT_GREP_PAGE_BUDGET_SECONDS", 0.12)
+    else:
+        monkeypatch.setattr(mcp_search, "_GIT_GREP_MAX_COLD_READS", max_reads)
     with _proxied_view(scoped, tmp_path, monkeypatch, desc) as (view, remote, _):
         fetch = remote._fetch_verified_blob
         requests = 0
@@ -6295,22 +5419,21 @@ def test_git_proxy_grep_preserves_scanned_bytes_after_signed_host_timeout(scoped
 def test_git_proxy_start_failure_closes_bound_socket(tmp_path, inventory, monkeypatch):
     desc, _, _ = inventory
     bound = []
-    bind = git_proxy.GitObjectProxyServer._bind_pinned_socket
+    listen = socket.socket.listen
     start = threading.Thread.start
 
-    def track_bind(server, af, path):
-        sock = bind(server, af, path)
+    def track_listen(sock, backlog):
+        listen(sock, backlog)
         bound.append(sock)
-        return sock
 
     def fail_after_bind(thread):
         if bound:
             raise RuntimeError("thread cap")
         return start(thread)
 
-    monkeypatch.setattr(git_proxy.GitObjectProxyServer, "_bind_pinned_socket", track_bind)
+    monkeypatch.setattr(socket.socket, "listen", track_listen)
     monkeypatch.setattr(threading.Thread, "start", fail_after_bind)
-    with pytest.raises(RuntimeError, match="thread cap"):
+    with raises(RuntimeError, match="thread cap"):
         git_proxy.GitObjectProxyServer(desc, tmp_path / "fail-start.sock")
     assert len(bound) == 1 and bound[0].fileno() == -1
 
@@ -6331,7 +5454,7 @@ def test_antigravity_removes_staged_credentials_even_if_proxy_close_fails(tmp_pa
 
     antigravity._ACTIVE_GIT_PROXIES[protocol.resolve()] = FailingProxy()  # type: ignore[assignment]
     request = Invocation("reviewer", "Inspect.", cwd, protocol, 10, None, "task-mcp", None)
-    with pytest.raises(ValueError, match="simulated proxy close failure"):
+    with raises(ValueError, match="simulated proxy close failure"):
         backend.cleanup_invocation(request)
     assert not scratch.exists() and protocol.resolve() not in backend._readonly_scratches
 
@@ -6341,7 +5464,7 @@ def _git_command(script, limits):
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize(("script", "timeout"), [
+@mark.parametrize(("script", "timeout"), [
     pytest.param("import time; time.sleep(30)", 0.25, id="stalled-command"),
     pytest.param(
         "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']).wait()",
@@ -6350,7 +5473,7 @@ def _git_command(script, limits):
 ])
 def test_git_runner_stops_at_wall_deadline(script, timeout):
     start = time.monotonic()
-    with pytest.raises(ValueError, match="timed out"):
+    with raises(ValueError, match="timed out"):
         _git_command(script, GitLimits(65_536, timeout))
     assert time.monotonic() - start < 3
 
@@ -6376,7 +5499,7 @@ def test_git_output_overflow_reaps_descendant_holding_stderr(tmp_path):
         "sys.stdout.buffer.write(b'X' * 128); sys.stdout.buffer.flush()"
     )
     start = time.monotonic()
-    with pytest.raises(ValueError, match="bounded limit"):
+    with raises(ValueError, match="bounded limit"):
         _git_command(script, GitLimits(16))
     assert time.monotonic() - start < 5
     child_pid = int(pid_file.read_text())
@@ -6404,7 +5527,7 @@ def test_git_subreaper_preserves_exit_codes_with_ignored_sigchld():
 
 
 @_requires_task_mcp
-@pytest.mark.skipif(not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")), reason="Requires non-reaping wait")
+@mark.skipif(not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")), reason="Requires non-reaping wait")
 def test_git_auto_reaped_child_has_no_exit_status_and_cannot_be_signaled(monkeypatch):
     signals = []
 
@@ -6415,13 +5538,13 @@ def test_git_auto_reaped_child_has_no_exit_status_and_cannot_be_signaled(monkeyp
     monkeypatch.setattr(os, "waitid", auto_reaped)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append(("killpg", pid)))
     monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(("kill", pid)))
-    with pytest.raises(ValueError, match="exit status unavailable"):
+    with raises(ValueError, match="exit status unavailable"):
         _git_command("import sys; sys.stdout.buffer.write(b'ign-ok\\n')", GitLimits(65_536, 5))
     assert signals == []
 
 
 @_requires_task_mcp
-@pytest.mark.parametrize(("reply", "blocking", "error"), [
+@mark.parametrize(("reply", "blocking", "error"), [
     pytest.param(b"short-reply\n", True, None, id="blocking-short-read"),
     pytest.param(b"0123456789abcdef\n", False, "header exceeded limit", id="over-limit-with-newline"),
     pytest.param(None, True, "timed out", id="blocking-watchdog"),
@@ -6444,11 +5567,11 @@ def test_git_pipe_channel_bounded_reads(reply, blocking, error):
         if error is None:
             assert channel.readline(start + 2) == reply
         elif reply is None:
-            with pytest.raises(ValueError, match=error):
+            with raises(ValueError, match=error):
                 channel.readline(start + 0.2)
             assert time.monotonic() - start < 2
         else:
-            with pytest.raises(ValueError, match=error):
+            with raises(ValueError, match=error):
                 channel.readline(start + 2, max_bytes=16)
     finally:
         worker.close(force=True)
@@ -6495,11 +5618,11 @@ def test_git_job_cleanup_failure_propagates_after_success(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(git_commands, "spawn_in_process_job", lambda factory: (factory(0), FailingCloseJob()))
-    with pytest.raises(ValueError, match="Job cleanup failed"):
+    with raises(ValueError, match="Job cleanup failed"):
         _git_command("pass", GitLimits(65_536, 5))
     process = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     worker = git_worker._ManagedGitWorker(process, job=FailingCloseJob())
-    with pytest.raises(ValueError, match="Managed Git worker Job cleanup failed"):
+    with raises(ValueError, match="Managed Git worker Job cleanup failed"):
         worker.close(force=True)
 
 
@@ -6533,7 +5656,7 @@ def test_git_store_close_requires_subreaper_confirmation(inventory_store, unconf
     with store._lock:
         store._ensure_channel()
     unconfirmed_stop()
-    with pytest.raises(ValueError, match="cleanup could not be confirmed"):
+    with raises(ValueError, match="cleanup could not be confirmed"):
         store.close()
 
 
@@ -6561,7 +5684,7 @@ def test_git_store_close_leaves_active_readers_descriptors_open(inventory_store)
     worker = store._proc_box[0]
     assert worker is not None and worker.proc.stdout is not None
     with closing(store), store._lock:
-        with pytest.raises(ValueError, match="worker I/O remained active"):
+        with raises(ValueError, match="worker I/O remained active"):
             store.close(timeout=0.05)
         assert not worker.proc.stdout.closed
 
@@ -6589,118 +5712,30 @@ def test_git_store_close_surfaces_cleanup_failure_after_concurrent_drain(invento
             assert entered.wait(timeout=5)
             assert store._proc_box[0] is None
             start = time.monotonic()
-            with pytest.raises(ValueError, match="worker I/O remained active"):
+            with raises(ValueError, match="worker I/O remained active"):
                 store.close(timeout=0.05)
             assert time.monotonic() - start < 1
         finally:
             release.set()
-        with pytest.raises(ValueError, match="cleanup could not be confirmed"):
+        with raises(ValueError, match="cleanup could not be confirmed"):
             holder.result(timeout=5)
-    with pytest.raises(ValueError, match="cleanup could not be confirmed"):
+    with raises(ValueError, match="cleanup could not be confirmed"):
         store.close()
 
 
-@pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
+@mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
 def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_deleted_hunk_coverage(
     tmp_path: Path, source_task_mcp,
 ) -> None:
     """Global next_required/required_remaining guides multi-attachment reads under 9,216 B without exempting deleted hunks."""
-    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 
-    state = State(tmp_path / "home")
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "mod.py").write_text("def keep():\n    return 2\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q", "--initial-branch=main"], cwd=source, check=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=source, check=True)
-    subprocess.run(["git", "config", "user.name", "Tester"], cwd=source, check=True)
-    subprocess.run(["git", "add", "."], cwd=source, check=True)
-    subprocess.run(["git", "commit", "-qm", "head"], cwd=source, check=True)
-    head_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=source, capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    projects.create(state, "demo", source)
+    source, frozen, scope_path, scope_doc, ev2, ev3 = global_hint_scope(tmp_path)
 
-    agent_dir = tmp_path / "agent"
-    agent_dir.mkdir()
-    (agent_dir / "instructions.md").write_text("Review carefully.\n", encoding="utf-8")
-    (agent_dir / "agent.json").write_text(json.dumps({
-        "schema_version": 1,
-        "id": "review-agent",
-        "version": "1.0.0",
-        "description": "Read-only reviewer",
-        "roles": ["reviewer"],
-        "specialties": ["code-review"],
-        "backend": {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
-        "resources": [{
-            "id": "instr",
-            "kind": "instructions",
-            "path": "instructions.md",
-            "sha256": hashlib.sha256(b"Review carefully.\n").hexdigest(),
-        }],
-    }), encoding="utf-8")
-    agents_def = agent_definitions.import_bundle(state, agent_dir)
-    wf_dir = tmp_path / "wf"
-    wf_dir.mkdir()
-    (wf_dir / "workflow.json").write_text(json.dumps({
-        "schema_version": 1,
-        "id": "review-wf",
-        "version": "1.0.0",
-        "description": "Review workflow",
-        "permissions": READ,
-        "limits": LIMITS,
-        "inputs": ["task"],
-        "outputs": {"result": {"node": "review", "output": "result"}},
-        "resources": [],
-        "nodes": [{
-            "id": "review",
-            "role": "reviewer",
-            "depends_on": [],
-            "inputs": {"task": {"input": "task"}},
-            "permissions": READ,
-            "ref": {"kind": "agent", "id": "review-agent", "version": "1.0.0", "digest": agents_def["digest"]},
-        }],
-    }), encoding="utf-8")
-    workflows.import_bundle(state, wf_dir)
-    grant = {
-        "schema_version": 1,
-        "permissions": READ,
-        "limits": LIMITS,
-    }
-    ev1 = ("alpha-line\n" * 1100).encode("utf-8")  # > 9,216 B
-    ev2 = (
-        b"diff --git a/mod.py b/mod.py\n"
-        b"--- a/mod.py\n+++ b/mod.py\n"
-        b"@@ -1,3 +1,2 @@\n"
-        b"-def removed_validator():\n"
-        b"-    raise ValueError('guard')\n"
-        b" def keep():\n"
-        b"     return 2\n"
-    )
-    ev3 = ("gamma-line\n" * 20).encode("utf-8")
-    inp_dir = tmp_path / "leaf.input"
-    workflows.prepare_input(
-        state.root, "review-wf", "1.0.0", "root/review", grant, b"Review attachments.", inp_dir, 65_536,
-        operator_evidence=(
-            workflows.OperatorEvidence("part1.txt", ev1),
-            workflows.OperatorEvidence("patch.diff", ev2),
-            workflows.OperatorEvidence("part3.txt", ev3),
-        ),
-    )
-    prepared = workflows.inspect_input(inp_dir, material=True)
-    repo_view = repo_views.materialize_repo_view(source, head_sha, tmp_path / "repo-view", paths=["mod.py"])
-    scope_path = tmp_path / "global-hints.scope.json"
-    frozen = mcp_scope.freeze(
-        prepared, "7" * 32, scope_path, repo_view=repo_view, max_response_bytes=9_216,
-    )
-    scope_doc = mcp_cleanup.read_scope(scope_path, frozen["sha256"])
-
-    with mcp_view.ResourceView(scope_doc, scope=scope_path) as view:
+    with ResourceView(scope_doc, scope=scope_path) as view:
         # 1. Read operator-evidence/0002 completely first (out of order) -> eof=True points to 0001 offset 0.
         r2 = view.read("operator-evidence/0002")
         assert _wire_size(r2) <= 9_216
-        assert r2["eof"] is True and r2["required_remaining"] == 2
-        assert r2["next_required"] == {"selector": "operator-evidence/0001", "offset": 0}
+        _assert_fields(r2, eof=True, required_remaining=2, next_required={'selector': 'operator-evidence/0001', 'offset': 0})
 
         # 2. Read operator-evidence/0001 skipping bytes [0, 4096) all the way to EOF -> eof=True STILL points to 0001 offset 0.
         offset = 4096
@@ -6708,42 +5743,30 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
             page = view.read("operator-evidence/0001", offset=offset)
             assert _wire_size(page) <= 9_216
             if page["eof"]:
-                assert page["required_remaining"] == 2
-                assert page["next_required"] == {"selector": "operator-evidence/0001", "offset": 0}
+                _assert_fields(page, required_remaining=2, next_required={'selector': 'operator-evidence/0001', 'offset': 0})
                 break
             offset = page["next_offset"]
 
         # 3. Close the [0, 4096) gap in 0001 -> unread_ranges=[] transitions next_required to 0003!
         gap_page = view.read("operator-evidence/0001", offset=0, max_bytes=4096)
         assert _wire_size(gap_page) <= 9_216
-        assert gap_page["unread_ranges"] == []
-        assert gap_page["required_remaining"] == 1
-        assert gap_page["next_required"] == {"selector": "operator-evidence/0003", "offset": 0}
+        _assert_fields(
+            gap_page,
+            unread_ranges=[],
+            required_remaining=1,
+            next_required={'selector': 'operator-evidence/0003', 'offset': 0},
+        )
 
         # 4. Read 0003 completely -> required_remaining == 0, next_required is None.
         r3 = view.read("operator-evidence/0003")
         assert _wire_size(r3) <= 9_216
-        assert r3["eof"] is True and r3["required_remaining"] == 0 and r3["next_required"] is None
-
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+        _assert_fields(r3, eof=True, required_remaining=0, next_required=None)
 
     audit = tmp_path / "hints.jsonl"
 
     async def exercise(stderr):
-        async with (
-            stdio_client(StdioServerParameters(**task_mcp.launch(frozen, audit)), errlog=stderr) as (reader, writer),
-            ClientSession(reader, writer) as session,
-        ):
-            await session.initialize()
-
-            async def read(path, **kwargs):
-                response = await session.call_tool("read", {"path": path, **kwargs})
-                assert not response.is_error
-                raw = _tool_text(response)
-                assert len(raw.encode()) <= 9216
-                return json.loads(raw)
-
+        async with stdio_session(launch_server(frozen, audit), stderr, limit=9_216, list_tools=False) as session:
+            read = session.read
             offset = 0
             while True:
                 page = await read("operator-evidence/0001", offset=offset)
@@ -6755,75 +5778,64 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
             await read("operator-evidence/0002", max_bytes=begin)
             await read("operator-evidence/0002", offset=end)
             await read("operator-evidence/0003", max_bytes=len(ev3) - 1)
-            with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as gaps:
-                mcp_audit.verify_reads(scope_doc, audit.read_bytes())
+            with raises(IncompleteResourceCoverageError) as gaps:
+                verify_reads(scope_doc, audit.read_bytes())
             # Coverage records the continuous prefix up to the first unread byte.
             assert sorted(item["missing_bytes"] for item in gaps.value.missing) == [1, len(ev2) - begin]
             await read("operator-evidence/0002", offset=begin, max_bytes=end - begin)
-            with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as last:
-                mcp_audit.verify_reads(scope_doc, audit.read_bytes())
+            with raises(IncompleteResourceCoverageError) as last:
+                verify_reads(scope_doc, audit.read_bytes())
             assert len(last.value.missing) == 1 and last.value.missing[0]["missing_bytes"] == 1
             await read("operator-evidence/0003", offset=len(ev3) - 1)
 
-    with (tmp_path / "hints.stderr").open("w", encoding="utf-8") as stderr:
-        asyncio.run(exercise(stderr))
+    run_client(exercise, tmp_path / "hints.stderr")
     audit_complete_server = audit.read_bytes()
-    mcp_audit.verify_reads(scope_doc, audit_complete_server)
+    verify_reads(scope_doc, audit_complete_server)
 
     # Case C: truncated native tool output earns zero delivery credit even when server audit recorded complete read.
     cid = "conv-trunc-credit"
     trunc_dir = tmp_path / "trunc-out"
     trunc_dir.mkdir()
-    (trunc_dir / "stdout.txt").write_text("\n".join(json.dumps(ev) for ev in [
+    (trunc_dir / "stdout.txt").write_bytes(json_lines([
         {"event": "init", "conversation_id": cid, "init": {"cwd": str(source)}},
-        {
-            "event": "step_update",
-            "conversation_id": cid,
-            "step_update": {
-                "conversation_id": cid,
-                "step_type": "tool",
-                "state": "DONE",
-                "tool_name": "mcp_ergora_task_read",
-                "tool_info": {"name": "mcp_ergora_task_read", "output": "Output truncated to scratch file"},
-            },
-        },
+        read_step(cid, None, "Output truncated to scratch file", top_cid=cid),
         {"event": "result", "conversation_id": cid, "result": {"conversation_id": cid, "status": "SUCCESS", "num_turns": 1}},
-    ]) + "\n", encoding="utf-8")
+    ]))
     delivered_empty = AntigravityBackend.native_read_output_digests(trunc_dir)
     assert delivered_empty == frozenset()
-    with pytest.raises(ValueError, match="Repository read lacks intact native delivery"):
-        mcp_audit.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=delivered_empty)
-    repo_reads = frozenset(event["operation"]["output_sha256"] for event in map(json.loads, audit_complete_server.splitlines())
+    with raises(ValueError, match="Repository read lacks intact native delivery"):
+        verify_reads(scope_doc, audit_complete_server, delivered_output_digests=delivered_empty)
+    repo_reads = frozenset(event["operation"]["output_sha256"] for event in map(loads, audit_complete_server.splitlines())
                            if event.get("read", {}).get("kind") == "repo_file")
-    with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as exc_trunc:
-        mcp_audit.verify_reads(scope_doc, audit_complete_server, delivered_output_digests=repo_reads)
+    with raises(IncompleteResourceCoverageError) as exc_trunc:
+        verify_reads(scope_doc, audit_complete_server, delivered_output_digests=repo_reads)
     assert len(exc_trunc.value.missing) == 3
 
 
-@pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="Requires MCP SDK")
+@mark.skipif(importlib.util.find_spec("mcp") is None, reason="Requires MCP SDK")
 def test_sdk_rejects_obsolete_tool_inventory(tmp_path):
-    document = _seal_repo_view(tmp_path, "historical", {"a.py": b"pass"})
+    document = seal_repo_view(tmp_path, "historical", {"a.py": b"pass"})
     document["tools"] = ["grep", "list", "read"]
-    with mcp_view.ResourceView(document) as view, pytest.raises(ValueError, match="current grant"):
+    with ResourceView(document) as view, raises(ValueError, match="current grant"):
         task_mcp._build_server(view)
 
 
 def test_undelivered_repository_read_precedes_incomplete_attachment(tmp_path):
-    doc = _seal_repo_view(tmp_path, "source", {"test.py": b"pass\n"})
-    with mcp_view.ResourceView(doc) as view:
+    doc = seal_repo_view(tmp_path, "source", {"test.py": b"pass\n"})
+    with ResourceView(doc) as view:
         result = view.read("repo/test.py")
-        fields = task_mcp._audit_call(view, "read", True, {"content": [{"text": json.dumps(result)}]}, {"path": "repo/test.py"})
+        fields = task_mcp._audit_call(view, "read", True, {"content": [{"text": dumps(result)}]}, {"path": "repo/test.py"})
     doc["files"]["operator-evidence/example"] = {"size": 100, "sha256": "e" * 64, "sources": []}
-    digest = hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    digest = _sha256(dumps(doc, sort_keys=True, ensure_ascii=False).encode())
     event = {"scope_sha256": digest, "method": "tools/call", "success": True, **fields}
-    with pytest.raises(ValueError, match="Repository read lacks intact native delivery"):
-        mcp_audit.verify_reads(doc, json.dumps(event).encode(), delivered_output_digests=frozenset())
+    with raises(ValueError, match="Repository read lacks intact native delivery"):
+        verify_reads(doc, dumps(event).encode(), delivered_output_digests=frozenset())
 
 
 def test_python_outline_does_not_emit_target_escape_warnings(tmp_path):
     source = b"def pattern():\n    return '\\-\\ '\n"
-    document = _seal_repo_view(tmp_path, "escapes", {"pattern.py": source}, max_response_bytes=4096)
-    with mcp_view.ResourceView(document) as view, warnings.catch_warnings(record=True) as emitted:
+    document = seal_repo_view(tmp_path, "escapes", {"pattern.py": source}, max_response_bytes=4096)
+    with ResourceView(document) as view, warnings.catch_warnings(record=True) as emitted:
         warnings.simplefilter("always")
         outline = view.outline("repo/pattern.py")
         assert outline["parser"] == "python" and outline["symbols"][0]["name"] == "pattern"
@@ -6846,20 +5858,22 @@ def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, m
     files = {"src/a.py": source, "src/same.py": source, "bad.py": b"def incomplete(:\n",
              "big.py": b"x" * (mcp_resources._MAX_OUTLINE_BYTES + 1), "binary": b"\0def hidden(): pass",
              "dup.py": b"def f(): pass\ndef f(): pass\n"}
-    document = _seal_repo_view(tmp_path, "nav", files, max_response_bytes=4096)
-    view = mcp_view.ResourceView(document)
+    document = seal_repo_view(tmp_path, "nav", files, max_response_bytes=4096)
+    view = ResourceView(document)
     path = "repo/src/a.py"
     outline = view.outline(path)
-    assert outline["parser"] == "python" and outline["next_offset"] is None
+    _assert_fields(outline, parser='python', next_offset=None)
     assert [row["name"] for row in outline["symbols"]] == [
         "First", "First.run", "First.run.nested", "Second", "Second.run",
     ]
     assert view._read_spans == {}
     historical = {**document, "tools": ["grep", "list", "read"]}
-    with mcp_view.ResourceView(historical) as replay:
+    with ResourceView(historical) as replay:
         assert replay.read(path, start_line=3, end_line=7) == view.read(path, symbol="First.run")
     with monkeypatch.context() as patch:
-        patch.setattr(mcp_resources, "_declarations", lambda *_: pytest.fail("same content parsed again"))
+        import ast
+
+        patch.setattr(ast, "parse", lambda *a, **kw: pytest.fail("same content parsed again"))
         outline["symbols"][0]["name"] = "forged"
         assert view.outline("repo/src/same.py")["symbols"][0]["name"] == "First"
         assert view.read(path, symbol="First.run") == view.read(path, start_line=3, end_line=7)
@@ -6868,29 +5882,31 @@ def test_structural_navigation_preserves_exact_bytes_scope_and_cache(tmp_path, m
             path, start_line=5, end_line=6, max_bytes=12)
     assert view.read(path, symbol="First", end_line=7) == view.read(path, start_line=2, end_line=7)
     for expr in ({"offset": 0}, {"start_line": 1}, {"end_line": 8}):
-        with pytest.raises(ValueError, match="outside symbol"):
+        with raises(ValueError, match="outside symbol"):
             view.read(path, symbol="First", **expr)
     for uri, name in [(path, "run"), ("repo/dup.py", "f")]:
-        with pytest.raises(ValueError, match="Ambiguous"):
+        with raises(ValueError, match="Ambiguous"):
             view.read(uri, symbol=name)
     for name in ("", "First..run", "First.run()", "missing"):
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Unknown symbol" if name == "missing" else "Expected a qualified symbol name"):
             view.read(path, symbol=name)
     for uri in ("repo/excluded.py", "repo/../a.py", "src/a.py", "operator-evidence/0001", "repo/big.py", "repo/binary"):
-        with pytest.raises(ValueError):
+        reason = {"repo/big.py": "File exceeds outline limit", "repo/binary": "Outline requires a text file"}.get(
+            uri, "Structural navigation requires an authorized frozen repo/ file")
+        with raises(ValueError, match=reason):
             view.outline(uri)
-        with pytest.raises(ValueError):
+        with raises(ValueError, match=reason):
             view.read(uri, symbol="run")
     assert view.outline("repo/bad.py")["parser"] == "lexical"
     assert view.read("repo/bad.py", symbol="incomplete")["content"] == "def incomplete(:\n"
     assert view.list("repo/src/") == view.list("repo/src")
     assert view.grep("run", path="repo/src/") == view.grep("run", path="repo/src")
-    with pytest.raises(ValueError, match=r"read\(path="):
+    with raises(ValueError, match=r"read\(path="):
         view.list(path)
     for bad in ("/", "//", "/repo/", "repo//", "repo//src/", "repo/../src/"):
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Task MCP resource requires a portable relative path"):
             view.list(bad)
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Task MCP resource requires a portable relative path"):
             view.grep("run", path=bad)
 
 
@@ -6898,7 +5914,7 @@ def test_outline_pages_and_compact_list_are_bounded_and_lossless(tmp_path):
     many = b"".join(f"def fn_{i}(): pass\n".encode() for i in range(mcp_resources._MAX_SYMBOLS))
     files = {f"src/code{i}.py": many for i in range(6)}
     files["too_many.py"] = many + b"def fn_0(): pass\n"
-    view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "pages", files, max_response_bytes=4096))
+    view = ResourceView(seal_repo_view(tmp_path, "pages", files, max_response_bytes=4096))
     page = view.list("repo/src")
     expanded = view.list("repo/src", compact=False)
     assert _wire_size(page) < _wire_size(expanded)
@@ -6911,17 +5927,14 @@ def test_outline_pages_and_compact_list_are_bounded_and_lossless(tmp_path):
         names.extend(row["name"] for row in result["symbols"])
         cursor = result["next_offset"]
     assert names == [f"fn_{i}" for i in range(mcp_resources._MAX_SYMBOLS)]
-    with pytest.raises(ValueError, match="count"):
+    with raises(ValueError, match="count"):
         view.read("repo/too_many.py", symbol="fn_0")
 
 
-def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(scoped, tmp_path, capsys):
-    from ergora.autopilot.coordination import engine
-
-    state, _, _ = scoped
+def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(state, tmp_path, capsys):
     repo = Path(state.project("demo")["repo"])
     config = tmp_path / "run.json"
-    config.write_text(json.dumps({"project": "demo", "workflow": "inner", "goal": "Read sources"}))
+    config.write_text(dumps({"project": "demo", "workflow": "inner", "goal": "Read sources"}))
     code = repo / "code.py"
     code.write_text("#" * 65536 + "\nclass Model:\n    def forward(self):\n        return 7\n")
     notes = repo / "notes.md"
@@ -6931,7 +5944,7 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
     assert main([*args, "--mode", "text-only"]) == 2
     assert "requires a native task-mcp" in capsys.readouterr().err
     assert main([*args, "--mode", "task-mcp"]) == 0
-    run = json.loads(capsys.readouterr().out)
+    run = loads(capsys.readouterr().out)
     leaf = run["leaves"][0]
     prefix = _task_context.shared_task_prefix(run, leaf["path"])
     assert b"Model.forward" in prefix and b"L3 ## Method" in prefix and len(prefix) < 4096
@@ -6940,28 +5953,27 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sco
     grants = _grants.external_context(_store.run_dir(state, run["run_id"]), run["initial_context"], verify=True)
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": leaf["path"], "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
-    with mcp_view.ResourceView(scope) as view:
+    with ResourceView(scope) as view:
         tools = asyncio.run(task_mcp._build_server(view).list_tools())
         description = next(tool.description or "" for tool in tools if tool.name == "read")
         assert description.count("Use symbol") == 1 and "context/" in description
         assert "outline" not in description and "repo/" not in description and "packet/" not in description
         assert view.read("context/0000", symbol="Model.forward")["content"] == "    def forward(self):\n        return 7\n"
         assert view.read("context/0001", start_line=3)["content"] == "## Method\n"
-    raw = json.loads(config.read_bytes())
+    raw = _read_json(config)
     raw.update(mode="task-mcp", inputs={"context_files": [code.name]})
     for payload, message in [(b"x" * (8 * 1024 * 1024 + 1), "8 MiB"), (b"x" * 65536 + b"\xff", "UTF-8")]:
         code.write_bytes(payload)
-        with pytest.raises(ValueError, match=message):
+        with raises(ValueError, match=message):
             engine.start_run(state, raw_config=raw, options=engine.StartOptions(auto_advance=False))
 
 
-def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_bytes(scoped, tmp_path):
+def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_bytes(prepared, tmp_path):
     from fixtures.review_support import make_packet_source, packet_commit, packet_git
 
     from ergora.autopilot.state import _projections
     from ergora.review import packets
 
-    _, prepared, _ = scoped
     directory = tmp_path / "checkout"
     directory.mkdir()
     repo, anchor, options = make_packet_source(directory)
@@ -6985,18 +5997,18 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
     assert "packet/head/src/train.py" in selected
     assert all("/src/" in uri and not uri.endswith("deleted.py") for uri in selected)
     assert "packet/head/src/deleted.py" not in grants
-    scope = mcp_scope.freeze(prepared, "b" * 32, tmp_path / "side.json", external_artifacts=grants, max_response_bytes=4096)
-    with mcp_view.ResourceView.load(Path(scope["path"]), scope["sha256"]) as view:
+    scope = freeze_scope(prepared, "b" * 32, tmp_path / "side.json", external_artifacts=grants, max_response_bytes=4096)
+    with open_scope(scope) as view:
         base = view.read("packet/base/config.toml", start_line=1)
         before = view.read("packet/diff_base/config.toml")
-        assert before["content"] == "target = 1\n" and before["commit"] == anchor
-        assert base["content"] == "target = 2\n" and base["commit"] == options["base"]
+        _assert_fields(before, content='target = 1\n', commit=anchor)
+        _assert_fields(base, content='target = 2\n', commit=options['base'])
         assert view.read("packet/diff_base/src/deleted.py")["content"] == "DELETE = True\n"
         path = "packet/head/src/train.py"
         assert view.read(path, max_bytes=3)["content"] == "def"
-        with pytest.raises(ValueError):
+        with raises(ValueError, match="Read page size at /: 65537 is greater than the maximum of 65536"):
             view.read(path, max_bytes=65537)
-        with pytest.raises(ValueError, match="Unknown task resource"):
+        with raises(ValueError, match="Unknown task resource"):
             view.read("packet/head/src/deleted.py")
         assert not view.external and "repo_view" not in view.document
         server = task_mcp._build_server(view)
@@ -7005,31 +6017,34 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         description = tool.description or ""
         assert description.count("Use symbol") == 1
         assert "outline" not in description and "repo/" not in description
-        result = json.loads(_tool_text(asyncio.run(server.call_tool("read", {"path": path, "symbol": "total"}))))
-        assert result["content"] == "def total():\n    return 'π'\n"
-        assert result["commit"] == options["head"] and result["packet_sha256"] == meta["packet_sha256"]
-        payload = {"content": [{"text": json.dumps(result)}]}
+        result = loads(tool_text(asyncio.run(server.call_tool("read", {"path": path, "symbol": "total"}))))
+        _assert_fields(
+            result,
+            content="def total():\n    return 'π'\n",
+            commit=options['head'],
+            packet_sha256=meta['packet_sha256'],
+        )
+        payload = {"content": [{"text": dumps(result)}]}
         fields = task_mcp._audit_call(view, "read", True, payload, {"path": path, "symbol": "total"})
         event = {"scope_sha256": scope["sha256"], "method": "tools/call", "success": True, **fields}
         assert fields["read"]["bytes"] == len(result["content"].encode())
-        with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
-            mcp_audit.verify_reads(view.document, json.dumps(event).encode())
+        with raises(IncompleteResourceCoverageError):
+            verify_reads(view.document, dumps(event).encode())
         assert view._read_spans == {}
 
-@pytest.mark.parametrize("git", [False, True])
+@mark.parametrize("git", [False, True])
 def test_grep_binary_resume_and_text_cursor(scoped, tmp_path, git):
     mesh = b"hit" + b"." * 8192 + b"\0" + b"." * 70000 + b"hit"
     files = {"a.stl": mesh, "b.txt": b"hit hit"}
-    if git:
-        desc = _snapshot(tmp_path, _checkout(tmp_path / "mesh", files))
-        view = _open_git_view(_frozen_git_scope(scoped, tmp_path, desc))
-    else:
-        view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "mesh", files))
-    with view:
+    with grep_view(scoped, tmp_path, "mesh", files, git) as view:
         for cursor in (0, 65536, len(mesh) - 1):
             first = view.grep("hit", cursor=cursor, max_hits=1, max_scan_bytes=len(mesh) + 7 if git else 7)
-            assert first["skipped_files"] == [{"uri": "repo/a.stl", "size": len(mesh), "reason": "binary"}]
-            assert first["scanned_bytes"] == 7 and first["next_cursor"] == len(mesh) + 1
+            _assert_fields(
+                first,
+                skipped_files=[{'uri': 'repo/a.stl', 'size': len(mesh), 'reason': 'binary'}],
+                scanned_bytes=7,
+                next_cursor=len(mesh) + 1,
+            )
             last = view.grep("hit", cursor=first["next_cursor"])
             assert last["next_cursor"] is None and "skipped_files" not in last
             assert [(h["uri"], h["offset"]) for h in first["hits"] + last["hits"]] == [
@@ -7037,25 +6052,24 @@ def test_grep_binary_resume_and_text_cursor(scoped, tmp_path, git):
             ]
 
 
-@pytest.mark.parametrize("git", [False, True])
+@mark.parametrize("git", [False, True])
 def test_grep_classifies_binary_shorter_than_literal(scoped, tmp_path, git):
     files = {"binary": b"\0x", "text": b"ab"}
-    if git:
-        desc = _snapshot(tmp_path, _checkout(tmp_path / "short", files))
-        view = _open_git_view(_frozen_git_scope(scoped, tmp_path, desc))
-    else:
-        view = mcp_view.ResourceView(_seal_repo_view(tmp_path, "short", files))
-    with view:
+    with grep_view(scoped, tmp_path, "short", files, git) as view:
         page = view.grep("abc")
-        assert page["skipped_files"] == [{"uri": "repo/binary", "size": 2, "reason": "binary"}]
-        assert page["hits"] == [] and page["next_cursor"] is None
+        _assert_fields(
+            page,
+            skipped_files=[{'uri': 'repo/binary', 'size': 2, 'reason': 'binary'}],
+            hits=[],
+            next_cursor=None,
+        )
 
 
 def test_symbol_pages_are_absolute_and_bounded(tmp_path):
     prefix = b"# preamble\r\n"
     body = "def f():\r\n    x = 'ππππππππππ'\r\n    return x\r\n".encode()
     path = "repo/sample.py"
-    with mcp_view.ResourceView(_seal_repo_view(tmp_path, "sym", {"sample.py": prefix + body + b"other = 1\n"})) as view:
+    with ResourceView(seal_repo_view(tmp_path, "sym", {"sample.py": prefix + body + b"other = 1\n"})) as view:
         first = view.read(path, symbol="f", max_bytes=13)
         assert first["truncated"] and first["next_line"] == 3
         assert view.read(path, symbol="f", start_line=first["next_line"])["content"].encode() == body.split(b"\n", 1)[1]
@@ -7072,7 +6086,7 @@ def test_symbol_pages_are_absolute_and_bounded(tmp_path):
         end = len(prefix) + len(body)
         assert view.read(path, symbol="f", offset=end)["content"] == ""
         for bad in (len(prefix) - 1, end + 1):
-            with pytest.raises(ValueError, match="symbol byte range"):
+            with raises(ValueError, match="symbol byte range"):
                 view.read(path, symbol="f", offset=bad)
-        with pytest.raises(ValueError, match="Cannot combine"):
+        with raises(ValueError, match="Cannot combine"):
             view.read(path, symbol="f", offset=len(prefix), start_line=2)

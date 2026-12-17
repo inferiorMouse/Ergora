@@ -975,9 +975,14 @@ def test_deleting_only_assertion_marks_surviving_test_scope():
     assert hints["new_defs"] == 0
 
 
-@pytest.mark.parametrize("name", ["test_autopilot.py", "test_task_mcp.py"])
+@pytest.mark.parametrize("name", ["test_task_mcp.py", "synthetic_large_test.py"])
 def test_real_large_tests_pass_without_relaxing_production_limit(name):
-    text = Path(__file__).with_name(name).read_text(encoding="utf-8")
+    if name == "synthetic_large_test.py":
+        # Stay between MAX_AST_NODES (50k) and MAX_TEST_NODES (80k) regardless of real-suite shrinkage.
+        body = "".join(f"    assert x == {j}\n" for j in range(100))
+        text = "".join(f"def test_large_{i}(x):\n{body}" for i in range(120))
+    else:
+        text = Path(__file__).with_name(name).read_text(encoding="utf-8")
     packet = _make_packet([(f"tests/{name}", "A", None, text)])
     automatic = hygiene.analyze_packet(packet)
     assert automatic["status"] == "ok" and automatic["new_defs"] > 0
