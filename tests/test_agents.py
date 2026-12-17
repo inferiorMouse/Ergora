@@ -3764,3 +3764,41 @@ def test_native_report_root_keeps_nested_engineering_review_contract(tmp_path, m
                 "inputs_extra": {}, "upstream": [], "public_audience": 1}
     with pytest.raises(ValueError, match="Invalid frozen leaf envelope"):
         workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", tmp_path / "bad", 100_000, leaf_envelope=envelope)
+
+
+@pytest.mark.parametrize("audience,public", [("public", True), ("internal", False)])
+def test_standalone_report_rejects_contradictory_leaf_audience(tmp_path, monkeypatch, audience, public):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import REPORT_RESPONSE, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.definitions import workflows
+    from ergora.storage.assets import canonical_json_bytes
+
+    state, _ = project(tmp_path)
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    manifest, source = tmp_path / "manifest", tmp_path / "input"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], workflow_support.grant(), manifest)
+    envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                "inputs_extra": {"audience": audience}, "upstream": [], "public_audience": public}
+    conflicting = {**envelope, "public_audience": not public}
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        return workspace_reply(request, {"summary": "Done", "artifacts": {"response": REPORT_RESPONSE}})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", source, 100_000, leaf_envelope=envelope)
+    assert workflows.inspect_input(source, material=True)["leaf_envelope"] == envelope
+    assert agent_runs.run_input(state, "demo", source, mode="text-only")["status"] == "succeeded"
+
+    (source / "leaf-envelope.json").write_bytes(canonical_json_bytes(conflicting))
+    with pytest.raises(ValueError, match="public_audience"):
+        workflows.inspect_input(source)
+    with pytest.raises(ValueError, match="public_audience"):
+        agent_runs.run_input(state, "demo", source, mode="text-only")
+    assert calls == ["inspector"]
+    with pytest.raises(ValueError, match="public_audience"):
+        workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", tmp_path / "bad", 100_000,
+                                              leaf_envelope=conflicting)

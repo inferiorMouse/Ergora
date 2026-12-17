@@ -1406,9 +1406,13 @@ def test_report_checks_each_field_and_nested_source_shape(updates):
 
 @pytest.mark.parametrize("insert", [
     "<SCRIPT></SCRIPT>", "< script>", "<iframe>", "<form>", "<object>", "<embed>", "<base>",
-    '<meta http-equiv="Refresh" content="0">', "<p onClick='x'>", "<svg onload>",
+    '<meta http-equiv="Refresh" content="0">', '<meta http-equiv=" Refresh " content="0">',
+    "<p onClick='x'>", "<svg onload>",
     '<img src="https://example.org">', '<video poster="//example.org">', '<p background="http://example.org">',
     '<img srcset="local 1x, //example.org 2x">', '<link href="https://example.org">', '<use xlink:href="//example.org">',
+    '<link rel="preload" as="image" imagesrcset="https://example.org/x.png 1x">',
+    '<link rel="preload" as="image" imagesrcset="data:image/png;base64,AA== 1x, //example.org/x.png 2x">',
+    '<a href="https://example.org" ping="https://example.org/p">Source</a>', '<a ping>Source</a>',
     '<a href="java&#x09;script:run()">', '<input formaction="vbscript:run()">', '<p srcdoc="data:text/html,test">',
     '<style>@im/**/port "local.css"</style>', '<style>p{background:url("https://example.org")}</style>',
     '<div style="background:u/**/rl(//example.org)">',
@@ -1434,6 +1438,8 @@ def test_report_denies_unsafe_script_sources(unsafe):
 
 @pytest.mark.parametrize("policy", [
     "", "style-src 'none'", "default-src 'self'", "default-src", "default-src 'none' 'none'",
+    "default-src&#xa0;'none'", "default-src&#x0b;'none'", "default-src\v'none'", "\vdefault-src 'none'",
+    "default-src 'none'&#xa0;",
     *("default-src 'none'; " + clause for clause in [
         "img-src https:", "img-src example.org", "style-src 'self'", "connect-src 'self'", "img-src *",
         "script-src 'unsafe-inline'", "foo-src 'none'", "style-src 'none' 'unsafe-inline'", "img-src 'none' data:",
@@ -1445,6 +1451,22 @@ def test_report_requires_offline_csp_allowlist(policy):
     head = _OFFLINE_HEAD.replace("default-src 'none'; style-src 'unsafe-inline'", policy)
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="csp"):
         evidence_report.validate_evidence_report_document(report_document(html=head + _OFFLINE_END))
+
+
+def test_report_requires_exact_csp_http_equiv():
+    head = _OFFLINE_HEAD.replace("Content-Security-Policy", " content-security-policy")
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="missing_csp"):
+        evidence_report.validate_evidence_report_document(report_document(html=head + _OFFLINE_END))
+
+
+@pytest.mark.parametrize("insert", [
+    "<svg><style>path{fill:red}</style></svg>",
+    "<svg><foreignObject><style>p{color:red}</style></foreignObject></svg>",
+    "<math><style>mi{color:red}</style></math>",
+])
+def test_report_forbids_style_elements_in_foreign_content(insert):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="forbidden_foreign_style"):
+        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
 
 
 @pytest.mark.parametrize("insert", [
@@ -1481,10 +1503,12 @@ def test_report_denies_local_assets_or_hidden_external_references(insert):
 
 def test_report_allows_embedded_images_fonts_fragments_and_citations():
     head = _OFFLINE_HEAD.replace("style-src 'unsafe-inline'", "style-src 'unsafe-inline'; img-src data:; font-src DATA:")
+    head = head.replace("</style>", "svg path{fill:url(#icon)}</style>")
     body = """<style>p{content:"/* @import */";background:image-set("data:image/png;base64,AA==" 1x,url(#icon) 2x)}
     @font-face{src:url('data:font/woff2;base64,AA==')}</style>
     <img src="data:image/png;base64,AA==" srcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
-    <svg><style>path{fill:url(&#35;icon)}</style><use href="#icon"></use></svg>
+    <link rel="preload" as="image" imagesrcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
+    <svg><use href="#icon"></use></svg>
     <a href="https://example.com/pr/1">PR</a><a href="http://example.org">Site</a><a href="#findings">Findings</a>"""
     assert evidence_report.validate_evidence_report_document(report_document(html=head + body + _OFFLINE_END))["html"]
 
@@ -1520,6 +1544,20 @@ def test_report_audience_follows_only_frozen_directives(task, extra, public):
 ])
 def test_report_audience_combines_only_operator_fields(context, public):
     assert evidence_report.public_audience_from_initial_context(context) is public
+
+
+@pytest.mark.parametrize("extra,public", [
+    ({"audience": "public"}, True), ({"audience": "internal"}, False),
+    ({"public": True}, True), ({"public": False}, False),
+])
+def test_report_frozen_audience_must_agree_with_structured_inputs(extra, public):
+    audience = evidence_report.public_audience_from_input
+    envelope = {"inputs_extra": extra, "public_audience": public}
+    assert audience("Report", envelope) is public
+    with pytest.raises(ValueError, match="public_audience"):
+        audience("Report", {**envelope, "public_audience": not public})
+    with pytest.raises(ValueError, match="public_audience"):
+        audience("Report", {**envelope, "public_audience": int(public)})
 
 
 @pytest.mark.parametrize("field", ["summary", "response", "message", "conclusion", "report", "extra", "named"])
@@ -1561,7 +1599,8 @@ def test_report_redaction_covers_every_text_field_for_each_audience(field):
         with pytest.raises(evidence_report.InvalidEvidenceReportError, match="leaked_secret") as caught:
             validate(document("ghp_" + "a" * 20), public_audience=public)
         assert caught.value.field == field
-    for path in ("/home/alice/secret.py", "file:///Users/bob/data", r"C:\Users\bob\secret.py", "/root/file"):
+    for path in ("/home/alice/secret.py", "file:///Users/bob/data", "FILE:///Users/bob/data", "FILE:///tmp/data",
+                 r"C:\Users\bob\secret.py", "c:/users/bob/secret.py", "C:/Users/bob/secret.py", "/root/file"):
         validate(document(path))
         with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report") as caught:
             validate(document(path), public_audience=True)

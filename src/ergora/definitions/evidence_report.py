@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import json
 import re
 from collections.abc import Iterable
@@ -92,10 +91,21 @@ def public_audience_from_initial_context(initial_context: dict[str, Any]) -> boo
     return any(_task_audience(text) is True for text in fields if text)
 
 
+def check_envelope_audience(envelope: dict[str, Any]) -> bool | None:
+    """Check the frozen decision against any explicit operator choice."""
+    if "public_audience" not in envelope:
+        return None
+    public = envelope["public_audience"]
+    choice = _structured_audience(envelope.get("inputs_extra"))
+    if type(public) is not bool or (choice is not None and choice is not public):
+        raise ValueError("Invalid frozen leaf envelope: public_audience")
+    return public
+
+
 def public_audience_from_input(task: str | bytes, envelope: dict[str, Any] | None) -> bool:
     """Use the verified envelope when present. Standalone tasks carry their own instructions."""
-    if isinstance(envelope, dict) and type(envelope.get("public_audience")) is bool:
-        return envelope["public_audience"]
+    if envelope is not None and (public := check_envelope_audience(envelope)) is not None:
+        return public
     return public_audience_from_task(task, inputs_extra=(envelope or {}).get("inputs_extra"))
 
 
@@ -109,9 +119,11 @@ _CSP = {
 
 
 def _check_csp(content: str) -> None:
+    if not content.isascii():
+        raise InvalidEvidenceReportError("html", "unsafe_csp")
     seen = set()
     for directive in content.lower().split(";"):
-        parts = directive.split()
+        parts = [token for token in re.split(r"[ \t\n\f\r]+", directive) if token]
         if not parts:
             continue
         name = parts[0]
@@ -213,6 +225,8 @@ def _check_css(css: str) -> None:
 def _check_attribute(tag: str, name: str, value: str) -> None:
     if name.startswith("on"):
         raise InvalidEvidenceReportError("html", "event_handler")
+    if name == "ping":
+        raise InvalidEvidenceReportError("html", "external_asset")
     compact = _compact(value)
     href = name in {"href", "xlink:href"}
     if any(token in compact for token in ("javascript:", "vbscript:", "data:text/html")) or (
@@ -221,10 +235,14 @@ def _check_attribute(tag: str, name: str, value: str) -> None:
         raise InvalidEvidenceReportError("html", "active_uri")
     if name == "style":
         _check_css(value)
-    if name in {"src", "srcset", "poster", "background"} or (href and tag in _ASSETS):
-        targets = _srcset_targets(value) if name == "srcset" else [value]
-        if not targets or not all(map(_safe_asset, targets)):
-            raise InvalidEvidenceReportError("html", "external_asset")
+    if name in {"srcset", "imagesrcset"}:
+        targets = _srcset_targets(value)
+    elif name in {"src", "poster", "background"} or (href and tag in _ASSETS):
+        targets = [value]
+    else:
+        return
+    if not targets or not all(map(_safe_asset, targets)):
+        raise InvalidEvidenceReportError("html", "external_asset")
 
 
 class _OfflineHTML(HTMLParser):
@@ -235,26 +253,27 @@ class _OfflineHTML(HTMLParser):
         self.foreign_depth = 0
         self.in_style = False
         self._style_chunks: list[str] = []
-        self._style_foreign = False
 
     def _meta(self, attrs: dict[str, str]) -> None:
-        equiv = attrs.get("http-equiv", "").strip().lower()
-        if equiv == "refresh":
+        raw_equiv = attrs.get("http-equiv", "").lower()
+        if raw_equiv.strip() == "refresh":
             raise InvalidEvidenceReportError("html", "refresh")
         if self.structure != ["html", "head"]:
             return
-        content = attrs.get("content", "").strip()
+        content = attrs.get("content", "")
         if attrs.get("charset", "").strip():
             self.metadata.add("charset")
-        if attrs.get("name", "").strip().lower() == "viewport" and content:
+        if attrs.get("name", "").strip().lower() == "viewport" and content.strip():
             self.metadata.add("viewport")
-        if equiv == "content-security-policy":
+        if raw_equiv == "content-security-policy":
             _check_csp(content)
             self.metadata.add("csp")
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"svg", "math"}:
             self.foreign_depth += 1
+        if tag == "style" and self.foreign_depth > 0:
+            raise InvalidEvidenceReportError("html", "forbidden_foreign_style")
         if tag in _FORBIDDEN:
             raise InvalidEvidenceReportError("html", "forbidden_tag")
         if tag in _STRUCTURE:
@@ -270,7 +289,6 @@ class _OfflineHTML(HTMLParser):
         if tag == "style":
             self.in_style = True
             self._style_chunks = []
-            self._style_foreign = bool(self.foreign_depth)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _STRUCTURE or tag == "style":
@@ -286,7 +304,7 @@ class _OfflineHTML(HTMLParser):
             raw_css = "".join(self._style_chunks)
             self._style_chunks = []
             self.in_style = False
-            _check_css(html.unescape(raw_css) if self._style_foreign else raw_css)
+            _check_css(raw_css)
 
     def handle_data(self, data: str) -> None:
         if self.in_style:
@@ -345,7 +363,7 @@ _SECRET = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bghp_[A-Za-z0-9]{20,}\b|\bglpat-[A-Za-z0-9_-]{10,}\b"
     r"|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b"
 )
-_PRIVATE_PATH = re.compile(r"""(?:/(?:home|Users|root)/|[A-Za-z]:\\Users\\|file:///)[^\s"'<>)]+""")
+_PRIVATE_PATH = re.compile(r"""(?:/(?:home|Users|root)/|(?i:[A-Za-z]:[/\\]users[/\\]|file:///))[^\s"'<>)]+""")
 
 
 def _check_text(field: str, value: str, public: bool) -> None:

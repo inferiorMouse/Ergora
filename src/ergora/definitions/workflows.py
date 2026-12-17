@@ -23,7 +23,7 @@ import ergora.definitions.bundles as definition_bundles
 import ergora.definitions.skills as skill_assets
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
-from ergora.definitions import graph_contracts, skill_material
+from ergora.definitions import evidence_report, graph_contracts, skill_material
 from ergora.storage.artifacts import validated_handles
 from ergora.storage.assets import (
     MAX_TREE_BYTES,
@@ -1729,7 +1729,6 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     if (
         not isinstance(envelope, dict)
         or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {"spilled_upstream", "workspace_artifacts", "public_audience"}
-        or ("public_audience" in keys and type(envelope["public_audience"]) is not bool)
         or not isinstance(envelope["parent_run_id"], str)
         or re.fullmatch(r"[a-f0-9]{12,64}", envelope["parent_run_id"]) is None
         or envelope["instance"] != request["instance"]
@@ -1740,6 +1739,7 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         or canonical_json_bytes(envelope) != raw
     ):
         raise ValueError("Invalid frozen leaf envelope")
+    evidence_report.check_envelope_audience(envelope)
     instance_pattern = contracts.COMPOSITION_INPUT["properties"]["instance"]["pattern"]
     seen = {request["instance"]}
     upstream_by_instance: dict[str, dict[str, str]] = {}
