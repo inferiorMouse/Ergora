@@ -103,8 +103,9 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
     state, _, config = campaign
     if paths[0] == "root/design":
         config["workflow"] = install_trial_workflow(state, tmp_path / "workflow")
-    done = _exercise_trial_restart(campaign, monkeypatch, paths)
-    packet = _check_training_handoff(state, done, done["working_incumbent_head"])
+    done, incumbent = _exercise_trial_restart(campaign, monkeypatch, paths)
+    assert done["working_incumbent_head"] == incumbent
+    packet = _check_training_handoff(state, done, incumbent)
     if paths[0] == "root/design":
         assert packet["payload"]["predecessor_stages"]["expected"] == ["design", "run-trial", "audit"]
     review = done["leaves"][-1]
@@ -200,7 +201,7 @@ def _exercise_trial_restart(campaign, monkeypatch, paths):
         engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
     )
     assert done["acceptance_report"]["working_incumbent_head"] == heads[0]
-    return done
+    return done, heads[0]
 
 
 @pytest.mark.usefixtures("source_task_mcp")
@@ -580,7 +581,9 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
 
 
 @pytest.mark.parametrize("sequence", [
-    ("discard", "discard"), ("discard", "discard", "advance"), ("discard", "discard", "invalid"),
+    ("discard", "discard"), ("diagnostic", "discard"), ("discard", "invalid"),
+    ("discard", "discard", "advance"), ("discard", "confounded"), ("incomplete", "discard"),
+    ("discard", "evidence_incomplete"), ("discard", "discard", "invalid"),
 ])
 def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys):
     from ergora.autopilot import supervisor
@@ -595,21 +598,25 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         path, number = req["leaf"]["path"], req["round"]
         calls.append(path)
         kind = sequence[number - 1]
-        if path == "root/execute":
+        if path == "root/execute" and kind != "diagnostic":
             commit(repo, number)
         if path != "root/review":
             assert "stagnation_advisory" not in req["task_text"]
             return {"status": "succeeded", "summary": "Done"}
-        disposition = "advance_incumbent" if kind == "advance" else "discard_to_incumbent"
-        response = trial_review(git(repo, "rev-parse", "HEAD"), baseline, disposition, delta="Regression of 3 ms")
+        disposition = {"advance": "advance_incumbent", "diagnostic": "diagnostic_only"}.get(kind, "discard_to_incumbent")
+        response = trial_review(git(repo, "rev-parse", "HEAD"), baseline, disposition,
+                                delta="" if kind == "incomplete" else "Regression of 3 ms")
+        if kind in {"confounded", "evidence_incomplete"}:
+            payload = json.loads(response["artifacts"]["response"])
+            response["artifacts"]["response"] = json.dumps({**payload, kind: True})
         return {"status": "succeeded", "verdict": "request-changes", "result": {} if kind == "invalid" else response}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert calls == ["root/plan", "root/execute", "root/review"] * len(sequence)
-    assert run["status"] == ("failed" if sequence[-1] == "invalid" else "awaiting_acceptance"), run.get("stop_reason")
+    assert run["status"] == ("failed" if "invalid" in sequence else "awaiting_acceptance"), run.get("stop_reason")
     events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
     notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
-    assert len(notices) == 1 and notices[0]["round"] == 2
+    assert len(notices) == int(sequence[:2] == ("discard", "discard"))
     if sequence == ("discard", "discard"):
         advisory = run["stagnation_advisory"]
         assert advisory["consecutive_non_advancing"] == 2 and advisory["triggered"]
@@ -624,80 +631,84 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         assert json.loads(capsys.readouterr().out)["stagnation_advisory"] == advisory
     else:
         assert "stagnation_advisory" not in run
-        if sequence[-1] == "advance":
+        if "advance" in sequence:
             assert run["working_incumbent_head"] != baseline
-        else:
+        elif "invalid" in sequence:
             assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
+            if sequence[:2] == ("discard", "discard"):
+                assert notices[0]["round"] == 2
 
 
-def _advisory_round(number, kind, baseline):
-    diagnostic = kind in {"diagnostic", "pure_diagnostic", "falsified_diagnostic"}
-    candidate = baseline if diagnostic else f"{number:040x}"
-    delta = "Regression of 3 ms"
-    if kind == "incomplete":
-        delta = ""
-    elif kind == "prose":
-        delta = ("Measured +0.6 pp MFU but failed parity; causal attribution of drift remains unverified and inconclusive."
-                 if number == 1 else "Measured -0.2 pp MFU regression.")
-    elif diagnostic:
-        delta = f"Round {number} measured delta"
-    constraints = [f"Candidate {number} regressed throughput by 4%"] if kind == "falsified_diagnostic" else []
-    review = trial_review(candidate, baseline, "diagnostic_only" if diagnostic else "discard_to_incumbent",
-                          constraints=constraints, delta=delta)
-    if kind in {"confounded", "evidence_incomplete"}:
-        payload = json.loads(review["artifacts"]["response"])
-        review["artifacts"]["response"] = json.dumps({**payload, kind: True})
-    artifact = workflow_support.sha({"candidate": candidate, "round": number})
-    writer = {"workspace_receipt": {"round_start_head": baseline, "round_end_head": candidate},
-              "workspace_artifact": {"sha256": artifact}}
-    if kind == "invalid":
-        with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="artifacts.response"):
-            _agent_receipts.validate_trial_review_document({"decision": "request-changes"})
-        return {"round": number, "node_states": {"root/execute": writer, "root/review": {"status": "failed"}}}
-    trial = _agent_receipts.validate_trial_review_document(
-        {"decision": "request-changes", **review}, expected_candidate=candidate, expected_comparator=baseline,
-    )
-    digest = workflow_support.sha(review)
-    return {
-        "round": number,
-        "settlement": {**trial, "round": number, "working_incumbent_head": baseline,
-                       "artifact_sha256": artifact, "review_sha256": digest},
-        "node_states": {"root/execute": writer, "root/review": {"output_sha256": digest}},
-    }
+def test_stagnation_advisory_ignores_prose_keywords_on_valid_measured_discards(campaign):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": 2}
+
+    def runner(req):
+        path, number = req["leaf"]["path"], req["round"]
+        if path == "root/execute":
+            commit(repo, number)
+        if path != "root/review":
+            return {"status": "succeeded", "summary": "Done"}
+        delta = (
+            "Measured +0.6 pp MFU but failed parity; causal attribution of drift remains unverified and inconclusive."
+            if number == 1
+            else "Measured -0.2 pp MFU regression."
+        )
+        return {
+            "status": "succeeded",
+            "verdict": "request-changes",
+            "result": trial_review(git(repo, "rev-parse", "HEAD"), baseline, "discard_to_incumbent", delta=delta),
+        }
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance"
+    advisory = run.get("stagnation_advisory")
+    assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2
 
 
-@pytest.mark.parametrize(("sequence", "triggered"), [
-    (("diagnostic", "discard"), False),
-    (("discard", "invalid"), False),
-    (("discard", "confounded"), False),
-    (("incomplete", "discard"), False),
-    (("discard", "evidence_incomplete"), False),
-    (("prose", "prose"), True),
-    (("falsified_diagnostic", "falsified_diagnostic"), True),
-    (("falsified_diagnostic", "discard"), True),
-    (("pure_diagnostic", "pure_diagnostic"), False),
-], ids=["diagnostic_then_discard", "invalid", "confounded", "missing_delta", "evidence_incomplete",
-        "prose_keywords", "two_falsified_diagnostics", "falsified_then_discard",
-        "two_pure_profiling_diagnostics"])
-def test_stagnation_advisory_requires_consecutive_measured_trials(sequence, triggered):
-    baseline = "a" * 40
-    leaves = [
-        {"path": "root/plan", "role": "experiment-planner", "readonly_safe": True, "permissions": {"read": ["workspace"]}},
-        {"path": "root/execute", "role": "implementer", "depends_on": ["root/plan"], "ref": {"id": "writer"},
-         "permissions": {"write": ["workspace"], "shell": True}},
-        {"path": "root/review", "role": "reviewer", "depends_on": ["root/execute"], "ref": {"id": "auditor"},
-         "readonly_safe": True, "review_requirement": "required"},
-    ]
-    run = {"working_incumbent_head": baseline, "leaves": leaves}
-    history = []
-    for number, kind in enumerate(sequence, 1):
-        entry = _advisory_round(number, kind, baseline)
-        advisory = _rounds.stagnation_advisory({**run, **entry, "round_history": history})
-        if number == 2 and triggered:
-            assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2
-        else:
-            assert advisory is None
-        history.append(entry)
+@pytest.mark.parametrize(
+    ("sequence", "expect_triggered"),
+    [
+        (("falsified_diagnostic", "falsified_diagnostic"), True),
+        (("falsified_diagnostic", "discard"), True),
+        (("pure_diagnostic", "pure_diagnostic"), False),
+    ],
+    ids=["two_falsified_diagnostics", "falsified_then_discard", "two_pure_profiling_diagnostics"],
+)
+def test_stagnation_advisory_counts_falsified_diagnostic_rounds_but_not_pure_profiling(campaign, sequence, expect_triggered):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    config["budget"] = {"max_rounds": len(sequence)}
+
+    def runner(req):
+        path, number = req["leaf"]["path"], req["round"]
+        kind = sequence[number - 1]
+        if path == "root/execute" and kind == "discard":
+            commit(repo, number)
+        if path != "root/review":
+            return {"status": "succeeded", "summary": "Done"}
+        disposition = "discard_to_incumbent" if kind == "discard" else "diagnostic_only"
+        constraints = [f"Candidate {number} regressed throughput by 4%"] if kind == "falsified_diagnostic" else []
+        review = trial_review(
+            git(repo, "rev-parse", "HEAD"),
+            baseline,
+            disposition,
+            constraints=constraints,
+            delta=f"Round {number} measured delta",
+        )
+        return {"status": "succeeded", "verdict": "request-changes", "result": review}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
+    notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
+    if expect_triggered:
+        advisory = run.get("stagnation_advisory")
+        assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2
+        assert len(notices) == 1
+    else:
+        assert "stagnation_advisory" not in run and notices == []
 
 
 def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None, require_file: tuple[str, str] | None = None):
