@@ -247,7 +247,8 @@ def _quota_pause_fields(
     if override is not None:
         backend, model = override["backend"], override["model"]
     else:
-        decl_backend, decl_model = _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+        admitted = _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+        decl_backend, decl_model, _ = _provenance.binding_identity(admitted)
         backend = decl_backend or (diag.get("backend") if isinstance(diag.get("backend"), str) else None)
         model = decl_model if decl_backend is not None else (diag.get("model") if isinstance(diag.get("model"), str) else None)
     raw_excerpt = diag.get("excerpt")

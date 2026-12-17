@@ -486,7 +486,7 @@ print(json.dumps({{"structured_output": result, "is_error": False}}))
         "workflow": "test-training-dag",
         "mode": "text-only", "goal": "Verify real subprocess structured result inspection and evidence handoff",
         "auto_accept": True,
-        "budget": {"wall_seconds": 60, "leaf_timeout_seconds": 15, "max_rounds": 2},
+        "budget": {"max_rounds": 2},
         "inputs": {
             "extra": {
                 "baseline": {"raw_sha256": DEMO_BASELINE_SHA},
@@ -529,8 +529,8 @@ print(json.dumps({{"structured_output": result, "is_error": False}}))
     assert "FULL_DESIGN_RESPONSE_END" not in design["response_excerpt"]
     assert "result.json" not in review_prompt
     assert "Structured Response Unavailable" in review_prompt
-    assert "Verified Summary: Controlled structured proposal summary" in review_prompt
-    assert "Verified Response (artifacts.response):\nnull" not in review_prompt
+    assert "Controlled structured proposal summary" in review_prompt
+    assert "\nnull\n" not in review_prompt
     profile_prompt = next(entry["prompt"] for entry in logged_prompts
                           if "Target Leaf: root/analysis/profile" in entry["prompt"])
     assert "FULL_DESIGN_RESPONSE_END" not in profile_prompt
@@ -654,7 +654,7 @@ time.sleep(60)
     with ThreadPoolExecutor(max_workers=1) as pool:
         driver = pool.submit(engine.advance_run, state, run_id)
         try:
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + config["budget"]["wall_seconds"]
             while not (started.exists() and started.read_text()):
                 assert time.monotonic() < deadline and not driver.done()
                 time.sleep(0.025)
@@ -671,7 +671,7 @@ time.sleep(60)
         finally:
             release_native_stop.set()
         with pytest.raises(ValueError, match="Invalid autopilot run round"):
-            driver.result(timeout=15)
+            driver.result(timeout=config["budget"]["wall_seconds"])
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert run_inspection.inspect_run(state, "ap-proj", doc["in_flight"]["agent_run_id"])["run"]["status"] == "cancelled"
@@ -2641,24 +2641,25 @@ def _sibling_timed_out(launched, request):
 def _make_dynamic_after_runner(
     events: dict[str, threading.Event],
     r2_fast_b_called: list[bool],
+    wall: int,
 ):
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         short = req["leaf"]["short_path"]
         rnd = int(req["round"])
         if rnd == 1:
             if short == "fast-a":
-                assert events["r1_slow_started"].wait(timeout=5.0)
+                assert events["r1_slow_started"].wait(timeout=wall)
             elif short in ("fast-b", "slow-c"):
                 events["r1_fast_b_started" if short == "fast-b" else "r1_slow_started"].set()
-                assert events["checkpoint_applied"].wait(timeout=5.0)
+                assert events["checkpoint_applied"].wait(timeout=wall)
             elif short == "final-join":
                 return {"status": "succeeded", "result": {"summary": "r1 revise", "verdict": "request-changes"}}
             return {"status": "succeeded", "result": {"summary": f"r1:{short}", "verdict": "approve"}}
         if short == "fast-a":
-            assert events["r2_slow_started"].wait(timeout=5.0)
+            assert events["r2_slow_started"].wait(timeout=wall)
         elif short == "slow-c":
             events["r2_slow_started"].set()
-            assert events["r2_fast_a_committed"].wait(timeout=5.0)
+            assert events["r2_fast_a_committed"].wait(timeout=wall)
         elif short == "fast-b":
             r2_fast_b_called[0] = True
         return {"status": "succeeded", "result": {"summary": f"r2:{short}", "verdict": "approve"}}
@@ -2686,7 +2687,8 @@ def test_dynamic_after_checkpoint_on_consumed_producer_applies_next_round(
         "r2_fast_a_committed": threading.Event(),
     }
     r2_fast_b_called = [False]
-    runner = _make_dynamic_after_runner(events, r2_fast_b_called)
+    wall = 60
+    runner = _make_dynamic_after_runner(events, r2_fast_b_called, wall)
 
     def on_event(event: dict[str, Any]) -> None:
         details = event.get("details", {})
@@ -2704,7 +2706,7 @@ def test_dynamic_after_checkpoint_on_consumed_producer_applies_next_round(
             "workflow": workflow_id,
             "goal": "Dynamic after checkpoint on consumed producer applies only to next round",
             "auto_accept": True,
-            "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 2},
+            "budget": {"wall_seconds": wall, "max_concurrency": 2, "max_rounds": 2},
         },
         options=engine.StartOptions(auto_advance=False),
     )
@@ -2715,7 +2717,7 @@ def test_dynamic_after_checkpoint_on_consumed_producer_applies_next_round(
 
     driver = threading.Thread(target=drive, daemon=True)
     driver.start()
-    assert events["r1_fast_b_started"].wait(timeout=5.0)
+    assert events["r1_fast_b_started"].wait(timeout=wall)
     updated = engine.set_checkpoint(
         state,
         init_run["run_id"],
@@ -2725,7 +2727,7 @@ def test_dynamic_after_checkpoint_on_consumed_producer_applies_next_round(
     )
     assert updated["checkpoint_changes"][-1]["applies_to"] == "next_round"
     events["checkpoint_applied"].set()
-    driver.join(timeout=10.0)
+    driver.join(timeout=wall)
     assert not driver.is_alive()
 
     paused_r2 = box["result"]

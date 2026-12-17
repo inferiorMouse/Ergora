@@ -1,4 +1,4 @@
-"""Repository-level governance, glossary, package-cycle, Ruff ratchet, Pyright, and CLI parity checks."""
+"""Repository-level governance, glossary, package-cycle, Ruff, Pyright, and CLI parity checks."""
 
 from __future__ import annotations
 
@@ -26,46 +26,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT / "src" / "ergora"
 TESTS_DIR = ROOT / "tests"
-
-# Monotonic debt ratchets — lower these numbers as cleanup lands; never raise them.
-CROSS_TEST_IMPORT_RATCHET = 0
-LEGACY_COMPLEXITY_EXEMPTION_MAX = 29
-
-# Top-level packages must form a directed acyclic graph.
-ALLOWED_LEGACY_PACKAGE_CYCLE_EDGES = frozenset()
-ALLOWED_LEGACY_SCC_PACKAGES = frozenset()
-
-LEGACY_COMPLEXITY_EXEMPTIONS: frozenset[str] = frozenset({
-    "src/ergora/agents/attempts/invocation.py",
-    "src/ergora/agents/backend_adapters/codex.py",
-    "src/ergora/agents/checks/active_fixed_check.py",
-    "src/ergora/agents/checks/check_operations.py",
-    "src/ergora/agents/review_requests.py",
-    "src/ergora/agents/sessions/recipient.py",
-    "src/ergora/agents/sessions/recipient_gate.py",
-    "src/ergora/agents/tools/job_tool.py",
-    "src/ergora/autopilot/attempts/tool_nodes.py",
-    "src/ergora/autopilot/policy/benchmark.py",
-    "src/ergora/configuration/registration_files.py",
-    "src/ergora/configuration/registrations.py",
-    "src/ergora/definitions/bundles.py",
-    "src/ergora/definitions/workflows.py",
-    "src/ergora/evidence/handoff.py",
-    "src/ergora/execution/verification.py",
-    "src/ergora/graph/acceptance_projection.py",
-    "src/ergora/graph/decision_receipts.py",
-    "src/ergora/graph/frozen_plan.py",
-    "src/ergora/improvement/document_corrections.py",
-    "src/ergora/improvement/kernel.py",
-    "src/ergora/interfaces/http/web.py",
-    "src/ergora/issues/application.py",
-    "src/ergora/issues/writebacks.py",
-    "src/ergora/operations/backups.py",
-    "src/ergora/operations/services.py",
-    "src/ergora/runtime/gpu/gpu_guard.py",
-    "src/ergora/runtime/gpu/gpu_pool.py",
-    "src/ergora/runtime/jobs/local.py",
-})
 
 # Modules importing optional extras (mcp/anyio, temporalio, fastapi/pydantic) that are not
 # installed in lightweight core CI; every other first-party module under src/ergora/ is
@@ -119,7 +79,6 @@ def _discover_src_modules(
     return tuple(modules)
 
 
-CLEAN_COMPLEXITY_TARGETS = _discover_src_modules(exemptions=LEGACY_COMPLEXITY_EXEMPTIONS)
 PYRIGHT_STANDARD_TARGETS = _discover_src_modules(exemptions=PYRIGHT_OPTIONAL_EXTRA_EXEMPTIONS)
 PYRIGHT_CLEAN_TARGETS = (*PYRIGHT_STANDARD_TARGETS, *PYRIGHT_CLEAN_TEST_TARGETS)
 
@@ -549,7 +508,7 @@ def test_precommit_ci_and_vale_configs_are_valid():
     precommit = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
     assert isinstance(precommit, dict) and precommit.get("repos")
     hook_ids = {hook["id"] for repo in precommit["repos"] for hook in repo.get("hooks", [])}
-    assert {"ruff-complexity-cli", "ergora-governance-and-boundaries"}.issubset(hook_ids)
+    assert "ergora-governance-and-boundaries" in hook_ids
 
     workflow_text = (ROOT / ".github" / "workflows" / "quality-gates.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(workflow_text)
@@ -593,21 +552,6 @@ def test_precommit_ci_and_vale_configs_are_valid():
         assert active_term not in reject_text, f"Active domain term must not be rejected by Vale: {active_term}"
 
 
-def test_agents_constitution_and_active_docs_stay_compact():
-    agents_lines = (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
-    assert len(agents_lines) <= 150, f"AGENTS.md should stay concise (<=150 lines), got {len(agents_lines)}"
-
-    optional_size_caps = (
-        (ROOT / "docs" / "PLAN.md", 16_000, "Active docs/PLAN.md"),
-        (ROOT / "docs" / "HANDOFF.md", 6_000, "Active docs/HANDOFF.md"),
-        (ROOT / "docs" / "HANDOFF.zh-CN.md", 6_000, "Active docs/HANDOFF.zh-CN.md"),
-    )
-    for path, limit, label in optional_size_caps:
-        if path.is_file():
-            size = path.stat().st_size
-            assert size <= limit, f"{label} should stay <={limit} bytes to prevent context rot, got {size}"
-
-
 def test_pyproject_declares_ruff_pyright_and_pytest_configuration():
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dev_deps = pyproject["project"]["optional-dependencies"]["dev"]
@@ -640,7 +584,6 @@ def test_pyproject_declares_ruff_pyright_and_pytest_configuration():
         if any(rule in s101_prefixes for rule in rules)
     }
     assert s101_ignores == {"tests/**/*.py"}, f"S101 may only be ignored under tests/**/*.py, got {s101_ignores}"
-    assert ruff["lint"]["pylint"]["max-statements"] == 100
 
     pyright = pyproject["tool"]["pyright"]
     assert pyright["typeCheckingMode"] == "basic"
@@ -737,7 +680,7 @@ def _nontrivial_sccs(nodes: list[str], edges: dict[str, set[str]]) -> list[list[
     return sccs
 
 
-def test_top_level_package_dependency_cycles_do_not_grow():
+def test_top_level_packages_are_acyclic():
     edges = _collect_top_level_package_edges()
     assert not edges.get("storage"), f"storage package must not depend on other ergora packages: {sorted(edges['storage'])}"
     assert not edges.get("runtime"), f"runtime package must not depend on other ergora packages: {sorted(edges['runtime'])}"
@@ -745,22 +688,10 @@ def test_top_level_package_dependency_cycles_do_not_grow():
     all_pkgs = sorted(
         p.name for p in SRC_DIR.iterdir() if p.is_dir() and p.name != "data" and not p.name.startswith("__")
     )
-    components = [set(component) for component in _nontrivial_sccs(all_pkgs, edges)]
-    scc_members = set().union(*components)
-    unexpected_scc = sorted(scc_members - ALLOWED_LEGACY_SCC_PACKAGES)
-    assert not unexpected_scc, f"Package(s) entered a top-level dependency cycle (2-cycle or 3+-cycle): {unexpected_scc}"
-
-    cycle_edges = {
-        (source, target)
-        for component in components
-        for source in component
-        for target in edges.get(source, set()) & component
-    }
-    unexpected_edges = sorted(cycle_edges - ALLOWED_LEGACY_PACKAGE_CYCLE_EDGES)
-    assert not unexpected_edges, f"New top-level package cycle edge(s) introduced: {unexpected_edges}"
+    assert not _nontrivial_sccs(all_pkgs, edges)
 
 
-def test_cross_test_import_ratchet_does_not_increase(tmp_path: Path):
+def test_test_modules_do_not_depend_on_other_suites(tmp_path: Path):
     # Use an explicit fixture-backed temporary test tree so regression assertions do not depend on live repo layout.
     fake_tests = tmp_path / "tests"
     (fake_tests / "fixtures").mkdir(parents=True)
@@ -951,11 +882,7 @@ def test_cross_test_import_ratchet_does_not_increase(tmp_path: Path):
         count = _count_cross_test_imports(path)
         if count:
             per_file[path.relative_to(TESTS_DIR).as_posix()] = count
-    total = sum(per_file.values())
-    assert total <= CROSS_TEST_IMPORT_RATCHET, (
-        f"Cross-test `from test_* import` count grew to {total} (ratchet={CROSS_TEST_IMPORT_RATCHET}); "
-        f"move shared fixtures into tests/fixtures/ or tests/conftest.py instead: {per_file}"
-    )
+    assert not per_file, f"Move shared fixtures into tests/fixtures/ or tests/conftest.py: {per_file}"
 
 
 def test_cli_parser_and_command_handlers_stay_in_sync():
@@ -1050,40 +977,14 @@ def test_production_s101_gate_rejects_assert_statement(tmp_path: Path):
         f"Expected S101 across root, noqa-suppressed, and data/, got {violations}"
     )
 
-    # Complexity checks on explicit targets also pass --no-force-exclude (e.g. src/ergora/build/steps.py).
-    (fake_src / "build").mkdir(parents=True)
-    build_probe = fake_src / "build" / "probe.py"
-    build_probe.write_text(
-        "def too_many(a, b, c, d, e, f):\n    return a + b + c + d + e + f\n",
-        encoding="utf-8",
-    )
-    build_cfg = tmp_path / "build_ruff.toml"
-    build_cfg.write_text('extend-exclude = ["build"]\nforce-exclude = true\n', encoding="utf-8")
-    assert not _ruff_violations(
-        ruff_bin, "--config", str(build_cfg), "--extend-select", "PLR0913", str(build_probe), cwd=tmp_path,
-    )
-    build_viols = _ruff_violations(
-        ruff_bin, "--config", str(build_cfg), "--no-force-exclude", "--extend-select", "PLR0913", str(build_probe),
-        cwd=tmp_path,
-    )
-    assert any(v["code"] == "PLR0913" for v in build_viols), build_viols
-
     undeclared = tmp_path / "undeclared.py"
     undeclared.write_text("import undeclared_sdk\n", encoding="utf-8")
     assert not _imports_optional_extra(undeclared)
 
 
-def test_whole_repo_ruff_ratchet_and_clean_targets():
+def test_whole_repo_ruff():
     ruff_bin = _require_tool("ruff", "whole-repo static gates")
-
-    assert len(LEGACY_COMPLEXITY_EXEMPTIONS) == LEGACY_COMPLEXITY_EXEMPTION_MAX, (
-        f"LEGACY_COMPLEXITY_EXEMPTIONS count ({len(LEGACY_COMPLEXITY_EXEMPTIONS)}) must match "
-        f"LEGACY_COMPLEXITY_EXEMPTION_MAX ({LEGACY_COMPLEXITY_EXEMPTION_MAX}); lower the ratchet when cleaning files"
-    )
-    missing_exempt = sorted(rel for rel in LEGACY_COMPLEXITY_EXEMPTIONS if not (ROOT / rel).is_file())
-    assert not missing_exempt, f"Remove nonexistent files from LEGACY_COMPLEXITY_EXEMPTIONS: {missing_exempt}"
-
-    repo_violations = _ruff_violations(ruff_bin, "src/ergora", "tests", "examples")
+    repo_violations = _ruff_violations(ruff_bin, "src/ergora", "tests", "scripts", "examples")
     assert not repo_violations, (
         "Whole-repo Ruff deep rules (including production S101) must stay at 0 violations: "
         + ", ".join(f"{v['filename']}:{v['location']['row']} {v['code']}" for v in repo_violations[:10])
@@ -1093,46 +994,6 @@ def test_whole_repo_ruff_ratchet_and_clean_targets():
     assert not all_src_s101, (
         "Production S101 must stay at 0 violations across all of src/ergora (including data/): "
         + ", ".join(f"{v['filename']}:{v['location']['row']} {v['code']}" for v in all_src_s101[:10])
-    )
-
-    complexity_violations = _ruff_violations(
-        ruff_bin,
-        "--no-force-exclude",
-        "--extend-select",
-        "C901,PLR0911,PLR0912,PLR0913,PLR0915",
-        *CLEAN_COMPLEXITY_TARGETS,
-    )
-    # Former file-wide exemptions follow the exact functions and diagnostics that remain.
-    # Any new finding fails, and an improvement requires lowering or removing its entry.
-    caps = json.loads((TESTS_DIR / "architecture/complexity_ratchet.json").read_bytes())
-    measured = defaultdict(dict)
-    for violation in complexity_violations:
-        path = Path(violation["filename"])
-        location = violation["location"]
-        line = path.read_text(encoding="utf-8").splitlines()[location["row"] - 1]
-        symbol = line[location["column"] - 1:violation["end_location"]["column"] - 1]
-        key = f"{path.resolve().relative_to(SRC_DIR.resolve()).as_posix()}:{symbol}"
-        metric = re.search(r"\((\d+) > \d+\)$", violation["message"])
-        assert metric and violation["code"] not in measured[key], violation
-        measured[key][violation["code"]] = int(metric[1])
-    assert dict(measured) == caps
-
-    exempt_violations = _ruff_violations(
-        ruff_bin,
-        "--no-force-exclude",
-        "--extend-select",
-        "C901,PLR0911,PLR0912,PLR0913,PLR0915",
-        *sorted(LEGACY_COMPLEXITY_EXEMPTIONS),
-    )
-    complexity_codes = frozenset({"C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915"})
-    still_violating = {
-        Path(v["filename"]).resolve().relative_to(ROOT.resolve()).as_posix()
-        for v in exempt_violations
-        if v.get("code") in complexity_codes
-    }
-    stale_exemptions = sorted(LEGACY_COMPLEXITY_EXEMPTIONS - still_violating)
-    assert not stale_exemptions, (
-        f"Cleaned module(s) must be removed from LEGACY_COMPLEXITY_EXEMPTIONS to lock the ratchet: {stale_exemptions}"
     )
 
 

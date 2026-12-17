@@ -72,11 +72,23 @@ def for_binding(binding: dict, configurations: dict | None = None) -> AgentBacke
     return _BACKENDS[implementation](binding, (configurations or {}).get(implementation, {}))
 
 
+def effective_leaf_binding(binding: dict, codex_config, mode) -> dict:
+    """Pin delegated Codex settings. Only native calls can inherit user defaults."""
+    if (binding["tool"] != "codex" or (codex_config is None and mode != "native")
+            or {"model", "reasoning_effort"} <= binding.keys()):
+        return binding
+    adapter = for_binding(binding, {"codex": {"config": codex_config}})
+    inference = adapter.inference_routing(mode) or {}
+    return {**{key: inference[f"effective_{key}"] for key in ("model", "reasoning_effort")
+               if inference.get(f"effective_{key}")}, **binding}
+
+
 def attach_inference_routing(admission: dict, *, mode: str, codex_config: Path | str | None = None,
                              for_receipt: bool = False) -> dict:
     """Attach the backend's inference routing diagnostics without running a model."""
     routing = for_binding(admission["binding"], {"codex": {"config": codex_config}}).inference_routing(mode)
     if routing is not None:
+        admission["effective_effort"] = routing.get("effective_reasoning_effort") or components.binding_effort(admission["binding"])
         if for_receipt:
             # Keep paths, provider strings, and parent environment details out of persistent receipts.
             receipt = {field: routing[field] for field in

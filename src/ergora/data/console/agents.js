@@ -1,6 +1,23 @@
 import { api } from "./api.js";
 import { node, pre, panel, field, selectField, status, form, modal, button, row, empty, table, checkbox } from "./ui.js";
-import { app } from "./state.js";
+import { app, bindingFor } from "./state.js";
+
+function effortField(toolSelect, selectedBackend) {
+  const field = selectField("推理强度（persistent 仅适用于支持的 Codex 模型）", [], "", "effort");
+  const select = field.querySelector("select");
+  function refresh() {
+    const backend = selectedBackend();
+    const catalog = app.bootstrap.model_catalog;
+    const choices = backend ? catalog[backend]?.effort_choices ?? []
+      : [...new Set(Object.values(catalog).flatMap((entry) => entry.effort_choices))];
+    select.replaceChildren(node("option", { value: "" }, "沿用当前绑定"),
+      ...choices.map((choice) => node("option", { value: choice }, choice)));
+    select.value = "";
+  }
+  refresh();
+  toolSelect.addEventListener("change", refresh);
+  return field;
+}
 
 function archivedHistory(base, runId, active = () => true) {
   const content = node("div");
@@ -108,15 +125,17 @@ export function agentDialog(data, base, refresh, origin = null) {
   });
   const read = button("读取项目会话", () => readSessions(true));
   const next = button("下一页会话", () => readSessions(false), "secondary", { disabled: true });
+  const roleField = selectField("角色", app.agentRoles.map((role) => [role, app.layers[role][0]]), "implementer", "role");
+  const roleSelect = roleField.querySelector("select");
   const startFields = node("fieldset", {},
-    selectField("角色", app.agentRoles.map((role) => [role, app.layers[role][0]]), "implementer", "role"),
+    roleField, effortField(roleSelect, () => bindingFor(data, roleSelect.value).tool),
     selectField("模板产物要求（可选）", [["", "普通独立调用"], ...app.bootstrap.templates.map((kind) => [kind, kind])], "", "template"),
     field("任务说明", "prompt", "", "textarea", { required: true }),
     field("活动 Skill 名称（逗号分隔，可选）", "skills"),
     field("项目记忆检索（可选）", "recall"),
-    checkbox("保存为可继续的开发会话", "persistent", true),
-    field("首次会话的 Codex 配置文件", "codex_config", "", "text", { autocomplete: "off" }),
-    field("超时（秒）", "timeout", 300, "number", { required: true, min: 1, max: 3600, step: 1 }));
+    checkbox("保存原生会话以便继续（独立于推理强度）", "save_session", true),
+    field("Codex 配置文件（可选）", "codex_config", "", "text", { autocomplete: "off" }),
+    field("超时（秒）", "timeout", 300, "number", { required: true, min: 1, max: app.bootstrap.max_agent_wall_seconds, step: 1 }));
   const startForm = form([startFields], "开始调用", start);
   const view = node("div", {},
     panel("Correction suggestions", preference
@@ -376,14 +395,14 @@ export function agentDialog(data, base, refresh, origin = null) {
 
   async function start(values) {
     if (!active() || startFields.disabled || starting || pending().some((item) => item.kind === "start")) return;
-    const persistent = values.has("persistent");
+    const saveSession = values.has("save_session");
     const payload = { role: values.get("role"), prompt: values.get("prompt"), timeout: Number(values.get("timeout")),
       skills: values.get("skills").split(",").map((value) => value.trim()).filter(Boolean),
       recall: values.get("recall") || null, template: values.get("template") || null };
     const intent = crypto.randomUUID();
-    if (persistent) Object.assign(payload, { session_intent: intent, expected_revision: data.project.revision,
-      codex_config: values.get("codex_config") || null });
-    if (persistent) remember({ kind: "start", intent, payload });
+    Object.assign(payload, { effort: values.get("effort") || null, codex_config: values.get("codex_config") || null });
+    if (saveSession) Object.assign(payload, { session_intent: intent, expected_revision: data.project.revision });
+    if (saveSession) remember({ kind: "start", intent, payload });
     starting = true;
     const rendering = ++resultSequence;
     const selection = selectionSequence;
@@ -401,11 +420,11 @@ export function agentDialog(data, base, refresh, origin = null) {
         result.append(row(button("刷新项目总览", () => refresh(data.project.id))));
       }
     } catch (error) {
-      const rejectedBeforeBirth = persistent && admissionRejected(error, intent);
+      const rejectedBeforeBirth = saveSession && admissionRejected(error, intent);
       if (rejectedBeforeBirth) observed(intent);
       if (active() && selection === selectionSequence) result.replaceChildren(panel(rejectedBeforeBirth ? "会话准入已拒绝" : "调用未获确认", error.message,
         rejectedBeforeBirth ? "原 owner 已明确确认此 intent 未出生、未开始 native effect。可修改配置后明确新建会话。" :
-          persistent ? "原请求仍保留。先观察原操作；不会自动重发。" : "单次调用的回复未确认，请从最近工具调用核对原记录；没有自动重发。"));
+          saveSession ? "原请求仍保留。先观察原操作；不会自动重发。" : "单次调用的回复未确认，请从最近工具调用核对原记录；没有自动重发。"));
     } finally {
       starting = false;
       pendingView();
@@ -454,7 +473,7 @@ export function agentDialog(data, base, refresh, origin = null) {
       const callResult = node("div", { "aria-live": "polite" });
       const continueFields = node("fieldset", { disabled: preferenceNeedsReload || !session.can_continue || pending().some((item) => item.session === id && item.kind === "continue") },
         field("继续任务说明", "prompt", "", "textarea", { required: true }),
-        field("本轮超时（秒）", "timeout", 300, "number", { required: true, min: 1, max: 3600, step: 1 }));
+        field("本轮超时（秒）", "timeout", 300, "number", { required: true, min: 1, max: app.bootstrap.max_agent_wall_seconds, step: 1 }));
       const continueForm = form([continueFields], "继续这个会话", async (values) => {
         if (!active() || !current() || continueFields.disabled) return;
         const payload = { parent_run_id: session.latest_run, prompt: values.get("prompt"),
@@ -536,6 +555,7 @@ export function compositionDialog(data, base, origin, onResult) {
     backendSelect.replaceChildren(node("option", { value: "" }, "使用冻结定义的请求"),
       ...Array.from(tools, (tool) => node("option", { value: tool }, tool)));
     backendSelect.value = tools.has(previous) ? previous : "";
+    if (backendSelect.value !== previous) backendSelect.dispatchEvent(new Event("change"));
   }
   updateBackends();
   modeSelect.addEventListener("change", updateBackends);
@@ -546,13 +566,13 @@ export function compositionDialog(data, base, origin, onResult) {
   const checkFields = node("fieldset", {}, node("legend", {}, "原冻结输入与本次后端"),
     field("冻结 input 路径", "directory", "", "text", { required: true, autocomplete: "off" }),
     field("冻结 input digest", "input_digest", "", "text", { required: true, spellcheck: "false" }),
-    modeField, backendField,
+    modeField, backendField, effortField(backendSelect, () => backendSelect.value),
     field("叶模型（可选）", "model"), field("后端选择原因（可选）", "reason"),
     field("Codex 推理配置路径（可选）", "codex_config", "", "text", { autocomplete: "off" }), row(checkButton));
   const checkForm = node("form", { onsubmit: (event) => { event.preventDefault(); return check(); } }, checkFields);
   const runFields = node("fieldset", { disabled: true }, node("legend", {}, "明确调用这个叶"),
-    field("无活动时限（秒，可选）", "inactivity_timeout", "", "number", { min: 1, max: 3600, step: 1 }),
-    field("总执行时限（秒，可选）", "timeout", "", "number", { min: 1, max: 3600, step: 1 }),
+    field("无活动时限（秒，可选）", "inactivity_timeout", "", "number", { min: 1, max: app.bootstrap.max_agent_wall_seconds, step: 1 }),
+    field("总执行时限（秒，可选）", "timeout", "", "number", { min: 1, max: app.bootstrap.max_agent_wall_seconds, step: 1 }),
     row(node("button", { type: "submit", className: "primary" }, "明确调用这个只读叶")));
   const runForm = node("form", { onsubmit: (event) => { event.preventDefault(); return invoke(); } }, runFields);
   const records = node("div", { "aria-live": "polite" });
@@ -585,7 +605,7 @@ export function compositionDialog(data, base, origin, onResult) {
   async function check() {
     if (!active() || running || checkButton.disabled) return;
     const values = Object.fromEntries(new FormData(checkForm));
-    const payload = { ...values, backend: values.backend || null, model: values.model || null,
+    const payload = { ...values, backend: values.backend || null, model: values.model || null, effort: values.effort || null,
       reason: values.reason || null, codex_config: values.codex_config || null };
     invalidate();
     const reading = sequence;

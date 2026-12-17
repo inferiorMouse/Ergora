@@ -37,7 +37,7 @@ def stack(request):
         pytest.skip("Supervisor services run in Linux/WSL2")
     pytest.importorskip("supervisor")
     # Unix socket paths have a platform byte limit; no persistent user data is stored here.
-    with tempfile.TemporaryDirectory(prefix="ergora-svc-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="") as temporary:
         root = Path(temporary)
         installation = root / "installation with space 项目"
         binary = installation / ".venv/bin"

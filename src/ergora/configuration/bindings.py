@@ -35,6 +35,7 @@ def validate_agent_binding(role: str, binding: dict, *, formal: bool = False) ->
             error_message="DeepSeek base_url requires HTTP(S), without credentials, query or fragment",
         )
     contracts.validate(binding, components.COMPONENTS[tool]["configuration"], f"{role} binding")
+    components.validate_effort_mode(binding)
     if tool == "antigravity-cli":
         components.validate_antigravity_model_effort(binding.get("model"), binding.get("effort"))
     elif tool == "command":

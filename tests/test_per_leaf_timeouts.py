@@ -15,14 +15,15 @@ from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 
 from ergora.agents.tools import job_tool
-from ergora.autopilot.attempts import _outcomes
+from ergora.autopilot.attempts import _completion, _outcomes
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.dispatch import _dispatch, _invocation
 from ergora.autopilot.policy import profiles
-from ergora.autopilot.prompts import _tickets
+from ergora.autopilot.policy._types import ExecContext, LeafOutcome
+from ergora.autopilot.prompts import _staging, _tickets
 from ergora.autopilot.state import _store
 from ergora.configuration import projects
-from ergora.definitions import workflows
+from ergora.definitions import graph_contracts, workflows
 from ergora.runtime.jobs import JobHandle, JobObservation
 from ergora.runtime.jobs.local import LocalJobRunner
 from ergora.storage.state import State
@@ -53,6 +54,65 @@ def _pair(hard, hard_source, idle, idle_source):
             IDLE: {"value": idle, "source": f"{idle_source}.{IDLE}"}}
 
 
+@pytest.mark.parametrize(("wall", "review", "command", "leaf_cap", "prior"), [
+    (10, None, 120, None, None), (599, 80, 0, None, None), (600, 80, 20, None, None),
+    (601, 80, 20, None, None), (86_400, 4200, 300, 7200, None), (7200, 2400, 120, 3600, 47),
+])
+def test_writer_invocation_preserves_downstream_budget(tmp_path, monkeypatch, wall, review, command, leaf_cap, prior):
+    slots = graph_contracts.TrialRoles("planner", "writer", "reviewer")
+    monkeypatch.setattr(_staging, "trial_slots", lambda run: slots)
+    leaf = {"path": slots.writer, "role": "implementer", "permissions": {}}
+    policy = _pair(leaf_cap, "budget", wall, "budget")
+    policy[IDLE]["source"] = "effective_hard_deadline"
+    now = 10
+    ctx = ExecContext(State(tmp_path / "state"), tmp_path, clock=lambda: now)
+    run = {"config": {"mode": "text-only", "budget": {"wall_seconds": wall}},
+           "project": "demo", "run_id": "a" * 32, "round": 1, "leaves": [leaf],
+           "admission": {"resolved_timeouts": {slots.reviewer: {HARD: {"value": review}}}},
+           "node_states": {slots.writer: {}, slots.reviewer: {}}}
+    node = run["node_states"][slots.writer]
+    if command:
+        run["config"]["acceptance_command"] = {"timeout_seconds": command}
+    if prior:
+        node["timeout_grant"] = {"round": 1, "deadline": now + prior, "deadline_epoch": now + prior,
+                                 "booked_monotonic": 0, "booked_epoch": 0, "source": HARD, "has_leaf_timeout_cap": True}
+    monkeypatch.setattr(_completion, "load_admitted_acceptance_command", lambda _dir, run: run["config"].get("acceptance_command"))
+    _staging._sample_campaign_time(run, ctx, leaf, policy, now)
+    _staging._sample_campaign_time(run, ctx, {"path": slots.reviewer}, policy, now)
+    assert "campaign_time" not in run["node_states"][slots.reviewer]
+    sample = node["campaign_time"]
+    entry = {"input_dir": str(tmp_path / "inputs" / "writer"), "input_digest": "b" * 64,
+             "agent_run_id": "c" * 32, "remaining_seconds": wall, "window_deadline": now + wall, "campaign_time": sample}
+    ticket = _tickets._dispatch_ticket(run, leaf, entry, (b"task", [], []), _tickets.TicketBinding({}, policy))
+    reserved, grant = _tickets._reserve_deadline(ticket, run, now, now)
+    assert grant["deadline"] <= now + (prior or leaf_cap or wall)
+    assert sample["capture_teardown_reserve_seconds"] > 0
+    assert 0 < sample["downstream_verification_reserve_seconds"] <= (review or wall)
+    assert 0 <= sample["acceptance_command_reserve_seconds"] <= command
+    assert bool(sample["acceptance_command_reserve_seconds"]) == bool(command)
+    assert reserved.hard_timeout_seconds + sample["downstream_verification_reserve_seconds"] <= wall
+    launched = []
+    captured = []
+
+    def invoke(ctx, current, monitor):
+        launched.append(current)
+        return LeafOutcome(status="succeeded", summary="", verdict=None, output_sha256=None, response_excerpt=None)
+
+    def capture(ctx, current, result, started, stop):
+        captured.append(current)
+        return result
+
+    monkeypatch.setattr(_invocation, "_invoke_agent_backend", invoke)
+    monkeypatch.setattr(_invocation, "_capture_workspace_outcome", capture)
+    _invocation._dispatch_leaf_body(ctx, reserved, now, _invocation._AttemptMonitor(lambda: False))
+    assert captured == [reserved]
+    writer, = launched
+    assert writer.hard_timeout_seconds == pytest.approx(sample["effective_leaf_seconds"])
+    assert 0 < writer.hard_timeout_seconds <= writer.inactivity_timeout == writer.timeout
+    assert writer.window_deadline == pytest.approx(now + writer.hard_timeout_seconds)
+    assert writer.window_deadline + reserved.capture_reserve_seconds == pytest.approx(grant["deadline"])
+
+
 def test_preset_and_installed_root_defaults(state):
     options = engine.StartOptions(auto_advance=False)
     preset = engine.start_run(state, raw_config=_config(REVIEW), options=options)
@@ -72,7 +132,9 @@ def test_defaults_bind_to_actual_installed_workflow(state, tmp_path):
     doc = workflow_support.definition(ROOT_ID, [leaf])
     doc["version"] = "2.0.0"
     workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "custom", doc))
-    run = engine.start_run(state, raw_config=_config(ROOT_ID), options=engine.StartOptions(auto_advance=False))
+    # An unversioned engineering root selects the bundled review tier. Select the installed custom version explicitly.
+    run = engine.start_run(state, raw_config=_config(ROOT_ID, workflow_version=doc["version"]),
+                           options=engine.StartOptions(auto_advance=False))
     assert run["workflow"]["version"] == "2.0.0"
     assert run["config"]["budget"]["wall_seconds"] == 1800
     assert run["admission"]["resolved_timeouts"]["root/custom"] == _pair(None, "global_defaults", 1200, "global_defaults")

@@ -1553,7 +1553,9 @@ def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsy
     assert bundle["unavailable"] == 1 and len(bundle["evidence_sha256"]) == 2
     rule, tests = bundle["summary"]["items"]
     assert (rule["file"], rule["line"], rule["tool_version"]) == ("src/train.py", 5, "1")
-    assert tests == {"check_id": "tests", "status": "passed", "collected": 0, "executed": 0}
+    assert tests == {"check_id": "tests", "status": "passed", "collected": 0, "executed": 0,
+                     "report_sha256": hashlib.sha256(checks.read_bytes()).hexdigest()}
+    assert rule["report_sha256"] == hashlib.sha256(sarif.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match="mismatch"):
         preflight.read(output, {"candidate_head": "0" * 40})
     with pytest.raises(ValueError, match="outside"):
@@ -1562,6 +1564,12 @@ def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsy
     assert empty["unavailable"] == 1 and not empty["evidence_sha256"]
     with pytest.raises(ValueError):
         preflight.verify({**bundle, "authority_effect": "verified_host_check"}, {})
+    for bad_ref in ({"report_sha256": "0" * 64}, {"status": "failed"}):
+        changed = {**bundle, "summary": {**bundle["summary"], "items": [rule, {**tests, **bad_ref}]}}
+        changed.pop("bundle_sha256")
+        changed["bundle_sha256"] = preflight.canonical_sha256(changed)
+        with pytest.raises(ValueError):
+            preflight.verify(changed, {})
     tests["executed"] = 10
     with pytest.raises(ValueError, match="digest"):
         preflight.verify(bundle, {})
@@ -1573,14 +1581,27 @@ def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsy
 def test_review_preflight_combined_utf8_limit_and_order():
     from ergora.review import preflight
 
-    row = {"check_id": "a", "status": "blocked", "message": "界"}
-    available = 16_384 - len(workflow_fixture.canonical({"items": [row], "omitted": 0}))
-    row["message"] += "x" * available
-    assert len(workflow_fixture.canonical(preflight.summarize([row]))) == 16_384
-    larger = {**row, "message": row["message"] + "x"}
-    assert preflight.summarize([larger]) == {"items": [], "omitted": 1}
-    small = {"check_id": "b", "status": "failed"}
-    assert preflight.summarize([row, small]) == preflight.summarize([small, row]) == {"items": [row], "omitted": 1}
+    rows = [
+        {"check_id": "a", "status": "passed", "message": "x" * 17_000},
+        {"check_id": "b", "status": "failed", "message": "Regression"},
+        {"check_id": "c", "status": "error", "message": "界" * 6000},
+        {"check_id": "d", "status": "blocked", "file": "z" * 20_000},
+    ]
+    summary = preflight.summarize(rows)
+    assert summary == preflight.summarize(rows[::-1])
+    assert summary["status_counts"] == {"passed": 1, "failed": 1, "error": 1, "blocked": 1}
+    assert summary["omitted"] == 0 and summary["items"][-1]["status"] == "passed"
+    by_id = {row["check_id"]: row for row in summary["items"]}
+    assert by_id["b"] == rows[1] and by_id["d"]["status"] == "blocked"
+    assert "�" not in by_id["c"]["message"] and len(by_id["c"]["message"]) < len(rows[2]["message"])
+    long_id = "试验项" * 3000
+    oversized = {"check_id": long_id, "status": "error", "report_sha256": "b" * 64}
+    large = preflight.summarize([*rows, oversized, *([rows[0]] * 50)])
+    locator, = [item for item in large["items"] if item.get("report_sha256") == oversized["report_sha256"]]
+    assert locator["status"] == "error" and hashlib.sha256(long_id.encode()).hexdigest() in locator["check_id"]
+    assert locator["check_id"].startswith("试验项") and "�" not in locator["check_id"]
+    assert len(workflow_fixture.canonical(large)) <= preflight.SUMMARY_BYTES
+    assert large["omitted"] > 0 and rows[1] in large["items"] and large["status_counts"]["error"] == 2
 
 
 def test_diff_index_covers_canonical_rename_deletion_empty_mode_and_utf8(source, tmp_path):
@@ -1642,7 +1663,8 @@ def test_operator_clears_only_the_named_blocker_and_requires_new_proof(severity,
     assert not ledger.blocker_owners(rounds, items) and ledger.latest(rounds)[key]["state"] == "open"
     ctx = {"prior_review": rounds, "prior_adjudications": items}
     history = {"rounds": [*rounds, _observed_round("b", "P2")], "adjudications": items}
-    report = {"review_ledger": history, "all_reviews_approved": True}
+    report = {"review_ledger": history, "all_reviews_approved": True, "review_verdicts": [{"verdict": "approve"}],
+              "leaf_results": [{"status": "completed"}]}
     run = {"initial_context": ctx, "config": {}}
     assert ledger.settled(ctx, report) and _settlement._can_auto_accept(run, [], report, None)
     history.pop("adjudications")
@@ -1962,7 +1984,8 @@ def test_historical_blockers_require_verified_resolution_even_with_unanimous_app
                              "dispositions": [{"finding_id": "f", "state": state}]}]}
     current = {"reviews": [{"reviewer_instance": "root/renamed", "findings": [], "dispositions": []}]}
     run = {"initial_context": {"prior_review": [first, followup]}, "config": {}}
-    report: dict = {"all_reviews_approved": True}
+    report: dict = {"all_reviews_approved": True, "review_verdicts": [{"verdict": "approve"}],
+                    "leaf_results": [{"status": "completed"}]}
     assert not _settlement._can_auto_accept(run, [], report, None)
     report["review_ledger"] = {"rounds": [first, followup, current], "states": {"f": state}}
     assert _settlement._can_auto_accept(run, [], report, None) is (state == "verified")

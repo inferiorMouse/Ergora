@@ -25,10 +25,12 @@ from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission, run_delivery, run_records
 from ergora.agents.backend_adapters.base import ProgressEvent
 from ergora.agents.sessions import session_dispatch
+from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions import evidence_report
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import mcp_cleanup
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.runtime.process import process_identity, process_tree
 from ergora.storage.state import State, now
 
@@ -37,17 +39,18 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
               skill_names: list[str] | None = None, recall: str | None = None,
               template: str | None = None, *, session_intent: str | None = None,
               expected_revision: int | None = None, codex_config: Path | None = None,
-              active_fixed_check: Path | None = None) -> dict:
+              active_fixed_check: Path | None = None, effort: str | None = None) -> dict:
     active_locator = None
     if active_fixed_check is not None:
         from ergora.agents.checks import active_fixed_check as active
         if session_intent is None or codex_config is None or role != 'reviewer' or template is not None:
-            raise ValueError('Active fixed-check delivery requires a persistent plain reviewer session and explicit Codex configuration')
+            raise ValueError('Active fixed-check delivery requires a saved plain reviewer session and explicit Codex configuration')
         active_locator = active.read_locator(active_fixed_check)
     if session_intent is not None:
         return session_dispatch._start_session(state, project_id, role, prompt, timeout, skill_names, recall, template,
-                              session_intent, expected_revision, codex_config, active_locator)
-    prepared, schema, document, configuration = run_admission._prepare_role(state, project_id, role, prompt, timeout, skill_names, recall, template)
+                              session_intent, expected_revision, codex_config, active_locator, effort=effort)
+    prepared, schema, document, configuration = run_admission._prepare_role(
+        state, project_id, role, prompt, timeout, skill_names, recall, template, effort=effort)
     document.pop('suffix')
     document.pop('schema')
     run_id = uuid.uuid4().hex
@@ -60,6 +63,8 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
     run_records._store(state, document)
     try:
         cwd = Path(state.project(project_id)['repo'])
+        document["binding"] = agent_backends.effective_leaf_binding(document["binding"], codex_config, "native")
+        document["effective_effort"] = components.binding_effort(document["binding"])
         invocation_entered = True
         document.update(agents.invoke(document['binding'], role, prepared, cwd, output, timeout, schema,
                                       codex_config=codex_config))
@@ -190,7 +195,8 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               workspace_lock_fd: int | None = None,
               post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None = None,
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False,
-              _trusted_report_envelope: bool = False) -> dict:
+              _trusted_report_envelope: bool = False,
+              _parent_effort: tuple[str | None, str | None] | None = None) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
     external_artifacts, repo_view = copy.deepcopy((external_artifacts, repo_view))
@@ -221,16 +227,24 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
     if "wall_grant_sha256" in document:
         document["native_input_sha256"] = run_delivery._native_input_digest(document["input_digest"],
             document.get("scope_grant_sha256", run_delivery.task_mcp_grant_digest()), document["wall_grant_sha256"])
-    if deadline is None and inactivity_timeout is None and not supervised:
+    if document["binding"].get("reasoning_effort") == "persistent" and deadline is not None and inactivity_timeout is None:
+        inactivity_timeout = max(1, math.ceil(deadline - started))
+    elif deadline is None and inactivity_timeout is None and not supervised:
         inactivity_timeout = run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT
     if inactivity_timeout is not None:
         contracts.validate(inactivity_timeout, {"type": "integer", "minimum": 1,
-                           "maximum": document.get("max_timeout_seconds", 3600)}, "Agent inactivity timeout")
+                           "maximum": document.get("max_timeout_seconds", MAX_AGENT_WALL_SECONDS)}, "Agent inactivity timeout")
     if timeout_sources is not None:
         document["timeout_sources"] = dict(timeout_sources)
     if expected_revision is not None and document['project_revision'] != expected_revision:
         raise ValueError('Project revision changed before the workflow leaf was admitted')
     agent_backends.attach_inference_routing(document, mode=mode, codex_config=codex_config, for_receipt=True)
+    if _parent_effort is not None:
+        # A resolved binding includes defaults that the operator never explicitly requested.
+        requested, effective = _parent_effort
+        if effective != document["effective_effort"]:
+            raise ValueError("Native effort differs from the admitted leaf binding")
+        document["requested_effort"] = requested
     observe_direct_child_start = (run_id is not None and not supervised and mode == 'text-only'
                                   and prepared['request']['input_origin'] == 'workflow-port')
     return _run_prepared(state, prepared, document, timeout, mode=mode, codex_config=codex_config,
@@ -253,7 +267,7 @@ def run_workspace(state: State, project_id: str, source: Path, cwd: Path, author
     A material snapshot remains non-authorizing. There is no CLI run-input mode
     for this operation. The original monitor owns attempts, cancellation and cwd.
     """
-    contracts.validate(timeout, {"type": "integer", "minimum": 1, "maximum": 3600}, "Agent timeout")
+    contracts.validate(timeout, {"type": "integer", "minimum": 1, "maximum": MAX_AGENT_WALL_SECONDS}, "Agent timeout")
     prepared = workflow_definitions.inspect_input(source, material=True)
     leaf = next(item for item in prepared['composition']['instances'] if item['path'] == prepared['request']['instance'])
     if (authority.get('kind') != 'formal-workspace-call' or authority.get('schema_version') != 1

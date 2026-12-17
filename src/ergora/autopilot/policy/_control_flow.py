@@ -43,9 +43,8 @@ class InsufficientHeadroom(ValueError):
 
 def check_headroom(run, leaves, remaining):
     budget = run["config"]["budget"]
+    floor = budget.get("min_leaf_start_seconds", 0)
     for leaf in leaves:
-        minimum = leaf.get("min_start_seconds", 0)
-        floor = max(budget.get("min_leaf_start_seconds", 0), minimum if budget["wall_seconds"] > minimum else 0)
         if remaining < floor:
             raise InsufficientHeadroom(leaf, floor, remaining)
 
@@ -84,7 +83,7 @@ def revision_choice(policy, route):
     return {"revise_target": target, "revise_route": route}
 
 
-def stop_marker(response, dispositions):
+def stop_marker(response, dispositions, *, observed_refs=()):
     if not isinstance(response, str) or not response.strip():
         raise ValueError("Missing diagnostic response")
     if not response.lstrip().startswith("{") and not re.search(r'\b(?:stop_)?disposition\b["\']?\s*[:=]', response):
@@ -104,4 +103,6 @@ def stop_marker(response, dispositions):
     if (not isinstance(evidence, list) or not 1 <= len(evidence) <= 16
             or any(not isinstance(ref, str) or not ref.strip() or len(ref.encode()) > 512 for ref in evidence)):
         raise ValueError("Diagnostic stop requires bounded non-empty evidence references")
+    if any(ref not in observed_refs for ref in evidence):
+        raise ValueError("Diagnostic stop evidence must identify material delivered to this attempt")
     return {"stop_disposition": value, "evidence_refs": evidence}

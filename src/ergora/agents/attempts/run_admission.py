@@ -18,6 +18,7 @@ from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.configuration.bindings import validate_binding
 from ergora.definitions.graph_contracts import fixed_check_review
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import inventory_tree, is_link
 from ergora.storage.state import State
 
@@ -25,11 +26,11 @@ _RECALL_HEADING = '\n\nProject observations with provenance (verify their applic
 _TEMPLATE_ROLE_HEADING = '\n\nTemplate role requirements (return exactly one matching JSON object):\n'
 
 
-def _prepare_role(state, project_id, role, prompt, timeout, skill_names, recall, template, freeze=None):
+def _prepare_role(state, project_id, role, prompt, timeout, skill_names, recall, template, freeze=None, *, effort=None):
     if role not in agents.ROLE_CAPABILITIES:
         raise ValueError(f"Unknown agent role: {role}")
-    if not prompt.strip() or not 1 <= timeout <= 3600:
-        raise ValueError("Require a prompt and timeout of 1–3600 seconds")
+    if not prompt.strip() or not 1 <= timeout <= MAX_AGENT_WALL_SECONDS:
+        raise ValueError(f"Require a prompt and timeout of 1–{MAX_AGENT_WALL_SECONDS} seconds")
     project = state.project(project_id)
     configuration = projects.effective_configuration(project)
     context = {"skills": [], "memories": []}
@@ -62,6 +63,8 @@ def _prepare_role(state, project_id, role, prompt, timeout, skill_names, recall,
         context["memories"] = recalled["results"]
         prompt += _RECALL_HEADING + json.dumps(recalled, ensure_ascii=False)
     binding = configuration["layers"][role]["binding"]
+    if effort is not None:
+        binding = routing.apply_tool_effort(binding, effort)
     validate_binding(role, binding)
     schema = None
     if template:
@@ -73,6 +76,7 @@ def _prepare_role(state, project_id, role, prompt, timeout, skill_names, recall,
         prompt += _TEMPLATE_ROLE_HEADING + json.dumps(
             {"requirements": contract["agents"][role], "result_schema": schema}, ensure_ascii=False)
     return prompt, schema, {'project': project_id, 'role': role, 'binding': binding,
+        'requested_effort': effort, 'effective_effort': components.binding_effort(binding),
         'project_revision': project['revision'], 'context': context, 'template': template,
         'suffix': prompt[len(task):], 'schema': schema}, configuration
 
@@ -176,6 +180,8 @@ def _admission(state, project_id, prepared, *, backend, model, reason, mode, cod
     )
     document = {"schema_version": 1, "kind": "composition-admission", "project": project_id,
         "project_revision": project["revision"], "role": leaf["role"], "binding": binding,
+        "requested_effort": effort if binding_override is None else components.binding_effort(binding),
+        "effective_effort": components.binding_effort(binding),
         "requested_binding": leaf["backend_request"], "backend_reason": effective_reason,
         "input_digest": prepared["digest"], "input_request": prepared["request"],
         "prompt_sha256": prepared["request"]["prompt_sha256"],

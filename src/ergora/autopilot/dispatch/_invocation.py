@@ -14,11 +14,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.runs as agent_runs
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.base import ProgressEvent
-from ergora.agents.workflows import graph_bindings
 from ergora.autopilot.attempts import _agent_receipts, _outcomes, tool_nodes
 from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.policy._types import (
@@ -142,7 +142,7 @@ def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, docu
                 expected_candidate=ticket.expected_trial_candidate,
                 expected_comparator=ticket.expected_trial_comparator,
             )
-            outcome = replace(outcome, trial=trial)
+            outcome = replace(outcome, trial_fields={"trial": trial})
         except _agent_receipts.InvalidTrialFeedbackError as error:
             msg = str(error)[:MAX_SUMMARY_CHARS]
             return LeafOutcome(
@@ -153,6 +153,9 @@ def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, docu
                 failure_kind=_agent_receipts.INVALID_TRIAL_FEEDBACK,
                 failure_diagnostic=error.diagnostic(),
             )
+    elif ticket.workspace_dir is not None:
+        # Binding exclusions can appear beyond the excerpt retained for display.
+        outcome = replace(outcome, trial_fields=_agent_receipts.trial_observations(document))
     return outcome
 
 
@@ -195,6 +198,8 @@ def _invoke_custom_runner(
     if outcome.status != "succeeded":
         return outcome
     document = _custom_result_doc(result_doc.get("result"))
+    if ticket.leaf["role"] == "reviewer":
+        outcome = replace(outcome, review_response=_agent_receipts.response_text(document))
     outcome = _validate_custom_response(ticket, outcome, document, result_doc=result_doc)
     if ticket.workspace_dir is not None and outcome.status == "succeeded":
         outcome = _outcomes.apply_external_wait(outcome, document)
@@ -209,16 +214,16 @@ def _invoke_custom_runner(
 def _native_codex_config(ticket):
     config = ticket.routing["codex_config"]
     binding = ticket.routing.get("binding_override", {})
-    if config is None or binding.get("tool") != "codex" or "model" in binding:
+    if config is None or binding.get("tool") != "codex" or {"model", "reasoning_effort"} <= binding.keys():
         yield config
         return
     # The adapter reads the config again at command construction. Verify and use the same
-    # private copy so an explicitly unselected model stays unselected through that read.
+    # private copy so delegated settings cannot change between admission and launch.
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / "config.toml"
         shutil.copyfile(config, snapshot)
-        if graph_bindings.effective_leaf_model(binding, snapshot, ticket.mode) is not None:
-            raise ValueError("Codex configuration changed the originally admitted model")
+        if agent_backends.effective_leaf_binding(binding, snapshot, ticket.mode) != binding:
+            raise ValueError("Codex configuration changed the originally admitted model or effort")
         yield snapshot
 
 
@@ -228,11 +233,14 @@ def _invoke_agent_backend(
     monitor: _AttemptMonitor,
 ) -> LeafOutcome:
     selectors = ("backend", "model", "effort", "use_project_bindings")
-    extra_kwargs = ({"binding_override": ticket.routing["binding_override"]} if "binding_override" in ticket.routing else
-                    {key: ticket.routing[key] for key in selectors})
+    if "binding_override" in ticket.routing:
+        extra_kwargs = {"binding_override": ticket.routing["binding_override"],
+                        "_parent_effort": (ticket.routing.get("requested_effort"), ticket.routing.get("effort"))}
+    else:
+        extra_kwargs = {key: ticket.routing[key] for key in selectors}
     deadline = time.monotonic() + ticket.hard_timeout_seconds
     if ctx.clock is None and ticket.window_deadline is not None:
-        deadline = min(deadline, ticket.window_deadline - ticket.capture_reserve_seconds)
+        deadline = min(deadline, ticket.window_deadline)
     try:
         _owner_receipts.require_ticket(ctx.run_dir, ticket)
         needs_extended_wall = (
@@ -477,6 +485,8 @@ def _dispatch_leaf_body(
                                output_sha256=None, response_excerpt=None, timeout_reason="wall_timeout", launched=False)
         current_ticket = replace(
             current_ticket, hard_timeout_seconds=allowance, timeout=math.ceil(allowance),
+            window_deadline=(current_ticket.window_deadline - current_ticket.capture_reserve_seconds
+                             if current_ticket.window_deadline is not None else None),
             inactivity_timeout=min(current_ticket.inactivity_timeout, math.ceil(allowance)),
         )
     outcome = (

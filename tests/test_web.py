@@ -350,13 +350,22 @@ def test_project_sessions_http_and_cli_preserve_exact_operation_inputs(console, 
                "recall": "original memory", "template": "large-change", "session_intent": "birth-once",
                "expected_revision": 3, "codex_config": str(config)}
     base = "/api/projects/demo"
-    assert client.post(base + "/agent-runs", json=payload).json() == root
-    initial = calls.pop()
-    assert initial == (state.root, "demo", "implementer", prompt.read_text(), 71, ["original-skill"],
-                       "original memory", "large-change", {"session_intent": "birth-once", "expected_revision": 3, "codex_config": config})
     prefix = ["--home", str(state.root), "run", "agent"]
-    assert cli.main([*prefix, "run", "demo", "implementer", "--prompt", str(prompt), "--timeout", "71", "--skill", "original-skill", "--recall", "original memory", "--template", "large-change", "--session-intent", "birth-once", "--revision", "3", "--codex-config", str(config)]) == 0
-    assert calls.pop() == initial and json.loads(capsys.readouterr().out) == root
+    for intent, effort in (("birth-once", None), ("birth-with-effort", "persistent")):
+        request = {**payload, "session_intent": intent}
+        args = [*prefix, "run", "demo", "implementer", "--prompt", str(prompt), "--timeout", "71",
+                "--skill", "original-skill", "--recall", "original memory", "--template", "large-change",
+                "--session-intent", intent, "--revision", "3", "--codex-config", str(config)]
+        if effort:
+            request["effort"] = effort
+            args.extend(["--effort", effort])
+        assert client.post(base + "/agent-runs", json=request).json() == root
+        initial = calls.pop()
+        assert initial == (state.root, "demo", "implementer", prompt.read_text(), 71, ["original-skill"],
+                           "original memory", "large-change", {"session_intent": intent, "expected_revision": 3,
+                                                              "codex_config": config, "effort": effort})
+        assert cli.main(args) == 0
+        assert calls.pop() == initial and json.loads(capsys.readouterr().out) == root
     assert client.get(base + "/agent-sessions?after=2&limit=7&intent_id=birth-once").json() == page
     listing_call = calls.pop()
     assert listing_call == (state.root, "demo", {"after": 2, "limit": 7, "intent_id": "birth-once"})
@@ -388,7 +397,8 @@ def test_project_sessions_http_and_cli_preserve_exact_operation_inputs(console, 
     assert calls.pop() == stop_call and json.loads(capsys.readouterr().out) == stopped
 
     # Transport validation cannot add execution authority or silently coerce revision/budget values.
-    for change in ({"expected_revision": True}, {"timeout": "83"}, {"cwd": "/elsewhere"}, {"native_uuid": "external"}):
+    for change in ({"expected_revision": True}, {"timeout": "83"}, {"cwd": "/elsewhere"}, {"native_uuid": "external"},
+                   {"effort": "persistent"}):
         assert client.post(url + "/continue", json={**continuation, **change}).status_code == 422
     assert client.get(base + "/agent-sessions?after=-1").status_code == 422
     assert client.post(url + "/stop", json={"run_id": "exact-turn", "intent_id": "stop-once"},

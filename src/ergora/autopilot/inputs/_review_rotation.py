@@ -22,7 +22,7 @@ def _review_family(binding: dict) -> str | None:
 def _portable(binding: dict) -> bool:
     spec = catalog.tool_effort_spec(binding.get("tool", ""))
     permitted = {"tool", "model"} | ({spec[0]} if spec else set())
-    return not binding.keys() - permitted
+    return catalog.binding_effort(binding) != "persistent" and not binding.keys() - permitted
 
 
 def require_allowed_backend(routing: dict, path: str, tool: str) -> None:
@@ -56,7 +56,8 @@ def _rotation_axes(nodes: list[dict], routing: dict) -> list[dict]:
     )):
         return []
     overrides = routing.get("node_overrides", {})
-    return [node for node in nodes if not profiles.has_route_override(overrides.get(node["path"], {}))]
+    return [node for node in nodes if not profiles.has_route_override(overrides.get(node["path"], {}))
+            and catalog.binding_effort(node.get("backend_request") or {}) != "persistent"]
 
 
 def _bind_reviewer(routing: dict, path: str, target: dict) -> None:
@@ -148,6 +149,8 @@ def review_route(run: dict, actual: dict) -> dict:
 
 
 def review_ledger(run: dict, receipts: list[dict], provenance: list[dict]) -> dict | None:
+    advisory = {leaf["path"] for leaf in run.get("leaves", ()) if leaf.get("review_requirement") == "advisory"}
+    receipts = [item for item in receipts if not (item["node"] in advisory and item.get("review_contract_gap"))]
     if not receipts or not all(item.get("review_observation") for item in receipts):
         return None
     context = run["initial_context"]

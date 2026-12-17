@@ -44,6 +44,7 @@ from ergora.interfaces.http.routing_http import build_routing_router, enriched_m
 from ergora.interfaces.http.sessions_http import build_sessions_router
 from ergora.interfaces.presentation.brand import brand_payload
 from ergora.interfaces.presentation.keybindings import keybindings_payload
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import write_atomic_text
 from ergora.storage.state import State
 
@@ -246,7 +247,7 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
                 "layers": components.LAYERS,
                 "templates": list(role_contracts.TEMPLATES),
                 "agent_contracts": {kind: role_contracts.agent_contract(kind) for kind in role_contracts.TEMPLATES},
-                "model_catalog": enriched_model_catalog(),
+                "max_agent_wall_seconds": MAX_AGENT_WALL_SECONDS, "model_catalog": enriched_model_catalog(),
                 "platform": sys.platform, "state_directory": str(state.root),
                 "boundary": "local trusted-user control plane"}
 

@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from ergora.autopilot.attempts import _agent_receipts, _completion
+from ergora.autopilot.attempts import _agent_receipts, _completion, _routing
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _preverify
 from ergora.autopilot.state import _store
-from ergora.autopilot.state._rounds import trial_slots
+from ergora.autopilot.state._rounds import trial_exclusion, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.graph.kernel import RoundPlan
 from ergora.review import findings, tiering
@@ -23,7 +23,7 @@ def _acceptance_leaf_entry(
     leaf: dict,
     *,
     preverified: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], tuple[str | None, str | None] | None, bool]:
+) -> tuple[dict[str, Any], _provenance.LeafIdentity | None, bool]:
     path = leaf["path"]
     saved = run["node_states"].get(path)
     node = saved if isinstance(saved, dict) else {}
@@ -32,24 +32,29 @@ def _acceptance_leaf_entry(
         "agent_run_id": node.get("last_run_id"), "input_digest": node.get("last_input_digest"),
         "output_sha256": node.get("output_sha256"),
     }
+    if "capability" not in leaf:
+        route = _routing._selected_route(run, path) or {}
+        row.update(requested_effort=route.get("requested_effort"), effective_effort=None)
     if ws_identity.workspace_authorized(run["config"], leaf) and _completion.requires_workspace_verification(run):
         _, error = _preverify._resolve_verified_workspace_capture(ctx, run, leaf, preverified)
         if error:
             return {**row, "status": "unverified", "verdict": None, "summary": error}, None, False
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
-        row.update(findings.contract_fields(run, path, synthetic.response_excerpt, synthetic.verdict))
-        if synthetic.trial is not None:
-            row["trial"] = synthetic.trial
-        elif (slots := trial_slots(run)) and path == slots.writer:
-            row.update(_agent_receipts.trial_observations({"artifacts": {"response": synthetic.response_excerpt}}))
+        row.update(findings.contract_fields(run, path, synthetic.review_response, synthetic.verdict))
+        if synthetic.trial_fields and trial_slots(run):
+            row.update(synthetic.trial_fields)
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
     receipt, error = _preverify._resolve_verified_leaf_receipt(ctx, run, leaf, preverified)
     if receipt is None or error is not None:
         return {**row, "status": "unverified", "verdict": None,
                 "summary": f"Original receipt verification failed for {path}: {error}"}, None, False
-    row.update({k: receipt[k] for k in ("trial", "advisory_observations", "review_contract_gap", "review_observation") if k in receipt})
-    eff = (receipt.get("backend"), receipt.get("model"))
+    fields = ("trial", "advisory_observations", "outcome_reason", "evidence_incomplete", "review_contract_gap", "review_observation")
+    row.update({k: receipt[k] for k in fields if k in receipt})
+    if "capability" in leaf:
+        return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, None, False
+    row.update(requested_effort=receipt["requested_effort"], effective_effort=receipt["effective_effort"])
+    eff = (receipt.get("backend"), receipt.get("model"), receipt["effective_effort"])
     return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, eff, False
 
 
@@ -65,11 +70,8 @@ def _acceptance_leaf_row(
 
 
 def _receipt_failure(report: dict) -> str | None:
-    if any(row.get("review_contract_gap") for row in report.get("review_verdicts", ())):
-        return "Incomplete or contradictory engineering review response"
-    leaf_failure = next((row["summary"] for row in report["leaf_results"] if row["status"] != "completed"), None)
-    if leaf_failure is not None:
-        return leaf_failure
+    if failure := _completion.review_outcome(report.get("review_verdicts", ()), report["leaf_results"]).failure:
+        return failure
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and acc.get("integrity_errors"):
         return f"Host acceptance_command evidence could not be verified: {'; '.join(acc['integrity_errors'])}"
@@ -118,19 +120,7 @@ def _evaluate_acceptance_leaf_check(
     except ValueError as error:
         detail = str(error)
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, detail
-    acc = receipt["acceptance_check"]
-    row = {
-        "node": path,
-        "passed": passed,
-        "executed": bool(acc.get("executed")),
-        "exit_code": acc.get("exit_code"),
-        "timed_out": bool(acc.get("timed_out")),
-        "mutated_workspace": bool(acc.get("mutated_workspace")),
-        "reason": str(acc.get("reason") or ("passed" if passed else "failed")),
-        "head": acc.get("head"),
-        "isolation": acc.get("isolation"),
-    }
-    return row, None
+    return _completion.acceptance_check_row(receipt, path, passed), None
 
 
 def _verify_acceptance_command_report(
@@ -178,7 +168,7 @@ def _provenance_for_reviewer_entry(
     ctx: ExecContext,
     run: dict[str, Any],
     leaf: dict[str, Any],
-    entry: tuple[dict[str, Any], tuple[str | None, str | None] | None, bool],
+    entry: tuple[dict[str, Any], _provenance.LeafIdentity | None, bool],
 ) -> dict[str, Any]:
     row, effective, is_synthetic = entry
     path = leaf["path"]
@@ -191,11 +181,15 @@ def _provenance_for_reviewer_entry(
     target_round = completed_round if type(completed_round) is int else None
     try:
         if row["status"] != "completed":
-            declared_backend, declared_model = _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+            pin = _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)[path]
+            declared_backend, declared_model, declared_effort = _provenance.binding_identity(pin["binding"])
             return {
                 "node": path,
                 "declared_backend": declared_backend,
                 "declared_model": declared_model,
+                "requested_effort": pin["requested_effort"],
+                "declared_effort": declared_effort,
+                "effective_effort": None,
                 "effective_backend": None,
                 "effective_model": None,
                 "substituted": False,
@@ -206,13 +200,10 @@ def _provenance_for_reviewer_entry(
             override = _provenance.verified_leaf_fallback_decision(
                 run, path, target_round=target_round, run_dir=ctx.run_dir,
             )
-            eff = (
-                (override["backend"], override["model"])
-                if override is not None
-                else _provenance.declared_leaf_binding(ctx.run_dir, run, path)
-            )
+            binding = override["binding"] if override is not None else _provenance.declared_leaf_binding(ctx.run_dir, run, path)
+            eff = _provenance.binding_identity(binding)
         else:
-            eff = effective if effective is not None else (None, None)
+            eff = effective if effective is not None else (None, None, None)
         return _provenance.build_leaf_provenance_entry(
             ctx.run_dir, run, path, eff, target_round=target_round,
         )
@@ -224,6 +215,9 @@ def _provenance_for_reviewer_entry(
             "node": path,
             "declared_backend": None,
             "declared_model": None,
+            "requested_effort": None,
+            "declared_effort": None,
+            "effective_effort": None,
             "effective_backend": None,
             "effective_model": None,
             "substituted": False,
@@ -238,7 +232,7 @@ def build_acceptance_report(
     leaves: Sequence[dict],
     *,
     preverified_captures: dict[str, Any] | None = None,
-    triage_entry: tuple[dict, tuple[str | None, str | None] | None, bool] | None = None,
+    triage_entry: tuple[dict, _provenance.LeafIdentity | None, bool] | None = None,
 ) -> dict[str, Any]:
     evidence_trust = _admission.evaluate_run_evidence_trust(run)
     previous = run.get("acceptance_report") or {}
@@ -257,10 +251,7 @@ def build_acceptance_report(
         if leaf["role"] == "reviewer"
     ]
     leaf_rows = [entry[0] for entry in leaf_entries]
-    review_verdicts = [
-        findings.review_row(row, leaf) for row, leaf in zip(leaf_rows, leaves, strict=True) if leaf["role"] == "reviewer"
-    ]
-    review_verdicts.extend(_provenance.carried_verdicts(run))
+    review_verdicts = _completion.review_verdicts(run, {leaf["path"]: leaf for leaf in leaves}, leaf_rows)
     report: dict[str, Any] = {
         "schema_version": 1,
         "run_id": run["run_id"],
@@ -272,12 +263,15 @@ def build_acceptance_report(
         "execution_elapsed_seconds": round(float(run["execution_elapsed_seconds"]), 3),
         "budget_wall_seconds": run["config"]["budget"]["wall_seconds"],
         "manifest_digest": run["manifest_digest"],
-        "all_reviews_approved": all(row["status"] == "completed" for row in leaf_rows) and findings.approved(review_verdicts),
+        "all_reviews_approved": _completion.review_outcome(review_verdicts, leaf_rows).approved,
         "review_verdicts": review_verdicts,
         "review_provenance": review_provenance,
         "leaf_results": leaf_rows,
         **exclusion,
     }
+    if slots := trial_slots(run):
+        by_path = {row["node"]: row for row in leaf_rows}
+        report.update(trial_exclusion(by_path[slots.writer], by_path[slots.reviewer]))
     if failure := _completion.required_host_check_failure(run, leaves):
         report["host_check_failure"] = failure
     if exclusion and not findings.triage_rejected(leaf_rows[0]):

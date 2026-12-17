@@ -1,6 +1,8 @@
 """Incumbent, evidence, recovery and dispatch contracts for three-role optimization."""
 
+import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -11,6 +13,8 @@ import pytest
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
     install_reader,
+    measurement_check,
+    paired_measurement,
     record_native_failure,
     trial_review,
     use_host_acceptance_abi,
@@ -129,6 +133,7 @@ def _check_training_handoff(state, done, incumbent):
 
 def _exercise_trial_restart(campaign, monkeypatch, paths):
     state, repo, config = campaign
+    config["acceptance_command"] = measurement_check(monkeypatch)
     plans, heads, starts, writers = [], [], [], []
     baseline = git(repo, "rev-parse", "HEAD")
 
@@ -311,9 +316,13 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
             plans.append(text)
             return {"status": "succeeded", "summary": "Plan"}
         if path == "root/execute":
-            assert 0 < req["hard_timeout_seconds"] <= 7080
-            assert "remaining_wall_seconds=" in text and "capture_teardown_reserve_seconds=120" in text
-            assert "effective_leaf_seconds=7080" in text
+            sample = {key: float(value) for key, value in re.findall(r"(\w+_seconds)=([\d.]+)", text)}
+            capture = sample["capture_teardown_reserve_seconds"]
+            verification = sample["downstream_verification_reserve_seconds"]
+            assert min(capture, verification) > 0
+            assert 0 < req["hard_timeout_seconds"] <= sample["effective_leaf_seconds"] + 0.001
+            assert req["hard_timeout_seconds"] + capture <= sample["leaf_timeout_seconds"] + 0.001
+            assert req["hard_timeout_seconds"] + capture + verification <= sample["remaining_wall_seconds"] + 0.002
             observations = [f"lead-{req['round']}", "second idea", "third idea"]
             return {
                 "status": "succeeded",
@@ -495,12 +504,24 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     assert names.index("trial_disposition_downgraded") < names.index("checkpoint_waiting")
 
 
+def _write_verifier(repo, *, prerequisite=""):
+    path = repo.parent / "verifier.py"
+    path.write_text(
+        "import json, os\n" + prerequisite
+        + f"result = {paired_measurement(None, None)!r}\n"
+        "result['measured_candidate'] = os.environ['ERGORA_MEASURED_CANDIDATE']\n"
+        "result['comparator_commit'] = os.environ['ERGORA_COMPARATOR_COMMIT']\n"
+        "print(json.dumps(result))\n"
+    )
+    return [sys.executable, "-I", str(path)]
+
+
 def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkeypatch):
     from ergora.autopilot.state import _events
 
     state, repo, config = campaign
     use_host_acceptance_abi(monkeypatch)
-    check = ["/bin/sh", "-c", 'read -r line < model.py && test "$line" = "VALUE = 2"']
+    check = _write_verifier(repo, prerequisite='if open("model.py").read().strip() != "VALUE = 2": raise SystemExit(1)\n')
     config.update(budget={"max_rounds": 2}, acceptance_command={"argv": check})
     baseline = git(repo, "rev-parse", "HEAD")
 
@@ -584,14 +605,17 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
     ("discard", "discard"), ("diagnostic", "discard"), ("discard", "invalid"),
     ("discard", "discard", "advance"), ("discard", "confounded"), ("incomplete", "discard"),
     ("discard", "evidence_incomplete"), ("discard", "discard", "invalid"),
+    ("discard", "infra_env_abort"), ("local_preflight_aborted", "discard"),
 ])
-def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys):
+def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys, monkeypatch):
     from ergora.autopilot import supervisor
     from ergora.interfaces.cli import main
 
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
     config["budget"] = {"max_rounds": len(sequence)}
+    if "advance" in sequence:
+        config["acceptance_command"] = measurement_check(monkeypatch)
     calls = []
 
     def runner(req):
@@ -605,10 +629,13 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
             return {"status": "succeeded", "summary": "Done"}
         disposition = {"advance": "advance_incumbent", "diagnostic": "diagnostic_only"}.get(kind, "discard_to_incumbent")
         response = trial_review(git(repo, "rev-parse", "HEAD"), baseline, disposition,
-                                delta="" if kind == "incomplete" else "Regression of 3 ms")
-        if kind in {"confounded", "evidence_incomplete"}:
-            payload = json.loads(response["artifacts"]["response"])
-            response["artifacts"]["response"] = json.dumps({**payload, kind: True})
+                                delta="" if kind == "discard" else "Regression of 3 ms")
+        payload = json.loads(response["artifacts"]["response"])
+        if kind in {"incomplete", "confounded", "evidence_incomplete"}:
+            payload[kind] = True
+        if kind in {"local_preflight_aborted", "infra_env_abort"}:
+            payload.update(outcome_reason=kind, falsified_constraints=["Unverified hypothesis"])
+        response["artifacts"]["response"] = json.dumps(payload)
         return {"status": "succeeded", "verdict": "request-changes", "result": {} if kind == "invalid" else response}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
@@ -617,6 +644,13 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
     events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
     notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
     assert len(notices) == int(sequence[:2] == ("discard", "discard"))
+    for record, kind in zip((*run["round_history"], run), sequence, strict=True):
+        if kind in {"local_preflight_aborted", "infra_env_abort"}:
+            assert record["settlement"]["outcome_reason"] == kind
+            assert record["settlement"]["evidence_incomplete"] is True
+            if record is not run:
+                ledger = _rounds.experiment_ledger(run, run["round"], {})
+                assert ledger["trajectory"][0]["outcome_reason"] == kind and not ledger["falsified_constraints"]
     if sequence == ("discard", "discard"):
         advisory = run["stagnation_advisory"]
         assert advisory["consecutive_non_advancing"] == 2 and advisory["triggered"]
@@ -734,6 +768,7 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
     config["budget"] = {"max_rounds": 1, "wall_seconds": 60}
+    config["acceptance_command"] = measurement_check(monkeypatch)
     now_t = [1000.0]
     exec_calls: list[dict[str, object]] = []
     candidate_head: list[str] = []
@@ -870,7 +905,7 @@ def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
         if req["leaf"]["path"] == "root/execute":
             exec_calls += 1
             commit(repo, 1)
-            payload = {"external_wait": {"provider": "slurm", "external_handle": "job-99", "summary": "Queued job"}}
+            payload = {"external_wait": {"provider": "p" * 64, "external_handle": "j" * 256, "summary": "Queued job"}}
             return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(payload)}}}
         return {"status": "succeeded", "summary": "Done"}
 
@@ -878,6 +913,9 @@ def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
     assert paused["status"] == "waiting_external" and exec_calls == 1
     op = external_ops.operation_for_attempt(state, paused["run_id"], paused["in_flight"]["agent_run_id"])
     assert op is not None
+    assert op["provider"] == "p" * 64 and op["external_handle"] == "j" * 256
+    assert op["operation_key"].endswith(":" + workflow_support.sha([op["provider"], op["external_handle"]]))
+    assert engine.advance_run(State(state.root), paused["run_id"])["status"] == "waiting_external"
 
     c2 = commit(repo, 2)
     external_ops.resolve_external_operation(state, op["op_id"], action="complete")
@@ -1322,7 +1360,7 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     assert graph_contracts.compiled_semantic_summary(composition)["trial_slots"] == roles
     historical = {key: value for key, value in composition.items() if key != "trial_roles"}
     replay = engine._admission_stub_run({}, leaves, admission={"coverage": {"kind": "custom-unclassified"}})
-    replay["workflow"] = composition["root"]
+    replay["workflow"] = historical["root"]
     _admission.verify_manifest_roles(historical, replay, leaves)
     assert _rounds.trial_slots(replay) is None
     assert not _views.is_round_planner(replay, leaves[0])
@@ -1330,12 +1368,14 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     inferred["workflow"] = composition["root"]
     engine._admit_topology(inferred, historical, {})
     assert inferred["admission"]["trial_roles"] == roles
+    inferred["workflow"] = historical["root"]
     _admission.verify_manifest_roles(historical, inferred, leaves)
     run = engine._admission_stub_run({}, leaves, admission={})
     run["workflow"] = composition["root"]
     slots, kind = engine._admit_topology(run, composition, {})
     assert slots == _rounds.trial_slots(run) and kind == "optimization-loop"
     assert run["admission"]["trial_roles"] == roles
+    run["workflow"] = composition["root"]
     _admission.verify_manifest_roles(composition, run, leaves)
     with pytest.raises(ValueError, match="trial_roles"):
         _admission.verify_manifest_roles(composition, {**run, "admission": {}}, leaves)
@@ -1346,9 +1386,14 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     capture = {"workspace_receipt": {"round_start_head": "old", "round_end_head": "new",
                                      "workspace_repo_view": {"commit": "new"}},
                "workspace_artifact": {"sha256": "artifact", "run_id": "a" * 16}}
+    run["admission"]["acceptance_command"] = {"verifier_sha256": "f" * 64}
+    capture["workspace_receipt"]["acceptance_check"] = {
+        "verifier_sha256": "f" * 64, "head": "new", "passed": True, "measured_gain": True, "stdout_truncated": False, "stdout_sha256": "e" * 64,
+    }
     nodes = {"root/edit": capture, "root/judge": {"output_sha256": "approval"}}
     decision = {"comparator_commit": "old", "measured_candidate": "new", "working_incumbent_head": "new",
-                "candidate_disposition": "advance_incumbent", "artifact_sha256": "artifact", "review_sha256": "approval"}
+                "candidate_disposition": "advance_incumbent", "artifact_sha256": "artifact", "review_sha256": "approval",
+                "measurement_sha256": "e" * 64}
     run.update(initial_context={"workspace_baseline_head": "old"}, round=2, node_states=nodes,
                round_history=[{"node_states": nodes, "round": 1, "settlement": decision}])
     prior = _views.planning_inputs(run, aux, 2)
@@ -1378,3 +1423,167 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
             _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True)
         capture["workspace_receipt"] = views.receipts["valid"]
         assert _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True) == view
+
+
+def test_trial_metric_feedback_conflict_rejected_before_launch(campaign):
+    state, _, config = campaign
+    rule = {"feedback_node": "root/review", "metric": "latency", "comparison": "at_most", "target": 1}
+    with pytest.raises(ValueError, match="feedback_node.*trial"):
+        engine.start_run(state, raw_config={**config, "loop": rule},
+                         options=engine.StartOptions(leaf_runner=lambda _: pytest.fail("incompatible invocation")))
+    assert not engine.list_runs(state)
+    admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    assert admitted["admission"]["trial_roles"]["reviewer"] == rule["feedback_node"]
+
+
+@pytest.mark.parametrize("case", [
+    "absent", "incomplete", "writer_incomplete", "oversized_tree", "writer_abort", "unmatched", "regression", "candidate_local",
+    "approved", "below_target", "host_verifier", "verifier_drift", "local_script",
+])
+def test_advancement_requires_original_matched_measurement(campaign, monkeypatch, case):
+    from ergora.autopilot.settlement import _settlement
+
+    state, repo, config = campaign
+    config.update(auto_accept=True, budget={"max_rounds": 1})
+    comparator = git(repo, "rev-parse", "HEAD")
+    changes = {"unmatched": {"comparator_commit": "f" * 40}, "regression": {"paired_samples": [[18, 20]]},
+               "candidate_local": {"verifier": "./paired-verifier"}}
+    if case in {"host_verifier", "verifier_drift", "local_script"}:
+        use_host_acceptance_abi(monkeypatch)
+        if case == "local_script":
+            # Precompute the exact trial pair. A matching result from candidate code is still untrusted.
+            branch = git(repo, "branch", "--show-current")
+            git(repo, "switch", "-c", "candidate")
+            (repo / "verify.py").write_text("import sys\nprint(sys.argv[1])\n")
+            git(repo, "add", "verify.py")
+            candidate_head = commit(repo, 1)
+            git(repo, "switch", branch)
+            check = [sys.executable, "-I", "verify.py", json.dumps(paired_measurement(candidate_head, comparator))]
+        else:
+            check = _write_verifier(repo)
+        config["acceptance_command"] = {"argv": check}
+    elif case != "absent":
+        config["acceptance_command"] = measurement_check(monkeypatch, **changes.get(case, {}))
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/execute":
+            if case == "local_script":
+                git(repo, "merge", "--ff-only", "candidate")
+                head = git(repo, "rev-parse", "HEAD")
+            else:
+                head = commit(repo, 1)
+            if case == "verifier_drift":
+                Path(config["acceptance_command"]["argv"][2]).write_text("raise SystemExit(3)")
+            # A writer-controlled copy of an otherwise convincing metric cannot certify itself.
+            path = req["round_evidence_dir"] / "result.json"
+            path.write_text(json.dumps(paired_measurement(head, comparator)))
+            if case == "writer_incomplete":
+                response = json.dumps({"observations": "partial " * 5000, "evidence_incomplete": True})
+                return {"status": "succeeded", "result": {"artifacts": {"response": response}}}
+            if case == "oversized_tree":
+                response = json.dumps({"evidence_incomplete": True, "samples": [0] * 100_000})
+                return {"status": "succeeded", "result": {"artifacts": {"response": response}}}
+            if case == "writer_abort":
+                return {"status": "succeeded", "result": {"summary": "Finished", "outcome_reason": "infra_env_abort"}}
+        if req["leaf"]["path"] != "root/review":
+            return {"status": "succeeded", "summary": "Done"}
+        candidate = git(repo, "rev-parse", "HEAD")
+        result = trial_review(candidate, comparator, delta="Paired measurements confirm a 10% improvement.")
+        review = json.loads(result["artifacts"]["response"])
+        review.update(evidence_incomplete=case == "incomplete", measurement=paired_measurement(candidate, comparator))
+        result["artifacts"]["response"] = json.dumps(review)
+        verdict = "request-changes" if case == "below_target" else "approve"
+        return {"status": "succeeded", "verdict": verdict, "result": result}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    candidate = git(repo, "rev-parse", "HEAD")
+    assert candidate != comparator
+    if case == "local_script":
+        check = run["node_states"]["root/execute"]["workspace_receipt"]["acceptance_check"]
+        assert check["passed"] and not check.get("measured_gain") and "verifier_sha256" not in check
+        assert check["stdout_sha256"] == hashlib.sha256((json.dumps(paired_measurement(candidate, comparator)) + "\n").encode()).hexdigest()
+    if case == "verifier_drift":
+        assert "verifier differs" in run["stop_reason"]
+    if case not in {"approved", "below_target", "host_verifier"}:
+        assert run["status"] == "needs_reconciliation" and not run.get("settlement"), run.get("stop_reason")
+        assert run["working_incumbent_head"] == comparator
+        return
+    report = run["acceptance_report"]
+    settlement = run["settlement"]
+    receipt = run["node_states"]["root/execute"]["workspace_receipt"]
+    assert run["working_incumbent_head"] == candidate and settlement["candidate_disposition"] == "advance_incumbent"
+    assert settlement["measurement_sha256"] == receipt["acceptance_check"]["stdout_sha256"]
+    assert run["status"] == ("awaiting_acceptance" if case == "below_target" else "completed")
+    if case == "host_verifier":
+        assert receipt["acceptance_check"]["sandboxed"] and not receipt["acceptance_check"]["expose_output"]
+        pin = hashlib.sha256((repo.parent / "verifier.py").read_bytes()).hexdigest()
+        assert receipt["acceptance_check"]["verifier_sha256"] == run["admission"]["acceptance_command"]["verifier_sha256"] == pin
+        (repo.parent / "verifier.py").unlink()
+        assert _completion.verify_completed_acceptance_command(_store.run_dir(state, run["run_id"]), run)
+        raw = (json.dumps(paired_measurement(candidate, comparator)) + "\n").encode()
+        assert settlement["measurement_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert "paired_samples" not in json.dumps(report["acceptance_command"]["checks"])
+    if case == "approved":
+        def eligible():
+            return _settlement._can_auto_accept(run, run["leaves"], report, None)
+
+        assert eligible()
+        review = next(row["trial"] for row in report["leaf_results"] if row.get("trial"))
+        writer = next(row for row in report["leaf_results"] if row["node"] == "root/execute")
+        for record in (settlement, review, report, writer, receipt, receipt["acceptance_check"]):
+            record["evidence_incomplete"] = True
+            assert not eligible()
+            record.pop("evidence_incomplete")
+        checks = report["acceptance_command"]["checks"]
+        for row in (checks[0], receipt["acceptance_check"], run["admission"]["acceptance_command"]):
+            original = row.pop("verifier_sha256")
+            assert not eligible()
+            row["verifier_sha256"] = "0" * 64
+            assert not eligible()
+            row["verifier_sha256"] = original
+        assert checks[0].pop("measurement_sha256") == settlement["measurement_sha256"]
+        assert not eligible()
+        checks[0]["measurement_sha256"] = settlement["measurement_sha256"]
+        assert eligible()
+        settlement["measurement_sha256"] = "a" * 64
+        assert not eligible()
+        with pytest.raises(ValueError, match="measurement"):
+            _settlement.verify_settled_incumbent(run, report)
+        settlement.pop("measurement_sha256")
+        assert not eligible()
+
+
+def test_ambiguous_writer_evidence_never_silences_an_exclusion():
+    from ergora.autopilot.settlement import _resolution_signals
+
+    def eligible(text):
+        result = {"artifacts": {"response": text}}
+        observed = _agent_receipts.trial_observations(result)
+        assert _resolution_signals.response_eligible({"result": result}) is (not observed.get("evidence_incomplete"))
+        return not observed.get("evidence_incomplete")
+
+    assert eligible("Trial complete") and eligible("[OK] complete") and eligible('{"evidence_incomplete":false}')
+    assert not eligible('{"evidence_incomplete":true, "evidence_incomplete":false}')
+    assert not eligible('{"evidence_incomplete":true,"nested":' + "[" * 80 + "]" * 80 + "}")
+    assert not eligible('{"evidence_incomplete":true,')
+
+
+def test_host_measurement_rejects_confounded_or_non_numeric_trials():
+    from ergora.autopilot.policy import benchmark
+
+    end, start = "a" * 40, "b" * 40
+
+    def valid(**changes):
+        raw = json.dumps(paired_measurement(end, start, **changes)).encode()
+        return benchmark.measured_workspace_gain(raw, end, start)
+
+    assert valid() and valid(comparison="at_least", paired_samples=[[1, 2]])
+    for change in ({"profiled": True}, {"confounded": True}, {"quality_passed": False}, {"window_sha256": ""},
+                   {"outcome_reason": "infra_env_abort"}, {"outcome_reason": "local_preflight_aborted"},
+                   {"measured_candidate": start}, {"paired_samples": [[1, True]]}, {"paired_samples": [[2, 2]]},
+                   {"paired_samples": [[1, float("nan")]]}, {"paired_samples": []}, {"comparison": "at_least"}):
+        assert not valid(**change)
+    assert not benchmark.measured_workspace_gain(b"verified gain", end, start)
+    raw = json.dumps(paired_measurement(end, start)).encode()
+    assert not benchmark.measured_workspace_gain(raw[:-1] + b', "quality_passed": true}', end, start)
+    assert not benchmark.measured_workspace_gain(raw, end, end)

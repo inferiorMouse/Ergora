@@ -688,7 +688,7 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
 @pytest.mark.parametrize("action", ["complete", "stop", "abandon"])
 def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkeypatch, action):
-    from fixtures.autopilot_support import trial_review, workspace_reply
+    from fixtures.autopilot_support import measurement_check, trial_review, workspace_reply
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
     from ergora.autopilot.state import external_ops
@@ -727,6 +727,7 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
         return argv, stdin
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
+    config["acceptance_command"] = measurement_check(monkeypatch)
     paused = engine.start_run(state, raw_config=config)
     assert paused["status"] == "waiting_external", paused["node_states"]
     run_id = paused["run_id"]

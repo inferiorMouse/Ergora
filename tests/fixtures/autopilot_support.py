@@ -325,6 +325,35 @@ def workspace_reply(
     ], "\n"
 
 
+def paired_measurement(candidate, comparator, **overrides):
+    return {"measured_candidate": candidate, "comparator_commit": comparator, "metric": "latency",
+            "unit": "ms", "comparison": "at_most", "profiled": False, "quality_passed": True,
+            "window_sha256": hashlib.sha256(b"matched-workload").hexdigest(),
+            "paired_samples": [[20, 18], [21, 19]], **overrides}
+
+
+def measurement_check(monkeypatch, *, verifier=None, **overrides):
+    """Supply controlled verifier output while exercising capture, admission, sealing and replay."""
+    from ergora.autopilot.workspace.execution import sandbox
+
+    source = Path(__file__).resolve()
+    command = [verifier] if verifier else [sys.executable, "-I", str(source)]
+
+    def measure(launch, argv):
+        if verifier:
+            assert argv == command and launch.verifier is None
+        else:
+            assert argv == [sys.executable, "-I", str(launch.verifier)]
+            assert launch.verifier.parent == launch.policy_dir and launch.verifier.read_bytes() == source.read_bytes()
+        document = paired_measurement(launch.candidate, launch.request.round_start_head, **overrides)
+        raw = json.dumps(document).encode()
+        return sandbox._AcceptanceExecResult(0, False, False, 0.1, raw, False, b"", False, None, True, True, True)
+
+    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda _: (True, None))
+    monkeypatch.setattr(sandbox, "_execute_acceptance_subprocess", measure)
+    return {"argv": command, "timeout_seconds": 5, "expose_output": True}
+
+
 def trial_review(candidate, comparator, disposition="advance_incumbent", *, constraints=(), delta=""):
     return {"artifacts": {"response": json.dumps({
         "candidate_disposition": disposition, "measured_candidate": candidate, "comparator_commit": comparator,
@@ -364,8 +393,9 @@ def seed_run(directory: Path, run: dict | None = None, *, bindings=None) -> dict
 
 
 def document(directory: Path) -> dict:
-    with State(directory.parents[2], read_only=True).connect() as db:
-        row = db.execute("SELECT document, fencing_epoch FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+    row = State(directory.parents[2], read_only=True).read_query(
+        lambda db: db.execute("SELECT document, fencing_epoch FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+    )
     return {**json.loads(row[0]), "fencing_epoch": row[1]}
 
 
@@ -377,9 +407,10 @@ def replace_document(directory: Path, doc: dict) -> None:
 
 
 def events(directory: Path) -> list[dict]:
-    with State(directory.parents[2], read_only=True).connect() as db:
-        return [json.loads(row[0]) for row in db.execute(
+    return State(directory.parents[2], read_only=True).read_query(
+        lambda db: [json.loads(row[0]) for row in db.execute(
             "SELECT document FROM autopilot_events WHERE run_id=? ORDER BY seq", (directory.name,))]
+    )
 
 
 def replace_events(directory: Path, items: list[dict]) -> None:

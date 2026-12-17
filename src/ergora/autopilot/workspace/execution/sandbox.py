@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from ergora.autopilot.workspace.execution import supervision as ws_supervision
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.runtime import landlock
 from ergora.runtime.process import windows_job
+from ergora.storage.assets import fixed_file
 from ergora.storage.git import drain_bounded, kill_session
 
 _MAX_ACCEPTANCE_OUTPUT_BYTES = 65_536
@@ -88,6 +90,40 @@ def _resolve_acceptance_command_argv(
     return list(argv), roots
 
 
+def measurement_verifier_digest(
+    argv: list[str], workspace: Path, *, stage: Path | None = None, request: ws_identity.CaptureRequest | None = None,
+) -> str | None:
+    """Only an isolated host interpreter running an external, pinned script can certify a gain."""
+    if len(argv) < 3 or argv[1] != "-I" or not os.path.isabs(argv[0]):
+        return None
+    script = Path(argv[2])
+    if (not script.is_absolute() or script.suffix != ".py" or script.is_relative_to(workspace)
+            or script != script.resolve() or Path(argv[0]).is_relative_to(workspace)
+            or not os.path.samefile(argv[0], sys.executable)):
+        return None
+    digest = hashlib.sha256()
+    with (
+        fixed_file(script.parent, script.name, "Measurement verifier") as (source, info),
+        stage.open("xb") if stage else nullcontext() as output,
+    ):
+        remaining = info.st_size
+        while remaining:
+            if request:
+                ws_identity._check_capture_controls(request.deadline, request.stop_requested)
+            block = source.read(min(remaining, 65_536))
+            if not block:
+                raise ValueError("Measurement verifier truncated during capture")
+            remaining -= len(block)
+            digest.update(block)
+            if output:
+                output.write(block)
+        if source.read(1):
+            raise ValueError("Measurement verifier changed during capture")
+    if stage:
+        stage.chmod(0o400)
+    return digest.hexdigest()
+
+
 @dataclass(frozen=True)
 class AcceptanceLaunch:
     run_dir: Path
@@ -97,6 +133,8 @@ class AcceptanceLaunch:
     scratch_dir: Path
     policy_dir: Path
     timeout_seconds: int
+    candidate: str
+    verifier: Path | None = None
 
 
 def _acceptance_launch_argv(
@@ -113,6 +151,8 @@ def _acceptance_launch_argv(
     except ValueError as error:
         return None, False, f"unsafe_acceptance_executable: {error}"
     extra_ro: list[Path] = [exec_cwd, *exe_roots]
+    if launch.verifier is not None:
+        extra_ro.append(launch.verifier)
     try:
         policy = landlock.build_acceptance_policy(
             scratch_dir,
@@ -402,6 +442,9 @@ def _execute_acceptance_subprocess(launch: AcceptanceLaunch, argv: list[str]) ->
             return _AcceptanceExecResult(None, True, True, 0.0, b"", False, b"", False, None, True, False, False)
     marker = f"ergora-accept-{request.agent_run_id}-{uuid.uuid4().hex[:12]}"
     env = _sanitized_acceptance_env(launch.scratch_dir, marker)
+    if launch.verifier is not None:
+        env["ERGORA_MEASURED_CANDIDATE"] = launch.candidate
+        env["ERGORA_COMPARATOR_COMMIT"] = request.round_start_head or ""
     receipt = ws_supervision._acceptance_reap_receipt_path(launch.run_dir, request.agent_run_id)
     receipt.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with suppress(OSError):

@@ -62,8 +62,6 @@ extend-exclude = ["src/ergora/data", ".ergora", "build", "dist"]
 # Deeper lint set: syntax/errors (E, F), bugbear (B), import order (I), Python 3.11+ upgrades (UP),
 # simplifications (SIM), Ruff rules (RUF), high-signal security rules (S*), and zero-noise Pylint
 # refactor checks (PLR0124/0133/0206/1711/1714/1733/1736/5501).
-# Structural complexity checks (C901, PLR0911, PLR0912, PLR0913, PLR0915) use Ruff's defaults
-# (10 / 6 / 12 / 5) except max-statements = 100 to prevent micro-function over-splitting.
 select = [
   "E", "F", "B", "I", "UP", "SIM", "RUF", "PT011",
   "S101", "S102", "S105", "S106", "S107", "S110", "S301", "S324", "S501", "S506", "S602",
@@ -76,9 +74,6 @@ raises-require-match-for = ["Exception", "BaseException"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["S101"]
-
-[tool.ruff.lint.pylint]
-max-statements = 100
 
 [tool.ruff.lint.isort]
 known-first-party = ["ergora"]

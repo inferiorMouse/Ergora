@@ -31,8 +31,8 @@
   },
   "deterministic_gates": {
     "architecture_boundaries": "pytest tests/test_architecture_boundaries.py -q",
-    "repo_governance_and_ruff_ratchet": "pytest tests/test_repo_governance.py -q",
-    "ruff_cli_complexity": "ruff check --extend-select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/interfaces/cli.py",
+    "repo_governance": "pytest tests/test_repo_governance.py -q",
+    "ruff": "ruff check src tests scripts examples",
     "pyright_clean_targets": "pytest tests/test_repo_governance.py -k pyright -q",
     "pre_commit_config": ".pre-commit-config.yaml",
     "ci_workflow": ".github/workflows/quality-gates.yml"

@@ -28,6 +28,7 @@ from pathlib import Path
 from ergora.agents.tools import job_tool
 from ergora.autopilot.policy.experiment_cards import validate_ceiling
 from ergora.definitions import graph_contracts
+from ergora.evidence.workspace import evidence_exclusion
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
 _TRIAL_KEYS = {"experiment-planner": ["candidate"], "reviewer": ["candidate", "metrics"]}
@@ -330,11 +331,35 @@ def _trial(observed):
         return None
     if disposition != "measured" or trial["quality_passed"] is not True:
         raise ValueError("Unclassified benchmark outcome or missing quality result")
+    return _paired_score(trial)
+
+
+def _paired_score(trial):
     pairs = trial.get("paired_samples")
     if (not isinstance(pairs, list) or not 1 <= len(pairs) <= 128 or not _digest(trial.get("window_sha256"))
             or any(not isinstance(pair, list) or len(pair) != 2 or not all(_positive(v) for v in pair) for pair in pairs)):
         raise ValueError("Benchmark requires positive paired baseline and candidate scoring samples")
     return statistics.mean(pair[1] for pair in pairs)
+
+
+def measured_workspace_gain(stdout: bytes, candidate: str, comparator: str | None) -> bool:
+    """Recognize a full paired result from the admitted host verifier, never an Agent response."""
+    if not comparator or candidate == comparator:
+        return False
+    try:
+        trial = decode_record(stdout)
+        comparison = trial.get("comparison")
+        if (trial.get("measured_candidate") != candidate or trial.get("comparator_commit") != comparator
+                or not _name(trial.get("metric")) or not _name(trial.get("unit"))
+                or comparison not in ("at_least", "at_most") or trial.get("quality_passed") is not True
+                or trial.get("profiled") is not False or evidence_exclusion(trial)):
+            return False
+        score = _paired_score(trial)
+        reference = statistics.mean(pair[0] for pair in trial["paired_samples"])
+        return score > reference if comparison == "at_least" else score < reference
+    except (ValueError, RecursionError):
+        # Ordinary acceptance commands have no measurement contract.
+        return False
 
 
 def candidates_sha256(grant):

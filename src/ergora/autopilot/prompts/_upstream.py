@@ -63,13 +63,13 @@ def render_original_upstream(reference: dict[str, str], document: dict[str, Any]
     evidence = [
         f"- {reference['instance']} [run={reference['run_id']} input_sha256={reference['input_digest']} "
         f"result_sha256={reference['result_sha256']}{verdict_text}]",
-        f"  Verified Summary: {summary or '(no summary)'}",
+        f"  Producer summary (authenticated source, claims unverified): {summary or '(no summary)'}",
     ]
     response = _agent_receipts.response_text(document)
     if response is None:
         evidence.append("  Structured Response Unavailable (original result has no response body).")
     else:
-        evidence.extend(["  Verified Response (artifacts.response):", response, "  End Verified Response"])
+        evidence.extend(["  Producer response (authenticated source, claims unverified):", response, "  End producer response"])
     return evidence
 
 
@@ -95,8 +95,8 @@ def _spilled_upstream_lines(
     return [
         f"- {reference['instance']} [run={reference['run_id']} input_sha256={reference['input_digest']} "
         f"result_sha256={reference['result_sha256']}{verdict_text}]",
-        f"  Verified Summary: {summary or '(no summary)'}",
-        f"  Verified Response Spilled to Task MCP (read/query by URI via task-mcp): "
+        f"  Producer summary (authenticated source, claims unverified): {summary or '(no summary)'}",
+        f"  Producer response (authenticated source, claims unverified) available via Task MCP: "
         f"uri={meta['uri']} bytes={meta['size']} sha256={meta['sha256']} (handle {meta['handle_digest']})",
     ]
 

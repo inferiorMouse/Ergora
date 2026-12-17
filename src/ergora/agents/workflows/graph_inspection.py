@@ -15,6 +15,7 @@ from ergora.configuration import validation as contracts
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.state import State
 
 
@@ -293,7 +294,7 @@ def inspect_graph(state: State, project: str, directory: Path, manifest_digest: 
     contracts.validate(receipt.get('project_revision'), {'type': 'integer', 'minimum': 1}, 'Receipt project revision')
     contracts.validate(receipt.get('max_prompt_bytes'), contracts.COMPOSITION_INPUT['properties']['max_prompt_bytes'],
                        'Receipt input byte limit')
-    contracts.validate(receipt.get('timeout'), {'type': 'integer', 'minimum': 1, 'maximum': 3600}, 'Receipt workflow timeout')
+    contracts.validate(receipt.get('timeout'), {'type': 'integer', 'minimum': 1, 'maximum': MAX_AGENT_WALL_SECONDS}, 'Receipt workflow timeout')
     graph_inputs.bounded_json(inputs, receipt['max_prompt_bytes'])
     if outputs is not None:
         graph_inputs.bounded_json(outputs, graph_inputs.RESULT_LIMIT)

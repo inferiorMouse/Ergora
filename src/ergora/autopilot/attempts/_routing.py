@@ -143,6 +143,10 @@ def _apply_leaf_routing_override(
         eff_model = model
     if "effort" in override:
         eff_effort: str | None = override["effort"]
+    elif switched_backend and effort == "persistent":
+        if eff_backend != "codex":
+            raise ValueError("A backend override cannot silently replace persistent reasoning")
+        eff_effort = effort
     elif switched_backend:
         eff_effort = (
             profiles.antigravity_default_review_effort(eff_model)
@@ -161,7 +165,8 @@ def routing_for_leaf(routing: dict[str, Any], role: str, *, leaf_path: str | Non
         backend = routing["review_backend"] or routing["backend"]
         same_backend = backend == routing["backend"]
         model = routing["review_model"] or (routing["model"] if same_backend else None)
-        inherited_effort = routing["effort"] if same_backend else None
+        # A writer's opt-in to a long-running mode never changes the reviewer contract.
+        inherited_effort = routing["effort"] if same_backend and routing["effort"] != "persistent" else None
         effort = routing["review_effort"] or (
             profiles.antigravity_default_review_effort(model) if backend == "antigravity-cli" else inherited_effort
         )
@@ -169,6 +174,8 @@ def routing_for_leaf(routing: dict[str, Any], role: str, *, leaf_path: str | Non
         backend = routing["backend"]
         model = routing["model"]
         effort = routing["effort"]
+        if role == "supervisor" and effort == "persistent":
+            effort = None
         if effort is None and role == "supervisor" and backend == "antigravity-cli":
             effort = profiles.antigravity_default_review_effort(model)
     override = routing.get("node_overrides", {}).get(leaf_path, {}) if leaf_path is not None else {}
@@ -227,9 +234,15 @@ def _check_compiled_prompt_capacity(
 
 def validate_codex_routing(config: dict[str, Any], routes: list[dict[str, Any]]) -> None:
     path = _codex_config_path(config["routing"])
-    codex_modes = dict.fromkeys(row["mode"] for row in routes if row["tool"] == "codex")
-    for mode in codex_modes:
-        routing = agent_backends.for_binding({"tool": "codex"}, {"codex": {"config": path}}).inference_routing(mode)
+    for row in routes:
+        if row["tool"] != "codex":
+            continue
+        binding = {"tool": "codex"}
+        if row.get("model"):
+            binding["model"] = row["model"]
+        if row.get("effective_effort"):
+            binding["reasoning_effort"] = row["effective_effort"]
+        routing = agent_backends.for_binding(binding, {"codex": {"config": path}}).inference_routing(row["mode"])
         if routing and routing.get("provider_table_missing"):
             raise ValueError("Selected Codex custom provider requires a model_providers table in --codex-config")
         if routing and routing.get("ambient_custom_provider_ignored"):

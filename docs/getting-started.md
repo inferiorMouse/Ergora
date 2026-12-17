@@ -2,13 +2,13 @@
 
 English · [简体中文](zh-CN/getting-started.md) · [Documentation](README.md)
 
-Map a small synthetic training source file with the packaged `evidence-report` workflow. You can install the preset, preview it, and verify the saved input offline. Running the leaf additionally requires an authenticated [Codex CLI](agents/configuration.md#install-and-authenticate-agent-clis).
+Map a small synthetic training source file with the packaged `evidence-report` workflow. You can install the preset, preview it, and verify the saved input offline. Running the leaf additionally requires an authenticated [Antigravity CLI](agents/configuration.md#install-and-authenticate-agent-clis).
 
 ## 1. Install the current source
 
 ### Prerequisites
 
-Install Git, Python 3.11 or newer, `venv` and `pip` on Linux or WSL2. Follow the [Windows guide](install/windows.md) for native PowerShell installation. Before invoking a leaf, install and authenticate the Codex CLI separately through native login or an existing provider configuration.
+Install Git, Python 3.11 or newer, `venv` and `pip` on Linux or WSL2. Follow the [Windows guide](install/windows.md) for native PowerShell installation. Before invoking a leaf, install and authenticate the Antigravity CLI used by the bundled inspector.
 
 ### Install and record the source revision
 
@@ -66,7 +66,7 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-evidence-report 1.0.8 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-evidence-report 1.0.10 --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
@@ -77,7 +77,7 @@ read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-evidence-report 1.0.8 \
+ergora workflow freeze-manifest ergora-evidence-report 1.0.10 \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
@@ -147,7 +147,7 @@ ergora workflow check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INP
 
 ### Run and read the saved map
 
-With Codex authenticated, run the prepared leaf. For a custom inference provider, add `--codex-config ./inference.toml` and supply credentials through its environment references.
+With Antigravity CLI authenticated, run the prepared inspector leaf.
 
 ```bash
 ergora workflow run-input demo-opt "$WORK_DIR/flow-input" \

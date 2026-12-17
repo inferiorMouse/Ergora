@@ -20,6 +20,7 @@ from ergora.configuration.document_yaml import load_document_yaml
 from ergora.definitions import skills
 from ergora.definitions import workflows as workflow_definitions
 from ergora.review import tiering
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -46,7 +47,7 @@ VALID_EFFORTS = frozenset({
 })
 
 DEFAULT_WALL_SECONDS = 1800
-MAX_WALL_SECONDS = 86_400
+MAX_WALL_SECONDS = MAX_AGENT_WALL_SECONDS
 DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
 OPTIMIZATION_LEAF_TIMEOUT_SECONDS = 7_200
 _OPTIMIZATION_READER_TIMEOUT_SECONDS = 4_200
@@ -333,7 +334,7 @@ def _normalize_budget(raw: Any, *, budget_kind: str | None, default_concurrency:
         raise ValueError("Autopilot budget must be a mapping")
     _check_allowed_keys(raw, _BUDGET_KEYS, "budget")
     raw = declared_budget(raw, defaults)
-    wall = _require_int_range(raw.get("wall_seconds", defaults["wall_seconds"]), "budget.wall_seconds", 10, 86_400)
+    wall = _require_int_range(raw.get("wall_seconds", defaults["wall_seconds"]), "budget.wall_seconds", 10, MAX_AGENT_WALL_SECONDS)
     maximum = timeout_ceiling(raw)
     inactivity = _require_int_range(raw.get("inactivity_timeout_seconds", defaults["inactivity_timeout_seconds"]),
                                     "budget.inactivity_timeout_seconds", 1, maximum)
@@ -561,6 +562,20 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
             idle["enforced"] = False
         policies[path] = policy
     return policies
+
+
+def bind_reasoning_timeouts(config: dict, routes: list[dict], policies: dict) -> None:
+    """Keep the original hard grant for silent reasoning unless the operator selected an idle cap."""
+    for route in routes:
+        path = route["path"]
+        if route.get("effective_effort") != "persistent" or "inactivity_timeout_seconds" in explicit_leaf_timeouts(config, path):
+            continue
+        policy = policies[path]
+        wall = config["budget"]["wall_seconds"]
+        policy["inactivity_timeout_seconds"] = {
+            "value": min(wall, policy["leaf_timeout_seconds"]["value"] or wall),
+            "source": "effective_hard_deadline",
+        }
 
 
 def normalize_leaf_skills(raw: object) -> dict[str, list[str]]:

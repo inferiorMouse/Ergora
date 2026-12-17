@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ergora.agents.workflows.flow_map import FlowMapBlocked, validate_flow_map_payload
+from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
 from ergora.definitions import agents, bundles, workflows
 from ergora.definitions.graph_contracts import RouteBlocked, fixed_check_review
@@ -256,8 +257,12 @@ def _leaf_mode(path, bindings, default):
 
 def _matches_leaf_policy(original, node, receipt):
     policy = original.get('policy')
+    binding = _expected_leaf_binding(node, receipt.get('leaf_bindings'))
+    selected = (receipt.get('leaf_bindings') or {}).get(node['path'], {})
     return (original.get('role') == node['role']
-            and original.get('binding') == _expected_leaf_binding(node, receipt.get('leaf_bindings'))
+            and original.get('binding') == binding
+            and original.get('requested_effort') == selected.get('requested_effort')
+            and original.get('effective_effort') == catalog.binding_effort(binding)
             and isinstance(policy, dict) and policy.get('mode') == _leaf_mode(node['path'], receipt.get('leaf_bindings'), receipt.get('mode', 'text-only')))
 
 
@@ -385,6 +390,7 @@ def _apply_leaf_binding_options(receipt, path, options):
     if leaf_spec is None:
         return
     options['binding_override'] = leaf_spec['binding']
+    options['_parent_effort'] = (leaf_spec['requested_effort'], catalog.binding_effort(leaf_spec['binding']))
     options['reason'] = leaf_spec['reason']
     if leaf_spec.get('allow_provider_switch'):
         options['allow_provider_switch'] = True

@@ -50,6 +50,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report
 from ergora.definitions.agents import MAX_RESULT_BYTES as MAX_RESULT_BYTES
 from ergora.definitions.agents import SUMMARY_FIELDS, response_text
+from ergora.evidence.workspace import evidence_exclusion
 from ergora.review import findings, ledger
 from ergora.storage.assets import decode_record, parse_json
 from ergora.storage.state import State
@@ -162,27 +163,24 @@ class InvalidTrialFeedbackError(ValueError):
         return payload
 
 
-def trial_payload(document: dict) -> dict:
-    """Only compact, unambiguous JSON can carry host-actionable experiment claims."""
+def trial_payload(document: dict, *, limit: int = _MAX_TRIAL_JSON_BYTES) -> dict:
+    """Return ordinary prose as no claims and uncheckable structured evidence as incomplete."""
     text = response_text(document)
+    if not text or not text.lstrip().startswith(("{", "[")):
+        return {}
     try:
-        if text and len(text.encode()) <= _MAX_TRIAL_JSON_BYTES:
+        if len(text.encode()) <= limit:
             payload = parse_json(text, "Experiment response", bounded=True, finite=True)
             if isinstance(payload, dict):
                 # Reject escaped lone surrogates before copying any strings into durable state.
                 json.dumps(payload, ensure_ascii=False).encode()
                 return payload
+    except json.JSONDecodeError:
+        if re.match(r"\s*\[[A-Za-z][\w.-]*\](?:\s|$)", text):
+            return {}  # Bracketed log prefixes such as "[OK] fixed" are plain text.
     except (ValueError, RecursionError):
-        return {}
-    return {}
-
-
-def evidence_exclusion(payload: dict) -> dict:
-    if (payload.get("confounded") or payload.get("incomplete") or payload.get("evidence_incomplete")
-            or payload.get("evidence_complete") is False
-            or payload.get("evidence_status") in ("incomplete", "confounded", "unverified")):
-        return {"evidence_incomplete": True}
-    return {}
+        pass
+    return {"evidence_incomplete": True}
 
 
 def _trial_review_payload(document: dict) -> dict:
@@ -321,6 +319,7 @@ def validate_trial_review_document(
                 actual=item_bytes,
             )
     return {
+        **evidence_exclusion(document),
         **evidence_exclusion(payload),
         "candidate_disposition": disposition,
         "measured_candidate": measured_candidate,
@@ -432,10 +431,12 @@ def verify_host_validation_receipt(
 
 
 def trial_observations(document: dict) -> dict:
-    observations = trial_payload(document).get("advisory_observations")
+    payload = trial_payload(document, limit=MAX_RESULT_BYTES)
+    result = {**evidence_exclusion(document), **evidence_exclusion(payload)}
+    observations = payload.get("advisory_observations")
     if isinstance(observations, list):
-        return {"advisory_observations": [v[:256] for v in observations[:2] if isinstance(v, str)]}
-    return {}
+        result["advisory_observations"] = [v[:256] for v in observations[:2] if isinstance(v, str)]
+    return result
 
 
 def compaction_coverage(run: dict, leaf: dict) -> bool:
@@ -512,7 +513,7 @@ def _verify_leaf_provenance(
 ) -> dict:
     try:
         return _provenance.build_leaf_provenance_entry(
-            run_dir, run, path, (binding.get("tool"), binding.get("model")), target_round=dispatch_round,
+            run_dir, run, path, _provenance.binding_identity(binding), target_round=dispatch_round,
         )
     except (OSError, ValueError) as error:
         raise ReceiptVerificationError(path, str(error)) from error
@@ -546,7 +547,7 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
         raise ReceiptVerificationError(leaf["path"], str(error)) from error
 
 
-def _bind_review(run: dict, receipt: dict, response: str | None, binding: dict, provenance: dict) -> None:
+def _bind_review(run: dict, receipt: dict, response: str | None, provenance: dict) -> None:
     path, verdict = receipt["node"], receipt["verdict"]
     receipt.update(findings.contract_fields(run, path, response, verdict))
     if (response and verdict and findings.engineering_leaf(run, path) and not receipt.get("review_contract_gap")
@@ -555,7 +556,7 @@ def _bind_review(run: dict, receipt: dict, response: str | None, binding: dict, 
             "source_digest": packet["packet_sha256"], "manifest_digest": run["manifest_digest"],
             "reviewer_instance": path, "run_id": receipt["agent_run_id"], "result_sha256": receipt["result_sha256"],
         }, verdict)
-        observation["effort"] = binding.get("reasoning_effort", binding.get("effort"))
+        observation["effort"] = provenance["effective_effort"]
         observation["provenance"] = _provenance.review_route(run, provenance)
         try:
             check_review_entry(observation)
@@ -618,18 +619,24 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
         scope = {key: verified[key] for key in ("grant_sha256", "scope_sha256")}
+        if path == run["admission"].get("stop_on", {}).get("producer"):
+            scope["observed_uris"] = verified["observed_uris"]
         if reads := verified["coverage"].get("optional_references_read"):
             scope["optional_references_read"] = reads
     binding = observed["run"].get("binding") or {}
     provenance = _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round)
+    if any(key not in observed["run"] or observed["run"][key] != provenance[key]
+           for key in ("requested_effort", "effective_effort")):
+        raise ReceiptVerificationError(path, "Native effort differs from the admitted leaf binding")
     receipt = {
         "node": path, "short_node": leaf["short_path"], "role": leaf["role"], "agent_ref": dict(leaf["ref"]),
         "agent_run_id": run_id, "input_digest": supplied["digest"], "prompt_sha256": observed["prompt"]["sha256"],
         "result_sha256": observed["result"]["sha256"], "result_bytes": size, "result_relpath": f"runs/{run_id}/result.json",
         "backend": binding.get("tool"), "model": binding.get("model"), "verdict": verdict, "summary": summary or "(completed)",
+        "requested_effort": provenance["requested_effort"], "effective_effort": provenance["effective_effort"],
         "verified": True, **scope,
     }
-    _bind_review(run, receipt, response_text(document), binding, provenance)
+    _bind_review(run, receipt, response_text(document), provenance)
     if trial is not None:
         receipt["trial"] = trial
     elif (slots := trial_slots(run)) and path == slots.writer:

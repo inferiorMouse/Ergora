@@ -1523,7 +1523,7 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
         with pytest.raises(ValueError):
             graph_contracts.verify_compiled_roles({**compiled, "benchmark_roles": invalid})
     with pytest.raises(ValueError, match="benchmark_roles"):
-        _admission.verify_manifest_roles(compiled, {**run, "admission": {}}, leaves)
+        _admission.verify_manifest_roles(compiled, {**run, "workflow": compiled["root"], "admission": {}}, leaves)
     with pytest.raises(ValueError, match="Benchmark"):
         graph_contracts.admit_workflow_topology(leaves, rule={**rule, "feedback_node": aux["path"]}, bindings=compiled)
     run.update(round=1, round_history=[], node_states={item["path"]: {"status": "completed"} for item in leaves})
@@ -1532,6 +1532,15 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
     assert _tasks.build_leaf_task(run, aux).content == b"opening"
     for decision in (plan, review):
         assert _tasks.build_leaf_task(run, decision).content.rstrip().endswith(benchmark.trial_response_contract(decision["role"]))
+        pressured = {**run, "feedback_notes": [
+            {"source": "user", "round": 1, "note": "Retain deterministic reductions"},
+            {"source": "loop-feedback", "round": 1, "note": "old metric " * 5000},
+            {"source": "loop-feedback", "round": 1, "severity": "P0", "note": "Unresolved parity mismatch"},
+            {"source": "operator", "round": 1, "note": "Preserve batch size"},
+        ]}
+        text = _tasks.build_leaf_task(pressured, decision).content
+        assert b"Retain deterministic reductions" in text and b"Preserve batch size" in text
+        assert b"Unresolved parity mismatch" in text and b"old metric" not in text
     assert _task_context._benchmark_diagnostic_context(run, job["path"], {}) == {}
     observed = {"trial": {"parameters": {"mode": "diagnostic"}}, "receipt": "d" * 64}
 

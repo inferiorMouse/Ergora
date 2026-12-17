@@ -324,13 +324,13 @@ class AgentBackend(ABC):
         return {"available": False, "reason": "This backend has no native archive reader"}
 
     def session_configuration(self, cwd: Path) -> dict:
-        raise ValueError(f"{self.binding['tool']} does not support persistent native sessions")
+        raise ValueError(f"{self.binding['tool']} does not support saved native sessions")
 
     def validate_session_configuration(self, configuration: dict, cwd: Path, *, verify_executable: bool = True) -> None:
-        raise ValueError(f"{self.binding['tool']} does not support persistent native sessions")
+        raise ValueError(f"{self.binding['tool']} does not support saved native sessions")
 
     def session_result(self, output: Path, request: Invocation, *, completed: bool = True) -> dict:
-        raise ValueError(f"{self.binding['tool']} does not support persistent native sessions")
+        raise ValueError(f"{self.binding['tool']} does not support saved native sessions")
 
     def resolve_native_executable(self, configuration: dict) -> str:
         """Resolve the direct native binary path from a frozen session configuration."""

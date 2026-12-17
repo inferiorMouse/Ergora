@@ -2,13 +2,13 @@
 
 [English](../getting-started.md) · 简体中文 · [文档](../README.zh-CN.md)
 
-使用随包的 `evidence-report` 工作流分析一份合成训练源码。安装预设、预览工作流和校验输入均可离线进行。运行叶节点还需要已完成认证的 [Codex CLI](agents/configuration.md#安装与认证-agent-cli)。
+使用随包的 `evidence-report` 工作流分析一份合成训练源码。安装预设、预览工作流和校验输入均可离线进行。运行叶节点还需要已完成认证的 [Antigravity CLI](agents/configuration.md#安装与认证-agent-cli)。
 
 ## 1. 安装当前源码
 
 ### 先决条件
 
-在 Linux 或 WSL2 上安装 Git、Python 3.11 以上版本以及 `venv` 和 `pip`。使用原生 PowerShell 时，请参阅 [Windows 安装指南](install/windows.md)。显式执行叶节点前，请单独安装并认证 Codex CLI；可使用原生登录或已配置的推理服务。
+在 Linux 或 WSL2 上安装 Git、Python 3.11 以上版本以及 `venv` 和 `pip`。使用原生 PowerShell 时，请参阅 [Windows 安装指南](install/windows.md)。显式执行叶节点前，请安装并认证预设检查员使用的 Antigravity CLI。
 
 ### 安装当前版本
 
@@ -66,7 +66,7 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-evidence-report 1.0.8 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-evidence-report 1.0.10 --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
@@ -77,7 +77,7 @@ read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-evidence-report 1.0.8 \
+ergora workflow freeze-manifest ergora-evidence-report 1.0.10 \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
@@ -147,7 +147,7 @@ ergora workflow check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INP
 
 ### 运行叶节点并读取保存的流图
 
-完成 Codex 认证后，执行已准备的叶节点。使用自定义推理服务时，添加 `--codex-config ./inference.toml`，并通过配置引用的环境变量提供凭据。
+完成 Antigravity CLI 认证后，运行已准备的检查员叶节点。
 
 ```bash
 ergora workflow run-input demo-opt "$WORK_DIR/flow-input" \

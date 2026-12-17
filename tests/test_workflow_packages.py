@@ -438,7 +438,9 @@ def test_inventory_tree_pinned_enumeration_survives_directory_swap(tmp_path, mon
         nonlocal swapped
         matches = os.path.samestat(os.fstat(path), target_stat) if isinstance(path, int) else Path(path) == target
         if matches and not swapped:
-            target.rename(base / "original")
+            # A cross-parent move can invalidate an open empty directory on NFS.
+            # Swap the entry in place to exercise pinning with a readable descriptor.
+            target.rename(target.with_name("original"))
             if symlink:
                 target.symlink_to(replacement, target_is_directory=True)
             else:
@@ -491,7 +493,8 @@ def test_inventory_tree_closes_pinned_descriptors(tmp_path, monkeypatch, failure
 
     def listdir(path):
         if failure == "listdir" and isinstance(path, int) and os.path.samestat(os.fstat(path), nested_stat):
-            raise OSError("listdir failed")
+            # A stale handle must close the inventory, never retry through a mutable path.
+            raise OSError(errno.ESTALE, "listdir failed")
         return real_listdir(path)
 
     def fail_fdopen(*args, **kwargs):
@@ -507,8 +510,10 @@ def test_inventory_tree_closes_pinned_descriptors(tmp_path, monkeypatch, failure
     elif failure:
         if failure == "fdopen":
             monkeypatch.setattr(os, "fdopen", fail_fdopen)
-        with pytest.raises(OSError, match=f"{failure} failed"):
+        with pytest.raises(OSError, match=f"{failure} failed") as failed:
             inventory_tree(root, reject_symlink_ancestors=True)
+        if failure == "listdir":
+            assert failed.value.errno == errno.ESTALE
     else:
         assert list(inventory_tree(root, reject_symlink_ancestors=True)[1]) == ["nested/data"]
 

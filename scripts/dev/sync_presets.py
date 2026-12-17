@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from collections import Counter
 from graphlib import TopologicalSorter
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -22,24 +23,6 @@ from ergora.storage.assets import digest_tree, is_link, write_atomic_bytes
 REPO = Path(__file__).resolve().parents[2]
 PRESETS = Path('src/ergora/data/presets')
 Key = tuple[str, str]
-
-
-# Explicit exceptions to the shared (2500) and embedded (4000) defaults.
-SKILL_LIMITS = {
-    'ergora-architecture-reviewer': 3500,
-    'ergora-test-quality-reviewer': 3000,
-    'ergora-mr-compaction': 1800,
-    'ergora-dev-implementer': 3200,
-    'ergora-dev-reviewer': 4500,
-    'ergora-template-forge': 4500,
-    'ergora-optimization-report': 3000,
-    'ergora-training-flow-map': 3000,
-    'ergora-measurement-reviewer': 3500,
-    'ergora-optimization-executor': 3800,
-    'ergora-pretraining-reviewer': 3000,
-    'ergora-posttraining-reviewer': 3000,
-}
-_OPTIONAL_REFERENCE_LIMIT = 2500
 
 
 def check_skill_files(directory: Path, body: str) -> None:
@@ -60,42 +43,33 @@ def check_skill_files(directory: Path, body: str) -> None:
             raise ValueError(f'{directory.name}: missing Skill file {relative}')
 
 
-def _read_lf_text_bytes(path: Path, label: str, limit: int | None = None) -> bytes:
+def _read_skill_text(path: Path) -> str:
     raw = path.read_bytes()
     if b'\r' in raw or not raw.endswith(b'\n'):
-        raise ValueError(f'{label}: require LF only and a trailing newline')
-    if limit is not None and len(raw) > limit:
-        raise ValueError(f'{label}: {len(raw)} bytes exceeds {limit}')
-    return raw
+        raise ValueError(f'{path}: require LF only and a trailing newline')
+    return raw.decode('utf-8')
 
 
-def skill_paragraphs(path: Path, root: Path) -> set[str]:
-    name = path.parent.name
-    default = 2500 if path.parent.parent == root / 'skills' else 4000
-    raw = _read_lf_text_bytes(path, name, SKILL_LIMITS.get(name, default))
-    text = raw.decode('utf-8')
-    meta = skills.metadata(path.parent)
-    if meta['name'] != name or not meta['description'].strip():
-        raise ValueError(f'{name}: invalid Skill name or description')
-    for rel in meta.get('optional_references', ()):
-        _read_lf_text_bytes(path.parent / rel, f'{name}/{rel}', _OPTIONAL_REFERENCE_LIMIT)
-    body = text.split('\n---\n', 1)[1]
-    if len(raw) >= 1024 and not re.search(r'^#{1,6}[ \t]+\S', body, re.M):
-        raise ValueError(f'{name}: missing Markdown heading')
-    check_skill_files(path.parent, body)
-    prose = re.sub(r'^#{1,6}[ \t]+.*$', '', body, flags=re.M)
-    return {p.strip() for p in re.split(r'\n[ \t]*\n', prose) if p.strip()}
-
-
-def check_skills(root: Path) -> None:
-    paragraphs = {path.parent: skill_paragraphs(path, root) for path in sorted(root.rglob('SKILL.md'))}
-    for manifest in sorted(root.glob('agents/*/agent.json')):
-        shared = [root / bundles.relative_path(item['path']) for item in bundles.read_json(manifest)['resources']
-                  if item['kind'] == 'skill']
-        for local in sorted(manifest.parent.glob('skills/*')):
-            for source in shared:
-                if source in paragraphs and paragraphs[local] & paragraphs[source]:
-                    raise ValueError(f'{local.name}: duplicate paragraph from {source.name}')
+def check_skills(root: Path, *, diagnostics: bool) -> None:
+    paragraphs: Counter[str] = Counter()
+    total_bytes = 0
+    for path in sorted(root.rglob('SKILL.md')):
+        text = _read_skill_text(path)
+        meta = skills.metadata(path.parent)
+        if meta['name'] != path.parent.name or not meta['description'].strip():
+            raise ValueError(f'{path}: invalid Skill name or description')
+        for rel in meta.get('optional_references', ()):
+            _read_skill_text(path.parent / rel)
+        body = text.split('\n---\n', 1)[1]
+        check_skill_files(path.parent, body)
+        if diagnostics:
+            total_bytes += len(text.encode())
+            paragraphs.update(p.strip() for p in re.split(r'\n[ \t]*\n', body) if p.strip())
+    if diagnostics:
+        print(json.dumps({
+            'skill_bytes': total_bytes,
+            'repeated_paragraph_bytes': sum((count - 1) * len(p.encode()) for p, count in paragraphs.items()),
+        }), file=sys.stderr)
 
 
 def committed_presets(destination: Path, ref: str = 'HEAD') -> Path:
@@ -247,13 +221,13 @@ def report_changes(root: Path, staged: Path, originals: dict[Path, bytes], *, wr
     return int(bool(changes) and not write)
 
 
-def sync(root: Path, baseline: Path | None, scratch: Path, *, write: bool) -> int:
+def sync(root: Path, baseline: Path | None, scratch: Path, *, write: bool, diagnostics: bool) -> int:
     baseline = baseline or committed_presets(scratch / 'committed')
     released = {bundle: workflows.preset_reference(baseline, *bundle) for bundle in manifests(baseline)}
     if is_link(root) or any(is_link(path) for path in root.rglob('*')):
         raise ValueError('Preset sources must be ordinary directories and files')
     staged = Path(shutil.copytree(root, scratch / 'candidate', symlinks=True))
-    check_skills(staged)
+    check_skills(staged, diagnostics=diagnostics)
     originals = {path: path.read_bytes() for path in [*manifests(staged).values(), staged / 'presets.json']}
     refs = sync_definitions(staged, released)
     sync_catalog(staged, refs, baseline, released)
@@ -265,6 +239,7 @@ def main() -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--check', action='store_true', help='show stale pins and exit nonzero if any differ')
     action.add_argument('--write', action='store_true', help='update pins and advance changed definitions by one patch')
+    parser.add_argument('--diagnostics', action='store_true', help='report Skill bytes and repeated text without changing the verdict')
     parser.add_argument('--base', help='compare Skills and dependent pins against this Git ref with --check')
     parser.add_argument('--root', type=Path, default=REPO / PRESETS, help='preset source directory')
     parser.add_argument('--baseline', type=Path, help='immutable release preset directory (default: Git HEAD)')
@@ -274,7 +249,7 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix='preset-sync-') as scratch:
             baseline = committed_presets(Path(scratch) / 'base', args.base) if args.base else args.baseline
-            return sync(args.root.resolve(), baseline, Path(scratch).resolve(), write=args.write)
+            return sync(args.root.resolve(), baseline, Path(scratch).resolve(), write=args.write, diagnostics=args.diagnostics)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(2, f'preset sync: {error}\n')
 

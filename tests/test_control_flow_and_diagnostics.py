@@ -19,6 +19,7 @@ from ergora.autopilot.state import _owner_receipts
 from ergora.configuration import catalog, role_contracts
 from ergora.definitions import graph_contracts, workflows
 from ergora.graph import kernel
+from ergora.identity import canonical_sha256
 from ergora.interfaces import cli
 from ergora.interfaces.tui import _tui_progress
 from ergora.runtime.process import processes
@@ -164,9 +165,10 @@ def test_budget_before_first_attempt_and_concurrency(project):
 @pytest.mark.parametrize("disposition", STOP["dispositions"])
 def test_stop_without_acceptance_and_recovery(project, monkeypatch, disposition):
     state, _, _ = project
-    response = json.dumps({"stop_disposition": disposition, "evidence_refs": ["receipt line 10"]})
+    (project[2] / "repo/trace.log").write_text("observed failure")
+    response = json.dumps({"stop_disposition": disposition, "evidence_refs": ["trace.log"]})
     calls = _provider(monkeypatch, response=response)
-    config = {**_config(project, stop_on=STOP), "auto_accept": True}
+    config = {**_config(project, stop_on=STOP), "auto_accept": True, "inputs": {"context_files": ["trace.log"]}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     if disposition == "infra_blocked":
         with monkeypatch.context() as patch:
@@ -184,7 +186,7 @@ def test_stop_without_acceptance_and_recovery(project, monkeypatch, disposition)
     assert done["status"] == "stopped" and done["stop_reason"] == f"diagnostic_stop:{disposition}"
     assert done["diagnostic_stop"] == {"producer": STOP["producer"], "stop_disposition": disposition,
                                        "result_sha256": done["node_states"][STOP["producer"]]["output_sha256"],
-                                       "evidence_refs": ["receipt line 10"]}
+                                       "evidence_refs": ["trace.log"]}
     assert done["acceptance_report"] is None and done["pending_decision"] is None
     for path in ("root/edit", "root/check"):
         assert done["node_states"][path]["attempts"] == 0 and done["node_states"][path]["status"] == "pending"
@@ -192,9 +194,13 @@ def test_stop_without_acceptance_and_recovery(project, monkeypatch, disposition)
     assert calls == ["prepare"]
 
 
-def test_missing_diagnostic_evidence_blocks_release(project, monkeypatch):
-    calls = _provider(monkeypatch, response='{"stop_disposition":"diagnosis_only"}')
-    run = engine.start_run(project[0], raw_config=_config(project, stop_on=STOP))
+@pytest.mark.parametrize("refs", [None, ["invented.log"], ["repo/unread.py"], ["trace.log", "invented.log"]])
+def test_missing_diagnostic_evidence_blocks_release(project, monkeypatch, refs):
+    marker = {"stop_disposition": "diagnosis_only", **({"evidence_refs": refs} if refs else {})}
+    calls = _provider(monkeypatch, response=json.dumps(marker))
+    (project[2] / "repo/trace.log").write_text("observed failure")
+    config = {**_config(project, stop_on=STOP), "inputs": {"context_files": ["trace.log"]}}
+    run = engine.start_run(project[0], raw_config=config)
     assert run["status"] == "failed" and "evidence" in run["stop_reason"]
     assert "diagnostic_stop" not in run and calls == ["prepare"]
 
@@ -208,7 +214,29 @@ def _audit_reads(files):
             events.append(json.dumps({"method": "tools/call", "tool": "read", "success": True, "read": read}).encode())
     with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
         mcp_audit.verify_reads({"files": files}, b"\n".join(events[:-1]))
-    coverage = mcp_audit.verify_reads({"files": files}, b"\n".join(events))["attachments"]
+    scope = {"files": files, "tools": ["read"], "run_id": "f" * 32}
+    scope_sha = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    records, delivered = [], set()
+    for event in map(json.loads, events):
+        read = event["read"]
+        args = {"uri": read["uri"], "offset": read["offset"]}
+        op = {**args, "attempt": scope["run_id"], "commit": None, "tool": "read", "success": True,
+              "arguments_sha256": canonical_sha256(args), "output_sha256": canonical_sha256(read)}
+        delivered.add(op["output_sha256"])
+        records.append(json.dumps({**event, "scope_sha256": scope_sha, "operation": op,
+                                   "operation_sha256": canonical_sha256(op)}).encode())
+    raw = b"\n".join(records)
+    observed = set()
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
+        mcp_audit.verify_reads(scope, raw, delivered_output_digests=frozenset(), observed_uris=observed)
+    assert not observed
+    coverage = mcp_audit.verify_reads(scope, raw, delivered_output_digests=frozenset(delivered),
+                                      observed_uris=observed)["attachments"]
+    assert observed == files.keys()
+    marker = json.dumps({"stop_disposition": "diagnosis_only", "evidence_refs": [next(iter(files))]})
+    assert _control_flow.stop_marker(marker, STOP["dispositions"], observed_refs=observed)
+    with pytest.raises(ValueError):
+        _control_flow.stop_marker(marker, STOP["dispositions"], observed_refs=set())
     assert coverage.keys() == files.keys()
     assert sum(row["covered_bytes"] for row in coverage.values()) == 261120
 
@@ -310,8 +338,10 @@ def test_leaf_floor_boundary_and_frozen_grant_options():
     budget = {"wall_seconds": 600}
     run = {"config": {"budget": budget}}
     leaves = [{"path": "root/check", "min_start_seconds": 600}]
-    _control_flow.check_headroom(run, leaves, 424)
-    budget["wall_seconds"] = 2400
+    for wall in (599, 600, 601, 2400):
+        budget["wall_seconds"] = wall
+        _control_flow.check_headroom(run, leaves, 424)
+    budget["min_leaf_start_seconds"] = 600
     _control_flow.check_headroom(run, leaves, 600)
     with pytest.raises(_control_flow.InsufficientHeadroom):
         _control_flow.check_headroom(run, leaves, 424)
@@ -366,7 +396,8 @@ def test_parallel_diagnostic_checks_marker_before_unsent_sibling(project, monkey
     document["nodes"][2]["depends_on"] = ["prepare", "edit"]
     document["limits"]["concurrency"] = 2
     imported(project, document)
-    response = '{"stop_disposition":"diagnosis_only","evidence_refs":["line 1"]}' if stop else "continue"
+    (project[2] / "repo/trace.log").write_text("observed failure")
+    response = '{"stop_disposition":"diagnosis_only","evidence_refs":["trace.log"]}' if stop else "continue"
     calls = _provider(monkeypatch, response=response)
     submit = kernel.ThreadPoolExecutor.submit
 
@@ -377,7 +408,7 @@ def test_parallel_diagnostic_checks_marker_before_unsent_sibling(project, monkey
 
     monkeypatch.setattr(kernel.ThreadPoolExecutor, "submit", complete_first)
     config = {"project": "demo", "workflow": "control-test", "goal": "Check execution", "mode": "text-only",
-              "budget": {"max_concurrency": 2}}
+              "inputs": {"context_files": ["trace.log"]}, "budget": {"max_concurrency": 2}}
     done = engine.start_run(state, raw_config=config)
     assert done["admission"]["effective_max_concurrency"] == 2
     if stop:

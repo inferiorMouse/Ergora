@@ -11,7 +11,6 @@ import ergora.configuration.catalog as catalog
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_admission
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
-from ergora.agents.workflows import graph_bindings
 from ergora.autopilot.inputs._review_rotation import (
     achieved_rotation as achieved_rotation,
 )
@@ -100,13 +99,20 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def declared_leaf_binding(run_dir: Path, run: dict[str, Any], path: str) -> tuple[str, str | None]:
-    """Read the declared backend and model from the original admission."""
+LeafIdentity = tuple[str | None, str | None, str | None]
+
+
+def binding_identity(binding: dict) -> LeafIdentity:
+    return _optional_str(binding.get("tool")), _optional_str(binding.get("model")), catalog.binding_effort(binding)
+
+
+def declared_leaf_binding(run_dir: Path, run: dict[str, Any], path: str) -> dict:
+    """Read the admitted route from the immutable per-leaf selection."""
     pin = read_admitted_leaf_bindings(run_dir, run).get(path)
     binding = pin.get("binding") if isinstance(pin, dict) else None
     if not isinstance(binding, dict) or not _optional_str(binding.get("tool")):
         raise ValueError(f"Leaf {path} lacks its admitted backend binding")
-    return binding["tool"], _optional_str(binding.get("model"))
+    return binding
 
 
 def _is_matching_fallback_plan_event(
@@ -446,32 +452,34 @@ def build_leaf_provenance_entry(
     run_dir: Path,
     run: dict[str, Any],
     path: str,
-    effective: tuple[str | None, str | None],
+    effective: LeafIdentity,
     *,
     target_round: int | None = None,
 ) -> dict[str, Any]:
     """Build and fail-closed verify declared-vs-effective provenance for one leaf."""
-    declared_backend, declared_model = declared_leaf_binding(run_dir, run, path)
-    effective_backend = _optional_str(effective[0])
-    effective_model = _optional_str(effective[1])
+    pin = read_admitted_leaf_bindings(run_dir, run).get(path)
+    if not isinstance(pin, dict) or not isinstance(pin.get("binding"), dict):
+        raise ValueError(f"Leaf {path} lacks its admitted backend binding")
+    declared = binding_identity(pin["binding"])
+    declared_backend, declared_model, declared_effort = declared
+    effective_backend, effective_model, effective_effort = effective
     if effective_backend is None:
         raise ValueError(f"Leaf {path} completed receipt is missing effective backend identity")
     fallback = verified_leaf_fallback_decision(run, path, target_round=target_round, run_dir=run_dir)
-    substituted = effective_backend != declared_backend or effective_model != declared_model
-    if fallback is not None and (fallback["backend"], fallback["model"]) != (effective_backend, effective_model):
-        raise ValueError(
-            f"Leaf {path} executed with ({effective_backend!r}, {effective_model!r}), which differs from "
-            f"authorized operator fallback ({fallback['backend']!r}, {fallback['model']!r})"
-        )
+    substituted = effective != declared
+    if fallback is not None and binding_identity(fallback["binding"]) != effective:
+        raise ValueError(f"Leaf {path} executed with {effective!r}, which differs from authorized operator fallback "
+                         f"{binding_identity(fallback['binding'])!r}")
     if substituted and fallback is None:
-        raise ValueError(
-            f"Leaf {path} executed with ({effective_backend!r}, {effective_model!r}) instead of declared "
-            f"({declared_backend!r}, {declared_model!r}) without an authorized operator fallback decision"
-        )
+        raise ValueError(f"Leaf {path} executed with {effective!r} instead of declared {declared!r} "
+                         "without an authorized operator fallback decision")
     return {
         "node": path,
         "declared_backend": declared_backend,
         "declared_model": declared_model,
+        "requested_effort": pin["requested_effort"],
+        "declared_effort": declared_effort,
+        "effective_effort": effective_effort,
         "effective_backend": effective_backend,
         "effective_model": effective_model,
         "substituted": substituted,
@@ -506,7 +514,7 @@ def verify_report_review_provenance(
                 run_dir,
                 run,
                 node,
-                (_optional_str(receipt.get("backend")), _optional_str(receipt.get("model"))),
+                (_optional_str(receipt.get("backend")), _optional_str(receipt.get("model")), receipt.get("effective_effort")),
                 target_round=target_round if type(target_round) is int else None,
             )
         )
@@ -578,14 +586,15 @@ def validate_fallback_binding(
     candidate: dict[str, Any] = {"tool": fallback_backend}
     if fallback_model is not None:
         candidate["model"] = fallback_model
-    elif fallback_backend == "codex":
-        resolved_model = graph_bindings.effective_leaf_model(candidate, codex_config, leaf_mode)
-        if resolved_model is not None:
-            candidate["model"] = resolved_model
-    if fallback_backend == "codex" and leaf_mode == "workspace-task-mcp":
-        admitted_binding = (pins.get(target_path) or {}).get("binding") or {}
-        if admitted_binding.get("tool") == "codex" and admitted_binding.get("sandbox") == "current-container":
-            candidate["sandbox"] = "current-container"
+    admitted_binding = pins[target_path]["binding"]
+    if catalog.binding_effort(admitted_binding) == "persistent":
+        if fallback_backend != "codex" or fallback_model not in (None, admitted_binding["model"]):
+            raise ValueError("A persistent leaf cannot fall back to a different provider or model")
+        candidate.update(model=admitted_binding["model"], reasoning_effort="persistent")
+    candidate = agent_backends.effective_leaf_binding(candidate, codex_config, leaf_mode)
+    if (fallback_backend == "codex" and leaf_mode == "workspace-task-mcp"
+            and admitted_binding.get("tool") == "codex" and admitted_binding.get("sandbox") == "current-container"):
+        candidate["sandbox"] = "current-container"
     _apply_switched_minimum(candidate, instance.get("invocation_minimum"))
     run_admission.preflight_graph_leaf(
         instance,

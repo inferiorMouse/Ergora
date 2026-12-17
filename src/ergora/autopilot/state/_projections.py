@@ -15,6 +15,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import workflows as workflow_definitions
 from ergora.identity import canonical_sha256
 from ergora.review import ledger, preflight, tiering
+from ergora.storage.assets import parse_json
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
 PROJECTION_DEFAULT = "default"
@@ -170,12 +171,49 @@ def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+_HIGH_PRIORITY = re.compile(r"\bP[01]\b", re.IGNORECASE)
+
+
+def reviewer_blockers(text: str) -> str:
+    """Extract whole unresolved findings before clipping optional reviewer narrative."""
+    if text.lstrip().startswith("{"):
+        try:
+            payload = parse_json(text, "Review feedback", bounded=True, finite=True)
+        except (ValueError, RecursionError):
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("findings"), list):
+            return "\n".join(
+                json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                for row in payload["findings"] if isinstance(row, dict) and row.get("status") != "resolved"
+                and (row.get("severity") in ("P0", "P1") or row.get("priority") in ("P0", "P1"))
+            )
+    lines = []
+    in_blocker = False
+    for line in text.splitlines():
+        if not line.strip():
+            in_blocker = False
+        if in_blocker or _HIGH_PRIORITY.search(line):
+            lines.append(line)
+            in_blocker = True
+    return "\n".join(lines)
+
+
+def binding_note(note: dict) -> bool:
+    """Only generated narrative is expendable. Keep unresolved high-priority findings in full."""
+    if note.get("source") not in ("loop-feedback", "independent-reviewer"):
+        return True
+    if note.get("status") == "resolved":
+        return False
+    return (note.get("severity") in ("P0", "P1") or note.get("priority") in ("P0", "P1")
+            or bool(_HIGH_PRIORITY.search(note.get("note", ""))))
+
+
 def dispatch_notes(run: dict, leaf: dict) -> list[dict]:
     """Replace accumulated experiment reviews with the ledger before both prompt sizing passes."""
     notes: list[dict] = list(run.get("feedback_notes") or ())
     if not (slots := _rounds.trial_slots(run)):
         return notes
-    return [note for note in notes if note["source"] != "independent-reviewer"
+    return [note for note in notes if note["source"] != "independent-reviewer" or binding_note(note)
             or (leaf["path"] != slots.planner and note["round"] == run["round"])]
 
 
@@ -218,13 +256,19 @@ def factual_tail_sha256(run: dict[str, Any], leaf: dict[str, Any]) -> str:
     return hashlib.sha256(render_factual_tail_bytes(run, leaf)).hexdigest()
 
 
+def reduced_feedback(run: dict, leaf: dict):
+    """Generate exactly the permitted reductions for live fitting and reservation replay."""
+    notes = dispatch_notes(run, leaf)
+    for source in ("loop-feedback", "independent-reviewer"):
+        for note in list(notes):
+            if note["source"] == source and not binding_note(note):
+                notes = [item for item in notes if item is not note]
+                yield {**run, "feedback_notes": notes}
+
+
 def allowed_factual_tail_digests(run: dict[str, Any], leaf: dict[str, Any]) -> set[str]:
-    """Return valid factual tail digests for full or front-trimmed feedback_notes suffixes."""
-    notes = list(run.get("feedback_notes") or ())
-    digests = {factual_tail_sha256(run, leaf)}
-    for start in range(1, len(notes)):
-        digests.add(factual_tail_sha256({**run, "feedback_notes": notes[start:]}, leaf))
-    return digests
+    return {factual_tail_sha256(run, leaf), *(factual_tail_sha256(candidate, leaf)
+                                              for candidate in reduced_feedback(run, leaf))}
 
 
 _MAX_EVIDENCE_REF_LEN = 256
@@ -1554,10 +1598,8 @@ def _build_contract_section(
     for key in ("acceptance_ref", "scope", "hard_constraints"):
         if key in extra and extra[key] is not None:
             contract[key] = _strip_reviewer_nested_keys(extra[key])
-    if "hard_constraints" not in contract and isinstance(extra.get("problem_brief"), dict):
-        pb_constraints = extra["problem_brief"].get("hard_constraints")
-        if pb_constraints is not None:
-            contract["hard_constraints"] = _strip_reviewer_nested_keys(pb_constraints)
+    if brief := admitted_problem_brief(run):
+        contract["problem_brief"] = brief
     clarifications = _authoritative_clarifications(extra)
     if clarifications:
         contract["binding_clarifications"] = clarifications
@@ -1736,17 +1778,25 @@ def sanitized_structured_extra(
     return {k: v for k, v in extra.items() if k not in _POLICY_EXTRA_KEYS}
 
 
-def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
-    """Render the stripped host-projected Problem Brief for a tool-less Blind Optimization Proposer."""
+def admitted_problem_brief(run: dict[str, Any]) -> dict[str, Any] | None:
+    """Authenticate the same operator brief for every projection, separate from slice policy."""
     ctx = run.get("initial_context") or {}
-    extra = _extract_extra(run)
     digest = (run.get("admission") or {}).get("problem_brief_sha256")
     supplied = (run.get("config") or {}).get("inputs", {}).get("problem_brief")
     if "problem_brief" in ctx or supplied is not None or digest is not None:
         frozen = ctx.get("problem_brief")
         if not isinstance(frozen, dict) or frozen != supplied or digest != canonical_sha256(frozen):
-            raise ValueError("Blind problem brief differs from admission")
+            raise ValueError("Problem brief differs from admission")
+        return frozen
+    return None
+
+
+def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
+    """Render only the explicit brief or the blind projection of allowed facts."""
+    if frozen := admitted_problem_brief(run):
         return ["", BLIND_BRIEF_HEADING, json.dumps(frozen, sort_keys=True, ensure_ascii=False)]
+    ctx = run.get("initial_context") or {}
+    extra = _extract_extra(run)
     raw_brief_obj = extra.get("problem_brief")
     raw_brief: dict[str, Any] = raw_brief_obj if isinstance(raw_brief_obj, dict) else {}
     forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS
@@ -1755,6 +1805,9 @@ def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
         brief["objective"] = ctx["goal"]
     for key in ("hard_constraints", "measured_target", "relevant_physics_summary"):
         value = raw_brief.get(key) if key in raw_brief else extra.get(key)
+        if key == "hard_constraints" and not isinstance(value, list):
+            # Slice-budget policy is a separate mapping, never a blind problem constraint.
+            continue
         if value is not None:
             brief[key] = _strip_keys(value, forbidden)
     return ["", BLIND_BRIEF_HEADING, json.dumps(brief, sort_keys=True, ensure_ascii=False)]

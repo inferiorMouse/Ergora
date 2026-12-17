@@ -628,9 +628,10 @@ def _register_agent_parser(commands) -> None:
     run.add_argument("--skill", action="append", help="Include the current adopted version of this skill")
     run.add_argument("--recall", help="Recall project memories with this query before invoking the tool")
     run.add_argument("--template", choices=role_contracts.TEMPLATES, help="Require the selected template role's structured artifacts (not formal acceptance)")
+    run.add_argument("--effort", help="Override native reasoning effort for this invocation or saved session")
     run.add_argument("--session-intent", help="Save a native session under this stable intent; requires --revision")
-    run.add_argument("--revision", type=int, help="Current project revision for a new persistent session")
-    run.add_argument("--codex-config", type=Path, help="Trusted native configuration to freeze once when starting a session")
+    run.add_argument("--revision", type=int, help="Current project revision for a new saved native session")
+    run.add_argument("--codex-config", type=Path, help="Trusted Codex configuration for this call, frozen when saving a session")
     run.add_argument("--active-fixed-check", type=Path,
                      help="Deliver one original fixed check on a newly owned read-only Codex App Server turn")
     for name in ("sessions", "session"):
@@ -1459,7 +1460,7 @@ def _handle_agent(args) -> int:
         "run": lambda: agent_runs.run_agent(
             state, args.project, args.role, _read_cli_text_file(args.prompt, "--prompt"),
             args.timeout, args.skill, args.recall, args.template,
-            session_intent=args.session_intent, expected_revision=args.revision, codex_config=args.codex_config,
+            session_intent=args.session_intent, expected_revision=args.revision, codex_config=args.codex_config, effort=args.effort,
             **({"active_fixed_check": args.active_fixed_check} if args.active_fixed_check is not None else {})),
     }
     output = operations[args.operation]()

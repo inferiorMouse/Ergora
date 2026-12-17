@@ -955,6 +955,8 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
     (protocol / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
     if schema:
         (protocol / "schema.json").write_text(json.dumps(schema), encoding="utf-8", newline="\n")
+    if binding.get("reasoning_effort") == "persistent" and inactivity_timeout is None and not supervised:
+        inactivity_timeout = timeout
     request = Invocation(role, prompt, cwd, protocol, timeout, schema, mode, task_mcp, session)
     try:
         return _invoke_body(

@@ -167,6 +167,9 @@ def test_exclusive_writes_fsync_after_unlinking_temp_leaving_st_nlink_one(
     assert sealed.read_bytes() == b'{"a":1}\n'
 
     _check_atomic_publish_order(tmp_path, monkeypatch)
+    assert {path.name for path in tmp_path.iterdir()} == {"sealed.json", "atomic.json"} | (
+        {"native.json"} if sys.platform == "linux" else set()
+    )
 
 
 def _check_atomic_publish_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -957,26 +960,34 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     (repo / "stale.ignored").unlink()
 
     # 2. Wall timeout during acceptance_command seals sidecar cleanly (reason='wall_timeout', no CaptureTimeoutError).
-    receipt_wt, _ = ws_capture.capture_round_evidence(
-        run_dir,
-        repo,
-        ws_identity.CaptureRequest(
-            instance="root/develop",
-            agent_run_id="b" * 32,
-            round_num=1,
-            baseline_head=head,
-            round_start_head=head,
-            evidence_drop_dir=None,
-            expected_identity=ws_id,
-            deadline=time.monotonic() + 0.4,
-            acceptance_command={
-                "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
-                "isolation": "detached-worktree",
-                "timeout_seconds": 30,
-                "expose_output": False,
-            },
-        ),
-    )
+    # Give the real launcher an expiring wall only once the Git capture and materialization are done.
+    execute = ws_sandbox._execute_acceptance_subprocess
+
+    def expiring_wall(launch, argv):
+        request = replace(launch.request, deadline=time.monotonic() + 0.4)
+        return execute(replace(launch, request=request), argv)
+
+    with monkeypatch.context() as wall:
+        wall.setattr(ws_sandbox, "_execute_acceptance_subprocess", expiring_wall)
+        receipt_wt, _ = ws_capture.capture_round_evidence(
+            run_dir,
+            repo,
+            ws_identity.CaptureRequest(
+                instance="root/develop",
+                agent_run_id="b" * 32,
+                round_num=1,
+                baseline_head=head,
+                round_start_head=head,
+                evidence_drop_dir=None,
+                expected_identity=ws_id,
+                acceptance_command={
+                    "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    "isolation": "detached-worktree",
+                    "timeout_seconds": 30,
+                    "expose_output": False,
+                },
+            ),
+        )
     assert receipt_wt["acceptance_check"]["timed_out"] is True
     assert receipt_wt["acceptance_check"]["passed"] is False
     assert receipt_wt["acceptance_check"]["reason"] == "wall_timeout"

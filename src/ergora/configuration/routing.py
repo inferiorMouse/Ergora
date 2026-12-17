@@ -48,7 +48,7 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "codex",
         provider_family="gpt",
         supports_model=True,
-        suggested_models=["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex", "o3"],
+        suggested_models=[components.CODEX_PERSISTENT_MODEL, "gpt-6.2-sol", "gpt-5.4", "gpt-5.3-codex", "o3"],
     ),
     "claude-code": _model_catalog_entry(
         "claude-code",
@@ -413,14 +413,12 @@ def resolve_leaf_binding(
         base = deepcopy(components.resolve_binding(project, role)["binding"])
         source = f"project-binding:{role}"
     else:
-        base = (
-            {"tool": request.backend}
-            if request.backend and request.backend != leaf["backend_request"]["tool"]
-            else deepcopy(leaf["backend_request"])
-        )
+        base = deepcopy(leaf["backend_request"])
         source = "operator-override" if (request.backend or request.model or request.effort) else "definition-selected"
 
     if request.backend is not None and request.backend != base.get("tool"):
+        if components.binding_effort(base) == "persistent" and request.effort is None:
+            raise ValueError("A provider switch cannot silently replace persistent reasoning")
         base = {"tool": request.backend}
         source = "operator-override"
     if request.model is not None:

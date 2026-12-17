@@ -3162,22 +3162,66 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
     three_leaves = [{"path": f"root/r{i}", "short_path": f"r{i}", "role": "reviewer"} for i in (1, 2, 3)]
     three_report = {
         "leaf_results": [
-            {"node": f"root/r{i}", "short_node": f"r{i}", "status": "completed", "summary": f"summary-{i}",
+            {"node": f"root/r{i}", "short_node": f"r{i}", "verdict": "request-changes", "summary": f"summary-{i}",
              "agent_run_id": f"{i:032x}", "output_sha256": f"{i:064x}"}
             for i in (1, 2, 3)
         ],
     }
     three_run = {"node_states": {f"root/r{i}": {"status": "completed"} for i in (1, 2, 3)}}
     three_ctx = engine.ExecContext(state, tmp_path)
-    orig_excerpt = _progression._verified_reviewer_excerpt
+    orig_excerpt = _progression._verified_reviewer_response
     try:
-        _progression._verified_reviewer_excerpt = lambda _ctx, _run, leaf: f"detail-{leaf['short_path']}-" + ("z" * 5000)
-        multi_note = _progression._reviewer_rejection_notes(three_ctx, three_run, three_leaves, three_report, {"r1", "r2", "r3"})
+        _progression._verified_reviewer_response = lambda _ctx, _run, leaf: f"detail-{leaf['short_path']}-" + ("z" * 5000)
+        multi_note, blockers = _progression._reviewer_rejection_notes(three_ctx, three_run, three_leaves, three_report)
     finally:
-        _progression._verified_reviewer_excerpt = orig_excerpt
-    assert len(multi_note) <= _progression._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
+        _progression._verified_reviewer_response = orig_excerpt
+    assert not blockers and len(multi_note) <= _progression._MAX_TOTAL_REVIEWER_FEEDBACK_CHARS
     for idx in (1, 2, 3):
         assert f"r{idx} [" in multi_note and f": summary-{idx}" in multi_note and f"detail-r{idx}-" in multi_note
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires a workspace writer")
+@pytest.mark.parametrize("case", ["late", "metric", "oversize"])
+def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_path, case):
+    state, repo, head = _forge_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": "template-forge", "workspace_dir": str(repo),
+              "goal": "Preserve blockers", "budget": {"max_rounds": 2}, "auto_accept": True}
+    if case == "metric":
+        config["loop"] = {"feedback_node": "root/author-and-pack", "metric": "checks", "target": 2, "comparison": "at_least"}
+    seen = []
+    blocker = "core.py:42 must preserve committed state"
+    if case == "metric":
+        response = json.dumps({"notes": "large " * 3000, "findings": [
+            {"severity": "P1", "status": "resolved", "summary": "old resolved issue"},
+            {"severity": "P0", "summary": blocker, "fix": "Restore the missing write."},
+        ]})
+    else:
+        response = "background\n" * 1200 + "P1 " + blocker + "\nRestore the missing write."
+        if case == "oversize":
+            response += "x" * 300_000
+            config["budget"]["max_prompt_bytes"] = 131072
+
+    def runner(attempt):
+        number = attempt["round"]
+        if number == 2:
+            seen.append(attempt["task_text"])
+        if attempt["leaf"]["role"] == "reviewer":
+            return {"status": "succeeded", "result": {"summary": "Reviewed",
+                    "decision": "request-changes" if number == 1 else "approve",
+                    "artifacts": {"response": response if number == 1 else "Cleared"}}}
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
+        feedback = {"metrics": {"checks": number}, "experiment_cards": [], "falsified_constraints": []}
+        return {"status": "succeeded", "result": {"summary": "Written", "artifacts": {"response": json.dumps(feedback)}}}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    if case == "oversize":
+        assert not seen and run["status"] == "failed" and "capacity" in run["stop_reason"]
+        return
+    assert run["status"] == "completed" and seen, run.get("stop_reason")
+    assert all(blocker in task and "Restore the missing write." in task and "old resolved issue" not in task for task in seen)
+    protected, = [item for item in run["feedback_notes"] if _projections.binding_note(item)]
+    assert protected["source"] == "independent-reviewer" and blocker in protected["note"]
+    assert "background" not in protected["note"] and "large " not in protected["note"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")
@@ -3367,9 +3411,9 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
     assert run["status"] == "awaiting_acceptance" and not report["all_reviews_approved"]
     assert [r["node"] for r in report["review_verdicts"] if r.get("review_contract_gap")] == ["correctness"]
     specs = {leaf["path"]: leaf for leaf in run["leaves"]}
+    receipts = [{**row, "result_sha256": row["output_sha256"]} for row in report["leaf_results"]]
     with pytest.raises(ValueError, match="contradicts verified leaf verdicts"):
-        _completion.verify_report_reviewer_verdicts(run, {**report, "all_reviews_approved": True},
-                                               specs, report["leaf_results"])
+        _completion.verify_report_reviewer_verdicts(run, {**report, "all_reviews_approved": True}, specs, receipts)
 
 
 def test_start_stream_format_uses_last_option_on_argument_error(capsys):

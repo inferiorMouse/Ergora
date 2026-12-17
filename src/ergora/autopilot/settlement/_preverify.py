@@ -163,6 +163,7 @@ def _native_agent_row_generation(ctx: ExecContext, project: Any, agent_run_id: s
         "kind": row.get("kind"),
         "status": row.get("status"),
         "binding": row.get("binding"),
+        **{key: row[key] for key in ("requested_effort", "effective_effort") if key in row},
         "input_digest": row.get("input_digest"),
         "result_sha256": row.get("result_sha256"),
         "stage_timing_sha256": row.get("stage_timing_sha256"),

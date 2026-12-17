@@ -5,6 +5,8 @@ English · [简体中文](../../zh-CN/architecture/decisions/0007-agent-harness-
 - **Status**: Accepted (updated `2026-12-01`)
 - **Date**: 2026-11-30
 
+The [current testing policy](../testing.md) supersedes the historical size and complexity limits below. Concise status updates remain useful. The author chooses their length and format.
+
 ## Context
 
 Multi-agent development on Ergora surfaced four recurring failure modes:

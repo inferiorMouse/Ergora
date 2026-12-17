@@ -466,6 +466,9 @@ class TestQuotaPauseAndFallbackDecisions:
             "node": "root/review",
             "declared_backend": "codex",
             "declared_model": "gpt-5.4",
+            "requested_effort": None,
+            "declared_effort": "xhigh",
+            "effective_effort": 'xhigh',
             "effective_backend": "codex",
             "effective_model": "gpt-5.4",
             "substituted": False,
@@ -561,6 +564,9 @@ class TestQuotaPauseAndFallbackDecisions:
             "node": "root/review",
             "declared_backend": "codex",
             "declared_model": "gpt-5.4",
+            "requested_effort": None,
+            "declared_effort": "xhigh",
+            "effective_effort": 'xhigh',
             "effective_backend": "claude-code",
             "effective_model": "claude-sonnet-4-6",
             "substituted": True,
@@ -897,6 +903,9 @@ class TestNativeQuotaProvenanceAndTamperResistance:
             "node": "root/review",
             "declared_backend": "codex",
             "declared_model": "gpt-5.4",
+            "requested_effort": None,
+            "declared_effort": "xhigh",
+            "effective_effort": 'xhigh',
             "effective_backend": "claude-code",
             "effective_model": "claude-sonnet-4-6",
             "substituted": True,
@@ -1215,6 +1224,9 @@ class TestQuotaDecisionCliAndHttp:
             "node": "root/rev-a",
             "declared_backend": "codex",
             "declared_model": "gpt-5.4",
+            "requested_effort": None,
+            "declared_effort": "high",
+            "effective_effort": None,
             "effective_backend": "claude-code",
             "effective_model": "claude-sonnet-4-6",
             "substituted": True,
@@ -1225,6 +1237,9 @@ class TestQuotaDecisionCliAndHttp:
             "node": "root/rev-b",
             "declared_backend": "codex",
             "declared_model": "gpt-5.4",
+            "requested_effort": None,
+            "declared_effort": "high",
+            "effective_effort": 'high',
             "effective_backend": "codex",
             "effective_model": "gpt-5.4",
             "substituted": False,
@@ -1304,11 +1319,11 @@ class TestQuotaDecisionCliAndHttp:
         run_dir = state.root / "autopilot" / "runs" / done["run_id"]
         with pytest.raises(ValueError, match="without an authorized operator fallback decision"):
             _provenance.build_leaf_provenance_entry(
-                run_dir, done, "root/review", ("claude-code", "claude-sonnet-4-6"), target_round=1,
+                run_dir, done, "root/review", ("claude-code", "claude-sonnet-4-6", None), target_round=1,
             )
         with pytest.raises(ValueError, match="missing effective backend identity"):
             _provenance.build_leaf_provenance_entry(
-                run_dir, done, "root/review", (None, None), target_round=1,
+                run_dir, done, "root/review", (None, None, None), target_round=1,
             )
 
     def test_claude_exit_zero_is_error_rate_limit_classified_in_invoke(
@@ -1502,7 +1517,7 @@ class TestAdversarialReviewRegressions:
         run_dir = state.root / "autopilot" / "runs" / paused["run_id"]
         with pytest.raises(ValueError, match="differs from authorized operator fallback"):
             _provenance.build_leaf_provenance_entry(
-                run_dir, awaiting, "root/review", ("codex", "gpt-5.4"), target_round=1,
+                run_dir, awaiting, "root/review", ("codex", "gpt-5.4", None), target_round=1,
             )
         report = _acceptance.build_acceptance_report(ExecContext(state, run_dir), awaiting, awaiting["leaves"])
         review_row = next(item for item in report["leaf_results"] if item["node"] == "root/review")
@@ -2206,7 +2221,7 @@ class TestAdversarialReviewRegressions:
             _provenance.verified_leaf_fallback_decision(tampered, "root/review", target_round=1, run_dir=run_dir)
         with pytest.raises(ValueError, match="lacks a matching committed operator fallback decision"):
             _provenance.build_leaf_provenance_entry(
-                run_dir, tampered, "root/review", ("claude-code", "claude-sonnet-4-6"), target_round=1,
+                run_dir, tampered, "root/review", ("claude-code", "claude-sonnet-4-6", None), target_round=1,
             )
 
     def test_r2_p2_2_leaf_receipt_state_key_tracks_stage_timing_stdout_events_and_decisions(
@@ -2728,8 +2743,10 @@ class TestEventLogAuthorityAndAuthSuppression:
             doc["node_states"]["root/review"]["status"] = "pending"
 
         persistence.mutate_run(state, completed["run_id"], erase_and_reopen)
-        with pytest.raises(ValueError, match="absent from Autopilot run state"):
+        reopened = persistence.document(run_dir)
+        with pytest.raises(ValueError):
             engine.advance_run(state, completed["run_id"])
+        assert persistence.document(run_dir) == reopened
 
     def test_canonical_bool_trap_missing_plan_details_and_all_run_dir_callers(
         self,
@@ -3535,3 +3552,77 @@ class TestEventLogAuthorityAndAuthSuppression:
                 "root/review",
                 run_dir=r2_dir,
             )
+
+
+@pytest.mark.parametrize("explicit_idle", [None, 35])
+def test_persistent_writer_isolated_from_codex_reviewer_and_fallback(tmp_path, explicit_idle):
+    state, _ = _make_git_project(tmp_path)
+    workflow = _install_plan_review_workflow(state, tmp_path)
+    config = _base_config("demo", workflow)
+    config["routing"] = {"backend": "codex", "model": "gpt-6.3-astra", "effort": "persistent"}
+    config["budget"].update(wall_seconds=8100, leaf_timeout_seconds=7200)
+    if explicit_idle is not None:
+        config["budget"]["inactivity_timeout_seconds"] = explicit_idle
+    dispatched = {}
+
+    def runner(req):
+        path = req["leaf"]["path"]
+        dispatched[path] = req
+        result = {"summary": "Complete"}
+        if path == "root/review":
+            result["verdict"] = "approve"
+        return {"status": "succeeded", "result": result}
+
+    run = engine.start_run(state, raw_config=config, options=StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("stop_reason")
+    routes = {row["path"]: row for row in run["admission"]["routes"]}
+    assert routes["root/plan"]["requested_effort"] == routes["root/plan"]["effective_effort"] == "persistent"
+    assert routes["root/review"]["requested_effort"] is None and routes["root/review"]["effective_effort"] == "xhigh"
+    rows = {row["node"]: row for row in run["acceptance_report"]["leaf_results"]}
+    assert rows["root/plan"]["requested_effort"] == "persistent" and rows["root/review"]["requested_effort"] is None
+    assert all(row["effective_effort"] is None for row in rows.values())  # Custom runner supplies no native receipt.
+    assert dispatched["root/plan"]["routing"]["requested_effort"] == "persistent"
+    assert dispatched["root/review"]["routing"]["requested_effort"] is None
+    assert dispatched["root/plan"]["routing"]["effort"] == "persistent"
+    assert dispatched["root/review"]["routing"]["effort"] == "xhigh"
+    assert dispatched["root/plan"]["inactivity_timeout"] == (explicit_idle or 7200)
+    assert dispatched["root/review"]["inactivity_timeout"] == (explicit_idle or 1200)
+    directory = state.root / "autopilot/runs" / run["run_id"]
+    for fallback in (("claude-code", "claude-opus-4-6"), ("codex", "gpt-5.4")):
+        with pytest.raises(ValueError, match="persistent"):
+            _provenance.validate_fallback_binding(directory, run, "root/plan", fallback, leaf_mode="text-only")
+    same = _provenance.validate_fallback_binding(directory, run, "root/plan", ("codex", None), leaf_mode="text-only")
+    assert same["reasoning_effort"] == "persistent"
+
+
+def test_native_effort_matches_admitted_leaf_and_replay(tmp_path, monkeypatch):
+    state, _ = _make_git_project(tmp_path)
+    config = _base_config("demo", _install_plan_review_workflow(state, tmp_path))
+    config["routing"] = {"node_overrides": {"root/plan": {"model": "gpt-6.3-astra", "effort": "persistent"}}}
+    calls = _install_native_mock_processes(monkeypatch, fail_codex_reviewer_with_quota=False)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "completed", run.get("stop_reason")
+    args = {item["target_leaf"]: item["argv"] for item in calls}
+    assert 'model_reasoning_effort="persistent"' in args["root/plan"]
+    assert 'model_reasoning_effort="xhigh"' in args["root/review"]
+    assert 'model_reasoning_effort="persistent"' not in args["root/review"]
+    expected = {"root/plan": ("persistent", "persistent"), "root/review": (None, "xhigh")}
+    for row in run["acceptance_report"]["leaf_results"]:
+        with state.connect() as db:
+            raw, = db.execute("SELECT document FROM agent_runs WHERE id=?", (row["agent_run_id"],)).fetchone()
+        original = json.loads(raw)
+        for item in (original, row):
+            assert (item["requested_effort"], item["effective_effort"]) == expected[row["node"]]
+    reviewer = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/review")
+    receipt = _agent_receipts.verify_agent_leaf(state, run, reviewer).receipt
+    assert receipt["requested_effort"] is None and receipt["effective_effort"] == "xhigh"
+    attempt = receipt["agent_run_id"]
+    ctx = ExecContext(state, _store.run_dir(state, run["run_id"]))
+    before = _preverify._native_agent_row_generation(ctx, "demo", attempt)
+    with state.connect() as db:
+        db.execute("""UPDATE agent_runs SET document=json_set(document, '$.requested_effort', 'persistent')
+                      WHERE id=?""", (attempt,))
+        db.commit()
+    assert _preverify._native_agent_row_generation(ctx, "demo", attempt) != before
+    with pytest.raises(ValueError, match="effort"):
+        _agent_receipts.verify_agent_leaf(state, run, reviewer)

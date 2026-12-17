@@ -463,3 +463,61 @@ assert.ok(body.textContent.includes('ergora project research query demo'));
 components.find(c => c.tool === 'urls').operations = [];
 assert.equal(render('urls'), null);
 """)
+
+
+def test_agent_and_frozen_leaf_effort_follow_selection_independently_of_saved_sessions():
+    from ergora.configuration.routing import model_catalog
+    from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
+
+    run_console("const catalog = " + json.dumps(model_catalog()) + ";", f"const wall = {MAX_AGENT_WALL_SECONDS};", """
+const { app } = await import('./state.js');
+const { agentDialog, compositionDialog } = await import('./agents.js');
+const { node } = await import('./ui.js');
+const dialog = node('dialog', {id: 'dialog'}, node('div', {id: 'dialog-content'}));
+dialog.showModal = () => { dialog.open = true; };
+dialog.close = () => { dialog.open = false; };
+body.append(dialog);
+FakeNode.prototype.closest = function(sel) {
+  return this.matches(sel) ? this : this.parentElement?.closest(sel);
+};
+globalThis.FormData = class extends Map {
+  constructor(form) {
+    super(form.querySelectorAll('[name]').filter(c => c.getAttribute('type') !== 'checkbox' || c.checked)
+      .map(c => [c.getAttribute('name'), c.value]));
+  }
+};
+app.agentRoles = ['implementer', 'reviewer'];
+const roles = {implementer: 'codex', reviewer: 'claude-code'};
+const pairs = fn => Object.fromEntries(Object.entries(roles).map(([role, tool]) => [role, fn(tool)]));
+app.layers = pairs(tool => [tool]);
+app.bootstrap = {templates: [], model_catalog: catalog, max_agent_wall_seconds: wall,
+  tools: pairs(tool => [{tool, supported: true, invocation_modes: ['text-only']}])};
+app.project = 'demo';
+app.data = {project: {id: app.project, revision: 1}, configuration: {layers: pairs(tool => ({binding: {tool}}))}};
+serve(req => req.method === 'GET' ? ok({sessions: [], next_after: null}) : ok({status: 'succeeded'}));
+const field = name => dialog.querySelector('[name="' + name + '"]');
+const submit = async name => field(name).closest('form').dispatch('submit');
+agentDialog(app.data, '/demo', () => {});
+assert.equal(field('timeout').getAttribute('max'), String(wall));
+assert(field('effort').children.some(c => c.value === 'persistent'));
+field('save_session').checked = false;
+await edit(field('effort'), 'persistent');
+await submit('role');
+assert.equal(requests.at(-1).body.effort, 'persistent');
+assert.equal(requests.at(-1).body.session_intent, undefined);
+await edit(field('role'), 'reviewer');
+assert(!field('effort').children.some(c => c.value === 'persistent'));
+field('save_session').checked = true;
+await submit('role');
+assert.equal(requests.at(-1).body.effort, null);
+assert(requests.at(-1).body.session_intent);
+compositionDialog(app.data, '/demo', dialog);
+await edit(field('backend'), 'codex');
+await edit(field('effort'), 'persistent');
+await submit('directory');
+assert.equal(requests.at(-1).body.effort, 'persistent');
+await edit(field('timeout'), String(wall));
+await submit('timeout');
+assert.equal(requests.at(-1).body.timeout, wall);
+assert.equal(requests.at(-1).body.effort, 'persistent');
+""")

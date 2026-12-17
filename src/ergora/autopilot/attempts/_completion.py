@@ -9,7 +9,7 @@ from typing import Any, NamedTuple
 
 from ergora.autopilot.inputs import _admission, _provenance, _views
 from ergora.autopilot.policy import profiles, slice_metrics
-from ergora.autopilot.state import _events, _projections, _records
+from ergora.autopilot.state import _events, _projections, _records, _rounds
 from ergora.autopilot.state._rounds import (
     has_triage_exclusion as has_triage_exclusion,
 )
@@ -104,7 +104,9 @@ def _verify_acceptance_command_record(
     admitted = record.get("acceptance_command")
     if admitted is not None and not isinstance(admitted, dict):
         raise ValueError("Frozen acceptance-command admission record is malformed")
-    if configured != admitted or admission_map.get("acceptance_command") != admitted:
+    # The verifier pin is derived at admission and covered by the immutable opening witness.
+    original = {key: value for key, value in admitted.items() if key != "verifier_sha256"} if admitted else admitted
+    if configured != original or admission_map.get("acceptance_command") != admitted:
         raise ValueError("Configured acceptance_command differs from frozen admission")
     if admitted is not None:
         if admission_map.get("acceptance_command_sha256") != canonical_sha256(admitted):
@@ -155,6 +157,8 @@ def producer_acceptance_passed(
         or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
         or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
         or acc.get("head") != end_head
+        or acc.get("verifier_sha256") != expected_acc.get("verifier_sha256")
+        or (acc.get("measured_gain") and not expected_acc.get("verifier_sha256"))
     ):
         raise ValueError(f"{label} lacks matching sealed acceptance_command receipt")
     if acc.get("needs_reconciliation"):
@@ -170,6 +174,24 @@ def producer_acceptance_passed(
         and bool(end_head)
         and acc.get("post_head") == end_head
     )
+
+
+def acceptance_check_row(receipt: dict, path: str, passed: bool) -> dict:
+    """Expose the host verdict and measurement identity without disclosing private streams."""
+    acc = receipt["acceptance_check"]
+    return {
+        "node": path,
+        "passed": passed,
+        "executed": bool(acc.get("executed")),
+        "exit_code": acc.get("exit_code"),
+        "timed_out": bool(acc.get("timed_out")),
+        "mutated_workspace": bool(acc.get("mutated_workspace")),
+        "reason": str(acc.get("reason") or ("passed" if passed else "failed")),
+        "head": acc.get("head"),
+        "isolation": acc.get("isolation"),
+        **({"measurement_sha256": acc["stdout_sha256"], "verifier_sha256": acc["verifier_sha256"]}
+           if passed and acc.get("measured_gain") else {}),
+    }
 
 
 def requires_workspace_verification(run: dict) -> bool:
@@ -247,6 +269,7 @@ def verify_completed_acceptance_command(
     if not producers:
         raise ValueError(f"Autopilot run {label_id} has acceptance_command without any workspace producer leaf")
     all_passed = True
+    checks = []
     for leaf in producers:
         verified = verify_completed_workspace_leaf(run_dir, run, leaf)
         receipt = verified[0] if verified is not None else None
@@ -256,7 +279,8 @@ def verify_completed_acceptance_command(
             receipt, expected_acc, f"Autopilot run {label_id} producer {leaf['path']}",
         )
         all_passed = all_passed and producer_passed
-    if acc_report.get("passed") is not all_passed:
+        checks.append(acceptance_check_row(receipt, leaf["path"], producer_passed))
+    if acc_report.get("passed") is not all_passed or canonical_json_bytes(acc_report.get("checks")) != canonical_json_bytes(checks):
         raise ValueError(
             f"Autopilot run {label_id} acceptance_command report verdict disagrees with sealed producer captures"
         )
@@ -269,6 +293,11 @@ def verify_report_leaf(report_row: dict, receipt: dict) -> None:
         or report_row.get("input_digest") != receipt["input_digest"] or report_row.get("output_sha256") != receipt["result_sha256"]
         or report_row.get("verdict") != receipt["verdict"] or report_row.get("role") != receipt["role"]
         or report_row.get("review_contract_gap") is not receipt.get("review_contract_gap")
+        or report_row.get("requested_effort") != receipt.get("requested_effort")
+        or report_row.get("effective_effort") != receipt.get("effective_effort")
+        or report_row.get("evidence_incomplete") is not receipt.get("evidence_incomplete")
+        or report_row.get("outcome_reason") != receipt.get("outcome_reason")
+        or canonical_json_bytes(report_row.get("trial")) != canonical_json_bytes(receipt.get("trial"))
     ):
         raise ValueError(f"Leaf {receipt['node']} acceptance_report receipt differs from run node state")
 
@@ -286,8 +315,7 @@ def _verify_review_rows(report: dict, receipts: list[dict]) -> None:
 def _executed_reviewers(run: dict, report: dict, specs: dict, receipts: list[dict]) -> set[str]:
     reviewers = {path for path, inst in specs.items() if inst.get("role") == "reviewer"}
     excluded = has_triage_exclusion(report)
-    if excluded or report.get("review_ledger"):
-        _verify_review_rows(report, receipts)
+    _verify_review_rows(report, receipts)
     if excluded:
         report_leaves(run, run["leaves"], report=report)
         if (len(receipts) != 1 or receipts[0]["node"] != tiering.TRIAGE_LEAF
@@ -295,6 +323,41 @@ def _executed_reviewers(run: dict, report: dict, specs: dict, receipts: list[dic
             raise ValueError("Triage exclusion requires a verified rejection")
         reviewers -= tiering.FULL_LEAVES
     return reviewers
+
+
+def review_verdicts(run: dict, specs: dict[str, dict], receipts: Sequence[dict]) -> list[dict]:
+    """Project selected and carried axes. Keep the raw producer verdict in the receipt."""
+    rows = []
+    for receipt in receipts:
+        leaf = specs[receipt["node"]]
+        if leaf.get("role") != "reviewer":
+            continue
+        row = findings.review_row(receipt, leaf)
+        if row["review_requirement"] == "advisory" and (
+            row.get("review_contract_gap") or row["verdict"] not in ("approve", "request-changes")
+        ):
+            row.update(verdict="unknown", review_contract_gap=True)
+        rows.append(row)
+    return [*rows, *_provenance.carried_verdicts(run)]
+
+
+class ReviewOutcome(NamedTuple):
+    approved: bool
+    failure: str | None
+
+
+def review_outcome(reviews: Sequence[dict], leaves: Sequence[dict] = ()) -> ReviewOutcome:
+    """Decide approval and distinguish a valid dissent from a missing required verdict."""
+    for leaf in leaves:
+        if leaf.get("status") != "completed":
+            return ReviewOutcome(False, leaf.get("summary") or "Incomplete leaf receipt")
+    for row in reviews:
+        if row.get("review_requirement", "required") == "required":
+            if row.get("review_contract_gap"):
+                return ReviewOutcome(False, "Incomplete or contradictory engineering review response")
+            if row.get("verdict") not in ("approve", "request-changes"):
+                return ReviewOutcome(False, "Missing required reviewer verdict")
+    return ReviewOutcome(findings.approved(reviews), None)
 
 
 def verify_report_reviewer_verdicts(
@@ -311,11 +374,9 @@ def verify_report_reviewer_verdicts(
         raise ValueError(f"Autopilot run {label_id} has zero verified reviewer receipts for frozen manifest")
     if len(reviewer_receipts) != len(manifest_reviewers) or {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
         raise ValueError(f"Autopilot run {label_id} verified reviewer receipts do not match frozen manifest reviewers")
-    expected_reviews = tuple(findings.review_row(item, leaf_specs[item["node"]]) for item in reviewer_receipts)
-    expected_reviews += tuple(_provenance.carried_verdicts(run))
+    expected_report_rows = review_verdicts(run, leaf_specs, reviewer_receipts)
     recorded_reviews = report.get("review_verdicts")
-    expected_report_rows = list(expected_reviews)
-    expected_all_approved = findings.approved(expected_report_rows) and not any(item.get("review_contract_gap") for item in expected_reviews)
+    expected_all_approved, failure = review_outcome(expected_report_rows)
     recorded_all_approved = report.get("all_reviews_approved")
     if type(recorded_all_approved) is not bool or recorded_all_approved is not expected_all_approved:
         raise ValueError(
@@ -325,9 +386,9 @@ def verify_report_reviewer_verdicts(
         raise ValueError(
             f"Autopilot run {label_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
         )
-    if any(row.get("review_contract_gap") for row in expected_reviews):
-        raise ValueError("Incomplete or contradictory engineering review response")
-    return expected_reviews, expected_all_approved
+    if failure:
+        raise ValueError(failure)
+    return tuple(expected_report_rows), expected_all_approved
 
 
 def review_report(run: dict) -> dict:
@@ -461,6 +522,26 @@ def verify_completed_final_decision(
     expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(run, report, specs, verified_receipts)
     provenance = tuple(_provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts))
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
+    if slots := _rounds.trial_slots(run):
+        settled = run.get("settlement") or {}
+        advanced = settled.get("candidate_disposition") == "advance_incumbent"
+        if (not settled or report.get("candidate_disposition") != settled.get("candidate_disposition")
+                or report.get("working_incumbent_head") != settled.get("working_incumbent_head")
+                or run.get("working_incumbent_head") != settled.get("working_incumbent_head")):
+            raise ValueError("Final approval differs from the settled trial")
+        if not approval.human and not advanced:
+            raise ValueError("Automatic acceptance requires verified incumbent advancement")
+        if advanced:
+            by_path = {row["node"]: row for row in verified_receipts}
+            review = by_path[slots.reviewer]
+            receipt = run["node_states"][slots.writer]["workspace_receipt"]
+            if (not acc_passed or (report.get("acceptance_command") or {}).get("passed") is not True
+                    or settled.get("review_sha256") != review.get("result_sha256")
+                    or settled.get("working_incumbent_head") != receipt.get("round_end_head")
+                    or settled.get("verdict") != review.get("verdict") or report.get("evidence_incomplete")
+                    or _rounds.trial_exclusion(by_path[slots.writer], review)
+                    or not _rounds.verified_advance(run, settled, receipt, review.get("trial") or {})):
+                raise ValueError("Final approval lacks a verified incumbent measurement")
     if failure := required_host_check_failure(run, leaves):
         raise ValueError(failure)
     if slice_metrics.budget_exceeded(run) and not _has_human_final_approval(run, require_waiver=True):
@@ -471,6 +552,7 @@ def verify_completed_final_decision(
     )
     auto_accepted = (
         approval.automatic
+        and not report.get("evidence_incomplete")
         and acc_passed
         and ledger.settled(run.get("initial_context", {}), report)
         and ((report.get("all_reviews_approved") is True and expected_all_approved) or readonly_reviewless_auto)

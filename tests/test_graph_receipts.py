@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -410,27 +411,79 @@ def test_assignment_launch_refuses_authority_changed_during_executable_preparati
     assert generations == [7, 8] and effects == []
 
 
+@contextmanager
+def _recipient_lease_file(installed, approved):
+    import ctypes
+    import errno
+    import fcntl
+    from pathlib import Path
+
+    from ergora.agents.sessions.recipient_gate import RecipientGate
+
+    installed.write_bytes(approved)
+    with installed.open('rb') as stream:
+        try:
+            fcntl.fcntl(stream, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                raise
+        else:
+            fcntl.fcntl(stream, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            yield installed, ()
+            return
+
+    # Network filesystems may not provide Linux leases. Check the actual refusal
+    # there, then exercise the same kernel lease and write-open on an anonymous inode.
+    gate = RecipientGate.__new__(RecipientGate)
+    gate.binding = {'payload_executable': str(installed)}
+    gate.require_open = lambda **kwargs: None
+    with pytest.raises(ValueError) as refused, gate.leased_payload({}, 1):
+        pytest.fail('An unleased executable reached the launch boundary')
+    assert isinstance(refused.value.__cause__, OSError)
+    fd = ctypes.CDLL(None, use_errno=True).memfd_create(b'recipient-lease', 1)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), 'Cannot create anonymous lease fixture')
+    with os.fdopen(fd, 'wb') as output:
+        output.write(approved)
+        handle = os.open(f'/proc/self/fd/{fd}', os.O_PATH)
+    try:
+        yield Path(f'/proc/self/fd/{handle}'), (handle,)
+    finally:
+        os.close(handle)
+
+
 def test_recipient_write_open_breaks_the_lease_and_kills_its_original_gate(tmp_path):
+    approved = b'approved original executable bytes'
+    with _recipient_lease_file(tmp_path / 'codex', approved) as (installed, handles):
+        _break_recipient_lease(installed, handles, approved)
+
+
+def _break_recipient_lease(installed, handles, approved):
     import select
 
-    installed = tmp_path / 'codex'
-    approved = b'approved original executable bytes'
-    installed.write_bytes(approved)
     metadata = installed.stat()
     binding = {'payload_sha256': hashlib.sha256(approved).hexdigest(), 'payload_executable': str(installed),
                'device': metadata.st_dev, 'inode': metadata.st_ino, 'size': len(approved)}
     helper = '''
-import json, sys
+import json, os, sys
+from contextlib import nullcontext
+from unittest.mock import patch
 from ergora.agents.sessions.recipient_gate import RecipientGate
 gate = RecipientGate.__new__(RecipientGate)
 gate.binding = json.loads(sys.argv[1])
 gate.require_open = lambda **kwargs: None
-with gate.leased_payload({}, 1):
+# An anonymous file has no ordinary directory entry. Supply just its opened
+# descriptor. The real gate owns identity, contents, lease and break signal.
+opening = nullcontext()
+if len(sys.argv) > 2:
+    reader = os.open(gate.binding['payload_executable'], os.O_RDONLY | os.O_CLOEXEC)
+    opening = patch.object(os, 'open', return_value=reader)
+with opening, gate.leased_payload({}, 1):
     print('leased exact bytes', flush=True)
     sys.stdin.read()
 '''
-    child = subprocess.Popen([sys.executable, '-P', '-c', helper, json.dumps(binding)], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    child = subprocess.Popen([sys.executable, '-P', '-c', helper, json.dumps(binding), *map(str, handles)],
+                             pass_fds=handles, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert child.stdout is not None
         assert select.select([child.stdout], [], [], 10)[0] and child.stdout.readline() == b'leased exact bytes\n'

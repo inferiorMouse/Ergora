@@ -146,6 +146,43 @@ ergora resolve OP_ID --complete --note "External training job finished"
 
 Each decision records an `external_operation_resolved` event. Run `advance` again to apply the outcome to the graph. Use `run` or `ru` for run commands since `r` now matches both `run` and `resolve`.
 
+## Optimization trials
+
+The bundled executor defaults to `high`. To enable persistent reasoning only on the executor, set its route in your run config.
+
+```yaml
+routing:
+  node_overrides:
+    root/execute:
+      backend: codex
+      model: gpt-6.3-astra
+      effort: persistent
+```
+
+The reviewer keeps its own effort. Inspect `admission.routes` for requested and effective values. A persistent leaf may stay silent until its booked deadline unless you set `inactivity_timeout_seconds`. STOP and the original hard deadline still apply. The writer budget reserves time for downstream review, host verification, capture and cleanup within the remaining wall grant.
+
+Put the objective, a list of hard constraints and the measured target in `inputs.problem_brief`. These facts reach the writer and reviewer. An explicitly briefed blind proposer receives only the brief. Keep any development limits under `inputs.extra.hard_constraints.slice`.
+
+### Evidence for advancing the incumbent
+
+Use an independent Python verifier you control outside the writer’s checkout. Set `acceptance_command.argv` to the absolute path of the Python interpreter running Ergora, `-I`, and the absolute path of a regular `.py` file without links. Optional script arguments follow. The host pins the script’s SHA-256 at admission and runs a verified read-only copy in the sandbox. A changed or missing verifier stops advancement for reconciliation. Ordinary shell commands and scripts inside the candidate can still run checks.
+
+The working directory contains a read-only copy of the candidate. The verifier must supply trusted baseline data and check that the workload, comparator, hardware and quality criteria match. Keep the verdict independent of candidate code. A script that simply echoes the writer’s output cannot establish a gain.
+
+An exit code of zero can pass an ordinary check. To certify a gain the verifier also emits one complete JSON object on stdout. Include these fields.
+
+| Field | Value |
+| --- | --- |
+| `measured_candidate`, `comparator_commit` | The commits actually tested. Match the host values in `ERGORA_MEASURED_CANDIDATE` and `ERGORA_COMPARATOR_COMMIT`. |
+| `metric`, `unit`, `comparison` | Metric name, unit and either `at_most` for lower or `at_least` for higher. |
+| `window_sha256` | SHA-256 of the matched measurement window, in lowercase hexadecimal. |
+| `quality_passed`, `profiled` | `true` and `false` respectively. |
+| `paired_samples` | Positive numeric `[comparator, candidate]` pairs, for example `[[20, 18], [21, 19]]`. |
+
+The host compares the means, binds the result to both commits and seals the output digest. Raw output stays private unless `expose_output` is enabled. A reviewer can request `advance_incumbent` with `request-changes` for a verified gain below target. Missing or incomplete proof prevents advancement and automatic acceptance. A missing candidate snapshot or unverified advancement retains the checkout for reconciliation. Use a separate leaf for generic metric feedback.
+
+Either participant can flag `evidence_incomplete` in its JSON response. Use `outcome_reason` with `local_preflight_aborted` or `infra_env_abort` for aborts before trustworthy measurement. These trials cannot certify an improvement, contribute to a stagnation advisory or teach a falsified constraint.
+
 ## 2. Default Automation, Concurrency, Timeout Semantics, and Checkpoints
 
 By default:
@@ -153,16 +190,16 @@ By default:
 - Every read-only DAG leaf runs automatically (`default_gate: auto`) through frozen manifests (`prepare-manifest`) and per-leaf inputs (`prepare-from-manifest`), verifying structured results and SHA-256 receipts through `agent_runs.inspect_run` and passing upstream evidence bodies to downstream leaves.
 - Independent ready DAG branches can execute in parallel up to `budget.max_concurrency` (bounded by the frozen workflow graph's dependency edges and per-ancestor concurrency limits).
 - Admission and the run-start event record both `configured_max_concurrency` and `effective_max_concurrency`. The TUI shows the effective limit. Dependencies may further reduce parallelism.
-- Set `budget.min_leaf_start_seconds` from 0 to 3,600 (default 0). A leaf can also declare `min_start_seconds`. Its floor applies when the total wall grant exceeds it. The larger applicable floor wins. With less time remaining, the leaf stays pending and the run pauses before booking an attempt. Choose `extend --wall-seconds N` if offered, or abort. An extension does not renew a booked attempt.
+- Set `budget.min_leaf_start_seconds` from 0 to 3,600 (default 0). Only the explicit operator setting enforces a start floor. With less time remaining, the leaf stays pending and the run pauses before booking an attempt. Choose `extend --wall-seconds N` if offered, or abort. An extension does not renew a booked attempt.
 - When you omit the mode, each read-only leaf uses `task-mcp` if the host, SDK and selected backend support it. Otherwise admission explains the fallback to `text-only`. Admission fails if neither mode works, an explicit mode is incompatible, or a required frozen resource cannot be delivered. Blind proposals stay `text-only`. Authorized writers use `workspace-task-mcp`. In `task-mcp` mode, oversized upstream leaf responses automatically spill into sealed read-only external artifacts so downstream synthesis and review leaves can page or query them without hitting `PromptCapacityError`.
-- Output resets the idle timer. Leaves default to 1,200 seconds of inactivity. Engineering review leaves also default to a 3,600-second hard cap, including when selected by installed workflow ID or embedded as a template.
+- Output resets the idle timer. The default inactivity limit is 1,200 seconds. For Codex `persistent` it follows the effective hard deadline unless the operator sets an explicit limit. Engineering review leaves also default to a 3,600-second hard cap, including when selected by installed workflow ID or embedded as a template.
 - Set `leaf_timeout_seconds` and `inactivity_timeout_seconds` independently in `routing.node_overrides`. A leaf inherits each omitted field from its nearest enclosing override, then the explicit run `budget`, the enclosing workflow default, and finally the global default. Ancestor entries accept timeout fields only. For example, `root/review` can set the subtree's idle limit while `root/review/correctness` sets its own hard cap. An explicit `budget.wall_seconds` grant of 10–86,400 seconds permits explicit leaf and idle limits through that grant. Native Autopilot dispatch above 3,600 seconds requires the Linux same-boot clock and binds the booked deadline to the attempt, round, leaf and prepared input. An omitted wall keeps the 3,600-second ceiling on explicit fields. When a node selects an explicit pair across these layers, the idle limit must fit the hard cap.
 - Inspect `admission.resolved_timeouts` for the value and source of each leaf setting. Each dispatch also checks the remaining run wall time and any Job intent deadline. Recovery of an in-flight attempt retains its original deadline. Job tools enforce their own submitted timeout and the remaining runtime grant. They do not expose streaming output activity, so admission rejects node-level idle overrides for those tools.
 - Reviewer leaves default to `review_requirement: required`. Only a required reviewer’s `request-changes` verdict triggers automatic revision. Autopilot carries the feedback into the next round if `budget.max_rounds` allows it.
 - Set `loop.revise_from` to a full leaf path to rerun that leaf and its dependents after review. A metric loop must rerun its feedback leaf. If a retained required reviewer requests changes, the final checkpoint offers an operator decision. Benchmark rounds run fresh measurements.
 - For a conditional restart, declare `revise_routes` on the root workflow or under `loop`. For example, `{"source":"root/check","default":"root/plan","routes":{"local":"root/edit"}}` reruns the edit and its dependents when the original check result supplies `artifacts.revise_route = "local"`. JSON null selects the default. An unknown route fails the run. Every target must rerun the source and feedback producer, preserve blind leaves and include the writer and reviewer of any bound trial.
-- A root workflow can declare `stop_on` with a read-only Agent `producer` and a list of `dispositions`. In `troubleshoot-loop`, the diagnostician can return a JSON object in `artifacts.response` with `stop_disposition` set to `diagnosis_only` or `infra_blocked` and a non-empty `evidence_refs` list. The host verifies the original result before stopping. No writer, approval or accepted handoff follows that stop. Otherwise the reviewer has a 600-second start floor.
-- `auto_accept: true` requires at least one `required` reviewer and an explicit `approve` verdict from every required reviewer. An `advisory` verdict can inform the operator without triggering revision or blocking auto-acceptance. Handoff still verifies receipts for every reviewer in the frozen manifest, including advisory reviewers.
+- A root workflow can declare `stop_on` with a read-only Agent `producer` and a list of `dispositions`. In `troubleshoot-loop`, the diagnostician can return a JSON object in `artifacts.response` with `stop_disposition` set to `diagnosis_only` or `infra_blocked` and a non-empty `evidence_refs` list. Cite the inline file name, the supplied source excerpt label or an exact Task MCP URI read during the attempt. The host checks every reference against the delivered evidence before stopping. No writer, approval or accepted handoff follows that stop.
+- `auto_accept: true` requires at least one `required` reviewer and an explicit `approve` verdict from every required reviewer. An `advisory` verdict can inform the operator without triggering revision or blocking auto-acceptance. Malformed advisory verdicts appear as `unknown` with a contract gap. Handoff still verifies every executed reviewer’s receipt.
 - By default, the run pauses at `final_accept` (`status: awaiting_acceptance`) with a structured `acceptance_report` so the operator performs final sign-off.
 
 To pause before or after a compiled Agent leaf, or at both points, configure `human_gates` or `checkpoints` in your config or pass `--human-gate` at launch:

@@ -22,7 +22,7 @@ from ergora.runtime.process import subreaper, windows_job
 from ergora.storage.git import drain_bounded, kill_session
 
 _MAX_HELPER_ERR_BYTES = 65536
-_REPO_VIEW_TIMEOUT_SECONDS = 90.0
+REPO_VIEW_TIMEOUT_SECONDS = 90.0
 _FREEZE_REPO_CLI_SNIPPET = (
     "from ergora.autopilot.workspace.git.repository import _freeze_repo_view_cli; _freeze_repo_view_cli()"
 )
@@ -323,7 +323,7 @@ def _run_bounded_repo_helper(
     ws_identity._check_capture_controls(deadline, stop_requested)
     env = _sanitized_repo_helper_env()
     cwd_path = IMPORT_ROOT
-    step_deadline = time.monotonic() + _REPO_VIEW_TIMEOUT_SECONDS
+    step_deadline = time.monotonic() + REPO_VIEW_TIMEOUT_SECONDS
     if deadline is not None:
         step_deadline = min(step_deadline, deadline)
     limits = HelperLimits(max_out_bytes, step_deadline, deadline, stop_requested)

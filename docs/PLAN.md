@@ -2,9 +2,11 @@
 
 English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
-Before editing, check the [rules](../AGENTS.md), plan and active delivery against the branch, working tree and recent commits. Past results cover only their original scope.
+[Working agreements](../AGENTS.md) · Historical evidence applies to its original scope.
 
 ## Active delivery
+
+[Slice 1](delivery/foundation-hardening.md#slice-1) keeps inference effort local to each leaf and requires independent measurement for trial advancement. [Autopilot](operations/autopilot.md#optimization-trials) describes the verifier and reconciliation. The executor still defaults to `high`.
 
 [Part B R1](delivery/foundation-hardening.md#part-b) fixes Git line counts, symlink budgets and partial CLI writes. All 1,040 selected tests and 116 additional checks passed.
 
@@ -22,9 +24,7 @@ Steps 4C, 5A and 5B-1 passed 565, 387 and 378 tests respectively. Step 5A skippe
 
 [Incident and research checks](delivery/graph-execution.md#incident-and-research-checks) recheck live receipts before recording a proposal, pin public research probes to validated addresses and gate URL observation controls by tool capability.
 
-[Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) tracks the baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) now cover 94 modules in six groups.
-
-Phase 2A integrates [automatic test hygiene](delivery/foundation-hardening.md#automatic-test-hygiene) with an 80K test AST limit. Phase 2B will use W0 measurements for waves W1–W4.
+[Plan A round 10 fixes](delivery/graph-execution.md#review-round-storage) address seven findings from the swapped review. Round headers and individual reviews have separate archives. Operators can abort after malformed or oversized responses. STOP cancels original attempts despite round corruption. [Test governance Phase 1](delivery/bundled-presets.md#test-governance-phase-1) records the original baseline. [Linux test groups](delivery/site-and-wheel.md#linux-test-groups) now cover 94 modules in six groups.
 
 [Audited decisions](delivery/graph-execution.md#audited-finding-decisions-and-large-reviews) verify receipts and approval events before follow-up. [Follow-up reviews and workspace lessons](delivery/graph-execution.md#follow-up-reviews-and-workspace-lessons) retain default rotation and exclude incomplete repair evidence.
 
@@ -62,7 +62,7 @@ Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) 
 
 The compaction index handles large integers and mixed newlines, compares full configuration values and discloses skipped non-regular tests. Hotspot reports prioritize ranked results. Reviewers omit stale packet hints when the workspace candidate changes. Re-prepare in-flight packets after the scope cutover. [Local verification](delivery/foundation-hardening.md#automatic-test-hygiene)
 
-[Architecture checks](delivery/foundation-hardening.md#architecture-boundaries) now enforce package privacy, core dispatch isolation, module size limits, sunset dates and SQLite version ownership.
+[Architecture checks](delivery/foundation-hardening.md#architecture-boundaries) at that revision enforced package privacy, core dispatch isolation, module size limits, sunset dates and SQLite version ownership.
 
 Autopilot now supports cross-run engineering review, indexed patches and optional reads of the three frozen source views.
 
@@ -104,7 +104,7 @@ The integrated source now includes adapter telemetry, card-bound checkpoint edit
 
 Agent attempts now record provider model and token observations with their source digests. Fresh SDK notifications can extend a silent leaf’s inactivity window up to its original wall deadline. [Delivery record](delivery/graph-execution.md#adapter-telemetry-and-inactivity)
 
-The repository Ruff gate covers Python examples and checks complexity in evaluation, retrospectives and RSI policy. Autopilot timing tests use an injected clock for retry accounting and verify native cancellation before the driver settles. [Source delivery](delivery/foundation-hardening.md#evaluation-governance-and-autopilot-timing)
+The Ruff gate at that revision covered Python examples and checked complexity in evaluation, retrospectives and RSI policy. Autopilot timing tests use an injected clock for retry accounting and verify native cancellation before the driver settles. [Source delivery](delivery/foundation-hardening.md#evaluation-governance-and-autopilot-timing)
 
 Supervisor chat binds approvals to the displayed decision ID. CLI and HTTP route previews report the selected leaf bindings. Manual research and Skill evaluation remain available after retirement of scheduled research and automated Skill search. Linux source validation passed 2,047 distinct cases with two skips. [Delivery record](delivery/graph-execution.md#operator-decisions-and-route-previews)
 
@@ -137,4 +137,4 @@ Historical development records retain the exact plan, candidate, trusted checks 
 - Real service recovery, native platform behavior, model quality and GPU workload/performance need their own evidence.
 - Source, installed wheel, live services, actual model/experiment behavior and a candidate's own CI certify different scopes.
 
-Use the [task index](README.md), [source ownership map](architecture/module-map.md) and [component protocols](architecture/component-change-protocols.md). Update this page and the active delivery when state, checks, decisions or ownership change. Keep credentials, runtime data and machine-specific paths outside public documents.
+Use the [task index](README.md), [source ownership map](architecture/module-map.md) and [component protocols](architecture/component-change-protocols.md). Keep credentials, runtime data and machine-specific paths outside public documents.

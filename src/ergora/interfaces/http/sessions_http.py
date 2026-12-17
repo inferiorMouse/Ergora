@@ -13,6 +13,7 @@ from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission
 from ergora.agents.sessions import continuations, session_dispatch, session_records
 from ergora.interfaces.http.http_models import Payload
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.state import State
 
 
@@ -22,6 +23,7 @@ class CompositionInputPayload(Payload):
     mode: Literal["text-only", "task-mcp"] | None = None
     backend: str | None = None
     model: str | None = None
+    effort: str | None = None
     reason: str | None = None
     codex_config: str | None = None
 
@@ -34,14 +36,15 @@ class CompositionInputPayload(Payload):
 
 
 class CompositionRunPayload(CompositionInputPayload):
-    timeout: int | None = Field(default=None, strict=True, ge=1, le=3600)
-    inactivity_timeout: int | None = Field(default=None, strict=True, ge=1, le=3600)
+    timeout: int | None = Field(default=None, strict=True, ge=1, le=MAX_AGENT_WALL_SECONDS)
+    inactivity_timeout: int | None = Field(default=None, strict=True, ge=1, le=MAX_AGENT_WALL_SECONDS)
 
 
 class AgentPayload(Payload):
     role: str
+    effort: str | None = None
     prompt: str
-    timeout: int = Field(default=300, strict=True, ge=1, le=3600)
+    timeout: int = Field(default=300, strict=True, ge=1, le=MAX_AGENT_WALL_SECONDS)
     skills: list[str] = Field(default_factory=list)
     recall: str | None = None
     template: str | None = None
@@ -55,7 +58,7 @@ class AgentContinuePayload(Payload):
     prompt: str
     expected_revision: int = Field(strict=True, ge=1)
     intent_id: str
-    timeout: int = Field(default=300, strict=True, ge=1, le=3600)
+    timeout: int = Field(default=300, strict=True, ge=1, le=MAX_AGENT_WALL_SECONDS)
 
 
 class AgentStopPayload(Payload):
@@ -73,7 +76,7 @@ def _register_agent_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/agent-runs")
     def agent_run(project_id: str, body: AgentPayload):
         return agent_runs.run_agent(state, project_id, body.role, body.prompt, body.timeout, body.skills, body.recall, body.template,
-                                    session_intent=body.session_intent, expected_revision=body.expected_revision,
+                                    effort=body.effort, session_intent=body.session_intent, expected_revision=body.expected_revision,
                                     codex_config=Path(body.codex_config) if body.codex_config is not None else None)
 
     @router.get("/api/projects/{project_id}/agent-runs")

@@ -186,12 +186,16 @@ def external_delivery(scope: dict, raw: bytes, delivered: frozenset[str] | None)
 def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> dict:
     """Reopen an original successful restricted attempt using the owner's reserved identities and grant."""
     common = _completed_delivery(state, project_id, run_id, identity)
+    observed: set[str] = set()
+    coverage = mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"],
+                                      observed_uris=observed)
+    external = external_delivery(common["scope"], common["raw"], common["delivered"])
+    observed.update(uri for uri, row in external["external_reads"].items() if any(b > a for a, b in row["intervals"]))
     return {
         "run_id": run_id, "instance": identity["instance"], "parent_run_id": identity.get("parent_run_id"),
         "dispatch_round": identity.get("dispatch_round"), "input_digest": identity["input_digest"], "grant_sha256": common["grant"], "scope_sha256": common["digest"],
         "native": common["receipt"], "preflight_cleanup": common["preflight_cleanup"],
-        "coverage": mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"]),
-        **external_delivery(common["scope"], common["raw"], common["delivered"]),
+        "coverage": coverage, "observed_uris": sorted(observed), **external,
         "cleanup": common["cleanup"],
     }
 
@@ -286,7 +290,7 @@ def reserve_input_wall(state: State, project_id: str, run_id: str, *, parent_run
                        instance: str, input_digest: str, max_timeout_seconds: int, deadline: float) -> None:
     """Publish the coordinator's already booked monotonic deadline before dispatching its original attempt."""
     agent_sources.session_id(run_id, "Agent run ID")
-    contracts.validate(max_timeout_seconds, {"type": "integer", "minimum": 1, "maximum": 86400}, "Run wall grant")
+    contracts.validate(max_timeout_seconds, {"type": "integer", "minimum": 1, "maximum": budget_clock.MAX_AGENT_WALL_SECONDS}, "Run wall grant")
     if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline > time.monotonic() + max_timeout_seconds:
         raise ValueError("Reserved deadline exceeds the original run wall grant")
     record = {"project": project_id, "run_id": run_id, "parent_run_id": parent_run_id, "dispatch_round": dispatch_round,
@@ -317,7 +321,8 @@ def _wall_digest(document):
 def _input_wall(state, document, prepared, maximum, timeout, deadline, remaining, started):
     run_id = document["id"]
     reservation = _wall_reservation(state, run_id)
-    ceiling = 3600
+    # Extended parent grants require a reservation tied to the original attempt.
+    ceiling = 3600 if prepared.get("leaf_envelope") else budget_clock.MAX_AGENT_WALL_SECONDS
     if reservation is not None:
         envelope = prepared.get("leaf_envelope") or {}
         identity = {"project": document["project"], "run_id": run_id, "instance": prepared["request"]["instance"],
@@ -326,12 +331,13 @@ def _input_wall(state, document, prepared, maximum, timeout, deadline, remaining
         if not envelope or any(reservation.get(k) != v for k, v in identity.items()):
             raise ValueError("Native wall grant differs from the original attempt or input")
         ceiling = reservation["max_timeout_seconds"]
-        contracts.validate(ceiling, {"type": "integer", "minimum": 1, "maximum": 86400}, "Reserved run wall grant")
+        contracts.validate(ceiling, {"type": "integer", "minimum": 1, "maximum": budget_clock.MAX_AGENT_WALL_SECONDS}, "Reserved run wall grant")
         document["wall_reservation"] = reservation
     if maximum is not None:
         contracts.validate(maximum, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Run wall grant")
         ceiling = maximum
-    if all(value is None for value in (reservation, maximum, timeout, deadline, remaining)):
+    if (document["binding"].get("reasoning_effort") != "persistent"
+            and all(value is None for value in (reservation, maximum, timeout, deadline, remaining))):
         return None
     if timeout is not None:
         contracts.validate(timeout, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Agent timeout")

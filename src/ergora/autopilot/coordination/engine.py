@@ -870,9 +870,7 @@ def _prepare_start_admission(
               if opts.review_packet else None)
     leaf_modes = {leaf["path"]: _agent_receipts.effective_leaf_mode(config, leaf["path"], run=stub_run)
                   for leaf in effective_leaves}
-    overrides = config["routing"]["node_overrides"]
-    options = replace(options, review_packet=packet, mode=config["mode"], modes=leaf_modes,
-                      report_effort=any(profiles.has_route_override(fields) for fields in overrides.values()))
+    options = replace(options, review_packet=packet, mode=config["mode"], modes=leaf_modes)
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
     if benchmark_grant:
@@ -891,6 +889,7 @@ def _prepare_start_admission(
         raise
     routes = bound.bindings
     _validate_routes(config, bound)
+    profiles.bind_reasoning_timeouts(config, routes, bound.resolved_timeouts)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
     flow_map_reqs, flow_map_diags = _build_flow_map_requirements(effective_leaves, initial_context)
     workspace_requested = any(

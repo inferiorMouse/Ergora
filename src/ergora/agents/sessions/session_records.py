@@ -11,6 +11,7 @@ import ergora.improvement.document_corrections as document_corrections
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.runtime.process import process_identity
 from ergora.storage.assets import inventory_tree, is_link
 from ergora.storage.state import State
@@ -130,7 +131,7 @@ def _correction_policy(project, binding, template):
         policy.update(available=False, reason='Structured template results retain their original contract; use the manual document workflow')
     else:
         try:
-            components.validate_agent_minimum(binding, {'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'})
+            components.validate_agent_minimum(binding, {'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'})
         except ValueError as error:
             policy.update(available=False, reason='Document-proposal model minimum is unavailable: ' + str(error))
     return policy
@@ -249,4 +250,4 @@ def _session_prompt(prompt, timeout):
     contracts.validate(prompt, {'type': 'string', 'pattern': r'\S', 'maxLength': 1_000_000}, 'Session prompt')
     if '\0' in prompt or len(prompt.encode('utf-8')) > 1_000_000:
         raise ValueError('Session prompt requires UTF-8 text without NUL, at most 1 MB')
-    contracts.validate(timeout, {'type': 'integer', 'minimum': 1, 'maximum': 3600}, 'Turn timeout')
+    contracts.validate(timeout, {'type': 'integer', 'minimum': 1, 'maximum': MAX_AGENT_WALL_SECONDS}, 'Turn timeout')

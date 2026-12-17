@@ -7,6 +7,7 @@ import os
 import re
 from collections.abc import Callable
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -616,7 +617,7 @@ def snapshot_initial_context(
         "extra": inputs["extra"],
     }
     if "problem_brief" in inputs:
-        context["problem_brief"] = dict(inputs["problem_brief"])
+        context["problem_brief"] = deepcopy(inputs["problem_brief"])
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
     raw_ws = config.get("workspace_dir")

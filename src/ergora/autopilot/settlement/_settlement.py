@@ -10,9 +10,17 @@ from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
 from ergora.autopilot.policy._types import TERMINAL_STATUSES, ExecContext
+from ergora.autopilot.prompts import _task_context
 from ergora.autopilot.settlement import _acceptance, _pauses, _preverify, _progression
 from ergora.autopilot.state import _store, external_ops
-from ergora.autopilot.state._rounds import incumbent_at, stagnation_advisory, trial_slots
+from ergora.autopilot.state._rounds import (
+    advancement_measurement,
+    incumbent_at,
+    stagnation_advisory,
+    trial_exclusion,
+    trial_slots,
+    verified_advance,
+)
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.review import ledger, tiering
@@ -61,24 +69,24 @@ def _require_verified_trial(
     return trial, str(requested)
 
 
-def _resolve_trial_disposition(
-    requested: str, receipt: dict[str, Any], acceptance: dict[str, Any] | None,
-) -> tuple[str, bool, str | None]:
-    downgrade_reason: str | None = None
-    if requested == "advance_incumbent":
-        if not receipt.get("workspace_repo_view"):
-            downgrade_reason = "missing_workspace_repo_view"
-        elif acceptance is not None and acceptance["passed"] is not True:
-            reason_code = next((check["reason"] for check in acceptance["checks"]
-                                if not check["passed"] and check.get("reason")), "failed")
-            downgrade_reason = f"acceptance_command_failed:{reason_code}"
-    advance = requested == "advance_incumbent" and downgrade_reason is None
-    disposition = (
-        "advance_incumbent"
-        if advance
-        else ("diagnostic_only" if requested == "diagnostic_only" else "discard_to_incumbent")
-    )
-    return disposition, advance, downgrade_reason
+def _resolve_trial_disposition(run: dict, trial: dict, receipt: dict, report: dict) -> tuple[str, str | None, str | None]:
+    """Return the disposition, host measurement identity and any explicit check failure."""
+    requested = trial["candidate_disposition"]
+    changed = receipt.get("round_end_head") != receipt.get("round_start_head")
+    view = receipt.get("workspace_repo_view") or {}
+    if changed and view.get("commit") != receipt.get("round_end_head"):
+        raise ValueError("missing_workspace_repo_view: preserve candidate for reconciliation")
+    if requested != "advance_incumbent":
+        return requested, None, None
+    acceptance = report.get("acceptance_command") or {}
+    if acceptance.get("passed") is False:
+        reason = next((check["reason"] for check in acceptance["checks"]
+                       if not check["passed"] and check.get("reason")), "failed")
+        return "discard_to_incumbent", None, f"acceptance_command_failed:{reason}"
+    measurement = advancement_measurement(run, receipt, trial)
+    if not measurement or report.get("evidence_incomplete") or acceptance.get("passed") is not True:
+        raise ValueError("Incumbent advancement requires a complete, verified paired measurement from acceptance_command")
+    return requested, measurement, None
 
 
 def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | None, slots) -> str | None:
@@ -97,9 +105,8 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     rows = {row["node"]: row for row in report["leaf_results"]}
     review = rows[slots.reviewer]
     trial, requested = _require_verified_trial(run, report, review, candidate, incumbent)
-    disposition, advance, downgrade_reason = _resolve_trial_disposition(
-        requested, receipt, report.get("acceptance_command"),
-    )
+    disposition, measurement, downgrade_reason = _resolve_trial_disposition(run, trial, receipt, report)
+    advance = disposition == "advance_incumbent"
     settlement: dict[str, Any] = {
         "round": run["round"], "candidate_disposition": disposition, "measured_candidate": candidate,
         "comparator_commit": incumbent, "verdict": review["verdict"], "artifact_sha256": artifact["sha256"],
@@ -108,7 +115,10 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
         "falsified_constraints": trial["falsified_constraints"],
         "advisory_observations": rows[slots.writer].get("advisory_observations", []),
     }
-    if trial.get("evidence_incomplete") or (report.get("acceptance_command") or {}).get("passed") is False:
+    if measurement is not None:
+        settlement["measurement_sha256"] = measurement
+    settlement.update(trial_exclusion(rows[slots.writer], review))
+    if (report.get("acceptance_command") or {}).get("passed") is False:
         settlement["evidence_incomplete"] = True
     if downgrade_reason is not None:
         settlement["requested_disposition"] = requested
@@ -141,6 +151,22 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     return intent_id
 
 
+def _verified_advancement(run: dict, report: dict, slots) -> bool:
+    rows = {row["node"]: row for row in report.get("leaf_results", ())}
+    review = rows.get(slots.reviewer, {})
+    if slots.writer not in rows or trial_exclusion(rows[slots.writer], review):
+        return False
+    receipt = run.get("node_states", {}).get(slots.writer, {}).get("workspace_receipt") or {}
+    acceptance = report.get("acceptance_command") or {}
+    settlement = run.get("settlement") or {}
+    checks = [item for item in acceptance.get("checks", ()) if item.get("node") == slots.writer]
+    return (not report.get("evidence_incomplete") and acceptance.get("passed") is True
+            and len(checks) == 1 and checks[0].get("passed") is True
+            and checks[0].get("measurement_sha256") == settlement.get("measurement_sha256")
+            and checks[0].get("verifier_sha256") == (receipt.get("acceptance_check") or {}).get("verifier_sha256")
+            and verified_advance(run, settlement, receipt, review.get("trial") or {}))
+
+
 def verify_settled_incumbent(run: dict, report: dict) -> None:
     if not (slots := trial_slots(run)):
         return
@@ -148,6 +174,8 @@ def verify_settled_incumbent(run: dict, report: dict) -> None:
     entering, _ = incumbent_at(run, run["round"], slots)
     candidate = run["node_states"][slots.writer]["workspace_receipt"]["round_end_head"]
     advanced = settlement.get("candidate_disposition") == "advance_incumbent"
+    if advanced and not _verified_advancement(run, report, slots):
+        raise ValueError("Acceptance lacks a verified incumbent measurement")
     incumbent = candidate if advanced else entering
     if (not incumbent or settlement.get("comparator_commit") != entering
             or settlement.get("working_incumbent_view") != run.get("working_incumbent_view")
@@ -195,14 +223,20 @@ def _can_auto_accept(
     report: dict[str, Any],
     evidence_trust: dict[str, Any] | None,
 ) -> bool:
-    if report.get("host_check_failure") or slice_metrics.budget_exceeded(run) or not ledger.settled(run.get("initial_context", {}), report):
+    if (report.get("host_check_failure") or report.get("evidence_incomplete") or slice_metrics.budget_exceeded(run)
+            or not ledger.settled(run.get("initial_context", {}), report)):
         return False
-    if trial_slots(run) and report.get("candidate_disposition") != "advance_incumbent":
+    if (slots := trial_slots(run)) and (
+        report.get("candidate_disposition") != "advance_incumbent" or not _verified_advancement(run, report, slots)
+    ):
         return False
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and not acc.get("passed"):
         return False
-    if report["all_reviews_approved"]:
+    outcome = _completion.review_outcome(report["review_verdicts"], report["leaf_results"])
+    if outcome.failure or report.get("all_reviews_approved") is not outcome.approved:
+        return False
+    if outcome.approved:
         return True
     if not leaves or report["review_verdicts"] or evidence_trust is not None or "benchmark" in run["config"].get("loop", {}):
         return False
@@ -229,6 +263,10 @@ def finish_round_or_loop(
         if stop is not None:
             return _progression.finalize_stopped(ctx.run_dir, run, stop, on_event=ctx.on_event)
         decision, carried = _progression._round_decision(ctx, run, leaves, report, bool(rejected))
+        metric_loop = "feedback_node" in run["config"].get("loop", {})
+        review_only = not metric_loop and bool(rejected) and not _acceptance._has_revision_producer(run, leaves, report)
+        revise = decision == "continue" and not report.get("retained_rejections") and not review_only
+        revision_notes = _progression._reviewer_rejection_notes(ctx, run, leaves, report) if revise else None
     except (OSError, ValueError, RecursionError) as error:
         return _progression._end_failed_round(ctx, run, f"Invalid loop feedback: {error}")
     if ("benchmark" in run["config"].get("loop", {}) and decision not in
@@ -242,13 +280,11 @@ def finish_round_or_loop(
             settled = run.get("settlement")
         except (OSError, ValueError) as error:
             return record_reconciliation(ctx, run, slots.writer, str(error))
-    metric_loop = "feedback_node" in run["config"].get("loop", {})
-    review_only_no_producer = not metric_loop and bool(rejected) and not _acceptance._has_revision_producer(run, leaves, report)
-    if decision == "continue" and not report.get("retained_rejections") and not review_only_no_producer:
-        notes = carried if metric_loop else _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
+    if revision_notes is not None:
+        notes, blockers = revision_notes
         details = _progression.begin_next_round(
-            run, source="loop-feedback" if metric_loop else "independent-reviewer", note=notes,
-            revision=_control_flow.revision_fields(report),
+            run, source="loop-feedback" if metric_loop else "independent-reviewer", note=carried if metric_loop else notes,
+            revision=_control_flow.revision_fields(report), review_blockers=blockers,
         )
         return _save_settled(ctx, run, intent_id, ("round_started", details), settled)
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
@@ -272,7 +308,8 @@ def _verified_stop(ctx, run, policy):
     leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
     leaf = next(leaf for leaf in leaves if leaf["path"] == path)
     original = _agent_receipts.verify_agent_leaf(ctx.state, run, leaf)
-    marker = _control_flow.stop_marker(_agent_receipts.response_text(original.document), policy["dispositions"])
+    marker = _control_flow.stop_marker(_agent_receipts.response_text(original.document), policy["dispositions"],
+                                       observed_refs=_task_context.diagnostic_evidence_refs(run, leaf, original))
     if marker is not None:
         return {"producer": path, "result_sha256": original.receipt["result_sha256"], **marker}
     return None

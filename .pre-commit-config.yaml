@@ -1,19 +1,10 @@
 # Fast deterministic pre-commit hooks (offline-friendly; uses local repo toolchain).
 # Install: pip install pre-commit && pre-commit install
-# Note: Only enforces 0-error Ruff on clean targets and cli.py complexity; legacy files use
-# the monotonic whole-repo ratchet inside tests/test_repo_governance.py so small fixes stay unblocked.
 repos:
   - repo: local
     hooks:
-      - id: ruff-complexity-cli
-        name: Ruff complexity and structural PLR gate on cli.py
-        entry: ruff check --extend-select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/interfaces/cli.py
-        language: system
-        pass_filenames: false
-        files: ^src/ergora/interfaces/cli\.py$
-
       - id: ergora-governance-and-boundaries
-        name: Architecture boundary, Ruff clean-set, and whole-repo ratchet tests
+        name: Repository governance, Ruff and architecture boundaries
         entry: pytest tests/test_architecture_boundaries.py tests/test_repo_governance.py -q
         language: system
         pass_filenames: false

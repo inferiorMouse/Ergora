@@ -191,7 +191,9 @@ def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
                                               "mode": "text-only", "goal": "Check this authorized provider switch", "routing": routing},
                            options=engine.StartOptions(auto_advance=False))
     assert run["admission"]["routes"] == [{"path": "root/author", "tool": binding["tool"], "model": binding["model"],
-                                          "source": source, "mode": "text-only"}]
+                                          "source": source, "mode": "text-only",
+                                          "requested_effort": "xhigh" if source == "operator-override" else None,
+                                          "effective_effort": "xhigh"}]
 
 
 def test_autopilot_start_rejects_project_change_during_manifest_freeze(tmp_path, monkeypatch):
@@ -362,8 +364,8 @@ def test_short_config_auto_propose_independent_review_loop_and_final_acceptance(
     assert len(run["round_history"]) == 1
     assert any("Need baseline variance bars" in item["note"] for item in run["feedback_notes"])
     review_prompt = next(req["task_text"] for req in calls if req["leaf"]["role"] == "reviewer")
-    assert "Unverified Custom Runner Response Excerpt:\nCustom fixture response" in review_prompt
-    assert "Verified Response (artifacts.response)" not in review_prompt
+    assert "Custom fixture response" in review_prompt
+    assert "result_sha256=" not in review_prompt
     assert run["acceptance_report"]["all_reviews_approved"] is True
     assert all(row["input_digest"] for row in run["acceptance_report"]["leaf_results"])
     assert any("Step latency baseline: 420ms." in call["task_text"] for call in calls)

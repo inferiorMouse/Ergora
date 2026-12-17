@@ -230,7 +230,8 @@
               "high",
               "xhigh",
               "max",
-              "ultra"
+              "ultra",
+              "persistent"
             ],
             "x-ergora-empty-label": "使用 Codex 原有推理设置"
           }

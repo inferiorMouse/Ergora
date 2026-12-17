@@ -35,6 +35,8 @@ def resolve_binding(project: dict, layer: str) -> dict:
         source = {"kind": "project", "path": f"bindings.{layer}"}
     elif LAYERS[layer]["kind"] == "agent":
         binding = project["bindings"]["implementer"]
+        if binding.get("reasoning_effort") == "persistent":
+            binding = {key: value for key, value in binding.items() if key != "reasoning_effort"}
         source = {"kind": "inherited", "path": "bindings.implementer"}
     else:
         binding = _DEFAULT_SUPPORT_BINDINGS[layer]
@@ -72,8 +74,10 @@ def _load_tool_effort_specs() -> dict[str, tuple[str, tuple[str, ...]]]:
 TOOL_EFFORT_SPECS: dict[str, tuple[str, tuple[str, ...]]] = _load_tool_effort_specs()
 # Workflow-mode values accepted by a CLI's effort option that are not linear reasoning tiers.
 _NON_LINEAR_EFFORT_MODES: dict[str, frozenset[str]] = {
+    "codex": frozenset({"persistent"}),
     "claude-code": frozenset({"ultracode"}),
 }
+CODEX_PERSISTENT_MODEL = "gpt-6.3-astra"
 # Empirically verified agy 1.5.22 fixed-effort model families (ordered lowest -> highest).
 # Shared single source of truth for minimum-floor validation and backend invocation checks.
 ANTIGRAVITY_FIXED_EFFORT_FAMILIES: dict[str, tuple[str, ...]] = {
@@ -142,6 +146,27 @@ def tool_effort_spec(tool: str) -> tuple[str, tuple[str, ...]] | None:
     return TOOL_EFFORT_SPECS.get(tool)
 
 
+def binding_effort(binding: dict) -> str | None:
+    """Read the selected native effort, including an effort fixed by the model ID."""
+    tool = binding.get("tool", "")
+    spec = tool_effort_spec(tool)
+    if spec and spec[0] in binding:
+        return binding[spec[0]]
+    if tool == "antigravity-cli" and isinstance(binding.get("model"), str):
+        fixed = antigravity_model_effort_info(binding["model"])
+        return fixed[0] if fixed else None
+    return None
+
+
+def validate_effort_mode(binding: dict) -> None:
+    """Persistent reasoning is qualified for a specific CLI route, independent of fixed tiers."""
+    if binding.get("reasoning_effort") != "persistent" and binding.get("effort") != "persistent":
+        return
+    if (binding.get("tool") != "codex" or binding.get("model") != CODEX_PERSISTENT_MODEL
+            or binding.get("reasoning_effort") != "persistent"):
+        raise ValueError(f"Persistent reasoning requires explicit Codex model {CODEX_PERSISTENT_MODEL}")
+
+
 def _linear_effort_spec(tool: str) -> tuple[str, tuple[str, ...]] | None:
     """Return (effort_field, linear_tiers) excluding non-linear workflow modes."""
     spec = tool_effort_spec(tool)
@@ -193,11 +218,10 @@ def _agent_route_label(binding: object) -> str:
 
 
 def _require_agent_effort(binding: dict, effort_field: str, supported: tuple[str, ...], floor: str) -> None:
-    effort = binding.get(effort_field)
-    if effort is None and binding.get("tool") == "antigravity-cli" and isinstance(binding.get("model"), str):
-        info = antigravity_model_effort_info(binding["model"])
-        if info is not None:
-            effort = info[0]
+    effort = binding_effort(binding)
+    if effort == "persistent":
+        # The model and any provider change have already been checked.
+        return
     if effort not in supported or supported.index(effort) < supported.index(floor):
         raise ValueError(
             f"Agent invocation got {effort!r} on {_agent_route_label(binding)}, requires {effort_field} at least {floor}"
@@ -255,6 +279,8 @@ def validate_agent_minimum(
     allow_provider_switch: bool = False,
 ) -> None:
     """Check a definition's explicit floor without probing or substituting a model."""
+    if isinstance(binding, dict):
+        validate_effort_mode(binding)
     if minimum is None:
         return
     min_tool, min_model, min_effort_field, min_supported, min_floor = _parse_agent_minimum(minimum)

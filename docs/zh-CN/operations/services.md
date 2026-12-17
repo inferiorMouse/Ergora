@@ -71,7 +71,7 @@ ergora run agent stop my-project SESSION_ID --run EXACT_RUN_ID --intent STOP_INT
 
 等价 HTTP 操作为 `GET /api/projects/ID/agent-sessions`（可选 `intent_id`/`after`/`limit`）、`GET /api/projects/ID/agent-sessions/SESSION_ID` 及 `POST .../continue` 或 `.../stop`。continue 请求体仅含 `parent_run_id`、`prompt`、`expected_revision`、`intent_id` 与可选 `timeout`；stop 请求体含 `run_id` 与 `intent_id`。启动持久会话复用 `POST .../agent-runs` 并传 `session_intent`、`expected_revision` 与一次性 `codex_config` 来源。变更保留同源与 `X-Ergora-Request: 1` 合同；既有单次运行/输出历史保持可读。
 
-如需在 Linux/WSL2 上向新建纯文本审查会话交付一次固定检查结果，选择带只读沙箱的 `codex` 审查者绑定与 Codex CLI `0.172.0`，在 `--codex-config` 中固定授权 provider（`wire_api = "responses"` 且 `requires_openai_auth = false`）。App Server 在全新私有原生主目录启动，通过所选 provider 的环境变量引用接收凭据；内置验证使用受控本地回环 provider。
+如需在 Linux/WSL2 上向新建纯文本审查会话交付一次固定检查结果，选择带只读沙箱的 `codex` 审查者绑定，以及可报告版本号且支持 App Server 的 Codex CLI，在 `--codex-config` 中固定授权 provider（`wire_api = "responses"` 且 `requires_openai_auth = false`）。App Server 在全新私有原生主目录启动，通过所选 provider 的环境变量引用接收凭据；内置验证使用受控本地回环 provider。
 
 在同一控制目录下，从 `ergora run candidate-check status PROJECT OPERATION_ID` 保存恰好包含 `operation_id`、`request_file_sha256`、`job_sha256` 与 `candidate_sha` 的 JSON 定位器。会话创建前，Ergora 核验原作业仍处于 `queued` 或 `attempted` 且无 STOP 围栏；其通过结果与已确认清理可向原活跃线程与轮次送达一次通知，受会话原截止时间与 STOP 围栏约束，原作业保留其自身执行器与 STOP。见[登记候选检查](../development/run-and-recover.md)。
 

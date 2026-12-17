@@ -53,6 +53,7 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
             # Even a report without attachments must replay host rejections against its native audit.
             or (native and (evidence_report.is_evidence_report_leaf(leaf)
+                            or leaf["path"] == admission.get("stop_on", {}).get("producer")
                             or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))

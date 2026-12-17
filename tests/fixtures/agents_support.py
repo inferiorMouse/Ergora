@@ -78,10 +78,10 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output
     )
     script.chmod(0o700)
     monkeypatch.setenv("PATH", str(programs) + os.pathsep + os.environ["PATH"])
-    selected = {"tool": "codex", "model": "gpt-6.1-sol", "reasoning_effort": "xhigh"}
+    selected = {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "xhigh"}
     projects.bind(state, "demo", "implementer", selected, state.project("demo")["revision"])
     config = tmp_path / "session.toml"
-    config.write_text('model = "gpt-6.1-sol"\nmodel_reasoning_effort = "xhigh"\n', encoding="utf-8")
+    config.write_text('model = "gpt-6.3-astra"\nmodel_reasoning_effort = "xhigh"\n', encoding="utf-8")
     return state, repo, config, agent_runs
 
 

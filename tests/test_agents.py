@@ -711,11 +711,11 @@ def test_session_keeps_template_context_and_configuration_after_source_changes(n
     config.write_text('model = "different-model"\nmodel_reasoning_effort = "low"\n')
     second = session_dispatch.continue_session(state, 'demo', first['id'], first['id'], 'second',
                                   expected_revision=state.project('demo')['revision'], intent_id='second', timeout=10)
-    assert second['status'] == 'succeeded' and second['binding']['model'] == 'gpt-6.1-sol'
+    assert second['status'] == 'succeeded' and second['binding']['model'] == 'gpt-6.3-astra'
     assert json.loads(Path(second['result']).read_text())['summary'] == 'fixture-original'
     calls = [json.loads(line) for line in (repo / 'native-calls.jsonl').read_text().splitlines()]
     assert 'Template role requirements' in calls[0]['prompt'] and 'Template role requirements' in calls[1]['prompt']
-    assert calls[1]['argv'][calls[1]['argv'].index('--model') + 1] == 'gpt-6.1-sol'
+    assert calls[1]['argv'][calls[1]['argv'].index('--model') + 1] == 'gpt-6.3-astra'
     assert all('different-model' not in argument for argument in calls[1]['argv'])
 
 
@@ -733,7 +733,7 @@ def test_session_rejects_stale_parent_cross_project_and_changed_authority(native
     with pytest.raises(ValueError, match='latest stopped'):
         session_dispatch.continue_session(state, 'demo', first['id'], first['id'], 'stale',
                               expected_revision=revision, intent_id='stale')
-    projects.bind(state, 'demo', 'implementer', {'tool': 'codex', 'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'}, revision)
+    projects.bind(state, 'demo', 'implementer', {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}, revision)
     with pytest.raises(ValueError, match='revision'):
         session_dispatch.continue_session(state, 'demo', first['id'], second['id'], 'changed authority',
                               expected_revision=revision, intent_id='drift')
@@ -759,7 +759,7 @@ def test_unrelated_binding_keeps_original_native_session_authorized(native_sessi
                            session_intent='scope-check', expected_revision=revision, codex_config=config)
     assert first['status'] == 'succeeded'
     current = projects.bind(state, 'demo', 'reviewer',
-                            {'tool': 'codex', 'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'}, revision)
+                            {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}, revision)
     assert session_records.inspect_session(state, 'demo', first['id'])['can_continue']
     with pytest.raises(ValueError, match='current project revision'):
         session_dispatch.continue_session(state, 'demo', first['id'], first['id'], 'stale selector',
@@ -783,7 +783,7 @@ def test_related_binding_rebind_and_restore_does_not_restore_native_authority(na
                            session_intent='role-revocation', expected_revision=original['revision'], codex_config=config)
     assert first['status'] == 'succeeded'
     changed = projects.bind(state, 'demo', 'implementer',
-                            {'tool': 'codex', 'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'}, original['revision'])
+                            {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}, original['revision'])
     current = projects.bind(state, 'demo', 'implementer', original['bindings']['implementer'], changed['revision'])
     summary = session_records.inspect_session(state, 'demo', first['id'])
     assert not summary['can_continue'] and 'authority revision' in summary['reason']
@@ -1174,7 +1174,7 @@ def test_continuation_reconciles_duplicate_committed_before_slot_acquisition(
             concurrent[0] = session_dispatch.continue_session(*request, **options)
             if binding_changes:
                 projects.bind(state, 'demo', 'implementer',
-                              {'tool': 'codex', 'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'}, revision)
+                              {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}, revision)
         return saved
 
     monkeypatch.setattr(agent_sources, 'find_run', find_after_concurrent_reservation)
@@ -1307,12 +1307,14 @@ def test_continuation_receipt_identifies_live_native_process_until_original_stop
     first = runs.run_agent(state, 'demo', 'implementer', 'first', timeout=10,
                           session_intent='native-start-parent', expected_revision=revision, codex_config=config)
     gate, witness = tmp_path / 'allow-native-start', tmp_path / 'start-witness.json'
+    ready = tmp_path / "owner-ready"
     code = f'''import time
 from pathlib import Path
 from ergora.agents.attempts import run_records
 from ergora.agents.sessions import session_worker
 invoke = session_worker.agents.invoke
 def wait_before_native(*args, **kwargs):
+    Path({str(ready)!r}).touch()
     while not Path({str(gate)!r}).exists() and not kwargs['stop_requested']():
         time.sleep(.01)
     return invoke(*args, **kwargs)
@@ -1338,20 +1340,20 @@ session_worker.session_main()
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(session_dispatch.continue_session, state, 'demo', first['id'], first['id'], 'SLEEP original',
                                   expected_revision=revision, intent_id=selection[-1], timeout=15 if end == 'stop' else 6)
-        limit = time.monotonic() + 10
-        receipt = continuations.continuation_receipt(*selection)
-        while receipt['dispatch'] != 'accepted' and time.monotonic() < limit:
+        # Synchronize with the owner before querying SQLite so the observer cannot starve reservation.
+        while not ready.exists() and not pending.done():
             time.sleep(.02)
-            receipt = continuations.continuation_receipt(*selection)
+        receipt = continuations.continuation_receipt(*selection)
         assert receipt['dispatch'] == 'accepted' and receipt['native_start']['status'] == 'unrecorded'
         gate.touch()
-        def child_observed():
-            return witness.is_file() if end == 'stalled-receipt' else receipt['native_start']['status'] == 'running'
-
-        while (not child_observed() or not (repo/'native-ready').is_file()) and time.monotonic() < limit:
+        while not (repo / 'native-ready').is_file() and not pending.done():
             time.sleep(.02)
-            receipt = continuations.continuation_receipt(*selection)
-        assert child_observed() and (repo/'native-ready').is_file()
+        assert (repo / 'native-ready').is_file()
+        receipt = continuations.continuation_receipt(*selection)
+        if end == 'stalled-receipt':
+            assert witness.is_file()
+        else:
+            assert receipt['native_start']['status'] == 'running'
         process = (json.loads(witness.read_bytes()) if end == 'stalled-receipt' else receipt['native_start'])['process']
         assert process['pid'] != receipt['run']['owner']['pid']
         if end == 'stop':
@@ -2291,7 +2293,7 @@ def test_native_correction_unsupported_modes_preserve_original_native_contract(n
     if unsupported == 'template':
         options['template'] = 'repository-governance'
     elif unsupported == 'minimum':
-        projects.bind(state, 'demo', 'implementer', {'tool': 'codex', 'model': 'gpt-6.1-sol', 'reasoning_effort': 'low'},
+        projects.bind(state, 'demo', 'implementer', {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'low'},
                       state.project('demo')['revision'])
     else:
         (repo / 'AGENTS.md').unlink()
@@ -3089,9 +3091,10 @@ def test_codex_invalid_tilde_config_path_raises_value_error(monkeypatch):
 @pytest.mark.skipif(sys.platform != 'linux', reason='Persistent native sessions require Linux/WSL2')
 def test_codex_session_configuration_admits_context_window_and_supports_websockets(tmp_path):
     from ergora.agents.backend_adapters import registry as agent_backends
+    from ergora.agents.checks import active_fixed_check
 
     fake_bin = tmp_path / 'fake-codex'
-    fake_bin.write_text('#!/bin/sh\necho "codex-cli 0.172.0"\n', encoding='utf-8')
+    fake_bin.write_text('#!/bin/sh\necho "codex-cli 0.177.3"\n', encoding='utf-8')
     fake_bin.chmod(0o755)
     cfg = tmp_path / 'session-codex.toml'
     cfg.write_text(
@@ -3102,6 +3105,7 @@ def test_codex_session_configuration_admits_context_window_and_supports_websocke
         '[model_providers.gw]\n'
         'base_url = "https://gw.example.test/v1"\n'
         'env_key = "TEST_SESSION_GW_KEY"\n'
+        'requires_openai_auth = false\n'
         'wire_api = "responses"\n'
         'supports_websockets = false\n',
         encoding='utf-8',
@@ -3113,6 +3117,10 @@ def test_codex_session_configuration_admits_context_window_and_supports_websocke
     frozen = adapter.session_configuration(tmp_path)
     assert 'model_context_window=262144' in frozen['arguments']
     assert 'model_providers.gw.supports_websockets=false' in frozen['arguments']
+    assert 'app-server' in active_fixed_check.command(frozen)
+    for invalid in ({"version": "codex-cli unexpected"}, {"sandbox": "workspace-write"}, {"arguments": []}):
+        with pytest.raises(ValueError):
+            active_fixed_check.command({**frozen, **invalid})
 
     bad_cfg = tmp_path / 'bad-session-codex.toml'
     bad_cfg.write_text('model = "test-model"\nmodel_reasoning_effort = "high"\nmodel_context_window = true\n', encoding='utf-8')
@@ -3841,3 +3849,71 @@ def test_standalone_report_checks_task_audience_before_launch(tmp_path, monkeypa
     rejected = agent_runs.run_input(state, "demo", matching, mode="text-only")
     assert rejected["failure_kind"] == "invalid_evidence_report"
     assert rejected["failure_diagnostic"] == {"field": "summary", "reason": "private_path_in_public_report"}
+
+
+def test_saved_session_freezes_reasoning_override_without_changing_role_authority(native_session_case):
+    state, repo, config, runs = native_session_case
+    revision = state.project("demo")["revision"]
+    options = {"session_intent": "reasoning", "expected_revision": revision, "codex_config": config, "timeout": 86_400}
+    first = runs.run_agent(state, "demo", "implementer", "start", effort="persistent", **options)
+    assert first["status"] == "succeeded", first
+    assert first["effective_effort"] == first["requested_effort"] == "persistent"
+    with pytest.raises(ValueError, match="different request"):
+        runs.run_agent(state, "demo", "implementer", "start", effort="high", **options)
+    continued = session_dispatch.continue_session(state, "demo", first["id"], first["id"], "again",
+        expected_revision=revision, intent_id="next-reasoning", timeout=7200)
+    assert continued["status"] == "succeeded" and continued["effective_effort"] == "persistent"
+    assert state.project("demo")["bindings"]["implementer"]["reasoning_effort"] == "xhigh"
+    for line in (repo / "native-calls.jsonl").read_text().splitlines():
+        assert 'model_reasoning_effort="persistent"' in json.loads(line)["argv"]
+
+
+def test_one_shot_and_saved_reviewer_do_not_inherit_persistent(native_session_case, monkeypatch):
+    state, repo, config, runs = native_session_case
+    projects.bind(state, "demo", "implementer", {
+        "tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "persistent",
+    }, state.project("demo")["revision"])
+    invoked = []
+
+    def invoke(binding, role, *args, **kwargs):
+        invoked.append((role, binding))
+        return {"status": "succeeded"}
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    result = runs.run_agent(state, "demo", "reviewer", "review", codex_config=config)
+    assert result["requested_effort"] is None and result["effective_effort"] == "xhigh"
+    assert invoked == [("reviewer", result["binding"])]
+    config.write_text('model = "gpt-6.3-astra"\nmodel_reasoning_effort = "persistent"\n')
+    blocked = runs.run_agent(state, "demo", "reviewer", "review", codex_config=config)
+    assert blocked["status"] == "failed" and len(invoked) == 1
+    with pytest.raises(session_records.SessionRejected):
+        runs.run_agent(state, "demo", "reviewer", "review", session_intent="shared-config",
+                       expected_revision=state.project("demo")["revision"], codex_config=config)
+    assert not (repo / "native-calls.jsonl").exists()
+    explicit = runs.run_agent(state, "demo", "reviewer", "review", effort="high", codex_config=config)
+    assert explicit["effective_effort"] == explicit["requested_effort"] == "high"
+    assert invoked[-1][1]["reasoning_effort"] == "high"
+
+    ambient = repo.parent / "codex-defaults"
+    ambient.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(ambient))
+    for options in ("", 'profile = "custom"\n[profiles.custom]\n'):
+        (ambient / "config.toml").write_text(options + 'model_reasoning_effort = "persistent"\n')
+        assert runs.run_agent(state, "demo", "reviewer", "review")["status"] == "failed"
+    assert len(invoked) == 2
+    (ambient / "config.toml").write_text('model_reasoning_effort = "medium"\n')
+    result = runs.run_agent(state, "demo", "reviewer", "review")
+    assert result["effective_effort"] == invoked[-1][1]["reasoning_effort"] == "medium"
+    assert result["requested_effort"] is None
+
+    raw = ambient / "config.toml"
+    for unsafe in ('bad = "', '#' * (1024 * 1024 + 1)):
+        raw.write_text(unsafe)
+        assert runs.run_agent(state, "demo", "reviewer", "review")["status"] == "failed"
+    raw.unlink()
+    raw.symlink_to(config)
+    assert runs.run_agent(state, "demo", "reviewer", "review")["status"] == "failed"
+    assert len(invoked) == 3
+    assert runs.run_agent(state, "demo", "reviewer", "review", effort="high")["effective_effort"] == "high"
+    raw.unlink()
+    assert runs.run_agent(state, "demo", "reviewer", "review")["status"] == "succeeded"

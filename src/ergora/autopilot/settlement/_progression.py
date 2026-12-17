@@ -11,7 +11,7 @@ from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import _control_flow, benchmark, experiment_cards
 from ergora.autopilot.policy._types import EventCallback, ExecContext
 from ergora.autopilot.settlement import _acceptance
-from ergora.autopilot.state import _store
+from ergora.autopilot.state import _projections, _store
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.definitions import graph_contracts
 from ergora.graph.kernel import RoundPlan
@@ -75,6 +75,7 @@ def begin_next_round(
     source: str,
     note: str,
     carryover_blockers: Sequence[str] | None = None,
+    review_blockers: str = "",
     revision: dict | None = None,
 ) -> dict[str, Any]:
     leaves = [leaf["path"] for leaf in run["leaves"]]
@@ -99,6 +100,8 @@ def begin_next_round(
     run["advisory_blocker_handoffs"] = carried
     if "host_check_receipts" in run:
         run["host_check_receipts"] = []
+    if review_blockers:
+        run["feedback_notes"].append({"round": run["round"], "source": "independent-reviewer", "note": review_blockers})
     run["feedback_notes"].append({"round": run["round"], "source": source, "note": note, **revision})
     overrides = run.get("leaf_backend_overrides")
     for path in reset:
@@ -283,19 +286,15 @@ _MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS = 8_000
 _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS = 16_384
 
 
-def _verified_reviewer_excerpt(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
+def _verified_reviewer_response(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
     path = leaf["path"]
     node = run["node_states"].get(path)
     if isinstance(node, dict) and node.get("status") == "completed":
         synthetic = _store.live_runner_outcome(ctx, run, path)
         if synthetic is not None:
-            return synthetic.response_excerpt
-    try:
-        verified = _receipts.verify_leaf(ctx.state, run, leaf)
-    except (ValueError, OSError):
-        return None
-    _, _, excerpt = _agent_receipts.extract_structured_fields(verified.document, leaf["role"])
-    return excerpt
+            return synthetic.review_response
+    verified = _receipts.verify_leaf(ctx.state, run, leaf)
+    return _agent_receipts.response_text(verified.document)
 
 
 def _clip_feedback_text(text: str, limit: int) -> str:
@@ -311,21 +310,43 @@ def _reviewer_rejection_notes(
     ctx: ExecContext,
     run: dict[str, Any],
     leaves: Sequence[dict[str, Any]],
-    report: dict[str, Any],
-    rejected: set[str],
-) -> str:
+    report: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Return optional narrative and binding findings from executed required reviewers."""
     items: list[tuple[str, str | None]] = []
-    for row, leaf in zip(report["leaf_results"], leaves, strict=True):
-        if row["short_node"] not in rejected:
+    blockers = []
+    rows = {row["node"]: row for row in report["leaf_results"]} if report is not None else {}
+    for leaf in leaves:
+        if leaf["role"] != "reviewer" or leaf.get("review_requirement", "required") != "required":
+            continue
+        if report is None:
+            # A new operator note replaces narrative, never an authenticated blocker.
+            node = run["node_states"][leaf["path"]]
+            if node.get("status") != "completed" or node.get("verdict") != "request-changes":
+                continue
+            row = _acceptance._acceptance_leaf_row(ctx, run, leaf)
+        else:
+            row = rows[leaf["path"]]
+        if row["verdict"] != "request-changes":
             continue
         summary = str(row.get("summary") or "").strip()
         run_id = row.get("agent_run_id")
         sha = row.get("output_sha256")
         ref = f" [run={run_id} sha256={str(sha)[:12]}]" if run_id and sha else ""
-        header = f"{row['short_node']}{ref}: {summary}"
-        excerpt = _verified_reviewer_excerpt(ctx, run, leaf)
-        cleaned = excerpt.strip() if isinstance(excerpt, str) and excerpt.strip() and excerpt.strip() != summary else None
-        items.append((header, cleaned))
+        origin = f"{row['short_node']}{ref}"
+        response = (_verified_reviewer_response(ctx, run, leaf) or "").strip()
+        required = _projections.reviewer_blockers(response)
+        if required:
+            blockers.append(f"{origin}: {required}")
+            response = ""
+        if summary_blockers := _projections.reviewer_blockers(summary):
+            if summary_blockers not in required:
+                blockers.append(f"{origin}: {summary_blockers}")
+            summary = ""
+        items.append((f"{origin}: {summary}", response if response and response != summary else None))
+    protected = "\n\n".join(blockers)
+    if protected and len(protected.encode()) > run["config"]["budget"]["max_prompt_bytes"]:
+        raise ValueError("Unresolved reviewer blockers exceed prompt capacity")
     with_excerpts = sum(1 for _, exc in items if exc is not None)
     separator = "\n\n" if with_excerpts else "; "
     header_chars = sum(len(header) for header, _ in items) + len(separator) * max(0, len(items) - 1)
@@ -342,4 +363,4 @@ def _reviewer_rejection_notes(
         else header
         for header, cleaned in items
     ]
-    return _clip_feedback_text(separator.join(entries), _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS)
+    return _clip_feedback_text(separator.join(entries), _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS), protected

@@ -20,6 +20,7 @@ from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
     install_training_dag,
+    measurement_check,
     patch_supported_task_mcp_preflight,
     trial_review,
     workspace_reply,
@@ -211,6 +212,7 @@ def _run_two_rounds_to_acceptance(
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Optimize value without regression",
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "budget": {"max_rounds": max_rounds, "wall_seconds": 3600},
@@ -796,6 +798,7 @@ def test_rollback_from_node_checkpoint_preserves_partial_round_history_and_advan
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Test node checkpoint rollback",
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
@@ -1024,6 +1027,7 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Native rollback observer and handoff test",
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
@@ -1088,6 +1092,16 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
     assert ho["round"] == 3
     inspected_ho = handoff.inspect_handoff(state, run["run_id"], ho["handoff_id"])
     assert inspected_ho["handoff_id"] == ho["handoff_id"]
+
+    def change_trial_report(doc):
+        review = next(row for row in doc["acceptance_report"]["leaf_results"] if row.get("trial"))
+        review["trial"]["evidence_incomplete"] = True
+
+    persistence.mutate_run(state, run["run_id"], change_trial_report)
+    with pytest.raises(ValueError):
+        observer_input.read(state, "demo", run["run_id"], snapshot_digest)
+    with pytest.raises(ValueError):
+        handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
 
 
 def test_rollback_blocks_core_worktree_bare_sparse_and_config_worktree(
@@ -2291,6 +2305,7 @@ def test_rollback_expiry_clears_orphaned_intent_only_after_save(tmp_path: Path, 
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Expiry cleans up orphaned rollback intent",
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo_e),
             "auto_accept": False,
             "budget": {"max_rounds": 4, "wall_seconds": 3600, "checkpoint_ttl_seconds": 60},

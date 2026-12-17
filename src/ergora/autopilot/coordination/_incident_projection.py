@@ -139,10 +139,17 @@ def _settlements(run, receipts):
                 or ("requested_disposition" in record and record["candidate_disposition"] != "discard_to_incumbent")
                 or any(record[key] != trial[key] for key in keys)):
             raise ValueError("Settlement differs from the original trial")
-        if trial.get("evidence_incomplete") and not record.get("evidence_incomplete"):
+        if record["candidate_disposition"] == "advance_incumbent" and not _rounds.verified_advance(
+            run, record, writer["workspace_receipt"], trial,
+        ):
+            raise ValueError("Trial advancement lacks a verified measurement")
+        exclusion = _rounds.trial_exclusion(receipts[writer["last_run_id"]], review)
+        if (record.get("outcome_reason") != exclusion.get("outcome_reason")
+                or (exclusion and not record.get("evidence_incomplete"))):
             raise ValueError("Trial evidence was incomplete")
         yield {key: record[key] for key in (*keys, "round", "candidate_disposition", "artifact_sha256",
-                                            "review_sha256", "verdict", "evidence_incomplete") if key in record}
+                                            "review_sha256", "verdict", "evidence_incomplete", "outcome_reason",
+                                            "measurement_sha256") if key in record}
 
 
 def verify_cancelled(ctx, observed, dispatch, budget):
@@ -295,7 +302,10 @@ def _outcome(directory, run, leaves, receipts, result):
     outcome.update(loop_stop_reason=run.get("loop_stop_reason"), rounds_used=run["round"],
                    max_rounds=run["config"]["budget"]["max_rounds"], elapsed_seconds=run["execution_elapsed_seconds"])
     final = [receipts[aid] for leaf in leaves if (aid := run["node_states"][leaf["path"]]["last_run_id"]) in receipts]
-    verdicts = {r["node"]: r["verdict"] for r in final if r.get("role") == "reviewer"}
+    specs = {leaf["path"]: leaf for leaf in leaves}
+    rows = _completion.review_verdicts(run, specs, final)
+    paths = {r["short_node"]: r["node"] for r in final if r.get("role") == "reviewer"}
+    verdicts = {paths.get(r["node"], "root/" + r["node"]): r["verdict"] for r in rows}
     report = run.get("acceptance_report")
     if report is None:
         if run["status"] == "awaiting_acceptance":
@@ -303,7 +313,6 @@ def _outcome(directory, run, leaves, receipts, result):
         outcome.update(verdicts=verdicts or None)
         return
     if run["status"] != "completed":
-        specs = {leaf["path"]: leaf for leaf in leaves}
         _completion.verify_report_reviewer_verdicts(run, report, specs, final)
         _provenance.verify_report_review_provenance(directory, run, report, final)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
@@ -315,7 +324,8 @@ def _outcome(directory, run, leaves, receipts, result):
         raise ValueError("Uncorroborated round exhaustion")
     if not run["config"].get("acceptance_command") and facts["acceptance_command_passed"] is not None:
         raise ValueError("Unexpected acceptance command")
-    outcome.update(**facts, all_reviews_approved=report["all_reviews_approved"] if verdicts else None, verdicts=verdicts or None)
+    outcome.update(**facts, all_reviews_approved=_completion.review_outcome(rows).approved if verdicts else None,
+                   verdicts=verdicts or None)
     if history := report.get("review_ledger"):
         decisions = _completion.carried_adjudications(directory, run, history["rounds"])
         items = ledger.latest(history["rounds"], decisions).values()

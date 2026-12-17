@@ -1,8 +1,5 @@
 """Derive a repair lesson from the completed observer's authenticated attempts."""
 
-import json
-import re
-
 from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.settlement import _settlement
 from ergora.autopilot.state import _rounds
@@ -10,24 +7,10 @@ from ergora.autopilot.workspace.git import identity
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete
 from ergora.improvement import memory
-from ergora.storage.assets import parse_json
 
 
 def response_eligible(attempt: dict) -> bool:
-    text = _agent_receipts.response_text(attempt["result"])
-    if not text or not text.lstrip().startswith(("{", "[")):
-        return True
-    try:
-        if len(text.encode()) > _agent_receipts.MAX_RESULT_BYTES:
-            return False
-        payload = parse_json(text, "Resolution evidence", bounded=True, finite=True)
-        json.dumps(payload, ensure_ascii=False).encode()  # Reject escaped lone surrogates before trial projection.
-    except json.JSONDecodeError:
-        # Bracketed log prefixes such as "[OK] fixed" are plain text.
-        return re.match(r"\s*\[[A-Za-z][\w.-]*\](?:\s|$)", text) is not None
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(payload, dict) and not _agent_receipts.evidence_exclusion(payload)
+    return not _agent_receipts.trial_observations(attempt["result"]).get("evidence_incomplete")
 
 
 def _summary(attempt: dict) -> str:

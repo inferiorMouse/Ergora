@@ -15,7 +15,7 @@ from typing import Any, Literal, TypedDict, Unpack
 
 from ergora.autopilot.state import _events
 from ergora.runtime.jobs import JobHandle, JobObservation
-from ergora.storage.assets import canonical_json_bytes, parse_json
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
 from ergora.storage.state import State, now
 from ergora.storage.state import owner_epoch as current_owner
 
@@ -319,7 +319,7 @@ def _validate_wait_handoff(handoff: Any) -> dict[str, str]:
         raise ValueError("Invalid external_wait.external_handle: expected plain job identifier string")
     raw_op_key = handoff.get("operation_key")
     op_key = _clean_single_line(
-        f"{provider}:{handle}" if raw_op_key is None else raw_op_key,
+        canonical_sha256([provider, handle]) if raw_op_key is None else raw_op_key,
         field="operation_key", max_len=128, reject_control=True,
     )
     summary = _clean_single_line(handoff.get("summary"), field="summary", max_len=300)

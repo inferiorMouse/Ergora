@@ -342,6 +342,30 @@ def _projected_tail_context_lines(
     return lines
 
 
+def diagnostic_evidence_refs(run: dict, leaf: dict, original: _agent_receipts.VerifiedLeafReceipt) -> set[str]:
+    """Resolve inline evidence by exact rendered content and paged evidence by verified native reads."""
+    ctx = run["initial_context"]
+    projection = _projections.effective_run_projection(run, leaf)
+    refs = {uri for uri in original.receipt.get("observed_uris", ())
+            if uri.startswith(("repo/", "packet/", "context/", "operator-evidence/", "workspace/", "evidence/", "upstream/"))}
+    for item in original.supplied_input["request"].get("operator_evidence", ()):
+        if item["uri"] in refs:
+            refs.update((item["name"], item["sha256"], f"operator-evidence/{item['ordinal']:04d}"))
+    for key, label, field in (("context_files", "Context File", "source"), ("evidence_files", "Operator Evidence", "name")):
+        for item in ctx.get(key, ()):
+            if not item.get("text") or not _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
+                continue
+            name = item[field]
+            digest = f"SHA-256: {item['sha256']}\n" if key == "evidence_files" else ""
+            if f"\n{label} ({name}):\n{digest}{item['text']}\n".encode() in original.task:
+                refs.update((name, hashlib.sha256(item["text"].encode()).hexdigest()))
+    for item in ctx.get("source_excerpts", ()):
+        if (not projection.strip_source_excerpts and _projections.attachment_visible_for_leaf(run, leaf, item["path"], projection=projection)
+                and _task_bytes(_render_source_excerpt_lines([item])) in original.task):
+            refs.add(f"{item['path']} L{item['start_line']}-L{item['end_line']}")
+    return refs
+
+
 def _context_lines(
     run: dict,
     path: str,
@@ -359,8 +383,14 @@ def _context_lines(
         lines.extend(["", f"review_scope: {ctx['extra']['review_scope']}"])
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         return [*lines, *_projections.render_blind_problem_brief_lines(run)]
+    if path == run.get("admission", {}).get("stop_on", {}).get("producer"):
+        lines.extend(["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "
+                      "labels (path Lstart-Lend), or Task MCP URIs you actually read in evidence_refs."])
     if ctx["goal"]:
         lines.extend(["", "Objective:", ctx["goal"]])
+    if (not _views.is_round_planner(run, leaf) and not _projections.should_render_reviewer_manifest(run, leaf, projection)
+            and (brief := _projections.admitted_problem_brief(run))):
+        lines.extend(["", "Problem Brief:", json.dumps(brief, sort_keys=True, ensure_ascii=False)])
     if ctx["task_text"]:
         lines.extend(["", "Task Instructions:", ctx["task_text"]])
     if ctx["task_file"] and _projections.attachment_entry_visible_for_leaf(

@@ -49,6 +49,7 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         experiment = [
             f"- Working incumbent HEAD: {head}",
             "- Optionally put up to two brief planner leads in the JSON response array advisory_observations.",
+            "- Advancement requires a matched gain from the host acceptance command and independent verification.",
         ]
         node = _task_context._round_node_states(run, dispatch_round).get(leaf["path"], {})
         if sample := node.get("campaign_time"):
@@ -241,7 +242,7 @@ def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
                       and leaf["path"] in {item["path"] for item in benchmark.run_slots(run)[1:]})
     if receipt_backed:
         lines.extend(_benchmark_feedback_lines(run, diagnostic))
-        notes = [note for note in notes if note["source"] != "loop-feedback"][-1:]
+        notes = [note for note in notes if note["source"] != "loop-feedback" or _projections.binding_note(note)]
     if notes:
         lines.extend(["", _projections.FEEDBACK_HEADING])
         if guard := _projections.reviewer_feedback_guard(leaf, notes, run["round"], receipt_backed, run=run):
@@ -324,6 +325,7 @@ def verify_opening_rendering(
         and not _grants.spilled_evidence(run["initial_context"])
         and ("owner_clock" not in run or (isinstance(attempt, OpeningAttempt) and attempt.context_bound))
         and not needs_projection_opening
+        and not _projections.admitted_problem_brief(run)
         and not _views.is_round_planner(run, leaf)
         and not _views.is_pre_writer_workspace_reader(run, leaf)
     ):
@@ -477,14 +479,12 @@ def _fit_leaf_task(
                 diagnostic=diagnostic,
                 round_evidence_dir=round_evidence_dir,
             )
-    notes = _projections.dispatch_notes(candidate_run, leaf)
-    while len(notes) > 1 and not _views.is_round_planner(run, leaf):
+    for reduced in _projections.reduced_feedback(candidate_run, leaf):
         try:
             _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _with_factual_tail_digest(candidate_run, leaf, task)
         except workflow_definitions.PromptCapacityError:
-            notes = notes[1:]
-            candidate_run = {**candidate_run, "feedback_notes": notes}
+            candidate_run = reduced
             task = build_leaf_task(
                 candidate_run,
                 leaf,
@@ -504,6 +504,8 @@ def _fit_leaf_task(
         detail = f" including upstream evidence from {sources}" if sources else ""
         if _views.is_round_planner(run, leaf):
             detail = " including the protected Experiment Ledger"
+        if any(_projections.binding_note(note) for note in _projections.dispatch_notes(candidate_run, leaf)):
+            detail += " including binding guidance or unresolved blockers"
         raise workflow_definitions.PromptCapacityError(
             f"Autopilot leaf {path} cannot fit its complete prompt{detail} "
             f"(compiled {actual_bytes} UTF-8 bytes > {eff_limit} limit, shortfall {max(0, actual_bytes - eff_limit)} bytes): {error}"

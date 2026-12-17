@@ -22,6 +22,7 @@ from fixtures import workflow_support as wf
 from fixtures.autopilot_support import (
     forge_check,
     forge_writer_check,
+    measurement_check,
     mutate_run,
     native_development_config,
     record_native_failure,
@@ -444,6 +445,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Push MFU above 40% with parity",
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo),
             "auto_accept": True,
         },
@@ -1422,21 +1424,29 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
             orphan_stop.parent, orphan_stop, stop_requested=lambda: True,
         )
 
-    # Oversized historical feedback notes trim oldest notes so latest feedback still dispatches cleanly.
+    # Evict generated narrative before operator guidance or unresolved blockers.
     develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
     composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
     tight_run = {
         **run,
         "config": {**run["config"], "budget": {**run["config"]["budget"], "max_prompt_bytes": 16_000}},
         "feedback_notes": [
+            {"round": 1, "source": "user", "note": "RETAIN_ORIGINAL_GOAL"},
+            {"round": 1, "source": "loop-feedback", "note": "OLD_METRICS" + ("旧" * 6000)},
+            {"round": 1, "source": "independent-reviewer", "note": "P1 preserve verification"},
             {"round": 1, "source": "independent-reviewer", "note": "OLD_" + ("旧" * 3000)},
             {"round": 2, "source": "independent-reviewer", "note": "LATEST_KEEP_ME"},
         ],
     }
     fitted = _tasks._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
     fitted_text = fitted.content.decode("utf-8")
+    assert "RETAIN_ORIGINAL_GOAL" in fitted_text and "P1 preserve verification" in fitted_text
     assert "LATEST_KEEP_ME" in fitted_text
     assert "OLD_" not in fitted_text
+    for note in ({"source": "user"}, {"source": "independent-reviewer", "severity": "P0"}):
+        tight_run["feedback_notes"] = [{"round": 1, **note, "note": "mandatory " * 3000}]
+        with pytest.raises(workflow_definitions.PromptCapacityError):
+            _tasks._fit_leaf_task(tight_run, composition, develop_leaf, ([], {}, None))
 
 
 _LINUX_WORKSPACE = pytest.mark.skipif(sys.platform != "linux", reason="Workspace capture and Task MCP require Linux")
@@ -4077,6 +4087,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             "workflow": "training-optimization-loop",
             "workspace_dir": str(repo),
             "goal": "Verify typed invalid_trial_feedback and review-only retry",
+            "acceptance_command": measurement_check(monkeypatch),
             "auto_accept": True,
             "budget": {"max_rounds": 1},
             "routing": {
@@ -4164,10 +4175,11 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     assert len(completed["settlement"]["measured_delta_summary"]) == 2048
 
 
-def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
-    tmp_path: Path,
+@pytest.mark.parametrize("requested", ["advance_incumbent", "discard_to_incumbent"])
+def test_trial_missing_view_preserves_candidate_for_reconciliation(
+    tmp_path: Path, requested: str,
 ) -> None:
-    """Legitimate host override from advance_incumbent persists downgrade_reason and emits trial_disposition_downgraded."""
+    """A missing snapshot is a host capture failure and must preserve the live candidate."""
     from ergora.autopilot.state import _events
 
     # End-to-end host override when workspace_repo_view is unavailable during capture.
@@ -4196,7 +4208,7 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
                 "decision": "request-changes",
                 "artifacts": {
                     "response": json.dumps({
-                        "candidate_disposition": "advance_incumbent",
+                        "candidate_disposition": requested,
                         "measured_candidate": cand_box["head"],
                         "comparator_commit": incumbent,
                         "measured_delta_summary": "Measured +15% gain.",
@@ -4212,25 +4224,18 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
             "project": "opt-demo",
             "workflow": "training-optimization-loop",
             "workspace_dir": str(repo),
-            "goal": "Verify downgrade_reason on host override",
+            "goal": "Preserve unreviewable candidate",
             "auto_accept": True,
             "budget": {"max_rounds": 1},
         },
         options=engine.StartOptions(leaf_runner=runner),
     )
-    assert run["status"] == "awaiting_acceptance"
-    settlement = run["settlement"]
-    assert settlement["candidate_disposition"] == "discard_to_incumbent"
-    assert settlement["requested_disposition"] == "advance_incumbent"
-    assert settlement["downgrade_reason"] == "missing_workspace_repo_view"
-    assert ws_identity.git_head(repo) == incumbent
-    run_dir = state.root / "autopilot" / "runs" / run["run_id"]
-    downgrade_events = [
-        ev for ev in _events._iter_events(run_dir)
-        if ev.get("event") == "trial_disposition_downgraded"
-    ]
-    assert len(downgrade_events) == 1
-    assert downgrade_events[0]["details"]["downgrade_reason"] == "missing_workspace_repo_view"
+    assert run["status"] == "needs_reconciliation" and "missing_workspace_repo_view" in run["stop_reason"]
+    assert not run.get("settlement") and run["working_incumbent_head"] == incumbent
+    assert ws_identity.git_head(repo) == cand_box["head"] != incumbent
+    events = _events._iter_events(_store.run_dir(state, run["run_id"]))
+    assert not any(ev["event"] == "trial_disposition_downgraded" for ev in events)
+    assert not subprocess.check_output(["git", "for-each-ref", "refs/ergora/abandoned/"], cwd=repo)
 
 
 def test_workspace_admission_rejects_dirty_tree_and_untracked_symlink_before_dispatch(

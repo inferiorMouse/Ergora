@@ -2,9 +2,11 @@
 
 [English](../PLAN.md) · 简体中文 · [文档索引](../README.zh-CN.md)
 
-修改前，请对照当前分支、工作树和近期提交，核对[协作规则](../../AGENTS.md)、本计划与当前交付记录。历史结果仅适用于原始范围。
+[协作约定](../../AGENTS.md) · 历史结果仅适用于原始范围。
 
 ## 当前交付
+
+[第一阶段](delivery/foundation-hardening.md#第一阶段)按叶节点独立设置推理强度，推进试验版本须有独立测量。[自动驾驶指南](operations/autopilot.md#优化试验)说明核验程序和对账方式。执行节点默认仍使用 `high`。
 
 [B 部分第一轮复核](delivery/foundation-hardening.md#b-部分)修复 Git 行数统计、符号链接预算和命令行短写问题。所选 1,040 项测试和 116 项补充检查全部通过。
 
@@ -22,9 +24,7 @@
 
 [故障与资料查询核验](delivery/graph-execution.md#故障与资料查询核验)在记录提案前重新读取回执，公网资料连通性探测只连接已核验的地址。控制台按工具能力显示网址观察表单。
 
-[计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档，超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当前基线。[Linux 测试分组](delivery/site-and-wheel.md#linux-测试分组)现将 94 个模块分为 6 组。
-
-第二阶段 A 已接入[测试质量提示](delivery/foundation-hardening.md#自动测试质量提示)，测试 AST 上限为 80K。第二阶段 B 将依据 W0 测量分批整改。
+[计划 A 第十轮整改](delivery/graph-execution.md#审查轮次存储)已处理交换模型复核提出的七项问题。审查轮次元数据和每位审查人的结果分别归档，超限或无效响应可在验收时中止，轮次损坏时 STOP 仍取消原任务。[测试治理第一阶段](delivery/bundled-presets.md#测试治理第一阶段)记录当时的基线。[Linux 测试分组](delivery/site-and-wheel.md#linux-测试分组)现将 94 个模块分为 6 组。
 
 [逐条裁决与大型审查](delivery/graph-execution.md#逐条裁决与大型审查)在复核前核对原始回执和审批日志。[后续审查与工作区经验](delivery/graph-execution.md#后续审查与工作区经验)保留默认模型轮换，排除不完整的修复证据。
 
@@ -62,7 +62,7 @@
 
 压缩索引能处理超大整数与混合换行符，比较完整配置值，并披露非常规测试文件的遗漏。热点报告优先保留排名结果，工作区候选变更后会省略过期的材料包提示。切换前的在审材料包必须重新准备。[本地验证记录](delivery/foundation-hardening.md#自动测试质量提示)
 
-[架构检查](delivery/foundation-hardening.md#架构边界)覆盖跨包私有导入、核心调度与预设隔离、模块行数上限、过期标记及 SQLite 版本写入归属。
+当时的[架构检查](delivery/foundation-hardening.md#架构边界)覆盖跨包私有导入、核心调度与预设隔离、模块行数上限、过期标记及 SQLite 版本写入归属。
 
 自动驾驶支持跨运行工程复审、补丁索引和三种冻结源码视图的按需读取。
 
@@ -102,7 +102,7 @@
 
 Agent 执行记录保存提供方报告的模型、用量及其来源摘要。独立 SDK 通知可以延长静默叶节点的空闲等待时间，直到原定的截止时间。[交付记录](delivery/graph-execution.md#适配器遥测与空闲超时)
 
-仓库的 Ruff 检查已覆盖 Python 示例，并检查评估、复盘和 RSI 策略模块的复杂度。Autopilot 时序测试使用注入的时钟核对重试耗时，并在驱动器结算之前核实原生进程的取消结果。[源码交付记录](delivery/foundation-hardening.md#评估模块规范与-autopilot-时序)
+该版本的 Ruff 检查覆盖 Python 示例，并检查评估、复盘和 RSI 策略模块的复杂度。Autopilot 时序测试使用注入的时钟核对重试耗时，并在驱动器结算之前核实原生进程的取消结果。[源码交付记录](delivery/foundation-hardening.md#评估模块规范与-autopilot-时序)
 
 监管者对话将批准操作绑定到显示的决策 ID。CLI 和 HTTP 预览报告所选叶节点的实际绑定。移除定时调研和自动 Skill 搜索后，仍可手动调研与评价 Skill。Linux 源码验证通过 2,047 个不同用例，跳过 2 个。[交付记录](delivery/graph-execution.md#操作者决策与执行路由预览)
 
@@ -135,4 +135,4 @@ Autopilot 将完整轮次和局部修订前的轮次快照存入按摘要寻址�
 - 真实服务恢复、原生平台行为、模型效果以及真实 GPU 负载与性能需要各自独立的实测证据。
 - 源码检查、安装后 wheel、线上常驻服务、真实模型与实验表现以及候选自身触发的 CI 各自认证不同范围，不能互相替代。
 
-请配合使用[任务索引](../README.zh-CN.md)、[源码所有权地图](architecture/module-map.md)和[组件变更协议](architecture/component-change-protocols.md)。当状态、校验结果、架构决策或模块所有权变化时，请同步更新本页与活动交付记录。切勿将凭据、运行期数据或特定机器路径写入公开文档。
+请配合使用[任务索引](../README.zh-CN.md)、[源码所有权地图](architecture/module-map.md)和[组件变更协议](architecture/component-change-protocols.md)。切勿将凭据、运行期数据或特定机器路径写入公开文档。

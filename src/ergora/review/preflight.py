@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 from ergora._paths import DATA_ROOT
@@ -88,26 +89,55 @@ def _checks(document: dict, expected: dict) -> list[dict]:
     return normalized
 
 
+def _excerpt(row: dict) -> dict:
+    """Keep status and a stable identifier even when the check details overflow."""
+    detail = dict(row)
+    if message := row.get("message"):
+        raw = message.encode()
+        if len(raw) > 1024:
+            detail["message"] = raw[:1024].decode("utf-8", errors="ignore") + "…"
+    if len(canonical_json_bytes(detail)) <= 2048:
+        return detail
+    identity = {key: row[key] for key in ("check_id", "status", "report_sha256") if key in row}
+    if len(canonical_json_bytes(identity)) > 2048:
+        raw = row["check_id"].encode()
+        prefix = raw[:256].decode("utf-8", errors="ignore")
+        identity["check_id"] = f"{prefix}… [sha256={sha256_bytes(raw)}]"
+    return identity
+
+
 def summarize(rows: list[dict]) -> dict:
-    """Keep the longest deterministic prefix including the exact encoded omissions count."""
-    encoded = sorted(canonical_json_bytes(row) for row in rows)
+    """Prioritize failures and count every observation, including rows that cannot fit."""
+    counts = Counter(row["status"] for row in rows)
+    summary = {"items": [], "omitted": len(rows), "status_counts": dict(counts)}
+    priority = {"failed": 0, "error": 0, "blocked": 0, "unknown": 1, "skipped": 1, "passed": 2}
+    ordered = sorted((_excerpt(row) for row in rows), key=lambda row: (priority[row["status"]], canonical_json_bytes(row)))
     used = 0
-    for index, raw in enumerate(encoded):
-        used += len(raw) + int(index > 0)
-        if used + len(canonical_json_bytes({"items": [], "omitted": len(rows) - index - 1})) > SUMMARY_BYTES:
-            return {"items": [json.loads(item) for item in encoded[:index]], "omitted": len(rows) - index}
-    return {"items": [json.loads(item) for item in encoded], "omitted": 0}
+    items = []
+    for row in ordered:
+        size = len(canonical_json_bytes(row)) + bool(items)
+        remaining = len(rows) - len(items) - 1
+        if used + size + len(canonical_json_bytes({**summary, "omitted": remaining})) <= SUMMARY_BYTES:
+            items.append(row)
+            used += size
+    return {**summary, "items": items, "omitted": len(rows) - len(items)}
 
 
 def verify(bundle: dict, expected: dict) -> None:
     validation.validate(bundle, _SCHEMA, "Review preflight")
     _check_identity(bundle, expected)
-    if not bundle["evidence_sha256"] and (not bundle["unavailable"] or bundle["summary"]["items"]):
-        raise ValueError("Review preflight missing report digests")
-    if len(canonical_json_bytes(bundle["summary"])) > SUMMARY_BYTES:
-        raise ValueError("Oversized review preflight summary")
     if bundle["bundle_sha256"] != canonical_sha256({k: v for k, v in bundle.items() if k != "bundle_sha256"}):
         raise ValueError("Review preflight digest mismatch")
+    if not bundle["evidence_sha256"] and (not bundle["unavailable"] or bundle["summary"]["items"]):
+        raise ValueError("Review preflight missing report digests")
+    summary = bundle["summary"]
+    counts = Counter(summary["status_counts"])
+    if (sum(counts.values()) != len(summary["items"]) + summary["omitted"]
+            or Counter(row["status"] for row in summary["items"]) - counts
+            or any(row.get("report_sha256") not in bundle["evidence_sha256"] for row in summary["items"])):
+        raise ValueError("Review preflight counts or report references differ from evidence")
+    if len(canonical_json_bytes(summary)) > SUMMARY_BYTES:
+        raise ValueError("Oversized review preflight summary")
 
 
 def read(path: Path, expected: dict) -> dict:
@@ -153,7 +183,7 @@ def import_preflight(packet: Path, output: Path, *, sarif: list[Path], checks: l
             remaining -= len(raw)
             digest, items = _report(raw, kind, expected)
             digests.append(digest)
-            rows.extend(items)
+            rows.extend({**item, "report_sha256": digest} for item in items)
     bundle = {**expected, "schema_version": 1, "provenance": "operator_attestation", "authority_effect": "none",
               "evidence_sha256": sorted(digests), "unavailable": missing if digests else max(1, missing),
               "summary": summarize(rows)}

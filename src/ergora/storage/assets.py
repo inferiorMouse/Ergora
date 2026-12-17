@@ -251,8 +251,10 @@ def _publisher_pending_name(destination_name: str) -> str:
 def _publish_lock_at(directory_fd: int):
     import fcntl
 
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-    lock_fd = os.open('.publish.lock', flags, 0o600, dir_fd=directory_fd)
+    # The directory itself is the stable lock identity. Reopen it for an independent
+    # lock owner even if two writers share an O_PATH descriptor. A sibling lock file
+    # would become spurious content in sealed source and review-packet inventories.
+    lock_fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory_fd)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:

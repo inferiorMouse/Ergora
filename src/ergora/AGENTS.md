@@ -1,6 +1,6 @@
 # Source changes
 
-Before changing an implementation or its configuration, read the [component change protocols](../../docs/architecture/component-change-protocols.md#choose-the-actual-change-point) and locate the semantic owner in the [module map](../../docs/architecture/module-map.md). Follow the real configuration, construction, caller, result, and recovery path before editing.
+[Component contracts](../../docs/architecture/component-change-protocols.md#choose-the-actual-change-point) and the [module map](../../docs/architecture/module-map.md) identify the owners of configuration, invocation, results and recovery.
 
 - Agent backends and issue providers: [agents and external sources](../../docs/architecture/component-change-protocols.md#agents-and-external-sources). Each implementation family owns its contract, construction, and local registration.
 - Definitions, Skills, MCP, presets, and complete assets: [definitions and complete resources](../../docs/architecture/component-change-protocols.md#definitions-and-complete-resources).

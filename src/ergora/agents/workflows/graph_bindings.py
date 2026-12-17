@@ -16,6 +16,7 @@ from ergora.definitions import bundles, workflows
 from ergora.definitions.graph_contracts import RouteBlocked, fixed_check_review
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.state import State
 
 
@@ -79,7 +80,6 @@ class RoundOptions:
     modes: dict = field(default_factory=dict)
     resolved_timeouts: dict = field(default_factory=dict)
     mode_paths: frozenset[str] = frozenset()
-    report_effort: bool = False
     fixtures: dict = field(default_factory=dict)
 
     backend_overrides: object = None
@@ -89,7 +89,7 @@ class RoundOptions:
 
     def __post_init__(self):
         if self.route == "standalone":
-            contracts.validate(self.timeout, {'type': 'integer', 'minimum': 1, 'maximum': 3600}, 'Workflow timeout')
+            contracts.validate(self.timeout, {'type': 'integer', 'minimum': 1, 'maximum': MAX_AGENT_WALL_SECONDS}, 'Workflow timeout')
             contracts.validate(self.max_prompt_bytes, contracts.COMPOSITION_INPUT['properties']['max_prompt_bytes'], 'Input byte limit')
             if self.recoverable and self.codex_config is not None:
                 raise ValueError('Recoverable graphs do not support an explicit Codex configuration')
@@ -131,7 +131,7 @@ def select_graph_leaf_binding(project, leaf, overrides, routing: RoundOptions):
 def _resolve_graph_leaf_bindings(composition, project, routing: RoundOptions):
     leaves = {item['path']: item for item in composition['instances'] if item['kind'] == 'agent'}
     overrides = _validate_graph_overrides(routing.backend_overrides, leaves)
-    if not (overrides or routing.use_project_bindings or routing.allow_provider_switch):
+    if not (overrides or routing.use_project_bindings or routing.allow_provider_switch or routing.codex_config):
         return None
     reason = routing.backend_reason.strip() if isinstance(routing.backend_reason, str) else ''
     if routing.allow_provider_switch and not reason:
@@ -140,9 +140,12 @@ def _resolve_graph_leaf_bindings(composition, project, routing: RoundOptions):
     for path, leaf in leaves.items():
         binding, source = select_graph_leaf_binding(project, leaf, overrides, routing)
         mode = binding.pop('mode', None)
+        selected = any(selector in overrides for selector in (path, f"role:{leaf['role']}", '*'))
+        requested = components.binding_effort(binding) if selected else None
         resolved[path] = {
             **({'mode': mode} if mode is not None else {}),
-            'binding': binding,
+            'binding': backends.effective_leaf_binding(binding, routing.codex_config, mode or routing.mode),
+            'requested_effort': requested,
             'reason': reason or source,
             'allow_provider_switch': bool(routing.allow_provider_switch),
         }
@@ -257,14 +260,6 @@ def _preflight_graph(composition, inputs, selection: RoundOptions, leaf_bindings
     return encoded, fixed, options
 
 
-def effective_leaf_model(binding, codex_config, mode):
-    """Resolve a model delegated to an explicit inference config at the native selection boundary."""
-    if binding.get("model") or binding["tool"] != "codex" or codex_config is None:
-        return binding.get("model")
-    adapter = backends.for_binding(binding, {"codex": {"config": codex_config}})
-    return (adapter.inference_routing(mode) or {}).get("effective_model")
-
-
 def _autopilot_bindings(project, leaves, options):
     selections = []
     for leaf in leaves:
@@ -290,24 +285,21 @@ def _autopilot_bindings(project, leaves, options):
     for leaf, route, binding, source, mode in selections:
         path, tool = leaf["path"], binding["tool"]
         try:
-            if model := effective_leaf_model(binding, route["codex_config"], mode):
-                binding = {**binding, "model": model}
+            binding = backends.effective_leaf_binding(binding, route["codex_config"], mode)
             run_admission.preflight_graph_leaf(
                 leaf, route["codex_config"], binding=binding,
                 allow_provider_switch=route["allow_provider_switch"], mode=mode,
             )
         except (OSError, ValueError) as error:
             raise ValueError(f"Autopilot leaf {path} (role={leaf['role']}) cannot use {tool} in {mode}: {error}") from error
-        row: dict = {"path": path, "tool": tool, "source": source, "mode": mode}
-        if options.report_effort:
-            spec = components.tool_effort_spec(tool)
-            row.update(requested_effort=route["effort"], effective_effort=binding.get(spec[0]) if spec else None)
+        row: dict = {"path": path, "tool": tool, "source": source, "mode": mode,
+                     "requested_effort": route["effort"], "effective_effort": components.binding_effort(binding)}
         if options.mode_paths:
             row["mode_source"] = "routing.node_overrides" if path in options.mode_paths else "mode"
         if "model" in binding:
             row["model"] = binding["model"]
         admitted.append(row)
-        pins[path] = {"binding": binding, "mode": mode}
+        pins[path] = {"binding": binding, "mode": mode, "requested_effort": route["effort"]}
     return admitted, pins
 
 
@@ -373,7 +365,15 @@ def bind_round_options(composition, inputs, options: RoundOptions, *, native: tu
     bindings = _resolve_graph_leaf_bindings(composition, project, options)
     encoded, fixed, receipt = _preflight_graph(composition, inputs, options, bindings)
     tools = workflow_tools.admit_tools(state, project, composition, inputs, options.allowed_tools)
-    rows = [{"instance": node["path"], "role": node["role"], "mode": graph_inputs._leaf_mode(node["path"], bindings, options.mode),
-             **{k: v for k, v in graph_inputs._expected_leaf_binding(node, bindings).items()
-                if k in ("tool", "model", "effort", "reasoning_effort")}} for node in leaves if node["kind"] == "agent"]
+    rows = []
+    for node in leaves:
+        if node["kind"] != "agent":
+            continue
+        path = node["path"]
+        mode = graph_inputs._leaf_mode(path, bindings, options.mode)
+        binding = graph_inputs._expected_leaf_binding(node, bindings)
+        rows.append({"instance": path, "role": node["role"], "mode": mode,
+                     "requested_effort": bindings[path]["requested_effort"] if bindings else None,
+                     "effective_effort": components.binding_effort(binding),
+                     **{k: v for k, v in binding.items() if k in ("tool", "model", "effort", "reasoning_effort")}})
     return BoundRoundOptions(rows, cap, tools, encoded_inputs=encoded, fixed_review=fixed, receipt_options=receipt)

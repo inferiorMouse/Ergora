@@ -14,7 +14,7 @@ from typing import Any, NamedTuple
 from ergora.autopilot.policy._types import MAX_RUN_STATE_BYTES
 from ergora.autopilot.state import _records
 from ergora.definitions import graph_contracts
-from ergora.evidence.workspace import capture_complete
+from ergora.evidence.workspace import capture_complete, evidence_exclusion
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.review import findings, tiering
 from ergora.storage.assets import (
@@ -99,6 +99,40 @@ def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     )
 
 
+def trial_exclusion(writer: dict, review: dict) -> dict:
+    """Either original participant can disclose an incomplete or aborted trial."""
+    return {**evidence_exclusion(writer), **evidence_exclusion(review.get("trial") or {})}
+
+
+def advancement_measurement(run: dict, receipt: dict, trial: dict) -> str | None:
+    """Require a sealed, passing measurement of this pair, independent of the review text."""
+    check = receipt.get("acceptance_check") or {}
+    candidate, comparator = receipt.get("round_end_head"), receipt.get("round_start_head")
+    digest = check.get("stdout_sha256")
+    verifier = (run.get("admission", {}).get("acceptance_command") or {}).get("verifier_sha256")
+    if (not isinstance(verifier, str) or not re.fullmatch("[0-9a-f]{64}", verifier)
+            or check.get("verifier_sha256") != verifier
+            or not candidate or not comparator or candidate == comparator
+            or any(evidence_exclusion(row) for row in (trial, receipt, check))
+            or trial.get("candidate_disposition") != "advance_incumbent"
+            or trial.get("measured_candidate") != candidate or trial.get("comparator_commit") != comparator
+            or (receipt.get("workspace_repo_view") or {}).get("commit") != candidate
+            or check.get("measured_gain") is not True or check.get("passed") is not True
+            or check.get("head") != candidate or check.get("stdout_truncated") is not False
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        return None
+    return digest
+
+
+def verified_advance(run: dict, settlement: dict, receipt: dict, review: dict) -> bool:
+    measurement = advancement_measurement(run, receipt, review)
+    return (measurement is not None and not evidence_exclusion(settlement)
+            and settlement.get("candidate_disposition") == "advance_incumbent"
+            and settlement.get("measurement_sha256") == measurement
+            and settlement.get("measured_candidate") == receipt["round_end_head"]
+            and settlement.get("comparator_commit") == receipt["round_start_head"])
+
+
 def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> tuple[str | None, int | None]:
     """Reconstruct the opening commit and its capture round, including explicit rollbacks."""
     head = run["initial_context"].get("workspace_baseline_head")
@@ -116,6 +150,8 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
                     or settlement["review_sha256"] != entry["node_states"][slots.reviewer]["output_sha256"]):
                 raise ValueError("Experiment history differs from the verified trial")
             if settlement["candidate_disposition"] == "advance_incumbent":
+                if not verified_advance(run, settlement, receipt, settlement):
+                    raise ValueError("Experiment history lacks a verified measurement for advancement")
                 head, source = settlement["measured_candidate"], entry["round"]
             if settlement["working_incumbent_head"] != head:
                 raise ValueError("Experiment history differs from the settled incumbent")
@@ -124,7 +160,7 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
     return head, source
 
 
-def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_contracts.TrialRoles) -> bool:
+def _non_advancing_trial(entry: dict, head: str, number: int, slots: graph_contracts.TrialRoles) -> bool:
     trial = entry.get("settlement") or {}
     disposition = trial.get("candidate_disposition")
     non_advancing = (
@@ -133,10 +169,7 @@ def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_co
     )
     if (entry.get("partial") or trial.get("round") != number or not non_advancing
             or trial.get("working_incumbent_head") != head or trial.get("comparator_commit") != head
-            or trial.get("downgrade_reason") or trial.get("evidence_incomplete")):
-        return False
-    delta = trial.get("measured_delta_summary")
-    if not isinstance(delta, str) or not delta.strip():
+            or trial.get("downgrade_reason") or evidence_exclusion(trial)):
         return False
     nodes = entry.get("node_states") or {}
     writer = nodes.get(slots.writer) or {}
@@ -149,7 +182,7 @@ def _measured_non_advancing(entry: dict, head: str, number: int, slots: graph_co
 
 
 def stagnation_advisory(run: dict) -> dict | None:
-    """Count consecutive verified non-advancing trials (discards or falsified diagnostics) against the same incumbent."""
+    """Count settled non-advancing trials. This advisory never certifies a measured gain."""
     head = run.get("working_incumbent_head")
     if not head or not (slots := trial_slots(run)):
         return None
@@ -157,7 +190,7 @@ def stagnation_advisory(run: dict) -> dict | None:
     restart = max((item["new_round"] for item in run.get("rollback_history", ())), default=1)
     for entry in (run, *reversed(run.get("round_history", ()))):
         number = run["round"] - count
-        if number < restart or not _measured_non_advancing(entry, head, number, slots):
+        if number < restart or not _non_advancing_trial(entry, head, number, slots):
             break
         count += 1
     if count < 2:
@@ -182,12 +215,13 @@ def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
             continue
         ledger["trajectory"].append({k: trial[k] for k in (
             "round", "candidate_disposition", "measured_candidate", "comparator_commit", "measured_delta_summary",
-        )})
+            "outcome_reason", "evidence_incomplete", "measurement_sha256",
+        ) if k in trial})
         if "downgrade_reason" in trial:
             ledger["trajectory"][-1].update(
                 requested_disposition=trial["requested_disposition"], downgrade_reason=trial["downgrade_reason"],
             )
-        if trial["falsified_constraints"]:
+        if trial["falsified_constraints"] and not evidence_exclusion(trial):
             ledger["falsified_constraints"].append({k: trial[k] for k in (
                 "round", "review_sha256", "artifact_sha256", "falsified_constraints",
             )})

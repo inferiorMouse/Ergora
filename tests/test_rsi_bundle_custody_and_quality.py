@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -782,8 +783,17 @@ def _assess_pause_and_abort(state, capsys, run, adoption):
 
 @requires_landlock
 @pytest.mark.parametrize("scenario", ["first", "reserved", "round_two", "reopen", "transport", "writer"])
-def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, capsys, scenario):
-    state, _, _ = lab
+def test_prelaunch_timeout_preserves_completed_exposure_on_pause_and_abort(lab, capsys, scenario, request):
+    state, _, folder = lab
+    if scenario == "writer":
+        staged = request.getfixturevalue("source_task_mcp")
+        # Isolated probes must use the staged checkout even when another installation is visible.
+        (folder / "ergora.py").write_text("raise RuntimeError('unexpected import from cwd')\n")
+        origin = subprocess.check_output(
+            [sys.executable, "-I", "-c", "import ergora; print(ergora.__file__)"],
+            cwd=folder, env={**os.environ, "PYTHONPATH": str(folder)}, text=True,
+        )
+        assert Path(origin.strip()).is_relative_to(staged)
     adoption, config = _incident_workflow(lab, capsys, writer=scenario == "writer")
     tick = 1000.0
     target_round = 2 if scenario == "round_two" else 1

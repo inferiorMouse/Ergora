@@ -178,7 +178,7 @@ def _training_run_config(
         "mode": "text-only",
         "goal": "Reduce forward-pass latency with bounded paired A/B verification",
         "auto_accept": auto_accept,
-        "budget": {"wall_seconds": 60, "leaf_timeout_seconds": 15, "max_rounds": 2},
+        "budget": {"max_rounds": 2},
         "routing": {
             "backend": "codex",
             "model": "gpt-6.2-sol",
@@ -294,6 +294,33 @@ def test_resume_final_checkpoint_respects_review_requirement(
         assert accepted["acceptance_report"]["all_reviews_approved"] is False
 
 
+@pytest.mark.parametrize(("action", "requirement"), [
+    ("revise", "required"), ("extend", "required"), ("revise", "advisory"),
+])
+def test_operator_revision_preserves_required_blockers_alongside_user_note(tmp_path, monkeypatch, action, requirement):
+    state, _ = _handoff_project(tmp_path)
+    workflow = _install_single_reviewer_workflow(state, tmp_path, requirement)
+    config = _training_run_config(workflow=workflow)
+    if action == "extend":
+        config["budget"]["max_rounds"] = 1
+    problem = "P1 Preserve the authenticated receipt across retries"
+    guidance = "Keep the retry budget unchanged"
+    log = _install_inprocess_backends(tmp_path, monkeypatch, request_first_revision=True,
+                                       reviewer_response="details\n" * 2000 + problem)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "awaiting_acceptance" and run["round"] == 1
+    revised = engine.decide_run(
+        State(state.root), run["run_id"], action, engine.DecisionOptions(
+            note=guidance, max_rounds=2 if action == "extend" else None,
+            expected_decision_id=run["pending_decision"]["decision_id"],
+        ),
+    )
+    assert revised["status"] == "awaiting_acceptance" and revised["round"] == 2
+    first, second = [json.loads(line)["prompt"] for line in log.read_text().splitlines()]
+    assert guidance in second and guidance not in first and problem not in first
+    assert (problem in second) is (requirement == "required")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
 @pytest.mark.parametrize("transition", ["checkpoint", "decision", "advance"])
 def test_final_acceptance_rejects_conflicting_review_requirement(
@@ -370,6 +397,59 @@ def test_final_checkpoint_verifies_frozen_manifest_digest(tmp_path: Path, monkey
 
     with pytest.raises(ValueError, match="frozen manifest digest mismatch"):
         engine.set_checkpoint(state, run_id, "final_accept", mode="auto")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
+@pytest.mark.parametrize("auto,malformed", [(True, "architecture"), (False, "architecture"), (True, "correctness")])
+def test_mixed_review_quarantines_only_advisory_gaps(tmp_path, monkeypatch, auto, malformed):
+    from fixtures import workflow_support
+
+    from ergora.definitions import agents
+
+    state, _ = _handoff_project(tmp_path)
+    agent = agents.import_bundle(state, workflow_support.EXAMPLES / "agents/architecture-reviewer")
+    ref = workflow_support.ref(agent, "agent")
+    doc = workflow_support.definition("mixed-review", [
+        workflow_support.leaf("correctness", ref),
+        {**workflow_support.leaf("architecture", ref), "review_requirement": "advisory"},
+    ])
+    doc["response_contract"] = "engineering-review-v1"
+    workflow_definitions.import_bundle(state, workflow_support.write_bundle(tmp_path / "workflow", doc))
+
+    def review(prompt):
+        clean = json.dumps({"findings": [], "evidence": [], "limitations": []})
+        response = "invalid" if f"Target Leaf: root/{malformed} " in prompt else clean
+        return {"summary": "Reviewed", "decision": "approve", "artifacts": {"response": response}}
+
+    _install_inprocess_backends(tmp_path, monkeypatch, review=review)
+    run = engine.start_run(state, raw_config=_training_run_config(auto_accept=auto, workflow=doc["id"]))
+    run_id = run["run_id"]
+    report = run["acceptance_report"]
+    assert [r["node"] for r in report["review_verdicts"] if r.get("review_contract_gap")] == [malformed]
+    if malformed == "correctness":
+        assert not report["all_reviews_approved"] and run["status"] == "awaiting_acceptance"
+        assert "approve" not in run["pending_decision"]["options"]
+        with pytest.raises(ValueError):
+            engine.decide_run(state, run_id, "approve")
+        return
+    assert report["all_reviews_approved"]
+    advisory = next(item for item in report["review_verdicts"] if item["node"] == "architecture")
+    assert advisory["verdict"] == "unknown"
+    assert next(item for item in report["leaf_results"] if item["node"] == "root/architecture")["verdict"] == "approve"
+    if not auto:
+        assert run["status"] == "awaiting_acceptance"
+        run = engine.decide_run(state, run_id, "approve")
+    assert run["status"] == "completed"
+    projection = observer_input.read_incident_projection(state, run_id)
+    assert projection["completeness"] == "verified"
+    assert projection["outcome"]["all_reviews_approved"] is True
+    assert projection["outcome"]["verdicts"]["root/architecture"] == "unknown"
+    accepted = handoff.export_execution_handoff(state, run_id, kind="development-work")["acceptance"]
+    assert accepted["all_reviews_approved"] and accepted["review_verdicts"] == report["review_verdicts"]
+    index = report["review_verdicts"].index(advisory)
+    mutate_run(state, run_id, lambda d: d["acceptance_report"]["review_verdicts"][index].update(verdict="approve"))
+    with pytest.raises(ValueError, match="review_verdicts"):
+        handoff.export_execution_handoff(state, run_id, kind="development-work")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
@@ -3437,9 +3517,16 @@ print(json.dumps(dict(type="result", structured_output=result, is_error=False)))
         assert run["acceptance_report"]["measured_adoption_eligible"] is False
         assert "approve" not in run["pending_decision"]["options"]
     if case in ("max-refs", "owner-boundary-1"):
-        size = _json_values(settled["rounds"][-1])
-        logging.getLogger(__name__).info("%s round values=%d", case, size)
-        assert size == (108_201 if case == "max-refs" else 99_901)
+        current = settled["rounds"][-1]
+        logging.getLogger(__name__).info("%s round values=%d", case, _json_values(current))
+        # A whole round may cross the JSON tree limit. Each archived review must reopen independently.
+        if case == "max-refs":
+            with pytest.raises(ValueError, match="review round"):
+                assets.check_document_tree(current, "review round")
+        else:
+            assets.check_document_tree(current, "review round")
+        for review in current["reviews"]:
+            assets.check_document_tree(review, "review entry")
     _check_review_storage(state, run, case)
     action = "abort" if case in ("abort", "measured-adoption") else "approve"
     options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]) if owner else None
@@ -3722,7 +3809,7 @@ def test_engineering_review_ledger_status_preserves_linked_scope(
     attempt = accepted["node_states"]["root/correctness"]["last_run_id"]
     scope = state.root / "runs" / f"{attempt}.scope.json"
     lock = scope.parent / ".publish.lock"
-    lock.unlink(missing_ok=True)
+    assert not lock.exists()
     other = scope.with_suffix(".second")
     other.hardlink_to(scope)
     before = set(scope.parent.iterdir())

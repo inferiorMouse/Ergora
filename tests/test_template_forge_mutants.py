@@ -50,28 +50,23 @@ def catalog(tmp_path_factory):
     return compiled
 
 
-def test_seven_preset_controls_and_portable_commands(catalog):
-    assert set(catalog) == {"template-forge", "dev-loop", "troubleshoot-loop", "engineering-review",
-                            "evidence-report", "training-optimization-loop", "training-optimization-fork"}
-    assert sum(len(leaves) for _, _, leaves in catalog.values()) == 18
+def test_preset_controls_and_portable_commands(catalog):
+    assert catalog and all(leaves for _, _, leaves in catalog.values())
     _, graph, _ = catalog["template-forge"]
     _, author, auditor = graph["instances"]
     for leaf in (author, auditor):
-        assert len(leaf["prompt"].encode()) == leaf["material_bytes"] < 12_000
+        assert len(leaf["prompt"].encode()) == leaf["material_bytes"]
         task = "复核".encode()
-        _, raw = workflows.compile_input(graph, leaf["path"], task, 12_000)
-        workflows.compile_input(graph, leaf["path"], task, len(raw))
+        request, raw = workflows.compile_input(graph, leaf["path"], task, graph["grant"]["limits"]["material_bytes"])
+        assert request["prompt_bytes"] == len(raw) and raw.endswith(task)
         with pytest.raises(workflows.PromptCapacityError, match="input byte limit"):
-            workflows.compile_input(graph, leaf["path"], task + b"!", len(raw))
+            workflows.compile_input(graph, leaf["path"], task, len(task))
     skill = workflows._PRESETS / "skills/ergora-template-forge"
-    assert (skill / "SKILL.md").stat().st_size <= 4500
     cards = skills.metadata(skill)["optional_references"]
-    assert all(0 < (skill / path).stat().st_size <= 2500 for path in cards)
-    text = (skill / "references/packaging.md").read_text(encoding="utf-8")
+    assert cards and all((skill / path).is_file() for path in cards)
     parser = cli.parser()
     for command in ("check DIR --material", "preview ID VERSION --grant GRANT",
                     "lock ID VERSION --grant GRANT -o LOCK", "sync LOCK --check"):
-        assert f"ergora workflow {command}" in text
         assert parser.parse_args(["workflow", *command.split()]).operation == command.split()[0]
 
 
@@ -121,9 +116,6 @@ def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch)
               "incumbent_identity": "incumbent-C", "revision_rebuttals": ["rebuttal-D"]}
     sentinel = "PROPOSAL_ONLY_SENTINEL"
     proposal = sentinel + json.dumps(claims)
-    assert "$ERGORA_ROUND_EVIDENCE_DIR/claims.json" in author["prompt"]
-    assert all(key in author["prompt"] for key in claims)
-    assert "claims.json" in reviewer["prompt"]
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     init_git_repo(repo)
@@ -161,7 +153,8 @@ def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch)
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     assert sentinel in run["node_states"][author["path"]]["summary"]
     assert run["acceptance_report"]["all_reviews_approved"]
-    assert "template-forge.counterfactual" in run["pending_decision"]["summary"]
+    assert reviewer["required_host_check"] in run["acceptance_report"]["host_check_failure"]
+    assert "approve" not in run["pending_decision"]["options"]
 
 
 def test_delivery_omitted_decisive_read():

@@ -6,7 +6,7 @@ English · [简体中文](../zh-CN/architecture/testing.md) · [Documentation](.
 
 Run `python -m pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py`. These suites check public hygiene, bilingual files and links, CLI parity, write ownership, Ruff/Pyright targets and acyclic imports across modules, directories and top-level packages. Graph and job tests exercise STOP, bounded rounds, original-ID recovery and executor cleanup. Prompt tests compare the actual shared bytes and per-attempt measurements. [Source map](module-map.md)
 
-`tests/architecture/sloc_ratchet.json` lists only production modules above 600 lines. The count includes docstrings and excludes blank and comment-only lines. For decomposed modules, `complexity_ratchet.json` limits inherited Ruff findings by function and rule. Tighten the recorded value on improvement and remove the entry when the function meets the threshold.
+File size, complexity and test maintenance costs can guide review. Run `python scripts/dev/sync_presets.py --check --diagnostics` to see total Skill bytes and the size of repeated paragraphs. CI checks the standard Ruff rules, Pyright and actual dependency boundaries.
 
 ## Extend one failure to related cases
 
@@ -31,11 +31,7 @@ Each worker may stage immutable inputs once for read-only reuse. Create writable
 
 ## Mechanical source checks
 
-`test_suite_hygiene` compares source against the temporary `tests/architecture/test_hygiene_baseline.json` exactly. New entries, increases and stale allowances fail. Lower counts or remove entries alongside cleanup. Never add or raise them.
-
-- New synchronous and asynchronous `test_*` functions have a 150-line cap. Existing 151–250 line cases are listed by file and symbol. The absolute ceiling is 250 lines.
-- Count literal production `_private` patches by file and target for `patch`, `patch.object`, `monkeypatch.setattr` and its context aliases. Exclude same-file helpers and dunder methods. Reviewed syscall and concurrency injections still count.
-- For `ValueError`, `TypeError`, `RuntimeError`, `OSError`, `Exception` or `BaseException`, including tuples containing any of them, use a precise `pytest.raises` match or capture and inspect the exception to verify the rejection. For every exception, `match=` forbids `""`, `".*"`, `".+"`, `"^.*$"` and `"^.+$"`. Ruff `PT011` requires a match only for the last two classes.
+- Check the reason for a rejection. Ruff rule `PT011` requires a match for `Exception` and `BaseException`.
 - `xfail_strict` fails unexpected passes. Isolate optional dependency skips in separate integration tests so core checks always run.
 
 ## Installed-wheel qualification

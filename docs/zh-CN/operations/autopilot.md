@@ -146,6 +146,43 @@ ergora resolve OP_ID --complete --note "外部训练作业已完成"
 
 每次决策都记录为 `external_operation_resolved` 事件。再次运行 `advance` 将结果应用到图中。前缀 `r` 同时匹配 `run` 和 `resolve`，运行类命令请用 `run` 或 `ru`。
 
+## 优化试验
+
+内置执行节点默认使用 `high`。要仅为执行节点开启持续推理，可在运行配置中单独指定其路由。
+
+```yaml
+routing:
+  node_overrides:
+    root/execute:
+      backend: codex
+      model: gpt-6.3-astra
+      effort: persistent
+```
+
+审查节点保留自己的推理强度。`admission.routes` 分别记录各节点请求和实际使用的强度。选择 `persistent` 后，除非显式设置 `inactivity_timeout_seconds`，节点可持续静默直到已预留的截止时间。STOP 与原始硬时限仍生效。主机会从剩余运行时间中为下游审查、宿主核验、工作区采集和清理预留时间。
+
+将目标、硬约束列表和测量目标写入 `inputs.problem_brief`。写入节点和审查节点都会收到这些事实。显式提供简报时，盲提案节点只接收简报。开发范围限额仍使用 `inputs.extra.hard_constraints.slice`。
+
+### 推进当前最佳版本所需的证据
+
+将你控制的独立 Python 核验脚本放在写入节点的工作区之外。`acceptance_command.argv` 依次填写运行 Ergora 的 Python 解释器绝对路径、`-I` 和无链接的普通 `.py` 文件绝对路径，后面可跟脚本参数。宿主在准入时固定脚本的 SHA-256，执行时在沙箱内运行已核实的只读副本。脚本变更或丢失时，保留候选并转入对账。普通 Shell 命令和候选内的脚本仍可执行一般检查。
+
+当前目录是候选提交的只读副本。核验脚本必须提供可信的基线数据，检查完整工作负载、对照版本、硬件和质量标准是否匹配，并独立判定。直接转发写入节点的输出无法证明收益。
+
+退出码为零可通过普通检查。要证明存在收益，核验程序还需在标准输出中写入一个完整的 JSON 对象，包含下列字段。
+
+| 字段 | 取值 |
+| --- | --- |
+| `measured_candidate`、`comparator_commit` | 实际接受测量的提交，须与宿主传入的 `ERGORA_MEASURED_CANDIDATE` 和 `ERGORA_COMPARATOR_COMMIT` 相符。 |
+| `metric`、`unit`、`comparison` | 指标名称、单位和方向。越低越好用 `at_most`，越高越好用 `at_least`。 |
+| `window_sha256` | 匹配测量窗口的 SHA-256 小写十六进制摘要。 |
+| `quality_passed`、`profiled` | 分别为 `true` 和 `false`。 |
+| `paired_samples` | 由正数组成的 `[对照值, 候选值]` 配对列表，例如 `[[20, 18], [21, 19]]`。 |
+
+主机比较均值，将结果绑定到两次提交并封存输出摘要。仅在启用 `expose_output` 时公开原始输出。已核实的收益尚未达标时，审查者可同时给出 `advance_incumbent` 和 `request-changes`。证据缺失或不完整时，禁止推进并禁止自动验收。候选快照缺失或无法核实推进请求时，保留工作区以便对账。通用指标反馈请使用独立的叶节点。
+
+执行者和审查者都可在 JSON 响应中标记 `evidence_incomplete`。如果本地预检或基础设施问题导致试验在取得可信测量前中止，请将 `outcome_reason` 分别设为 `local_preflight_aborted` 或 `infra_env_abort`。此类试验不能证明改进，不计入停滞提示，也不会被采纳为已证伪的约束。
+
 ## 2. 默认全自动、受控并发、超时语义与可插拔检查点
 
 默认行为如下：
@@ -153,16 +190,16 @@ ergora resolve OP_ID --complete --note "外部训练作业已完成"
 - 所有只读 DAG 叶节点默认自动流转（`default_gate: auto`），底层通过冻结清单（`prepare-manifest`）与逐叶冻结输入包（`prepare-from-manifest`）执行，并通过 `agent_runs.inspect_run` 校验原结构化结果与 SHA-256 回执后，将上游正文证据传递给后继叶节点。
 - 彼此无依赖且已就绪的 DAG 分支可在 `budget.max_concurrency` 上限内并行推进（同时受冻结图依赖边与祖先并发配额约束）。
 - 准入记录和启动事件同时列出配置上限 `configured_max_concurrency` 与生效上限 `effective_max_concurrency`。终端界面显示生效上限。依赖关系仍可能进一步限制并行度。
-- `budget.min_leaf_start_seconds` 取值为 0 至 3,600 秒，默认 0。叶节点可声明 `min_start_seconds`，仅当总时长超过该值时生效。两者取生效值中的较大值。剩余时间不足时，叶节点保持待执行状态，运行在预留尝试前暂停。若允许延期，可选 `extend --wall-seconds N`，也可以中止。延期不会重置已预留尝试的截止时间。
+- `budget.min_leaf_start_seconds` 取值为 0 至 3,600 秒，默认 0。启动门槛只取决于操作者的显式设置。剩余时间不足时，叶节点保持待执行状态，运行在预留尝试前暂停。若允许延期，可选 `extend --wall-seconds N`，也可以中止。延期不会重置已预留尝试的截止时间。
 - 省略模式时，若主机、SDK 与所选后端均支持 `task-mcp`，只读叶会优先使用该模式。否则准入报告会说明回退到 `text-only` 的原因。两种模式都不可用、显式模式不兼容或无法交付必需的冻结资料时，准入失败。盲提案固定使用 `text-only`，获授权的工作区写入叶使用 `workspace-task-mcp`。在 `task-mcp` 模式下，超出提示词容量的上游叶输出会自动溢出到只读外部制品中，下游综合与审查叶可通过 `ergora_task` 分页读取或检索，避免触发 `PromptCapacityError`。
-- 叶节点输出会重置空闲计时器。叶节点默认空闲超时为 1,200 秒；工程审查叶节点同时默认 3,600 秒硬时限。按已安装工作流标识启动或将其嵌为子模板时同样生效。
+- 叶节点输出会重置空闲计时器。空闲超时默认为 1,200 秒。Codex `persistent` 的默认空闲时限随实际硬截止时间确定，操作者可以显式指定更短的时限。工程审查叶节点的默认硬时限为 3,600 秒。按已安装工作流标识启动或将其嵌为子模板时同样生效。
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
 - 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。恢复仍在执行的尝试时沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
 - 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
 - 在根工作流或 `loop` 中声明 `revise_routes`，可按结果选择重跑起点。例如，配置 `{"source":"root/check","default":"root/plan","routes":{"local":"root/edit"}}` 后，若检查节点的原始结果给出 `artifacts.revise_route = "local"`，则重跑编辑节点及其下游。JSON 空值选择默认起点，未知路由会导致运行失败。每个起点都必须覆盖信号源和反馈生产者，保留盲节点，并覆盖已绑定试验的写入和审查节点。
-- 根工作流可通过 `stop_on` 声明只读 Agent 生产者 `producer` 和处置列表 `dispositions`。`troubleshoot-loop` 的诊断节点可在 `artifacts.response` 中返回 JSON 对象，指定 `stop_disposition` 为 `diagnosis_only` 或 `infra_blocked`，并附非空的 `evidence_refs` 列表。主机核验原始结果后停止运行，不启动写入节点，也不产生批准或验收交接。继续执行时，审查节点的启动门槛为 600 秒。
-- 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。交接时仍须核验冻结清单中每位审查者的回执，包括建议性审查者。
+- 根工作流可通过 `stop_on` 声明只读 Agent 生产者 `producer` 和处置列表 `dispositions`。`troubleshoot-loop` 的诊断节点可在 `artifacts.response` 中返回 JSON 对象，指定 `stop_disposition` 为 `diagnosis_only` 或 `infra_blocked`，并附非空的 `evidence_refs` 列表。请使用内联文件名、收到的源码片段标签或本次尝试实际读取的任务 MCP URI。主机逐条核对已交付的证据后停止运行，不启动写入节点，也不产生批准或验收交接。
+- 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。格式无效的建议性结论标为 `unknown` 并注明契约缺口。交接时仍须核验每位已执行审查者的回执。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
 
 如需在编译后的 Agent 叶节点（执行前 `before`、执行后 `after` 或前后 `both`）暂停等待人工决策，可在配置文件中使用 `human_gates` / `checkpoints`，或在启动时传入 `--human-gate`：

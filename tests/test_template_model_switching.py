@@ -759,7 +759,7 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
         {"task": {"summary": "Audit change"}},
         tmp_path / "graph-run",
         500_000,
-        120,
+        86_400,
         backend_overrides=overrides,
         allow_provider_switch=True,
         backend_reason="Hybrid Gemini + Claude review graph",
@@ -771,12 +771,14 @@ def test_standalone_graph_supports_leaf_overrides(tmp_path, monkeypatch, preset)
         assert row["mode"] == "text-only"
         bound = receipt["leaf_bindings"][row["instance"]]["binding"]
         assert (row["tool"], row["model"]) == (bound["tool"], bound["model"])
+        assert row["requested_effort"] == row["effective_effort"] == bound["effort"]
     assert receipt["leaf_bindings"][claude_leaf]["binding"]["tool"] == "claude-code"
     assert receipt["leaf_bindings"][gemini_leaf]["binding"]["tool"] == "antigravity-cli"
     programs = {prog for prog, _ in dispatched}
     assert programs == {"agy", "claude"}
     inspected = graph_inspection.inspect_graph(state, "demo", tmp_path / "graph-run", manifest["digest"])
     assert inspected["graph_receipt"]["status"] == "succeeded"
+    assert json.loads((tmp_path / "graph-run/run.json").read_bytes())["timeout"] == receipt["timeout"] == 86_400
 
     # TA-B3: invalid override container & unknown tool raise ValueError cleanly (never KeyError)
     with pytest.raises(ValueError, match="JSON object"):
@@ -1728,3 +1730,101 @@ def test_observed_model_family(model, tool, expected):
     from ergora.configuration.routing import model_family
 
     assert model_family(model, tool=tool) == expected
+
+
+def test_persistent_effort_requires_qualified_codex_and_leaves_fixed_floors_ordinal():
+    from ergora._paths import DATA_ROOT
+
+    definition = json.loads((DATA_ROOT / "presets/agents/ergora-optimization-executor/agent.json").read_text())
+    minimum = definition["invocation_minimum"]
+    assert definition["backend"]["reasoning_effort"] == "high"
+    binding = model_routing.apply_tool_effort(definition["backend"], "persistent")
+    layer_bindings.validate_agent_binding("implementer", binding)
+    components.validate_agent_minimum(binding, minimum)
+    components.validate_agent_minimum({**binding, "reasoning_effort": "high"}, minimum)
+    with pytest.raises(ValueError):
+        components.validate_agent_minimum({**binding, "reasoning_effort": "low"}, minimum)
+    with pytest.raises(ValueError):
+        components.validate_agent_minimum(binding, {**minimum, "reasoning_effort": "persistent"})
+    for other in ({"tool": "codex", "reasoning_effort": "persistent"},
+                  {**binding, "model": "gpt-5.4"},
+                  {"tool": "claude-code", "model": binding["model"], "effort": "persistent"}):
+        with pytest.raises(ValueError):
+            components.validate_agent_minimum(other, minimum, allow_provider_switch=True)
+        with pytest.raises(ValueError):
+            layer_bindings.validate_agent_binding("implementer", other)
+    project = {"bindings": {"implementer": binding}}
+    assert components.resolve_binding(project, "implementer")["binding"] == binding
+    assert components.binding_effort(components.resolve_binding(project, "reviewer")["binding"]) is None
+
+    leaf = {"role": "implementer", "backend_request": binding}
+    other_backend = {"backend": "claude-code", "model": "claude-opus-4-6"}
+    for use_project in (False, True):
+        with pytest.raises(ValueError, match="persistent"):
+            model_routing.resolve_leaf_binding(project, leaf, model_routing.LeafBindingRequest(
+                use_project_bindings=use_project, backend=other_backend["backend"], model=other_backend["model"]))
+    config = autopilot_profiles.normalize_config({
+        "project": "demo", "workflow": "sample", "routing": {
+            "backend": "codex", "model": binding["model"], "effort": "persistent",
+            "node_overrides": {"root/write": other_backend},
+        }})
+    with pytest.raises(ValueError, match="persistent"):
+        _routing.routing_for_leaf(config["routing"], "implementer", leaf_path="root/write")
+    config["routing"]["node_overrides"]["root/write"]["effort"] = "high"
+    assert _routing.routing_for_leaf(config["routing"], "implementer", leaf_path="root/write")["effort"] == "high"
+    assert _routing.routing_for_leaf(config["routing"], "reviewer")["effort"] is None
+    config["routing"]["review_effort"] = "persistent"
+    assert _routing.routing_for_leaf(config["routing"], "reviewer")["effort"] == "persistent"
+
+
+def test_persistent_codex_restricted_result_and_tool_grant(tmp_path):
+    selected = {"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "persistent"}
+    backend = agent_backends.for_binding(selected)
+    req = Invocation("inspector", "Reply with OK", tmp_path, tmp_path, 60, {"type": "object"}, mode="task-mcp")
+    argv, _ = backend.command(req)
+    assert "--ephemeral" in argv and argv[argv.index("--sandbox") + 1] == "read-only"
+    assert 'model_reasoning_effort="persistent"' in argv and "features.shell_tool=false" in argv
+    (tmp_path / "result.json").write_text('{"reply":"OK"}')
+    for item in ({"type": "agent_message", "text": "OK"}, {"type": "command_execution"},
+                 {"type": "mcp_tool_call", "server": "other", "tool": "read"}, {"type": "unsupported"}):
+        events = [{"type": "thread.started"}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": item}, {"type": "turn.completed"}]
+        (tmp_path / "stdout.txt").write_text("".join(json.dumps(event) + "\n" for event in events))
+        if item["type"] == "agent_message":
+            assert backend.read_result(tmp_path, req) == {"reply": "OK"}
+        else:
+            with pytest.raises(ValueError, match="grant"):
+                backend.read_result(tmp_path, req)
+    shared = tmp_path / "config.toml"
+    shared.write_text('model = "gpt-6.3-astra"\nmodel_reasoning_effort = "persistent"\n')
+    with pytest.raises(ValueError, match="persistent"):
+        agent_backends.for_binding({"tool": "codex"}, {"codex": {"config": shared}}).inference_routing("task-mcp")
+
+
+def test_http_and_graph_wall_limits_are_independent_of_saved_sessions(tmp_path, monkeypatch):
+    from ergora.agents.workflows.graph_bindings import RoundOptions
+    from ergora.interfaces.http.sessions_http import AgentContinuePayload, CompositionRunPayload
+    from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
+
+    state, _ = _init_project(tmp_path)
+    client = TestClient(create_app(state.root), base_url="http://127.0.0.1")
+    bootstrap = client.get("/api/bootstrap").json()
+    assert bootstrap["max_agent_wall_seconds"] == MAX_AGENT_WALL_SECONDS == 86_400
+    assert "persistent" in bootstrap["model_catalog"]["codex"]["effort_choices"]
+    headers = {"x-ergora-request": "1"}
+    received = []
+    monkeypatch.setattr(agent_runs, "run_agent", lambda *args, **kwargs: received.append((args, kwargs)) or {"status": "succeeded"})
+    payload = {"role": "implementer", "prompt": "Read task", "effort": "persistent", "timeout": 86_400}
+    assert client.post("/api/projects/demo/agent-runs", headers=headers, json=payload).status_code == 200
+    assert received[0][1]["effort"] == "persistent" and received[0][1]["session_intent"] is None
+    assert client.post("/api/projects/demo/agent-runs", headers=headers, json={**payload, "timeout": 86_401}).status_code == 422
+    for limit in (3601, 86_400):
+        RoundOptions("standalone", 65536, timeout=limit)
+        AgentContinuePayload(parent_run_id="parent", prompt="Go", expected_revision=1, intent_id="next", timeout=limit)
+        args = CompositionRunPayload(directory="leaf", input_digest="digest", effort="persistent",
+                                     timeout=limit, inactivity_timeout=limit).arguments()
+        assert args["effort"] == "persistent" and args["timeout"] == args["inactivity_timeout"] == limit
+    with pytest.raises(ValueError):
+        RoundOptions("standalone", 65536, timeout=86_401)
+    with pytest.raises(ValueError):
+        CompositionRunPayload(directory="leaf", input_digest="digest", inactivity_timeout=86_401)

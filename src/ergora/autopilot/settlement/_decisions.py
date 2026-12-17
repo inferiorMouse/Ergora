@@ -154,7 +154,7 @@ def apply_final_decision(
             raise ValueError(f"{failure}. {reason}" if failure else reason)
         if failure is not None:
             raise ValueError(failure)
-        if evidence_trust is not None and not report["all_reviews_approved"]:
+        if evidence_trust is not None and not _completion.review_outcome(report["review_verdicts"], report["leaf_results"]).approved:
             raise ValueError("Cannot approve measured-adoption acceptance without independent reviewer approval")
         if request.finding_adjudications:
             ledger.verify_report_ledger(run.get("acceptance_report") or {}, report.get("review_ledger"))
@@ -174,12 +174,14 @@ def apply_final_decision(
         raise ValueError("Action 'revise' requires a non-empty --note describing what to change")
     if run["round"] >= run["config"]["budget"]["max_rounds"]:
         raise ValueError("Cannot start another revision round: budget.max_rounds reached")
+    _, blockers = _progression._reviewer_rejection_notes(ctx, run, leaves)
     run["pending_decision"] = None
     run["status"] = "running"
     details = _progression.begin_next_round(
         run,
         source="operator-acceptance",
         note=note,
+        review_blockers=blockers,
         carryover_blockers=request.carryover_blockers,
     )
     return "round_started", details
@@ -320,6 +322,7 @@ def _apply_round_budget_extension(
     # Validate carryover blocker IDs BEFORE mutating budget or decision state.
     _progression._select_carryover_blockers(run, request.carryover_blockers)
     if request.note is not None:
+        _, blockers = _progression._reviewer_rejection_notes(ctx, run, leaves)
         source, effective_note = "operator-extend", request.note
         revision = _acceptance.verified_revision(ctx, run)
     else:
@@ -332,7 +335,7 @@ def _apply_round_budget_extension(
             raise ValueError("Action 'extend' at final_acceptance requires --note when no reviewer requested changes")
         source = "independent-reviewer"
         executed = _completion.report_leaves(run, list(leaves), report=report)
-        effective_note = _progression._reviewer_rejection_notes(ctx, run, executed, report, rejected)
+        effective_note, blockers = _progression._reviewer_rejection_notes(ctx, run, executed, report)
         revision = _control_flow.revision_fields(report)
     _commit_budget_fields(run, request)
     run["pending_decision"] = None
@@ -342,6 +345,7 @@ def _apply_round_budget_extension(
         run,
         source=source,
         note=effective_note,
+        review_blockers=blockers,
         revision=revision,
         carryover_blockers=request.carryover_blockers,
     )

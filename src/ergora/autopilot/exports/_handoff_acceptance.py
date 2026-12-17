@@ -14,7 +14,6 @@ from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.settlement import _settlement
 from ergora.autopilot.state import _projections, _rounds
-from ergora.review import findings
 
 _TRUST_REPORT_FIELDS = (
     "review_stage",
@@ -36,7 +35,7 @@ class _VerifiedRunAcceptance:
 
     @property
     def all_reviews_approved(self) -> bool:
-        return findings.approved(self.verified_review_verdicts)
+        return _completion.review_outcome(self.verified_review_verdicts).approved
 
 
 def _trust_fields_match(candidate: dict[str, Any], expected: dict[str, Any]) -> bool:

@@ -4,6 +4,14 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Slice 1
+
+Repository checks retain import direction, storage ownership, safety, typing and resource closure. File size, repeated prose, heading style and complexity are review signals. The portable publisher serializes on the directory so its lock cannot enter the sealed inventory.
+
+Codex `persistent` is explicit per leaf. The restricted CLI smoke exercised a single structured reply, without tool grants. It did not measure long-horizon reasoning quality or speed. Changing the executor default still requires matched workload, quality and cost measurements.
+
+Trial settlement uses the [admitted host verifier](../operations/autopilot.md#evidence-for-advancing-the-incumbent). Missing measurements or a missing candidate view preserve the checkout for reconciliation. Advisory contract gaps remain visible when verified required reviews approve. Revision tests reproduced a lost P1 finding when an operator supplied a new note. Both `revise` and `extend` now carry the required finding alongside the note.
+
 ## Part B
 
 R1 reproduced eight failures on the original code. Review plans and slice budgets now recover suppressed UTF-8 line counts from subdirectories even with `diff.relative=true`. Equal blobs need no probe. Repeated pairs share a diff result. Oversized probes and missing hunks leave the individual counts unknown. The original patch remains intact, including binary patches for Python tests.
@@ -127,7 +135,7 @@ All 227 local architecture, partition, hotspot, packet and governance cases pass
 
 ## Architecture boundaries
 
-All 66 architecture cases passed locally with Ruff and Pyright clean on the test module. The size check counts nonblank lines except comment-only lines, including docstrings. The 42 modules over 600 lines have individual ceilings in `tests/architecture/sloc_ratchet.json`. Lower a ceiling after a reduction of 50 lines and remove it at 600. Registration template membership is distinct from preset dispatch even when identifiers coincide.
+All 66 architecture cases passed locally with Ruff and Pyright clean on the test module. At that revision the size check counted nonblank lines except comment-only lines, including docstrings. It applied individual ceilings to 42 modules over 600 lines. Slice 1 removed those ceilings. Registration template membership is distinct from preset dispatch even when identifiers coincide.
 
 ## Run integration checks
 

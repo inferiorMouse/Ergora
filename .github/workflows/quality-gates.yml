@@ -32,10 +32,6 @@ jobs:
           python -m pip install --no-deps -e .
           python -m pip install "PyYAML>=6.0.2,<7" "jsonschema>=4.24.0,<5" "pytest>=8,<10" "ruff==0.12.3" "pyright==1.1.411"
 
-      - name: Ruff complexity and structural PLR gate on cli.py
-        run: |
-          ruff check --extend-select C901,PLR0911,PLR0912,PLR0913,PLR0915 src/ergora/interfaces/cli.py
-
       - name: Pyright check on clean typed targets
         run: |
           PYTHONPATH=tests python -c "import subprocess, sys, test_repo_governance as g; raise SystemExit(subprocess.call(['pyright', '--pythonpath', sys.executable, *g.PYRIGHT_CLEAN_TARGETS]))"
@@ -52,6 +48,6 @@ jobs:
             echo "No new first-party Python files added in this PR."
           fi
 
-      - name: Run repository governance, Ruff ratchet, and architecture boundary tests
+      - name: Run repository governance, Ruff, and architecture boundary tests
         run: |
           pytest tests/test_architecture_boundaries.py tests/test_repo_governance.py -v

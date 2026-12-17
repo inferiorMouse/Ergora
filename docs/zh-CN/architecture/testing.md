@@ -6,7 +6,7 @@
 
 运行 `python -m pytest tests/test_repo_governance.py tests/test_architecture_boundaries.py`。这些测试检查公开文件卫生、双语文件与链接、CLI 对应关系、写入归属、Ruff/Pyright 目标及模块、目录和顶层包的无环约束。图和作业测试覆盖 STOP、有界轮次、原 ID 恢复与执行器清理。提示词测试比较实际共享字节与逐次尝试的测量值。[源码地图](module-map.md)
 
-`tests/architecture/sloc_ratchet.json` 只列出超过 600 行的生产模块。计数包含文档字符串，排除空行和纯注释行。已拆分模块沿用的 Ruff 复杂度例外由 `complexity_ratchet.json` 按函数和规则逐项限定。指标降低时同步收紧上限，达标后移除对应记录。
+文件长度、复杂度和测试维护成本可供评审参考。用 `python scripts/dev/sync_presets.py --check --diagnostics` 查看 Skill 总字节数和重复段落占用的字节数。CI 检查 Ruff 常规规则、Pyright 和实际依赖边界。
 
 ## 从单点故障扩展到同类场景
 
@@ -31,11 +31,7 @@
 
 ## 源码机械检查
 
-`test_suite_hygiene` 将测试源码与临时基线 `tests/architecture/test_hygiene_baseline.json` 精确比较。新增、增量和过时记录都会失败。清理时同步下调数量或删除条目，禁止补录或调高。
-
-- 普通与异步 `test_*` 函数新增时最多 150 行。已有 151 至 250 行的用例按文件和符号登记。所有测试上限均为 250 行。
-- 按文件和目标统计 `patch`、`patch.object`、`monkeypatch.setattr` 及其上下文别名对生产代码私有符号的字面量补丁。同文件辅助函数与双下划线特殊方法除外。已审查的系统调用和并发故障注入仍计数。
-- 对 `ValueError`、`TypeError`、`RuntimeError`、`OSError`、`Exception`、`BaseException` 中任一类型（含异常元组），`pytest.raises` 应指定准确的 `match=` 或捕获并读取异常，核实拒绝原因。任何异常均禁用 `""`、`".*"`、`".+"`、`"^.*$"`、`"^.+$"` 这五种匹配。Ruff 的 `PT011` 仅对最后两类异常要求匹配。
+- 选择能证明实际失败原因的异常断言。Ruff 的 `PT011` 要求对 `Exception` 和 `BaseException` 指定匹配模式。
 - `xfail_strict` 让意外通过的预期失败用例触发失败。把可选依赖的跳过条件放在单独的集成测试内，确保核心检查始终运行。
 
 ## 已安装 wheel 的验证

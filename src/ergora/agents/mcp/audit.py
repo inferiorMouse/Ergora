@@ -246,7 +246,7 @@ def _verify_snapshot_read(event: dict, files: dict, snapshots: dict, repo: dict 
 
 
 def _scoped_reads(scope: dict, events: list[dict]):
-    """Validate scoped calls and yield (uri, byte_span_or_None, output_sha256) for repo and file reads."""
+    """Yield URI, attachment span, native output digest and positive byte count for verified reads."""
     repo = scope.get("repo_view", {})
     snapshots: dict[str, mcp_resources._SnapshotResource] = {}
     git_verifier = _GitAuditVerifier(repo) if repo.get("mode") == "git-objects" else None
@@ -266,11 +266,11 @@ def _scoped_reads(scope: dict, events: list[dict]):
                     or _verified_repo_operation(event, git_verifier, repo_files, snapshots, repo)):
                 if event["tool"] == "read":
                     # Repository reads need delivery proof but never count as attachment spans.
-                    yield event["read"]["uri"], None, event["operation"]["output_sha256"]
+                    yield event["read"]["uri"], None, event["operation"]["output_sha256"], event["read"]["bytes"]
                 continue
             if (delivered := validated_read_range(scope["files"], event)) is not None:
                 op = event.get("operation")
-                yield delivered[0], delivered[1], op.get("output_sha256") if isinstance(op, dict) else None
+                yield delivered[0], delivered[1], op.get("output_sha256") if isinstance(op, dict) else None, event["read"]["bytes"]
     finally:
         if git_verifier is not None:
             git_verifier.close()
@@ -324,6 +324,7 @@ def _collect_verified_spans(
     optional_uris: Collection[str],
     delivered_output_digests: _Delivery,
     strict_delivery: bool,
+    observed_uris: set[str] | None = None,
 ) -> tuple[dict[str, list[tuple[int, int]]], dict[str, list[tuple[int, int]]]]:
     ranges: dict[str, list[tuple[int, int]]] = {uri: [] for uri in required_uris}
     optional_ranges: dict[str, list[tuple[int, int]]] = {}
@@ -331,7 +332,7 @@ def _collect_verified_spans(
     # response and native delivery, so only open their transcript for optional reads.
     missing_repo = False
     missing_optional = False
-    for uri, span, output_digest in reads:
+    for uri, span, output_digest, count in reads:
         if not strict_delivery and uri not in optional_uris:
             continue
         if callable(delivered_output_digests):
@@ -340,6 +341,8 @@ def _collect_verified_spans(
             missing_repo |= span is None
             missing_optional |= span is not None and uri in optional_uris
             continue
+        if observed_uris is not None and count > 0:
+            observed_uris.add(uri)
         if span is None:
             continue
         if uri in ranges:
@@ -353,7 +356,8 @@ def _collect_verified_spans(
     return ranges, optional_ranges
 
 
-def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delivery, strict_delivery: bool = True) -> tuple[dict, dict, dict]:
+def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delivery, strict_delivery: bool = True,
+                    *, observed_uris: set[str] | None = None) -> tuple[dict, dict, dict]:
     required: dict[str, dict[str, Any]] = {}
     optional_refs: dict[str, dict[str, Any]] = {}
     for uri, details in scope['files'].items():
@@ -369,7 +373,7 @@ def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delive
     if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
         raise ValueError("Read receipt belongs to a different task scope")
     ranges, optional_ranges = _collect_verified_spans(
-        _scoped_reads(scope, events), required, optional_refs, delivered_output_digests, strict_delivery,
+        _scoped_reads(scope, events), required, optional_refs, delivered_output_digests, strict_delivery, observed_uris,
     )
     optional_read = {
         uri: {
@@ -387,7 +391,8 @@ def optional_reads(scope: dict, audit: bytes, delivered_output_digests: _Deliver
     return _verified_reads(scope, audit, delivered_output_digests, strict_delivery)[2]
 
 
-def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
+def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None,
+                 observed_uris: set[str] | None = None) -> dict:
     """Require continuous byte delivery of resources absent from the inline prompt.
 
     The original invocation owns the scope/audit identities. When native delivery
@@ -395,7 +400,7 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     tool outputs earn coverage credit.
     Inline instructions, context and SKILL.md are already in the sealed prompt.
     """
-    required, ranges, optional_read = _verified_reads(scope, audit, delivered_output_digests)
+    required, ranges, optional_read = _verified_reads(scope, audit, delivered_output_digests, observed_uris=observed_uris)
     coverage = {}
     missing: list[dict[str, Any]] = []
     for uri in sorted(ranges):

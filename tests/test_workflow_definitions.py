@@ -1691,7 +1691,7 @@ def test_frozen_manifest_without_roles_or_stage_replays_unchanged(base):
     assert not {"trial_roles", "benchmark_roles"}.intersection(composition)
     leaves = _scheduler.extract_leaves(composition)
     assert all("stage" not in item for item in (*leaves, *composition["instances"]))
-    run = {"leaves": deepcopy(leaves), "admission": {}, "config": {}, "workflow": composition["root"]}
+    run = {"leaves": deepcopy(leaves), "admission": {}, "workflow": composition["root"], "config": {}}
     _admission.verify_manifest_roles(composition, run, leaves)
     assert (frozen / "composition.json").read_bytes() == original
     run["leaves"][0]["stage"] = "planning"

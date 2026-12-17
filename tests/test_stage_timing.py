@@ -1298,3 +1298,28 @@ def test_leaf_heartbeat_coalesces_progress_and_backs_off_idle(tmp_path, monkeypa
         assert row["progress_events"] == (6 if row["elapsed_seconds"] < 5 else 7)
         assert row["successful_lists"] == row["successful_reads"] == row["failed_reads"] == 1
         assert row["seconds_since_progress"] >= 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable fake codex driver")
+def test_persistent_silence_uses_wall_and_preserves_stop_and_operator_cap(tmp_path):
+    state, _, source = _prepare_readonly_leaf(tmp_path)
+    marker = tmp_path / "silent"
+    fake = _make_fake_codex(tmp_path, f"""
+import pathlib, sys, time
+assert 'model_reasoning_effort="persistent"' in sys.argv
+pathlib.Path({str(marker)!r}).touch()
+time.sleep(60)
+""")
+    options: dict = {"mode": "text-only", "codex_bin": str(fake), "effort": "persistent", "model": "gpt-6.3-astra"}
+    stopped = agent_runs.run_input(state, "demo", source, **options, stop_requested=marker.exists)
+    assert stopped["status"] == "cancelled"
+    assert stopped["inactivity_timeout"] == stopped["max_timeout_seconds"] == 86_400
+    assert stopped["stage_timing"]["silent_tail_seconds"] is not None
+    idle = agent_runs.run_input(state, "demo", source, **options, timeout=7200, inactivity_timeout=1)
+    assert idle["status"] == "timed_out" and idle["timeout_reason"] == "inactivity"
+    assert idle["inactivity_timeout"] == 1 and idle["stage_timing"]["silent_tail_seconds"] > 0
+    wall = agent_runs.run_input(state, "demo", source, **options, timeout=2)
+    assert wall["status"] == "timed_out" and wall.get("timeout_reason") != "inactivity"
+    assert wall["inactivity_timeout"] == 2 and wall["stage_timing"]["silent_tail_seconds"] > 0
+    with pytest.raises(ValueError):
+        agent_runs.run_input(state, "demo", source, **options, timeout=86_401)

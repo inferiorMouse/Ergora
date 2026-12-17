@@ -7,6 +7,7 @@
       "properties": {
         "check_id": {"type": "string", "pattern": "\\S"},
         "status": {"enum": ["passed", "failed", "blocked", "skipped", "error", "unknown"]},
+        "report_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "message": {"type": "string"}, "level": {"type": "string"}, "file": {"type": "string"},
         "line": {"type": "integer", "minimum": 0}, "tool": {"type": "string"}, "tool_version": {"type": "string"},
         "exit_code": {"type": "integer"}, "collected": {"type": "integer", "minimum": 0},
@@ -29,10 +30,14 @@
     "evidence_sha256": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/digest"}},
     "unavailable": {"type": "integer", "minimum": 0, "maximum": 64},
     "summary": {
-      "type": "object", "additionalProperties": false, "required": ["items", "omitted"],
+      "type": "object", "additionalProperties": false, "required": ["items", "omitted", "status_counts"],
       "properties": {
         "items": {"type": "array", "items": {"$ref": "#/$defs/check"}},
-        "omitted": {"type": "integer", "minimum": 0}
+        "omitted": {"type": "integer", "minimum": 0},
+        "status_counts": {
+          "type": "object", "propertyNames": {"$ref": "#/$defs/check/properties/status"},
+          "additionalProperties": {"type": "integer", "minimum": 1}
+        }
       }
     }
   }

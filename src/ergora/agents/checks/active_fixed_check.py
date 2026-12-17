@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import selectors
 import time
 import uuid
@@ -23,7 +24,6 @@ from ergora.runtime.process import process_identity, processes
 from ergora.storage.assets import read_raw, write_atomic_bytes
 from ergora.storage.state import file_lock
 
-_VERSION = 'codex-cli 0.172.0'
 _MAX_WIRE = 32 * 1024 * 1024
 
 
@@ -58,9 +58,10 @@ def _provider(configuration):
 
 
 def command(configuration):
-    if (configuration['binding']['tool'] != 'codex' or configuration['version'] != _VERSION
+    if (configuration['binding']['tool'] != 'codex' or not re.fullmatch(
+            r'codex-cli [0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?', configuration.get('version') or '')
             or configuration['sandbox'] != 'read-only'):
-        raise ValueError('Active fixed-check delivery requires read-only Codex App Server 0.172.0')
+        raise ValueError('Active fixed-check delivery requires a versioned, read-only Codex App Server')
     _provider(configuration)
     executable = agent_backends.for_binding(configuration['binding']).resolve_native_executable(configuration)
     # App Server lacks exec's ignore flags. The original native home is private and newly created.

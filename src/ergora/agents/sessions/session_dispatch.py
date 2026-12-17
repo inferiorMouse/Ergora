@@ -15,6 +15,7 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import ergora.agents.backend_adapters.registry as agent_backends
+import ergora.configuration.catalog as components
 import ergora.configuration.projects as projects
 import ergora.evidence.agent_sources as agent_sources
 import ergora.improvement.document_corrections as document_corrections
@@ -31,17 +32,17 @@ from ergora.storage.state import State, file_lock, now
 
 
 def _start_session(state, project_id, role, prompt, timeout, skill_names, recall, template,
-                   intent, revision, codex_config, active_fixed_check=None):
+                   intent, revision, codex_config, active_fixed_check=None, *, effort=None):
     try:
         agent_sources.session_id(intent, 'Session intent')
         session_records._session_prompt(prompt, timeout)
         if sys.platform != 'linux':
-            raise ValueError('Persistent native sessions require Linux/WSL2')
+            raise ValueError('Saved native sessions require Linux/WSL2')
     except ValueError as error:
         raise session_records.SessionRejected(str(error), intent) from error
     ident = uuid.uuid5(uuid.NAMESPACE_URL, 'ergora:native-session:' + project_id + ':' + intent).hex
     submitted = {'role': role, 'prompt': prompt, 'timeout': timeout, 'skills': skill_names or [], 'recall': recall,
-                 'template': template, 'expected_revision': revision,
+                 'template': template, 'expected_revision': revision, 'effort': effort,
                  'codex_config': str(codex_config) if codex_config is not None else None, 'intent_id': intent}
     if active_fixed_check is not None:
         submitted['active_fixed_check'] = active_fixed_check
@@ -54,7 +55,7 @@ def _start_session(state, project_id, role, prompt, timeout, skill_names, recall
     with file_lock(state.root / 'runs' / (ident + '.session.lock'), blocking=False) as lock:
         if agent_sources.find_run(state, project_id, ident) is not None:
             return _start_session(state, project_id, role, prompt, timeout, skill_names, recall, template, intent,
-                                  revision, codex_config, active_fixed_check)
+                                  revision, codex_config, active_fixed_check, effort=effort)
         project = state.project(project_id)
         if revision != project['revision']:
             raise session_records.SessionRejected('Session start requires the current project revision', intent)
@@ -65,8 +66,9 @@ def _start_session(state, project_id, role, prompt, timeout, skill_names, recall
         home.mkdir(mode=0o700)
         staged = Path(tempfile.mkdtemp(prefix='.context-', dir=folder))
         try:
-            full_prompt, schema, context, _ = run_admission._prepare_role(state, project_id, role, prompt, timeout, skill_names, recall, template,
-                                                          freeze=(staged, folder / 'context'))
+            full_prompt, schema, context, configuration = run_admission._prepare_role(
+                state, project_id, role, prompt, timeout, skill_names, recall, template,
+                freeze=(staged, folder / 'context'), effort=effort)
             if context['project_revision'] != revision or state.project(project_id)['revision'] != revision:
                 raise ValueError('Project changed during session preparation; no native effect was started')
             adapter = agent_backends.for_binding(context['binding'], {'codex': {'config': codex_config, 'role': role}})
@@ -74,7 +76,8 @@ def _start_session(state, project_id, role, prompt, timeout, skill_names, recall
             if active_fixed_check is not None:
                 from ergora.agents.checks import active_fixed_check as active
                 active.command(inference)
-            requested = context['binding']
+            requested = configuration['layers'][role]['binding']
+            context['effective_effort'] = components.binding_effort(inference['binding'])
             context.update(binding=inference['binding'], requested_binding=requested, inference=inference,
                            repo=project['repo'], repo_identity=agent_sources.directory_identity(Path(project['repo'])),
                            native_home=str(home), native_home_identity=agent_sources.directory_identity(home), grant=None,
@@ -295,6 +298,7 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
         run_records._publish_session_packet(folder, {'request.json': encoded_request})
         document = {'id': ident, 'project': project, 'kind': 'native-agent-run', 'role': context['role'],
                     'binding': context['binding'], 'project_revision': selected['revision'],
+                    'requested_effort': context['requested_effort'], 'effective_effort': context['effective_effort'],
                     'template': context['template'], 'session': session, 'submitted': submitted,
                     'context_digest': digest, 'request_sha256': hashlib.sha256(encoded_request).hexdigest(),
                     'prompt_sha256': hashlib.sha256(full_prompt.encode()).hexdigest(),

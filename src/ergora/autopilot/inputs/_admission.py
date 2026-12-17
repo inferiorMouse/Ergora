@@ -339,6 +339,8 @@ def validate_loop_controls(run: dict, leaves: list[dict]) -> None:
         path = rule["feedback_node"]
         if not any(leaf["path"] == path and "capability" not in leaf for leaf in leaves):
             raise ValueError("Loop feedback_node must select an admitted Agent leaf")
+        if (trial := _rounds.trial_slots({**run, "leaves": leaves})) and path == trial.reviewer:
+            raise ValueError("Loop feedback_node cannot use a trial review response for generic metric feedback")
         if findings.engineering_leaf({**run, "leaves": leaves}, path):
             raise ValueError("Loop feedback_node cannot use an engineering-review response for metric feedback")
     if findings.triaged(run["workflow"]):
@@ -656,8 +658,11 @@ def attach_workspace_admission(
                 "Omit acceptance_command / --acceptance-arg or run on Linux with Landlock ABI >= 4."
             )
         ws_identity.verify_workspace_identity(resolved, check_git_root=True)
-        admission["acceptance_command"] = dict(config["acceptance_command"])
-        admission["acceptance_command_sha256"] = canonical_sha256(config["acceptance_command"])
+        command = dict(config["acceptance_command"])
+        if admission.get("trial_roles") and (verifier := ws_sandbox.measurement_verifier_digest(command["argv"], resolved)):
+            command["verifier_sha256"] = verifier
+        admission["acceptance_command"] = command
+        admission["acceptance_command_sha256"] = canonical_sha256(command)
     else:
         resolved = admit_workspace_dir(state, config, check_git_root=True)
     if resolved is not None:

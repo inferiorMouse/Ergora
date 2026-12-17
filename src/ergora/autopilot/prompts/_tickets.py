@@ -7,9 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_delivery
-from ergora.agents.workflows import graph_bindings
 from ergora.autopilot.attempts import _agent_receipts, _completion, _routing, tool_nodes
 from ergora.autopilot.inputs import _provenance, _views
 from ergora.autopilot.policy import _control_flow, profiles
@@ -163,6 +163,12 @@ def _validate_frozen_timeout_entry(
             raise ValueError(f"Autopilot leaf {path} frozen {field} is invalid")
     elif type(value) is not int or value < 1:
         raise ValueError(f"Autopilot leaf {path} frozen {field} is invalid")
+    if field == "inactivity_timeout_seconds" and entry["source"] == "effective_hard_deadline":
+        route = _routing._selected_route(run, path) or {}
+        cap = run["admission"]["resolved_timeouts"][path]["leaf_timeout_seconds"]["value"]
+        if route.get("effective_effort") != "persistent" or value > (cap or profiles.MAX_WALL_SECONDS):
+            raise ValueError(f"Autopilot leaf {path} frozen inactivity differs from the admitted reasoning mode")
+        return
     declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
     declared_limit = declared_wall if type(declared_wall) is int else 0
     extended_default = field == "leaf_timeout_seconds" and value > max(3600, declared_limit)
@@ -213,13 +219,12 @@ def _apply_verified_fallback_routing(
     if override["mode"] != mode:
         raise ValueError(f"Autopilot fallback override mode differs from admitted mode for {path}")
     binding = dict(override["binding"])
-    spec = catalog.tool_effort_spec(binding["tool"])
     return {
         **resolved,
         "binding_override": binding,
         "backend": binding["tool"],
         "model": binding.get("model"),
-        "effort": binding.get(spec[0]) if spec else None,
+        "effort": catalog.binding_effort(binding),
         "allow_provider_switch": True,
         "backend_reason": override["reason"],
     }
@@ -236,11 +241,14 @@ def _ticket_routing(run, leaf, pins, *, run_dir: Path | None = None):
     binding = pin["binding"]
     model = binding.get("model")
     if (not row or row["mode"] != mode or mode != pin["mode"] or row["tool"] != binding["tool"]
-            or row.get("model") != model or graph_bindings.effective_leaf_model(binding, routing["codex_config"], mode) != model):
+            or row.get("model") != model or routing["effort"] != pin["requested_effort"]
+            or row.get("requested_effort") != pin["requested_effort"]
+            or row.get("effective_effort") != catalog.binding_effort(binding)
+            or agent_backends.effective_leaf_binding(binding, routing["codex_config"], mode) != binding):
         raise ValueError(f"Autopilot route differs from the admitted leaf binding: {path}")
-    spec = catalog.tool_effort_spec(binding["tool"])
     base = {**routing, "binding_override": binding, "backend": binding["tool"], "model": binding.get("model"),
-            "effort": binding.get(spec[0]) if spec else None, "backend_reason": routing["backend_reason"] or row["source"]}
+            "requested_effort": pin["requested_effort"], "effort": catalog.binding_effort(binding),
+            "backend_reason": routing["backend_reason"] or row["source"]}
     return _apply_verified_fallback_routing(run, path, mode, base, run_dir=run_dir)
 
 
@@ -293,8 +301,12 @@ def _dispatch_ticket(
     routing, policy = binding
     budget = {k: v["value"] for k, v in policy.items()}
     mode = _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run)
-    remaining = entry["remaining_seconds"]
+    sample = entry.get("campaign_time", {})
+    verification = sample.get("downstream_verification_reserve_seconds", 0.0)
+    remaining = max(0.0, entry["remaining_seconds"] - verification)
     timeout, hard_timeout, inactivity = compute_leaf_timeouts(budget, remaining)
+    if policy["inactivity_timeout_seconds"]["source"] == "effective_hard_deadline":
+        inactivity = max(1, math.ceil(hard_timeout))
     leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
     external, repo, grant = None, None, None
@@ -397,7 +409,8 @@ def _dispatch_ticket(
         expected_trial_comparator=expected_trial_comparator,
         acceptance_command=_completion.load_admitted_acceptance_command(run_dir, run),
         strip_commit_subjects=_projections.has_factual_reviewer_downstream(run, leaf),
-        capture_reserve_seconds=entry.get("campaign_time", {}).get("capture_teardown_reserve_seconds", 0.0),
+        capture_reserve_seconds=(sample.get("capture_teardown_reserve_seconds", 0.0)
+                                 + sample.get("acceptance_command_reserve_seconds", 0.0)),
     )
 
 

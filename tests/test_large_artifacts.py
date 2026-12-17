@@ -194,7 +194,7 @@ def test_derived_index_chain_binds_each_source_and_verifies_nested_data(tmp_path
     index = register(tmp_path, "index", derived_index=derived("index", summary))
     with pytest.raises(ValueError, match="source_sha256"):
         register(tmp_path, derived_index=derived("index", index))
-    assert {p.name for p in (tmp_path / "tables").iterdir()} - {".publish.lock"} == {
+    assert {p.name for p in (tmp_path / "tables").iterdir()} == {
         item["sha256"] + ".blocks" for item in (index, summary)
     }
 
@@ -232,7 +232,7 @@ def test_registration_retries_preserve_published_table_and_handle(tmp_path):
     with pytest.raises(ValueError, match="block table"):
         register(tmp_path, block_bytes=4)
     verify(tmp_path, handles[0], full=True)
-    assert {p.name for p in (tmp_path / "tables").iterdir()} - {".publish.lock"} == {handles[0]["sha256"] + ".blocks"}
+    assert {p.name for p in (tmp_path / "tables").iterdir()} == {handles[0]["sha256"] + ".blocks"}
 
 
 @pytest.mark.parametrize(("field", "value"), [

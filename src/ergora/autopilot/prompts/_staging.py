@@ -15,6 +15,7 @@ from ergora.autopilot.prompts import _tasks, _tickets, _upstream
 from ergora.autopilot.state import _checkpoints, _store
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
+from ergora.autopilot.workspace.execution import helper as ws_helper
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report
@@ -28,10 +29,19 @@ def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict,
     node = run["node_states"][leaf["path"]]
     if (grant := node.get("timeout_grant")) and grant["round"] == run["round"]:
         hard = max(0.0, min(hard, grant["deadline"] - measure_tick(ctx.clock), grant["deadline_epoch"] - current_epoch(ctx.clock)))
-    reserve = min(120.0, hard * 0.1)
+    review = run["admission"]["resolved_timeouts"][slots.reviewer]
+    review_cap = review["leaf_timeout_seconds"]["value"] or remaining
+    acceptance = run["config"].get("acceptance_command") or {}
+    # Review follows the writer ticket. Host acceptance runs inside that ticket, during capture.
+    verification = min(remaining / 2, review_cap)
+    window = min(hard, remaining - verification)
+    capture = min(ws_helper.REPO_VIEW_TIMEOUT_SECONDS, window / 10)
+    command = min(acceptance.get("timeout_seconds", 0), window / 2 - capture)
     node["campaign_time"] = {
-        "remaining_wall_seconds": round(remaining, 3), "effective_leaf_seconds": round(hard - reserve, 3),
-        "capture_teardown_reserve_seconds": round(reserve, 3),
+        "remaining_wall_seconds": round(remaining, 3), "effective_leaf_seconds": round(window - capture - command, 3),
+        "acceptance_command_reserve_seconds": round(command, 3),
+        "downstream_verification_reserve_seconds": round(verification, 3),
+        "capture_teardown_reserve_seconds": round(capture, 3),
     }
 
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import sys
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ergora.autopilot.policy import benchmark
 from ergora.autopilot.workspace.execution import cleanup as ws_cleanup
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.execution import supervision as ws_supervision
@@ -72,6 +74,7 @@ def _persist_acceptance_outcome(
 def _acceptance_base_receipt(spec: dict[str, Any], end_head: str | None) -> dict[str, Any]:
     return {
         "argv": list(spec["argv"]),
+        **({"verifier_sha256": spec["verifier_sha256"]} if "verifier_sha256" in spec else {}),
         "isolation": str(spec.get("isolation") or "detached-worktree"),
         "timeout_seconds": int(spec["timeout_seconds"]),
         "expose_output": bool(spec.get("expose_output", False)),
@@ -198,9 +201,17 @@ def _run_acceptance_command(
             return {**base, "timed_out": True, "reason": "wall_timeout"}, "", ""
         if not mat_ok:
             return {**base, "reason": f"materialization_failed: {mat_err[:160]}"}, "", ""
-        res = ws_sandbox._execute_acceptance_subprocess(
-            ws_sandbox.AcceptanceLaunch(run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds), argv,
+        verifier = None
+        if "verifier_sha256" in spec:
+            verifier = policy_dir / "verifier.py"
+            digest = ws_sandbox.measurement_verifier_digest(argv, resolved_ws, stage=verifier, request=request)
+            if not digest or digest != spec["verifier_sha256"]:
+                raise ValueError("Measurement verifier differs from frozen admission")
+            argv = [sys.executable, "-I", str(verifier), *argv[3:]]
+        launch = ws_sandbox.AcceptanceLaunch(
+            run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head, verifier,
         )
+        res = ws_sandbox._execute_acceptance_subprocess(launch, argv)
         # Persist terminal outcome durably (never silently suppressed) before post-tree observation.
         _persist_acceptance_outcome(
             run_dir, res, end_head,
@@ -243,6 +254,10 @@ def _run_acceptance_command(
         "stdout_truncated": res.out_trunc,
         "stderr_truncated": res.err_trunc,
     }
+    if (passed and verifier is not None and not res.out_trunc
+            and benchmark.measured_workspace_gain(res.out_bytes, end_head, request.round_start_head)):
+        # Seal the verdict and exact output identity even when raw streams are private.
+        receipt["measured_gain"] = True
     if not res.tree_clean or not cleanup_ok:
         receipt["needs_reconciliation"] = True
     if post_dirty:

@@ -228,6 +228,7 @@ class LeafOutcome:
     verdict: str | None = None
     output_sha256: str | None = None
     response_excerpt: str | None = None
+    review_response: str | None = None
     needs_reconciliation: bool = False
     error: str | None = None
     timeout_reason: str | None = None
@@ -238,7 +239,7 @@ class LeafOutcome:
     failure_kind: str | None = None
     isolation_warning: dict[str, Any] | None = None
     failure_diagnostic: dict[str, Any] | None = None
-    trial: dict[str, Any] | None = None
+    trial_fields: dict[str, Any] | None = None
     external_wait_handoff: dict[str, str] | None = None
     external_wait_resolved: dict[str, Any] | None = None
     external_wait_head: str | None = None

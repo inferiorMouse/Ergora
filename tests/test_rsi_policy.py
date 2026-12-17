@@ -1289,7 +1289,7 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
         assert "Target Leaf: root/review" in request.prompt and candidate
         response = json.dumps({"evidence_incomplete": True}) if incomplete and "Target Leaf: root/review-peer " not in request.prompt else "ok"
         if trial:
-            payload = persistence.trial_review(candidate, base_head)["artifacts"]["response"]
+            payload = persistence.trial_review(candidate, base_head, "discard_to_incumbent")["artifacts"]["response"]
             response = json.dumps({**json.loads(payload), "evidence_incomplete": True})
         return {"summary": "Verified non-collective abort on real callers", "decision": "approve" if approve else "request-changes",
                 "artifacts": {"response": replies.get("reviewer", response)}}
@@ -1322,8 +1322,10 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
             script = "from pathlib import Path; assert Path('data.bin').read_bytes() == b'\\0payload'"
         config["acceptance_command"] = {"argv": [sys.executable, "-c", script if host else "raise SystemExit(1)"]}
     run = engine.start_run(state, raw_config=config)
-    if host is False or not approve:
+    if host is False or not approve or trial:
         assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+        if trial:
+            assert run["working_incumbent_head"] == base_head and run["settlement"]["evidence_incomplete"]
         options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], note="Human override")
         run = engine.decide_run(state, run["run_id"], "approve", options)
     assert run["status"] == "completed", run.get("stop_reason")

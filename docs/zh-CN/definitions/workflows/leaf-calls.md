@@ -34,7 +34,7 @@ ergora run agent output my-project RUN_ID
 
 精确叶定义提供默认后端；`--backend` 与 `--model` 仅覆盖本次调用。切换后端时须重新选择模型，切勿沿用另一后端的模型名。执行与审查应优先选用不同后端；当 Claude 不可用时，显式选择 Codex/ChatGPT 并通过 `--backend-reason` 记录原因。失败不会暗中切换后端重试。退出码 0 表示成功，1 表示模型失败、超时、启动配置或结构错误，2 表示输入包或模式准入错误。
 
-独立叶节点默认允许连续 1,200 秒无活动。启动后，新的标准输出、标准错误输出以及受支持 SDK 的新进度事件或心跳均会重置计时。用 `--inactivity-timeout` 调整无活动时限。显式设置的 `--timeout` 从准入和准备开始前计算总耗时。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–3600 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
+独立叶节点通常默认允许连续 1,200 秒无活动。绑定到 `gpt-6.3-astra` 的 Codex 叶节点可用 `--effort persistent` 将默认空闲时限延长至本次调用的实际截止时间。显式指定的空闲时限仍然生效。是否保存原生会话可以单独选择。启动后，新的标准输出、标准错误输出以及受支持 SDK 的新进度事件或心跳均会重置计时。用 `--inactivity-timeout` 调整无活动时限。显式设置的 `--timeout` 从准入和准备开始前计算总耗时。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–86,400 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
 
 也可以在精确叶定义中配置 [DeepSeek Harness 只读叶后端](../../agents/deepseek-harness.md#deepseek-harness-只读叶后端)，保留完整解释器、模型、API 服务与凭据变量引用，避免仅用不完整的 `--backend` 覆盖。它支持 `text-only` 和 `task-mcp`。原生工作区执行、正式任务恢复与持久会话仍不受该后端支持。持久项目会话遵循[项目原生开发会话合同](../../agents/deepseek-harness.md#项目原生开发会话)。
 

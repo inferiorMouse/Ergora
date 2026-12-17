@@ -25,6 +25,7 @@ from ergora.configuration import validation as contracts
 from ergora.definitions import agents, workflows
 from ergora.evidence import agent_sources
 from ergora.runtime import budget_clock
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import fsync_tree, is_link, publish_directory
 from ergora.storage.state import State, resolve_home
 
@@ -202,7 +203,7 @@ def resume_graph(home: Path | None, project_id: str, directory: Path, manifest_d
             raise ValueError('Saved recovery is missing original graph authority')
         recovery = agent_sources.packet(directory, 'recovery.json')
         graph_recovery._check_recovery_authority(receipt, recovery, directory, state_home, graph_inputs._owner_identity(os.fstat(original_lock.fileno())))
-        contracts.validate(receipt['timeout'], {'type': 'integer', 'minimum': 1, 'maximum': 3600}, 'Receipt workflow timeout')
+        contracts.validate(receipt['timeout'], {'type': 'integer', 'minimum': 1, 'maximum': MAX_AGENT_WALL_SECONDS}, 'Receipt workflow timeout')
         contracts.validate(receipt['max_prompt_bytes'], contracts.COMPOSITION_INPUT['properties']['max_prompt_bytes'],
                            'Receipt input byte limit')
         graph_recovery._check_recovery_result_limit(recovery)

@@ -6,6 +6,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+MAX_AGENT_WALL_SECONDS = 86_400
+
 FIELDS = ('authorized_at', 'deadline_at', 'boot_id', 'boottime_ns')
 
 
