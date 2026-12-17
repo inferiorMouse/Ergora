@@ -818,6 +818,8 @@ def test_builder_arguments_bind_acceptance_only_with_command(state, capsys, monk
     command = ["--home", str(state.root), "workflow", "autopilot", "start", "config.json", *builder["args"]]
     assert cli.main(command) == 0
     assert not calls[-1].auto_advance and calls[-1].acceptance_command is None
+    expected_gates = ("root/adversarial-stress-auditor",) if kind == "template_evolution" else ()
+    assert tuple(calls[-1].human_gates) == expected_gates
     command.extend(builder["acceptance_isolation_args"])
     assert cli.main(command) == 2
     assert "--acceptance-isolation and --acceptance-timeout require --acceptance-arg" in capsys.readouterr().err

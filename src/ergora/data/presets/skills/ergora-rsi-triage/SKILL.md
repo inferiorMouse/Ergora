@@ -25,4 +25,4 @@ Otherwise return decision_kind RsiProposal with one proposal. Include cluster_ke
 
 Check exp feedback evidence for quality_escape. Require a verified verdict and independent evidence for false approvals. Count exhausted producer loops separately. Review-only objections can detect real defects.
 
-Stage dev-loop for L4 or L2 tools and template-forge otherwise with --no-advance, auto_accept: false, final_accept: human. Pair --acceptance-isolation detached-worktree with --acceptance-arg. Never launch a builder, edit a verifier, push, merge or adopt.
+Stage dev-loop for L4 or L2 tools and template-forge otherwise with --no-advance, auto_accept: false, final_accept: human. For template-forge add --human-gate root/adversarial-stress-auditor. Record the host check receipt at that gate before resuming. Pair --acceptance-isolation detached-worktree with --acceptance-arg. Never launch a builder, edit a verifier, push, merge or adopt.

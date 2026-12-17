@@ -65,6 +65,11 @@ def revision_target(run, report):
     return report.get("revise_target", run.get("admission", {}).get("revise_from"))
 
 
+def node_revision_error(run, target: str) -> str | None:
+    completed = (leaf for leaf in run["leaves"] if run["node_states"][leaf["path"]]["status"] == "completed")
+    return graph_contracts.host_check_revision_error(completed, {target})
+
+
 def revision_fields(report):
     return {key: report[key] for key in ("revise_target", "revise_route") if key in report}
 

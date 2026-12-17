@@ -13,6 +13,7 @@ from ergora.autopilot.policy._types import EventCallback, ExecContext
 from ergora.autopilot.settlement import _acceptance
 from ergora.autopilot.state import _store
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
+from ergora.definitions import graph_contracts
 from ergora.graph.kernel import RoundPlan
 from ergora.graph.loop import LoopNode
 from ergora.storage.assets import canonical_sha256, decode_record, read_raw, write_immutable_record
@@ -83,6 +84,8 @@ def begin_next_round(
     start = _control_flow.revision_target(run, revision)
     if start and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
         reset = RoundPlan(run["leaves"]).affected(start)
+        if error := graph_contracts.host_check_revision_error(run["leaves"], reset):
+            raise ValueError(error)
         preserved = [path for path in leaves if path not in reset]
         if any(run["node_states"][path]["status"] != "completed" for path in preserved):
             raise ValueError("Selective revision requires an admitted target and completed preserved leaves")

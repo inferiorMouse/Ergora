@@ -8,7 +8,7 @@ from typing import Any
 
 from ergora.autopilot.attempts import tool_nodes
 from ergora.autopilot.inputs import _provenance
-from ergora.autopilot.policy import profiles, slice_metrics
+from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _acceptance
 from ergora.autopilot.state import _checkpoints, _store
@@ -330,7 +330,9 @@ def pause_at_leaf(
         action = tool_nodes.request(ctx.state, run, leaf, decision_id)
         action_fields = {"action": action["binding"]["request"], "action_sha256": _checkpoints.action_digest(action)}
         decision_id = canonical_sha256([decision_id, action_fields["action_sha256"]])[:16]
-    if phase == "after" and "benchmark" in run["config"].get("loop", {}):
+    if phase == "after" and (
+        "benchmark" in run["config"].get("loop", {}) or _control_flow.node_revision_error(run, leaf["path"])
+    ):
         options = [v for v in options if v != "revise"]
     options = _with_rollback_option(options, run, kind=kind)
     run["pending_decision"] = {

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures import workflow_support as wf
 from fixtures.autopilot_support import forge_check, record_native_failure, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 
@@ -49,6 +50,7 @@ from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
+from ergora.definitions import graph_contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.interfaces.cli import main as cli_main
 from ergora.runtime.process import subreaper
@@ -1446,6 +1448,140 @@ def _admit_loop(project, workflow="dev-loop", *, with_workspace=True, **config):
         raw["workspace_dir"] = str(repo)
     run = engine.start_run(state, raw_config={**raw, **config}, options=engine.StartOptions(auto_advance=False))
     return _store.run_dir(state, run["run_id"]), run
+
+
+def _compose_forge(state, tmp_path, *, dev=False):
+    forge = wf.child("forge", workflow_definitions.install_preset(state, "template-forge")["root"])
+    dev_root = workflow_definitions.install_preset(state, "dev-loop")["root"]
+    if dev:
+        nodes = [wf.child("dev", dev_root), forge]
+    else:
+        author, reviewer = workflow_definitions.get(state, dev_root["id"], dev_root["version"])["definition"]["nodes"]
+        prepare = {**wf.leaf("prepare", author["ref"]), "role": "implementer"}
+        forge["depends_on"] = ["prepare"]
+        notes = {**wf.leaf("notes", author["ref"]), "role": "implementer", "depends_on": ["prepare"]}
+        review = {**wf.leaf("review-notes", reviewer["ref"]), "depends_on": ["notes"]}
+        nodes = [prepare, forge, notes, review]
+    doc = wf.definition("composed-forge", nodes)
+    doc["permissions"].update(write=["workspace"], shell=True)
+    doc["limits"]["concurrency"] = 1
+    workflow_definitions.import_bundle(state, wf.write_bundle(tmp_path / "composed", doc))
+    return doc["id"]
+
+
+@_LINUX_WORKSPACE
+def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_path):
+    state, repo, _ = workspace_project
+    workflow = _compose_forge(state, tmp_path, dev=True)
+
+    def runner(req):
+        path = req["leaf"]["path"]
+        if req["leaf"]["role"] == "reviewer":
+            return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
+        if path == "root/forge/author-and-pack":
+            head = commit_files(repo, "Pack", {"proposal.txt": "Pack"})
+            engine.record_host_check_receipt(state, req["run_id"], forge_check(head))
+        return {"status": "succeeded", "summary": "Done"}
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": workflow, "goal": "Review both branches",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("pending_decision")
+    assert len(run["acceptance_report"]["review_verdicts"]) == 2
+    with pytest.raises(ValueError, match="unique workspace writer"):
+        graph_contracts.admit_workflow_topology(run["leaves"], runtime_kind="workspace-loop")
+
+
+def test_composed_forge_rejects_two_transitive_writers(workspace_project, tmp_path):
+    state, _, _ = workspace_project
+    workflow = _compose_forge(state, tmp_path, dev=True)
+    doc = workflow_definitions.get(state, workflow, "1.0.0")["definition"]
+    doc["nodes"][1]["depends_on"] = ["dev"]
+    doc["id"] = "sequential-forge"
+    with pytest.raises(ValueError, match="unique workspace writer ancestor"):
+        workflow_definitions.import_bundle(state, wf.write_bundle(tmp_path / "sequential", doc))
+
+
+@pytest.mark.parametrize("change", ["non-reviewer", "advisory", "same-ref", "no-writer"])
+def test_required_host_check_requires_independent_reviewer(workspace_project, change):
+    state, _, _ = workspace_project
+    root = workflow_definitions.install_preset(state, "template-forge")["root"]
+    doc = workflow_definitions.get(state, root["id"], root["version"])["definition"]
+    graph = workflow_definitions.preview(state.root, root["id"], root["version"], {
+        "schema_version": 1, "permissions": doc["permissions"], "limits": doc["limits"],
+    })
+    author, reviewer = [node for node in graph["instances"] if node["kind"] == "agent"]
+    if change == "non-reviewer":
+        reviewer["role"] = "implementer"
+    elif change == "advisory":
+        reviewer["review_requirement"] = "advisory"
+    elif change == "same-ref":
+        reviewer["ref"] = author["ref"]
+    else:
+        reviewer["depends_on"] = []
+    with pytest.raises(ValueError, match="required_host_check"):
+        graph_contracts.verify_compiled_roles(graph)
+
+
+@_LINUX_WORKSPACE
+def test_frozen_forge_rejects_stripped_host_check(workspace_project):
+    state, _, _ = workspace_project
+    directory, admitted = _admit_loop(workspace_project, "template-forge")
+    _, run = _store.load_run_state(state, admitted["run_id"])
+    reviewer = next(leaf for leaf in run["leaves"] if leaf["role"] == "reviewer")
+    del reviewer["required_host_check"]
+    with _store.state_lock(directory):
+        _store.save_run_state(directory, run)
+    _, stored = _store.load_run_state(state, admitted["run_id"])
+    with pytest.raises(ValueError, match="adversarial-stress-auditor differs from frozen manifest"):
+        _admission.bind_frozen_review_requirements(directory, stored, complete=True)
+    manifest = workflow_definitions.inspect_manifest(directory / "manifest", material=True)
+    with pytest.raises(ValueError, match="required_host_check differs from the frozen manifest"):
+        _scheduler._verify_frozen_leaf_dependencies(manifest, stored)
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("loop", [
+    {"revise_from": "root/notes"},
+    {"revise_routes": {"source": "root/review-notes", "default": "root/prepare", "routes": {"local": "root/notes"}}},
+    {"revise_routes": {"source": "root/review-notes", "default": "root/notes", "routes": {"all": "root/prepare"}}},
+])
+def test_forge_rejects_partial_revision_at_admission(workspace_project, tmp_path, loop):
+    state, _, _ = workspace_project
+    workflow = _compose_forge(state, tmp_path)
+    with pytest.raises(ValueError, match="required_host_check.*root/forge/adversarial-stress-auditor"):
+        _admit_loop(workspace_project, workflow, loop=loop, budget={"max_rounds": 2})
+
+
+@_LINUX_WORKSPACE
+def test_forge_node_revision_cannot_retain_completed_host_review(workspace_project, tmp_path):
+    state, repo, head = workspace_project
+    workflow = _compose_forge(state, tmp_path)
+
+    def runner(req):
+        if req["leaf"]["role"] == "reviewer":
+            return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
+        if req["leaf"]["path"] == "root/forge/author-and-pack":
+            engine.record_host_check_receipt(state, req["run_id"], forge_check(head))
+        return {"status": "succeeded", "summary": "Done"}
+
+    paused = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": workflow, "goal": "Review both branches", "workspace_dir": str(repo),
+        "budget": {"max_rounds": 2}, "checkpoints": {"root/review-notes": {"mode": "human", "when": "after"}},
+    }, options=engine.StartOptions(leaf_runner=runner))
+    reviewer = "root/forge/adversarial-stress-auditor"
+    assert paused["node_states"][reviewer]["status"] == "completed"
+    pending = paused["pending_decision"]
+    assert pending["node"] == "root/review-notes"
+    with pytest.raises(ValueError, match="required_host_check.*root/forge/adversarial-stress-auditor"):
+        engine.decide_run(state, paused["run_id"], "revise", engine.DecisionOptions(
+            expected_decision_id=pending["decision_id"], note="Recheck notes", leaf_runner=runner,
+        ))
+    _, unchanged = _store.load_run_state(state, paused["run_id"])
+    assert unchanged["round"] == 1 and unchanged["pending_decision"] == pending
+    assert unchanged["host_check_snapshots"] == paused["host_check_snapshots"]
+    assert "revise" not in pending["options"]
 
 
 @_LINUX_WORKSPACE

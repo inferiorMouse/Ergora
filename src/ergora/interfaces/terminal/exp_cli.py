@@ -205,6 +205,11 @@ def _decision(doc, home):
                              "auto_accept": builder["auto_accept"], "final_accept": builder["final_accept"],
                              "acceptance_isolation": builder["isolation"], "acceptance_args_required": True,
                              "acceptance_isolation_args": ["--acceptance-isolation", builder["isolation"]]}
+        if builder["builder_kind"] == "template_evolution":
+            result["builder"]["args"].extend(["--human-gate", "root/adversarial-stress-auditor"])
+            result["builder"]["before_resume"] = (
+                "At the auditor gate, record the template-forge.counterfactual host check receipt for this round and HEAD."
+            )
     return result
 
 

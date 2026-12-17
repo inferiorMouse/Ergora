@@ -19,6 +19,16 @@
 
 **同类排查** 使用 `rg -n 'template-forge\.counterfactual|presets\.json|sync_presets\.py' src/ergora/data/presets -g 'SKILL.md' -g 'instructions.md' -g 'workflow.json'` 对照七项预设，仅模板审查者和对应工作流要求该检查，核心技能均未引用这两个仓库文件。使用 `rg -n 'verify_counterfactual_archive\(|_can_auto_accept\(|verify_completed_final_decision\(|apply_final_decision\(' src tests/test_template_forge_eval.py` 核对离线验证、结算、检查点放行、最终批准、观察和交接入口，各路径分别共用方向或回执核验逻辑。
 
+### R2 评审修复
+
+模板演进的 RSI 启动参数通过 `--human-gate root/adversarial-stress-auditor` 在派发审查前暂停。恢复前须登记本轮宿主回执。清单摘要取自已核验的变更后资源包。代码修复沿用原有参数。
+
+组合图中，每个要求宿主检查的审查者只能有一个传递上游工作区写入节点，且两者的代理引用必须不同。顶层工作区循环仍只允许一个写入节点。`revise_from` 和 `revise_routes` 的每个目标都须覆盖所有要求宿主检查的审查者。节点完成后请求重跑时，若会保留这类已完成的审查，系统将拒绝请求。历史快照保持不变。
+
+本地回归测试复现了双分支编译失败、不安全的局部重跑、启动参数缺少暂停点及可变清单影响摘要的问题。修复后针对性检查通过，覆盖不同提交的写入节点结算、冻结节点篡改、审查者配置错误和非法摘要。
+
+**同类排查** 使用 `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` 和 `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`。七项预设中仅模板工坊声明此检查。结算和完成复核共用写入节点解析逻辑。选择性重跑和节点重跑都核对保留的审查，回滚则重置所有节点。对照两种 RSI 构建入口和回执生成、投影、完成复核路径，未发现其他受影响的同类问题。
+
 ## 测试治理第一阶段
 
 开发与工程审查预设统一了阻塞项的证据要求，限制复核阶段新增的结构性问题。通用审查技能改用可移植的图与集合规则。回滚的请求和 CLI 重放检查独立于可选 HTTP 依赖。[最佳实践](../operations/best-practices.md)说明如何选择工作流、拆分大型变更和记录裁决。

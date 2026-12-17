@@ -19,6 +19,16 @@ Run `python -m pytest -q tests/test_template_forge_mutants.py tests/test_templat
 
 **Sibling Sweep** used `rg -n 'template-forge\.counterfactual|presets\.json|sync_presets\.py' src/ergora/data/presets -g 'SKILL.md' -g 'instructions.md' -g 'workflow.json'`. Across all seven presets only the forge auditor and its workflow require the check. No core Skill references either repository file. `rg -n 'verify_counterfactual_archive\(|_can_auto_accept\(|verify_completed_final_decision\(|apply_final_decision\(' src tests/test_template_forge_eval.py` located the offline verifier, settlement, checkpoint release, final approval, observer and handoff paths. These share the direction or receipt checks at their respective boundaries.
 
+### R2 review fixes
+
+For template evolution, the RSI launch arguments pause at `--human-gate root/adversarial-stress-auditor`. Record the current round's host receipt before resuming. Its inventory digest comes from the verified after bundle. Code repair keeps its existing arguments.
+
+In a composition, each required host check binds to one transitive workspace writer with a different Agent reference. A top-level workspace loop still requires one writer overall. Every `revise_from` and `revise_routes` target must rerun all reviewers with required host checks. An after-node revision cannot retain a completed reviewer with such a check. Earlier snapshots remain immutable.
+
+Local regressions reproduced the two-branch compilation failure, unsafe partial revisions, missing launch gate and mutable inventory digest. Focused checks passed after the fixes, including settlement against distinct writer commits, frozen leaf tampering, invalid reviewer placement and malformed digests.
+
+**Sibling Sweep** used `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` and `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`. Of seven presets, only Forge declares this check. Settlement and completion share the writer resolver. Selective and node revisions check retained reviews, while rollback resets every leaf. Both RSI builder paths and the receipt producer, projection and completion checks were compared. No additional affected siblings were found.
+
 ## Test governance Phase 1
 
 Development and engineering review presets now share evidence requirements for blockers and restrict new structural findings on follow-up. Generic reviewers use portable graph and collection rules. Rollback request and CLI replay checks run independently of optional HTTP dependencies. [Best practices](../operations/best-practices.md) covers workflow selection, large changes and audited decisions.

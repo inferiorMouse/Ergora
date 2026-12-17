@@ -200,6 +200,28 @@ def is_independent_reviewer(producer: dict, reviewer: dict) -> bool:
     return bool(producer.get("ref") and reviewer.get("ref") and producer["ref"] != reviewer["ref"])
 
 
+def resolve_host_check_writers(leaves, *, ancestry=None) -> dict[str, dict]:
+    """Bind each host check to the sole workspace writer upstream of its reviewer."""
+    reviewers = [leaf for leaf in leaves if "required_host_check" in leaf]
+    if not reviewers:
+        return {}
+    if ancestry is None:
+        ancestry = ancestors_map(leaves)
+    writers = {leaf["path"]: leaf for leaf in leaves if is_workspace_writer_leaf(leaf)}
+    bindings = {}
+    for reviewer in reviewers:
+        path = reviewer["path"]
+        upstream = writers.keys() & ancestry[path]
+        if len(upstream) != 1:
+            raise ValueError(f"required_host_check at {path} requires a unique workspace writer ancestor")
+        writer_path, = upstream
+        writer = writers[writer_path]
+        if not is_required_reviewer(reviewer) or not is_independent_reviewer(writer, reviewer):
+            raise ValueError(f"required_host_check at {path} requires an independent required reviewer")
+        bindings[path] = writer
+    return bindings
+
+
 def _trial_candidates(leaves, writer, blind_paths, ancestry):
     path = writer["path"]
     planners = [item for item in leaves if item["path"] in ancestry[path] and item["path"] not in blind_paths
@@ -291,12 +313,29 @@ class _Topology(NamedTuple):
     ancestry: dict[str, set[str]]
 
 
+def host_check_revision_error(leaves, reset: set[str]) -> str | None:
+    """A frozen host check snapshot can certify only its dispatch round."""
+    retained = [leaf["path"] for leaf in leaves if "required_host_check" in leaf and leaf["path"] not in reset]
+    if retained:
+        return f"Revision must rerun required_host_check reviewers: {', '.join(retained)}"
+    return None
+
+
+def _revision_scope(target, by_path, ancestry):
+    reset = {path for path, deps in ancestry.items() if path == target or target in deps}
+    if error := host_check_revision_error(by_path.values(), reset):
+        raise ValueError(f"Invalid revision target {target}. {error}")
+    return reset
+
+
 def _verify_control(graph, bindings, rule, blind_paths, slots):
     leaves, ancestry = graph
     by_path = {leaf["path"]: leaf for leaf in leaves}
     if "stop_on" in bindings:
         _verify_stop(bindings["stop_on"], by_path)
     if "revise_routes" not in bindings and "revise_routes" not in rule:
+        if "revise_from" in rule:
+            _revision_scope(rule["revise_from"], by_path, ancestry)
         return
     policy = bindings.get("revise_routes", rule.get("revise_routes"))
     validate_revise_routes(policy)
@@ -314,7 +353,7 @@ def _verify_control(graph, bindings, rule, blind_paths, slots):
 
 def _verify_targets(policy, by_path, required, blind_paths, ancestry):
     for target in {policy["default"], *policy["routes"].values()}:
-        reset = {path for path, deps in ancestry.items() if path == target or target in deps}
+        reset = _revision_scope(target, by_path, ancestry)
         if not required <= reset or reset & blind_paths:
             raise ValueError(f"revise_routes target {target} misses required leaves or resets a blind leaf")
         if not any(by_path[p]["role"] != "reviewer" or ancestry[p] & reset for p in reset):
@@ -331,9 +370,7 @@ def verify_compiled_roles(composition: dict) -> _Topology:
         raise ValueError("Invalid Agent min_start_seconds")
     leaves = flatten_composition_leaves(composition)
     graph = _Topology(leaves, ancestors_map(leaves))
-    for leaf in leaves:
-        if "required_host_check" in leaf:
-            _verify_workspace_loop(leaves, frozenset(), graph.ancestry, reviewer=leaf)
+    resolve_host_check_writers(leaves, ancestry=graph.ancestry)
     if composition.keys() & {"revise_routes", "stop_on", "trial_roles"}:
         slots = _admit_trial(leaves, None, composition, frozenset(), graph.ancestry)
         _verify_control(graph, composition, {}, frozenset(), slots)
@@ -345,14 +382,13 @@ def verify_compiled_roles(composition: dict) -> _Topology:
     return graph
 
 
-def _verify_workspace_loop(leaves, blind_paths, ancestry, *, reviewer=None) -> None:
+def _verify_workspace_loop(leaves, blind_paths, ancestry) -> None:
     writers = [leaf for leaf in leaves if is_workspace_writer_leaf(leaf)]
     if len(writers) != 1:
         raise ValueError("Workspace loop requires a unique workspace writer")
     writer, = writers
-    reviewers = leaves if reviewer is None else [reviewer]
     if not any(is_required_reviewer(r) and is_independent_reviewer(writer, r) and writer["path"] in ancestry[r["path"]]
-               and r["path"] not in blind_paths for r in reviewers):
+               and r["path"] not in blind_paths for r in leaves):
         raise ValueError("Workspace loop requires an independent required downstream reviewer")
     if not blind_paths <= ancestry[writer["path"]]:
         raise ValueError("Blind proposals must precede the workspace writer")

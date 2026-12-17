@@ -254,5 +254,5 @@ def host_check_receipt(archive: bytes, after: StagedWorkflow, expected: Binding,
     passed = _evaluate(body, after.digests(), expected.defect_id, "after")
     return {"check_id": "template-forge.counterfactual", "round": expected.round, "subject_digest": expected.head,
             "status": "passed" if passed else "failed", "exit_code": int(not passed),
-            "product_inventory_sha256": canonical_sha256(expected.product_inventory),
+            "product_inventory_sha256": body["bundles"]["after"]["inventory"],
             "diagnostic": f"archive={sha256_bytes(archive)}"}

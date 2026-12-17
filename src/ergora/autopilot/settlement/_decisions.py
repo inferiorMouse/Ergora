@@ -214,6 +214,8 @@ def apply_node_decision(ctx: ExecContext, run: dict, request: _checkpoints.Decis
     else:
         if run["round"] >= run["config"]["budget"]["max_rounds"]:
             raise ValueError("Cannot re-run node after revision: budget.max_rounds reached")
+        if error := _control_flow.node_revision_error(run, target_path):
+            raise ValueError(error)
         carried = _progression._select_carryover_blockers(run, request.carryover_blockers)
         _progression._archive_round(run, revised_node=pending["short_node"])
         run["round"] += 1

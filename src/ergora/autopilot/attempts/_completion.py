@@ -13,6 +13,7 @@ from ergora.autopilot.state import _events, _projections, _records
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
+from ergora.definitions import graph_contracts
 from ergora.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 
@@ -170,14 +171,15 @@ def requires_workspace_verification(run: dict) -> bool:
 
 def required_host_check_failure(run: dict, leaves: Sequence[dict]) -> str | None:
     """Compare the reviewer's attested product with the active check on the sealed writer HEAD."""
+    writers = graph_contracts.resolve_host_check_writers(leaves)
     for reviewer in leaves:
         if "required_host_check" not in reviewer:
             continue
         check_id = reviewer["required_host_check"]
-        writers = [leaf for leaf in leaves if ws_identity.workspace_authorized(run["config"], leaf)]
-        if len(writers) != 1:
-            return f"Required host check {check_id} lacks a unique workspace writer"
-        receipt = run["node_states"][writers[0]["path"]].get("workspace_receipt") or {}
+        writer = writers[reviewer["path"]]
+        if not ws_identity.workspace_authorized(run["config"], writer):
+            return f"Required host check {check_id} lacks an authorized workspace writer"
+        receipt = run["node_states"][writer["path"]].get("workspace_receipt") or {}
         attempt = run["node_states"][reviewer["path"]]["last_run_id"]
         snapshot = _records.frozen_host_checks(run, attempt)
         reviewed = _certifying_check(run, reviewer, receipt, snapshot or [])

@@ -86,6 +86,20 @@ def test_paired_host_receipt_and_offline_predicate(paired):
         verify_counterfactual_archive(noncanonical, after, binding, expected_role="after", trusted_sha256=sha256_bytes(noncanonical))
 
 
+def test_receipt_uses_verified_inventory_despite_mutation_during_verification(paired):
+    _, after, binding, key, archive = paired
+    verified = sha256_bytes(canonical_json_bytes(binding.product_inventory))
+
+    class MutatingStage(StagedWorkflow):
+        def digests(self):
+            binding.product_inventory["workflow/review/1.0.0"] = "b" * 64
+            return super().digests()
+
+    receipt = host_check_receipt(archive, MutatingStage(after.candidate, after.deps), binding, key=key)
+    assert verified != sha256_bytes(canonical_json_bytes(binding.product_inventory))
+    assert receipt["status"] == "passed" and receipt["product_inventory_sha256"] == verified
+
+
 def test_reject_invalid_trust_before_parsing(paired):
     _, after, binding, key, _ = paired
     for anchors, reason in [({}, "one independent"), ({"key": key, "trusted_sha256": "0" * 64}, "one independent"),

@@ -2691,14 +2691,16 @@ def test_explicit_dirty_flag_overrides_empty_git_status():
     assert entry is not None and entry["working_tree_dirty"] is True
 
 
-@pytest.mark.parametrize(("field", "reason"), [
-    ("exit_code", "exit_code must be an integer"),
-    ("round", "round must be a positive integer"),
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("exit_code", None, "exit_code must be an integer"),
+    ("round", None, "round must be a positive integer"),
+    ("product_inventory_sha256", None, "Invalid host check product inventory SHA-256"),
+    ("product_inventory_sha256", "g" * 64, "Invalid host check product inventory SHA-256"),
 ])
-def test_host_check_ingestion_rejects_explicit_null(committed_subject, field, reason):
+def test_host_check_ingestion_rejects_explicit_null(committed_subject, field, value, reason):
     check = {"check_id": "unit", "status": "passed", "subject_digest": committed_subject, "round": 1, "exit_code": 0}
     with pytest.raises(ValueError, match=reason):
-        _projections.normalize_host_check_receipt({**check, field: None})
+        _projections.normalize_host_check_receipt({**check, field: value})
 
 
 def test_manifest_replay_rejects_bad_checks_and_normalizes_subjects(scoped_evidence_review, committed_subject):
