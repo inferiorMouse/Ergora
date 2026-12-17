@@ -1867,24 +1867,6 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
         assert "tool" in decided["reason"] and not calls
 
 
-@pytest.mark.parametrize("name,terms", [
-    ("ergora-root-cause-diagnosis", ("caller", "probe", "matched control", "receipt", "unresolved", "untested remedy")),
-    ("ergora-design-rfc-review", ("real caller", "failure path", "rollback", "accept, revise or defer")),
-    ("ergora-mr-compaction", ("GREEN(H0)", "GREEN(candidate)", "independent oracle", "negative tests")),
-])
-def test_lightweight_shared_skill(name, terms):
-    from importlib.resources import files
-
-    directory = Path(str(files("ergora") / "data" / "presets" / "skills" / name))
-    skill, = directory.iterdir()
-    assert skill.name == "SKILL.md" and not skill.is_symlink() and not skill.stat().st_mode & 0o111
-    raw = skill.read_bytes()
-    assert len(raw) <= 2048
-    text = raw.decode()
-    assert skill_assets.parse_metadata(text)["name"] == name
-    assert all(term in text for term in terms)
-
-
 def _pair_replay_cases(spec, port, response):
     cases, pairs = [], []
     for original in spec["cases"]:

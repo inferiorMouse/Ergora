@@ -97,9 +97,9 @@ All 680 cases in the final seven source suites passed across isolated groups and
 
 ## Opt-in compaction
 
-On a development or troubleshooting loop use `--leaf-skill root/develop=ergora-mr-compaction`. Add `--leaf-skill root/review=ergora-mr-compaction` for independent review. Freeze behavior and negative cases before deletion and rerun matched checks for each candidate. Line count alone cannot establish a defect.
+On a development or troubleshooting loop use `--leaf-skill root/develop=ergora-mr-compaction`. Add `--leaf-skill root/review=ergora-mr-compaction` for independent review. Pin the original candidate and the compatibility contract. Check cumulative parity, surviving fault coverage and completion of the requested migration. [Compaction guidance](../operations/best-practices.md#split-a-large-merge-request)
 
-`sync_presets.py --check` checks all Skills, files and pins. Use `--check --base REF` to compare against a specific commit. Source validation passed preset sync, static checks, 70 preset tests and ten focused checks. The duplicate paragraph fixture initially exceeded the byte limit. Shortening the fixture isolated the intended failure. Model behavior remains unmeasured.
+`sync_presets.py --check` checks all Skills, files and pins. Use `--check --base REF` to compare against a specific commit. Add `--diagnostics` for advisory measurements of Skill bytes and repeated paragraphs. Source validation passed preset sync, static checks, 70 preset tests and ten focused checks. The duplicate paragraph fixture initially exceeded the byte limit. Shortening the fixture isolated the intended failure. Model behavior remains unmeasured.
 
 ## Engineering review
 

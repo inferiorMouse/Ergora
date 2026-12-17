@@ -287,6 +287,10 @@ def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, sk
     stage, manifest = tmp_path / 'skills', tmp_path / 'manifest'
     workflows.stage_leaf_skills(stage, {leaf: [skill]}, indexed_leaves={leaf})
     workflows.prepare_manifest(state.root, root['id'], root['version'], grant, manifest, leaf_skill_root=stage)
+    entry = stage / skill / 'SKILL.md'
+    entry.write_bytes(entry.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match=skill):
+        workflows.prepare_manifest(state.root, root['id'], root['version'], grant, tmp_path / 'changed', leaf_skill_root=stage)
     shutil.rmtree(stage)
     graph = workflows.inspect_manifest(manifest, material=True)['composition']
     source = _PRESETS_ROOT / 'skills' / skill
@@ -432,12 +436,16 @@ def test_shared_skill_materializes_attachments_empty_directories_and_context(tmp
     assert resource['text'] == guide_bytes.decode('utf-8')
 
 
-@pytest.mark.parametrize('name', ['ergora-pretraining-reviewer', 'ergora-posttraining-reviewer', 'ergora-dev-refactor'])
+@pytest.mark.parametrize('name', [
+    'ergora-pretraining-reviewer', 'ergora-posttraining-reviewer', 'ergora-dev-refactor',
+    'ergora-root-cause-diagnosis', 'ergora-design-rfc-review', 'ergora-mr-compaction',
+])
 def test_shared_skill_materializes_all_published_files(name, tmp_path):
     skill = _PRESETS_ROOT / 'skills' / name
     assert skills.metadata(skill)['name'] == name
     workflows.stage_leaf_skills(tmp_path / 'staged', {'root/review': [name]}, indexed_leaves={'root/review'})
     entry, = (tmp_path / 'staged').rglob('SKILL.md')
+    assert not entry.is_symlink() and not entry.stat().st_mode & 0o111
     assert inventory_tree(entry.parent) == inventory_tree(skill)
 
 

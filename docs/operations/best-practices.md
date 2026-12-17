@@ -22,7 +22,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT --base BASE_OID --hea
 ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json
 ```
 
-Inspect each proposed slice. Keep a behavior, its failure cases and its tests together. Confirm callers and surviving coverage before deleting a suspected duplicate. For a development or troubleshooting run, attach the compaction Skill to both the writer and the independent reviewer.
+Inspect each proposed slice. Keep a behavior, its failure cases and its tests together. A static match can miss a plugin registration or group two callers with different contracts. Verify both before deleting or merging code. For a development or troubleshooting run, attach the compaction Skill to the writer and the independent reviewer.
 
 ```sh
 ergora workflow autopilot start ./dev.json \
@@ -30,7 +30,9 @@ ergora workflow autopilot start ./dev.json \
   --leaf-skill root/review=ergora-mr-compaction
 ```
 
-Set `inputs.extra.slice_budget` for advisories and warnings. To block acceptance, set `inputs.extra.hard_constraints.slice` for the round, cumulative change or whole MR (`mr` requires `inputs.extra.review_base`). Inspect `change_metrics` in the workspace receipt. Split again if possible. For indivisible work, record the reason at final approval with `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"`. [Budget example](autopilot.md#change-budgets-and-interrupted-attempts)
+Start at the original candidate `H0` and supply the review base in `inputs.extra.review_base`. The workspace receipt's `change_metrics` compares each candidate with the round start, `H0` and the review base. Report net lines and gross churn to explain the change. A migration may grow the diff. Recheck consumer compatibility and the requested end state against `H0` even when the latest round passes.
+
+Use `inputs.extra.slice_budget` for advisories and warnings. Only explicit `inputs.extra.hard_constraints.slice` limits bind acceptance for the round, cumulative change or whole MR (`mr` requires `inputs.extra.review_base`). For indivisible work, record the reason at final approval with `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"`. [Budget example](autopilot.md#change-budgets-and-interrupted-attempts)
 
 ## Resolve findings across rounds
 

@@ -22,7 +22,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT --base BASE_OID --hea
 ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json
 ```
 
-逐个检查建议的切片。将同一行为、失败场景和相关测试放在一起。删除疑似重复代码前，核实调用方和保留的测试覆盖。在开发或排障工作流中，为实现者和独立审查者同时附加压缩技能。
+逐个检查建议的切片。将同一行为、失败场景和相关测试放在一起。静态匹配可能漏掉插件注册，也可能将契约不同的调用方归为一类。删除或合并代码前要核实这两点。在开发或排障工作流中，为实现者和独立审查者同时附加精简技能。
 
 ```sh
 ergora workflow autopilot start ./dev.json \
@@ -30,7 +30,9 @@ ergora workflow autopilot start ./dev.json \
   --leaf-skill root/review=ergora-mr-compaction
 ```
 
-用 `inputs.extra.slice_budget` 设置提示和预警。要阻止超限变更通过验收，在 `inputs.extra.hard_constraints.slice` 设置单轮、累计或整个合并请求的限制（`mr` 需要 `inputs.extra.review_base`）。检查工作区回执中的 `change_metrics`，能拆分时优先继续拆分。确实无法拆分时，在最终批准阶段用 `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"` 记录豁免理由。[预算示例](autopilot.md#变更预算与中断恢复)
+从原始候选 `H0` 开始，用 `inputs.extra.review_base` 指定审查基线。工作区回执的 `change_metrics` 将每个候选分别与本轮起点、`H0` 和审查基线比较。报告行数净增减与增删总量，用于说明改动。迁移可能扩大差异。即使最近一轮通过，也要对照 `H0` 复查调用方兼容性，确认达到要求的迁移目标。
+
+用 `inputs.extra.slice_budget` 设置提示和预警。只有在 `inputs.extra.hard_constraints.slice` 中显式配置的单轮、累计或整个合并请求的限制才约束验收（`mr` 需要 `inputs.extra.review_base`）。确实无法拆分时，在最终批准阶段用 `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"` 记录豁免理由。[预算示例](autopilot.md#变更预算与中断恢复)
 
 ## 处理多轮审查意见
 

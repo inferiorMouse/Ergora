@@ -1,18 +1,28 @@
 ---
 name: ergora-mr-compaction
-description: Compact a merge request while preserving behavior and independent evidence. Attach to development, review or both.
+description: Simplify a change while preserving consumer contracts and independent evidence. Attach to development, review or both.
 ---
 
-## Freeze before deleting
+Writers implement the change. Reviewers independently assess the frozen diff, callers and receipts within their read-only grant.
 
-Pin the original candidate `H0`, callers, public behavior, invariants, and verification environment. Add missing characterization and negative tests before deleting production code. Establish `GREEN(H0) -> compact -> GREEN(candidate)` with matched commands, inputs, and environment, preserving raw receipts and exact revisions for read-only review.
+## Establish the contract before editing
 
-## Remove dead paths first
+Pin the review base, original candidate `H0` and requested end state. Identify live callers, supported configurations, public interfaces, stored formats and failure guarantees. Preserve shared consumers' compatibility, including temporary coexistence during rollout. Retire superseded paths outright where a single-user contract allows it.
 
-Inventory dead code with reachability evidence (including dynamic entrypoints, plugins, and platform variants), then target real clones and shallow wrappers. Compare failure, locking, precision, and domain contracts before merging owners; abort a shared abstraction that crosses contracts or requires mode flags to toggle divergent behaviors.
+Capture behavior and negative cases at `H0`. Trace `base -> H0 -> candidate` to separate the original change from compaction. Also compare `base -> candidate` for the whole change. Use Git and host `change_metrics` to report net lines (added minus deleted) and gross churn (added plus deleted) per range. Name missing comparisons. Churn alone never disqualifies a migration.
 
-Protect fail-closed/security checks, recovery, cleanup, and negative tests. Record each protected deletion's location, invariant, replacement coverage, and evidence, mapping every distinct risk (crash/OOM recovery, race, boundary, persisted-format, numerical/distributed, platform, pinned repro) to a surviving independent oracle. Revert unproved edits.
+## Decide what can go
 
-## Stop on evidence
+Treat `compaction-index` matches as leads. Trace switches through resolved settings to actual activation and effect. Distinguish a dead knob from a supported option disabled by default.
 
-Stop when equivalence is unproven or no verifiable, high-return dead path, clone, or wrapper remains (use no fixed round cap). Verify each stacked candidate against its own base. Never sacrifice required behavior, error handling, or readability for a LOC budget; split at a proven boundary or document an audited waiver for an explicit cap.
+- Remove proven unreachable paths with evidence from callers and configurations.
+- Preserve dynamic registrations, plugins and external contracts unless the agreed migration covers their consumers.
+- Leave ambiguous cases intact and name the missing evidence. A partial scan or zero static references cannot prove disuse.
+
+Merge lookalikes only when they share a reason to change. Keep separate paths when failure, locking, precision or ownership differs, especially if sharing would need mode flags.
+
+## Verify the result
+
+Check each candidate against its predecessor and cumulatively against `H0` under matched commands, inputs and environments. Before deleting or merging tests, show that a surviving independent oracle catches each original fault and passes a valid control. Turn uncovered counterexamples into regression or property tests.
+
+Verify parity outside the intended change, including security, recovery and cleanup. For a migration, trace affected entry points, unchanged consumers and rollback paths to the intended owner. Check that any remaining legacy path serves an agreed contract. Undo unproved deletions. Preserve raw revision-bound receipts and any protected host `acceptance_command` results.

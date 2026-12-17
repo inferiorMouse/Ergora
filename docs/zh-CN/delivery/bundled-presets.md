@@ -97,9 +97,9 @@ Task MCP 首轮有两项失败，分别涉及套接字路径过长和捕获流�
 
 ## 按需精简
 
-对开发或排障闭环使用 `--leaf-skill root/develop=ergora-mr-compaction`，独立审查可再加 `--leaf-skill root/review=ergora-mr-compaction`。先冻结原始行为和负例，再用相同命令验证每个候选。行数本身不能证明缺陷。
+对开发或排障闭环使用 `--leaf-skill root/develop=ergora-mr-compaction`，独立审查可再加 `--leaf-skill root/review=ergora-mr-compaction`。先固定原始候选与兼容性契约，再核对累计变更的行为等价性、保留的故障覆盖以及要求的迁移是否完成。[精简指南](../operations/best-practices.md#拆分大型合并请求)
 
-`sync_presets.py --check` 检查全部技能、资源和引用。用 `--check --base REF` 对照指定提交。源码验证通过了预设同步、静态检查、70 项预设测试和十项针对性检查。重复段落用例最初先触发了字节限制，缩小样例后验证了预期错误。未测量模型表现。
+`sync_presets.py --check` 检查全部技能、资源和引用。用 `--check --base REF` 对照指定提交。加上 `--diagnostics` 可查看技能字节数和重复段落，测量结果仅供参考。源码验证通过了预设同步、静态检查、70 项预设测试和十项针对性检查。重复段落用例最初先触发了字节限制，缩小样例后验证了预期错误。未测量模型表现。
 
 ## 工程审查
 
