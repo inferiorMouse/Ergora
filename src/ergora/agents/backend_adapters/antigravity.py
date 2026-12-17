@@ -28,6 +28,7 @@ from ergora.agents.backend_adapters.base import (
 from ergora.agents.backend_adapters.quota import has_diagnostic_payload, iter_json_lines, read_bounded_tail
 from ergora.agents.repository.git_proxy import GIT_STORE_AUTH_ENV, GIT_STORE_SOCKET_ENV, GitObjectProxyServer
 from ergora.configuration import catalog as components
+from ergora.evidence.experiments import authorized_catalog_files, load_catalog
 from ergora.evidence.mcp_cleanup import (
     launch_scope,
     read_scope,
@@ -46,8 +47,7 @@ _AGY_TEXT_ONLY_NOTICE = (
     "Ergora text-only mode. No external tools are callable in this run. Do not attempt to call tools "
     "or delegate work. Respond directly using only the task and materials below."
 )
-# agy 1.5.22 truncated restricted prompts at 192,000 wrapped user-text bytes
-# in loopback probes. Reserve room for the mode notice and agy's own framing.
+# Reserve room below the observed wrapped user-text truncation boundary for native framing.
 _AGY_MAX_RESTRICTED_PROMPT_BYTES = 190_000
 # agy CLI truncates MCP tool outputs above 10,240 bytes into a scratch file that
 # isolated task-mcp leaves cannot read. Keep serialized responses safely below 10 KiB.
@@ -66,8 +66,7 @@ def _allowed_tools(mode: str, task_tools: tuple[str, ...] | list[str]) -> frozen
 
 def _task_notice(tools: list[str]) -> str:
     names = ", ".join(sorted(_allowed_tools("task-mcp", tools) - {"finish"}))
-    navigation = "Use outline then read(symbol=...) for repo/ declarations. " if "outline" in tools else ""
-    return (f"Ergora task-mcp mode. Use only {names} for scoped read-only resources. {navigation}"
+    return (f"Ergora task-mcp mode. Use only {names} for scoped read-only resources. "
             "Never call the built-in list_resources or read_resource. "
             "Responses are bounded to fit CLI output limits; paginate with start_line=next_line "
             "(or next_offset / next_cursor), "
@@ -78,13 +77,13 @@ def _task_notice(tools: list[str]) -> str:
 _AGY_TASK_AGENT = "ergora-task-mcp"
 _AGY_TASK_AGENT_DEFINITION = f"""---
 name: {_AGY_TASK_AGENT}
-description: Read the fixed resources for this task.
+description: Ergora read-only task agent.
 mainAgent: true
 subagent: false
 commandExecutionPolicy: "off"
 tools: ["finish"]
 ---
-{{notice}}
+Read the fixed resources for this task.
 """
 _AGY_ISOLATED_EXEC_CODE = (
     "import os, shutil, subprocess, sys\n"
@@ -615,7 +614,9 @@ def _task_scope_files(scope: Path, document: dict) -> list[Path]:
     for entry in document.get("packet_files", {}).values():
         root = Path(entry["root"])
         files.append(check_input_path(root / entry["git_object"], root))
-    for resource in document.get("external_artifacts", {}).values():
+    for uri, resource in document.get("external_artifacts", {}).items():
+        if uri == "experiments":
+            files.extend(authorized_catalog_files(load_catalog(resource)))
         handle = resource["handle"]
         root, tables = Path(resource["grant_root"]), Path(resource["block_table_dir"])
         while handle is not None:
@@ -729,7 +730,7 @@ def _register_task_mcp(
             # agy discovers global agents in its config directory.
             agents = config / "agents"
             agents.mkdir(mode=0o700)
-            _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION.format(notice=_task_notice(task_tools)))
+            _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION)
             (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
     except BaseException:
         if proxy is not None:
@@ -1173,8 +1174,7 @@ class AntigravityBackend(headless.HeadlessCliBackend):
         if limit is not None and prompt_bytes > limit:
             raise ValueError(
                 f"Antigravity {mode} compiled prompt is {prompt_bytes:,} UTF-8 bytes, exceeding its "
-                f"{limit:,}-byte limit. The agy 1.5.22 CLI truncates user text "
-                "at 192,000 bytes after adding native framing. Reduce optional context and reprepare the input "
+                f"{limit:,}-byte limit for safe delivery through the CLI. Reduce optional context and reprepare the input "
                 "or explicitly select an authorized backend that can carry the complete input."
             )
 

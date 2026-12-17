@@ -143,6 +143,8 @@ class AcceptanceLaunch:
     timeout_seconds: int
     candidate: str
     verifier: Path | None = None
+    measurement_contract: Path | None = None
+    measurement_receipt: Path | None = None
 
 
 def _acceptance_launch_argv(
@@ -161,6 +163,16 @@ def _acceptance_launch_argv(
     extra_ro: list[Path] = [exec_cwd, *exe_roots]
     if launch.verifier is not None:
         extra_ro.append(launch.verifier)
+        for name, path in (("contract", launch.measurement_contract), ("receipt", launch.measurement_receipt)):
+            if path is not None:
+                if path != launch.policy_dir / f"{name}.json":
+                    raise ValueError("Measurement verifier inputs must be host-staged regular files")
+                with fixed_file(launch.policy_dir, path.name, "Measurement verifier input") as (_, info):
+                    if info.st_mode & 0o222:
+                        raise ValueError("Measurement verifier inputs must be read-only")
+                extra_ro.append(path)
+    elif launch.measurement_contract or launch.measurement_receipt:
+        raise ValueError("Only a pinned verifier may read measurement inputs")
     try:
         policy = landlock.build_acceptance_policy(
             scratch_dir,
@@ -453,6 +465,10 @@ def _execute_acceptance_subprocess(launch: AcceptanceLaunch, argv: list[str]) ->
     if launch.verifier is not None:
         env["ERGORA_MEASURED_CANDIDATE"] = launch.candidate
         env["ERGORA_COMPARATOR_COMMIT"] = request.round_start_head or ""
+        if launch.measurement_contract is not None:
+            env["ERGORA_MEASUREMENT_CONTRACT"] = str(launch.measurement_contract)
+        if launch.measurement_receipt is not None:
+            env["ERGORA_MEASUREMENT_RECEIPT"] = str(launch.measurement_receipt)
     receipt = ws_supervision._acceptance_reap_receipt_path(launch.run_dir, request.agent_run_id)
     receipt.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with suppress(OSError):

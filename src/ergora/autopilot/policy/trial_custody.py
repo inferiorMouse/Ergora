@@ -12,7 +12,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Literal
 
-from ergora.autopilot.policy import benchmark
+from ergora.autopilot.policy import paired
 from ergora.autopilot.policy._types import RUN_ID_RE
 from ergora.graph.acceptance_contracts import git_oid, nonblank_text, sha256
 from ergora.identity import canonical_sha256
@@ -70,14 +70,14 @@ def _validate_result(receipt: dict) -> None:
     warnings = receipt.get("warning_signatures", [])
     if not isinstance(warnings, list) or not all(_line(item) for item in warnings):
         raise ValueError("Invalid measurement warning_signatures")
-    if any(k in receipt and not benchmark._name(receipt[k]) for k in ("metric", "unit")):
+    if any(k in receipt and not paired._name(receipt[k]) for k in ("metric", "unit")):
         raise ValueError("Invalid measurement metric or unit")
     if "direction" in receipt and receipt["direction"] not in ("at_least", "at_most"):
         raise ValueError("Invalid measurement direction")
     if "paired_samples" in receipt:
         # The policy's paired scorer owns the numeric domain and sample bounds.
         try:
-            benchmark._paired_score({"paired_samples": receipt["paired_samples"],
+            paired._paired_score({"paired_samples": receipt["paired_samples"],
                                      "window_sha256": receipt["scoring_window_digest"]})
         except ValueError as error:
             raise ValueError("Invalid measurement paired_samples") from error
@@ -136,11 +136,11 @@ def _comparison(receipt: dict, contract: dict) -> bool | None:
         return None
     trial = {**receipt, "measured_candidate": receipt["candidate_commit"], "comparison": receipt["direction"],
              "window_sha256": receipt["scoring_window_digest"]}
-    return benchmark.measured_workspace_gain(trial, receipt["candidate_commit"], receipt["comparator_commit"])
+    return paired.measured_workspace_gain(trial, receipt["candidate_commit"], receipt["comparator_commit"])
 
 
-def is_promotion_eligible_measurement(receipt: dict, *, admitted_contract: dict) -> bool:
-    """Require the host's original producer binding and recompute gain from the frozen pair."""
+def authenticated_measurement(receipt: dict, *, admitted_contract: dict) -> bool:
+    """Match the actual reserved operation, request and package, in addition to the receipt blob."""
     if not isinstance(admitted_contract, dict):
         return False
     try:
@@ -149,10 +149,50 @@ def is_promotion_eligible_measurement(receipt: dict, *, admitted_contract: dict)
         return False
     return (_authenticated(observed, canonical_sha256(observed), admitted_contract)
             and observed["candidate_commit"] == admitted_contract.get("candidate_commit")
+            and observed["comparator_commit"] == admitted_contract.get("comparator_commit")
+            and observed["op_id"] == admitted_contract.get("op_id")
+            and observed["request_sha256"] == admitted_contract.get("request_sha256")
+            and observed["package_sha256"] == admitted_contract.get("package_sha256")
+            and all(observed[key] == admitted_contract.get(key) for key in _SCIENCE)
+            and _policy_digest(observed) == _policy_digest(admitted_contract)
+            and all(observed[key] == admitted_contract.get(key) for key in _SCORE if key in observed)
             and admitted_contract.get("operation_key", observed["op_id"]) == observed["op_id"]
             and all(type(observed[key]) is type(admitted_contract[key]) and observed[key] == admitted_contract[key]
-                    for key in _SHOT_PINS if key in admitted_contract)
-            and _comparison(observed, admitted_contract) is True)
+                    for key in _SHOT_PINS if key in admitted_contract))
+
+
+def measurement_exclusions(observed: dict, *, admitted_contract: dict) -> dict:
+    """Keep infrastructure failures and missing proof out of scientific comparisons."""
+    if observed.get("cleanup_confirmed") is not True:
+        return {"evidence_incomplete": True, "needs_reconciliation": True}
+    if observed["status"] in _INFRA or (observed["status"] == "measured" and _comparison(observed, admitted_contract) is None):
+        return {"evidence_incomplete": True}
+    return {}
+
+
+def is_promotion_eligible_measurement(receipt: dict, *, admitted_contract: dict) -> bool:
+    """Require an authenticated producer and recompute gain from the frozen pair."""
+    return (authenticated_measurement(receipt, admitted_contract=admitted_contract)
+            and _comparison(receipt, admitted_contract) is True)
+
+
+def promotion_reference(check: dict, *, run_id: str, round: int) -> str | None:
+    """Require the complete host binding on the verified capture, including during in-memory settlement."""
+    try:
+        op_id, _ = _slot(run_id, round, check.get("ordinal", 0))
+    except ValueError:
+        return None
+    refs = check.get("verifier_inputs")
+    remote = check.get("producer_kind") == "host_collector_verified"
+    if (check.get("producer_kind") not in _INDEPENDENT or check.get("measurement_status") != "measured"
+            or check.get("is_promotion_eligible_measurement") is not True or check.get("measured_gain") is not True
+            or check.get("op_id") != op_id or check.get("stdout_truncated") is not False
+            or not all(sha256(check.get(key)) for key in ("contract_sha256", "measurement_ref", "request_sha256",
+                                                         "package_sha256", "verifier_sha256", "stdout_sha256"))
+            or not isinstance(refs, dict) or not sha256(refs.get("contract"))
+            or refs.get("receipt") != (check["measurement_ref"] if remote else None)):
+        return None
+    return check["measurement_ref"]
 
 
 def comparison_cohort_id(incumbent_commit: str, workload_digest: str, evaluator_digest: str,

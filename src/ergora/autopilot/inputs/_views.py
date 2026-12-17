@@ -9,7 +9,7 @@ from typing import Any
 
 import ergora.agents.mcp.resources as mcp_resources
 from ergora.agents.repository import repo_views
-from ergora.autopilot.inputs import _grants, _patches, _sources
+from ergora.autopilot.inputs import _continuations, _grants, _patches, _sources
 from ergora.autopilot.policy._types import RUN_ID_RE
 from ergora.autopilot.state import _projections, _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -377,9 +377,13 @@ def leaf_read_grants(
     views = WorkspaceViews(directory, {}, planning_inputs(run, leaf))
     prior = views.prior.execution
     prior_artifacts = [prior["workspace_artifact"]] if prior else []
+    audience = _continuations.disclosure_audience(run, leaf, projection)
+    supplemental = (run.get("node_states", {}).get(leaf["path"]) or {}).get("supplemental_evidence")
     for extra in (
+        _continuations.read_grants(directory, run, leaf, projection),
         _grants.verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
-        _grants.verify_workspace_artifact_grants(directory, workspace_artifacts, receipts=views.receipts),
+        _grants.verify_workspace_artifact_grants(directory, workspace_artifacts, receipts=views.receipts,
+                                                 audience=audience, supplemental=supplemental),
         _grants.verify_workspace_artifact_grants(directory, prior_artifacts, receipts=views.receipts),
     ):
         if extra:

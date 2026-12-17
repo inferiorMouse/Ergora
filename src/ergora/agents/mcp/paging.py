@@ -20,6 +20,11 @@ class ReadOptions(TypedDict, total=False):
     symbol: str | None
 
 
+def evidence_labels(details: dict) -> dict:
+    """Keep producer trust visible on both raw reads and derived query results."""
+    return {k: details[k] for k in ("clipped", "provenance", "untrusted_writer_submission") if k in details}
+
+
 def _serialized_response_bytes(payload: dict) -> int:
     """Upper bound on MCP JSON tool-output UTF-8 byte length (matches indent=2 wire format)."""
     return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
@@ -126,6 +131,7 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
         "sha256": ctx.details["sha256"],
         "size": ctx.size,
         **{k: ctx.details[k] for k in ("commit", "overlay_sha256", "git_object", "packet_sha256") if k in ctx.details},
+        **evidence_labels(ctx.details),
         "offset": ctx.offset,
         "encoding": "base64" if binary else "utf-8",
         "content": base64.b64encode(chunk).decode("ascii") if binary else chunk.decode("utf-8"),

@@ -11,11 +11,9 @@ from fixtures import task_mcp_support as mcp
 from fixtures.autopilot_support import report_document, workspace_reply
 from fixtures.git_support import init_git_repo
 
-from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.codex import CodexBackend
 from ergora.agents.mcp import audit, scope, view
-from ergora.autopilot.attempts import _agent_receipts
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.state import _projections
 from ergora.configuration import projects
@@ -138,10 +136,9 @@ def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch)
         assert any(uri.startswith("workspace/ws-") for uri in contents)
         visible = request.prompt + "".join(contents.values())
         assert sentinel not in visible
-        delivered = [json.loads(text) for uri, text in contents.items() if uri.endswith("/claims.json")]
-        assert delivered == ([claims] if write_claims else [])
-        if not write_claims:
-            assert all(value not in visible for value in ("reuse-A", "lost-review-B", "incumbent-C", "rebuttal-D"))
+        assert not any(uri.endswith("/claims.json") for uri in contents)
+        assert all(value not in visible for value in ("reuse-A", "lost-review-B", "incumbent-C", "rebuttal-D"))
+        assert any(uri.endswith("/INDEX.md") for uri in contents) is write_claims
         return workspace_reply(request, {"summary": "Audited", "decision": "approve", "artifacts": {"response": "CLEAN"}})
 
     monkeypatch.setattr(CodexBackend, "command", write_proposal)
@@ -158,16 +155,12 @@ def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch)
 
 
 def test_delivery_omitted_decisive_read():
-    ws = {"uri": "workspace/ws-1.md", "size": 20, "sha256": "a" * 64}
-    uri = "workspace/evidence-1/check.log"
-    handle = {"size_bytes": 91, "sha256": "b" * 64, "provenance": {"required_read": True}}
-    required = run_delivery.required_workspace_evidence({"external_artifacts": {uri: {"handle": handle}}})
-    reads = {r["uri"]: {**r, "intervals": [(0, r["size"])]} for r in [ws, *required]}
-    delivery = {"required_workspace_evidence": required, "external_reads": reads}
-    _agent_receipts.verify_workspace_artifact_reads(delivery, [ws], role="reviewer", verdict="approve")
-    del reads[uri]
+    grant, uri, digest, size = mcp.synthetic_read_scope()
+    events = mcp.valid_read_events(uri, digest, size)
+    grant["exhaustive_ingestion"] = [uri]
+    audit.verify_reads(grant, mcp.json_lines(events))
     with pytest.raises(audit.IncompleteResourceCoverageError, match=uri):
-        _agent_receipts.verify_workspace_artifact_reads(delivery, [ws], role="reviewer", verdict="approve")
+        audit.verify_reads(grant, mcp.json_lines([{"method": "tools/list", "success": True}]))
 
 
 def test_output_malformed_inner_json():
@@ -190,6 +183,7 @@ def test_output_false_complete_coverage():
     grant, uri, digest, size = mcp.synthetic_read_scope()
     events = mcp.valid_read_events(uri, digest, size)
     assert audit.verify_reads(grant, mcp.json_lines(events))["attachments"][uri]["covered_bytes"] == size
+    grant["exhaustive_ingestion"] = [uri]
     events[0]["read"].update(bytes=size - 1, complete=True)
     with pytest.raises(audit.IncompleteResourceCoverageError, match="not completely read"):
         audit.verify_reads(grant, mcp.json_lines(events))

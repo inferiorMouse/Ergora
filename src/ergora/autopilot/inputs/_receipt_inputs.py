@@ -49,10 +49,12 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
     if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
     context, admission = run["initial_context"], run.get("admission") or {}
+    node = (run.get("node_states") or {}).get(leaf["path"], {})
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
             # Even a report without attachments must replay host rejections against its native audit.
             or (native and (evidence_report.is_evidence_report_leaf(leaf)
+                            or bool(node.get("experiment_catalog") or node.get("resume_handle"))
                             or leaf["path"] == admission.get("stop_on", {}).get("producer")
                             or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
@@ -60,7 +62,7 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]) or requires_candidate_repo_view(run, leaf))
 
 
-_MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = profiles.OPTIMIZATION_LEAF_TIMEOUT_SECONDS
+_MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = profiles.PERSISTENT_TRIAL_WRITER_TIMEOUT_SECONDS
 
 
 def _leaf_extended_default_timeout(
@@ -82,7 +84,7 @@ def _leaf_extended_default_timeout(
     if not isinstance(entry, dict):
         return None
     value, source = entry.get("value"), entry.get("source")
-    cap = min(effective_wall, _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT)
+    cap = min(effective_wall, _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT, profiles.workflow_default_ceiling(run["admission"], path))
     valid_sources = {
         f"workflow_defaults[{ancestor!r}].leaf_timeout_seconds"
         for ancestor in profiles.leaf_lineage(path)
@@ -129,6 +131,8 @@ def requires_leaf_envelope(
 ) -> bool:
     return (
         "owner_clock" in run
+        # A writer may suspend even on its first, otherwise attachment-free attempt.
+        or ws_identity.workspace_authorized(run["config"], leaf)
         or evidence_report.is_evidence_report_leaf(leaf)
         or requires_mcp_receipt(run, leaf)
         or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None
@@ -282,7 +286,7 @@ def _verify_task_envelope(envelope: object, run: dict, leaf: dict, dispatch_roun
     expects_envelope = requires_leaf_envelope(run, leaf, dispatch_budget=eff_budget) or (
         mode in _MCP_MODES and bool(spilled_upstream or workspace_artifacts)
     )
-    if expects_envelope or (envelope is not None and ws_identity.workspace_authorized(run["config"], leaf)):
+    if expects_envelope:
         if not isinstance(envelope, dict) or type(envelope.get("dispatch_round")) is not int or (
             envelope.get("parent_run_id"), envelope.get("instance"), envelope.get("dispatch_round"),
         ) != (run["run_id"], path, dispatch_round):

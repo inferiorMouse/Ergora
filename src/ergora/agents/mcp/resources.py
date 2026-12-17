@@ -5,13 +5,13 @@ import io
 import re
 import warnings
 from array import array
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import ergora.definitions.bundles as definition_bundles
 from ergora.agents.repository import git_blobs, git_object_store, git_proxy
 from ergora.definitions.workflows import operator_evidence_uri
-from ergora.evidence import mcp_cleanup
+from ergora.evidence import experiments, mcp_cleanup
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 
 
@@ -41,8 +41,16 @@ def is_optional_reference(uri: str, details: dict) -> bool:
 
 
 def is_required_attachment(uri: str, details: dict) -> bool:
-    """Return True when a scoped resource requires mandatory 0..EOF delivery."""
+    """Whether this attachment needs an accessible channel outside the inline prompt."""
     return not is_inlined_in_prompt(uri, details) and not is_optional_reference(uri, details)
+
+
+def exhaustive_uris(scope: dict) -> frozenset[str]:
+    """Only the host may opt specific fixed files into exhaustive delivery."""
+    selected = frozenset(scope.get("exhaustive_ingestion", ()))
+    if selected - scope.get("files", {}).keys() - (scope.get("external_artifacts", {}).keys() - {"experiments"}):
+        raise ValueError("Exhaustive ingestion requires exact scoped files")
+    return selected
 
 
 def _check_resource_sources(uri: str, details: dict) -> None:
@@ -145,22 +153,40 @@ class _ExternalArtifact:
         if not self.root.is_absolute() or not self.tables.is_absolute():
             raise ValueError("External artifacts require absolute grant and block table directories")
         self.store = LocalReadOnlyArtifactStore()
-        self.store.verify(self.handle, grant_root=self.root, block_table_dir=self.tables)
+        source = self.handle.get("provenance")
+        self._opaque = (descriptor.get("untrusted_writer_submission") is True
+                        or (isinstance(source, dict) and source.get("untrusted_writer_submission") is True))
+        with self._access():
+            self.store.verify(self.handle, grant_root=self.root, block_table_dir=self.tables)
+
+    @contextmanager
+    def _access(self):
+        # Filesystem failures can include the private locator, even before the first read.
+        try:
+            yield
+        except (OSError, ValueError) as error:
+            if self._opaque:
+                raise ValueError("Requested submission is unavailable or differs from its sealed grant") from None
+            if isinstance(error, OSError):
+                raise ValueError("External artifact is unavailable under its grant") from None
+            raise
 
     def metadata(self) -> dict:
         entry = {"kind": "external_artifact", "size": self.handle["size_bytes"], "sha256": self.handle["sha256"],
                  "media_type": self.handle["media_type"], "format_hint": self.handle["format_hint"],
                  "has_derived_index": bool(self.handle.get("derived_index")), "inlined_in_prompt": False}
-        if self.handle["provenance"].get("required_read") is True:
-            entry["required_read"] = True
+        source = self.handle["provenance"]
+        if source.get("provenance") in (experiments.PROVENANCE_HOST_OBSERVATION, experiments.PROVENANCE_WRITER_SUBMISSION,
+                                         experiments.PROVENANCE_WRITER_COMMENTARY):
+            entry.update(provenance=source["provenance"], clipped=source.get("clipped") is True)
+            if source.get("untrusted_writer_submission") is True:
+                entry["untrusted_writer_submission"] = True
         return entry
 
     def read(self, start: int, end: int) -> bytes:
-        try:
+        with self._access():
             return self.store.read_slice(self.handle, grant_root=self.root, block_table_dir=self.tables,
                                          offset=start, max_bytes=end - start)
-        except OSError:
-            raise ValueError("External artifact is unavailable under its grant") from None
 
 
 MAX_EXTERNAL_ARTIFACTS = 32
@@ -182,11 +208,35 @@ def remaining_external_slots(grants: dict) -> int:
                 or handle.get("locator") != uri.removeprefix("workspace/")
                 or handle.get("sealed_readonly") is not True
                 or not isinstance(provenance, dict) or provenance.get("run_id") != match[1]
-                or provenance.keys() - {"run_id", "required_read"}
-                or provenance.get("required_read", True) is not True):
+                or provenance.keys() - {"run_id", "provenance", "clipped", "untrusted_writer_submission"}):
             raise ValueError("Evidence directory member lacks its sealed workspace grant")
     limit = mcp_cleanup.SCOPE_SCHEMA["properties"]["external_artifacts"]["maxProperties"]
     return min(MAX_EXTERNAL_ARTIFACTS - ordinary, limit - len(grants))
+
+
+class ExperimentResources:
+    """Resolve only the reserved virtual namespace. Its raw descriptor contains private host paths."""
+
+    def __init__(self, scope: dict):
+        grants = scope.get("external_artifacts", {})
+        self.descriptor = grants.get("experiments")
+        self._catalog: dict | None = None
+        if (any(name.startswith("experiments/") for name in grants)
+                or any(name == "experiments" or name.startswith("experiments/") for name in scope.get("files", {}))):
+            raise ValueError("Experiment namespace overlaps another grant")
+
+    def resolve(self, uri: str) -> dict:
+        if self.descriptor is None:
+            raise ValueError("Unknown experiment catalog")
+        if self._catalog is None:
+            self._catalog = experiments.load_catalog(self.descriptor)
+        return experiments.resolve_catalog_uri(self._catalog, uri)
+
+    def file(self, uri: str) -> dict:
+        resource = self.resolve(uri)
+        if resource["kind"] != "file":
+            raise ValueError("Use list to navigate experiment directories")
+        return resource
 
 
 def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:

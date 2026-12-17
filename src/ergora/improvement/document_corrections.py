@@ -19,6 +19,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ergora._paths import DATA_ROOT
+from ergora.configuration import projects
 from ergora.configuration import validation as contracts
 from ergora.definitions import bundles, workflows
 from ergora.evidence import agent_sources
@@ -673,7 +674,7 @@ def complete_native(state: State, project_id: str, proposal_id: str, run_id: str
                 value = check_native(state, project_id, proposal_id, run_id)
                 with state.connect() as db:
                     project = _current(state, db, task)
-                if project.get('correction_suggestions_enabled', True) is not True:
+                if not projects.correction_suggestions_enabled(project):
                     raise ValueError('Project correction preference/revision changed during the native turn')
                 if remaining() <= 0:
                     raise ValueError('Original native deadline ended before suggestion publication')
@@ -698,7 +699,7 @@ def complete_native(state: State, project_id: str, proposal_id: str, run_id: str
                     # candidate/outcome I/O. It does not modify frozen D, N or R.
                     with state.connect() as db:
                         project = _current(state, db, task)
-                    if project.get('correction_suggestions_enabled', True) is not True:
+                    if not projects.correction_suggestions_enabled(project):
                         raise ValueError('Project correction suggestions changed before final eligibility')
                     allowance = remaining()
                     if allowance <= 0:

@@ -9,12 +9,11 @@ from typing import Any, NamedTuple
 from ergora.agents.repository.git_blobs import line_break_count
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import catalog
 from ergora.storage.artifacts import DEFAULT_ARTIFACT_BLOCK_BYTES, LocalReadOnlyArtifactStore
 from ergora.storage.assets import canonical_json_bytes
 
 _MAX_RECEIPT_SIDECAR_BYTES = 256 * 1024
-# Keep ws-*.md compact so multi-KB Tier-0 files stay solely in workspace/evidence-<attempt>/.
-_MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
 _SELF_REF_RECEIPT_KEYS = frozenset({"artifact_uri", "artifact_sha256", "artifact_size"})
 _MAX_RECEIPT_LINE_JSON_BYTES = 2048
 _MAX_RECEIPT_LIST_JSON_BYTES = 32 * 1024
@@ -44,7 +43,16 @@ def _index_reserve(request: ws_identity.CaptureRequest, evidence_count: int) -> 
     return 384 + (288 if request.acceptance_command is not None else 0) + evidence_count * 224
 
 
+def has_submissions(receipt: dict) -> bool:
+    return any(item["provenance"] == catalog.PROVENANCE_WRITER_SUBMISSION
+               for item in receipt.get("captured_evidence_files", ()))
+
+
 def _indexed_capture(request: ws_identity.CaptureRequest, receipt: dict, sections: list[str]) -> str:
+    # Private commentary still gets a sealed manifest. Its existence is not
+    # a reviewer-visible directory, even when no other files were dropped.
+    if not has_submissions(receipt):
+        sections = [section for section in sections if not section.startswith("\n## Evidence directory · ")]
     header = _format_capture_header(request, receipt)
     title, rest = header.split("\n", 1)
     # The index itself occupies a blank line, heading, header entry and one line per block.
@@ -63,8 +71,9 @@ class EvidenceFile(NamedTuple):
     name: str
     raw: bytes
     media_type: str
-    tier: int
-    body: str
+    provenance: str
+    opaque_id: str
+    detected_format: str
     size: int
     clipped: bool
 
@@ -73,6 +82,28 @@ class DiffSections(NamedTuple):
     request: ws_identity.CaptureRequest
     round: tuple[str, bool]
     baseline: tuple[str, bool]
+
+
+def _measurement_summary(check: dict) -> str:
+    """A successful command and a promotion-eligible measurement are separate host findings."""
+    facts = []
+    if "verifier_sha256" in check:
+        facts.append(f"producer_kind={check.get('producer_kind', 'unverified_observation')}")
+        if status := check.get("measurement_status"):
+            facts.append(f"measurement_status={status}")
+        digest = check.get("measurement_ref")
+        has_ref = isinstance(digest, str) and ws_identity._SHA256_RE.fullmatch(digest) is not None
+        eligible = has_ref and check.get("is_promotion_eligible_measurement") is True and check.get("measured_gain") is True
+        facts.append(f"paired_gain_verified={str(eligible).lower()}")
+        if has_ref:
+            facts.append(f"measurement_sha256={digest}")
+    if check.get("evidence_incomplete"):
+        facts.append("evidence_incomplete=true")
+    if check.get("needs_reconciliation"):
+        facts.append("needs_reconciliation=true")
+    if check.get("outcome_reason"):
+        facts.append(f"outcome_reason={check['outcome_reason']}")
+    return " ".join(facts)
 
 
 def _build_body_sections(
@@ -109,6 +140,7 @@ def _build_body_sections(
     if acceptance_output is not None:
         acc_receipt, acc_stdout, acc_stderr = acceptance_output
         summary_lines = [
+            f"provenance: {catalog.PROVENANCE_HOST_OBSERVATION}",
             f"argv: {json.dumps(acc_receipt['argv'], ensure_ascii=False)}",
             f"isolation: {acc_receipt['isolation']}",
             f"head: {acc_receipt['head']}",
@@ -116,33 +148,20 @@ def _build_body_sections(
             f"passed: {acc_receipt['passed']} (reason={acc_receipt['reason']})",
             f"exit_code: {acc_receipt['exit_code']} timed_out={acc_receipt['timed_out']} mutated_workspace={acc_receipt['mutated_workspace']}",
         ]
+        if measurement := _measurement_summary(acc_receipt):
+            summary_lines.append(measurement)
         _append_section("## Host Acceptance Command Summary", "text", "\n".join(summary_lines), False)
         for stream, output in (("stdout", acc_stdout), ("stderr", acc_stderr)):
             _append_section(f"## Host Acceptance Command {stream.title()}", "text", output, bool(acc_receipt.get(stream + "_truncated")))
 
-    inventory: list[dict[str, Any]] = []
-    inlined: set[str] = set()
-    inline_remaining = _MAX_INLINE_EVIDENCE_BYTES
-    for idx, item in enumerate(dropped):
-        rel, body, orig_size, truncated = item.rel, item.body, item.size, item.clipped
-        receipt_path = inventory_paths[idx]
-        header = ws_drops._evidence_header(rel, orig_size)
-        retained = len(item.raw) if item.media_type == "text/plain" else len(body.encode())
-        if retained <= inline_remaining and (item.tier == 0 or len(dropped) == 1):
-            rendered, clipped = _append_section(header, "text", body, truncated)
-            inline_remaining -= retained if rendered is not None else 0
-            if (item.media_type == "text/plain" and rendered is not None and not clipped and retained == orig_size
-                    and "```" not in body and rendered in (body, body.removesuffix("\n"))):
-                inlined.add(rel)
-        # The sealed evidence view retains files independently of optional inline excerpts.
-        included, final_trunc = bool(body) or orig_size == 0, truncated
-        inventory.append({
-            "path": receipt_path,
-            "bytes": orig_size,
-            "included": included,
-            "truncated": included and final_trunc,
-        })
-    return body_sections, inventory, diff_truncated, inlined
+    # This private inventory is part of the sidecar binding. The public report
+    # carries only the separately projected index, regardless of discovery tier.
+    inventory = [
+        {"path": path, "bytes": item.size, "included": True, "truncated": item.clipped,
+         "clipped": item.clipped, "provenance": item.provenance}
+        for path, item in zip(inventory_paths, dropped, strict=True)
+    ]
+    return body_sections, inventory, diff_truncated, set()
 
 
 def _validate_capture_request_identity(request: ws_identity.CaptureRequest) -> None:
@@ -318,7 +337,7 @@ class GitSummary(NamedTuple):
 
 def _fit_receipt_to_budget(
     request: ws_identity.CaptureRequest, base_receipt: dict[str, Any], git: GitSummary,
-    dropped: list[tuple[str, str, int, bool]],
+    dropped: list[ws_drops.CapturedDrop],
 ) -> tuple[dict[str, Any], list[str], int]:
     """Keep the structured receipt and sealed handle within the read limit."""
     for status_b, log_b, line_b, err_b, stat_b, path_b in _RECEIPT_BUDGET_TIERS:
@@ -341,10 +360,11 @@ def _fit_receipt_to_budget(
         )
         candidate["round_diff_stat"] = _truncate_json_str(git.stat, stat_b)
         candidate["baseline_diff_stat"] = _truncate_json_str(git.baseline_stat, stat_b)
-        inventory_paths = [_truncate_inventory_path(rel, path_b) for rel, _, _, _ in dropped]
+        inventory_paths = [_truncate_inventory_path(item.rel, path_b) for item in dropped]
         worst_inventory = [
-            {"path": path, "bytes": orig_size, "included": False, "truncated": False}
-            for path, (_, _, orig_size, _) in zip(inventory_paths, dropped, strict=True)
+            {"path": path, "bytes": item.size, "included": False, "truncated": False,
+             "clipped": False, "provenance": catalog.PROVENANCE_WRITER_SUBMISSION}
+            for path, item in zip(inventory_paths, dropped, strict=True)
         ]
         # The longest notice assumes all sections clipped and worst-case omission count. JSON false takes one more byte than true.
         worst = {
@@ -371,8 +391,9 @@ def _capture_notice(receipt: dict[str, Any]) -> list[str]:
     issues = []
     if receipt.get("diff_truncated"):
         issues.append("diff truncated")
-    if count := receipt.get("truncated_evidence_files"):
-        issues.append(f"{count} evidence file{'s' if count != 1 else ''} clipped")
+    if count := sum(1 for item in receipt.get("captured_evidence_files", ()) if item.get("clipped")
+                    and item.get("provenance") != catalog.PROVENANCE_WRITER_COMMENTARY):
+        issues.append(f"{count} diagnostic file{'s' if count != 1 else ''} clipped")
     if receipt.get("evidence_discovery_incomplete"):
         issues.append("discovery incomplete (omitted count unknown)")
     elif omitted := receipt.get("evidence_omitted_files"):
@@ -401,8 +422,35 @@ def _format_capture_header(request: ws_identity.CaptureRequest, receipt: dict[st
         f"# {_CAPTURE_TITLE} (Round {request.round_num}, {request.instance}, attempt {request.agent_run_id}) {receipt_binding(receipt)}",
         *_capture_notice(receipt),
         "",
-        "## Workspace Receipt (Host-Captured)",
+        f"## Workspace Receipt ({catalog.PROVENANCE_HOST_OBSERVATION})",
         "```json",
         json.dumps(review, ensure_ascii=False, sort_keys=True, allow_nan=False),
         "```",
     ])
+
+
+def workspace_summary(receipt: dict) -> list[str]:
+    """Describe the authenticated host capture without consulting private writer fields."""
+    first, last = receipt.get("round_start_head"), receipt.get("round_end_head")
+    status = "(clean)" if ws_identity.verified_clean(receipt) else "dirty or UNVERIFIED"
+    lines = [
+        f"  Host-Verified Workspace Receipt (round {receipt['round']}):",
+        f"    HEAD: {first or 'none'} -> {last or 'none'} (baseline={receipt.get('baseline_head') or 'none'})",
+        f"    Dirty Tree ({len(receipt.get('git_status_short') or [])}): {status}",
+    ]
+    if acc := receipt.get("acceptance_check"):
+        details = (f"passed={acc.get('passed')} reason={acc.get('reason')} "
+                   f"exit_code={acc.get('exit_code')} mutated={acc.get('mutated_workspace')}")
+        if measurement := _measurement_summary(acc):
+            details += " " + measurement
+        lines.append(f"    Host Acceptance Command: {details}")
+    lines.extend(f"    {notice}" for notice in _capture_notice(receipt))
+    lines.append(f"    {_CAPTURE_TITLE} ({catalog.PROVENANCE_HOST_OBSERVATION}): "
+                 f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}")
+    if receipt.get("evidence_manifest_sha256") and has_submissions(receipt):
+        lines.append(f"    Submission inventory: workspace/evidence-{receipt['agent_run_id']}/")
+    if view := receipt.get("workspace_repo_view"):
+        lines.append(f"    Frozen Candidate Repo View (repo/): commit={view.get('commit')} sha256={view.get('sha256')}")
+    elif receipt.get("workspace_repo_view_skipped"):
+        lines.append("    Frozen Candidate Repo View: UNAVAILABLE")
+    return lines

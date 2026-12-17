@@ -183,6 +183,7 @@ class ScopeMounts(TypedDict, total=False):
     external_artifacts: dict | None
     repo_view: dict | None
     max_response_bytes: int | None
+    exhaustive_ingestion: list[str]
 
 
 def _mount_grants(document: dict, leaf: dict, external_artifacts: dict | None, repo_view: dict | None) -> dict | None:
@@ -221,6 +222,8 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
     document = {"schema_version": 2 if inventory is not None else 1, "kind": "task-mcp-scope", "run_id": run_id,
                 "input_digest": prepared["digest"], "instance": leaf["path"], "tools": mcp_cleanup.TOOLS,
                 "files": dict(sorted(entries.items()))}
+    if exhaustive := mounts.get("exhaustive_ingestion"):
+        document["exhaustive_ingestion"] = sorted(exhaustive)
     if max_response_bytes is not None:
         document["max_response_bytes"] = max_response_bytes
     external_artifacts = _mount_grants(document, leaf, external_artifacts, repo_view)

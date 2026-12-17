@@ -17,7 +17,7 @@ from ergora.autopilot.policy._types import AutopilotConflictError, AutopilotNotF
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
 from ergora.configuration.document_yaml import load_document_yaml
-from ergora.definitions import skills
+from ergora.definitions import graph_contracts, skills
 from ergora.definitions import workflows as workflow_definitions
 from ergora.review import tiering
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
@@ -50,6 +50,7 @@ DEFAULT_WALL_SECONDS = 1800
 MAX_WALL_SECONDS = MAX_AGENT_WALL_SECONDS
 DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 1200
 OPTIMIZATION_LEAF_TIMEOUT_SECONDS = 7_200
+PERSISTENT_TRIAL_WRITER_TIMEOUT_SECONDS = 14_400
 _OPTIMIZATION_READER_TIMEOUT_SECONDS = 4_200
 REVIEW_DEFAULT_WALL_SECONDS = 3600
 DEFAULT_MAX_CONCURRENCY = 2
@@ -551,10 +552,22 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
                 (p["runtime"] for p in presets.values() if node["ref"] in p["workflows"]), None)
             if kind in ("review-leaves", "workspace-loop", "optimization-loop"):
                 template_kinds[node["path"]] = kind
+    # Custom graphs receive this runtime only after trial_roles admission. Re-inferring
+    # their roles here would lose an explicit choice among several eligible readers.
+    trial = runtime == "optimization-loop"
+    if trial:
+        root = next(node["ref"] for node in instances if node["path"] == "root")
+        preset = next((item for item in presets.values() if item["root"] == root), None)
+        if preset:
+            # The bundled procedural fork shares this runtime without trial privileges.
+            trial = graph_contracts.resolve_trial_roles(leaves, declared=preset.get("trial_roles")) is not None
     policies = {}
     for leaf in leaves:
         path = leaf["path"]
         policy = _resolve_leaf_timeouts(config, leaf, template_kinds)
+        hard = policy["leaf_timeout_seconds"]
+        if trial and graph_contracts.is_workspace_writer_leaf(leaf) and hard["source"].startswith("workflow_defaults["):
+            hard["persistent_default"] = PERSISTENT_TRIAL_WRITER_TIMEOUT_SECONDS
         if "capability" in leaf:
             idle = policy["inactivity_timeout_seconds"]
             if idle["source"].startswith("routing.node_overrides"):
@@ -564,18 +577,91 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
     return policies
 
 
+def persistent_writer_route(route: dict) -> bool:
+    return (route.get("mode") == "workspace-task-mcp" and route.get("tool") == "codex"
+            and route.get("effective_effort") == "persistent")
+
+
+def workflow_default_ceiling(admission: dict, path: str) -> int:
+    """Only a bound persistent trial writer can use the extended default on replay."""
+    route = next((row for row in admission.get("routes", ()) if row.get("path") == path), {})
+    if (admission.get("trial_roles") or {}).get("writer") == path and persistent_writer_route(route):
+        return PERSISTENT_TRIAL_WRITER_TIMEOUT_SECONDS
+    return OPTIMIZATION_LEAF_TIMEOUT_SECONDS
+
+
 def bind_reasoning_timeouts(config: dict, routes: list[dict], policies: dict) -> None:
-    """Keep the original hard grant for silent reasoning unless the operator selected an idle cap."""
+    """Bind only the optimization writer default to the effective provider-qualified reasoning mode."""
     for route in routes:
         path = route["path"]
-        if route.get("effective_effort") != "persistent" or "inactivity_timeout_seconds" in explicit_leaf_timeouts(config, path):
-            continue
         policy = policies[path]
-        wall = config["budget"]["wall_seconds"]
-        policy["inactivity_timeout_seconds"] = {
-            "value": min(wall, policy["leaf_timeout_seconds"]["value"] or wall),
-            "source": "effective_hard_deadline",
-        }
+        hard = policy["leaf_timeout_seconds"]
+        persistent = hard.pop("persistent_default", None)
+        if route.get("effective_effort") != "persistent":
+            continue
+        explicit = explicit_leaf_timeouts(config, path)
+        if persistent is not None and persistent_writer_route(route) and "leaf_timeout_seconds" not in explicit:
+            hard["value"] = persistent
+        if "inactivity_timeout_seconds" not in explicit:
+            wall = config["budget"]["wall_seconds"]
+            policy["inactivity_timeout_seconds"] = {
+                "value": min(wall, hard["value"] or wall),
+                "source": "effective_hard_deadline",
+            }
+
+
+def _active_milliseconds(seconds: float, *, charge: bool) -> int:
+    if type(seconds) not in (int, float) or not 0 <= seconds <= MAX_WALL_SECONDS:
+        raise ValueError("Invalid active sprint duration")
+    return (math.ceil if charge else math.floor)(seconds * 1000)
+
+
+def sprint_budget(active_limit_seconds: float) -> dict[str, int]:
+    """Open a logical sprint once. Neither a new attempt nor a wait grants more active time."""
+    return {"active_limit_ms": _active_milliseconds(active_limit_seconds, charge=False), "active_spent_ms": 0}
+
+
+def remaining_sprint_seconds(budget: dict) -> float:
+    limit, spent = budget.get("active_limit_ms"), budget.get("active_spent_ms")
+    if (type(limit) is not int or type(spent) is not int or not 0 <= limit <= MAX_WALL_SECONDS * 1000 or spent < 0):
+        raise ValueError("Invalid active sprint budget")
+    return max(0, limit - spent) / 1000
+
+
+def charge_sprint_budget(budget: dict, active_seconds: float) -> dict[str, int]:
+    """Account for measured active work only, retaining any overrun for reconciliation."""
+    remaining_sprint_seconds(budget)
+    spent = budget["active_spent_ms"] + _active_milliseconds(active_seconds, charge=True)
+    return {"active_limit_ms": budget["active_limit_ms"], "active_spent_ms": spent}
+
+
+def writer_reservation(remaining: float, hard: float, *, downstream: str | None,
+                       acceptance_seconds: float = 0, trial_review_cap: float | None = None) -> dict[str, float]:
+    """Split a single nonrenewable grant into model, capture, inline verification and downstream time."""
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+           for value in (remaining, hard, acceptance_seconds)):
+        raise ValueError("Invalid workspace reservation time")
+    hard = min(hard, remaining, MAX_WALL_SECONDS)
+    capture = min(120.0, 0.10 * hard)
+    if downstream == "host_check":
+        verification = min(480.0, 0.30 * remaining)
+    elif downstream == "review":
+        verification = min(360.0, 0.25 * remaining)
+    elif downstream == "trial":
+        verification = min(remaining / 2, trial_review_cap if trial_review_cap is not None else remaining)
+    elif downstream is None:
+        verification = 0.0
+    else:
+        raise ValueError("Unknown downstream workspace obligation")
+    writer = max(0.0, min(hard - capture, remaining - verification - capture))
+    # The inline command runs inside the ticket. Preserve the original half-window
+    # ceiling for large command timeouts and leave the capture reserve intact.
+    command = min(acceptance_seconds, max(0.0, (writer - capture) / 2))
+    return {
+        "remaining_wall_seconds": remaining, "effective_leaf_seconds": writer - command,
+        "acceptance_command_reserve_seconds": command,
+        "downstream_verification_reserve_seconds": verification, "capture_teardown_reserve_seconds": capture,
+    }
 
 
 def normalize_leaf_skills(raw: object) -> dict[str, list[str]]:

@@ -1,13 +1,15 @@
 """Execution controls observed on the current host."""
 
+import logging
 import os
 import re
 import shutil
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from ergora.execution.sandbox import Sandbox
 from ergora.runtime import landlock
 from ergora.runtime.jobs.isolation import probe_blackbox_isolation, supports_blackbox_landlock
 
@@ -49,17 +51,68 @@ def _storage_tier(path: Path, mounts: dict[Path, str]) -> dict[str, str]:
     return {"fs_type": filesystem, "tier": tier}
 
 
-def probe_host_workbench(workspace_path: Path | str, tmp_dir: Path | str | None = None) -> dict:
+def _scratch_plan(workspace: Path, override: str | None, mounts: dict[Path, str]) -> tuple[Path, str]:
+    local = Path("/tmp")
+    # A relative TMPDIR is interpreted by the child in its workspace, just like PATH entries.
+    scratch = workspace / override if override else local
+    if _storage_tier(workspace, mounts)["tier"] != "network":
+        return scratch, "inherited"
+    if (override and _storage_tier(scratch, mounts)["tier"] != "network"
+            and scratch.is_dir() and os.access(scratch, os.W_OK | os.X_OK)):
+        return scratch, "inherited"
+    if (_storage_tier(local, mounts)["tier"] == "local" and local.is_dir()
+            and os.access(local, os.W_OK | os.X_OK)):
+        return local, "private"
+    return scratch, "unavailable"
+
+
+@contextmanager
+def workspace_scratch(workspace: Path, override: str | None):
+    """Own only the private directory created for this invocation. Never modify process-wide TMPDIR."""
+    parent, selected = _scratch_plan(workspace, override, _mount_types())
+    if selected != "private":
+        yield override
+        return
+    try:
+        temporary = TemporaryDirectory(prefix="ergora-writer-", dir=parent)
+    except OSError:
+        logging.getLogger(__name__).warning("Private local TMPDIR unavailable at launch. Preserving the inherited environment.")
+        yield override
+        return
+    with temporary as path:
+        os.chmod(path, 0o700)
+        yield path
+
+
+def probe_host_workbench(workspace_path: Path | str, tmp_dir: Path | str | None = None, *,
+                         launcher_path: str | None = None) -> dict:
     """Observe the effective PATH and mounts once at admission, without executing tools."""
     workspace = Path(workspace_path)
-    scratch = Path(tmp_dir) if tmp_dir is not None else Path("/tmp")
     mounts = _mount_types()
+    scratch, selection = _scratch_plan(workspace, str(tmp_dir) if tmp_dir else None, mounts)
+    # Relative PATH entries (including the empty component) are relative to the
+    # writer's working directory, which can differ from the driver's cwd.
+    search = (launcher_path if launcher_path is not None else os.environ.get("PATH", os.defpath)).split(os.pathsep)
+    if any(not os.path.isabs(entry) for entry in search):
+        search = [str(workspace.absolute() / entry) for entry in search]
+        launcher_path = os.pathsep.join(search)
+    tools = {}
+    inaccessible = []
+    for tool in _WORKBENCH_TOOLS:
+        location = shutil.which(tool) if launcher_path is None else shutil.which(tool, path=launcher_path)
+        tools[tool] = location is not None
+        if not location and any(os.path.isfile(os.path.join(entry, tool)) for entry in search):
+            inaccessible.append(tool)
+
     return {
-        "tools": {tool: shutil.which(tool) is not None for tool in _WORKBENCH_TOOLS},
+        "tools": tools,
+        "inaccessible": inaccessible,
+        "scratch_selection": selection,
         "workspace": _storage_tier(workspace, mounts),
         "tmp": _storage_tier(scratch, mounts),
         "default_tmp": scratch == Path("/tmp"),
         "grouped_ci": os.path.isfile(workspace / "scripts/ci/qualify.py"),
+        "linux_groups": os.path.isfile(workspace / "scripts/ci/linux-groups.json"),
     }
 
 
@@ -67,8 +120,13 @@ def render_host_workbench_lines(snapshot: dict) -> list[str]:
     """Project only frozen observations, in stable tool order, without host paths or live probes."""
     tools = snapshot["tools"]
     available = " ".join(name for name in _WORKBENCH_TOOLS if tools.get(name) is True) or "none"
-    missing = " ".join(name for name in _WORKBENCH_TOOLS if tools.get(name) is not True)
-    path = f"- PATH tools available: {available}" + (f". Unavailable: {missing}" if missing else "")
+    inaccessible = [name for name in _WORKBENCH_TOOLS if name in snapshot["inaccessible"]]
+    missing = " ".join(name for name in _WORKBENCH_TOOLS if tools.get(name) is not True and name not in inaccessible)
+    path = f"- PATH present (versions, execution, counters unverified): {available}"
+    if inaccessible:
+        path += ". Inaccessible: " + " ".join(inaccessible)
+    if missing:
+        path += f". Missing: {missing}"
     syntax = "Use ast-grep outline/run" if tools.get("ast-grep") is True else "ast-grep unavailable"
 
     def storage(key: str) -> str:
@@ -78,11 +136,16 @@ def render_host_workbench_lines(snapshot: dict) -> list[str]:
     label = "/tmp" if snapshot["default_tmp"] else "scratch"
     mounts = f"- Storage workspace={storage('workspace')} {label}={storage('tmp')}."
     if snapshot["workspace"]["tier"] == "network":
-        verb = "Use" if snapshot["tmp"]["tier"] == "local" else "Find"
-        mounts += f" Network workspace. {verb} private local scratch for TMPDIR and pytest --basetemp."
+        selection = snapshot.get("scratch_selection")
+        if selection == "private":
+            mounts += " Network workspace. Private local scratch for TMPDIR and pytest --basetemp."
+        elif selection == "inherited" and snapshot["tmp"]["tier"] == "local":
+            mounts += " Network workspace. Local TMPDIR preserved for pytest --basetemp."
+        else:
+            mounts += " Network workspace. Local TMPDIR unavailable. Find private local scratch for pytest --basetemp."
     lines = [path, f"- {syntax}. sg may invoke newgrp.", mounts]
     if snapshot["grouped_ci"]:
-        lines.append("- Grouped CI via scripts/ci/qualify.py")
+        lines.append("- scripts/ci/qualify.py" + (" with linux-groups.json" if snapshot.get("linux_groups") else ""))
     return lines
 
 
@@ -112,6 +175,10 @@ def execution_capability_matrix(*, deadline: float | None = None, strict_accepta
         except (OSError, ValueError):
             profile = "unavailable"
     try:
+        # Only the live container probe needs registered settings. Frozen prompt
+        # replay can run in a read-only sandbox without a home directory.
+        from ergora.execution.sandbox import Sandbox
+
         container = Sandbox().probe()
     except (OSError, ValueError, RuntimeError):
         container = {"available": False}

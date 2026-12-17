@@ -1,4 +1,4 @@
-"""Authenticate native Task MCP receipts and prove continuous required byte coverage."""
+"""Authenticate native Task MCP receipts, recording delivered ranges and explicit ingestion contracts."""
 
 import hashlib
 import json
@@ -120,12 +120,22 @@ def validated_read_range(files: dict, event: dict) -> tuple[str, tuple[int, int]
     return uri, (offset, offset + count)
 
 
-def _external_delivery(event: dict, resources: dict) -> bool:
+def _external_delivery(event: dict, resources: dict, experiments: mcp_resources.ExperimentResources) -> bool:
     receipt = event.get("receipt") or event.get("read") or {}
     if not isinstance(receipt, dict):
         return False
     uri = receipt.get("uri")
     is_external = receipt.get("kind") == "external_artifact" or event.get("tool") == "query"
+    if isinstance(uri, str) and (uri == "experiments" or uri.startswith("experiments/")):
+        if not is_external or event["tool"] != "read":
+            raise ValueError("Expected a scoped experiment slice receipt")
+        member = experiments.file(uri)
+        artifact = mcp_resources._ExternalArtifact(member)
+        handle = artifact.handle
+        matched = validated_read_range({uri: {"size": handle["size_bytes"], "sha256": handle["sha256"]}}, event)
+        if matched is None or hashlib.sha256(artifact.read(*matched[1])).hexdigest() != receipt["slice_sha256"]:
+            raise ValueError("Experiment slice differs from its fixed scope")
+        return True
     if not isinstance(uri, str) or uri not in resources:
         if is_external:
             raise ValueError("External artifact receipt differs from its fixed scope")
@@ -249,6 +259,7 @@ def _scoped_reads(scope: dict, events: list[dict]):
     """Yield URI, attachment span, native output digest and positive byte count for verified reads."""
     repo = scope.get("repo_view", {})
     snapshots: dict[str, mcp_resources._SnapshotResource] = {}
+    experiments = mcp_resources.ExperimentResources(scope)
     git_verifier = _GitAuditVerifier(repo) if repo.get("mode") == "git-objects" else None
     repo_files = {} if git_verifier is not None else {"repo/" + name: row for name, row in repo.get("files", {}).items()}
     try:
@@ -260,7 +271,13 @@ def _scoped_reads(scope: dict, events: list[dict]):
                 if (op.get("attempt") != scope.get("run_id") or op.get("commit") != repo.get("commit")
                         or (event.get("success") and event["tool"] not in scope["tools"])):
                     raise ValueError("Operation audit differs from its fixed scope")
-            if event.get("success") is not True or _external_delivery(event, scope.get("external_artifacts", {})):
+            if event.get("success") is not True:
+                continue
+            if _external_delivery(event, scope.get("external_artifacts", {}), experiments):
+                if event["tool"] == "read":
+                    read = event["read"]
+                    span = (read["offset"], read["offset"] + read["bytes"])
+                    yield read["uri"], span, event["operation"]["output_sha256"], read["bytes"]
                 continue
             if (_verified_packet_read(event, scope.get("packet_files", {}), snapshots)
                     or _verified_repo_operation(event, git_verifier, repo_files, snapshots, repo)):
@@ -300,19 +317,14 @@ def _continuous_coverage_end(intervals: list[tuple[int, int]]) -> int:
 
 
 def require_external_read(record: dict | None, artifact: dict, subject: str) -> None:
-    """Reject proven gaps separately from inconsistent artifact identities."""
+    """Match any observed ranges to the sealed workspace. Ingestion is enforced in verify_reads."""
     size, uri = artifact["size"], artifact["uri"]
     if (type(size) is not int or size <= 0 or (record is not None and
             (record.get("size") != size or record.get("sha256") != artifact["sha256"]))):
         raise ValueError(f"Workspace read receipt differs from sealed artifact {uri}")
-    end = _continuous_coverage_end(record["intervals"] if record else [])
-    if end > size:
-        raise ValueError(f"Workspace read receipt exceeds sealed artifact {uri}")
-    if end < size:
-        raise IncompleteResourceCoverageError(
-            f"{subject} without a verified task-mcp read receipt for workspace artifact {uri}",
-            missing=[dict(uri=uri, size=size, covered_bytes=end, missing_bytes=size - end)],
-        )
+    if record is not None and any(type(start) is not int or type(end) is not int or not 0 <= start <= end <= size
+                                  for start, end in record["intervals"]):
+        raise ValueError(f"{subject} with a read outside sealed artifact {uri}")
 
 
 _Delivery = frozenset[str] | None | Callable[[], frozenset[str] | None]
@@ -360,11 +372,17 @@ def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delive
                     *, observed_uris: set[str] | None = None) -> tuple[dict, dict, dict]:
     required: dict[str, dict[str, Any]] = {}
     optional_refs: dict[str, dict[str, Any]] = {}
+    exhaustive = mcp_resources.exhaustive_uris(scope)
     for uri, details in scope['files'].items():
-        if mcp_resources.is_optional_reference(uri, details):
+        if uri in exhaustive:
+            required[uri] = details
+        elif mcp_resources.is_optional_reference(uri, details):
             optional_refs[uri] = details
         elif not mcp_resources.is_inlined_in_prompt(uri, details):
             required[uri] = details
+    for uri in exhaustive - scope["files"].keys():
+        handle = scope["external_artifacts"][uri]["handle"]
+        required[uri] = {"size": handle["size_bytes"], "sha256": handle["sha256"]}
     scope_digest = (
         hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         if "run_id" in scope else None
@@ -393,7 +411,7 @@ def optional_reads(scope: dict, audit: bytes, delivered_output_digests: _Deliver
 
 def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None,
                  observed_uris: set[str] | None = None) -> dict:
-    """Require continuous byte delivery of resources absent from the inline prompt.
+    """Measure delivered bytes, requiring completeness only for explicit ingestion contracts.
 
     The original invocation owns the scope/audit identities. When native delivery
     digests are supplied, only server read responses matched to intact native
@@ -403,23 +421,24 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     required, ranges, optional_read = _verified_reads(scope, audit, delivered_output_digests, observed_uris=observed_uris)
     coverage = {}
     missing: list[dict[str, Any]] = []
+    exhaustive = mcp_resources.exhaustive_uris(scope)
     for uri in sorted(ranges):
-        intervals = ranges[uri]
-        end = _continuous_coverage_end(intervals)
+        spans = mcp_paging.merge_byte_spans(ranges[uri])
         req_size = int(required[uri]['size'])
-        if not intervals or end != req_size:
+        if uri in exhaustive and (not spans or spans != [(0, req_size)]):
+            end = _continuous_coverage_end(spans)
             missing.append(dict(uri=uri, size=req_size, covered_bytes=end, missing_bytes=max(0, req_size - end)))
-        else:
-            coverage[uri] = {'sha256': required[uri]['sha256'], 'size': req_size, 'covered_bytes': end}
+        elif spans:
+            coverage[uri] = {'sha256': required[uri]['sha256'], 'size': req_size,
+                             'covered_bytes': sum(end - start for start, end in spans)}
     if missing:
         raise IncompleteResourceCoverageError(
-            'Required scoped resource was not completely read: ' + missing[0]['uri'],
+            f"Required scoped resource was not completely read: {missing[0]['uri']} (missing {missing[0]['missing_bytes']} bytes)",
             missing=missing,
         )
-    basis = ('Complete sealed inline material and intact native read responses matched to server receipts'
-             if delivered_output_digests is not None
-             else 'Complete sealed inline material and continuous successful native read responses')
+    basis = ('Observed byte spans from intact native read responses matched to server receipts'
+             if delivered_output_digests is not None else 'Observed byte spans from successful server reads')
     return {
-        'schema_version': 1, 'kind': 'complete-resource-coverage', 'attachments': coverage, 'basis': basis,
+        'schema_version': 1, 'kind': 'observed-resource-coverage', 'attachments': coverage, 'basis': basis,
         **({'optional_references_read': optional_read} if optional_read else {}),
     }

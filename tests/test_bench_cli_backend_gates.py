@@ -48,7 +48,7 @@ def test_antigravity_restricted_command_checks_complete_utf8_prompt_before_setup
 
     monkeypatch.setattr(antigravity.AntigravityBackend, "_prepare_task_mcp", prepare_task_mcp)
     if size > 190_000:
-        with pytest.raises(ValueError, match="190,001 UTF-8 bytes.*190,000.*agy 1.5.22.*reprepare"):
+        with pytest.raises(ValueError, match="190,001 UTF-8 bytes.*190,000.*reprepare"):
             adapter.command(request)
         assert not scoped_calls and not list(cwd.iterdir()) and not list(protocol.iterdir())
     else:

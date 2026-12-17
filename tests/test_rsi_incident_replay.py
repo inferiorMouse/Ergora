@@ -45,7 +45,7 @@ def test_mcp_byte_interval_coverage_six_streams():
             reads[0]["sha256"] = "0" * 64
         audit = b"".join(workflow.canonical({"method": "tools/call", "tool": "read", "success": True,
                                              "read": read}) + b"\n" for read in reads)
-        return mcp_audit.verify_reads({"files": files}, audit)
+        return mcp_audit.verify_reads({"files": files, "exhaustive_ingestion": list(files)}, audit)
 
     for spans in ([(0, 4), (4, 10)], [(3, 10), (0, 6)]):
         assert replay(spans)["attachments"][uri] == {**payload, "covered_bytes": 10}

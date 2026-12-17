@@ -4084,7 +4084,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
 @_NATIVE_WORKSPACE
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize("explicit", [False, True])
-def test_optimization_replans_from_verified_workspace_and_executor_leads(projection_repo, tmp_path, monkeypatch, explicit):
+def test_optimization_replans_from_verified_workspace_without_executor_leads(projection_repo, tmp_path, monkeypatch, explicit):
     state, repo, baseline = projection_repo
     calls = []
     heads = []
@@ -4133,7 +4133,7 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(project
     assert scope["repo_view"]["commit"] == expected
     assert f"Frozen repository: repo/ at {expected}" in task
     assert set(scope["external_artifacts"]) == {previous["workspace_artifact"]["uri"]}
-    assert "Experiment Ledger" in task and lead in task
+    assert "Experiment Ledger" in task and lead not in task and "advisory_observations" not in task
     assert gap in task and "advance_incumbent" in task
     for i in range(2):
         assert f"EXPERIMENT_{i + 1}" in calls[3 * i + 1][1]

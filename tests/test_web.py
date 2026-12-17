@@ -163,7 +163,7 @@ def test_correction_suggestion_preference_http_and_cli_share_project_revision(co
     client, state, _ = console
     base = "/api/projects/demo"
     before = state.project("demo")
-    assert client.get(base + "/configuration").json()["correction_suggestions"] == {"enabled": True, "source": "default"}
+    assert client.get(base + "/configuration").json()["correction_suggestions"] == {"enabled": False, "source": "default"}
     assert state.project("demo") == before
     updated = client.put(base + "/correction-suggestions", json={"enabled": False, "revision": before["revision"]})
     assert updated.status_code == 200

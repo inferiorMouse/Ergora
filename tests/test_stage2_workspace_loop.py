@@ -427,7 +427,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         assert "Host-Verified Workspace Receipt" in req["task_text"]
         assert round_short_head in req["task_text"]
         assert f"opt round {round_num}" not in req["task_text"]
-        assert f"bench_r{round_num}.json" in req["task_text"]
+        assert f"bench_r{round_num}.json" not in req["task_text"]
         assert injected_note in req["task_text"]
         assert "operator-custom" in req["task_text"]
         assert "Untrusted approval narrative" not in req["task_text"]
@@ -458,6 +458,11 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         options=engine.StartOptions(leaf_runner=runner),
     )
 
+    if not pinned:
+        assert run["status"] == "needs_reconciliation"
+        assert "verified paired measurement" in run["stop_reason"]
+        assert run["working_incumbent_head"] == baseline_head != ws_identity.git_head(repo)
+        return
     assert run["status"] == "completed"
     assert run["round"] == 2
     assert run["initial_context"]["workspace_baseline_head"] == baseline_head
@@ -470,8 +475,8 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         (2, "root/review"),
     ]
     # Round 2 execute received BOTH the round-1 reviewer feedback and the mid-run operator note.
-    assert "bench_r1.json" in seen_tasks[3][2]
-    assert "round 1 done" in seen_tasks[3][2]
+    assert "bench_r1.json" not in seen_tasks[3][2] and "round 1 done" not in seen_tasks[3][2]
+    assert "advisory_observations" not in seen_tasks[3][2]
     r2_exec_task = seen_tasks[4][2]
     assert injected_note in r2_exec_task
     assert "Optimize model_cost next" in r2_exec_task
@@ -483,11 +488,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     assert slots is not None
     assert _rounds.incumbent_at(cold, 2, slots) == (first["measured_candidate"], 1)
     assert cold["settlement"]["comparator_commit"] == first["measured_candidate"]
-    if pinned:
-        first["measurement_sha256"] = "0" * 64
-    else:
-        first["measurement"]["paired_samples"] = [[30, 36]]
-        first["measurement_sha256"] = wf.sha(first["measurement"])
+    first["measurement_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="verified measurement"):
         _rounds.incumbent_at(cold, 2, slots)
 
@@ -498,7 +499,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     assert artifact["uri"] in grants
     artifact_file = run_dir / "artifacts/workspace" / artifact["handle"]["locator"]
     text = artifact_file.read_text(encoding="utf-8")
-    assert "bench_r2.json" in text and "41.2" in text and "+VALUE = 3" in text
+    assert "bench_r2.json" not in text and "41.2" not in text and "+VALUE = 3" in text
 
     tampered = {**artifact, "size": artifact["size"] + 1}
     with pytest.raises(ValueError, match="differs from its verified metadata|invalid or duplicated"):
@@ -771,7 +772,7 @@ def test_bounded_capture_reports_only_actual_losses(
         if case == "read-failure":
             assert "1 read failure" in header
         if case == "clipped":
-            assert "diff truncated" in header and "1 evidence file" in header
+            assert "diff truncated" in header and "1 diagnostic file clipped" in header
 
 
 def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path: Path) -> None:
@@ -883,7 +884,7 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
-def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
+def test_reviewer_requires_authenticated_scope_without_compulsory_workspace_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
@@ -917,13 +918,12 @@ def test_reviewer_text_only_rejected_and_missing_read_receipt_blocks_approve(
             options=engine.StartOptions(auto_advance=False),
         )
 
-    # P1 #6: Approving without a verified task-mcp read receipt on the workspace artifact is rejected.
     ws_art = [{"uri": "workspace/ws-" + "a" * 32 + ".md", "sha256": "c" * 64, "size": 100}]
-    with pytest.raises(ValueError, match="without a verified task-mcp read receipt"):
-        _agent_receipts.verify_workspace_artifact_reads(
-            {"external_reads": {}}, ws_art, role="reviewer", verdict="approve",
-        )
-    # Request-changes does not require reading; approve succeeds once a matching digest read is present.
+    with pytest.raises(ValueError, match="without a verified task-mcp receipt"):
+        _agent_receipts.verify_workspace_artifact_reads(None, ws_art, role="reviewer", verdict="approve")
+    _agent_receipts.verify_workspace_artifact_reads(
+        {"external_reads": {}}, ws_art, role="reviewer", verdict="approve",
+    )
     _agent_receipts.verify_workspace_artifact_reads(
         {"external_reads": {}}, ws_art, role="reviewer", verdict="request-changes",
     )
@@ -1257,8 +1257,10 @@ def test_workspace_leaf_task_includes_execution_budget_and_verifies_historical_r
     assert "- Round Evidence Drop Directory (" in text and str(drop_dir) in text
 
     # Historical prefix verification for Round 1 must still pass after the run advances to Round 2.
-    advanced = {**run, "round": 2}
+    advanced = {**run, "round": 2, "round_history": [{"round": 1, "node_states": run["node_states"]}]}
     _tasks.verify_leaf_task_prefix(built.content, advanced, develop_leaf, 1, [])
+    with pytest.raises(ValueError, match="Missing round_history"):
+        _tasks.verify_leaf_task_prefix(built.content, {**advanced, "round_history": []}, develop_leaf, 1, [])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
@@ -2533,10 +2535,10 @@ def test_r14_default_optimization_loop_native_dispatch(
 
 
 @_LINUX_WORKSPACE
-def test_r13_envelope_and_interrupted_retry_head(tmp_path, monkeypatch):
+def test_workspace_attempt_owner_and_interrupted_retry_head(tmp_path, monkeypatch):
     from ergora.autopilot.state import _events
 
-    # 2. Codex R14 P1 #2 + R15 P2 #3: Authentic on-disk envelope-free (pre-R13) and envelope-present (R13) writers pass replay.
+    # Even a writer with no prior artifacts must be bound to its owner before it can suspend.
     state_env = State(tmp_path / "home-env")
     repo_env = tmp_path / "repo-env"
     init_git_repo(repo_env)
@@ -2553,7 +2555,7 @@ def test_r13_envelope_and_interrupted_retry_head(tmp_path, monkeypatch):
             "project": "env-demo",
             "workflow": "dev-loop",
             "workspace_dir": str(repo_env),
-            "goal": "Verify R13 envelope replay compatibility",
+            "goal": "Verify writer attempt identity on replay",
             "auto_accept": True,
             "budget": {"max_rounds": 2},
         },
@@ -2562,36 +2564,12 @@ def test_r13_envelope_and_interrupted_retry_head(tmp_path, monkeypatch):
     run_dir_env = _store.run_dir(state_env, failed_env["run_id"])
     dev_leaf = failed_env["leaves"][0]
     prepared = workflow_definitions.inspect_input(seen_input_dirs[0], material=True)
-    assert prepared.get("leaf_envelope") is None
+    envelope = prepared["leaf_envelope"]
+    assert envelope["parent_run_id"] == failed_env["run_id"] and envelope["dispatch_round"] == 1
     _agent_receipts.read_bound_leaf_task(prepared, failed_env, dev_leaf, 1, run_dir_env)
-    checked_manifest = workflow_definitions.inspect_manifest(run_dir_env / "manifest", material=True)
-    raw_task_bytes = (Path(prepared["path"]) / "task.txt").read_bytes()
-    r13_input_dir = tmp_path / "r13-serialized-input"
-    workflow_definitions.stage_manifest_input(
-        checked_manifest,
-        dev_leaf["path"],
-        raw_task_bytes,
-        r13_input_dir,
-        prepared["request"]["max_prompt_bytes"],
-        manifest_digest=failed_env["manifest_digest"],
-        inventory_root=None,
-        leaf_envelope={
-            "parent_run_id": failed_env["run_id"],
-            "instance": dev_leaf["path"],
-            "dispatch_round": 1,
-            "inputs_extra": failed_env["initial_context"]["extra"],
-            "upstream": [],
-        },
-        shared_task_bytes=prepared["request"].get("shared_task_bytes"),
-    )
-    inspected_r13 = workflow_definitions.inspect_input(r13_input_dir, material=True)
-    assert isinstance(inspected_r13.get("leaf_envelope"), dict)
-    _agent_receipts.read_bound_leaf_task(inspected_r13, failed_env, dev_leaf, 1, run_dir_env)
-    with pytest.raises(_agent_receipts.ReceiptVerificationError):
-        _agent_receipts.read_bound_leaf_task(
-            {**inspected_r13, "leaf_envelope": {**inspected_r13["leaf_envelope"], "parent_run_id": "other-run"}},
-            failed_env, dev_leaf, 1, run_dir_env,
-        )
+    for forged in (None, {**envelope, "parent_run_id": "other-run"}, {**envelope, "dispatch_round": 2}):
+        with pytest.raises(_agent_receipts.ReceiptVerificationError):
+            _agent_receipts.read_bound_leaf_task({**prepared, "leaf_envelope": forged}, failed_env, dev_leaf, 1, run_dir_env)
 
     # 3. Codex R14 P1 #3: Interrupted retry followed by external commit refreshes retry_context.current_head on ordinary advance.
     record_native_failure(state_env, failed_env, "root/develop", "timed_out")
@@ -2868,18 +2846,27 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     assert receipt["workspace_repo_view_skipped"] == skip_msg
     assert artifact["size"] < 256 * 1024
     grants = _grants.verify_workspace_artifact_grants(run_dir, [artifact], receipts={})
-    retained = sum(row["handle"]["size_bytes"] for name, row in grants.items() if name.endswith(".txt"))
+    assert set(grants) == {artifact["uri"], f"workspace/evidence-{run_id}/INDEX.md"}
+    ws_root = run_dir / "artifacts" / "workspace"
+    private = json.loads((ws_root / f"evidence-{run_id}.json").read_bytes())
+    retained = 0
+    for name, member in private.items():
+        if name.endswith(".txt"):
+            content = (ws_root / member["locator"]).read_bytes()
+            content.decode("utf-8", errors="strict")
+            assert member["size_bytes"] == len(content)
+            if not member["provenance"]["clipped"]:
+                assert content == one_mib_utf8
+            retained += len(content)
     assert 7_500_000 < retained <= ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES
     assert receipt["truncated_evidence_files"] >= 1
     assert (receipt["evidence_omitted_files"] or 0) >= 1
     assert receipt["evidence_collection_limit_reached"] is True
 
-    ws_root = run_dir / "artifacts" / "workspace"
     md_path = ws_root / artifact["handle"]["locator"]
     md_bytes = md_path.read_bytes()
     assert len(md_bytes) == artifact["size"]
-    # Strict UTF-8 decode proves truncation at the 8 MiB boundary never splits a multibyte codepoint.
-    md_bytes.decode("utf-8", errors="strict")
+    assert "测试.txt" not in md_bytes.decode("utf-8", errors="strict")
     assert (ws_root / f"ws-{run_id}.receipt.json").stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
 
     loaded_r, loaded_a = ws_seal.load_verified_round_capture(
@@ -2898,7 +2885,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
         artifact["handle"],
         grant_root=ws_root,
         block_table_dir=run_dir / "artifacts" / "blocks",
-        offset=artifact["size"] - 4096,
+        offset=max(0, artifact["size"] - 4096),
         max_bytes=4096,
     )
     assert tail_slice == md_bytes[-4096:]
@@ -3566,15 +3553,15 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
             }
         assert path == "root/review"
         assert "Host-Verified Workspace Receipt" in req["task_text"]
+        assert "Submission inventory: workspace/evidence-" in req["task_text"]
+        assert "prelaunch_r" not in req["task_text"] and "min_post_warmup_samples" not in req["task_text"]
         if round_num == 1:
-            assert "prelaunch_r1.json" in req["task_text"]
             return {
                 "status": "succeeded",
                 "summary": "Round 1 inconclusive preserved incumbent cleanly; retry with 300s wall cap.",
                 "verdict": "request-changes",
                 "response": "Re-run calibrate with 300s wall cap to collect 10 post-warmup samples.",
             }
-        assert "prelaunch_r2.json" in req["task_text"]
         assert "calibrated fork alternative" not in req["task_text"]
         return {
             "status": "succeeded",
@@ -3685,8 +3672,10 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces(
         assert captured_by_path1[name]["included"] is True
         assert captured_by_path1[name]["truncated"] is False
     md1 = (run_dir1 / "artifacts" / artifact1["uri"]).read_text(encoding="utf-8")
-    for body in small_receipts.values():
-        assert body.strip() in md1
+    private = json.loads((run_dir1 / f"artifacts/workspace/evidence-{run_id1}.json").read_bytes())
+    for name, body in small_receipts.items():
+        assert name not in md1 and body.strip() not in md1
+        assert (run_dir1 / "artifacts/workspace" / private[name]["locator"]).read_text() == body
 
 
 def test_evidence_capture_balances_equal_tier_subdirectories(tmp_path):
@@ -3722,11 +3711,11 @@ def test_evidence_capture_balances_equal_tier_subdirectories(tmp_path):
     ) == (receipt2, artifact2)
     grants = _grants.verify_workspace_artifact_grants(run_dir2, [artifact2], receipts={})
     index_path = f"workspace/evidence-{run_id2}/INDEX.md"
-    assert grants[index_path]["handle"]["size_bytes"] <= 4096
-    assert "CONTENTS.md" in (run_dir2 / "artifacts" / index_path).read_text()
-    assert grants[index_path.replace("INDEX.md", "CONTENTS.md")]["handle"]["provenance"]["required_read"] is True
+    assert grants[index_path]["handle"]["size_bytes"] <= 8192
+    index = (run_dir2 / "artifacts" / index_path).read_text()
+    assert len(index.splitlines()) == 3 + ws_drops.MAX_EVIDENCE_FILES and "step_" not in index
     assert "required_read" not in grants[index_path]["handle"]["provenance"]
-    assert len(grants) == 67 and mcp_resources.remaining_external_slots(grants) == 31
+    assert len(grants) == 2 and mcp_resources.remaining_external_slots(grants) == 31
     paths2 = {item["path"] for item in receipt2["captured_evidence_files"]}
     assert len(paths2) == ws_drops.MAX_EVIDENCE_FILES == 64
     assert sum(p.startswith("A/") for p in paths2) == 10
@@ -3881,9 +3870,13 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
             ),
         )
     md = (run_dir / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
-    assert "VERIFIED_OK" in md
+    assert "VERIFIED_OK" not in md and "good_receipt.log" not in md
     assert "FORBIDDEN_OUTSIDE_SECRET" not in md
     assert "REPLACED_CONTENT" not in md
+    root = run_dir / "artifacts/workspace"
+    manifest = json.loads((root / f"evidence-{run_id}.json").read_bytes())
+    assert set(manifest) == {"INDEX.md", "good_receipt.log"}
+    assert (root / manifest["good_receipt.log"]["locator"]).read_bytes() == b"VERIFIED_OK\n"
     expected_failures = 2 if os.name == "posix" else 1  # hardlink + replacement race
     assert receipt["evidence_read_failures"] == expected_failures
 
@@ -4305,7 +4298,8 @@ def test_collector_charges_retained_utf8_including_whitespace(tmp_path, byte):
     for index in range(64):
         (tmp_path / f"{index}.txt").write_bytes(byte * 16384)
     result = ws_drops._collect_drop_files(tmp_path, byte_budget=131072)
-    assert 0 < sum(len(body.encode()) for _, body, _, _ in result.files) <= 131072
+    assert sum(len(item.raw) for item in result.files) == 131072
+    assert all(item.raw == byte * 16384 and not item.clipped for item in result.files)
     assert result.omitted_by_budget > 0 and result.omitted_by_count == 0
 
 
@@ -4392,22 +4386,30 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     request = ws_identity.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
     receipt, artifact = ws_capture.capture_round_evidence(directory, repo, request)
     prefix = f"workspace/evidence-{attempt}/"
-    uri = prefix + "trial/steps.tsv"
+    manifest = json.loads((directory / f"artifacts/workspace/evidence-{attempt}.json").read_bytes())
+    uri = "workspace/" + manifest["trial/steps.tsv"]["locator"]
+    opaque = uri.removeprefix(prefix)
     index = (directory / "artifacts" / prefix / "INDEX.md").read_bytes()
-    assert len(index) <= 4096 and hashlib.sha256(raw).hexdigest().encode() in index
+    assert len(index) <= 4096 and opaque.encode() in index and hashlib.sha256(raw).hexdigest().encode() not in index
     markdown = (directory / "artifacts" / artifact["uri"]).read_bytes()
-    assert len(markdown) < 32768 and b"small receipt" in markdown and b"trial/steps.tsv" in markdown
+    assert len(markdown) < 32768 and b"small receipt" not in markdown and b"trial/steps.tsv" not in markdown
     assert b"2\t999" not in markdown and b"INDEX.md" in markdown
-    grants = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
-    assert set(grants) == {artifact["uri"], prefix + "INDEX.md", prefix + "receipt.log", prefix + "partial.bin", prefix + "empty.log", uri}
+    initial = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
+    assert set(initial) == {artifact["uri"], prefix + "INDEX.md"}
+    grants = _grants.verify_workspace_artifact_grants(
+        directory, [artifact], receipts={}, audience="supplemental_reviewer", supplemental={artifact["sha256"]: [opaque]},
+    )
+    assert set(grants) == {artifact["uri"], uri}
+    assert grants[uri]["handle"]["provenance"]["untrusted_writer_submission"]
     assert all("required_read" not in entry["handle"]["provenance"] for entry in grants.values())
-    assert (directory / "artifacts" / prefix / "partial.bin").read_bytes() == b"\xff\0"
+    assert (directory / "artifacts/workspace" / manifest["partial.bin"]["locator"]).read_bytes() == b"\xff\0"
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
     with mcp_view.ResourceView(scope) as view:
         assert view.read(uri, start_line=45002)["content"] == "2\t999\n"
         result = view.query(uri, "structured_filter", {"mode": "regex", "pattern": "999"})
         assert result["result"]["matches"] == ["2\t999"]
+        assert result["untrusted_writer_submission"] is True and result["provenance"] == "writer_submission"
     assert receipt["captured_evidence_files"] and not receipt["truncated_evidence_files"]
     target = directory / "artifacts" / uri
     assert target.read_bytes() == raw and not target.stat().st_mode & 0o222
@@ -4425,7 +4427,7 @@ def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdo
     directory.mkdir()
     attempt = "8" * 32
     drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)
-    # Two individually <=4 KiB Tier-0 files exceeding 4 KiB cumulatively verify the aggregate inline budget.
+    # No tier or size allows a writer-controlled preview in the host report.
     first_body = "FIRST_INLINE_MARKER\n" + ("a" * 24 + "\n") * 100
     second_body = "SECOND_OMITTED_MARKER\n" + ("b" * 24 + "\n") * 100
     large_body = "log line\n" * 700
@@ -4435,7 +4437,7 @@ def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdo
     request = ws_identity.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
     receipt, artifact = ws_capture.capture_round_evidence(directory, repo, request)
     markdown = (directory / "artifacts" / artifact["uri"]).read_bytes()
-    assert b"## Captured Evidence File: parity_a.json" in markdown and b"FIRST_INLINE_MARKER" in markdown
+    assert b"parity_a.json" not in markdown and b"FIRST_INLINE_MARKER" not in markdown
     assert b"## Captured Evidence File: receipt_b.json" not in markdown
     assert b"## Captured Evidence File: logs_summary.md" not in markdown and b"log line\nlog line" not in markdown
     prefix = f"workspace/evidence-{attempt}/"
@@ -4444,11 +4446,11 @@ def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdo
              "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
     with mcp_view.ResourceView(scope) as view:
         listed = view.list(prefix.rstrip("/"))["files"]
-    assert {item["uri"] for item in listed if item.get("required_read")} == {
-        prefix + "receipt_b.json", prefix + "logs_summary.md",
-    }
+    assert [item["uri"] for item in listed] == [prefix + "INDEX.md"]
+    assert all("required_read" not in item for item in listed)
+    manifest = json.loads((directory / f"artifacts/workspace/evidence-{attempt}.json").read_bytes())
     for name, expected in (("parity_a.json", first_body), ("receipt_b.json", second_body), ("logs_summary.md", large_body)):
-        assert (directory / "artifacts" / prefix / name).read_bytes() == expected.encode("utf-8")
+        assert (directory / "artifacts/workspace" / manifest[name]["locator"]).read_bytes() == expected.encode("utf-8")
     assert len(receipt["captured_evidence_files"]) == 3 and not receipt["truncated_evidence_files"]
 
     # Workspace retry emits no redundant diagnostic on plain timeout, and emits both lines on structured failure.
@@ -4472,4 +4474,4 @@ def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdo
     struct_run = {**base_run, "node_states": {"root/execute": struct_state}}
     assert _tasks._workspace_retry_context_line(struct_run, ws_leaf) is not None
     diag_line = _tasks._retry_diagnostic_line(struct_run, ws_leaf)
-    assert diag_line and "incomplete_evidence_delivery" in diag_line and "workspace/ws-1.md" in diag_line
+    assert diag_line and "incomplete_evidence_delivery" in diag_line and "workspace/ws-1.md" not in diag_line

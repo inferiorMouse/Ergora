@@ -39,7 +39,8 @@ def _shot(ordinal=1, *, number=1, candidate=_REQUEST["candidate_commit"], status
 
 def _admission(*shots, **pins):
     bindings = {s["op_id"]: canonical_sha256(s) for s in shots}
-    return {**_CONTRACT, "authenticated_receipts": bindings, **pins}
+    reserved = {key: shots[-1].get(key) for key in ("op_id", "request_sha256", "package_sha256")} if shots else {}
+    return {**_CONTRACT, "authenticated_receipts": bindings, **reserved, **pins}
 
 
 def _challenge(*refs, **changes):
@@ -181,7 +182,7 @@ def test_earlier_gain_on_the_same_commit_cannot_satisfy_a_later_shot():
     assert win["request_sha256"] == loss["request_sha256"] == request["request_sha256"]
     selected = _admission(win, loss, operation_key=request["operation_key"], request_sha256=request["request_sha256"])
     assert not custody.is_promotion_eligible_measurement(win, admitted_contract=selected)
-    assert custody.is_promotion_eligible_measurement(win, admitted_contract={**selected, "operation_key": win["op_id"]})
+    assert custody.is_promotion_eligible_measurement(win, admitted_contract={**selected, "operation_key": win["op_id"], "op_id": win["op_id"]})
 
 
 @pytest.mark.parametrize("change", [
@@ -201,6 +202,8 @@ def test_missing_proof_cannot_be_inferred_from_a_success_status(missing):
     del shot[missing]
     contract = _admission(shot)
     assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=contract)
+    exclusions = custody.measurement_exclusions(shot, admitted_contract=contract)
+    assert exclusions["evidence_incomplete"] and bool(exclusions.get("needs_reconciliation")) == (missing == "cleanup_confirmed")
     replay = custody.evaluate_measurement_stagnation([shot], admitted_contract=contract)
     assert replay["comparable_non_improvements"] == 0
 
@@ -308,3 +311,166 @@ def test_review_bypass_truth_table():
         admitted_optimization_sprint=True, round_end_head=None, incumbent_commit=None, has_held_challenge=False,
         is_final_delivery=False, needs_reconciliation=False, workspace_clean=True,
     )
+
+
+@pytest.mark.parametrize("producer", ["pinned_local_verifier", "host_collector_verified"])
+def test_verifier_binds_a_host_receipt_or_a_matching_local_pin(producer):
+    from ergora.autopilot.policy import benchmark
+
+    original = _shot(producer_kind=producer)
+    ref = custody.canonical_receipt_digest(original)
+    pin = "e" * 64
+    contract = _admission(original, producer_kind=producer, verifier_sha256=pin)
+    remote = producer == "host_collector_verified"
+    if not remote:
+        contract.pop("authenticated_receipts")
+    raw = canonical_json_bytes({"measurement_ref": ref} if remote else original)
+    options = {"admitted_contract": contract, "host_receipt": original if remote else None, "verifier_sha256": pin}
+
+    def observe(data=raw, **changes):
+        return benchmark.verifier_observations(data, original["candidate_commit"], original["comparator_commit"],
+                                               **{**options, **changes})
+
+    verified = observe()
+    assert verified["producer_kind"] == producer
+    assert verified["measurement_ref"] == ref and verified["measured_gain"]
+    assert verified["is_promotion_eligible_measurement"] is True
+    assert verified["measurement_status"] == "measured"
+    assert observe(admitted_contract=None)["producer_kind"] == "unverified_observation"
+    assert observe(verifier_sha256="0" * 64)["producer_kind"] == "unverified_observation"
+    prebound = _admission(original, producer_kind=producer)
+    assert observe(admitted_contract=prebound, verifier_sha256=None)["producer_kind"] == "unverified_observation"
+    assert observe(admitted_contract=prebound)["producer_kind"] == "unverified_observation"
+    assert observe(b'{"producer_kind":"pinned_local_verifier"}')["producer_kind"] == "unverified_observation"
+    assert not observe(admitted_contract={**contract, "authenticated_receipts": {original["op_id"]: "0" * 64}}).get("measured_gain")
+    for key in ("op_id", "request_sha256", "package_sha256", "workload_digest", "contract_sha256", "candidate_commit",
+                "comparator_commit", "hardware_class", "direction", "metric", "unit", "scoring_window_digest",
+                "evaluator_digest", "comparison_policy_digest"):
+        result = observe(admitted_contract={**contract, key: "f" * 64})
+        assert not result["is_promotion_eligible_measurement"] and "measured_gain" not in result, key
+    if remote:
+        assert observe(host_receipt=None)["producer_kind"] == "unverified_observation"
+        assert observe(canonical_json_bytes(original), host_receipt=None)["producer_kind"] == "unverified_observation"
+        assert observe(canonical_json_bytes({"measurement_ref": "0" * 64}))["producer_kind"] == "unverified_observation"
+        assert observe(admitted_contract={**contract, "authenticated_receipts": {}})["producer_kind"] == "unverified_observation"
+
+
+@pytest.mark.parametrize("change", [
+    {"quality_passed": False}, {"profiled": True}, {"cleanup_confirmed": False}, {"paired_samples": [[1, 2]]},
+    {"paired_samples": [[2, 2]]}, {"status": "oom"}, {"status": "numerical_rejected"}, {"status": "infra_failed"},
+    {"status": "timed_out"}, {"status": "incomplete"},
+])
+def test_verifier_preserves_authenticated_non_winners_without_conferring_gain(change):
+    from ergora.autopilot.policy import benchmark
+
+    shot = _shot(**change)
+    observed = benchmark.verifier_observations(
+        canonical_json_bytes({"measurement_ref": canonical_sha256(shot)}), shot["candidate_commit"], shot["comparator_commit"],
+        admitted_contract=_admission(shot, verifier_sha256="e" * 64), host_receipt=shot, verifier_sha256="e" * 64,
+    )
+    assert observed["producer_kind"] == "host_collector_verified" and observed["measurement_status"] == shot["status"]
+    assert not observed["is_promotion_eligible_measurement"] and "measured_gain" not in observed
+    from ergora.autopilot.state import _rounds
+
+    incomplete = (shot["status"] in {"infra_failed", "timed_out", "incomplete"} or not shot["cleanup_confirmed"]
+                  or (shot["status"] == "measured" and (shot["profiled"] or not shot["quality_passed"])))
+    assert bool(observed.get("evidence_incomplete")) == incomplete
+    assert bool(observed.get("needs_reconciliation")) == (not shot["cleanup_confirmed"])
+    assert bool(_rounds.trial_exclusion({}, {}, {"acceptance_check": {"passed": True, **observed}})) == incomplete
+
+
+@pytest.mark.parametrize("cleanup_confirmed", [True, False])
+def test_host_receipt_sandbox_is_read_only_and_reopened_with_original_contract(tmp_path, monkeypatch, cleanup_confirmed):
+    import sys
+
+    from fixtures.autopilot_support import use_host_acceptance_abi
+    from fixtures.git_support import commit_files, init_git_repo
+
+    from ergora.autopilot.workspace.execution import sandbox
+    from ergora.autopilot.workspace.git import identity
+    from ergora.autopilot.workspace.receipts import acceptance, capture, report, seal
+    from ergora.runtime import landlock
+
+    if sys.platform != "linux" or not landlock.probe_landlock().supported:
+        pytest.skip("Requires Linux Landlock")
+    use_host_acceptance_abi(monkeypatch)
+    directory, repo = tmp_path / _RUN, tmp_path / "checkout"
+    directory.mkdir()
+    base = init_git_repo(repo, {"model.py": "VALUE = 0\n"})
+    commit_files(repo, "Candidate", {"model.py": "VALUE = 1\n"})
+    candidate = identity.git_head(repo)
+    assert candidate is not None
+    verifier = tmp_path / "verify.py"
+    verifier.write_text("""
+import hashlib, json, os, pathlib
+paths = [pathlib.Path(os.environ["ERGORA_MEASUREMENT_" + name]) for name in ("CONTRACT", "RECEIPT")]
+contract, receipt = (json.loads(p.read_bytes()) for p in paths)
+digest = hashlib.sha256(paths[1].read_bytes()).hexdigest()
+assert digest == contract["authenticated_receipts"][receipt["op_id"]]
+assert receipt["candidate_commit"] == os.environ["ERGORA_MEASURED_CANDIDATE"]
+assert receipt["comparator_commit"] == os.environ["ERGORA_COMPARATOR_COMMIT"]
+for path in paths:
+    assert path.stat().st_mode & 0o777 == 0o400
+    try:
+        with path.open("ab") as f:
+            f.write(b"invalid")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("mutated a sealed host input")
+print(json.dumps({"measurement_ref": digest}))
+""")
+    argv = [sys.executable, "-I", "-B", str(verifier)]
+    pin = sandbox.measurement_verifier_digest(argv, repo)
+    shot = _shot(candidate=candidate, comparator_commit=base, cleanup_confirmed=cleanup_confirmed)
+    contract = _admission(shot, round=1, comparator_commit=base, candidate_commit=candidate, verifier_sha256=pin)
+    refs = acceptance.seal_verifier_inputs(directory, admitted_contract=contract, host_receipt=shot)
+    assert refs == {"receipt": canonical_sha256(shot), "contract": canonical_sha256(contract)}
+    spec = {"argv": argv, "verifier_sha256": pin, "timeout_seconds": 15, "verifier_inputs": refs}
+    request = identity.CaptureRequest("root/execute", "b" * 32, 1, base, base, None, acceptance_command=spec)
+    policy_builder = landlock.build_acceptance_policy
+    grants = []
+
+    def record_policy(*args, **kwargs):
+        grants.append(kwargs)
+        return policy_builder(*args, **kwargs)
+
+    monkeypatch.setattr(landlock, "build_acceptance_policy", record_policy)
+    receipt, artifact = capture.capture_round_evidence(directory, repo, request)
+    check = receipt["acceptance_check"]
+    assert check["sandboxed"] and check["passed"] is cleanup_confirmed, check
+    assert check["is_promotion_eligible_measurement"] is cleanup_confirmed
+    assert bool(check.get("needs_reconciliation")) is not cleanup_confirmed
+    if not cleanup_confirmed:
+        assert check["reason"] == "measurement_cleanup_unconfirmed" and check["evidence_incomplete"]
+    assert check["producer_kind"] == "host_collector_verified"
+    assert check["measurement_ref"] == refs["receipt"] != check["stdout_sha256"]
+    markdown = (directory / "artifacts" / artifact["uri"]).read_text()
+    for text in (markdown, "\n".join(report.workspace_summary(receipt))):
+        assert "producer_kind=host_collector_verified" in text and "measurement_status=measured" in text
+        assert f"measurement_sha256={refs['receipt']}" in text
+        assert f"paired_gain_verified={str(cleanup_confirmed).lower()}" in text
+        assert ("needs_reconciliation=true" in text) is not cleanup_confirmed
+    assert grants[-1]["restrict_tcp_network"] is True
+    paths = grants[-1]["extra_readonly_paths"]
+    assert {p.name for p in paths} >= {"contract.json", "receipt.json", "verifier.py"}
+    assert directory not in paths and directory / "artifacts/measurements" not in paths
+    assert not any(p.exists() for p in paths if p.name in ("contract.json", "receipt.json", "verifier.py"))
+    assert seal.load_verified_round_capture(directory, instance=request.instance, agent_run_id=request.agent_run_id) == (receipt, artifact)
+    private = directory / "artifacts/measurements"
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    with pytest.raises(ValueError, match="candidate"):
+        acceptance._stage_verifier_inputs(directory, staging, spec, request, "9" * 40)
+    target = private / (refs["receipt"] + ".json")
+    target.chmod(0o600)
+    with pytest.raises(ValueError, match="read-only"):
+        seal.load_verified_round_capture(directory, instance=request.instance, agent_run_id=request.agent_run_id)
+    target.write_bytes(canonical_json_bytes({**shot, "paired_samples": [[10, 1]]}))
+    target.chmod(0o400)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        seal.load_verified_round_capture(directory, instance=request.instance, agent_run_id=request.agent_run_id)
+    target.unlink()
+    target.symlink_to(private / (refs["contract"] + ".json"))
+    with pytest.raises((ValueError, OSError)):
+        seal.load_verified_round_capture(directory, instance=request.instance, agent_run_id=request.agent_run_id)

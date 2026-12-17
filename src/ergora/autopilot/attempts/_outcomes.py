@@ -15,6 +15,7 @@ from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
 from ergora.autopilot.attempts import _agent_receipts, _routing
+from ergora.autopilot.inputs import _continuations
 from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS, DispatchTicket, LeafOutcome, RunVerificationPolicy
 from ergora.autopilot.state import external_ops
 from ergora.definitions import evidence_report
@@ -323,7 +324,7 @@ def _verify_succeeded_with_mcp_reads(
                 )
             except ValueError as error:
                 return _reconciliation_outcome("needs_reconciliation", str(error))
-        if ws_artifacts or require_repo_view or trial_review or (verified_mcp or {}).get("required_workspace_evidence"):
+        if ws_artifacts or require_repo_view or trial_review:
             caps = ((observed.get("run") or {}).get("policy") or {}).get("capabilities") or {}
             repo_granted = (
                 (caps.get("workspace_read") or {}).get("effective") == "repo-ro"
@@ -356,7 +357,7 @@ def _verify_succeeded_with_mcp_reads(
     return outcome
 
 
-def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) -> LeafOutcome:
+def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget, *, before_wait_seal: bool = False) -> LeafOutcome:
     """Inspect an original agent run against both input/result digests and admission policy."""
     verified_mcp: dict[str, Any] | None = None
     try:
@@ -384,4 +385,12 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget) 
     if status != "succeeded":
         err = str(run_meta.get("error") or status)
         return LeafOutcome(status=status, summary=err, verdict=None, output_sha256=None, response_excerpt=None, error=err)
-    return _verify_succeeded_with_mcp_reads(observed, target, verified_mcp)
+    outcome = _verify_succeeded_with_mcp_reads(observed, target, verified_mcp)
+    if outcome.external_wait_handoff is not None and not before_wait_seal:
+        identity = (target.policy and target.policy.mcp_identity) or observed["input"].get("leaf_envelope") or {}
+        try:
+            _continuations.verify_wait_seal(state, identity, target.agent_run_id, target.expected_input_digest,
+                                            outcome.external_wait_handoff)
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            return _reconciliation_outcome("needs_reconciliation", f"Original wait snapshot unavailable: {error}")
+    return outcome

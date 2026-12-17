@@ -262,6 +262,20 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
+def require_operator_ingestion(monkeypatch):
+    """Opt recovery fixtures into an explicit exhaustive-ingestion contract."""
+    from ergora.agents.mcp import scope
+
+    freeze = scope.freeze
+
+    def exhaustive(prepared, *args, **kwargs):
+        uris = [entry["uri"] for entry in prepared["request"]["operator_evidence"]]
+        assert uris
+        return freeze(prepared, *args, exhaustive_ingestion=uris, **kwargs)
+
+    monkeypatch.setattr(scope, "freeze", exhaustive)
+
+
 def workspace_reply(
     request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None,
     list_workspace=False, prelude: str = "", repo_path: str = "model.py",
@@ -332,12 +346,45 @@ def paired_measurement(candidate, comparator, **overrides):
             "paired_samples": [[20, 18], [21, 19]], **overrides}
 
 
+def reserve_local_measurement(monkeypatch):
+    """Model a host reservation once the captured candidate is known, before the sandbox starts."""
+    from ergora.autopilot.policy import trial_custody
+    from ergora.autopilot.workspace.receipts import acceptance
+    from ergora.identity import canonical_sha256
+
+    execute = acceptance._run_acceptance_command
+
+    def reserve(run_dir, request, resolved_ws, end_head, capture_context):
+        spec = capture_context["acceptance_spec"]
+        if spec.get("verifier_sha256") and "verifier_inputs" not in spec:
+            intent = trial_custody.validate_measure_request(
+                {"candidate_commit": end_head, "configuration_ref": "workloads/fixture.yaml", "purpose": "trial"},
+                run_id=run_dir.name, round=request.round_num, ordinal=1,
+            )
+            contract = {
+                "run_id": run_dir.name, "round": request.round_num, "ordinal": 1, "op_id": intent["operation_key"],
+                "candidate_ref": intent["candidate_ref"], "request_sha256": intent["request_sha256"],
+                "candidate_commit": end_head, "comparator_commit": request.round_start_head,
+                "verifier_sha256": spec["verifier_sha256"], "producer_kind": "pinned_local_verifier",
+                "package_sha256": canonical_sha256({"fixture": end_head}), "contract_sha256": canonical_sha256("latency"),
+                "workload_digest": canonical_sha256("workloads/fixture.yaml"), "evaluator_digest": spec["verifier_sha256"],
+                "hardware_class": "fixture-cpu", "scoring_window_digest": hashlib.sha256(b"matched-workload").hexdigest(),
+                "metric": "latency", "unit": "ms", "direction": "at_most",
+            }
+            spec["verifier_inputs"] = acceptance.seal_verifier_inputs(run_dir, admitted_contract=contract)
+        return execute(run_dir, request, resolved_ws, end_head, capture_context)
+
+    monkeypatch.setattr(acceptance, "_run_acceptance_command", reserve)
+
+
 def measurement_check(monkeypatch, *, verifier=None, **overrides):
     """Supply controlled verifier output while exercising capture, admission, sealing and replay."""
     from ergora.autopilot.workspace.execution import sandbox
 
     source = Path(__file__).resolve()
     command = [verifier] if verifier else [sys.executable, "-I", str(source)]
+    if not verifier:
+        reserve_local_measurement(monkeypatch)
 
     def measure(launch, argv):
         if verifier:
@@ -345,8 +392,15 @@ def measurement_check(monkeypatch, *, verifier=None, **overrides):
         else:
             assert argv == [sys.executable, "-I", str(launch.verifier)]
             assert launch.verifier.parent == launch.policy_dir and launch.verifier.read_bytes() == source.read_bytes()
-        document = paired_measurement(launch.candidate, launch.request.round_start_head, **overrides)
-        raw = json.dumps(document).encode()
+        if verifier:
+            document = paired_measurement(launch.candidate, launch.request.round_start_head, **overrides)
+        else:
+            document = json.loads(launch.measurement_contract.read_bytes())
+            document.pop("verifier_sha256")
+            document.update(status="measured", cleanup_confirmed=True, quality_passed=True,
+                            profiled=False, paired_samples=[[20, 18], [21, 19]])
+            document.update(overrides)
+        raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
         return sandbox._AcceptanceExecResult(0, False, False, 0.1, raw, False, b"", False, None, True, True, True)
 
     monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda _: (True, None))

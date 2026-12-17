@@ -6,16 +6,20 @@ import re
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
+    analysis_agent,
+    forge_writer_check,
     install_reader,
     measurement_check,
     paired_measurement,
     record_native_failure,
+    reserve_local_measurement,
     trial_review,
     use_host_acceptance_abi,
     workspace_reply,
@@ -25,9 +29,13 @@ from fixtures.git_support import init_git_repo
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import handoff
-from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes, _routing
 from ergora.autopilot.coordination import engine, observer_input
-from ergora.autopilot.prompts import _task_context, _tasks, _tickets
+from ergora.autopilot.dispatch import _invocation
+from ergora.autopilot.inputs import _continuations, _receipt_inputs, _views
+from ergora.autopilot.policy import profiles
+from ergora.autopilot.policy._types import ExecContext, LeafOutcome
+from ergora.autopilot.prompts import _staging, _task_context, _tasks, _tickets
 from ergora.autopilot.state import _projections, _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -37,7 +45,10 @@ from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import workflows
+from ergora.evidence import experiments
+from ergora.improvement import memory
 from ergora.interfaces import cli
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.state import State
 
 pytestmark = [
@@ -85,7 +96,7 @@ def commit(repo, n):
     return git(repo, "rev-parse", "HEAD")
 
 
-def install_trial_workflow(state, directory):
+def install_trial_workflow(state, directory, *, additional_reviewer=False):
     planner, writer, auditor = workflows.install_preset(state, "training-optimization-loop")["agents"]
     permissions = {**workflow_support.READ, "write": ["workspace"], "shell": True}
     definition = workflow_support.definition("latency-study", [
@@ -95,6 +106,10 @@ def install_trial_workflow(state, directory):
         {**workflow_support.leaf("audit", auditor), "review_requirement": "required", "depends_on": ["run-trial"]},
     ])
     definition["permissions"] = permissions
+    if additional_reviewer:
+        definition["nodes"].insert(2, {**workflow_support.leaf("check", auditor), "depends_on": ["run-trial"]})
+        definition["nodes"][-1]["depends_on"] = ["check"]
+        definition["trial_roles"] = {"planner": "root/design", "writer": "root/run-trial", "reviewer": "root/audit"}
     workflows.import_bundle(state, workflow_support.write_bundle(directory, definition, "Measure latency."))
     return definition["id"]
 
@@ -119,8 +134,8 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
     prior = {**done, **done["round_history"][0]}
     verify = run_delivery.verify_task_mcp_receipt
     monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", lambda *a, **kw: {**verify(*a, **kw), "external_reads": {}})
-    with pytest.raises(ValueError, match="read receipt"):
-        _agent_receipts.verify_agent_leaf(state, prior, review)
+    # A verified scope and decision remain replayable without compulsory byte coverage.
+    _agent_receipts.verify_agent_leaf(state, prior, review)
     _agent_receipts.verify_agent_leaf(state, done, review)
 
 
@@ -212,7 +227,7 @@ def _exercise_trial_restart(campaign, monkeypatch, paths):
 
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize("claim", ["delta", "constraint", "advance"])
-def test_live_actionable_rejection_needs_read(campaign, monkeypatch, claim):
+def test_live_actionable_rejection_does_not_require_full_read(campaign, monkeypatch, claim):
     state, repo, config = campaign
     head = git(repo, "rev-parse", "HEAD")
 
@@ -234,10 +249,12 @@ def test_live_actionable_rejection_needs_read(campaign, monkeypatch, claim):
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config={**config, "budget": {"max_rounds": 1}})
-    assert run["status"] == "failed" and not run["reconciliation"], run["stop_reason"]
-    assert run["node_states"]["root/review"]["failure_kind"] == "incomplete_evidence_delivery"
-    assert "read receipt" in run["stop_reason"]
-    assert engine.is_retry_target_eligible(state, run, "root/review")
+    assert not run["node_states"]["root/review"].get("failure_kind")
+    if claim == "advance":
+        assert run["status"] == "needs_reconciliation" and "verified paired measurement" in run["stop_reason"]
+    else:
+        assert run["status"] == "awaiting_acceptance" and not run["reconciliation"]
+        assert run["settlement"]["candidate_disposition"] == "discard_to_incumbent"
 
 
 def test_rollback_checks_abandoned_head_under_lock(campaign):
@@ -312,7 +329,7 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
 
     def runner(req):
         path, text = req["leaf"]["path"], req["task_text"]
-        assert _projections.AUTHOR_REVISION_GUARD not in text and _projections.REVIEWER_REVISION_GUARD not in text
+        assert "Treat independent-reviewer notes" not in text and "Revision-round scope freeze" not in text
         if path == "root/plan":
             plans.append(text)
             return {"status": "succeeded", "summary": "Plan"}
@@ -349,7 +366,8 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
     assert sum(len(note["note"]) for note in run["feedback_notes"]) > config["budget"]["max_prompt_bytes"]
     ledger = json.loads(plans[-1].split("Experiment Ledger (host-settled):\n")[1].splitlines()[0])
     assert ledger["contract"]["hard_constraints"] == ["Preserve summation order"]
-    assert ledger["prior_trial"]["advisory_observations"] == ["lead-9", "second idea"]
+    assert "advisory_observations" not in ledger["prior_trial"] and "lead-9" not in plans[-1]
+    assert "evidence_files" not in ledger["prior_trial"]
     assert ledger["falsified_constraints"][0]["round"] == 1
     assert "launch bound falsified" in plans[-1] and "short sequences" in plans[-1]
     assert [item["round"] for item in ledger["trajectory"]] == [6, 7, 8, 9]
@@ -411,8 +429,9 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
     lines = (directory / "artifacts/workspace" / artifact["handle"]["locator"]).read_text().splitlines()
     assert "## Section Index" in lines[:10] and "Cumulative Diff" not in "\n".join(lines)
     ranges = re.findall(r"^- L(\d+)-L(\d+) (.+)$", "\n".join(lines), re.M)
-    assert len(ranges) == 7
-    assert "sample.log" in "\n".join(lines)
+    assert len(ranges) == 6
+    assert "sample.log" not in "\n".join(lines) and "sample one" not in "\n".join(lines)
+    assert "first" in lines and "second" in lines and "warning" in lines
     last = 0
     for first, end, label in ranges:
         assert int(first) == last + 1
@@ -505,13 +524,16 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     assert names.index("trial_disposition_downgraded") < names.index("checkpoint_waiting")
 
 
-def _write_verifier(repo, *, prerequisite=""):
+def _write_verifier(repo, monkeypatch, *, prerequisite=""):
+    reserve_local_measurement(monkeypatch)
     path = repo.parent / "verifier.py"
     path.write_text(
         "import json, os\n" + prerequisite
-        + f"result = {paired_measurement(None, None)!r}\n"
-        "result['measured_candidate'] = os.environ['ERGORA_MEASURED_CANDIDATE']\n"
-        "result['comparator_commit'] = os.environ['ERGORA_COMPARATOR_COMMIT']\n"
+        + "result = json.load(open(os.environ['ERGORA_MEASUREMENT_CONTRACT']))\n"
+        "result.pop('verifier_sha256')\n"
+        "assert result['candidate_commit'] == os.environ['ERGORA_MEASURED_CANDIDATE']\n"
+        "assert result['comparator_commit'] == os.environ['ERGORA_COMPARATOR_COMMIT']\n"
+        "result.update(status='measured', cleanup_confirmed=True, quality_passed=True, profiled=False, paired_samples=[[20,18],[21,19]])\n"
         "print(json.dumps(result))\n"
     )
     return [sys.executable, "-I", str(path)]
@@ -541,10 +563,10 @@ def test_another_venv_is_an_ordinary_check_even_when_python_is_a_symlink(campaig
         return {"status": "succeeded", "summary": "Done"}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
-    assert run["status"] == "completed", run.get("stop_reason")
+    assert run["status"] == "needs_reconciliation", run.get("stop_reason")
     check = run["node_states"]["root/execute"]["workspace_receipt"]["acceptance_check"]
     assert check["passed"] and "verifier_sha256" not in check and "measured_gain" not in check
-    assert run["working_incumbent_head"] == git(repo, "rev-parse", "HEAD") != comparator
+    assert run["working_incumbent_head"] == comparator != git(repo, "rev-parse", "HEAD")
 
 
 @pytest.mark.usefixtures("source_task_mcp")
@@ -553,7 +575,7 @@ def test_automatic_advance_reopens_original_measurement_after_restart(campaign, 
     state, repo, config = campaign
     use_host_acceptance_abi(monkeypatch)
     comparator = git(repo, "rev-parse", "HEAD")
-    argv = _write_verifier(repo) if pinned else ["/bin/sh", "-c", "test -f model.py"]
+    argv = _write_verifier(repo, monkeypatch) if pinned else ["/bin/sh", "-c", "test -f model.py"]
     config.update(auto_accept=True, acceptance_command={"argv": argv})
 
     def command(self, request):
@@ -569,6 +591,11 @@ def test_automatic_advance_reopens_original_measurement_after_restart(campaign, 
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     completed = engine.start_run(state, raw_config=config)
+    if not pinned:
+        assert completed["status"] == "needs_reconciliation"
+        assert "verified paired measurement" in completed["stop_reason"]
+        assert completed["working_incumbent_head"] == comparator != git(repo, "rev-parse", "HEAD")
+        return
     assert completed["status"] == "completed", completed.get("stop_reason")
     reopened = State(state.root)
     directory, run = _store.load_run_state(reopened, completed["run_id"])
@@ -579,18 +606,14 @@ def test_automatic_advance_reopens_original_measurement_after_restart(campaign, 
 
     assert verify().source == "auto_accept"
     settled = run["settlement"]
-    if pinned:
-        settled["measurement_sha256"] = "0" * 64
-    else:
-        reviewer = run["node_states"]["root/review"]
-        assert reviewer["trial_measurement_sha256"] == settled["measurement_sha256"]
-        reviewer["trial_measurement_sha256"] = "0" * 64
-        with pytest.raises(ValueError, match="original trial review"):
-            _agent_receipts.verify_agent_leaf(reopened, run, run["leaves"][-1])
-        reviewer["trial_measurement_sha256"] = settled["measurement_sha256"]
-        # Even a self-consistent replacement must match the original review.
-        settled["measurement"]["paired_samples"] = [[20, 1]]
-        settled["measurement_sha256"] = workflow_support.sha(settled["measurement"])
+    reviewer = run["node_states"]["root/review"]
+    reviewer["trial_measurement_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="original trial review"):
+        _agent_receipts.verify_agent_leaf(reopened, run, run["leaves"][-1])
+    reviewer.pop("trial_measurement_sha256")
+    check = run["node_states"]["root/execute"]["workspace_receipt"]["acceptance_check"]
+    assert settled["measurement_sha256"] == check["measurement_ref"] != check["stdout_sha256"]
+    settled["measurement_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="verified incumbent measurement"):
         verify()
 
@@ -652,7 +675,7 @@ def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkey
 
     state, repo, config = campaign
     use_host_acceptance_abi(monkeypatch)
-    check = _write_verifier(repo, prerequisite='if open("model.py").read().strip() != "VALUE = 2": raise SystemExit(1)\n')
+    check = _write_verifier(repo, monkeypatch, prerequisite='if open("model.py").read().strip() != "VALUE = 2": raise SystemExit(1)\n')
     config.update(budget={"max_rounds": 2}, acceptance_command={"argv": check})
     baseline = git(repo, "rev-parse", "HEAD")
 
@@ -876,20 +899,13 @@ def test_stagnation_advisory_counts_falsified_diagnostic_rounds_but_not_pure_pro
         assert "stagnation_advisory" not in run and notices == []
 
 
-def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None, require_file: tuple[str, str] | None = None):
+def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None):
     usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
     prefix = ""
     if drop_file is not None:
         name, text = drop_file
         prefix += (
             f"import os, pathlib; (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).write_text({text!r}, encoding='utf-8'); "
-        )
-    if require_file is not None:
-        name, expected = require_file
-        prefix += (
-            f"import os, pathlib; "
-            f"actual = (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).read_text(encoding='utf-8'); "
-            f"assert actual == {expected!r}, actual; "
         )
     return workspace_reply(request, reply, usage=usage, prelude=prefix)
 
@@ -899,10 +915,14 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
     config["budget"] = {"max_rounds": 1, "wall_seconds": 60}
+    config["acceptance_command"] = measurement_check(monkeypatch)
     now_t = [1000.0]
     exec_calls: list[dict[str, object]] = []
     candidate_head: list[str] = []
     run_id_holder: list[str] = []
+    hint = ("Read metrics.json\n" + "previous checks " * 48
+            + "\nActive hypothesis: contention\nRuled out: fused path")
+    note = "Benchmark finished\n" + "检查原始记录。" * 96 + "\nPARITY_POLICY_CHANGED: use the approved tolerance"
 
     def metrics():
         return paired_measurement(candidate_head[0], baseline, metric="throughput", unit="samples/s",
@@ -925,7 +945,7 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
                         "provider": "slurm-gpu",
                         "external_handle": "job-42",
                         "summary": "Queued 8xGPU benchmark",
-                        "resume_hint": "Read metrics.json",
+                        "resume_hint": hint,
                     }
                 }
                 return _metered_workspace_reply(
@@ -933,6 +953,21 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
                     {"summary": "Queued", "artifacts": {"response": json.dumps(payload)}},
                     drop_file=("pre_pause_receipt.txt", "pinned-candidate=C1\n"),
                 )
+            packed = experiments.load_catalog(scope["external_artifacts"]["experiments"])
+            assert packed["audience"] == "writer"
+            grant = scope["external_artifacts"]["continuation/resume.json"]
+            raw = LocalReadOnlyArtifactStore().read_slice(
+                grant["handle"], grant_root=Path(grant["grant_root"]), block_table_dir=Path(grant["block_table_dir"]),
+                offset=0, max_bytes=grant["handle"]["size_bytes"],
+            )
+            assert hashlib.sha256(raw).hexdigest() in request.prompt
+            operation, = json.loads(raw)["operations"]
+            assert operation["resume_hint"] == hint and operation["note"] == note
+            prior = experiments.resolve_catalog_uri(packed, "experiments/r1/m1/pre_pause_receipt.txt")
+            assert LocalReadOnlyArtifactStore().read_slice(
+                prior["handle"], grant_root=Path(prior["grant_root"]), block_table_dir=Path(prior["block_table_dir"]),
+                offset=0, max_bytes=1024,
+            ) == b"pinned-candidate=C1\n"
             now_t[0] += 5.0
             live = engine.inspect_run(state, run_id_holder[0])
             exec_calls.append({
@@ -945,7 +980,6 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
             return _metered_workspace_reply(
                 request,
                 {"summary": "Measured", "artifacts": {"response": "Completed external benchmark"}},
-                require_file=("pre_pause_receipt.txt", "pinned-candidate=C1\n"),
                 drop_file=("metrics.json", json.dumps(metrics())),
             )
         now_t[0] += 3.0
@@ -988,16 +1022,16 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
 
     # Operator resolves complete via CLI; repeated --complete returns exit code 2 without altering state.
     assert cli.main([
-        "--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", "Benchmark finished", "--json",
+        "--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", note, "--json",
     ]) == 0
     resolved = json.loads(capsys.readouterr().out)
-    assert resolved["state"] == "succeeded" and resolved["result_document"]["resolved_note"] == "Benchmark finished"
+    assert resolved["state"] == "succeeded" and resolved["result_document"]["resolved_note"] == note
     assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", "Duplicate"]) == 2
     assert "in state succeeded" in capsys.readouterr().err
     op_after = external_ops.operation_for_attempt(state, paused["run_id"], attempt1_id)
-    assert op_after is not None and op_after["result_document"]["resolved_note"] == "Benchmark finished"
+    assert op_after is not None and op_after["result_document"]["resolved_note"] == note
 
-    # Resuming runs within remaining budget, carries pre-pause drop into final capture, and advances incumbent.
+    # The original sealed grant survives the wait without becoming a submission by the resumed writer.
     settled = engine.advance_run(state, paused["run_id"], clock=lambda: now_t[0])
     assert settled["status"] == "awaiting_acceptance", settled.get("stop_reason")
     assert len(exec_calls) == 2
@@ -1009,13 +1043,20 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     prompt2 = str(attempt2["prompt"])
     assert "Retry Failure Diagnostic:" in prompt2 and op["op_id"] in prompt2 and "slurm-gpu:job-42" in prompt2
     assert "Read metrics.json" in prompt2 and "Benchmark finished" in prompt2
+    assert "PARITY_POLICY_CHANGED" in prompt2 and "Ruled out: fused path" in prompt2
+    assert "Active hypothesis: contention" in prompt2 and c1 in prompt2 and "continuation/resume.json" in prompt2
+    assert "active_contract" in prompt2 and "effective_leaf_seconds" in prompt2
     assert attempt2["agent_run_id"] in settled["dispatched_retry_diagnostics_by_attempt"]
 
     receipt = settled["node_states"]["root/execute"]["workspace_receipt"]
     assert receipt["round_start_head"] == baseline and receipt["round_end_head"] == c1
-    assert "pre_pause_receipt.txt" in (receipt.get("evidence_paths") or ())
-    assert "metrics.json" in receipt["evidence_paths"] and "acceptance_check" not in receipt
-    assert settled["settlement"]["measurement_sha256"] == workflow_support.sha(metrics())
+    assert "pre_pause_receipt.txt" not in receipt["evidence_paths"]
+    assert "experiments" in prompt2
+    assert not (Path(paused["in_flight"]["round_evidence_dir"]).parent
+                / f"r0001-{attempt2['agent_run_id']}" / "pre_pause_receipt.txt").exists()
+    assert "metrics.json" in receipt["evidence_paths"]
+    assert settled["settlement"]["measurement_sha256"] == receipt["acceptance_check"]["measurement_ref"]
+    assert settled["settlement"]["measurement_sha256"] != workflow_support.sha(metrics())
     assert settled["working_incumbent_head"] == c1
 
     # Accepting produces a completed run verifiable by observer_input.read and observer_input.lesson_evidence.
@@ -1300,6 +1341,13 @@ def test_external_wait_crash_recovery_reopened_state_and_tamper_boundaries(campa
     attempt_id = failed_live["in_flight"]["agent_run_id"]
     assert external_ops.operation_for_attempt(state, failed_live["run_id"], attempt_id) is None
 
+    # A crash before the seal cannot authorize an external wait, even with an empty drop and unchanged HEAD.
+    mark = _store.run_dir(state, failed_live["run_id"]) / "artifacts/experiments" / f"wait-{attempt_id}"
+    parked = mark.rename(mark.with_suffix(".parked"))
+    unsealed = engine.advance_run(State(state.root), failed_live["run_id"], clock=lambda: now_t[0])
+    assert unsealed["status"] == "needs_reconciliation" and "wait snapshot" in unsealed["stop_reason"]
+    assert external_ops.operation_for_attempt(state, failed_live["run_id"], attempt_id) is None
+    parked.rename(mark)
     # If workspace HEAD changed after the unregistered crash, reopened recovery fails closed.
     c1 = commit(repo, 1)
     tampered = engine.advance_run(State(state.root), failed_live["run_id"], clock=lambda: now_t[0])
@@ -1421,18 +1469,20 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
     assert fork_retried["status"] == "awaiting_acceptance", fork_retried.get("stop_reason")
     assert fork_calls == 2 and fork_op["op_id"] in seen_resumed_task[0]
 
-    # 2) Pre-pause drop > 1 MiB is carried forward intact (not silently dropped); >8 MiB fails closed.
-    src_drop = fork_dir / "workspace-evidence" / "src-large"
-    dst_drop = fork_dir / "workspace-evidence" / "dst-large"
-    src_drop.mkdir(parents=True, exist_ok=True)
-    dst_drop.mkdir(parents=True, exist_ok=True)
-    big_payload = b"a" * (ws_drops.MAX_SINGLE_EVIDENCE_BYTES + 32)
-    (src_drop / "candidate.diff").write_bytes(big_payload)
-    assert ws_drops.carry_forward_evidence_drops(src_drop, None, dst_drop) == 1
-    assert (dst_drop / "candidate.diff").read_bytes() == big_payload
-    (src_drop / "huge.bin").write_bytes(b"z" * (ws_drops._MAX_CARRY_FORWARD_BYTES + 1))
-    with pytest.raises(ValueError, match="exceed carry-forward budget"):
-        ws_drops.carry_forward_evidence_drops(src_drop, None, fork_dir / "workspace-evidence" / "dst-overflow")
+    # 2) A large pre-pause drop stays byte-exact on its original inode. No copying budget applies.
+    src_drop, identity = ws_drops.create_round_evidence_dir(fork_dir, 2, "f" * 32)
+    big_payload = b"a" * (8 * ws_drops.MAX_SINGLE_EVIDENCE_BYTES + 32)
+    source = src_drop / "candidate.diff"
+    source.write_bytes(big_payload)
+    inode = source.stat().st_ino
+    tables = fork_dir / "artifacts/blocks"
+    sealed = ws_drops.seal_evidence_drops(src_drop, identity, tables, attempt_id="f" * 32)
+    assert source.stat().st_ino == inode and not source.stat().st_mode & 0o222
+    member = sealed["candidate.diff"]["handle"]
+    assert member["sha256"] == hashlib.sha256(big_payload).hexdigest()
+    assert LocalReadOnlyArtifactStore().read_slice(
+        member, grant_root=src_drop, block_table_dir=tables, offset=len(big_payload) - 17, max_bytes=20,
+    ) == b"a" * 17
 
     # 3) Native resumed run that fails on attempt 2 remains verifiable by observer_input.lesson_evidence.
     baseline2 = git(repo, "rev-parse", "HEAD")
@@ -1529,8 +1579,14 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
         "verifier_sha256": "f" * 64, "argv": ["python", "-I", "/verifier.py"], "timeout_seconds": 5,
         "isolation": "detached-worktree",
     }
+    run["run_id"] = "b" * 16
+    capture["workspace_receipt"]["round"] = 1
     capture["workspace_receipt"]["acceptance_check"] = {
         **run["admission"]["acceptance_command"], "head": "new", "passed": True, "measured_gain": True,
+        "op_id": f"measurement:{run['run_id']}:1:1", "ordinal": 1, "measurement_status": "measured",
+        "contract_sha256": "1" * 64, "package_sha256": "2" * 64, "request_sha256": "3" * 64,
+        "verifier_inputs": {"contract": "4" * 64},
+        "producer_kind": "pinned_local_verifier", "measurement_ref": "e" * 64, "is_promotion_eligible_measurement": True,
         "stdout_truncated": False, "stdout_sha256": "e" * 64, "executed": True, "sandboxed": True,
         "exit_code": 0, "timed_out": False, "mutated_workspace": False, "post_head": "new",
     }
@@ -1623,7 +1679,7 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
             git(repo, "switch", branch)
             check = [sys.executable, "-I", "verify.py", json.dumps(paired_measurement(candidate_head, comparator))]
         else:
-            check = _write_verifier(repo)
+            check = _write_verifier(repo, monkeypatch)
             if case == "host_no_bytecode":
                 check[2:2] = ["-B"]
                 check.append("argument")
@@ -1675,7 +1731,7 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
         assert check["stdout_sha256"] == hashlib.sha256((json.dumps(paired_measurement(candidate, comparator)) + "\n").encode()).hexdigest()
     if case == "verifier_drift":
         assert "verifier differs" in run["stop_reason"]
-    if case not in {"approved", "below_target", "host_verifier", "host_no_bytecode", "reviewed", "reviewed_below_target", "shell"}:
+    if case not in {"approved", "below_target", "host_verifier", "host_no_bytecode"}:
         assert run["status"] == "needs_reconciliation" and not run.get("settlement"), run.get("stop_reason")
         assert run["working_incumbent_head"] == comparator
         return
@@ -1684,22 +1740,17 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
     receipt = run["node_states"]["root/execute"]["workspace_receipt"]
     assert run["working_incumbent_head"] == candidate and settlement["candidate_disposition"] == "advance_incumbent"
     assert run["status"] == ("awaiting_acceptance" if case.endswith("below_target") else "completed")
-    if case in {"reviewed", "reviewed_below_target", "shell"}:
-        assert settlement["measurement_sha256"] == workflow_support.sha(paired_measurement(candidate, comparator))
-        assert "verifier_sha256" not in receipt.get("acceptance_check", {})
-        assert not (receipt.get("acceptance_check") or {}).get("measured_gain")
-    else:
-        assert settlement["measurement_sha256"] == receipt["acceptance_check"]["stdout_sha256"]
+    assert settlement["measurement_sha256"] == receipt["acceptance_check"]["measurement_ref"]
+    assert receipt["acceptance_check"]["is_promotion_eligible_measurement"]
     if case in {"host_verifier", "host_no_bytecode"}:
         assert receipt["acceptance_check"]["sandboxed"] and not receipt["acceptance_check"]["expose_output"]
         pin = hashlib.sha256((repo.parent / "verifier.py").read_bytes()).hexdigest()
         assert receipt["acceptance_check"]["verifier_sha256"] == run["admission"]["acceptance_command"]["verifier_sha256"] == pin
         (repo.parent / "verifier.py").unlink()
         assert _completion.verify_completed_acceptance_command(_store.run_dir(state, run["run_id"]), run)
-        raw = (json.dumps(paired_measurement(candidate, comparator)) + "\n").encode()
-        assert settlement["measurement_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert settlement["measurement_sha256"] != receipt["acceptance_check"]["stdout_sha256"]
         assert "paired_samples" not in json.dumps(report["acceptance_command"]["checks"])
-    if case in {"approved", "reviewed", "shell"}:
+    if case == "approved":
         def eligible():
             return _settlement._can_auto_accept(run, run["leaves"], report, None)
 
@@ -1720,30 +1771,19 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
             assert not eligible(), field
             record[field] = saved
         assert eligible()
-        for record in (settlement, review, report, writer, receipt, *([receipt["acceptance_check"]] if case != "reviewed" else [])):
+        for record in (settlement, review, report, writer, receipt, receipt["acceptance_check"]):
             record["evidence_incomplete"] = True
             assert not eligible()
             record.pop("evidence_incomplete")
             record["outcome_reason"] = "local_preflight_aborted"
             assert not eligible()
             record.pop("outcome_reason")
-        if case != "approved":
-            assert eligible()
-            reviewer = run["node_states"]["root/review"]
-            digest = reviewer.pop("trial_measurement_sha256")
+        assert eligible()
+        for key in ("measurement_ref", "producer_kind", "is_promotion_eligible_measurement", "measured_gain",
+                    "measurement_status", "ordinal", "op_id", "request_sha256", "package_sha256", "contract_sha256", "verifier_inputs"):
+            original = receipt["acceptance_check"].pop(key)
             assert not eligible()
-            reviewer["trial_measurement_sha256"] = digest
-            if case == "shell":
-                command = report.pop("acceptance_command")
-                assert not eligible()
-                report["acceptance_command"] = command
-            original = review.pop("measurement")
-            assert not eligible()
-            review["measurement"] = original
-            assert eligible()
-            settlement.pop("measurement_sha256")
-            assert not eligible()
-            return
+            receipt["acceptance_check"][key] = original
         checks = report["acceptance_command"]["checks"]
         for row in (checks[0], receipt["acceptance_check"], run["admission"]["acceptance_command"]):
             original = row.pop("verifier_sha256")
@@ -1787,7 +1827,10 @@ def test_host_measurement_rejects_confounded_or_non_numeric_trials():
 
     def valid(**changes):
         raw = json.dumps(paired_measurement(end, start, **changes)).encode()
-        return benchmark.verifier_observations(raw, end, start).get("measured_gain")
+        observation = benchmark.verifier_observations(raw, end, start)
+        assert observation["producer_kind"] == "unverified_observation"
+        assert not observation["is_promotion_eligible_measurement"]
+        return benchmark.measured_workspace_gain(json.loads(raw), end, start)
 
     assert valid() and valid(comparison="at_least", paired_samples=[[1, 2]])
     for change in ({"profiled": True}, {"confounded": True}, {"quality_passed": False}, {"window_sha256": ""},
@@ -1799,3 +1842,498 @@ def test_host_measurement_rejects_confounded_or_non_numeric_trials():
     raw = json.dumps(paired_measurement(end, start)).encode()
     assert not benchmark.verifier_observations(raw[:-1] + b', "quality_passed": true}', end, start).get("measured_gain")
     assert not benchmark.verifier_observations(raw, end, end).get("measured_gain")
+
+
+@pytest.mark.parametrize(("remaining", "hard", "downstream", "command", "expected"), [
+    (2400, 60, "review", 0, (54, 6, 360, 0)),
+    (2400, 60, "host_check", 12, (42, 6, 480, 12)),
+    (2400, 60, None, 0, (54, 6, 0, 0)),
+    (300, 600, "review", 0, (195, 30, 75, 0)),
+    (300, 600, "host_check", 10, (170, 30, 90, 10)),
+    (300, 600, None, 10, (260, 30, 0, 10)),
+    (2400, 2400, "review", 80, (1840, 120, 360, 80)),
+    (2400, 2400, "host_check", 80, (1720, 120, 480, 80)),
+    (10, 10, "review", 0, (6.5, 1, 2.5, 0)),
+    (0, 120, "review", 120, (0, 0, 0, 0)),
+])
+def test_workspace_writer_reservation_arithmetic(remaining, hard, downstream, command, expected):
+    writer, capture, verification, acceptance = expected
+    assert profiles.writer_reservation(remaining, hard, downstream=downstream, acceptance_seconds=command) == {
+        "remaining_wall_seconds": remaining, "effective_leaf_seconds": writer,
+        "capture_teardown_reserve_seconds": capture, "downstream_verification_reserve_seconds": verification,
+        "acceptance_command_reserve_seconds": acceptance,
+    }
+
+
+@pytest.mark.parametrize(("workflow", "done", "verification"), [
+    ("dev-loop", False, 360), ("troubleshoot-loop", False, 360), ("template-forge", False, 480),
+    ("template-forge", True, 0), ("dev-loop", True, 0),
+])
+def test_workspace_writer_budget_reaches_prompt_ticket_and_invocation(campaign, monkeypatch, workflow, done, verification):
+    state, workspace, config = campaign
+    config.update(workflow=workflow, budget={"wall_seconds": 2400, "leaf_timeout_seconds": 60})
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    directory = _store.run_dir(state, run["run_id"])
+    now = 10.0
+    ctx = ExecContext(state, directory, clock=lambda: now)
+    writer = next(item for item in run["leaves"] if ws_identity.workspace_authorized(run["config"], item))
+    reviewer = next(item for item in run["leaves"] if item.get("review_requirement") == "required")
+    if done:
+        run["node_states"][reviewer["path"]].update(status="completed", completed_round=run["round"])
+    policies = run["admission"]["resolved_timeouts"]
+    policy = policies[writer["path"]]
+    run["config"]["acceptance_command"] = {"timeout_seconds": 10}
+    monkeypatch.setattr(_completion, "load_admitted_acceptance_command", lambda _path, run: run["config"]["acceptance_command"])
+    _staging._sample_campaign_time(run, ctx, writer, policy, now)
+    _staging._sample_campaign_time(run, ctx, reviewer, policies[reviewer["path"]], now)
+    assert "campaign_time" not in run["node_states"][reviewer["path"]]
+    sample = run["node_states"][writer["path"]]["campaign_time"]
+    assert sample == {"effective_leaf_seconds": 44, "remaining_wall_seconds": 2400, "capture_teardown_reserve_seconds": 6,
+                      "downstream_verification_reserve_seconds": verification, "acceptance_command_reserve_seconds": 10}
+    task = _tasks.build_leaf_task(run, writer).content
+    for key, value in sample.items():
+        assert f"{key}={value:.3f}".encode() in task
+    assert b"PATH present" in task and b"Working incumbent" not in task
+    entry = {"input_dir": str(directory / "inputs" / "writer"), "input_digest": "b" * 64,
+             "agent_run_id": "c" * 32, "remaining_seconds": 2400, "window_deadline": now + 2400,
+             "campaign_time": sample, "used_custom_runner": True}
+    ticket = _tickets._dispatch_ticket(run, writer, entry, (task, [], []), _tickets.TicketBinding({}, policy))
+    reserved, grant = _tickets._reserve_deadline(ticket, run, now, now)
+    assert reserved.hard_timeout_seconds == 60 and reserved.capture_reserve_seconds == 16
+    assert reserved.campaign_time == sample and reserved.workspace_dir == workspace
+    launched, captured = [], []
+
+    def launch(_ctx, current, _monitor):
+        launched.append(current)
+        return LeafOutcome(status="succeeded", summary="Done")
+
+    def capture(_ctx, current, result, _started, _stop):
+        captured.append(current)
+        return result
+
+    monkeypatch.setattr(_invocation, "_invoke_agent_backend", launch)
+    monkeypatch.setattr(_invocation, "_capture_workspace_outcome", capture)
+    _invocation._dispatch_leaf_body(ctx, reserved, now, _invocation._AttemptMonitor(lambda: False))
+    assert captured == [reserved] and launched[0].timeout == launched[0].hard_timeout_seconds == 44
+    assert launched[0].window_deadline + 6 + 10 == grant["deadline"]
+    run["node_states"][writer["path"]]["timeout_grant"] = grant
+    now += 40
+    _staging._sample_campaign_time(run, ctx, writer, policy, now)
+    retry = run["node_states"][writer["path"]]["campaign_time"]
+    assert retry["capture_teardown_reserve_seconds"] == 2
+    assert retry["effective_leaf_seconds"] + retry["acceptance_command_reserve_seconds"] == 18
+    assert _tickets._reserve_deadline(ticket, run, now, now)[0].window_deadline == grant["deadline"]
+
+
+@pytest.mark.parametrize(("hard_cap", "idle_cap", "custom"), [(None, None, False), (1500, 81, False), (None, None, True)])
+def test_persistent_trial_writer_default_admission_cold_policy_and_explicit_caps(campaign, tmp_path, hard_cap, idle_cap, custom):
+    state, _, config = campaign
+    path = "root/run-trial" if custom else "root/execute"
+    if custom:
+        config["workflow"] = install_trial_workflow(state, tmp_path / "workflow", additional_reviewer=True)
+    route = {"backend": "codex", "model": "gpt-6.3-astra", "effort": "persistent"}
+    if hard_cap:
+        route.update(leaf_timeout_seconds=hard_cap, inactivity_timeout_seconds=idle_cap)
+    config["routing"] = {"node_overrides": {path: route}, "allow_provider_switch": True, "backend_reason": "Trial executor"}
+    opened = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    directory, run = _store.load_run_state(State(state.root), opened["run_id"])
+    writer = next(leaf for leaf in run["leaves"] if leaf["path"] == path)
+    routes = {row["path"]: row for row in run["admission"]["routes"]}
+    assert routes[path]["requested_effort"] == routes[path]["effective_effort"] == "persistent"
+    reviewer = run["admission"]["trial_roles"]["reviewer"]
+    assert routes[reviewer]["effective_effort"] != "persistent"
+    policy = _tickets._frozen_timeout_policy(run, path, run_dir=directory)
+    assert policy["leaf_timeout_seconds"]["value"] == (hard_cap or 14_400)
+    assert policy["inactivity_timeout_seconds"]["value"] == (idle_cap or 14_400)
+    assert _receipt_inputs.extended_wall_grant(run, writer) == (None if hard_cap else 14_400)
+    assert profiles.workflow_default_ceiling(run["admission"], reviewer) < 14_400
+    if not hard_cap:
+        routes[path]["tool"] = "antigravity-cli"
+        assert _receipt_inputs.extended_wall_grant(run, writer) is None
+        with pytest.raises(ValueError, match="workflow default"):
+            _tickets._frozen_timeout_policy(run, path, run_dir=directory)
+
+
+def test_persistent_procedural_fork_keeps_nontrial_ceiling(campaign):
+    state, _, config = campaign
+    path = "root/calibrate"
+    config["workflow"] = "training-optimization-fork"
+    config["routing"] = {
+        "node_overrides": {path: {"backend": "codex", "model": "gpt-6.3-astra", "effort": "persistent"}},
+        "allow_provider_switch": True, "backend_reason": "Calibration",
+    }
+    opened = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    directory, run = _store.load_run_state(State(state.root), opened["run_id"])
+    assert _rounds.trial_slots(run) is None
+    writer = next(leaf for leaf in run["leaves"] if leaf["path"] == path)
+    policy = _tickets._frozen_timeout_policy(run, path, run_dir=directory)
+    assert policy["leaf_timeout_seconds"]["value"] == policy["inactivity_timeout_seconds"]["value"] == 7_200
+    assert _receipt_inputs.extended_wall_grant(run, writer) == 7_200
+
+
+def test_active_sprint_charges_cumulative_work_without_replenishment():
+    original = profiles.sprint_budget(60.0004)
+    assert original == {"active_limit_ms": 60_000, "active_spent_ms": 0}
+    paused = profiles.charge_sprint_budget(original, 2.0001)
+    resumed = profiles.charge_sprint_budget(json.loads(json.dumps(paused)), 3)
+    assert profiles.remaining_sprint_seconds(resumed) == 54.999
+    spent = profiles.charge_sprint_budget(resumed, 55)
+    assert profiles.remaining_sprint_seconds(spent) == 0 and spent["active_spent_ms"] == 60_001
+    assert original["active_spent_ms"] == 0
+    for invalid in (True, -1, float("inf"), float("nan"), 86_401):
+        with pytest.raises(ValueError):
+            profiles.charge_sprint_budget(spent, invalid)
+    with pytest.raises(ValueError):
+        profiles.remaining_sprint_seconds({**spent, "active_spent_ms": -1})
+
+
+def test_writer_drops_frozen_lesson_before_binding_evidence_at_exact_prompt_limit(campaign):
+    state, _, config = campaign
+    config["workflow"] = "dev-loop"
+    opts = engine.StartOptions(auto_advance=False)
+    baseline = engine.start_run(state, raw_config=config, options=opts)
+    source = {"uri": "runs/original", "revision": "d" * 64}
+    card = {"category": "failure_signature", "repo_scope": baseline["initial_context"]["repo_scope"],
+            "run_id": "original", "statement": "Optional advice.", "terminal_at": datetime.now(UTC).isoformat(),
+            "evidence_sha256": source["revision"]}
+    memory.record_lesson_card(state, "demo", card, source)
+    opened = engine.start_run(state, raw_config=config, options=opts)
+    directory, run = _store.load_run_state(State(state.root), opened["run_id"])
+    composition = workflows.inspect_manifest(directory / "manifest", material=True)["composition"]
+    writer, reviewer = run["leaves"]
+    upstream = ["", _tasks.UPSTREAM_HEADING, "Original evidence 证据" * 64]
+    context = (upstream, {}, None)
+    full = _tasks._fit_leaf_task(run, composition, writer, context)
+    assert card["statement"].encode() in full.content
+    assert card["statement"].encode() not in _tasks.build_leaf_task(run, reviewer).content
+    required = _tasks.build_leaf_task(_tasks._without_lessons(run), writer, upstream=upstream)
+    limit = _routing._compiled_prompt_bytes(composition, writer["path"], required)
+    run["config"]["budget"]["max_prompt_bytes"] = limit
+    exact = _tasks._fit_leaf_task(run, composition, writer, context)
+    assert exact.content == required.content and upstream[-1].encode() in exact.content
+    assert card["statement"].encode() not in exact.content
+    _tasks.verify_leaf_task_prefix(exact.content, run, writer, 1, upstream)
+    run["config"]["budget"]["max_prompt_bytes"] -= 1
+    with pytest.raises(workflows.PromptCapacityError, match="shortfall 1 bytes"):
+        _tasks._fit_leaf_task(run, composition, writer, context)
+
+
+def test_dev_dispatch_selects_optional_cases_once_after_admission_and_replays_frozen_advice(campaign, monkeypatch):
+    state, repo, config = campaign
+    home = state.root.parent / "home"
+    library = home / "shared-cases"
+    library.mkdir(parents=True)
+    monkeypatch.setenv("ERGORA_HOME", str(home))
+    config.update(workflow="dev-loop", goal="Investigate\n[rank17 07:57:11] WARNING: kernel is falling back", auto_accept=True)
+    calls, tasks = [], {}
+
+    def select(path, **options):
+        calls.append(path)
+        assert "kernel is falling back" in options["error_signatures"]
+        return [{"case_id": "peer", "revision": 1, "sha256": "a" * 64, "uri": "shared-case://peer/1",
+                 "keyword": "kernel", "match": "error_signature"}]
+
+    def runner(attempt):
+        path = attempt["leaf"]["path"]
+        tasks[path] = attempt["task_text"]
+        if path == "root/develop":
+            commit(repo, 1)
+            return {"status": "succeeded", "result": {"summary": "Updated candidate"}}
+        return {"status": "succeeded", "result": {"summary": "Reviewed", "decision": "approve"}}
+
+    monkeypatch.setattr(_task_context.shared_cases, "sibling_pointers", select)
+    opened = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, leaf_runner=runner))
+    assert not calls
+    run = engine.advance_run(state, opened["run_id"], leaf_runner=runner)
+    assert run["status"] == "completed", run.get("stop_reason")
+    marker = "[ADVISORY ONLY] shared-case://peer/1"
+    assert marker in tasks["root/develop"] and marker not in tasks["root/review"]
+    _, cold = _store.load_run_state(State(state.root), opened["run_id"])
+    writer = next(leaf for leaf in cold["leaves"] if leaf["path"] == "root/develop")
+    attempt = cold["node_states"][writer["path"]]["last_run_id"]
+    _tasks.verify_leaf_task_prefix(tasks[writer["path"]].encode(), cold, writer, _tasks.OpeningAttempt(1, attempt), [])
+    assert calls == [library]
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1"])
+def test_mutable_feedback_blocker_preserves_paragraphs_until_next_finding_or_eof(severity):
+    blocker = (f"1. **[{severity}] Recovery fails**\n\nTrigger: wait returns success.\n\n"
+               "Consequence: duplicate launch.\n\nFix: reconcile original attempt.")
+    required, optional = _projections.split_reviewer_feedback("Notes\n" + blocker + "\n\n- [P2] Formatting\nDetails")
+    assert required == blocker and "Formatting" in optional and "Fix:" not in optional
+    assert _projections.split_reviewer_feedback(blocker) == (blocker, "")
+    second = "P1 Preserve state\n\nTrigger: no receipt\n\nFix: refuse settlement"
+    assert _projections.reviewer_blockers(blocker + "\n\n" + second) == blocker + "\n\n" + second
+    titled = (f"## {severity} Lost operation\n\n### Trigger\nRestart\n\n### Notes\n\n### Consequence\nDuplicate send"
+              "\n\n### Fix\nResume the original operation.")
+    notes = "## Notes\nConsider a rename."
+    plain = f"{severity} Missing state\n\n## Notes\n\n## Trigger\nRestart\n\n## Consequence\nLost update\n\n## Fix\nReconcile."
+    middle = f"{severity} Lost operation\n\nTrigger: restart\n\n## Notes\n\nConsequence: duplicate.\n\nFix: reconcile."
+    for finding in (blocker, titled, plain, "## " + plain, "### " + plain, middle, "## " + middle):
+        assert _projections.split_reviewer_feedback(finding + "\n\n" + notes) == (finding, notes)
+        assert _projections.reviewer_blockers(finding) == finding
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+@pytest.mark.parametrize("title", ["P1 duplicate send", "## __P1__ duplicate send", "### [P0] duplicate send"])
+def test_blockers_keep_nested_sections_and_literal_reproduction_steps(title, fence):
+    blocker = (f"{title}\n\n#### Reproduction\nRestart\n\n{fence}python\n# comment\nP2 is sample output\n"
+               f"{fence[0] * 3}text\n{fence}{fence[0]}\n\n#### 后果\nDuplicate send.\n\n#### 修复建议\nReconcile first.")
+    for next_section in ("## Notes", "#### P2 Naming", "- [P3] Other"):
+        assert _projections.split_reviewer_feedback(f"{blocker}\n\n{next_section}") == (blocker, next_section)
+    assert _projections.split_reviewer_feedback(blocker) == (blocker, "")
+    example = f"{fence}\n## P0 example only\n{fence}"
+    assert _projections.split_reviewer_feedback(example) == ("", example)
+
+
+@pytest.mark.parametrize("workflow", ["dev-loop", "template-forge"])
+def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_static_essays(campaign, workflow):
+    state, repo, config = campaign
+    config.update(workflow=workflow, auto_accept=True, budget={"max_rounds": 2})
+    prompts = {}
+    finding = ("P1 model.py:1 loses state\n\nTrigger: restart\n\n### Notes\n\n"
+               "Consequence: duplicate send\n\nFix: restore the original ID.")
+
+    def runner(attempt):
+        number, path = attempt["round"], attempt["leaf"]["path"]
+        prompts[number, path] = attempt["task_text"]
+        if attempt["workspace_dir"] is not None:
+            head = commit(repo, number)
+            if workflow == "template-forge":
+                engine.record_host_check_receipt(state, attempt["run_id"], forge_writer_check(attempt, head))
+            return {"status": "succeeded", "result": {"summary": "Updated candidate"}}
+        return {"status": "succeeded", "result": {
+            "summary": "Reviewed", "decision": "request-changes" if number == 1 else "approve",
+            "artifacts": {"response": ("Context\n" * 1800 + finding + "\n\nP2 Optional refactor") if number == 1 else "Fixed"},
+        }}
+
+    finished = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    directory, run = _store.load_run_state(State(state.root), finished["run_id"])
+    assert run["status"] == "completed" and run["round"] == 2, run.get("stop_reason")
+    bound, = [item["note"] for item in run["feedback_notes"] if _projections.binding_note(item)]
+    assert finding in bound and "Optional refactor" not in bound
+    writer, reviewer = run["leaves"]
+    for leaf in (writer, reviewer):
+        prompt = prompts[2, leaf["path"]]
+        assert finding in prompt
+        assert "Revision-round scope freeze" not in prompt and "Treat independent-reviewer notes" not in prompt
+    _tasks.verify_leaf_task_prefix(prompts[2, writer["path"]].encode(), run, writer, 2, [])
+    artifact = run["node_states"][writer["path"]]["workspace_artifact"]
+    grants, view = _views.leaf_read_grants(directory, run, reviewer, extra_grants=(None, [artifact]), verify=True)
+    assert grants and artifact["uri"] in grants
+    assert view and view["commit"] == git(repo, "rev-parse", "HEAD")
+    assert view["commit"] in prompts[2, reviewer["path"]]
+
+
+@pytest.mark.parametrize("custom_writer", [False, True], ids=["developer", "writable-inspector"])
+def test_repeated_waits_reuse_original_grants_and_reject_wrong_operation_or_selection(campaign, tmp_path, custom_writer):
+    state, repo, config = campaign
+    config.update(workflow="dev-loop", budget={"max_rounds": 1})
+    if custom_writer:
+        inspector = analysis_agent(state, tmp_path, "inspector")
+        _, reviewer = workflows.install_preset(state, "dev-loop")["agents"]
+        permissions = {**workflow_support.READ, "write": ["workspace"], "shell": True}
+        definition = workflow_support.definition("custom-inspection", [
+            {**workflow_support.leaf("develop", inspector), "role": "inspector", "permissions": permissions},
+            {**workflow_support.leaf("review", reviewer), "depends_on": ["develop"], "review_requirement": "required"},
+        ])
+        definition["permissions"] = permissions
+        workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "workflow", definition, "Inspect and repair."))
+        config["workflow"] = definition["id"]
+    calls = []
+    paths = []
+
+    def runner(req):
+        leaf = req["leaf"]
+        if leaf["path"] != "root/develop":
+            return {"status": "succeeded", "summary": "Done", "verdict": "approve"}
+        drop = Path(req["round_evidence_dir"])
+        assert not any(drop.iterdir())
+        calls.append(req["task_text"])
+        assert "effective_leaf_seconds=" in calls[-1] and "Round Evidence Drop Directory" in calls[-1]
+        if len(calls) <= 2:
+            number = len(calls)
+            commit(repo, number)
+            path = drop / f"private-name-{number}.log"
+            path.write_text("private bytes 1" if number == 1 else '{"private": 2}')
+            (drop / "notes").mkdir()
+            (drop / "notes/argument.txt").write_text("PRIVATE COMMENTARY")
+            paths.append((path, path.stat().st_ino))
+            wait = {"provider": "slurm", "external_handle": f"job-{number}", "summary": "Queued",
+                    "resume_hint": f"Check operation {number}"}
+            return {"status": "succeeded", "result": json.dumps({"external_wait": wait})}
+        return {"status": "succeeded", "summary": "Done"}
+
+    policy = "PARITY_POLICY_CHANGED: use verified tolerance 0.003"
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    for number in (1, 2):
+        assert run["status"] == "waiting_external", run.get("stop_reason")
+        op = external_ops.operation_for_attempt(state, run["run_id"], run["in_flight"]["agent_run_id"])
+        assert op and op["external_handle"] == f"job-{number}"
+        external_ops.resolve_external_operation(state, op["op_id"], action="complete", note=policy if number == 1 else "Resolution 2")
+        run = engine.advance_run(state, run["run_id"], leaf_runner=runner)
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert len(calls) == 3 and "Resolution 2" in calls[-1] and "Check operation 2" in calls[-1]
+    directory, run = _store.load_run_state(State(state.root), run["run_id"])
+    writer, reviewer = run["leaves"]
+    ctx = ExecContext(state, directory)
+
+    def grants(leaf):
+        return _continuations.read_grants(directory, run, leaf, _projections.effective_run_projection(run, leaf))
+
+    assert policy in calls[1] and policy in calls[2]
+    writer_grants = grants(writer)
+    resume = writer_grants["continuation/resume.json"]
+    material = LocalReadOnlyArtifactStore().read_slice(
+        resume["handle"], grant_root=Path(resume["grant_root"]), block_table_dir=Path(resume["block_table_dir"]),
+        offset=0, max_bytes=resume["handle"]["size_bytes"],
+    )
+    assert hashlib.sha256(material).hexdigest() in calls[-1]
+    operations = json.loads(material)["operations"]
+    assert [entry["note"] for entry in operations] == [policy, "Resolution 2"]
+    assert [entry["resume_hint"] for entry in operations] == ["Check operation 1", "Check operation 2"]
+    packed = experiments.load_catalog(writer_grants["experiments"])
+    for index, (path, inode) in enumerate(paths, 1):
+        grant = experiments.resolve_catalog_uri(packed, f"experiments/r1/m{index}/{path.name}")
+        assert Path(grant["grant_root"]) / grant["handle"]["locator"] == path
+        assert path.stat().st_ino == inode and not path.stat().st_mode & 0o222
+        assert LocalReadOnlyArtifactStore().read_slice(
+            grant["handle"], grant_root=Path(grant["grant_root"]), block_table_dir=Path(grant["block_table_dir"]),
+            offset=0, max_bytes=100,
+        ) == (b"private bytes 1" if index == 1 else b'{"private": 2}')
+    initial = grants(reviewer)
+    assert set(initial) == {"experiments"}
+    public = experiments.load_catalog(initial["experiments"])
+    assert all(not entry["manifest"]["members"] for entry in public["experiments"].values())
+    assert "private-name" not in json.dumps(public) and "argument.txt" not in json.dumps(public)
+    inventory = [entry["manifest"]["opaque_inventory"][0] for entry in public["experiments"].values()]
+    assert [item["detected_format"] for item in inventory] == ["text", "json"]
+    first, second = [item["opaque_id"] for item in inventory]
+    review_node = run["node_states"][reviewer["path"]]
+    review_node["supplemental_experiments"] = [second]
+    _continuations.prepare(ctx, run, reviewer)
+    followup = experiments.load_catalog(grants(reviewer)["experiments"])
+    assert list(followup["experiments"]) == ["r1/m2"] and first not in json.dumps(followup)
+    assert experiments.resolve_catalog_uri(followup, f"experiments/r1/m2/{second}")["untrusted_writer_submission"]
+    review_node["supplemental_experiments"] = [first]
+    with pytest.raises(ValueError, match="original grants"):
+        grants(reviewer)
+    node = run["node_states"][writer["path"]]
+    node["wait_evidence"]["snapshots"].reverse()
+    with pytest.raises(ValueError, match="original grants"):
+        grants(writer)
+    node["wait_evidence"]["snapshots"].reverse()
+    original_notes = node["wait_evidence"]["prior_resolutions"]
+    node["wait_evidence"]["prior_resolutions"] = []
+    with pytest.raises(ValueError, match="resolved operations"):
+        grants(writer)
+    node["wait_evidence"]["prior_resolutions"] = original_notes
+    node["resume_handle"] = _continuations._freeze(ctx, run, writer, "continuation/resume.json", {"operations": operations[1:]})
+    with pytest.raises(ValueError, match="resolved operations"):
+        grants(writer)
+    # Rebuilding after a later wait must not silently rewrite or drop the first resolution.
+    with state.transaction() as db:
+        db.execute("UPDATE external_operations SET result_document=json_set(result_document, '$.resume_hint', ?) WHERE op_id=?",
+                   ("Rewritten hint", operations[0]["op_id"]))
+    with pytest.raises(ValueError, match="original operator event"):
+        _continuations._resolved_history(ctx, run, writer["path"])
+    with state.transaction() as db:
+        db.execute("DELETE FROM external_operations WHERE op_id=?", (operations[0]["op_id"],))
+    with pytest.raises(ValueError, match="Incomplete external wait history"):
+        _continuations._resolved_history(ctx, run, writer["path"])
+
+
+def test_wait_catalog_checks_attachment_exclusions_before_opaque_ids_and_again_on_selection(campaign):
+    state, repo, config = campaign
+    config.update(workflow="dev-loop", budget={"max_rounds": 1},
+                  inputs={"extra": {"author_narrative_attachments": ["reports/private.log"]}})
+    attempts = []
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/review":
+            return {"status": "succeeded", "summary": "Done", "verdict": "approve"}
+        attempts.append(req["task_text"])
+        if len(attempts) == 1:
+            commit(repo, 1)
+            drop = Path(req["round_evidence_dir"])
+            (drop / "reports").mkdir()
+            (drop / "reports/private.log").write_text("PRIVATE")
+            (drop / "reports/allowed.log").write_text("public")
+            wait = {"provider": "slurm", "external_handle": "job-1", "summary": "Running"}
+            return {"status": "succeeded", "result": json.dumps({"external_wait": wait})}
+        return {"status": "succeeded", "summary": "Done"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "waiting_external", run.get("stop_reason")
+    operation = external_ops.operation_for_attempt(state, run["run_id"], run["in_flight"]["agent_run_id"])
+    assert operation
+    external_ops.resolve_external_operation(state, operation["op_id"], action="complete")
+    run = engine.advance_run(state, run["run_id"], leaf_runner=runner)
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    directory, run = _store.load_run_state(state, run["run_id"])
+    writer, reviewer = run["leaves"]
+    ctx = ExecContext(state, directory)
+
+    def catalog_for(leaf):
+        projection = _projections.effective_run_projection(run, leaf)
+        grants = _continuations.read_grants(directory, run, leaf, projection)
+        return experiments.load_catalog(grants["experiments"])
+
+    source = catalog_for(writer)["experiments"]["r1/m1"]["manifest"]
+    assert {"reports/private.log", "reports/allowed.log"} <= source["members"].keys()
+    initial = catalog_for(reviewer)["experiments"]["r1/m1"]["manifest"]
+    only, = initial["opaque_inventory"]
+    assert only["size_bytes"] == len(b"public") and not initial["members"]
+    review_node = run["node_states"][reviewer["path"]]
+    review_node["supplemental_experiments"] = [only["opaque_id"]]
+    _continuations.prepare(ctx, run, reviewer)
+    selected = catalog_for(reviewer)["experiments"]["r1/m1"]["manifest"]["members"]
+    assert selected[only["opaque_id"]]["handle"]["locator"] == "reports/allowed.log"
+    # Case-insensitive subdirectories can change the decision on replay.
+    run["initial_context"]["case_insensitive_dirs"] = ["reports"]
+    for extra in (run["config"]["inputs"]["extra"], run["initial_context"].get("extra", {})):
+        extra["author_narrative_attachments"] = ["reports/private.log", "reports/ALLOWED.log"]
+    with pytest.raises(ValueError, match="absent from the frozen"):
+        catalog_for(reviewer)
+    with pytest.raises(ValueError, match="absent from the frozen"):
+        _continuations.prepare(ctx, run, reviewer)
+
+
+def test_compact_continuation_retains_operator_resolution_and_authenticated_overflow(campaign):
+    state, _, config = campaign
+    config["workflow"] = "dev-loop"
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    writer = run["leaves"][0]
+    node = run["node_states"][writer["path"]]
+    directory = _store.run_dir(state, run["run_id"])
+    note = "PARITY_POLICY_CHANGED: matched sample tolerance"
+    hint = "prior observations " * 1200 + "\nActive hypothesis: cache. Ruled out: IO."
+    diagnostic = {"resume_hint": hint, "note": note, "op_id": "operation", "provider": "slurm",
+                  "external_handle": "job-1", "paused_head": git(Path(config["workspace_dir"]), "rev-parse", "HEAD")}
+    node["retry_context"] = {"round": 1, "previous_run_id": "b" * 32,
+                             "failure_kind": external_ops.EXTERNAL_WAIT_RESOLVED, "failure_diagnostic": diagnostic}
+    node["resume_handle"] = handle = _continuations._freeze(
+        ExecContext(state, directory), run, writer, "continuation/resume.json", diagnostic,
+    )
+    node["verifier_inputs"] = {"contract": "e" * 64, "receipt": "f" * 64}
+    node["campaign_time"] = {"remaining_wall_seconds": 100}
+    prior = [{"op_id": "previous", "note": "PARITY_POLICY_CHANGED: preserve reference precision"}]
+    node["wait_evidence"] = {"round": 1, "prior_resolutions": prior}
+    line = _tasks._compact_retry_line(run, writer)
+    structured = json.loads(line.removeprefix(_tasks._RETRY_DIAGNOSTIC_PREFIX))
+    assert structured["note"] == note and structured["prior_resolutions"] == prior
+    assert structured["paused_head"] == diagnostic["paused_head"]
+    assert structured["active_contract"] == "e" * 64 and structured["latest_measurement"] == "f" * 64
+    assert structured["budget"] == node["campaign_time"] and "resume_hint" not in structured
+    ref = structured["resume_ref"]
+    assert ref["uri"] == "continuation/resume.json" and ref["sha256"] == handle["sha256"]
+    original = LocalReadOnlyArtifactStore().read_slice(
+        handle, grant_root=directory / "artifacts/experiments", block_table_dir=directory / "artifacts/blocks",
+        offset=0, max_bytes=ref["size"],
+    )
+    assert hashlib.sha256(original).hexdigest() == ref["sha256"] and json.loads(original) == diagnostic
+    task = _tasks._compose_leaf_task(run, writer, (None, None, None), compact=True)
+    _tasks.verify_leaf_task_prefix(task.content, run, writer, 1, [])
+    forged = task.content.replace(ref["sha256"].encode(), b"0" * 64)
+    with pytest.raises(ValueError, match="generated parameters"):
+        _tasks.verify_leaf_task_prefix(forged, run, writer, 1, [])

@@ -649,7 +649,8 @@ def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monk
     recalled = next_run["initial_context"]["recalled_lessons"]
     assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
     assert len(recalled["text"].encode()) <= 4096
-    assert recalled["text"].encode() in _task_context.shared_task_prefix(next_run, "root/review")
+    prefix = _task_context.shared_task_prefix(next_run, "root/review")
+    assert lessons.HEADER.encode() not in prefix and recalled["text"].encode() not in prefix
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
@@ -847,13 +848,13 @@ def test_observer_verifies_hotspot_sibling_with_native_leaf_receipt(base, monkey
     assert not evidence()["verified"]
 
 
-def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkeypatch):
+def test_mixed_backend_recall_matches_routes_but_stays_out_of_both_reviewers(base, monkeypatch):
     from fixtures.review_support import make_packet_source
     from fixtures.workflow_support import definition, imported, leaf
 
     from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
-    from ergora.improvement import memory
+    from ergora.improvement import lessons, memory
 
     state, reviewer, workspace = base
     repo, _, _ = make_packet_source(workspace)
@@ -876,14 +877,18 @@ def test_mixed_backend_rerun_delivers_failure_only_to_matching_leaf(base, monkey
     common = {**failure, "repo_scope": scope, "evidence_sha256": "d" * 64, "statement": "Shared observation."}
     memory.record_lesson_card(state, "demo", common, {"uri": "runs/common", "revision": common["evidence_sha256"]})
     rerun = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
-    first, second = [_tasks.build_leaf_task(rerun, leaf).content for leaf in rerun["leaves"]]
-    assert b"Shared observation." in first and b"Shared observation." in second
-    assert failure["statement"].encode() in first and failure["statement"].encode() not in second
-    assert len(rerun["initial_context"]["recalled_lessons"]["text"].encode()) <= 4096
+    recalled = rerun["initial_context"]["recalled_lessons"]
+    assert len(recalled["text"].encode()) <= 4096
+    codex, claude = (lessons.text_for_backend(recalled, backend) for backend in ("codex", "claude-code"))
+    assert common["statement"] in codex and common["statement"] in claude
+    assert failure["statement"] in codex and failure["statement"] not in claude
+    for reader in rerun["leaves"]:
+        task = _tasks.build_leaf_task(rerun, reader).content
+        assert common["statement"].encode() not in task and failure["statement"].encode() not in task
 
 
 @pytest.mark.parametrize("upstream", [False, True], ids=["initial", "with-upstream"])
-def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstream):
+def test_blind_review_excludes_frozen_advice_at_exact_compiled_prompt_limit(base, monkeypatch, upstream):
     from datetime import UTC, datetime
 
     from fixtures.review_support import make_packet_source
@@ -916,8 +921,9 @@ def test_advice_yields_to_exact_compiled_prompt_limit(base, monkeypatch, upstrea
     exact = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": limit}})
     assert exact["status"] == "awaiting_acceptance"
     prompts = [run_inspection.inspect_run(state, "demo", node["last_run_id"])["input"]["prompt"] for node in exact["node_states"].values()]
-    assert ("Optional advice." in prompts[0]) is upstream
-    assert "Optional advice." not in prompts[-1] and len(prompts[-1].encode()) == limit
+    assert card["statement"] in exact["initial_context"]["recalled_lessons"]["text"]
+    assert all(card["statement"] not in prompt for prompt in prompts)
+    assert len(prompts[-1].encode()) == limit
     if upstream:
         assert "evidence " * 256 in prompts[-1]
     engine.decide_run(state, exact["run_id"], "approve", engine.DecisionOptions(expected_decision_id=exact["pending_decision"]["decision_id"]))
@@ -973,11 +979,12 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     assert card is not None
     assert card["error_signature"] == "timed_out_before_first_event/inactivity"
 
-    # Next run recalls the distilled timeout lesson in the frozen shared prefix.
+    # Admission freezes the matching timeout lesson while the reviewer remains blind.
     next_run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     recalled = next_run["initial_context"]["recalled_lessons"]
     assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
-    assert card["statement"].encode() in _task_context.shared_task_prefix(next_run, "root/review")
+    assert card["statement"] in recalled["text"]
+    assert card["statement"].encode() not in _task_context.shared_task_prefix(next_run, "root/review")
 
     # Tampering the recorded timeout diagnostic or forging timeout_reason across timeout_sources fails closed.
     directory = state.root / "autopilot" / "runs" / run["run_id"]

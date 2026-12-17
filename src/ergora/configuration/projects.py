@@ -70,6 +70,11 @@ def list_projects(state: State) -> list[dict]:
         return [json.loads(row[0]) for row in db.execute("SELECT document FROM projects ORDER BY id")]
 
 
+def correction_suggestions_enabled(project: dict) -> bool:
+    """Native turns may prepare document proposals only after explicit project opt-in."""
+    return project.get("correction_suggestions_enabled") is True
+
+
 def effective_configuration(project: dict) -> dict:
     """Resolve project bindings without probing tools or modifying stored documents."""
     layers = {}
@@ -84,7 +89,7 @@ def effective_configuration(project: dict) -> dict:
         layers[layer] = resolved
     document = {"schema_version": 1, "resolution_version": 1, "scope": "project-bindings",
                 "project": {key: project[key] for key in ("id", "repo", "revision")}, "layers": layers,
-                "correction_suggestions": {"enabled": project.get("correction_suggestions_enabled", True),
+                "correction_suggestions": {"enabled": correction_suggestions_enabled(project),
                     "source": "project" if "correction_suggestions_enabled" in project else "default"}}
     if "registration" in project:
         document["scope"] = "registered-project"
@@ -198,7 +203,7 @@ def set_correction_suggestions(state: State, project_id: str, enabled: bool, exp
             raise ValueError('Project revision changed; reload before saving')
         if document.get('registration', {}).get('status') == 'pending':
             raise ValueError('Project registration is pending; resume it before changing settings')
-        if document.get('correction_suggestions_enabled', True) != enabled:
+        if correction_suggestions_enabled(document) != enabled:
             document.pop('native_authority_revisions', None)
         else:
             document['native_authority_revisions'] = {

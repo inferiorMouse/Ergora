@@ -21,6 +21,7 @@ from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.base import ProgressEvent
 from ergora.autopilot.attempts import _agent_receipts, _outcomes, tool_nodes
 from ergora.autopilot.dispatch import _external_wait
+from ergora.autopilot.inputs import _continuations
 from ergora.autopilot.policy._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     MAX_SUMMARY_CHARS,
@@ -31,10 +32,14 @@ from ergora.autopilot.policy._types import (
     measure_tick,
 )
 from ergora.autopilot.state import _events, _owner_receipts, _store
+from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.definitions import evidence_report
+from ergora.execution import capabilities
+from ergora.storage import blobs
+from ergora.storage.assets import MAX_TREE_BYTES, fixed_file
 
 
 def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
@@ -178,6 +183,7 @@ def _invoke_custom_runner(
             "task_text": ticket.task_text,
             "timeout": ticket.timeout,
             "hard_timeout_seconds": ticket.hard_timeout_seconds,
+            "campaign_time": ticket.campaign_time,
             "inactivity_timeout": ticket.inactivity_timeout,
             "mode": ticket.mode,
             "expected_revision": ticket.expected_revision,
@@ -227,6 +233,20 @@ def _native_codex_config(ticket):
         yield snapshot
 
 
+@contextmanager
+def _workspace_environment(workspace: Path | None, round_evidence_dir: Path | None = None):
+    if workspace is None:
+        yield None
+        return
+    env = {**os.environ, "ERGORA_WORKSPACE_DIR": str(workspace)}
+    if round_evidence_dir is not None:
+        env["ERGORA_ROUND_EVIDENCE_DIR"] = str(round_evidence_dir)
+    with capabilities.workspace_scratch(workspace, env.get("TMPDIR")) as scratch:
+        if scratch:
+            env["TMPDIR"] = scratch
+        yield env
+
+
 def _invoke_agent_backend(
     ctx: ExecContext,
     ticket: DispatchTicket,
@@ -267,12 +287,10 @@ def _invoke_agent_backend(
                 max_timeout_seconds=ticket.max_timeout_seconds,
                 deadline=deadline,
             )
-        with _native_codex_config(ticket) as config:
-            run_env: dict[str, str] | None = None
-            if ticket.workspace_dir is not None:
-                run_env = {**os.environ, "ERGORA_WORKSPACE_DIR": str(ticket.workspace_dir)}
-                if ticket.round_evidence_dir is not None:
-                    run_env["ERGORA_ROUND_EVIDENCE_DIR"] = str(ticket.round_evidence_dir)
+        with (
+            _native_codex_config(ticket) as config,
+            _workspace_environment(ticket.workspace_dir, ticket.round_evidence_dir) as run_env,
+        ):
             post_validate = (
                 _outcomes._leaf_validator(ticket)
                 if ticket.trial_review or ticket.mode == "task-mcp" or ticket.workspace_dir is not None
@@ -371,6 +389,7 @@ def _invoke_agent_backend(
                 allow_external_wait=ticket.workspace_dir is not None,
             ),
         ),
+        before_wait_seal=True,
     )
 
 
@@ -434,6 +453,11 @@ def _capture_workspace_outcome(
             ),
         )
         acc_check = receipt.get("acceptance_check")
+        if isinstance(acc_check, dict) and (ref := acc_check.get("measurement_ref")):
+            with fixed_file(ctx.run_dir / "artifacts/measurements", ref + ".json", "Measurement receipt") as (stream, info):
+                if (info.st_mode & 0o222 or info.st_size > MAX_TREE_BYTES or
+                        blobs.put_blob(ctx.state, stream.read(MAX_TREE_BYTES + 1), "application/json") != ref):
+                    raise ValueError("Measurement receipt differs from the authenticated verifier result")
         if isinstance(acc_check, dict) and acc_check.get("needs_reconciliation") is True:
             msg = f"Host acceptance_command cleanup is unconfirmed: {acc_check.get('reason')}"
             return LeafOutcome(
@@ -496,12 +520,26 @@ def _dispatch_leaf_body(
         else _invoke_agent_backend(ctx, current_ticket, monitor)
     )
     if outcome.external_wait_handoff is not None and capture_ticket.workspace_dir is not None:
-        return _external_wait.suspend_live(
-            capture_ticket.workspace_dir,
-            capture_ticket.workspace_identity,
-            capture_ticket.acceptance_command,
-            outcome,
+        suspended = _external_wait.suspend_live(
+            capture_ticket.workspace_dir, capture_ticket.workspace_identity, capture_ticket.acceptance_command, outcome,
         )
+        left = capture_ticket.hard_timeout_seconds - max(0, measure_tick(ctx.clock) - started)
+        try:
+            _continuations.seal_wait(ctx, capture_ticket, outcome.external_wait_handoff, time.monotonic() + left, stop_fn)
+            if capture_ticket.workspace_branch and suspended.external_wait_head:
+                ws_rollback.verify_trial_workspace(
+                    capture_ticket.workspace_dir,
+                    {"workspace_identity": capture_ticket.workspace_identity, "workspace_branch": capture_ticket.workspace_branch},
+                    suspended.external_wait_head,
+                )
+        except ws_identity.CaptureStoppedError:
+            # STOP may race sealing as well as the locked wait registration.
+            return _external_wait.cancelled_external_wait(outcome) if suspended.external_wait_head else suspended
+        except (OSError, ValueError, RuntimeError) as error:
+            # Retain the original handoff for reconciliation. Recovery must never submit again.
+            message = f"Could not seal suspended workspace: {error}"
+            return replace(suspended, status="needs_reconciliation", error=message, summary=message, needs_reconciliation=True)
+        return suspended
     return _capture_workspace_outcome(ctx, capture_ticket, outcome, started, stop_fn)
 
 

@@ -26,7 +26,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ergora.agents.tools import job_tool
+from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.policy.experiment_cards import validate_ceiling
+from ergora.autopilot.policy.paired import _digest, _name, _paired_score, _positive
+from ergora.autopilot.policy.paired import measured_workspace_gain as measured_workspace_gain
+from ergora.autopilot.policy.trial_custody import is_promotion_eligible_measurement as is_promotion_eligible_measurement
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import evidence_exclusion
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
@@ -35,9 +39,6 @@ _TRIAL_KEYS = {"experiment-planner": ["candidate"], "reviewer": ["candidate", "m
 _TRIAL_KEYS_HEADING = b"Use these exact response keys when the Job parameters specify trial mode."
 
 _LIMIT = 16_384
-_DIGEST = re.compile(r"[a-f0-9]{64}")
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/%-]{0,63}")
-
 # The existing local provider owns the process tree. Copy the selected driver
 # into a private working directory before executing the frozen argument vector.
 _LOCAL_DRIVER = """import hashlib, pathlib, shutil, subprocess, sys, tempfile
@@ -55,18 +56,6 @@ with tempfile.TemporaryDirectory() as scratch:
     code = subprocess.call(command, cwd=scratch)
 raise SystemExit(code)
 """
-
-
-def _digest(value):
-    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
-
-
-def _name(value):
-    return isinstance(value, str) and _NAME.fullmatch(value) is not None
-
-
-def _positive(value):
-    return type(value) in (float, int) and 0 < value <= 2**53 - 1
 
 
 def slots(leaves, rule, *, declared=None):
@@ -334,47 +323,60 @@ def _trial(observed):
     return _paired_score(trial)
 
 
-def _paired_score(trial):
-    pairs = trial.get("paired_samples")
-    if (not isinstance(pairs, list) or not 1 <= len(pairs) <= 128 or not _digest(trial.get("window_sha256"))
-            or any(not isinstance(pair, list) or len(pair) != 2 or not all(_positive(v) for v in pair) for pair in pairs)):
-        raise ValueError("Benchmark requires positive paired baseline and candidate scoring samples")
-    return statistics.mean(pair[1] for pair in pairs)
-
-
 def review_measurement_sha256(trial: dict) -> str | None:
     measurement = trial.get("measurement")
     return canonical_sha256(measurement) if isinstance(measurement, dict) else None
 
 
-def measured_workspace_gain(trial: dict, candidate: str, comparator: str | None) -> bool:
-    """Apply the same numerical and identity checks to both authorized measurement sources."""
-    if not comparator or candidate == comparator:
-        return False
-    try:
-        comparison = trial.get("comparison")
-        if (trial.get("measured_candidate") != candidate or trial.get("comparator_commit") != comparator
-                or not _name(trial.get("metric")) or not _name(trial.get("unit"))
-                or comparison not in ("at_least", "at_most") or trial.get("quality_passed") is not True
-                or trial.get("profiled") is not False or evidence_exclusion(trial)):
-            return False
-        score = _paired_score(trial)
-        reference = statistics.mean(pair[0] for pair in trial["paired_samples"])
-        return score > reference if comparison == "at_least" else score < reference
-    except (ValueError, RecursionError):
-        return False
+def verifier_observations(stdout: bytes, candidate: str, comparator: str | None, *,
+                          admitted_contract: dict | None = None, host_receipt: dict | None = None,
+                          verifier_sha256: str | None = None) -> dict:
+    """Authenticate a verifier's observation against host-only shot bindings, never its own assertions.
 
-
-def verifier_observations(stdout: bytes, candidate: str, comparator: str | None) -> dict:
-    """Seal the verdict without exposing the verifier's private stream."""
+    The pinned local program produces a complete receipt. For remote collection
+    it may instead echo the canonical digest of the independently sealed receipt.
+    """
+    unverified = {"producer_kind": "unverified_observation", "is_promotion_eligible_measurement": False}
     try:
-        trial = decode_record(stdout)
+        output = decode_record(stdout)
     except ValueError:
-        return {"evidence_incomplete": True}
-    observations = evidence_exclusion(trial)
-    if measured_workspace_gain(trial, candidate, comparator):
-        observations["measured_gain"] = True
-    return observations
+        return {**unverified, "evidence_incomplete": True}
+    excluded = evidence_exclusion(output)
+    if excluded or not isinstance(admitted_contract, dict):
+        return {**unverified, **excluded}
+    try:
+        observed = trial_custody.validate_measurement_receipt(host_receipt if host_receipt is not None else output)
+        digest = canonical_sha256(observed)
+    except (ValueError, RecursionError):
+        return {**unverified, "evidence_incomplete": True}
+    producer = observed["producer_kind"]
+    bindings = admitted_contract.get("authenticated_receipts", {})
+    if (not _digest(verifier_sha256) or admitted_contract.get("verifier_sha256") != verifier_sha256
+            or not isinstance(bindings, dict) or observed["candidate_commit"] != candidate
+            or observed["comparator_commit"] != comparator):
+        return {**unverified, "evidence_incomplete": True}
+    if host_receipt is not None:
+        if (producer != "host_collector_verified"
+                or (output != {"measurement_ref": digest} and canonical_sha256(output) != digest)):
+            return {**unverified, "evidence_incomplete": True}
+    elif producer != "pinned_local_verifier" or admitted_contract.get("producer_kind") != producer:
+        return {**unverified, "evidence_incomplete": True}
+    op_id = observed["op_id"]
+    if producer == "pinned_local_verifier" and op_id not in bindings:
+        # Only the host calls this branch after pin, sandbox and teardown verification.
+        bindings = {**bindings, op_id: digest}
+    bound = {**admitted_contract, "authenticated_receipts": bindings}
+    if not trial_custody.authenticated_measurement(observed, admitted_contract=bound):
+        return {**unverified, "evidence_incomplete": True}
+    eligible = is_promotion_eligible_measurement(observed, admitted_contract=bound)
+    return {
+        "producer_kind": producer, "measurement_ref": digest, "contract_sha256": observed["contract_sha256"],
+        "op_id": op_id, "ordinal": observed["ordinal"], "request_sha256": observed["request_sha256"],
+        "package_sha256": observed["package_sha256"],
+        "measurement_status": observed["status"], "is_promotion_eligible_measurement": eligible,
+        **trial_custody.measurement_exclusions(observed, admitted_contract=bound),
+        **({"measured_gain": True} if eligible else {}),
+    }
 
 
 def candidates_sha256(grant):

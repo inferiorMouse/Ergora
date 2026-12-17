@@ -2,9 +2,15 @@
 
 
 def capture_complete(receipt: dict) -> bool:
+    # Bounded diagnostic previews are independent of required promotion proof.
+    # An unexplained truncation or a clipped required observation still fails closed.
+    diagnostics = sum(1 for row in receipt.get("captured_evidence_files", ())
+                      if row.get("clipped") is True and row.get("provenance") in ("writer_submission", "writer_commentary"))
+    if receipt.get("truncated_evidence_files", 0) != diagnostics:
+        return False
     return not any(receipt.get(key) for key in (
         "evidence_discovery_incomplete", "evidence_read_failures", "evidence_collection_limit_reached", "evidence_omitted_files",
-        "truncated_evidence_files", "diff_truncated", "workspace_repo_view_skipped",
+        "clipped_required", "missing_required", "diff_truncated", "workspace_repo_view_skipped",
     ))
 
 

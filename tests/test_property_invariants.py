@@ -73,7 +73,7 @@ def test_utf8_byte_pages_reassemble_exactly(value, widths):
 @given(st.integers(1, 24), st.data())
 def test_continuous_delivery_rejects_each_single_byte_gap(size, data):
     payload = {"size": size, "sha256": hashlib.sha256(bytes(size)).hexdigest()}
-    scope = {"files": {URI: {**payload, "sources": [{"uri": SKILL}]}}}
+    scope = {"exhaustive_ingestion": [URI], "files": {URI: {**payload, "sources": [{"uri": SKILL}]}}}
     cuts = sorted({0, size, *data.draw(st.sets(st.integers(0, size), max_size=6))})
     parts = list(pairwise(cuts))
     # Reorder whole chunks and add a possibly overlapping, redundant delivery.

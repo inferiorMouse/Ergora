@@ -87,6 +87,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output
 
 def make_native_correction_case(native_session_case):
     state, repo, config, runs = native_session_case
+    projects.set_correction_suggestions(state, "demo", True, state.project("demo")["revision"])
     before = b"\xef\xbb\xbf# Project rules\r\nTemporary assumption.\r\n"
     (repo / "AGENTS.md").write_bytes(before)
     (repo / "AGENTS.md").chmod(0o754)

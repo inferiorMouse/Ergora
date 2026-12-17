@@ -2883,6 +2883,7 @@ def test_selected_codex_profile_is_resolved_before_routing_and_command(tmp_path,
     )
     backend = registry.for_binding(binding, config)
     routing = backend.inference_routing(mode)
+    assert routing is not None
     assert routing["effective_model"] == "gpt-6.3-astra" and routing["effective_reasoning_effort"] == "high"
     if mode != "native":
         assert routing["model_provider"] == "gateway" and not routing["provider_table_missing"]
@@ -2943,13 +2944,15 @@ def test_restricted_codex_admission_ignores_native_persistent_default(tmp_path, 
     adapter = registry.for_binding({"tool": "codex"})
     assert registry.scoped_mode(mode, adapter=adapter, path="root/review", required=False,
                                 check_available=lambda: None) == (mode, None)
-    assert adapter.inference_routing(mode)["effective_reasoning_effort"] is None
+    routing = adapter.inference_routing(mode)
+    assert routing is not None and routing["effective_reasoning_effort"] is None
     argv, _ = adapter.command(registry.Invocation("reviewer", "Check", tmp_path, tmp_path, 60, None, mode=mode))
     assert "--ignore-user-config" in argv and "persistent" not in str(argv)
     with pytest.raises(ValueError, match="persistent"):
         adapter.check_mode("native")
     (tmp_path / "config.toml").write_text('profile = "missing"\n')
-    assert adapter.inference_routing(mode)["ambient_model_provider"] is None
+    routing = adapter.inference_routing(mode)
+    assert routing is not None and routing["ambient_model_provider"] is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinked home mount")
@@ -4040,6 +4043,7 @@ def test_one_shot_records_delegated_effort_before_backend_entry(native_session_c
 
     def invoke(binding, role, prompt, cwd, output, *args, **kwargs):
         row = agent_sources.find_run(State(state.root), "demo", output.name)
+        assert row is not None
         assert row["status"] == "running" and row["binding"] == binding
         assert row["binding"]["model"] == "gpt-6.3-astra"
         assert row["effective_effort"] == binding["reasoning_effort"] == "high"
@@ -4051,6 +4055,7 @@ def test_one_shot_records_delegated_effort_before_backend_entry(native_session_c
     with pytest.raises(KeyboardInterrupt):
         runs.run_agent(state, "demo", "reviewer", "review", codex_config=config)
     interrupted = agent_sources.find_run(state, "demo", observed[0])
+    assert interrupted is not None
     assert interrupted["status"] == "unknown" and interrupted["effective_effort"] == "high"
 
 
@@ -4103,3 +4108,18 @@ def test_one_shot_and_saved_reviewer_do_not_inherit_persistent(native_session_ca
     assert runs.run_agent(state, "demo", "reviewer", "review", effort="high")["effective_effort"] == "high"
     raw.unlink()
     assert runs.run_agent(state, "demo", "reviewer", "review")["status"] == "succeeded"
+
+
+def test_native_corrections_require_explicit_project_opt_in(native_session_case):
+    state, repo, config, runs = native_session_case
+    (repo / "AGENTS.md").write_text("Private project guidance.\n")
+    revision = state.project("demo")["revision"]
+    first = runs.run_agent(state, "demo", "implementer", "Check this project.", timeout=10,
+                           session_intent="ordinary-session", expected_revision=revision, codex_config=config)
+    second = session_dispatch.continue_session(state, "demo", first["id"], first["id"], "Continue.",
+                                                expected_revision=revision, intent_id="ordinary-next", timeout=10)
+    for turn in first, second:
+        assert turn["status"] == "succeeded"
+        request = agent_sources.request(state, "demo", turn["id"])["request"]
+        assert "correction_suggestion" not in request and "ERGORA_DOCUMENT_REQUEST" not in request["prompt"]
+    assert native_document_history(state) == {}

@@ -123,7 +123,9 @@ def _correction_observation(state, request, document, *, include_preview=False):
 
 
 def _correction_policy(project, binding, template):
-    enabled = project.get('correction_suggestions_enabled', True) is True
+    if 'correction_suggestions_enabled' not in project:
+        return None
+    enabled = projects.correction_suggestions_enabled(project)
     policy = {'enabled': enabled, 'available': enabled, 'reason': None, 'target': 'AGENTS.md'}
     if not enabled:
         policy.update(available=False, reason='Default project correction suggestions are disabled')

@@ -49,6 +49,9 @@ def freeze_packet_diff_delivery_plan(run: dict[str, Any], composition: dict[str,
     admission = run.get("admission")
     if not isinstance(admission, dict):
         return
+    for leaf in run["leaves"]:
+        if ws_identity.workspace_authorized(run["config"], leaf):
+            _tasks.freeze_host_workbench(run, leaf)
     found = _agent_receipts.packet_diff_entries(run)
     if found is None:
         admission.pop("packet_diff_delivery", None)

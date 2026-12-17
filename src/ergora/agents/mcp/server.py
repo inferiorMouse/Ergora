@@ -29,7 +29,7 @@ def launch(scope: dict, audit: Path) -> dict:
 _LIST_TOOL_DESCRIPTION = (
     "List this call's read-only resources. Entries with inlined_in_prompt=true are already in the prompt. "
     "Entries with optional_reference=true are on-demand Skill reference cards; read only those relevant to the task. "
-    "Additional resources include mandatory Skill attachments, frozen operator evidence, and spilled upstream outputs. "
+    "List experiments/ by round and measurement for authorized evidence. "
     "Paginate with next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
 )
 _READ_TOOL_DESCRIPTION = (
@@ -38,8 +38,7 @@ _READ_TOOL_DESCRIPTION = (
     "on-demand optional_reference=true Skill references, frozen operator evidence, and spilled upstream outputs. "
     "Prefer line-native reading with 1-based "
     "start_line/end_line (mutually exclusive with offset); text pages snap to complete lines and return "
-    "start_line, end_line, total_lines, next_line, and eof (plus unread_ranges on required resources until []). "
-    "eof=true closes only the current resource; follow next_required while required_remaining > 0. "
+    "start_line, end_line, total_lines, next_line, and eof. "
     "Paginate with start_line=next_line, or offset=next_offset whenever eof=false and next_line is null "
     "(default max_bytes=65536)."
 )
@@ -48,15 +47,7 @@ _READ_TOOL_DESCRIPTION = (
 def _read_tool_description(max_response_bytes: int) -> str:
     if max_response_bytes >= git_blobs._PAGE_BYTES:
         return _READ_TOOL_DESCRIPTION
-    return (
-        "Read a scoped resource by virtual URI or exact operator-evidence selector (e.g. operator-evidence/0001), "
-        "including on-demand optional_reference=true Skill references. "
-        f"Responses are paged to stay within {max_response_bytes} serialized bytes and snap text to complete lines. "
-        "Use 1-based start_line/end_line and paginate with start_line=next_line, "
-        "or offset=next_offset whenever eof=false and next_line is null. "
-        "Required resources report unread_ranges until empty []; eof=true closes only the current resource, "
-        "so follow next_required while required_remaining > 0."
-    )
+    return _READ_TOOL_DESCRIPTION.replace("default max_bytes=65536", f"at most {max_response_bytes} serialized bytes")
 
 
 @dataclass(kw_only=True)

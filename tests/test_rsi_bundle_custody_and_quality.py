@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fixtures import git_support
 from fixtures import workflow_support as wf
-from fixtures.autopilot_support import use_host_acceptance_abi, workspace_reply
+from fixtures.autopilot_support import require_operator_ingestion, use_host_acceptance_abi, workspace_reply
 
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -579,6 +579,7 @@ def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsy
     packet = experience.inspect_incidents(state, project="demo", run_ids=seeds, milestone="retry")
     adopted = _adopt(state, capsys, packet, pair, ("agent", [], 0.01))
     reviewer = wf.ref(agents.import_bundle(state, pair[1]), "agent")
+    require_operator_ingestion(monkeypatch)
     evidence = folder / "required.txt"
     evidence.write_text("Required review material")
     calls = []

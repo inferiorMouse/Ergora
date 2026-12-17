@@ -14,7 +14,7 @@ from ergora.autopilot.policy import benchmark
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.prompts import _feedback, _task_context, _tasks
 from ergora.autopilot.state import _projections, _store
-from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.storage.assets import canonical_sha256
 
@@ -345,9 +345,7 @@ def _upstream_workspace_capture(
         if _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run) in ("task-mcp", "workspace-task-mcp") and ctx.leaf_runner is None
         else None
     )
-    return ws_capture.render_workspace_receipt_lines(
-        ws_receipt, strip_commit_subjects=projection.strip_upstream_narrative,
-    ), grant
+    return ws_report.workspace_summary(ws_receipt), grant
 
 
 def _attach_transitive_workspace_grants(

@@ -9,11 +9,14 @@ import os
 import stat
 import tempfile
 from contextlib import suppress
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import catalog
 from ergora.autopilot.workspace.receipts import report as ws_report
+from ergora.evidence import experiments
+from ergora.identity import canonical_sha256
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -43,75 +46,69 @@ def _evidence_name(rel: str) -> str:
             return rel
     except ValueError:
         pass
-    return "_encoded/" + hashlib.sha256(rel.encode()).hexdigest()
+    prefix = "notes/" if rel.startswith("notes/") else ""
+    return prefix + "_encoded/" + hashlib.sha256(rel.encode()).hexdigest()
 
 
-def _evidence_index(rows: list[str], receipt: dict) -> tuple[str, str | None]:
-    omitted = receipt["evidence_omitted_files"]
-    header = (f"# Captured evidence · {len(rows)} files · omitted {omitted if omitted is not None else 'unknown'}"
-              f" · oversized directories {receipt['evidence_oversized_dirs']} · read failures {receipt['evidence_read_failures']}\n"
-              "Path | Bytes | SHA-256 | Tier | Preview\n---|---:|---|---:|---\n")
-    full = header + "".join(rows)
-    if len(full.encode()) <= 4096:
-        return full, None
-    footer = "\nFull table including all digests and previews in CONTENTS.md\n"
-    page = header.split("\n", 1)[0] + "\n"
-    for row in rows:
-        name, size, _, tier, _ = row.split(" | ", 4)
-        label = f"- {name} ({size} bytes, tier {tier})\n"
-        if len((page + label + footer).encode()) > 4096:
-            break
-        page += label
-    return page + footer, full
+def _evidence_index(rows: list[dict]) -> tuple[str, str | None]:
+    if not rows:
+        return "", None
+    heading = "# Writer submissions · untrusted\nopaque_id | detected_format | size_bytes\n---|---|---:\n"
+    lines = [f"{row['opaque_id']} | {row['detected_format']} | {row['size_bytes']}\n"
+             for row in sorted(rows, key=lambda r: r["opaque_id"])]
+    # The host Markdown is common to both phases. Only the initial reader
+    # receives the inventory. Supplemental grants enumerate the selected IDs.
+    return "Writer submissions are listed separately by opaque ID.\n", heading + "".join(lines)
 
 
 def _prepare_evidence_view(
     collection: ws_drops._DropCollection, receipt: dict,
 ) -> tuple[list[ws_report.EvidenceFile], tuple[str, str | None]]:
-    """Compute the exact index reservation before deciding which files fit inline."""
+    """Classify all drops before rendering anything reachable by a reviewer."""
     rows, records = [], []
-    for rel, body, size, clipped in collection.files:
-        binary = collection.binary.get(rel)
-        raw = binary if binary is not None else body.encode()
-        media = "application/octet-stream" if binary is not None else "text/plain"
+    capture = {key: receipt[key] for key in ("agent_run_id", "instance", "round", "round_end_head")}
+    for rel, raw, size, clipped, detected in collection.files:
+        media = "application/octet-stream" if detected == "binary" else "text/plain"
         name = _evidence_name(rel)
-        digest = hashlib.sha256(raw).hexdigest()
-        tier = ws_drops._file_tier(PurePosixPath(rel).name, size)
-        records.append(ws_report.EvidenceFile(rel, name, raw, media, tier, body, size, clipped))
-        preview = " ".join(body[:96].split())[:64].replace("|", "&#124;").replace("`", "&#96;")
-        label = f"{len(raw)} of {size} (clipped)" if clipped else str(len(raw))
-        rows.append(f"{name.replace(chr(96), '&#96;')} | {label} | {digest} | {tier} | {preview}\n")
-    return records, _evidence_index(rows, receipt) if records else ("", None)
+        origin = catalog.classify_provenance(name, producer="writer")
+        opaque = canonical_sha256([capture, rel, size, hashlib.sha256(raw).hexdigest()])
+        records.append(ws_report.EvidenceFile(rel, name, raw, media, origin, opaque, detected, size, clipped))
+        if origin == catalog.PROVENANCE_WRITER_SUBMISSION:
+            rows.append(catalog.submission_inventory_item(opaque, detected, media, size))
+    # A notes-only capture has a sealed private manifest, but no public drop inventory.
+    return records, _evidence_index(rows) if rows or not records else ("# No writer submissions\n", None)
 
 
 def _publish_evidence_view(
     run_dir: Path, request: ws_identity.CaptureRequest, records: list[ws_report.EvidenceFile],
     pages: tuple[str, str | None], inlined: set[str],
 ) -> str:
+    if inlined:
+        raise ValueError("Writer drops cannot be inlined in a workspace capture")
     root = run_dir / "artifacts/workspace"
     prefix = f"evidence-{request.agent_run_id}"
     handles = {}
     store = LocalReadOnlyArtifactStore()
 
-    def publish(name, raw, media_type="text/plain", *, required=False):
-        provenance: dict = {"run_id": request.agent_run_id}
-        if required and raw and media_type == "text/plain":
-            provenance["required_read"] = True
-        locator = f"{prefix}/{name}"
+    def publish(name, raw, media_type="text/plain", *, item: ws_report.EvidenceFile | None = None):
+        origin = item.provenance if item else catalog.PROVENANCE_HOST_OBSERVATION
+        provenance = {"run_id": request.agent_run_id, "provenance": origin, "clipped": bool(item and item.clipped)}
+        locator = f"{prefix}/{item.opaque_id if item else name}"
         _publish_evidence_bytes(root, locator, raw)
         handle = store.register(root, locator, media_type=media_type, sealed_readonly=True,
+                                format_hint=item.detected_format if item else "markdown",
                                 provenance=provenance, block_table_dir=root.parent / "blocks")
         if handle["sha256"] != hashlib.sha256(raw).hexdigest() or handle["size_bytes"] != len(raw):
             raise ValueError("Evidence changed before sealing")
+        if name in handles:
+            raise ValueError("Duplicate sealed evidence name")
         handles[name] = handle
 
     for item in records:
         ws_identity._check_capture_controls(request.deadline, request.stop_requested)
-        publish(item.name, item.raw, item.media_type, required=item.rel not in inlined and item.tier in (0, 1, 2))
-    index, overflow = pages
-    publish("INDEX.md", index.encode())
-    if overflow:
-        publish("CONTENTS.md", overflow.encode(), required=True)
+        publish(item.name, item.raw, item.media_type, item=item)
+    summary, inventory = pages
+    publish("INDEX.md", (inventory or summary).encode())
     manifest = canonical_json_bytes(handles)
     if len(manifest) > ws_report._MAX_RECEIPT_SIDECAR_BYTES:
         raise ValueError("Evidence manifest exceeds capture capacity")
@@ -119,9 +116,13 @@ def _publish_evidence_view(
     return hashlib.sha256(manifest).hexdigest()
 
 
-def evidence_handles(root: Path, receipt: dict, *, verify: bool) -> dict:
-    """Recover only the individually sealed files bound by the original workspace digest."""
+def evidence_handles(root: Path, receipt: dict, *, verify: bool, audience: str = experiments.INITIAL,
+                     requested_opaque_ids: tuple[str, ...] = ()) -> dict:
+    """Authenticate the private manifest, then grant only this phase's regular files."""
+    requests = catalog.requested_ids(audience, requested_opaque_ids)
     if "evidence_manifest_sha256" not in receipt:
+        if requests:
+            raise ValueError("Requested opaque ID is absent from the frozen submission inventory")
         return {}
     prefix = f"evidence-{receipt['agent_run_id']}"
     with fixed_file(root, prefix + ".json", "Evidence manifest") as (stream, info):
@@ -129,15 +130,29 @@ def evidence_handles(root: Path, receipt: dict, *, verify: bool) -> dict:
         if info.st_mode & 0o222 or hashlib.sha256(raw).hexdigest() != receipt["evidence_manifest_sha256"]:
             raise ValueError("Evidence manifest differs from the workspace receipt")
     handles = json.loads(raw)
-    if not isinstance(handles, dict) or "INDEX.md" not in handles or len(handles) > ws_drops.MAX_EVIDENCE_FILES + 2:
+    if not isinstance(handles, dict) or "INDEX.md" not in handles or len(handles) > ws_drops.MAX_EVIDENCE_FILES + 1:
         raise ValueError("Invalid evidence directory inventory")
+    visible = {}
     for name, handle in handles.items():
-        if not isinstance(handle, dict) or handle.get("locator") != f"{prefix}/{name}" or handle.get("sealed_readonly") is not True:
+        handle = experiments.sealed_handle({"handle": handle})
+        host = name == "INDEX.md"
+        origin = catalog.classify_provenance(name, producer="host" if host else "writer")
+        provenance = handle["provenance"]
+        locator = handle["locator"]
+        opaque = locator.removeprefix(prefix + "/")
+        if (provenance.get("run_id") != receipt["agent_run_id"] or provenance.get("provenance") != origin
+                or not locator.startswith(prefix + "/") or (opaque != name if host else not ws_identity._SHA256_RE.fullmatch(opaque))):
             raise ValueError("Evidence file belongs to a different capture")
         if verify:
             LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=root.parent / "blocks",
                                                 verify_all_blocks=True)
-    return handles
+        if audience in experiments.FULL or (host and audience == experiments.INITIAL and ws_report.has_submissions(receipt)):
+            visible[name] = handle
+        elif origin == catalog.PROVENANCE_WRITER_SUBMISSION and opaque in requests:
+            visible[opaque] = {**handle, "provenance": {**provenance, "untrusted_writer_submission": True}}
+    if requests - visible.keys():
+        raise ValueError("Requested opaque ID is absent from the frozen submission inventory")
+    return visible
 
 
 def _verify_existing_sealed(

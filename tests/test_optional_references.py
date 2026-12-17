@@ -144,7 +144,7 @@ def _check_optional_listing(view, card_a_uri, card_empty_uri, mandatory_uri):
     assert by_uri[card_empty_uri]["inlined_in_prompt"] is False and by_uri[card_empty_uri]["optional_reference"] is True
     assert by_uri[mandatory_uri]["inlined_in_prompt"] is False and "optional_reference" not in by_uri[mandatory_uri]
 
-    # Observable read paging: reading mandatory.md drops required_remaining to 0 without counting optional cards.
+    # Only an explicit ingestion contract requests complete coverage of mandatory.md.
     card_page = view.read(card_a_uri, start_line=2, end_line=2)
     assert card_page["content"] == "Line two detail.\n" and "unread_ranges" not in card_page
     mand_page = view.read(mandatory_uri)
@@ -228,7 +228,8 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
         observer_input._resources(state, {"input": prepared}, plan_leaf, 1, "text-only")
 
     scope_path = tmp_path / f"{run_id}.scope.json"
-    frozen = mcp_scope.freeze(prepared, run_id, scope_path, max_response_bytes=9_216)
+    frozen = mcp_scope.freeze(prepared, run_id, scope_path, max_response_bytes=9_216,
+                              exhaustive_ingestion=[mandatory_uri])
     scope_doc = json.loads(scope_path.read_text(encoding="utf-8"))
     view = mcp_view.ResourceView.load(scope_path, frozen["sha256"])
 
@@ -625,7 +626,8 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config=config)
-    assert run["status"] == ("failed" if failure else "completed"), run["node_states"]
+    retry = failure not in (None, "incomplete")
+    assert run["status"] == ("failed" if retry else "completed"), run["node_states"]
 
     def check():
         projection = observer_input.read_incident_projection(State(state.root, read_only=True), run["run_id"])
@@ -660,7 +662,7 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
         assert _sealed_stdout(state, original)[1] == b""
     if failure in (None, "exit", "before-init"):
         _reject_edited_transcript(state, run, original)
-    if failure:
+    if retry:
         audit = (state.root / "runs" / f"{original}.mcp-native.jsonl").read_bytes()
         assert b"tools/list" in audit
         assert (b"tools/call" in audit) == (failure != "before-init")

@@ -9,40 +9,53 @@ from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _receipts, _routing, tool_nodes
-from ergora.autopilot.policy import _control_flow, benchmark
+from ergora.autopilot.inputs import _continuations
+from ergora.autopilot.policy import _control_flow, benchmark, profiles
 from ergora.autopilot.policy._types import ExecContext, current_epoch, measure_tick
-from ergora.autopilot.prompts import _tasks, _tickets, _upstream
+from ergora.autopilot.prompts import _task_context, _tasks, _tickets, _upstream
 from ergora.autopilot.state import _checkpoints, _store
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
-from ergora.autopilot.workspace.execution import helper as ws_helper
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.definitions import evidence_report
+from ergora.definitions import evidence_report, graph_contracts
 
 
 def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
-    if not (slots := trial_slots(run)) or leaf["path"] != slots.writer:
+    slots = trial_slots(run)
+    trial_writer = slots is not None and leaf["path"] == slots.writer
+    if not trial_writer and not ws_identity.workspace_authorized(run["config"], leaf):
         return
     remaining = _tickets.remaining_wall_seconds(run, ctx, window_started)
     _, hard, _ = _tickets.compute_leaf_timeouts({k: v["value"] for k, v in policy.items()}, remaining)
     node = run["node_states"][leaf["path"]]
     if (grant := node.get("timeout_grant")) and grant["round"] == run["round"]:
         hard = max(0.0, min(hard, grant["deadline"] - measure_tick(ctx.clock), grant["deadline_epoch"] - current_epoch(ctx.clock)))
-    review = run["admission"]["resolved_timeouts"][slots.reviewer]
-    review_cap = review["leaf_timeout_seconds"]["value"] or remaining
+    if trial_writer and "sprint_budget" in run:
+        hard = min(hard, profiles.remaining_sprint_seconds(run["sprint_budget"]))
+    downstream = None
+    review_cap = None
+    ancestors = graph_contracts.ancestors_map(run["leaves"])
+    for successor in run["leaves"]:
+        path = successor["path"]
+        state = run["node_states"].get(path) or {}
+        if (leaf["path"] not in ancestors[path] or
+                (state.get("status") == "completed" and state.get("completed_round") == run["round"])):
+            continue
+        if successor.get("required_host_check"):
+            downstream = "host_check"
+            break
+        if successor.get("review_requirement") == "required":
+            downstream = "review"
+    if slots and trial_writer:
+        state = run["node_states"][slots.reviewer]
+        if state.get("status") != "completed" or state.get("completed_round") != run["round"]:
+            downstream = "trial"
+            review_cap = run["admission"]["resolved_timeouts"][slots.reviewer]["leaf_timeout_seconds"]["value"]
     acceptance = run["config"].get("acceptance_command") or {}
-    # Review follows the writer ticket. Host acceptance runs inside that ticket, during capture.
-    verification = min(remaining / 2, review_cap)
-    window = min(hard, remaining - verification)
-    capture = min(ws_helper.REPO_VIEW_TIMEOUT_SECONDS, window / 10)
-    command = min(acceptance.get("timeout_seconds", 0), window / 2 - capture)
-    node["campaign_time"] = {
-        "remaining_wall_seconds": round(remaining, 3), "effective_leaf_seconds": round(window - capture - command, 3),
-        "acceptance_command_reserve_seconds": round(command, 3),
-        "downstream_verification_reserve_seconds": round(verification, 3),
-        "capture_teardown_reserve_seconds": round(capture, 3),
-    }
+    node["campaign_time"] = profiles.writer_reservation(
+        remaining, hard, downstream=downstream, trial_review_cap=review_cap, acceptance_seconds=acceptance.get("timeout_seconds", 0),
+    )
 
 
 def _cleanup_staged_input_dirs(staged_dirs: list[Path], run: dict[str, Any], initial_input_seq: int) -> None:
@@ -99,6 +112,8 @@ def _compile_leaf_tasks(
                     _receipts.verify_leaf(ctx.state, run, producer)
             tasks.append((leaf, _routing.LeafTask(b"", None), None, attempt_id, None))
             continue
+        _continuations.prepare(ctx, run, leaf)
+        _task_context.freeze_actor_context(run, leaf, ctx.run_dir)
         upstream, references, diagnostic, spilled_upstream, workspace_artifacts = _upstream.format_upstream_evidence(
             ctx, run, leaf, composition=composition,
         )
@@ -108,18 +123,6 @@ def _compile_leaf_tasks(
             drop_binding = ws_drops.create_round_evidence_dir(
                 ctx.run_dir, run["round"], attempt_id, exclusive=True,
             )
-            retry_ctx = run["node_states"][leaf["path"]].get("retry_context") or {}
-            diag = retry_ctx.get("failure_diagnostic") if isinstance(retry_ctx, dict) else None
-            if (
-                retry_ctx.get("round") == run["round"]
-                and isinstance(diag, dict)
-                and isinstance(diag.get("previous_evidence_dir"), str)
-            ):
-                ws_drops.carry_forward_evidence_drops(
-                    Path(diag["previous_evidence_dir"]),
-                    diag.get("previous_evidence_identity") if isinstance(diag.get("previous_evidence_identity"), dict) else None,
-                    drop_binding[0],
-                )
         drop_dir = drop_binding[0] if drop_binding is not None else None
         task = _tasks._fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
         envelope = None

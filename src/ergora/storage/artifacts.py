@@ -43,6 +43,7 @@ class EdgeIndexerSpec(TypedDict):
 
 
 class _RegistrationOptions(TypedDict):
+    on_block: NotRequired[Callable[[bytes], object]]
     format_hint: NotRequired[str | None]
     block_bytes: NotRequired[int]
     sealed_readonly: NotRequired[bool]
@@ -225,7 +226,7 @@ def _verify_one(handle: dict, root: Path, tables: Path, *, full: bool, on_block:
                 raise ValueError("Artifact content or block hashes changed")
 
 
-def _record(handle: dict, root: Path, stream: SpooledTemporaryFile[bytes]) -> None:
+def _record(handle: dict, root: Path, stream: SpooledTemporaryFile[bytes], on_block: Callable[[bytes], object] | None) -> None:
     table = hashlib.sha256()
 
     def record_hash(digest: bytes) -> None:
@@ -234,17 +235,17 @@ def _record(handle: dict, root: Path, stream: SpooledTemporaryFile[bytes]) -> No
 
     with _artifact_file(root, handle).open() as source:
         handle["size_bytes"] = source.size
-        handle["sha256"] = source.scan(record_hash)
+        handle["sha256"] = source.scan(record_hash, on_block=on_block)
     handle["block_table_sha256"] = table.hexdigest()
     validated_handles(handle)
 
 
-def _publish_table(handle: dict, root: Path, directory: Path) -> None:
+def _publish_table(handle: dict, root: Path, directory: Path, on_block: Callable[[bytes], object] | None) -> None:
     if sys.platform == "win32" and not directory.anchor:
         directory = directory.absolute()
     # The destination digest is known only after scanning the source.
     with SpooledTemporaryFile(max_size=65536, buffering=65536) as table, fixed_directory(directory, "Artifact block table", create=True) as dir_fd:
-        _record(handle, root, table)
+        _record(handle, root, table, on_block)
         table.seek(0)
         name = _table_name(handle)
         parent = directory if dir_fd is None else Path(".")
@@ -315,7 +316,7 @@ class LocalReadOnlyArtifactStore:
             "block_bytes": _validate_block_bytes(options.get("block_bytes", DEFAULT_ARTIFACT_BLOCK_BYTES)),
             "sealed_readonly": options.get("sealed_readonly", False),
         }
-        _publish_table(handle, grant_root, block_table_dir)
+        _publish_table(handle, grant_root, block_table_dir, options.get("on_block"))
         return handle
 
     def verify(self, handle: dict[str, Any], *, grant_root: Path, block_table_dir: Path,

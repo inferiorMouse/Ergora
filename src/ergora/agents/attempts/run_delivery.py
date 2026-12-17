@@ -11,6 +11,8 @@ from typing import Any, NotRequired, TypedDict, Unpack
 
 import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.paging as mcp_paging
+import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.view as mcp_view
 import ergora.definitions.workflows as workflow_definitions
@@ -168,19 +170,8 @@ def _completed_delivery(state, project_id, run_id, identity, *, rejected=False):
     return common
 
 
-def required_workspace_evidence(scope: dict) -> list[dict[str, Any]]:
-    """Recover decisive spilled files from the sealed grant, independently of observed reads."""
-    required = []
-    for uri, entry in sorted((scope.get("external_artifacts") or {}).items()):
-        handle = entry.get("handle") or {}
-        if uri.startswith("workspace/evidence-") and handle.get("provenance", {}).get("required_read") is True:
-            required.append({"uri": uri, "sha256": handle["sha256"], "size": handle["size_bytes"]})
-    return required
-
-
 def external_delivery(scope: dict, raw: bytes, delivered: frozenset[str] | None) -> dict:
-    return {"external_reads": _external_read_receipts(scope, raw, delivered),
-            "required_workspace_evidence": required_workspace_evidence(scope)}
+    return {"external_reads": _external_read_receipts(scope, raw, delivered)}
 
 
 def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> dict:
@@ -242,6 +233,7 @@ def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] |
         return {}
     events = mcp_cleanup.parse_audit_events(raw, "Native resource read audit")
     reads: dict[str, dict[str, Any]] = {}
+    experiments = mcp_resources.ExperimentResources(scope)
     for event in events:
         if event.get("method") != "tools/call" or event.get("success") is not True or event.get("tool") != "read":
             continue
@@ -249,17 +241,19 @@ def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] |
         if not isinstance(read_info, dict) or read_info.get("kind") != "external_artifact":
             continue
         uri = read_info.get("uri")
-        if not isinstance(uri, str) or uri not in external:
+        if not isinstance(uri, str):
             continue
         op = event.get("operation")
         out_sha = op.get("output_sha256") if isinstance(op, dict) else None
         if delivered is not None and out_sha not in delivered:
             continue
-        handle = external[uri]["handle"]
+        handle = (experiments.file(uri) if uri.startswith("experiments/") else external[uri])["handle"]
         identity = {"sha256": handle["sha256"], "size": handle["size_bytes"]}
         validated = mcp_audit.validated_read_range({uri: identity}, event)
         if validated:
             reads.setdefault(uri, {**identity, "intervals": []})["intervals"].append(validated[1])
+    for row in reads.values():
+        row["intervals"] = mcp_paging.merge_byte_spans(row["intervals"])
     return reads
 
 

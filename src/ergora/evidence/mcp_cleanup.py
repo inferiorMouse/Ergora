@@ -29,7 +29,7 @@ from ergora.storage.assets import (
 )
 from ergora.storage.git import GitLimits, offline_git_command
 
-MAX_AUDIT_BYTES = 1_000_000
+MAX_AUDIT_BYTES = 16 * 1024 * 1024
 MAX_INLINE_SCOPE_BYTES = 16_000_000
 EXTERNAL_DESCRIPTOR_BYTES = 262_144
 _REPO_DESCRIPTOR_BYTES = 2_097_152

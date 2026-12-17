@@ -2209,7 +2209,7 @@ def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace dispatch requires Linux")
 @pytest.mark.parametrize(("compact", "complete"), [(False, False), (False, True), (True, False), (True, True)])
-def test_compaction_rejection_requires_complete_workspace_delivery(tmp_path, monkeypatch, source_task_mcp, compact, complete):
+def test_compaction_rejection_preserves_observed_workspace_reads(tmp_path, monkeypatch, source_task_mcp, compact, complete):
     from fixtures.autopilot_support import native_development_config, workspace_reply
     from fixtures.review_support import make_packet_source
 
@@ -2232,11 +2232,12 @@ def test_compaction_rejection_requires_complete_workspace_delivery(tmp_path, mon
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config=config)
     node = run["node_states"]["root/review"]
-    if compact and not complete:
-        assert run["status"] == "failed" and node["failure_kind"] == "incomplete_evidence_delivery", run.get("stop_reason")
-        assert engine.is_retry_target_eligible(state, run, "root/review")
-    else:
-        assert node["status"] == "completed" and node["verdict"] == "request-changes", run.get("stop_reason")
+    assert node["status"] == "completed" and node["verdict"] == "request-changes", run.get("stop_reason")
+    record = run_inspection.inspect_run(state, "demo", node["last_run_id"])
+    receipt = record["run"]["task_mcp"]["native"]
+    assert receipt["ready"]
+    events = [json.loads(line) for line in Path(receipt["receipt"]).read_bytes().splitlines()]
+    assert any(event.get("read", {}).get("uri", "").startswith("workspace/ws-") for event in events) == complete
 
 
 @pytest.mark.parametrize("fields", [

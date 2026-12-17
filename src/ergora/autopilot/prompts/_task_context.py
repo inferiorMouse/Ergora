@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +19,8 @@ from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions.graph_contracts import has_workspace_writer_ancestor
-from ergora.improvement import lessons
+from ergora.improvement import lessons, shared_cases
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import canonical_sha256
 
 
@@ -369,6 +373,109 @@ def diagnostic_evidence_refs(run: dict, leaf: dict, original: _agent_receipts.Ve
     return refs
 
 
+_DIAGNOSTIC_LINE = re.compile(r"warn(?:ing)?|error|exception|fatal|fall(?:ing)?[ -]?back|failed|traceback", re.I)
+_LEVEL = re.compile(r"^\[?(?:warn(?:ing)?|error|fatal)\]?\s*[:\-]?\s+", re.I)
+
+
+def _diagnostics(text: str) -> set[str]:
+    signatures = set()
+    for line in text.splitlines():
+        if _DIAGNOSTIC_LINE.search(line):
+            stable = shared_cases.normalize_diagnostic_signature(line)
+            signatures.update((stable, _LEVEL.sub("", stable)))
+    return signatures - {""}
+
+
+def _sibling_pointers(run: dict, leaf: dict, directory: Path) -> list[dict]:
+    ctx = run["initial_context"]
+    scope = ctx.get("repo_scope") or {}
+    extra = ctx.get("extra") or {}
+    if "shared_library" in extra or "shared_library" in scope:
+        location = extra.get("shared_library", scope.get("shared_library"))
+    else:
+        location = Path(os.environ.get("ERGORA_HOME") or "~/.ergora") / "shared-cases"
+    if not location:
+        return []
+    if not isinstance(location, str | Path):
+        raise ValueError("Shared case library must be a local directory or disabled")
+    try:
+        library = Path(location).expanduser()
+        if not library.is_dir():
+            return []
+    except (RuntimeError, OSError, ValueError) as error:
+        logging.getLogger(__name__).warning("Shared case advice unavailable (%s)", type(error).__name__)
+        return []
+    projection = _projections.effective_run_projection(run, leaf)
+    query = "\n".join(str(ctx.get(key) or "") for key in ("goal", "task_text"))
+    signatures = _diagnostics(query)
+    grants = _grants.external_context(directory, ctx, leaf=leaf)
+    for item in (ctx.get("task_file"), *ctx.get("context_files", ()), *ctx.get("evidence_files", ()), *_grants.spilled_evidence(ctx)):
+        if not item or not _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
+            continue
+        if grant := grants.get(item.get("uri")):
+            handle = grant["handle"]
+            raw = LocalReadOnlyArtifactStore().read_slice(
+                handle, grant_root=Path(grant["grant_root"]), block_table_dir=Path(grant["block_table_dir"]),
+                offset=0, max_bytes=handle["size_bytes"],
+            )
+            signatures.update(_diagnostics(raw.decode("utf-8", errors="replace")))
+        elif item.get("text"):
+            signatures.update(_diagnostics(item["text"]))
+    facts = scope.get("applicability") or {}
+    hardware = extra.get("hardware") or facts.get("hardware") or facts.get("platform")
+    try:
+        return shared_cases.sibling_pointers(library, query_text=query, error_signatures=signatures, hardware=str(hardware or ""),
+                                             exclude_project=run["project"], limit=3, max_bytes=600)
+    except (OSError, ValueError) as error:
+        # A broken optional library must not stop an authorized actor. Original
+        # artifact authentication above remains mandatory and is never suppressed.
+        logging.getLogger(__name__).warning("Shared case advice unavailable (%s)", type(error).__name__)
+        return []
+
+
+def freeze_actor_context(run: dict, leaf: dict, directory: Path) -> None:
+    """The optional advice is selected once per dispatch, before either fitting pass."""
+    if _projections.mode_b_actor(run, leaf):
+        node = run["node_states"][leaf["path"]]
+        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory)
+
+
+def _neutral_council_lines(run: dict, leaf: dict, recalled: dict | None) -> list[str]:
+    common = (run.get("admission") or {}).get("neutral_premise_cards")
+    if not recalled or not isinstance(common, dict) or leaf["path"] not in common:
+        return []
+    if not _projections.opening_council_critic(run, leaf):
+        return []
+    critics = {item["path"] for item in run["leaves"] if _projections.opening_council_critic(run, item)}
+    neutral = lessons.text_for_backend(recalled, None)
+    digest = hashlib.sha256(neutral.encode()).hexdigest()
+    if len(critics) < 2 or common != dict.fromkeys(critics, digest) or not neutral:
+        raise ValueError("Council premise does not match the common neutral card digest")
+    return ["", neutral]
+
+
+def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
+    ctx = run["initial_context"]
+    recalled = ctx.get("recalled_lessons")
+    path = leaf["path"]
+    if not _projections.mode_b_actor(run, leaf, projection):
+        return _neutral_council_lines(run, leaf, recalled)
+    if run.get("_omit_optional_advice"):
+        return []
+    lines = []
+    if recalled:
+        route = _routing._selected_route(run, path)
+        if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):
+            lines.extend(["", advice])
+    node = _round_node_states(run, dispatch_round).get(path, {})
+    pointers = node.get("sibling_pointers")
+    if attempt_run_id:
+        pointers = run.get("dispatched_siblings_by_attempt", {}).get(attempt_run_id, [])
+    if text := shared_cases.render_sibling_pointers(pointers or ()):
+        lines.extend(["", text])
+    return lines
+
+
 def _context_lines(
     run: dict,
     path: str,
@@ -414,10 +521,7 @@ def _context_lines(
     ):
         lines.extend(["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
     lines.extend(_operator_evidence_lines(run, path))
-    if recalled := ctx.get("recalled_lessons"):
-        route = _routing._selected_route(run, path)
-        if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):
-            lines.extend(["", advice])
+    lines.extend(_advice_lines(run, leaf, projection, dispatch_round, attempt_run_id))
     lines.extend(
         _projected_tail_context_lines(
             run,

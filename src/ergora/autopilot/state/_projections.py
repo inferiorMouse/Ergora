@@ -12,6 +12,7 @@ from typing import Any
 
 from ergora.autopilot.state import _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import evidence_report
 from ergora.definitions import workflows as workflow_definitions
 from ergora.identity import canonical_sha256
 from ergora.review import ledger, preflight, tiering
@@ -36,18 +37,6 @@ REVIEWER_MANIFEST_HEADING = "Reviewer Factual Manifest (Host-Projected):"
 BLIND_BRIEF_HEADING = "Problem Brief (Host-Projected, Blind):"
 ADVISORY_HEADING = "Advisory Blocker Handoffs (read-only; authority_effect=none):"
 FEEDBACK_HEADING = "Feedback & Revision Notes:"
-AUTHOR_REVISION_GUARD = (
-    "Treat independent-reviewer notes as unverified objections, not orders: verify each item against the source "
-    "and evidence; fix confirmed blocking defects, and rebut factually wrong, out-of-scope, or non-blocking "
-    "objections with direct citations instead of blindly complying."
-)
-REVIEWER_REVISION_GUARD = (
-    "Revision-round scope freeze: issue request-changes only for unresolved prior blocking defects or new "
-    "regressions introduced by the revision, backed by concrete evidence; treat style preferences, minor polish, "
-    "or new complaints on untouched material as non-blocking notes under approve, and evaluate any evidence-backed "
-    "author rebuttal on its merits."
-)
-
 _FACTUAL_EXTRA_KEYS = frozenset({
     "acceptance_ref",
     "author_confidence",
@@ -68,8 +57,11 @@ _FACTUAL_EXTRA_KEYS = frozenset({
     "scope",
 })
 
-_AUTHOR_NARRATIVE_KEYS = frozenset({
+_ADVICE_KEYS = frozenset({"recalled_lessons", "sibling_pointers", "neutral_premise_cards", "shared_library"})
+
+_AUTHOR_NARRATIVE_KEYS = _ADVICE_KEYS | frozenset({
     "advisory_observations",
+    "advisory_blocker_handoffs",
     "author_confidence",
     "author_narrative",
     "author_notes",
@@ -115,7 +107,7 @@ _POLICY_EXTRA_KEYS = frozenset({
     "review_scope",
 })
 
-_PROJECTION_INTERNAL_EXTRA_KEYS = _POLICY_EXTRA_KEYS | frozenset({"problem_brief"})
+_PROJECTION_INTERNAL_EXTRA_KEYS = _POLICY_EXTRA_KEYS | _ADVICE_KEYS | frozenset({"problem_brief"})
 
 _ALLOWED_CLARIFICATION_SOURCES = ("user", "spec")
 _CLARIFICATION_DELIMITERS = ("#", ":", "/", "-", ".", "_")
@@ -179,7 +171,23 @@ def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-_FINDING_PRIORITY = re.compile(r"(?:[0-9]+[.)])?[\s#>*+_\[`-]*P([0-9])\b", re.IGNORECASE)
+_FINDING_PRIORITY = re.compile(r"(?:[0-9]+[.)])?[\s#>*+_\[`-]*P([0-9])(?=\b|_+\b)", re.IGNORECASE)
+_FINDING_SECTION = re.compile(r"#{1,6}(?:\s|$)|[\w\s*+>\[\]`-]+[:：](?!//)")
+
+
+def _feedback_lines(text: str):
+    """Keep fenced repros verbatim, including headings or priority labels in example output."""
+    fence = ""
+    for line in text.splitlines():
+        label = line.lstrip()
+        if fence:
+            if label.startswith(fence) and not label.rstrip().strip(fence[0]):
+                fence = ""
+            label = ""
+        elif marker := re.match(r"`{3,}|~{3,}", label):
+            fence = marker[0]
+            label = ""
+        yield line, label
 
 
 def split_reviewer_feedback(text: str) -> tuple[str, str]:
@@ -206,9 +214,31 @@ def split_reviewer_feedback(text: str) -> tuple[str, str]:
             return "\n".join(required), context
     blockers, narrative = [], []
     in_blocker = False
-    for line in text.splitlines():
-        # Plain-text findings can start with a Markdown marker. A power state in prose is not a label.
-        if priority := _FINDING_PRIORITY.match(line.lstrip()):
+    finding_depth = 0
+    has_body = False
+    pending_notes = None
+    for line, label in _feedback_lines(text):
+        priority = _FINDING_PRIORITY.match(label)
+        # A following section or labelled field makes these Notes part of
+        # the open finding. Keep the entire intervening text with it.
+        if pending_notes is not None and not priority and _FINDING_SECTION.match(label):
+            blockers.extend(narrative[pending_notes:])
+            del narrative[pending_notes:]
+            pending_notes = None
+            in_blocker = True
+        if in_blocker and not priority:
+            # Only a separate Notes section after the body closes a finding.
+            # A nested heading or the first paragraph can still introduce the trigger or fix.
+            notes = re.fullmatch(r"(#{1,6})\s+Notes\s*:?\s*", label, re.IGNORECASE)
+            if not notes or not has_body or (finding_depth and len(notes[1]) > finding_depth):
+                blockers.append(line)
+                has_body = has_body or bool(line.strip())
+                continue
+            pending_notes = len(narrative)
+        if priority:
+            pending_notes = None
+            finding_depth = len(label) - len(label.lstrip("#"))
+            has_body = False
             in_blocker = priority[1] in ("0", "1")
         elif re.match(r"#{1,6}(?:\s|$)", line.lstrip()):
             in_blocker = False
@@ -238,17 +268,6 @@ def dispatch_notes(run: dict, leaf: dict) -> list[dict]:
             or (leaf["path"] != slots.planner and note["round"] == run["round"])]
 
 
-def reviewer_feedback_guard(
-    leaf: dict[str, Any], notes: list[dict[str, Any]], current_round: int, receipt_backed: bool, *, run: dict | None = None,
-) -> str | None:
-    if receipt_backed or (run and _rounds.trial_slots(run)):
-        return None
-    if leaf.get("role") == "reviewer":
-        current_sources = {note.get("source") for note in notes if note.get("round") == current_round}
-        return REVIEWER_REVISION_GUARD if current_sources == {"independent-reviewer"} else None
-    return AUTHOR_REVISION_GUARD if any(note.get("source") == "independent-reviewer" for note in notes) else None
-
-
 def render_factual_tail_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
     """Render the host-filtered advisory and feedback tail for a factual reviewer leaf."""
     advisories = [
@@ -262,8 +281,6 @@ def render_factual_tail_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list
     ]
     if notes:
         lines.extend(["", FEEDBACK_HEADING])
-        if guard := reviewer_feedback_guard(leaf, notes, int(run.get("round") or 1), receipt_backed=False, run=run):
-            lines.append(guard)
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
     return lines
 
@@ -895,6 +912,27 @@ def effective_run_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafP
     return resolve_leaf_projection(run, leaf)
 
 
+def opening_council_critic(run: dict, leaf: dict) -> bool:
+    """Independent opening critics retain factual evidence and repository access."""
+    workflow = run.get("workflow")
+    permissions = leaf.get("permissions") or {}
+    return (isinstance(workflow, dict) and workflow.get("id") == "ergora-design-council"
+            and not leaf.get("depends_on") and "capability" not in leaf
+            and not evidence_report.is_evidence_report_leaf(leaf)
+            and leaf.get("role") == "inspector" and not any(permissions.get(k) for k in ("shell", "write", "network")))
+
+
+def mode_b_actor(run: dict, leaf: dict, projection: LeafProjection | None = None) -> bool:
+    """Only the admitted workspace actor may receive private, backend-specific history."""
+    active = projection or effective_run_projection(run, leaf)
+    return (not active.strip_upstream_narrative
+            and not evidence_report.is_evidence_report_leaf(leaf)
+            and leaf.get("role") != "reviewer"
+            and leaf.get("review_requirement") != "required"
+            and leaf.get("permissions", {}).get("shell") is True
+            and ws_identity.workspace_authorized(run["config"], leaf))
+
+
 def is_blind_proposer_leaf(
     config_or_run: dict[str, Any],
     leaf_path: str,
@@ -973,8 +1011,10 @@ def is_reviewer_only_workflow(run: dict[str, Any]) -> bool:
     return bool(agent_leaves) and all(item.get("role") == "reviewer" for item in agent_leaves)
 
 
-def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
-    if "capability" in leaf or leaf.get("role") != "reviewer":
+def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any], declared: str | None) -> bool:
+    if opening_council_critic(run, leaf) or declared in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
+        return True
+    if leaf.get("role") != "reviewer" and leaf.get("review_requirement") != "required":
         return False
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg:
@@ -1018,7 +1058,7 @@ def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafPr
     preset_mode = preset_projection_mode(run, leaf["path"], leaf)
     explicit = declared_projection_mode(run, leaf["path"], leaf)
     effective_declared = _merge_preset_and_explicit_mode(leaf["path"], preset_mode, explicit)
-    if _is_locked_reviewer_leaf(run, leaf):
+    if _is_locked_reviewer_leaf(run, leaf, effective_declared):
         if effective_declared is not None:
             if effective_declared not in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
                 raise ValueError(
@@ -1803,7 +1843,7 @@ def sanitized_structured_extra(
         # Factual-manifest fields, internal routing metadata, and author/check narratives are projected or stripped.
         excluded = _FACTUAL_EXTRA_KEYS | _REVIEWER_FORBIDDEN_NESTED_KEYS | _PROJECTION_INTERNAL_EXTRA_KEYS
         return {k: _strip_reviewer_nested_keys(v) for k, v in extra.items() if k not in excluded}
-    return {k: v for k, v in extra.items() if k not in _PROJECTION_INTERNAL_EXTRA_KEYS}
+    return {k: _strip_keys(v, _ADVICE_KEYS) for k, v in extra.items() if k not in _PROJECTION_INTERNAL_EXTRA_KEYS}
 
 
 def problem_brief_facts(source: dict) -> dict:

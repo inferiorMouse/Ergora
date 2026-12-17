@@ -339,6 +339,8 @@ class CaptureExpectations(TypedDict, total=False):
     expected_workspace_dir: str | None
     expected_start_head: str | None
     expected_artifact_sha256: str | None
+    audience: str
+    requested_opaque_ids: tuple[str, ...]
 
 
 def _verify_report(root: Path, handle: dict, receipt: dict) -> None:
@@ -448,7 +450,10 @@ def _load_round_capture(
     if size > ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES or handle.get("size_bytes", 0) > ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES:
         raise ValueError("Sealed workspace artifact exceeds maximum byte limit")
     _verify_report(root, handle, receipt)
-    handles = ws_evidence.evidence_handles(root, receipt, verify=True)
+    ws_acceptance.verify_measurement_evidence(run_dir, receipt)
+    handles = ws_evidence.evidence_handles(root, receipt, verify=True,
+                                            audience=expected.get("audience", "blind_initial_reviewer"),
+                                            requested_opaque_ids=expected.get("requested_opaque_ids", ()))
     if members is not None:
         members.update(handles)
     return receipt, artifact

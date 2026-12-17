@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.mcp.audit as mcp_audit
 import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.inputs import _grants, _views
@@ -17,18 +18,31 @@ from ergora.autopilot.state import _projections, external_ops
 from ergora.autopilot.state._rounds import incumbent_at, trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.definitions import evidence_report
+from ergora.execution import capabilities
 
 UPSTREAM_HEADING = "Completed Upstream Evidence:"
 _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
 _RETRY_DIAGNOSTIC_HEADING = "Retry Failure Diagnostic:"
 _RETRY_DIAGNOSTIC_PREFIX = "- Retry Diagnostic: "
 _MAX_RETRY_REASON_CHARS = 200
-_MAX_RETRY_DIAGNOSTIC_CHARS = 600
-_MAX_RETRY_MISSING_ITEMS = 4
+
+
+def freeze_host_workbench(run: dict, leaf: dict) -> None:
+    """Probe only for a shell-authorized actor, before initial sizing and dispatch."""
+    if not _projections.mode_b_actor(run, leaf):
+        return
+    admission = run["admission"]
+    if "host_workbench" not in admission:
+        admission["host_workbench"] = capabilities.probe_host_workbench(
+            run["config"]["workspace_dir"], os.environ.get("TMPDIR"), launcher_path=os.environ.get("PATH", os.defpath),
+        )
 
 
 def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
+    # A factual input projection can restrict history without revoking the writer's grant.
     if not ws_identity.workspace_authorized(run["config"], leaf):
         return []
     ws = run["config"]["workspace_dir"]
@@ -43,20 +57,20 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         parts.append(f"leaf_timeout_seconds={leaf_cap}")
     if idle_cap:
         parts.append(f"inactivity_timeout_seconds={idle_cap}")
+    workbench = run.get("admission", {}).get("host_workbench") if _projections.mode_b_actor(run, leaf) else None
     experiment = []
     if slots := trial_slots(run):
         head, _ = incumbent_at(run, dispatch_round, slots)
         command = (run.get("admission") or {}).get("acceptance_command") or {}
         experiment = [
             f"- Working incumbent HEAD: {head}",
-            "- Optionally put up to two brief planner leads in the JSON response array advisory_observations.",
             ("- The pinned verifier must confirm a matched gain for independent review."
              if "verifier_sha256" in command else
-             "- Leave paired samples, workload identity and quality evidence for the independent measurement reviewer."),
+             "- No pinned measurement verifier is admitted. Results are unverified and cannot advance the incumbent."),
         ]
-        node = _task_context._round_node_states(run, dispatch_round).get(leaf["path"], {})
-        if sample := node.get("campaign_time"):
-            parts.extend(f"{key}={sample[key]}" for key in sorted(sample))
+    node = _task_context._round_node_states(run, dispatch_round).get(leaf["path"], {})
+    if sample := node.get("campaign_time"):
+        parts.extend(f"{key}={sample[key]:.3f}" for key in sorted(sample))
     return [
         "",
         _WORKSPACE_ENV_HEADING,
@@ -64,6 +78,7 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         f"- Baseline Git HEAD: {base_head or '(not a git repository)'}",
         f"- Execution Budget: {', '.join(parts)}",
         *experiment,
+        *(capabilities.render_host_workbench_lines(workbench) if workbench else []),
     ]
 
 
@@ -94,6 +109,37 @@ def _workspace_retry_context_line(run: dict[str, Any], leaf: dict[str, Any]) -> 
     )
 
 
+def _continuation_line(run, leaf, context, *, compact=False):
+    diag = context["failure_diagnostic"]
+    node = run["node_states"][leaf["path"]]
+    admission = run.get("admission") or {}
+    inputs = node.get("verifier_inputs") or {}
+    contract = inputs.get("contract") or admission.get("measurement_contract") or admission.get("acceptance_command")
+    latest = inputs.get("receipt") or next((
+        measurement for row in reversed(run.get("round_history", ()))
+        if (measurement := (row.get("settlement") or {}).get("measurement_sha256"))
+    ), None)
+    data = {
+        "op_id": diag.get("op_id"), "operation": f"{diag.get('provider')}:{diag.get('external_handle')}",
+        "previous_attempt": context.get("previous_run_id"), "paused_head": diag.get("paused_head"),
+        "active_contract": contract, "latest_measurement": latest, "budget": node.get("campaign_time"),
+        **{key: diag[key] for key in ("resume_hint", "note", "active_hypothesis", "ruled_out") if key in diag},
+    }
+    if resume := node.get("resume_handle"):
+        if prior := (node.get("wait_evidence") or {}).get("prior_resolutions"):
+            data["prior_resolutions"] = prior
+        data["resume_ref"] = {"uri": "continuation/resume.json", "sha256": resume["sha256"], "size": resume["size_bytes"]}
+        if compact:
+            # Operator resolutions remain inline. The complete original hint, including
+            # structured hypotheses and ruled-out directions, stays addressable by digest.
+            data.pop("resume_hint", None)
+    if catalog := node.get("experiment_catalog"):
+        data["evidence_ref"] = {"uri": "experiments", "sha256": catalog["sha256"]}
+    if context.get("failure_kind") != external_ops.EXTERNAL_WAIT_RESOLVED:
+        data["failure_kind"] = context.get("failure_kind")
+    return _RETRY_DIAGNOSTIC_PREFIX + json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
     active = _active_retry_context(run, leaf)
     if active is None:
@@ -103,35 +149,17 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
     diag = retry_ctx.get("failure_diagnostic")
     if ws_identity.workspace_authorized(run["config"], leaf) and not kind and not diag:
         return None
-    if (
-        kind == mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY
-        and isinstance(diag, dict)
-        and isinstance(diag.get("missing_resources"), list)
-    ):
-        items = [
-            f"{item.get('uri')} (covered {item.get('covered_bytes')}/{item.get('size')} bytes, "
-            f"missing {item.get('missing_bytes')} bytes; read contiguously from offset=0 to EOF)"
-            for item in diag["missing_resources"][:_MAX_RETRY_MISSING_ITEMS]
-            if isinstance(item, dict) and item.get("uri")
-        ]
-        detail = "; ".join(items) if items else reason
-        text = f"previous attempt {prev_id} failed {kind}: {detail}"
-    elif kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT) and isinstance(diag, dict):
+    if isinstance(diag, dict) and (kind == external_ops.EXTERNAL_WAIT_RESOLVED or (diag.get("op_id") and diag.get("paused_head"))):
+        return _continuation_line(run, leaf, retry_ctx)
+    if kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT) and isinstance(diag, dict):
         parts = [f"{k}={diag[k]}" for k in ("field", "reason", "limit", "actual") if diag.get(k) is not None]
         detail = ", ".join(parts) if parts else reason
         text = f"previous attempt {prev_id} failed {kind} ({detail})"
-    elif kind == external_ops.EXTERNAL_WAIT_RESOLVED and isinstance(diag, dict):
-        extras = [f"{k}={diag[k]}" for k in ("resume_hint", "note") if diag.get(k)]
-        suffix = f" ({'; '.join(extras)})" if extras else ""
-        text = (
-            f"external operation {diag.get('op_id')} ({diag.get('provider')}:{diag.get('external_handle')}) "
-            f"resolved after attempt {prev_id}{suffix}; inspect external job receipts and complete the round"
-        )
     elif isinstance(kind, str) and kind:
         text = f"previous attempt {prev_id} failed {kind} ({reason})"
     else:
         text = f"retrying round {run['round']} after failed attempt {prev_id} ({reason})"
-    return _RETRY_DIAGNOSTIC_PREFIX + " ".join(text.splitlines()).strip()[:_MAX_RETRY_DIAGNOSTIC_CHARS]
+    return _RETRY_DIAGNOSTIC_PREFIX + " ".join(text.splitlines()).strip()
 
 
 def _compact_retry_line(run, leaf):
@@ -140,6 +168,9 @@ def _compact_retry_line(run, leaf):
         raise workflow_definitions.PromptCapacityError("Cannot bind compact retry to a previous attempt")
     context, previous, reason = active
     kind = context.get("failure_kind") or "failed"
+    diagnostic = context.get("failure_diagnostic") or {}
+    if kind == external_ops.EXTERNAL_WAIT_RESOLVED or (diagnostic.get("op_id") and diagnostic.get("paused_head")):
+        return _continuation_line(run, leaf, context, compact=True)
     prefix = f"{_RETRY_DIAGNOSTIC_PREFIX}attempt={previous} failure_kind={kind} "
     detail = reason.encode()[:24].decode(errors="ignore")
     line = prefix + detail
@@ -159,10 +190,8 @@ def _workspace_task_lines(run: dict[str, Any], leaf: dict[str, Any], round_evide
         return []
     if round_evidence_dir is not None:
         ws_lines.append(
-            f"- Round Evidence Drop Directory (write consolidated verification, job, parity, benchmark, test, and "
-            f"memory receipts here without dirtying git; keep temporary helper scripts in scratch and raw multi-MB "
-            f"profiler traces in external storage — host capture prioritizes small receipts up to "
-            f"{ws_drops.MAX_EVIDENCE_FILES} files / 8 MiB): {round_evidence_dir}"
+            f"- Round Evidence Drop Directory (raw results here, commentary in notes/, "
+            f"up to {ws_drops.MAX_EVIDENCE_FILES} files / 8 MiB): {round_evidence_dir}"
         )
     if retry_line := _workspace_retry_context_line(run, leaf):
         ws_lines.append(retry_line)
@@ -248,8 +277,6 @@ def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
         notes = [note for note in notes if note["source"] != "loop-feedback" or _projections.binding_note(note)]
     if notes:
         lines.extend(["", _projections.FEEDBACK_HEADING])
-        if guard := _projections.reviewer_feedback_guard(leaf, notes, run["round"], receipt_backed, run=run):
-            lines.append(guard)
         lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
     if receipt_backed:
         lines.append(benchmark.trial_response_contract(leaf["role"]).decode())
@@ -262,7 +289,7 @@ def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
 
 
 def _without_lessons(run):
-    return {**run, "initial_context": {**run["initial_context"], "recalled_lessons": None}}
+    return {**run, "_omit_optional_advice": True}
 
 
 def _without_retry_diagnostic(run: dict[str, Any], leaf_path: str) -> dict[str, Any]:
@@ -285,7 +312,7 @@ def _dispatched_opening(
     attempt_run_id: str | None = None,
 ):
     opening = _task_context._opening_task(run, leaf, dispatch_round, attempt_run_id=attempt_run_id)
-    if run["initial_context"].get("recalled_lessons") and not task.startswith(opening.content):
+    if _projections.mode_b_actor(run, leaf) and not task.startswith(opening.content):
         # Optional advice can be omitted when the original upstream receipts fill the prompt.
         return _task_context._opening_task(_without_lessons(run), leaf, dispatch_round, attempt_run_id=attempt_run_id)
     return opening
@@ -368,10 +395,32 @@ def _strip_retry_diagnostic_prefix(
     expected_diag = _retry_diagnostic_line(run, leaf)
     if expected_diag is None:
         return tail
-    if tail.startswith(diag_prefix + (_RETRY_DIAGNOSTIC_PREFIX + "attempt=").encode()):
-        expected_diag = _compact_retry_line(run, leaf)
     expected_block = _task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, expected_diag])
-    return tail[len(expected_block):] if tail.startswith(expected_block) else tail
+    if tail.startswith(expected_block):
+        return tail[len(expected_block):]
+    # The compact continuation also has a structured JSON body. Compare the
+    # complete reconstruction, including its authenticated overflow reference.
+    compact = _task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, _compact_retry_line(run, leaf)])
+    return tail[len(compact):] if tail.startswith(compact) else tail
+
+
+def _project_handoff_summaries(run: dict, leaf: dict, dispatch_round: int, upstream: list[str]) -> list[str]:
+    """Normalize complete host-generated receipt blocks supplied by the handoff verifier.
+
+    This operates only on trusted reconstruction inputs, never on the bytes being verified.
+    """
+    states = _task_context._round_node_states(run, dispatch_round)
+    lines = list(upstream)
+    for path in leaf.get("leaf_depends_on", leaf.get("depends_on", ())):
+        receipt = (states.get(path) or {}).get("workspace_receipt")
+        if not receipt:
+            continue
+        block = ws_capture.render_workspace_receipt_lines(receipt, strip_commit_subjects=True)
+        for index, line in enumerate(lines):
+            if line == block[0] and lines[index:index + len(block)] == block:
+                lines[index:index + len(block)] = ws_report.workspace_summary(receipt)
+                break
+    return lines
 
 
 def verify_leaf_task_prefix(
@@ -392,6 +441,8 @@ def verify_leaf_task_prefix(
         if upstream or task != expected_opening:
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")
         return
+    if upstream and projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
+        upstream = _project_handoff_summaries(run, leaf, dispatch_round, upstream)
     expected = expected_opening + (_task_context._task_bytes(upstream) if upstream else b"")
     ws_lines = _workspace_env_prefix_lines(run, leaf, dispatch_round)
     if ws_lines:
@@ -441,10 +492,12 @@ def _fit_retry_diagnostic(run, composition, leaf, context, sizing):
     task, limit = sizing
     path = leaf["path"]
     retry = (run.get("node_states") or {}).get(path, {}).get("retry_context") or {}
-    if (not task.retry_diagnostic_sha256 or retry.get("failure_kind") == external_ops.EXTERNAL_WAIT_RESOLVED
-            or _routing._compiled_prompt_bytes(composition, path, task) <= limit):
+    if not task.retry_diagnostic_sha256 or _routing._compiled_prompt_bytes(composition, path, task) <= limit:
         return run, task
     compact = _compose_leaf_task(run, leaf, context, compact=True)
+    diagnostic = retry.get("failure_diagnostic") or {}
+    if retry.get("failure_kind") == external_ops.EXTERNAL_WAIT_RESOLVED or (diagnostic.get("op_id") and diagnostic.get("paused_head")):
+        return run, compact
     # Only a workspace retry has another independently bound attempt identity.
     origin = run["node_states"][path].get("retry_origin") or {}
     if (ws_identity.workspace_authorized(run["config"], leaf) and origin.get("last_run_id") == retry["previous_run_id"]
@@ -469,7 +522,7 @@ def _fit_leaf_task(
     task = build_leaf_task(
         candidate_run, leaf, upstream=upstream, diagnostic=diagnostic, round_evidence_dir=round_evidence_dir,
     )
-    if candidate_run["initial_context"].get("recalled_lessons"):
+    if _projections.mode_b_actor(candidate_run, leaf):
         try:
             _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _with_factual_tail_digest(candidate_run, leaf, task)

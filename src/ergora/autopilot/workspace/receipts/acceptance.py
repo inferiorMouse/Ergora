@@ -11,14 +11,111 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot.policy import benchmark
+from ergora.autopilot.policy import benchmark, trial_custody
 from ergora.autopilot.workspace.execution import cleanup as ws_cleanup
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.execution import supervision as ws_supervision
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.git import manifest as ws_manifest
 from ergora.autopilot.workspace.git import objects as ws_objects
-from ergora.storage.assets import canonical_json_bytes, write_atomic_bytes
+from ergora.autopilot.workspace.receipts import evidence as ws_evidence
+from ergora.graph.acceptance_contracts import sha256
+from ergora.storage.assets import (
+    MAX_TREE_BYTES,
+    canonical_json_bytes,
+    canonical_sha256,
+    decode_record,
+    fixed_file,
+    write_atomic_bytes,
+)
+
+
+def seal_verifier_inputs(run_dir: Path, *, admitted_contract: dict, host_receipt: dict | None = None) -> dict[str, str]:
+    """Publish host-only inputs by digest. No writer-controlled path is a verifier grant."""
+    if (admitted_contract.get("run_id") != run_dir.name or not sha256(admitted_contract.get("verifier_sha256"))
+            or not all(sha256(admitted_contract.get(key)) for key in ("contract_sha256", "request_sha256", "package_sha256"))
+            or not admitted_contract.get("op_id")):
+        raise ValueError("Measurement contract lacks a bound run, operation, request, package or verifier")
+    inputs = {"contract": admitted_contract}
+    if host_receipt is not None:
+        if (host_receipt.get("producer_kind") != "host_collector_verified"
+                or not trial_custody.authenticated_measurement(host_receipt, admitted_contract=admitted_contract)):
+            raise ValueError("Unverified host measurement receipt")
+        inputs["receipt"] = host_receipt
+    elif admitted_contract.get("producer_kind") != "pinned_local_verifier":
+        raise ValueError("A remote measurement requires a host collector receipt")
+    refs = {}
+    for kind, content in inputs.items():
+        digest = canonical_sha256(content)
+        ws_evidence._publish_evidence_bytes(run_dir / "artifacts/measurements", digest + ".json", canonical_json_bytes(content))
+        refs[kind] = digest
+    return refs
+
+
+def _measurement_bytes(run_dir: Path, digest: str) -> bytes:
+    if not sha256(digest):
+        raise ValueError("Invalid measurement digest")
+    with fixed_file(run_dir / "artifacts/measurements", digest + ".json", "Host measurement") as (stream, info):
+        if info.st_mode & 0o222 or info.st_size > MAX_TREE_BYTES:
+            raise ValueError("Expected a bounded read-only host measurement")
+        raw = stream.read(MAX_TREE_BYTES + 1)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Host measurement input digest mismatch")
+    return raw
+
+
+def verify_measurement_evidence(run_dir: Path, receipt: dict) -> None:
+    """Recompute the original comparison from the sealed contract and terminal receipt on cold read."""
+    check = receipt.get("acceptance_check") or {}
+    ref = check.get("measurement_ref")
+    if ref is None:
+        if check.get("measured_gain") or check.get("is_promotion_eligible_measurement"):
+            raise ValueError("Missing authenticated measurement receipt")
+        return
+    refs = check.get("verifier_inputs") or {}
+    contract = decode_record(_measurement_bytes(run_dir, refs.get("contract", "")))
+    observed = _measurement_bytes(run_dir, ref)
+    remote = check.get("producer_kind") == "host_collector_verified"
+    if (contract.get("run_id") != run_dir.name or contract.get("round") != receipt["round"]
+            or refs.get("receipt") != (ref if remote else None)
+            or not sha256(check.get("verifier_sha256")) or contract.get("verifier_sha256") != check["verifier_sha256"]):
+        raise ValueError("Measurement evidence differs from its frozen verifier inputs")
+    result = benchmark.verifier_observations(
+        observed, receipt["round_end_head"], receipt["round_start_head"],
+        admitted_contract=contract, host_receipt=decode_record(observed) if remote else None,
+        verifier_sha256=check["verifier_sha256"],
+    )
+    if (result.get("measurement_ref") != ref or result.get("measured_gain") is not check.get("measured_gain")
+            or any(check.get(key) != value for key, value in result.items())):
+        raise ValueError("Sealed measurement differs from its original verifier result")
+
+
+def _stage_verifier_inputs(run_dir: Path, policy_dir: Path, spec: dict, request: ws_identity.CaptureRequest, candidate: str) -> dict:
+    refs = spec.get("verifier_inputs")
+    if refs is None:
+        return {}
+    if (not isinstance(refs, dict) or not {"contract"} <= refs.keys() <= {"contract", "receipt"}
+            or not all(sha256(digest) for digest in refs.values()) or not sha256(spec.get("verifier_sha256"))):
+        raise ValueError("Invalid pinned verifier input references")
+    inputs = {}
+    for kind, digest in refs.items():
+        ws_identity._check_capture_controls(request.deadline, request.stop_requested)
+        raw = _measurement_bytes(run_dir, digest)
+        inputs[kind] = decode_record(raw)
+        write_atomic_bytes(policy_dir / f"{kind}.json", raw, mode=0o400, exclusive=True)
+    contract = inputs["contract"]
+    if (contract.get("run_id") != run_dir.name or contract.get("round") != request.round_num
+            or contract.get("candidate_commit") != candidate or contract.get("comparator_commit") != request.round_start_head
+            or contract.get("verifier_sha256") != spec["verifier_sha256"]):
+        raise ValueError("Measurement contract differs from the pinned run, round, candidate, comparator or verifier")
+    if "receipt" in inputs:
+        receipt = inputs["receipt"]
+        if (receipt.get("producer_kind") != "host_collector_verified"
+                or not trial_custody.authenticated_measurement(receipt, admitted_contract=contract)):
+            raise ValueError("Host collection differs from the authenticated operation")
+    elif contract.get("producer_kind") != "pinned_local_verifier":
+        raise ValueError("A remote measurement requires a host collector receipt")
+    return inputs
 
 
 def producer_acceptance_passed(
@@ -238,8 +335,11 @@ def _run_acceptance_command(
             if not digest or digest != spec["verifier_sha256"]:
                 raise ValueError("Measurement verifier differs from frozen admission")
             argv[ws_sandbox.verifier_script_index(argv)] = str(verifier)
+        inputs = _stage_verifier_inputs(run_dir, policy_dir, spec, request, end_head)
         launch = ws_sandbox.AcceptanceLaunch(
             run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head, verifier,
+            measurement_contract=policy_dir / "contract.json" if "contract" in inputs else None,
+            measurement_receipt=policy_dir / "receipt.json" if "receipt" in inputs else None,
         )
         res = ws_sandbox._execute_acceptance_subprocess(launch, argv)
         # Persist terminal outcome durably (never silently suppressed) before post-tree observation.
@@ -286,11 +386,27 @@ def _run_acceptance_command(
     }
     if verifier is not None:
         # An abort is evidence about the attempt even when the process reports no gain.
-        observations = benchmark.verifier_observations(res.out_bytes, end_head, request.round_start_head)
-        if not passed or res.out_trunc:
-            observations.pop("measured_gain", None)
+        verified = passed and not res.out_trunc
+        observations = benchmark.verifier_observations(
+            res.out_bytes, end_head, request.round_start_head,
+            admitted_contract=inputs.get("contract") if verified else None,
+            host_receipt=inputs.get("receipt"), verifier_sha256=spec["verifier_sha256"],
+        )
+        if not verified:
             observations["evidence_incomplete"] = True
+        if inputs:
+            receipt["verifier_inputs"] = dict(spec["verifier_inputs"])
+        if digest := observations.get("measurement_ref"):
+            observed = inputs.get("receipt") or decode_record(res.out_bytes)
+            ws_evidence._publish_evidence_bytes(run_dir / "artifacts/measurements", digest + ".json", canonical_json_bytes(observed))
         receipt.update(observations)
+        # A local exit code cannot acknowledge cleanup of the original remote job.
+        # The sealed collector receipt is authoritative even if verification failed.
+        if (("receipt" in inputs and inputs["receipt"].get("cleanup_confirmed") is not True)
+                or observations.get("needs_reconciliation")):
+            receipt.update(needs_reconciliation=True, passed=False, evidence_incomplete=True)
+            if passed:
+                receipt["reason"] = "measurement_cleanup_unconfirmed"
     if not res.tree_clean or not cleanup_ok:
         receipt["needs_reconciliation"] = True
     if post_dirty:

@@ -323,7 +323,10 @@ def _validate_wait_handoff(handoff: Any) -> dict[str, str]:
         field="operation_key", max_len=128, reject_control=True,
     )
     summary = _clean_single_line(handoff.get("summary"), field="summary", max_len=300)
-    resume_hint = _clean_single_line(handoff.get("resume_hint"), field="resume_hint", max_len=300, required=False)
+    # The full response already has a byte bound. Preserve structured multiline continuation material.
+    resume_hint = handoff.get("resume_hint", "")
+    if not isinstance(resume_hint, str) or "\0" in resume_hint:
+        raise ValueError("Invalid external_wait.resume_hint: expected text")
     cleaned = {
         "provider": provider,
         "external_handle": handle,
@@ -426,6 +429,49 @@ def operation_state_key(state: State, run_id: str, attempt_id: str) -> tuple[str
     return (op["state"], op["fencing_epoch"]) if op is not None else None
 
 
+def completed_wait_attempts(state: State, run_id: str, path: str, round_num: int) -> list[str]:
+    """Require a matching original pause, operation and operator resolution for every wait in this round."""
+    def history(db):
+        pauses = db.execute(
+            "SELECT document FROM autopilot_events WHERE run_id=? AND event='external_wait_recorded' "
+            "AND json_extract(document,'$.details.node')=? AND json_extract(document,'$.details.round')=? ORDER BY seq",
+            (run_id, path, round_num),
+        ).fetchall()
+        resolved = db.execute(
+            "SELECT op.attempt_id, op.op_id, op.provider, op.external_handle, op.result_document, ev.document "
+            "FROM external_operations op "
+            "LEFT JOIN autopilot_events ev ON ev.run_id=op.run_id AND ev.event='external_operation_resolved' "
+            "AND json_extract(ev.document, '$.details.op_id')=op.op_id "
+            "AND json_extract(ev.document, '$.details.action')='complete' "
+            "AND json_extract(ev.document, '$.details.state')='succeeded' "
+            "WHERE op.run_id=? AND op.leaf_path=? AND op.state='succeeded' "
+            "AND json_extract(op.result_document, '$.kind')=? AND json_extract(op.result_document, '$.round')=? "
+            "ORDER BY ev.seq", (run_id, path, AGENT_EXTERNAL_WAIT_KIND, round_num),
+        ).fetchall()
+        return pauses, resolved
+
+    pauses, resolved = state.read_query(history)
+    if len(pauses) != len(resolved):
+        raise ValueError("Incomplete external wait history for the suspended round")
+    attempts = []
+    for (pause,), row in zip(pauses, resolved, strict=True):
+        attempt, op_id, provider, handle, result, event = row
+        original = json.loads(pause)["details"]
+        handoff = {key: original[key] for key in _WAIT_KEYS if key in original}
+        doc = json.loads(result)
+        resolution = json.loads(event)["details"] if event else {}
+        note = resolution.get("note")
+        if (attempt in attempts or original.get("agent_run_id") != attempt or original.get("op_id") != op_id
+                or original.get("provider") != provider or original.get("external_handle") != handle
+                or canonical_sha256(handoff) != doc.get("handoff_sha256")
+                or any(original.get(key) != doc.get(key) for key in ("summary", "resume_hint"))
+                or (not resolution.get("_truncated") and doc.get("resolved_note") != (note if note and note.strip() else None))
+                or resolution.get("result_sha256") != canonical_sha256(doc)):
+            raise ValueError("Wait resolution differs from its original operator event")
+        attempts.append(attempt)
+    return attempts
+
+
 def has_completed_resolution_event(state: State, run_id: str, op_id: str) -> bool:
     """Confirm a durable external_operation_resolved(complete/succeeded) audit event exists for op_id."""
     row = state.read_query(
@@ -460,7 +506,7 @@ def resolve_external_operation(state: State, op_id: str, *, action: Literal["att
             result = {
                 **op["result_document"],
                 "resolved_at": now(),
-                **({"resolved_note": note.strip()[:512]} if isinstance(note, str) and note.strip() else {}),
+                **({"resolved_note": note} if isinstance(note, str) and note.strip() else {}),
             }
             updated = _change(db, op, statuses[action], result=result)
         else:
@@ -474,6 +520,7 @@ def resolve_external_operation(state: State, op_id: str, *, action: Literal["att
         _events.insert(db, op["run_id"], "external_operation_resolved", {
             "op_id": op_id, "action": action, "previous_state": op["state"], "state": updated["state"],
             "external_handle": updated["external_handle"], "note": note,
+            **({"result_sha256": canonical_sha256(updated["result_document"])} if action == "complete" else {}),
             **({"cleanup": cleanup} if action == "abandon" else {}),
         })
         return updated

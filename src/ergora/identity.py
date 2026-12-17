@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import re
+
+RUN_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
 
 
 def canonical_json_bytes(value: object) -> bytes:

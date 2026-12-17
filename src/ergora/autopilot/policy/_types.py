@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ergora.identity import RUN_ID_RE as RUN_ID_RE
 from ergora.storage.state import State
 
 MAX_RUN_STATE_BYTES = 2_097_152
@@ -25,7 +26,6 @@ MAX_EVENT_LINE_BYTES = 262_144
 MAX_EVENT_READ_LIMIT = 1_000
 DEFAULT_EVENT_READ_LIMIT = 200
 
-RUN_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
 SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 TERMINAL_STATUSES = frozenset({"completed", "aborted", "stopped", "expired", "failed"})
 NON_EDITABLE_STATUSES = TERMINAL_STATUSES | frozenset({"stopping", "needs_reconciliation", "waiting_external"})
@@ -179,6 +179,7 @@ class DispatchTicket:
     round_evidence_identity: dict[str, Any] | None = None
     workspace_lock_fd: int | None = None
     workspace_baseline_head: str | None = None
+    workspace_branch: str | None = None
     slice_policy: dict | None = None
     round_start_head: str | None = None
     require_repo_view: bool = False
@@ -192,6 +193,7 @@ class DispatchTicket:
     acceptance_command: dict[str, Any] | None = None
     strip_commit_subjects: bool = False
     capture_reserve_seconds: float = 0.0
+    campaign_time: dict[str, float] | None = None
 
     @property
     def timeout_sources(self) -> dict[str, str]:

@@ -3244,10 +3244,11 @@ def test_inline_patch_uses_wrapped_capacity_and_rejects_tampered_proofs(tmp_path
 @pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
 @pytest.mark.parametrize("fault", ["incomplete", "audit", "cleanup"])
 def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path, monkeypatch, source_task_mcp, fault):
-    from fixtures.autopilot_support import workspace_reply
+    from fixtures.autopilot_support import require_operator_ingestion, workspace_reply
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 
+    require_operator_ingestion(monkeypatch)
     state, run = _packet_review(tmp_path)
     calls = []
     directory = _store.run_dir(state, run["run_id"])
@@ -3311,7 +3312,12 @@ def test_native_packet_review_recovers_only_confirmed_delivery_failure(tmp_path,
     retried_task = (Path(retried["node_states"][calls[3]]["last_input_dir"]) / "task.txt").read_text(encoding="utf-8")
     assert "Retry Failure Diagnostic:" in retried_task
     assert failed_attempt in retried_task and "incomplete_evidence_delivery" in retried_task
-    assert first_missing["uri"] in retried_task and f"missing {first_missing['missing_bytes']} bytes" in retried_task
+    assert "offset=0" not in retried_task and "read contiguously" not in retried_task
+    assert first_missing["covered_bytes"] == 0 and first_missing["missing_bytes"] == first_missing["size"]
+    for attempt in (failed_attempt, retried["node_states"][calls[3]]["last_run_id"]):
+        scope = json.loads((state.root / "runs" / f"{attempt}.scope.json").read_bytes())
+        assert first_missing["uri"] in scope["exhaustive_ingestion"]
+        assert scope["files"][first_missing["uri"]]["size"] == first_missing["size"]
 
 
 def test_fenced_run_writes_and_event_callbacks(tmp_path):

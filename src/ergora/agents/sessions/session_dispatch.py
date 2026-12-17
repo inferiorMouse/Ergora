@@ -227,6 +227,8 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
     session = {'id': root, 'parent_run': parent['id'] if parent else None, 'ordinal': ordinal}
     original_prompt = full_prompt
     policy = context.get('correction_suggestions')
+    if policy and policy['available'] and not projects.correction_suggestions_enabled(selected):
+        policy = None
     if gate is not None and policy is not None:
         policy = {**policy, 'available': False, 'reason': 'Campaign authorizes only the frozen native continuation'}
     correction = None

@@ -171,6 +171,9 @@ def _validate_frozen_timeout_entry(
         return
     declared_wall = profiles.declared_budget(run["config"]["budget"]).get("wall_seconds")
     declared_limit = declared_wall if type(declared_wall) is int else 0
+    if (field == "leaf_timeout_seconds" and entry["source"].startswith("workflow_defaults[")
+            and value > profiles.workflow_default_ceiling(run["admission"], path)):
+        raise ValueError(f"Autopilot leaf {path} frozen timeout exceeds its route's workflow default")
     extended_default = field == "leaf_timeout_seconds" and value > max(3600, declared_limit)
     if extended_default:
         manifest, timeout_record = binding
@@ -305,12 +308,19 @@ def _dispatch_ticket(
     verification = sample.get("downstream_verification_reserve_seconds", 0.0)
     remaining = max(0.0, entry["remaining_seconds"] - verification)
     timeout, hard_timeout, inactivity = compute_leaf_timeouts(budget, remaining)
+    if sample:
+        # Staging time can shorten but never extend the model's advertised grant.
+        reserved = sample["capture_teardown_reserve_seconds"] + sample["acceptance_command_reserve_seconds"]
+        hard_timeout = min(hard_timeout, sample["effective_leaf_seconds"] + reserved)
+        if timeout is not None:
+            timeout = min(timeout, max(1, math.ceil(hard_timeout)))
     if policy["inactivity_timeout_seconds"]["source"] == "effective_hard_deadline":
         inactivity = max(1, math.ceil(hard_timeout))
     leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
     external, repo, grant = None, None, None
-    if _agent_receipts.requires_mcp_receipt(run, leaf, native=not entry.get("used_custom_runner")) or spilled_upstream or workspace_artifacts:
+    if (_agent_receipts.requires_mcp_receipt(run, leaf, native=not entry.get("used_custom_runner"))
+            or spilled_upstream or workspace_artifacts):
         external, repo = _views.leaf_read_grants(
             run_dir,
             run,
@@ -366,6 +376,13 @@ def _dispatch_ticket(
             )
     is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
     report = evidence_report.is_evidence_report_leaf(leaf)
+    command = _completion.load_admitted_acceptance_command(run_dir, run)
+    # Host collection is a separate, post-admission operation. Only its sealed
+    # digest references are added to the already admitted verifier.
+    if ws_dir and (refs := run["node_states"][leaf["path"]].get("verifier_inputs")):
+        if not command or not command.get("verifier_sha256"):
+            raise ValueError("Host measurement inputs require an admitted pinned verifier")
+        command = {**command, "verifier_inputs": refs}
     return DispatchTicket(
         result_schema=_control_flow.route_schema(run, leaf),
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
@@ -398,6 +415,7 @@ def _dispatch_ticket(
         round_evidence_dir=drop_dir,
         round_evidence_identity=drop_identity,
         workspace_baseline_head=baseline_head,
+        workspace_branch=(run.get("initial_context") or {}).get("workspace_branch"),
         slice_policy=run.get("admission", {}).get("slice_policy"),
         round_start_head=round_start_head,
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
@@ -407,10 +425,11 @@ def _dispatch_ticket(
         public_audience=report and evidence_report.public_audience_from_initial_context(run["initial_context"]),
         expected_trial_candidate=expected_trial_candidate,
         expected_trial_comparator=expected_trial_comparator,
-        acceptance_command=_completion.load_admitted_acceptance_command(run_dir, run),
+        acceptance_command=command,
         strip_commit_subjects=_projections.has_factual_reviewer_downstream(run, leaf),
         capture_reserve_seconds=(sample.get("capture_teardown_reserve_seconds", 0.0)
                                  + sample.get("acceptance_command_reserve_seconds", 0.0)),
+        campaign_time=dict(sample) if sample else None,
     )
 
 
@@ -429,6 +448,8 @@ def _mark_reserved_leaf(
     node["status"] = "dispatched"
     node["attempts"] = int(node["attempts"]) + 1
     node["last_run_id"] = entry["agent_run_id"]
+    if pointers := node.get("sibling_pointers"):
+        run.setdefault("dispatched_siblings_by_attempt", {})[entry["agent_run_id"]] = pointers
     node["last_input_digest"] = entry["input_digest"]
     for key in ("campaign_time", "grant_sha256", "prompt_bytes", "timeout_sources", "timeout_grant"):
         if key in entry:

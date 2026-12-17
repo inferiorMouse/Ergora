@@ -2,11 +2,22 @@
 
 import hashlib
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fixtures.autopilot_support import REVIEW_CONFIG, prepare_review_inputs
+from fixtures.review_support import make_packet_source
 
-from ergora.improvement import memory, shared_cases
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.prompts import _task_context, _tasks
+from ergora.autopilot.state import _projections, _store
+from ergora.configuration import projects
+from ergora.definitions import evidence_report
+from ergora.improvement import lessons, memory, shared_cases
+from ergora.review import packets, tiering
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+from ergora.storage.state import State
 
 _WARNING = "causal_conv1d_fn is falling back"
 _OBSERVED = "[rank17 07:57:11] causal_conv1d_fn is falling back..."
@@ -148,3 +159,230 @@ def test_tier_one_stays_revision_and_project_bound_for_the_same_published_atomic
         assert not list(shared_cases.applicable_lesson_cards(library, target, _NOW))
     advisory, = shared_cases.sibling_pointers(library, query_text=_OBSERVED, exclude_project="VLA")
     assert advisory["case_id"] == document["id"]
+
+
+def _prompt_run(workspace, *, name="develop", role="implementer", projection=None, workflow="ergora-dev-loop"):
+    writer = role == "implementer"
+    path = "root/" + name
+    leaf = {"path": path, "short_path": name, "role": role, "depends_on": [],
+            "permissions": {"read": ["workspace", "definitions"], "write": ["workspace"] if writer else [],
+                            "shell": writer, "network": []}}
+    extra = {"leaf_projections": {path: projection}} if projection else {}
+    return {
+        "project": "VLA", "round": 1, "run_id": "case-prompt",
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "workflow": {"id": workflow}, "leaves": [leaf], "node_states": {path: {}},
+        "config": {"workspace_dir": str(workspace), "mode": "task-mcp", "inputs": {"extra": extra},
+                   "budget": {"max_rounds": 3}},
+        "admission": {"routes": [{"path": path, "tool": "codex"}]},
+        "initial_context": {"goal": "Check dispatch", "task_text": "", "task_file": None, "extra": extra,
+                            "context_files": [{"source": "worker.log", "text": _OBSERVED}],
+                            "recalled_lessons": {"handles": [{}], "text": "PRIVATE TIER ONE"}},
+    }, leaf
+
+
+@pytest.mark.parametrize("source", ["home", "ergora_home", "explicit", "disabled"])
+def test_writer_freezes_default_library_from_original_warning_and_replays_without_live_lookup(
+    library, tmp_path, monkeypatch, source,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ERGORA_HOME", raising=False)
+    home = tmp_path / ".ergora" if source == "home" else tmp_path / "custom-home"
+    home.mkdir()
+    if source != "home":
+        monkeypatch.setenv("ERGORA_HOME", str(home))
+    root = home / "shared-cases"
+    root.mkdir()
+    run, leaf = _prompt_run(tmp_path)
+    extra = run["initial_context"]["extra"]
+    if source == "explicit":
+        extra["shared_library"] = str(library)
+        _publish(root, "ignored")
+        root = library
+    elif source == "disabled":
+        extra["shared_library"] = False
+    _publish(root, "self", project="VLA")
+    for case in ("one", "two", "three", "four"):
+        _publish(root, case)
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    frozen = run["node_states"][leaf["path"]]["sibling_pointers"]
+    task = _tasks.build_leaf_task(run, leaf).content.decode()
+    assert "PRIVATE TIER ONE" in task
+    assert "advisory_observations" not in task and "0..EOF" not in task and "incumbent" not in task
+    assert "ignored" not in task and "shared-case://self" not in task
+    if source == "disabled":
+        assert not frozen and "[ADVISORY ONLY]" not in task
+        return
+    assert len(frozen) == 3 and all(row["match"] == "error_signature" for row in frozen)
+    lines = "\n".join(line for line in task.splitlines() if "[ADVISORY ONLY]" in line)
+    assert lines == shared_cases.render_sibling_pointers(frozen) and len(lines.encode()) <= 600
+    assert "Raw trajectory" not in task and "3.81x" not in task
+    run["dispatched_siblings_by_attempt"] = {"original": frozen}
+    _publish(root, frozen[0]["case_id"], revision=2, status="withdrawn")
+    monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("live recall on replay"))
+    assert _tasks.build_leaf_task(run, leaf).content.decode() == task
+    run["node_states"][leaf["path"]].clear()
+    replay = _task_context.shared_task_prefix(run, leaf["path"], dispatch_round=1, attempt_run_id="original")
+    assert lines.encode() in replay
+
+
+def test_invalid_optional_library_does_not_block_writer_or_hide_evidence_corruption(tmp_path, caplog):
+    run, leaf = _prompt_run(tmp_path)
+    ctx = run["initial_context"]
+    ctx["extra"]["shared_library"] = str(tmp_path)
+    bad = tmp_path / "cases/broken/1"
+    bad.mkdir(parents=True)
+    (bad / "case.md").write_text("missing controlled metadata")
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    assert run["node_states"][leaf["path"]]["sibling_pointers"] == []
+    assert "Shared case advice unavailable" in caplog.text
+    ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": {}}]
+    with pytest.raises(ValueError, match="frozen source"):
+        _task_context.freeze_actor_context(run, leaf, tmp_path)
+
+
+def test_sibling_lookup_uses_only_visible_original_task_file(library, tmp_path):
+    _publish(library, "ve-ae")
+    run, leaf = _prompt_run(tmp_path)
+    ctx = run["initial_context"]
+    ctx.update(context_files=[], task_file={"source": "trace.txt", "text": _OBSERVED})
+    ctx["extra"]["shared_library"] = str(library)
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    row, = run["node_states"][leaf["path"]]["sibling_pointers"]
+    assert row["match"] == "error_signature"
+    ctx["extra"]["attachment_scopes"] = {"trace.txt": {"audience": ["operator"]}}
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    assert not run["node_states"][leaf["path"]]["sibling_pointers"]
+
+
+def test_sibling_lookup_uses_sealed_spilled_log_and_respects_attachment_policy(library, tmp_path):
+    _publish(library, "ve-ae")
+    run, leaf = _prompt_run(tmp_path)
+    ctx = run["initial_context"]
+    ctx["extra"]["shared_library"] = str(library)
+    root = tmp_path / "artifacts/context"
+    root.mkdir(parents=True)
+    (root / "0000").write_text("INFO unrelated\n" * 5000 + "WARNING: " + _OBSERVED + "\n", encoding="utf-8")
+    (root / "0000").chmod(0o400)
+    handle = LocalReadOnlyArtifactStore().register(
+        root, "0000", block_table_dir=root.parent / "blocks", sealed_readonly=True,
+        media_type="text/plain", provenance={"source": "worker.log"},
+    )
+    ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": handle, "preview": "INFO unrelated"}]
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    row, = run["node_states"][leaf["path"]]["sibling_pointers"]
+    assert row["match"] == "error_signature" and row["case_id"] == "ve-ae"
+    leaf["permissions"]["read"] = ["definitions"]
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    assert not run["node_states"][leaf["path"]]["sibling_pointers"]
+
+
+@pytest.mark.parametrize(("workflow", "name", "role", "mode"), [
+    ("engineering-review", "correctness", "reviewer", None),
+    *((workflow, "review", "reviewer", "reviewer_factual_manifest")
+      for workflow in ("dev-loop", "troubleshoot-loop", "template-forge", "training-optimization-loop",
+                       "training-optimization-fork")),
+    ("training-optimization-fork", "propose", "experiment-planner", "blind_problem_brief"),
+    ("evidence-report", "author", "inspector", None),
+    ("evidence-report", "author", "implementer", None),
+    ("design-council", "critic-a", "inspector", "reviewer_factual_manifest"),
+    ("design-council", "critic-b", "inspector", None),
+    ("offline-grading", "grader", "inspector", None),
+])
+def test_mode_a_openings_never_receive_lessons_pointers_or_workbench(library, tmp_path, monkeypatch, workflow, name, role, mode):
+    run, leaf = _prompt_run(tmp_path, workflow="ergora-" + workflow, name=name, role=role, projection=mode)
+    if workflow == "evidence-report":
+        leaf["response_contract"] = evidence_report.EVIDENCE_REPORT_CONTRACT
+    extra = run["initial_context"]["extra"]
+    extra.update(shared_library=str(library), nested={"recalled_lessons": "LEAK", "sibling_pointers": "LEAK"})
+    _publish(library, "ve-ae")
+    run["node_states"][leaf["path"]]["sibling_pointers"] = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
+    monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("unexpected recall for blind leaf"))
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _tasks.freeze_host_workbench(run, leaf)
+    task = _tasks.build_leaf_task(run, leaf).content.decode()
+    for hidden in ("PRIVATE TIER ONE", "LEAK", "shared-case://", "[ADVISORY ONLY]", str(library), "PATH present"):
+        assert hidden not in task
+    assert "host_workbench" not in run["admission"]
+    if mode == "reviewer_factual_manifest" or workflow == "design-council":
+        assert _projections.REVIEWER_MANIFEST_HEADING in task
+        assert _OBSERVED in task
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux reviewer and report routes")
+@pytest.mark.parametrize("workflow", ["engineering-review", "evidence-report"])
+def test_packet_dispatch_excludes_backend_private_lessons_from_all_readers(tmp_path, monkeypatch, workflow):
+    repo, _, options = make_packet_source(tmp_path)
+    packet = tmp_path / "packet"
+    packets.prepare(repo, destination=packet, **options)
+    state = State(tmp_path / "state")
+    projects.create(state, REVIEW_CONFIG["project"], repo)
+    private = "BACKEND_PRIVATE_LESSON"
+    bundle = {"text": private, "handles": [{"backend": "codex", "text_span": [0, len(private)]}]}
+    monkeypatch.setattr(lessons, "recall_lessons", lambda *a, **kw: bundle)
+    monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("reader queried the library"))
+    run = engine.start_run(state, raw_config={**REVIEW_CONFIG, "workflow": workflow, "mode": "text-only"},
+                           options=engine.StartOptions(review_packet=packet, auto_advance=False))
+    assert run["initial_context"]["recalled_lessons"]["text"] == private
+    tickets = prepare_review_inputs(state, run)
+    if workflow == "engineering-review":
+        assert {ticket.leaf["path"] for ticket in tickets} == tiering.COMPACT_LEAVES
+        assert len({ticket.task_text.partition("End Operator Evidence")[0] for ticket in tickets}) == 1
+    else:
+        assert len(tickets) == 1 and tickets[0].evidence_report
+    _, cold = _store.load_run_state(State(state.root), run["run_id"])
+    for ticket in tickets:
+        assert "operator supplied check output" in ticket.task_text
+        assert private not in ticket.task_text and "[ADVISORY ONLY]" not in ticket.task_text
+        attempt = _tasks.OpeningAttempt(ticket.round_num, ticket.agent_run_id)
+        _tasks.verify_leaf_task_prefix(ticket.task_text.encode(), cold, ticket.leaf, attempt, [])
+
+
+def test_factual_writer_keeps_its_grant_and_budget_without_private_history(tmp_path):
+    run, leaf = _prompt_run(tmp_path, projection="reviewer_factual_manifest")
+    run["admission"]["host_workbench"] = {"tools": {"rg": True}}
+    run["node_states"][leaf["path"]].update(
+        campaign_time={"effective_leaf_seconds": 54, "capture_teardown_reserve_seconds": 6},
+        retry_context={"round": 1, "previous_run_id": "failed-attempt", "reason": "timeout"},
+    )
+    drop = tmp_path / "results"
+    task = _tasks.build_leaf_task(run, leaf, round_evidence_dir=drop).content
+    assert _projections.REVIEWER_MANIFEST_HEADING.encode() in task
+    assert b"effective_leaf_seconds=54.000" in task and b"capture_teardown_reserve_seconds=6.000" in task
+    assert str(drop).encode() in task and b"Retry Context:" in task
+    assert b"PRIVATE TIER ONE" not in task and b"PATH present" not in task
+    _tasks.verify_leaf_task_prefix(task, run, leaf, 1, [])
+
+
+def test_council_inspectors_keep_factual_inputs_and_cannot_downgrade_to_unfiltered_context(tmp_path):
+    run, critic = _prompt_run(tmp_path, name="critic-a", role="inspector", workflow="ergora-design-council")
+    extra = run["initial_context"]["extra"]
+    extra["author_narrative"] = "Author preference"
+    extra["advisory_observations"] = ["Writer advice"]
+    task = _tasks.build_leaf_task(run, critic).content.decode()
+    assert _OBSERVED in task and "Author preference" not in task and "Writer advice" not in task
+    extra["leaf_projections"] = {critic["path"]: "default"}
+    with pytest.raises(ValueError, match="downgrade locked"):
+        _projections.validate_run_projections(run)
+
+
+def test_council_neutral_cards_require_identical_admitted_digest_for_all_critics(tmp_path):
+    run, first = _prompt_run(tmp_path, name="critic-a", role="inspector", workflow="ergora-design-council")
+    second = {**first, "path": "root/critic-b", "short_path": "critic-b"}
+    run["leaves"].append(second)
+    run["node_states"][second["path"]] = {}
+    run["admission"]["routes"].append({"path": second["path"], "tool": "claude"})
+    run["initial_context"]["recalled_lessons"] = {
+        "text": "FACTPRIVATE", "handles": [{"text_span": [0, 4]}, {"backend": "codex", "text_span": [4, 11]}],
+    }
+    digest = hashlib.sha256((lessons.HEADER + "FACT").encode()).hexdigest()
+    common = {item["path"]: digest for item in run["leaves"]}
+    run["admission"]["neutral_premise_cards"] = common
+    for critic in run["leaves"]:
+        task = _tasks.build_leaf_task(run, critic).content.decode()
+        assert lessons.HEADER + "FACT" in task and "PRIVATE" not in task and "shared-case://" not in task
+    common[second["path"]] = "0" * 64
+    with pytest.raises(ValueError, match="common neutral"):
+        _tasks.build_leaf_task(run, first)
+    run["workflow"]["id"] = "ergora-evidence-report"
+    assert "FACT" not in _tasks.build_leaf_task(run, first).content.decode()

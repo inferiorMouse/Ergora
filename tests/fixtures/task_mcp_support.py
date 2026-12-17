@@ -463,6 +463,8 @@ def global_hint_scope(tmp_path):
     scope_path = tmp_path / "global-hints.scope.json"
     frozen = mcp_scope.freeze(
         prepared, "7" * 32, scope_path, repo_view=repo_view, max_response_bytes=9_216,
+        exhaustive_ingestion=[workflows.operator_evidence_uri(i, hashlib.sha256(body).hexdigest())
+                              for i, body in enumerate((ev1, ev2, ev3), 1)],
     )
     scope_doc = mcp_cleanup.read_scope(scope_path, frozen["sha256"])
     return source, frozen, scope_path, scope_doc, ev2, ev3

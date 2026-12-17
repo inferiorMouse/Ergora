@@ -38,6 +38,7 @@ class ResourceView:
         self.document = document
         self._enforce_response_limit: bool = "max_response_bytes" in document
         self.max_response_bytes: int = document.get("max_response_bytes", git_blobs._PAGE_BYTES)
+        self.experiments = mcp_resources.ExperimentResources(document)
         self.external = mcp_resources._external_resources(document)
         self.repo_files: dict[str, dict] = {}
         self._repo_text_lines: dict[str, int] = {}
@@ -47,10 +48,7 @@ class ResourceView:
         self.contents: dict[str, bytes | mcp_resources._SnapshotResource | mcp_resources._GitBlobResource] = {}
         self._evidence_selectors: dict[str, str] = {}
         self._uri_to_selector: dict[str, str] = {}
-        self._required_uris: frozenset[str] = frozenset(
-            uri for uri, details in document["files"].items()
-            if mcp_resources.is_required_attachment(uri, details)
-        )
+        self._required_uris = mcp_resources.exhaustive_uris(document)
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
         self._symbol_indexes: dict[tuple[str, bool], tuple[str, list[dict]]] = {}
         self._line_indexes: dict[str, git_blobs._LineIndex] = {}
@@ -64,6 +62,8 @@ class ResourceView:
                                       for uri, handle in document["files"].items()})
             else:
                 self._load_inline_files(document, scope)
+            if self.experiments.descriptor is not None:
+                self.experiments.resolve("experiments")
             self._mount_packet(document.get("packet_files", {}))
             self._index_evidence_selectors()
             self._validate_list_entry_limits()
@@ -102,6 +102,8 @@ class ResourceView:
             raise ValueError("Oversized review packet grant")
 
     def _content(self, path: str):
+        if path.startswith("experiments/"):
+            return mcp_resources._ExternalArtifact(self.experiments.file(path))
         if path in self.external:
             return self.external[path]
         if path not in self.contents and (entry := self.packet_files.get(path)):
@@ -174,7 +176,8 @@ class ResourceView:
             entry = self._list_entry(name)
             if mcp_paging._serialized_response_bytes({"files": [entry], "next_offset": worst_next}) > self.max_response_bytes:
                 raise ValueError("Task resource metadata exceeds the list page limit")
-            if self._enforce_response_limit and self._min_read_envelope_bytes(name, entry) > self.max_response_bytes:
+            if (self._enforce_response_limit and entry.get("kind") != "directory"
+                    and self._min_read_envelope_bytes(name, entry) > self.max_response_bytes):
                 raise ValueError("Task MCP read response metadata exceeds response byte limit")
 
     def _index_evidence_selectors(self) -> None:
@@ -236,17 +239,24 @@ class ResourceView:
         return cls(mcp_cleanup.read_scope(path, expected), scope=path)
 
     def _list_entry(self, name: str) -> dict:
+        if name == "experiments":
+            return {"uri": name, "kind": "directory"}
+        if name.startswith("experiments/"):
+            member = self.experiments.file(name)
+            return {**{k: v for k, v in member.items() if k not in ("handle", "grant_root", "block_table_dir")},
+                    "kind": "external_artifact", "size": member["size_bytes"]}
         if entry := self.packet_files.get(name):
             return {"uri": name, "kind": "packet_file", "inlined_in_prompt": False,
                     **{k: v for k, v in entry.items() if k != "root"}}
         if name in self.repo_files:
             return {"uri": name, **self.repo_files[name], "kind": "repo_file", "inlined_in_prompt": False,
                     **{k: v for k, v in self.document["repo_view"].items() if k in ("commit", "overlay_sha256")}}
+        contract = {"exhaustive_ingestion": True} if name in self._required_uris else {}
         if name in self.external:
-            return {"uri": name, **self.external[name].metadata()}
+            return {"uri": name, **self.external[name].metadata(), **contract}
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
-        entry = {"uri": name, **details, "inlined_in_prompt": mcp_resources.is_inlined_in_prompt(name, raw)}
+        entry = {"uri": name, **details, **contract, "inlined_in_prompt": mcp_resources.is_inlined_in_prompt(name, raw)}
         if mcp_resources.is_optional_reference(name, raw):
             entry["optional_reference"] = True
         if selector := self._uri_to_selector.get(name):
@@ -316,12 +326,40 @@ class ResourceView:
             raise ValueError("Ambiguous symbol. Use a unique qualified name or explicit line range.")
         return matches[0]["start_line"], matches[0]["end_line"]
 
+    def _list_experiments(self, path: str, offset: int, max_entries: int) -> dict:
+        directory = self.experiments.resolve(path)
+        if directory["kind"] != "directory":
+            raise ValueError("File supplied to list. Call read instead.")
+        entries = directory["entries"]
+        inventory = directory.get("opaque_inventory", [])
+        total = len(entries) + len(inventory)
+        if offset > total:
+            raise ValueError("List offset exceeds the selected directory")
+
+        def page(count: int) -> dict:
+            end = offset + count
+            result = {"files": entries[offset:end], "next_offset": end if end < total else None}
+            if inventory:
+                result["opaque_inventory"] = [
+                    {k: item[k] for k in ("opaque_id", "detected_format", "size_bytes")}
+                    for item in inventory[max(0, offset - len(entries)):max(0, end - len(entries))]
+                ]
+            return result
+
+        count = mcp_paging._max_fitting(min(max_entries, total - offset),
+                                        lambda n: mcp_paging._serialized_response_bytes(page(n)) <= self.max_response_bytes)
+        if not count and offset < total:
+            raise ValueError("Experiment resource metadata exceeds the list page limit")
+        return page(count)
+
     def list(self, path: str = "", offset: int = 0, max_entries: int = 100, compact: bool = True) -> dict:
         path = mcp_resources._directory_path(path)
         if path:
             definition_bundles.relative_path(path, "Task MCP")
         contracts.validate(offset, {"type": "integer", "minimum": 0}, "List offset")
         contracts.validate(max_entries, {"type": "integer", "minimum": 1, "maximum": 100}, "List page size")
+        if path == "experiments" or path.startswith("experiments/"):
+            return self._list_experiments(path, offset, max_entries)
         names = [name for name in sorted(self.contents.keys() | self.external.keys() | self.packet_files.keys()) if not path or name.startswith(path + "/")]
         if path and not names and not (path == "repo" and "repo_view" in self.document):
             if path in self.contents or path in self.external or path in self.packet_files:
@@ -400,6 +438,9 @@ class ResourceView:
         return index
 
     def _resolve_read_uri(self, path: str) -> str:
+        if path == "experiments" or path.startswith("experiments/"):
+            self.experiments.file(path)
+            return path
         canonical = self._evidence_selectors.get(path, path)
         if canonical not in self.contents and canonical not in self.external and canonical not in self.packet_files:
             hint = ""
@@ -422,7 +463,7 @@ class ResourceView:
         missing: list[tuple[str, int]] = []
         for uri in sorted(self._required_uris):
             spans = candidate_spans if uri == current_uri else self._read_spans.get(uri, [])
-            req_size = int(self.document["files"][uri]["size"])
+            req_size = int(self._list_entry(uri)["size"])
             first_gap = mcp_paging._first_unread_offset(req_size, spans)
             if first_gap is not None:
                 missing.append((uri, first_gap))
@@ -467,7 +508,8 @@ class ResourceView:
         block_cache: dict[int, bytes] = {}
         read_block = self._block_reader(content, size, block_cache)
         line_index = self._line_index_for(
-            canonical, content, size, read_block, allow_external_scan=line_mode or (offset is None and max_bytes is None),
+            canonical, content, size, read_block,
+            allow_external_scan=line_mode or (offset is None and max_bytes is None and not canonical.startswith("experiments/")),
         )
         if line_mode:
             byte_start, requested_end, start_line_at_offset = mcp_paging._resolve_line_range(line_index, start_line, end_line, read_block)
@@ -521,9 +563,8 @@ class ResourceView:
             global_required_hint=global_hint,
         )
         fitted = mcp_paging._fit_read_payload(ctx)
-        if canonical in self._required_uris:
-            actual_end = fitted["next_offset"] if fitted["next_offset"] is not None else size
-            self._read_spans[canonical] = mcp_paging.merge_byte_spans([*self._read_spans.get(canonical, []), (byte_start, actual_end)])
+        actual_end = fitted["next_offset"] if fitted["next_offset"] is not None else size
+        self._read_spans[canonical] = mcp_paging.merge_byte_spans([*self._read_spans.get(canonical, []), (byte_start, actual_end)])
         return fitted
 
     def grep(self, literal: str, path: str = "", **options: Unpack[mcp_search.GrepOptions]) -> dict:
@@ -587,7 +628,7 @@ class ResourceView:
                 return
 
     def query(self, uri: str, adapter: str, query: str | dict, **options: Unpack[QueryOptions]) -> dict:
-        if uri not in self.external:
+        if uri == "experiments" or uri not in self.external:
             raise ValueError("Unknown external artifact")
         if adapter not in ("sqlite_ro", "structured_filter"):
             raise ValueError("Unsupported artifact adapter")
@@ -597,9 +638,11 @@ class ResourceView:
             raise ValueError("timeout_seconds must be positive and at most 30")
         self._claim_query()
         resource = self.external[uri]
+        labels = mcp_paging.evidence_labels(resource.metadata())
         if not self._enforce_response_limit:
             response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
                                       adapter=adapter, query=query, **options)
+            response.update(labels)
             response["receipt"]["uri"] = uri
             return response
         start = time.monotonic()
@@ -615,6 +658,7 @@ class ResourceView:
             elapsed = time.monotonic() - start
             if elapsed > timeout:
                 raise ValueError("Artifact query timed out")
+            response.update(labels)
             response["receipt"]["uri"] = uri
             response["receipt"]["wall_ms"] = int(elapsed * 1000)
             if mcp_paging._serialized_response_bytes(response) <= self.max_response_bytes:

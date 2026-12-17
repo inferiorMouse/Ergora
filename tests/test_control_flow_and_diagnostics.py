@@ -214,8 +214,12 @@ def _audit_reads(files):
             read = {"uri": uri, "sha256": entry["sha256"], "size": entry["size"], "offset": offset,
                     "bytes": min(8192, entry["size"] - offset)}
             events.append(json.dumps({"method": "tools/call", "tool": "read", "success": True, "read": read}).encode())
+    partial = b"\n".join(events[:-1])
+    coverage = mcp_audit.verify_reads({"files": files}, partial)["attachments"]
+    last = json.loads(events[-1])["read"]
+    assert coverage[last["uri"]]["covered_bytes"] == last["offset"]
     with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
-        mcp_audit.verify_reads({"files": files}, b"\n".join(events[:-1]))
+        mcp_audit.verify_reads({"files": files, "exhaustive_ingestion": [last["uri"]]}, partial)
     scope = {"files": files, "tools": ["read"], "run_id": "f" * 32}
     scope_sha = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     records, delivered = [], set()
@@ -229,9 +233,8 @@ def _audit_reads(files):
                                    "operation_sha256": canonical_sha256(op)}).encode())
     raw = b"\n".join(records)
     observed = set()
-    with pytest.raises(mcp_audit.IncompleteResourceCoverageError):
-        mcp_audit.verify_reads(scope, raw, delivered_output_digests=frozenset(), observed_uris=observed)
-    assert not observed
+    unmatched = mcp_audit.verify_reads(scope, raw, delivered_output_digests=frozenset(), observed_uris=observed)
+    assert not observed and not unmatched["attachments"]
     coverage = mcp_audit.verify_reads(scope, raw, delivered_output_digests=frozenset(delivered),
                                       observed_uris=observed)["attachments"]
     assert observed == files.keys()

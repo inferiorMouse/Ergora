@@ -439,7 +439,7 @@ def test_antigravity_task_mcp_private_registration_and_hook(prepared, tmp_path, 
         }}}
         definition = private / "agents/ergora-task-mcp.md"
         assert definition.samefile(config / "agents/ergora-task-mcp.md")
-        assert notice in definition.read_text()
+        assert (definition.read_text() + stdin).count("Ergora task-mcp mode.") == 1
         assert 'tools: ["finish"]' in definition.read_text()
         for name in ("antigravity-oauth-token", "installation_id"):
             copy = private / "antigravity-cli" / name
@@ -612,7 +612,7 @@ def test_antigravity_task_mcp_refuses_unbound_files_before_launch(snapshot_scope
     assert list(protocol.iterdir()) == [] and list(cwd.iterdir()) == []
 
 
-def test_attachment_delivery_requires_continuous_actual_read_ranges(scope, tmp_path, source_task_mcp):
+def test_attachment_delivery_observes_partial_and_overlapping_read_ranges(scope, tmp_path, source_task_mcp):
     audit = tmp_path / 'resource-ranges.jsonl'
     document = _read_json(scope['path'])
     attachments = [uri for uri in document['files'] if uri.endswith(('attachment.txt', 'leaf.bin'))]
@@ -624,8 +624,8 @@ def test_attachment_delivery_requires_continuous_actual_read_ranges(scope, tmp_p
                 for offset, size in ((0, 3), (0, 3), (4, 65536)):
                     response = await session.raw_call('read', {'path': uri, 'offset': offset, 'max_bytes': size})
                     assert not response.is_error
-            with raises(ValueError, match='not completely read'):
-                verify_reads(document, audit.read_bytes())
+            coverage = verify_reads(document, audit.read_bytes())["attachments"]
+            assert all(coverage[uri]["covered_bytes"] == document["files"][uri]["size"] - 1 for uri in attachments)
             for uri in attachments:
                 response = await session.raw_call('read', {'path': uri, 'offset': 3, 'max_bytes': 1})
                 assert not response.is_error
@@ -886,6 +886,7 @@ def test_list_marks_inlined_prompt_resources_vs_skill_attachments_matching_verif
     # Nested references/SKILL.md inside a Skill directory is NOT inlined in prompt.txt (unlike top-level SKILL.md).
     nested_scope = deepcopy(scope_doc)
     nested_uri = add_skill_attachment(nested_scope, "SKILL.md", b"# Nested reference named SKILL.md\n")
+    nested_scope["exhaustive_ingestion"] = [nested_uri]
     nested_raw = dumps(nested_scope, sort_keys=True).encode("utf-8")
     nested_path = tmp_path / "nested-skill-scope.json"
     nested_path.write_bytes(nested_raw)
@@ -1076,16 +1077,18 @@ def test_verify_native_reads_once_without_toctou_and_rejects_fs_hazards(
     with raises(ValueError, match="Expected a regular file: audit-dir"):
         verify_native(directory, scope_sha)
 
-    # Oversized (> 1_000_000 bytes) audit is rejected across verify_native, verify_cleanup, and verify_reads.
-    oversized_bytes = b'{"scope_sha256":"' + scope_sha.encode("ascii") + b'","pad":"' + (b"x" * 1_000_001) + b'"}\n'
+    from ergora.evidence.mcp_cleanup import MAX_AUDIT_BYTES
+
+    assert MAX_AUDIT_BYTES == 16 * 1024 * 1024
+    oversized_bytes = b'{"scope_sha256":"' + scope_sha.encode("ascii") + b'","pad":"' + (b"x" * MAX_AUDIT_BYTES) + b'"}\n'
     oversized_path = tmp_path / "oversized.jsonl"
     oversized_path.write_bytes(oversized_bytes)
-    with raises(ValueError, match="File exceeds 1000000 byte limit"):
+    with raises(ValueError, match=f"File exceeds {MAX_AUDIT_BYTES} byte limit"):
         verify_native(oversized_path, scope_sha)
-    with raises(ValueError, match="Task MCP lifecycle exceeds 1000000 byte limit"):
+    with raises(ValueError, match=f"Task MCP lifecycle exceeds {MAX_AUDIT_BYTES} byte limit"):
         verify_cleanup(oversized_bytes, scope_sha)
     scope_doc, _, _, _ = synthetic_read_scope()
-    with raises(ValueError, match="Native resource read audit exceeds 1000000 byte limit"):
+    with raises(ValueError, match=f"Native resource read audit exceeds {MAX_AUDIT_BYTES} byte limit"):
         verify_reads(scope_doc, oversized_bytes)
 
     if os.name == "posix":
@@ -1224,6 +1227,7 @@ def test_mcp_audit_verifiers_reject_malformed_field_types(tmp_path: Path):
     one_byte_uri = "definitions/agent/demo/1.0.0/skills/demo-skill/references/one.txt"
     one_byte_digest = _sha256(b'x')
     scope_doc = {
+        "exhaustive_ingestion": [one_byte_uri],
         "files": {
             one_byte_uri: {
                 "sha256": one_byte_digest,
@@ -1615,7 +1619,9 @@ def test_shared_inventory_preserves_three_complete_leaf_scopes(base, monkeypatch
         assert reopened["digest"] == original["digest"]
         assert reopened["prompt"].encode() == (legacy / "prompt.txt").read_bytes()
         scope_path = runs / (run_id + ".scope.json")
-        scope = freeze_scope(reopened, run_id, scope_path)
+        scope = freeze_scope(reopened, run_id, scope_path, exhaustive_ingestion=[
+            workflows.operator_evidence_uri(i, _sha256(body)) for i, body in enumerate(bodies, 1)
+        ])
         view = ResourceView.load(scope_path, scope["sha256"])
         assert all(set(entry) == {"sha256", "size", "relative_path", "sources"} for entry in view.document["files"].values())
         assert {p.name for p in snapshot.iterdir()} == {p.name for p in prepared.iterdir()} == {
@@ -1746,6 +1752,65 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path,
     assert verify_native(audit, scope["sha256"])["ready"]
     coverage = verify_reads(_read_json(path), audit.read_bytes())
     assert len(coverage["attachments"]) == 2
+
+
+def test_experiment_catalog_sdk_stdio_disclosure_and_partial_read_audit(prepared, tmp_path, source_task_mcp):
+    from ergora.autopilot.workspace.receipts import catalog
+
+    root, tables = tmp_path / "droproot", tmp_path / "tables"
+    (root / "notes").mkdir(parents=True)
+
+    def sealed(name, raw):
+        (root / name).write_bytes(raw)
+        (root / name).chmod(0o400)
+        return external_grant(root, tables, name, sealed_readonly=True)
+
+    manifest = {"run_id": "a" * 32, "round": 3, "ordinal": 2, "grant_root": str(root), "block_table_dir": str(tables),
+                "members": {
+                    "host.log": {"producer": "host", "handle": sealed("host.log", b"verified")["handle"]},
+                    "winning-trial.log": {"producer": "writer", "handle": sealed("winning-trial.log", b"raw bytes")["handle"]},
+                    "notes/verdict": {"producer": "writer", "handle": sealed("notes/verdict", b"PRIVATE")["handle"]},
+                }}
+    location = "experiments/r3/m2"
+
+    async def exercise(stderr):
+        requested = []
+        for i, audience in enumerate(("blind_initial_reviewer", "supplemental_reviewer"), 1):
+            run_id = str(i) * 32
+            packed = catalog.build_experiment_catalog([manifest], audience=audience, requested_opaque_ids=requested)
+            path, audit = tmp_path / f"{run_id}.scope.json", tmp_path / f"{run_id}.mcp-native.jsonl"
+            scope = freeze_scope(prepared, run_id, path, max_response_bytes=4096,
+                                 external_artifacts={"experiments": sealed(f"catalog-{i}", _canonical_bytes(packed))})
+            async with stdio_session(launch_server(scope, audit), stderr, limit=4096) as session:
+                roots = []
+                offset = 0
+                while offset is not None:
+                    listing = await session.call("list", offset=offset)
+                    roots.extend(listing["files"])
+                    offset = listing["next_offset"]
+                assert {"uri": "experiments", "kind": "directory"} in roots
+                assert await session.files(path="experiments/") == [{"uri": "experiments/r3", "kind": "directory"}]
+                assert await session.files(path="experiments/r3") == [{"uri": location, "kind": "directory"}]
+                page = await session.call("list", path=location)
+                assert not any(word in dumps(page) for word in ("winning-trial", "notes/", "PRIVATE", "raw bytes", str(root)))
+                item, = page["opaque_inventory"]
+                assert item == {"opaque_id": item["opaque_id"], "size_bytes": 9, "detected_format": "text"}
+                uri = location + "/" + item["opaque_id"]
+                if not requested:
+                    requested.append(item["opaque_id"])
+                    assert "Unknown experiment" in await session.error("read", path=uri)
+                    uri = location + "/host.log"
+                result = await session.read(uri, offset=1, max_bytes=3)
+                assert result["content"] == ("eri" if i == 1 else "aw ")
+                assert bool(result.get("untrusted_writer_submission")) is (i == 2)
+                assert "required_remaining" not in result and "unread_ranges" not in result
+            assert verify_native(audit, scope["sha256"])["ready"]
+            raw = audit.read_bytes()
+            assert b"winning-trial" not in raw and b"notes/verdict" not in raw
+            assert verify_reads(_read_json(path), raw)["attachments"] == {}
+            assert run_delivery.external_delivery(_read_json(path), raw, None)["external_reads"][uri]["intervals"] == [(1, 4)]
+
+    run_client(exercise, tmp_path / "stdio.stderr")
 
 
 def test_external_scope_slice_query_and_audit_over_stdio(prepared, tmp_path, source_task_mcp):
@@ -2851,6 +2916,11 @@ def test_antigravity_truncated_read_needs_intact_rereads_across_entire_gap(scope
             "sources": [{"kind": "operator_evidence", "ordinal": 1, "name": "report.txt", **identity}],
         }},
     }
+    with ResourceView(scope) as view:
+        assert "exhaustive_ingestion" not in view.list()["files"][0]
+    scope["exhaustive_ingestion"] = [uri]
+    with ResourceView(scope) as view:
+        assert view.list()["files"][0]["exhaustive_ingestion"] is True
     scope_sha = _sha256(dumps(scope, sort_keys=True, ensure_ascii=False).encode())
     common = {"pid": 12345, "scope_sha256": scope_sha, "success": True}
     audit = [{**common, "method": "tools/list", "tools": ["list", "read"]}]
@@ -2927,20 +2997,20 @@ def test_antigravity_receipts_enforce_native_delivery_only_for_bounded_scopes(
     def verify(run_id):
         return run_delivery.verify_task_mcp_receipt(
             state, "demo", run_id, input_digest=digest, instance=request["instance"],
-        )["coverage"]["basis"]
+        )["coverage"]
 
     bounded_id, bounded = run(historical=False)
     assert bounded["max_response_bytes"] == 9_216
-    assert "intact native read responses" in verify(bounded_id)
+    coverage = verify(bounded_id)
+    assert "intact native read responses" in coverage["basis"]
     truncate_first_tool_output(state, bounded_id)
-    with raises(ValueError, match="Required scoped resource was not completely read"):
-        verify(bounded_id)
+    assert verify(bounded_id)["attachments"].keys() < coverage["attachments"].keys()
 
     historical_id, historical = run(historical=True)
     assert "max_response_bytes" not in historical
     directory = state.root / "runs" / historical_id
     assert AntigravityBackend(binding).delivered_task_mcp_read_digests(directory, historical) is None
-    assert "continuous successful native read responses" in verify(historical_id)
+    assert "successful server reads" in verify(historical_id)["basis"]
 
 
 def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_optional_reference(
@@ -3947,7 +4017,10 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
     ))
     run_id = "f" * 32
     scope_path = tmp_path / f"{run_id}.scope.json"
-    scope = freeze_scope(prepared, run_id, scope_path, max_response_bytes=9_216)
+    scope = freeze_scope(prepared, run_id, scope_path, max_response_bytes=9_216, exhaustive_ingestion=[
+        workflows.operator_evidence_uri(i, _sha256(body))
+        for i, body in enumerate((ev_multiline, ev_empty, ev_long_line), 1)
+    ])
     scope_doc = _read_json(scope_path)
 
     _check_out_of_order_line_gaps(scope_path, scope, scope_doc)
@@ -4199,6 +4272,7 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds(scoped, tmp_path: Pat
     freeze_scope(prepared, "8" * 32, nm_scope_path, max_response_bytes=4_096)
     nm_doc = _read_json(nm_scope_path)
     mixed_uri = add_skill_attachment(nm_doc, "mixed.bin", b"a\n\xff\n")
+    nm_doc["exhaustive_ingestion"] = [workflows.operator_evidence_uri(1, _sha256(non_mono_body)), mixed_uri]
     nm_view = ResourceView(nm_doc)
     nm_view.read("operator-evidence/0001", start_line=3, end_line=4)
     p12 = nm_view.read("operator-evidence/0001", start_line=1)
@@ -4447,8 +4521,7 @@ def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(pr
     def encode(rows):
         return b"".join(_canonical_bytes(e) + b"\n" for e in rows)
 
-    with raises(IncompleteResourceCoverageError):
-        verify_reads(doc, encode(e for e in events if not e.get("read")))
+    assert verify_reads(doc, encode(e for e in events if not e.get("read")))["attachments"] == {}
     outline = next(e for e in events if e.get("tool") == "outline" and e["success"])
     original = deepcopy(outline)
     outline["operation"]["uri"] = "repo/app"
@@ -6042,9 +6115,14 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         fields = task_mcp._audit_call(view, "read", True, payload, {"path": path, "symbol": "total"})
         event = {"scope_sha256": scope["sha256"], "method": "tools/call", "success": True, **fields}
         assert fields["read"]["bytes"] == len(result["content"].encode())
-        with raises(IncompleteResourceCoverageError):
-            verify_reads(view.document, dumps(event).encode())
-        assert view._read_spans == {}
+        assert verify_reads(view.document, dumps(event).encode())["attachments"] == {}
+        assert view._read_spans == {
+            "packet/base/config.toml": [(0, len(base["content"].encode()))],
+            "packet/diff_base/config.toml": [(0, len(before["content"].encode()))],
+            "packet/diff_base/src/deleted.py": [(0, len(b"DELETE = True\n"))],
+            path: [(0, len(result["content"].encode()))],
+        }
+
 
 @mark.parametrize("git", [False, True])
 def test_grep_binary_resume_and_text_cursor(scoped, tmp_path, git):
@@ -6124,3 +6202,19 @@ def test_symbol_pages_are_absolute_and_bounded(tmp_path):
                 view.read(path, symbol="f", offset=bad)
         with raises(ValueError, match="Cannot combine"):
             view.read(path, symbol="f", offset=len(prefix), start_line=2)
+
+
+def test_claude_restricted_command_keeps_exact_tools_without_turn_cap(prepared, tmp_path):
+    from ergora.agents.backend_adapters.claude import ClaudeCodeBackend
+
+    adapter = ClaudeCodeBackend({"tool": "claude-code"}, {})
+    scope = freeze_scope(prepared, "a" * 32, tmp_path / "claude.scope.json")
+    server = launch_server(scope, tmp_path / "native.jsonl")
+    for mode, config in (("task-mcp", server), ("text-only", None)):
+        request = Invocation("reviewer", "Inspect.", tmp_path, tmp_path, 10, None, mode, config)
+        argv, prompt = adapter.command(request)
+        assert "--max-turns" not in argv and "--strict-mcp-config" in argv and prompt == request.prompt
+        if config:
+            assert argv[argv.index("--allowedTools") + 1:] == ["mcp__ergora_task__list", "mcp__ergora_task__read"]
+        else:
+            assert "--safe-mode" in argv

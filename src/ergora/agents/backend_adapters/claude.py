@@ -90,7 +90,7 @@ class ClaudeCodeBackend(AgentBackend):
         if request.mode != "native":
             servers = {} if request.task_mcp is None else {"ergora_task": {"type": "stdio", **request.task_mcp}}
             argv += ["--setting-sources", "", "--restricted", "--tools", "", "--strict-mcp-config",
-                     "--mcp-config", json.dumps({"mcpServers": servers}), "--max-turns", "24" if servers else "3"]
+                     "--mcp-config", json.dumps({"mcpServers": servers})]
             if servers:
                 argv[argv.index("--output-format") + 1] = "stream-json"
                 argv += ["--verbose", "--bare", "--allowedTools", *("mcp__ergora_task__" + tool for tool in request.task_tools)]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import codecs
 import heapq
+import json
 import os
 import re
 import stat
@@ -11,15 +13,17 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import fixed_file, is_link, pinned_directory
 
 MAX_EVIDENCE_FILES = 64
 MAX_SINGLE_EVIDENCE_BYTES = 1 * 1024 * 1024
 _EVIDENCE_HEAD_BYTES = 256 * 1024
 _EVIDENCE_TAIL_BYTES = 512 * 1024
+_CLIP_NOTICE_BYTES = 128
 _SMALL_RECEIPT_MAX_BYTES = 64 * 1024
 _BULK_EVIDENCE_MIN_BYTES = 256 * 1024
 _MAX_WALK_ENTRIES = 2_048
@@ -73,9 +77,6 @@ def round_evidence_dir(run_dir: Path, round_num: int, agent_run_id: str, *, excl
     return path
 
 
-_MAX_CARRY_FORWARD_BYTES = 8 * 1024 * 1024
-
-
 def _verify_drop_dir_identity(resolved: Path, root_fd: int | None, expected: dict[str, Any] | None) -> None:
     if expected is None:
         return
@@ -87,74 +88,59 @@ def _verify_drop_dir_identity(resolved: Path, root_fd: int | None, expected: dic
             raise ValueError("Previous evidence drop directory identity changed before resume")
 
 
-def _read_drop_item_bytes(resolved: Path, root_fd: int | None, item: _DiscoveredDropFile) -> bytes:
-    if not item.parts:
-        return b""
-    *subdirs, filename = item.parts
-    if root_fd is not None and os.open in os.supports_dir_fd and os.name == "posix":
-        dir_fd = root_fd
-        owned = False
-        try:
-            if subdirs:
-                dir_fd = _open_subdir_fd(root_fd, tuple(subdirs))
-                owned = True
-            file_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        finally:
-            if owned:
-                with suppress(OSError):
-                    os.close(dir_fd)
-        with os.fdopen(file_fd, "rb", buffering=65_536) as stream:
-            _verify_drop_file_identity(item, os.fstat(stream.fileno()))
-            return stream.read(item.size + 1)
-    with fixed_file(resolved, item.rel, "Workspace evidence") as (stream, _):
-        _verify_drop_file_identity(item, os.fstat(stream.fileno()))
-        return stream.read(item.size + 1)
+def detect_drop_format(raw: bytes, *, complete: bool) -> str:
+    """Use bytes, never a writer-selected extension or MIME label, for the public format."""
+    if b"\x00" in raw:
+        return "binary"
+    try:
+        text, _ = codecs.utf_8_decode(raw, "strict", complete)
+    except UnicodeDecodeError:
+        return "binary"
+    if complete and text.lstrip().startswith(("{", "[")):
+        with suppress(ValueError, RecursionError):
+            json.loads(text)
+            return "json"
+    return "text"
 
 
-def _check_carry_forward_discovery(collection: _DropCollection) -> None:
-    if collection.discovery_incomplete or collection.omitted_by_count or collection.read_failures:
-        raise ValueError(
-            "Pre-pause evidence drop directory exceeded discovery bounds "
-            f"(omitted={collection.omitted_by_count}, failures={collection.read_failures}); cannot silently omit evidence"
-        )
-
-
-def carry_forward_evidence_drops(
-    src_dir: Path,
-    expected_src_identity: dict[str, Any] | None,
-    dst_dir: Path,
-) -> int:
-    """Safely copy bounded regular files from a prior attempt's verified drop dir into a fresh drop dir."""
-    if not os.path.lexists(src_dir) or is_link(src_dir) or not src_dir.is_dir():
-        if expected_src_identity is not None:
-            raise ValueError(f"Previous evidence drop directory missing or invalid: {src_dir}")
-        return 0
-    resolved = src_dir.resolve()
-    copied = 0
-    remaining = _MAX_CARRY_FORWARD_BYTES
+def seal_evidence_drops(root: Path, identity: dict, tables: Path, *, attempt_id: str,
+                        deadline: float | None = None, stop_requested: Callable[[], bool] | None = None) -> dict:
+    """Freeze the original files in place and retain only immutable references across waits."""
+    if is_link(root) or not root.is_dir() or not identity:
+        raise ValueError("Previous evidence drop directory missing or invalid")
+    store = LocalReadOnlyArtifactStore()
     collection = _DropCollection()
-    with pinned_directory(resolved) as root_fd:
-        _verify_drop_dir_identity(resolved, root_fd, expected_src_identity)
-        selected = _discover(resolved, root_fd, None, None, collection)
-        _check_carry_forward_discovery(collection)
-        total_size = sum(item.size for item in selected if item.parts)
-        if total_size > remaining:
-            raise ValueError(
-                f"Pre-pause evidence drops ({total_size} bytes) exceed carry-forward budget ({remaining} bytes)"
-            )
+    members = {}
+    with pinned_directory(root) as fd:
+        _verify_drop_dir_identity(root, fd, identity)
+        selected = _discover(root, fd, deadline, stop_requested, collection)
+        if collection.discovery_incomplete or collection.omitted_by_count or collection.read_failures:
+            raise ValueError("Pre-pause evidence exceeds safe discovery bounds")
         for item in selected:
-            if not item.parts:
-                continue
-            raw_bytes = _read_drop_item_bytes(resolved, root_fd, item)
-            if len(raw_bytes) != item.size:
-                raise ValueError(f"Pre-pause evidence file {item.rel} changed size during carry-forward read")
-            target = dst_dir.joinpath(*item.parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                target.write_bytes(raw_bytes)
-                remaining -= len(raw_bytes)
-                copied += 1
-    return copied
+            ws_identity._check_capture_controls(deadline, stop_requested)
+            with fixed_file(root, item.rel, "Pre-pause evidence") as (stream, before):
+                _verify_drop_file_identity(item, before)
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o400)
+                    os.fsync(stream.fileno())
+                else:
+                    (root / item.rel).chmod(0o400)
+                sealed = os.fstat(stream.fileno())
+                _, detected = _read_bounded_stream(stream, sealed.st_size, max_bytes=_SMALL_RECEIPT_MAX_BYTES)
+                media = "application/octet-stream" if detected == "binary" else "text/plain"
+                handle = store.register(
+                    root, item.rel, media_type=media, format_hint=detected, provenance={"run_id": attempt_id},
+                    sealed_readonly=True, block_table_dir=tables,
+                    on_block=lambda _: ws_identity._check_capture_controls(deadline, stop_requested),
+                )
+                after = os.fstat(stream.fileno())
+                _verify_drop_file_identity(item, after)
+                if (sealed.st_ctime_ns != after.st_ctime_ns or sealed.st_mtime_ns != after.st_mtime_ns
+                        or not os.path.samestat(after, (root / item.rel).lstat())):
+                    raise ValueError("Pre-pause evidence changed during sealing")
+            members[item.rel] = {"handle": handle, "producer": "writer"}
+        _verify_drop_dir_identity(root, fd, identity)
+    return members
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -171,35 +157,36 @@ def _read_bounded_stream(
     size: int,
     *,
     max_bytes: int = MAX_SINGLE_EVIDENCE_BYTES,
-) -> tuple[str | bytes, int, bool]:
-    effective_max = max(0, min(MAX_SINGLE_EVIDENCE_BYTES, max_bytes))
-    if size <= effective_max:
-        raw = stream.read(effective_max + 1)
-        if len(raw) <= effective_max:
-            try:
-                return raw.decode("utf-8"), size, False
-            except UnicodeDecodeError:
-                return raw, size, False
-        stream.seek(0)
-    if effective_max >= MAX_SINGLE_EVIDENCE_BYTES:
+) -> tuple[bytes, str]:
+    """Keep exact bytes for complete drops and binary prefixes. Only text logs get a head/tail preview."""
+    limit = max(0, min(MAX_SINGLE_EVIDENCE_BYTES, max_bytes))
+    prefix = stream.read(min(size, limit))
+    if len(prefix) != min(size, limit):
+        raise ValueError("Workspace evidence ended before its observed size")
+    detected = detect_drop_format(prefix, complete=size <= limit)
+    if size <= limit or limit <= _CLIP_NOTICE_BYTES or detected == "binary":
+        return prefix, detected
+    if limit == MAX_SINGLE_EVIDENCE_BYTES:
         head_limit, tail_limit = _EVIDENCE_HEAD_BYTES, _EVIDENCE_TAIL_BYTES
     else:
-        avail = max(0, effective_max - 128)
+        avail = limit - _CLIP_NOTICE_BYTES
         head_limit = avail // 3
-        tail_limit = max(0, avail - head_limit)
-    head = stream.read(head_limit) if head_limit > 0 else b""
-    if tail_limit > 0:
-        stream.seek(max(len(head), size - tail_limit))
-        tail = stream.read(tail_limit)
-    else:
-        tail = b""
-    omitted = max(0, size - len(head) - len(tail))
-    body = (
-        f"{head.decode('utf-8', errors='replace')}\n\n"
-        f"[... truncated {omitted} bytes of {size} total ...]\n\n"
-        f"{tail.decode('utf-8', errors='replace')}"
-    )
-    return body, size, True
+        tail_limit = avail - head_limit
+    # Trim only partial UTF-8 code points at the two sampling boundaries.
+    _, end = codecs.utf_8_decode(prefix[:head_limit], "strict", False)
+    # A code point spans at most four bytes. Skip continuations only within
+    # this lookbehind, so a stray continuation inside the sample is detected.
+    tail_limit += 3
+    stream.seek(size - tail_limit)
+    tail = stream.read(tail_limit)
+    if len(tail) != tail_limit:
+        raise ValueError("Workspace evidence ended before its observed size")
+    tail = re.sub(rb"^[\x80-\xbf]{1,3}", b"", tail)
+    if detect_drop_format(tail, complete=True) == "binary":
+        return prefix, "binary"
+    omitted = size - end - len(tail)
+    marker = f"\n\n[... truncated {omitted} bytes of {size} total ...]\n\n".encode()
+    return prefix[:end] + marker + tail, detected
 
 
 @dataclass(frozen=True)
@@ -213,10 +200,17 @@ class _DiscoveredDropFile:
     st_ino: int | None
 
 
+class CapturedDrop(NamedTuple):
+    rel: str
+    raw: bytes
+    size: int
+    clipped: bool
+    detected_format: str
+
+
 @dataclass
 class _DropCollection:
-    files: list[tuple[str, str, int, bool]] = field(default_factory=list)
-    binary: dict[str, bytes] = field(default_factory=dict)
+    files: list[CapturedDrop] = field(default_factory=list)
     read_failures: int = 0
     limit_reached: bool = False
     visited: int = 0
@@ -309,9 +303,9 @@ def _read_discovered_drop_file(
     item: _DiscoveredDropFile,
     *,
     max_bytes: int,
-) -> tuple[str | bytes, int, bool]:
+) -> tuple[bytes, str]:
     """Reopen a discovered evidence file through the pinned root, verifying identity before reading."""
-    def read_stable(stream: Any) -> tuple[str | bytes, int, bool]:
+    def read_stable(stream: Any) -> tuple[bytes, str]:
         before = os.fstat(stream.fileno())
         _verify_drop_file_identity(item, before)
         result = _read_bounded_stream(stream, item.size, max_bytes=max_bytes)
@@ -428,7 +422,10 @@ def _sanitize_drop_rel(rel: str) -> str:
     except UnicodeEncodeError:
         raw = rel.encode("utf-8", errors="surrogateescape")
         escaped = raw.decode("ascii", errors="backslashreplace")
-        return f"raw-bytes:{raw.hex()}:{escaped}"
+        prefix = "notes/" if rel.startswith("notes/") else ""
+        return f"{prefix}raw-bytes:{raw.hex()}:{escaped}"
+    if rel.startswith(("notes/raw-bytes:", "notes/utf8-literal:")):
+        return f"notes/utf8-literal:{rel}"
     if rel.startswith(("raw-bytes:", "utf8-literal:")):
         return f"utf8-literal:{rel}"
     return rel
@@ -436,10 +433,6 @@ def _sanitize_drop_rel(rel: str) -> str:
 
 def _section_overhead(header: str, fence: str) -> int:
     return len(header.encode()) + len(fence.encode()) + 32
-
-
-def _evidence_header(rel: str, size: int) -> str:
-    return f"## Captured Evidence File: {rel} ({size} bytes)"
 
 
 def _discover(root, root_fd, deadline, stop_requested, result: _DropCollection) -> list[_DiscoveredDropFile]:
@@ -495,30 +488,19 @@ def _walk_drop_files(
     for item in selected:
         ws_identity._check_capture_controls(deadline, stop_requested)
         sanitized = _sanitize_drop_rel(item.rel)
-        section_overhead = _section_overhead(_evidence_header(sanitized, item.size), "text")
-        if remaining_bytes is not None and remaining_bytes <= section_overhead + 128:
+        if remaining_bytes is not None and remaining_bytes <= _CLIP_NOTICE_BYTES and item.size > remaining_bytes:
             result.omitted_by_budget += 1
             result.limit_reached = True
             continue
-        read_limit = (
-            min(MAX_SINGLE_EVIDENCE_BYTES, max(0, remaining_bytes - section_overhead))
-            if remaining_bytes is not None
-            else MAX_SINGLE_EVIDENCE_BYTES
-        )
+        read_limit = remaining_bytes if remaining_bytes is not None else MAX_SINGLE_EVIDENCE_BYTES
         try:
-            body, orig_size, truncated = _read_discovered_drop_file(root, root_fd, item, max_bytes=read_limit)
+            body, detected = _read_discovered_drop_file(root, root_fd, item, max_bytes=read_limit)
         except (OSError, ValueError):
             result.read_failures += 1
             continue
-        # Keep non-text members byte-exact. The inline receipt contains only a label.
-        if isinstance(body, bytes):
-            result.binary[sanitized] = body
-            body = "[Binary evidence]"
-        body, clipped = _truncate_utf8(body, read_limit)
-        truncated |= clipped
         if remaining_bytes is not None:
-            remaining_bytes -= section_overhead + max(len(body.encode()), len(result.binary.get(sanitized, b"")))
-        result.files.append((sanitized, body, orig_size, truncated))
+            remaining_bytes -= len(body)
+        result.files.append(CapturedDrop(sanitized, body, item.size, len(body) < item.size, detected))
     return result
 
 
