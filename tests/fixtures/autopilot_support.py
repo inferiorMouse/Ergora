@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from fixtures import workflow_support
@@ -16,10 +17,18 @@ from ergora.storage.state import State
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 
 
-def patch_supported_task_mcp_preflight(monkeypatch, *, abi: int = 5) -> None:
+def patch_supported_task_mcp_preflight(
+    monkeypatch, *, abi: int = 5, mock_mcp_available: bool = True, linux_platform: bool = True,
+) -> None:
     """Simulate admission only. Native launch tests must probe the real kernel."""
+    from ergora.agents.backend_adapters import antigravity
+    from ergora.agents.mcp import scope
     from ergora.runtime import landlock
 
+    if mock_mcp_available:
+        monkeypatch.setattr(scope, "check_available", lambda: None)
+    if linux_platform:
+        monkeypatch.setattr(antigravity, "sys", SimpleNamespace(platform="linux"))
     probe = landlock.LandlockProbe(
         supported=True, abi_version=abi, platform="linux", machine="x86_64",
         handled_access_fs=landlock._abi_fs_mask(abi), reason=f"Simulated Linux Landlock ABI v{abi}",
@@ -197,7 +206,7 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
-def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None):
+def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None, list_workspace=False):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
     init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
@@ -217,6 +226,16 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=No
         for args in reads:
             if args["path"].startswith("workspace/ws-"):
                 args["max_bytes"] = scope_doc["external_artifacts"][args["path"]]["handle"]["size_bytes"] - 1
+    discovery = ""
+    if list_workspace and mcp_argv:
+        # Exercise list -> read discovery in the provider process, without consulting host-side grant paths.
+        discovery = (
+            "listing = {'jsonrpc': '2.0', 'id': 'list-workspace', 'method': 'tools/call', 'params': {'name': 'list', 'arguments': {}}}; "
+            "p.stdin.write(json.dumps(listing) + '\\n'); p.stdin.flush(); "
+            "listed = json.loads(p.stdout.readline())['result']; "
+            "files = (listed.get('structuredContent') or json.loads(listed['content'][0]['text']))['files']; "
+            "req_uris.extend({'path': e['uri']} for e in files if e['uri'].startswith('workspace/')); "
+        )
     program = (
         "import json, subprocess, sys; "
         "mcp_argv, req_uris, cid, init_ev, reply = "
@@ -231,6 +250,7 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=No
         "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
         "]; "
         "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
+        f"{discovery}"
         "[("
         "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': u}}) + '\\n'), "
         "p.stdin.flush(), "

@@ -10,19 +10,18 @@ import sys
 import unicodedata
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
-from fixtures.autopilot_support import install_reader, trial_review, workspace_reply
+from fixtures.autopilot_support import install_reader, patch_supported_task_mcp_preflight, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 
 import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.view as mcp_view
-from ergora.agents.backend_adapters import antigravity as antigravity_adapter
+import ergora.agents.runs as agent_runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.repository import repo_views
 from ergora.autopilot import handoff
@@ -210,100 +209,37 @@ def _assert_reviewer_manifest_invariants(
 def _install_fork_workflow(state: State, root_dir: Path) -> str:
     """Install a 2-leaf workflow exercising blind proposer -> lead calibration projection scoping."""
     bundles = root_dir / "fork-bundles"
-    bundles.mkdir(parents=True, exist_ok=True)
-    proposer_dir = bundles / "blind-proposer"
-    proposer_dir.mkdir()
-    p_instr = b"Propose from problem brief only.\n"
-    (proposer_dir / "instructions.md").write_bytes(p_instr)
-    proposer_manifest = {
-        "schema_version": 1,
-        "id": "test-blind-proposer",
-        "version": "1.0.0",
-        "description": "Blind proposer test agent",
-        "roles": ["implementer"],
-        "specialties": ["optimization"],
-        "backend": {"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "xhigh"},
-        "resources": [
-            {"id": "proposer-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(p_instr).hexdigest()},
-        ],
-    }
-    (proposer_dir / "agent.json").write_text(json.dumps(proposer_manifest), encoding="utf-8")
-    proposer_rec = agent_definitions.import_bundle(state, proposer_dir)
 
-    lead_dir = bundles / "lead-calibrator"
-    lead_dir.mkdir()
-    l_instr = b"Calibrate incumbent against blind proposal.\n"
-    (lead_dir / "instructions.md").write_bytes(l_instr)
-    lead_manifest = {
-        "schema_version": 1,
-        "id": "test-lead-calibrator",
-        "version": "1.0.0",
-        "description": "Lead calibration test agent",
-        "roles": ["implementer"],
-        "specialties": ["optimization"],
-        "backend": {"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "xhigh"},
-        "resources": [
-            {"id": "lead-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(l_instr).hexdigest()},
-        ],
-    }
-    (lead_dir / "agent.json").write_text(json.dumps(lead_manifest), encoding="utf-8")
-    lead_rec = agent_definitions.import_bundle(state, lead_dir)
+    def implementer(name, agent_id, text):
+        folder = bundles / agent_id
+        folder.mkdir(parents=True)
+        (folder / "instructions.md").write_bytes(text)
+        agent = {
+            "schema_version": 1, "id": agent_id, "version": "1.0.0", "description": f"Test {name}",
+            "roles": ["implementer"], "specialties": ["optimization"],
+            "backend": {"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "xhigh"},
+            "resources": [{
+                "id": f"{agent_id}-instr", "kind": "instructions", "path": "instructions.md",
+                "sha256": hashlib.sha256(text).hexdigest(),
+            }],
+        }
+        (folder / "agent.json").write_text(json.dumps(agent), encoding="utf-8")
+        ref = workflow_support.ref(agent_definitions.import_bundle(state, folder), "agent")
+        return {**workflow_support.leaf(name, ref), "role": "implementer"}
 
-    wf_dir = bundles / "opt-fork-wf"
-    wf_dir.mkdir()
-    w_instr = b"Run blind proposer then lead calibration.\n"
-    (wf_dir / "instructions.md").write_bytes(w_instr)
-    wf_manifest = {
-        "schema_version": 1,
-        "id": "test-opt-fork-wf",
-        "version": "1.0.0",
-        "description": "Optimization fork projection test workflow",
-        "resources": [
-            {"id": "fork-wf-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(w_instr).hexdigest()},
-        ],
-        "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
-        "limits": {"depth": 4, "instances": 16, "concurrency": 2, "material_bytes": 262144},
-        "inputs": ["task"],
-        "outputs": {"result": {"node": "lead", "output": "result"}},
-        "nodes": [
-            {
-                "id": "blind-proposer",
-                "ref": {
-                    "kind": "agent",
-                    "id": proposer_rec["definition"]["id"],
-                    "version": proposer_rec["definition"]["version"],
-                    "digest": proposer_rec["digest"],
-                },
-                "role": "implementer",
-                "depends_on": [],
-                "inputs": {"task": {"input": "task"}},
-                "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
-            },
-            {
-                "id": "lead",
-                "ref": {
-                    "kind": "agent",
-                    "id": lead_rec["definition"]["id"],
-                    "version": lead_rec["definition"]["version"],
-                    "digest": lead_rec["digest"],
-                },
-                "role": "implementer",
-                "depends_on": ["blind-proposer"],
-                "inputs": {
-                    "task": {
-                        "fields": {
-                            "task": {"input": "task"},
-                            "blind-proposer": {"node": "blind-proposer", "output": "result"},
-                        }
-                    }
-                },
-                "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
-            },
-        ],
-    }
-    (wf_dir / "workflow.json").write_text(json.dumps(wf_manifest), encoding="utf-8")
-    wf_rec = workflow_definitions.import_bundle(state, wf_dir)
-    return wf_rec["definition"]["id"]
+    proposer = implementer("blind-proposer", "test-blind-proposer", b"Propose from problem brief only.\n")
+    lead = implementer("lead", "test-lead-calibrator", b"Calibrate incumbent against blind proposal.\n")
+    lead["depends_on"] = ["blind-proposer"]
+    lead["inputs"] = {"task": {"fields": {
+        "task": {"input": "task"}, "blind-proposer": {"node": "blind-proposer", "output": "result"},
+    }}}
+    workflow = workflow_support.definition("test-opt-fork-wf", [proposer, lead])
+    workflow["limits"].update(depth=4, instances=16, concurrency=2)
+    bundle = workflow_support.write_bundle(
+        bundles / "opt-fork-wf", workflow, "Run blind proposer then lead calibration.\n",
+    )
+    workflow_definitions.import_bundle(state, bundle)
+    return workflow["id"]
 
 
 def test_orthogonal_review_and_review_leaves_projection_inline_and_task_mcp(tmp_path: Path) -> None:
@@ -513,45 +449,7 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
                 "artifacts": {"response": "Verified candidate diff against spec#2.1."},
             }
 
-        cid = f"conv-{request.role}"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-        req_uris: list[str] = []
-        if request.task_mcp:
-            scope_doc = json.loads(Path(request.task_mcp["args"][-3]).read_text(encoding="utf-8"))
-            req_uris = [
-                *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
-                *scope_doc.get("external_artifacts", ()),
-            ]
-        program = (
-            "import json, subprocess, sys; "
-            "mcp_argv, req_uris, cid, init_ev, reply = "
-            "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
-            "sys.stdin.read(); "
-            "print(json.dumps(init_ev), flush=True); "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-            "calls = ["
-            "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
-            "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
-            "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
-            "]; "
-            "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
-            "[("
-            "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
-            "p.stdin.flush(), "
-            "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
-            ") for i, u in enumerate(req_uris)] if p else None; "
-            "(p.stdin.close(), p.wait()) if p else None; "
-            "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
-        )
-        return [
-            sys.executable, "-c", program,
-            json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
-        ], "\n"
+        return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     admitted = engine.start_run(
@@ -1270,45 +1168,7 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
                     "artifacts": {"response": "Approved factually."},
                 }
 
-        cid = f"conv-{request.role}-{impl_round[0]}-{rev_round[0]}"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-        req_uris: list[str] = []
-        if request.task_mcp:
-            scope_doc = json.loads(Path(request.task_mcp["args"][-3]).read_text(encoding="utf-8"))
-            req_uris = [
-                *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
-                *scope_doc.get("external_artifacts", ()),
-            ]
-        program = (
-            "import json, subprocess, sys; "
-            "mcp_argv, req_uris, cid, init_ev, reply = "
-            "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
-            "sys.stdin.read(); "
-            "print(json.dumps(init_ev), flush=True); "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-            "calls = ["
-            "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
-            "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
-            "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
-            "]; "
-            "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
-            "[("
-            "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': {'path': u}}}) + '\\n'), "
-            "p.stdin.flush(), "
-            "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
-            ") for i, u in enumerate(req_uris)] if p else None; "
-            "(p.stdin.close(), p.wait()) if p else None; "
-            "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
-        )
-        return [
-            sys.executable, "-c", program,
-            json.dumps(mcp_argv), json.dumps(req_uris), cid, json.dumps(init_ev), json.dumps(reply),
-        ], "\n"
+        return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     admitted = engine.start_run(
@@ -1738,27 +1598,7 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
                 "summary": f"{SENTINEL_AUTHOR_RATIONALE} implementer output",
                 "artifacts": {"response": f"Detailed prose {SENTINEL_OPT_KNOB}"},
             }
-        cid = f"conv-{request.role}"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-        program = (
-            "import json, subprocess, sys; "
-            "mcp_argv, cid, init_ev, reply = json.loads(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4]); "
-            "sys.stdin.read(); print(json.dumps(init_ev), flush=True); "
-            "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'user_input'}}), flush=True); "
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-            "calls = ["
-            "{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}},"
-            "{'jsonrpc': '2.0', 'method': 'notifications/initialized'},"
-            "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
-            "]; "
-            "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
-            "(p.stdin.close(), p.wait()) if p else None; "
-            "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply}}), flush=True)"
-        )
-        return [sys.executable, "-c", program, json.dumps(mcp_argv), cid, json.dumps(init_ev), json.dumps(reply)], "\n"
+        return workspace_reply(request, reply, read=False)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     completed = engine.advance_run(State(state.root), admitted["run_id"])
@@ -1843,12 +1683,7 @@ def test_host_check_record_persist_round_isolation_and_blind_dependency_handoff(
         _tasks.verify_leaf_task_prefix(blind_opening + b"\nextra suffix\n", finished_blind, blind_leaf, 1, [])
 
 
-def test_projection_policy_strictness_attempt_checks_and_supersession(tmp_path: Path) -> None:
-
-    head = "a" * 40
-    packet_sha = "b" * 64
-
-    # 2. Admission rejects unknown/typo leaf keys and capability leaf keys in leaf_projections.
+def test_projection_policy_rejects_invalid_leaf_and_attachment_rules():
     base_v1_run: dict[str, Any] = {
         "projection_policy": _projections.PROJECTION_POLICY_V1,
         "leaves": [
@@ -1895,7 +1730,10 @@ def test_projection_policy_strictness_attempt_checks_and_supersession(tmp_path: 
     with pytest.raises(ValueError, match="escapes root"):
         _projections.canonical_attachment_path("../escape.md")
 
-    # 4. Raw receipt git_status_ok=False, review_packet precedence, 7-char digest rejection, and nested check stripping.
+
+def test_projection_attempt_checks_and_supersession(tmp_path: Path) -> None:
+    head = "a" * 40
+    packet_sha = "b" * 64
     rev_leaf = {"path": "root/review", "short_path": "review", "role": "reviewer", "depends_on": []}
     direct_run: dict[str, Any] = {
         "run_id": "r3checks12345678",
@@ -2295,15 +2133,8 @@ def test_excluded_inline_workspace_capture_stops_text_only_review_before_dispatc
     assert "author_notes.md" in f"{reviewer.get('last_error')} {run.get('stop_reason')}"
 
 
-def test_projection_source_identity_commit_stripping_and_owner_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify source-path attachment exclusions, canonical relative paths, prose stripping, and check integrity."""
-
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    head = init_model(repo)
-    projects.create(state, "demo", repo)
+def test_projection_source_identity_and_commit_stripping(projection_repo, tmp_path):
+    state, repo, _ = projection_repo
 
     # 1. Dotfile evidence (.notes.md frozen as notes.md) and equivalent relative policy paths (.//rubric.md) stay matched.
     assert _projections.canonical_attachment_path(".//rubric.md", reject_parent=True) == "rubric.md"
@@ -2392,7 +2223,9 @@ def test_projection_source_identity_commit_stripping_and_owner_recovery(
     assert "AUTHOR_BLOCKER_PROSE" not in adv_prompt
     assert "AUTHOR_DIRECTION_PROSE" not in adv_prompt
 
-    # 4. Hex digest case canonicalization, unbound round rejection, and contradictory exit_code rejection.
+
+def test_projection_host_check_integrity_and_recovery_openings(projection_repo, tmp_path):
+    state, repo, head = projection_repo
     with pytest.raises(ValueError, match="nonzero exit_code"):
         _projections.normalize_host_check_receipt({
             "check_id": "unit", "status": "passed", "subject_digest": head, "round": 1, "exit_code": 1,
@@ -2488,7 +2321,9 @@ def test_projection_source_identity_commit_stripping_and_owner_recovery(
             {"shared_task_bytes": blind_opening.shared_size},
         )
 
-    # 6. Benchmark loops reject both blind_problem_brief and reviewer_factual_manifest at admission.
+
+def test_projection_loop_admission_and_node_revision_clears_host_checks(projection_repo):
+    state, repo, head = projection_repo
     for bad_bench_mode in (_projections.PROJECTION_BLIND_PROBLEM_BRIEF, _projections.PROJECTION_REVIEWER_FACTUAL):
         with pytest.raises(ValueError, match="incompatible with benchmark loop"):
             _projections.validate_run_projections({
@@ -3130,15 +2965,8 @@ def test_frozen_text_only_task_rejects_stripped_projection_policy(projection_rep
         _agent_receipts.read_bound_leaf_task(prepared, run, leaf, 1, directory)
 
 
-def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Owner recovery verifies factual tail byte boundaries and tolerates quoted headings in task text."""
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    init_model(repo)
-    projects.create(state, "demo", repo)
-
+def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(projection_repo):
+    state, _, _ = projection_repo
     run = engine.start_run(
         state,
         raw_config={
@@ -3151,66 +2979,28 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(
                 "extra": {"leaf_projections": {"root/architecture": "reviewer_factual_manifest"}},
             },
         },
-        options=engine.StartOptions(auto_advance=False),
+        options=engine.StartOptions(auto_advance=False, owner_receipts=sys.platform == "linux"),
     )
     run_dir, run_state = _store.load_run_state(state, run["run_id"])
     rev_leaf = next(leaf for leaf in run_state["leaves"] if leaf["role"] == "reviewer")
-    run_state["leaves"] = [rev_leaf]
-    rev_leaf["depends_on"] = []
-    run_state["owner_clock"] = "clk-test-1"
-    run_state["node_states"] = {rev_leaf["path"]: {"status": "pending", "attempts": 0}}
     manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
-
     ctx = _types.ExecContext(state=state, run_dir=run_dir)
-    attempt_id = "f" * 32
     valid_task = _tasks.build_leaf_task(run_state, rev_leaf)
-    input_dir = run_dir / "inputs" / "s0001-r01-review"
-    envelope = {
-        "parent_run_id": run_state["run_id"],
-        "instance": rev_leaf["path"],
-        "dispatch_round": 1,
-        "inputs_extra": run_state["initial_context"]["extra"],
-        "upstream": [],
-    }
-    prepared = workflow_definitions.stage_manifest_input(
-        manifest,
-        rev_leaf["path"],
-        valid_task.content,
-        input_dir,
-        run_state["config"]["budget"]["max_prompt_bytes"],
-        manifest_digest=run_state["manifest_digest"],
-        inventory_root=run_dir,
-        leaf_envelope=envelope,
-        shared_task_bytes=valid_task.shared_size,
-    )
+    booked, = _dispatch.prepare_tickets_locked(ctx, run_state, [rev_leaf], verify_leaves=lambda _m, _r, leaves: leaves)
+    _, opening_run = _store.load_run_state(state, run["run_id"])
+    attempt, = opening_run["in_flight_leaves"]
+    if "owner_clock" not in opening_run:
+        # Portable reservations keep the booking tick in their timeout grant.
+        attempt.update(booked_monotonic=attempt["timeout_grant"]["booked_monotonic"],
+                       charged_seconds=opening_run["execution_elapsed_seconds"],
+                       task_sha256=hashlib.sha256(valid_task.content).hexdigest())
+    attempt_id = attempt["agent_run_id"]
+    recovered = _dispatch._pending_input_ticket(ctx, opening_run, rev_leaf, attempt)
+    assert recovered.task_text.encode() == valid_task.content
+    assert recovered.window_deadline == booked.window_deadline
+    assert recovered.agent_run_id == booked.agent_run_id
+    envelope = workflow_definitions.inspect_input(booked.input_dir, material=True)["leaf_envelope"]
     empty_checks_sha = canonical_sha256([])
-    opening_run = {
-        **run_state,
-        "host_check_snapshots": {empty_checks_sha: []},
-        "dispatched_host_checks_by_attempt": {attempt_id: empty_checks_sha},
-        "dispatched_factual_tails_by_attempt": {attempt_id: hashlib.sha256(b"").hexdigest()},
-    }
-    attempt = {
-        "node": rev_leaf["path"],
-        "short_node": rev_leaf["short_path"],
-        "role": rev_leaf["role"],
-        "round": 1,
-        "agent_run_id": attempt_id,
-        "input_digest": str(prepared["digest"]),
-        "input_dir": str(input_dir),
-        "task_sha256": prepared["request"]["task_sha256"],
-        "owner_clock": "clk-test-1",
-        "booked_monotonic": 1.0,
-        "remaining_seconds": 60.0,
-        "window_deadline": 61.0,
-        "hard_timeout_seconds": 60.0,
-        "has_leaf_timeout_cap": False,
-        "used_custom_runner": False,
-    }
-    monkeypatch.setattr(_dispatch, "_pending_budget_ticket", lambda _r, _l, _a, payload: payload)
-    # Valid reservation with no real feedback passes even though Task Instructions quotes Feedback & Revision Notes:.
-    recovered = _dispatch._pending_input_ticket(ctx, run_state, rev_leaf, attempt, opening_run=opening_run)
-    assert isinstance(recovered, tuple) and recovered[0] == valid_task.content
 
     # Smuggled prose between opening and an otherwise valid permitted tail is rejected at the byte boundary.
     with_note_run = {
@@ -3476,16 +3266,26 @@ def notes_commit(projection_repo):
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
 
+def _casefold_entries(monkeypatch, *directories):
+    """Resolve swapped spellings to the same inode only inside the selected directories."""
+    aliases = {entry.with_name(entry.name.swapcase()): entry for folder in directories for entry in folder.iterdir()}
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        return real_lstat(aliases.get(path, path), *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
 def test_repo_view_casefold_stays_local_to_reports(projection_repo, notes_commit, tmp_path, monkeypatch):
     _, repo, _ = projection_repo
     reports = (repo / "reports").resolve()
-    real_probe = _sources._is_case_insensitive_dir
     directory = tmp_path / "rv-run"
     directory.mkdir()
     _sources.freeze_repo_view(directory, repo, {"commit": notes_commit})
     extra = {"author_narrative_attachments": ["reports/notes.md", "src/notes.md"]}
     context: dict[str, Any] = {"extra": extra}
-    monkeypatch.setattr(_sources, "_is_case_insensitive_dir", lambda path: path.resolve() == reports or real_probe(path))
+    _casefold_entries(monkeypatch, reports)
     _sources.record_repo_view_ci_dirs(context, repo, directory / "artifacts" / "repo-view.json")
     assert context.get("case_insensitive_fs") is not True
     assert context["case_insensitive_dirs"] == ["reports"]
@@ -3749,7 +3549,7 @@ def test_git_objects_repo_view_enforces_attachment_exclusions_and_ci_dir_recordi
 
     ci_target = (repo / "ci_sub").resolve()
     with monkeypatch.context() as mp:
-        mp.setattr(_sources, "_is_case_insensitive_dir", lambda path: Path(path).resolve() == ci_target)
+        _casefold_entries(mp, ci_target)
         ctx_dict: dict[str, Any] = {}
         _sources.record_repo_view_ci_dirs(ctx_dict, repo, full_view)
         assert ctx_dict.get("case_insensitive_dirs") == ["ci_sub"]
@@ -3867,7 +3667,8 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
     ws_sub = ws_dir / "ci_sub"
     ws_sub.mkdir()
     with monkeypatch.context() as mp:
-        mp.setattr(_sources, "_is_case_insensitive_dir", lambda path: Path(path).resolve() in {ci_sub, ws_sub.resolve()})
+        (ws_sub / "Notes.md").touch()
+        _casefold_entries(mp, ci_sub, ws_sub)
         root_ci, detected_dirs, _ = _sources._detect_fs_sensitivity(
             tmp_path / "nonportable-repo",
             {"extra": {"author_narrative_attachments": ["ci_sub/notes.md"]}},
@@ -3894,22 +3695,19 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
     (outside_dir / "nested").mkdir(parents=True)
     escape_link = ws_dir / "escape"
     escape_link.symlink_to(outside_dir)
-    probed_targets: list[Path] = []
+    real_iterdir = Path.iterdir
 
-    def _record_ci_probe(path: Path) -> bool:
-        resolved = Path(path).resolve()
-        probed_targets.append(resolved)
-        return resolved == outside_dir.resolve() or resolved == (outside_dir / "nested").resolve()
+    def confined_entries(path):
+        assert not path.resolve().is_relative_to(outside_dir.resolve())
+        return real_iterdir(path)
 
     with monkeypatch.context() as mp:
-        mp.setattr(_sources, "_is_case_insensitive_dir", _record_ci_probe)
+        mp.setattr(Path, "iterdir", confined_entries)
         found = _sources._probe_rel_paths_ci_dirs(
             ws_dir,
             ["escape/notes.md", "escape/nested/a.py", "escape/nested/b.py", ("a" * 300) + "/x.py"],
         )
         assert found == set()
-        assert outside_dir.resolve() not in probed_targets
-        assert (outside_dir / "nested").resolve() not in probed_targets
         policy_found = _sources._probe_policy_rule_ci_dirs(
             ws_dir,
             {"author_narrative_attachments": ["escape/nested/notes.md"]},
@@ -3917,27 +3715,9 @@ def test_holistic_integration_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         assert policy_found == []
 
 
-def _mock_supported_task_mcp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise task-mcp/workspace-task-mcp admission deterministically across platforms."""
-    monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
-    monkeypatch.setattr(antigravity_adapter, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(
-        antigravity_adapter.landlock,
-        "probe_landlock",
-        lambda: antigravity_adapter.landlock.LandlockProbe(True, 3, "linux", "fixture", 0, "fixture"),
-    )
-
-
-def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed_non_weakening(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bundled training-optimization-fork enforces 3-layer blind isolation by default and fails closed on weakening."""
-    _mock_supported_task_mcp_preflight(monkeypatch)
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    head = init_model(repo)
-    projects.create(state, "demo", repo)
+def test_training_optimization_fork_preset_three_layer_isolation(projection_repo, tmp_path, monkeypatch):
+    patch_supported_task_mcp_preflight(monkeypatch)
+    state, repo, head = projection_repo
 
     incumbent_log = tmp_path / "incumbent_log.txt"
     incumbent_log.write_text(f"launch: train.py {SENTINEL_OPT_KNOB}\n", encoding="utf-8")
@@ -4033,6 +3813,51 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         rev_task = _tasks.build_leaf_task(run, review_leaf).content.decode("utf-8")
         _assert_reviewer_manifest_invariants(rev_task, expected_head=head)
 
+
+    _assert_fork_manifest_tampering_rejected(run_dir, run, expected_preset_proj)
+
+
+def _assert_fork_manifest_tampering_rejected(run_dir, run, expected_preset_proj):
+    # 5. Tampering admission.preset_leaf_projections or stripping projection_policy fails closed;
+    checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
+    manifest_root = checked_manifest["manifest"]["root"]
+    tampered_removed = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "preset_leaf_projections"}}
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
+        _projections.verify_preset_projection_binding(tampered_removed, manifest_root)
+    tampered_weakened = {
+        **run,
+        "admission": {**run["admission"], "preset_leaf_projections": {**expected_preset_proj, "root/propose": "default"}},
+    }
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
+        _projections.verify_preset_projection_binding(tampered_weakened, manifest_root)
+    tampered_empty = {**run, "admission": {**run["admission"], "preset_leaf_projections": {}}}
+    with pytest.raises(ValueError, match="non-empty mapping"):
+        _projections.verify_preset_projection_binding(tampered_empty, manifest_root)
+    tampered_dict_mode = {
+        **run,
+        "admission": {
+            **run["admission"],
+            "preset_leaf_projections": {**expected_preset_proj, "root/propose": {"mode": "blind_problem_brief"}},
+        },
+    }
+    with pytest.raises(ValueError, match="Invalid projection mode"):
+        _projections.verify_preset_projection_binding(tampered_dict_mode, manifest_root)
+
+    stripped_policy_fork = {k: v for k, v in run.items() if k != "projection_policy"}
+    with pytest.raises(ValueError, match="Unsupported projection_policy"):
+        _projections.verify_preset_projection_binding(stripped_policy_fork, manifest_root)
+    with pytest.raises(ValueError, match="Unsupported projection_policy"):
+        _projections.validate_manifest_projections(stripped_policy_fork, checked_manifest["composition"], manifest_root)
+
+    # Arbitrary non-empty write permissions on a blind leaf fail closed.
+    assert _projections._leaf_has_blind_forbidden_permissions(
+        {"permissions": {"read": ["definitions"], "write": ["custom"], "shell": False, "network": []}},
+    ) is True
+
+
+def test_training_optimization_fork_rejects_weakened_projections_and_grants(projection_repo, monkeypatch):
+    patch_supported_task_mcp_preflight(monkeypatch)
+    state, _, _ = projection_repo
     # 2. Fail-closed rejection on EVERY weakening attempt against preset-locked leaf_projections.
     for weak_proj, match in (
         ({"root/propose": "default"}, "Cannot weaken preset-locked leaf projection for root/propose"),
@@ -4097,42 +3922,6 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
                 options=engine.StartOptions(auto_advance=False),
             )
 
-    # 5. Tampering admission.preset_leaf_projections or stripping projection_policy fails closed;
-    checked_manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
-    manifest_root = checked_manifest["manifest"]["root"]
-    tampered_removed = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "preset_leaf_projections"}}
-    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
-        _projections.verify_preset_projection_binding(tampered_removed, manifest_root)
-    tampered_weakened = {
-        **run,
-        "admission": {**run["admission"], "preset_leaf_projections": {**expected_preset_proj, "root/propose": "default"}},
-    }
-    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
-        _projections.verify_preset_projection_binding(tampered_weakened, manifest_root)
-    tampered_empty = {**run, "admission": {**run["admission"], "preset_leaf_projections": {}}}
-    with pytest.raises(ValueError, match="non-empty mapping"):
-        _projections.verify_preset_projection_binding(tampered_empty, manifest_root)
-    tampered_dict_mode = {
-        **run,
-        "admission": {
-            **run["admission"],
-            "preset_leaf_projections": {**expected_preset_proj, "root/propose": {"mode": "blind_problem_brief"}},
-        },
-    }
-    with pytest.raises(ValueError, match="Invalid projection mode"):
-        _projections.verify_preset_projection_binding(tampered_dict_mode, manifest_root)
-
-    stripped_policy_fork = {k: v for k, v in run.items() if k != "projection_policy"}
-    with pytest.raises(ValueError, match="Unsupported projection_policy"):
-        _projections.verify_preset_projection_binding(stripped_policy_fork, manifest_root)
-    with pytest.raises(ValueError, match="Unsupported projection_policy"):
-        _projections.validate_manifest_projections(stripped_policy_fork, checked_manifest["composition"], manifest_root)
-
-    # Arbitrary non-empty write permissions on a blind leaf fail closed.
-    assert _projections._leaf_has_blind_forbidden_permissions(
-        {"permissions": {"read": ["definitions"], "write": ["custom"], "shell": False, "network": []}},
-    ) is True
-
     loop_run = engine.start_run(
         state,
         raw_config={
@@ -4164,34 +3953,58 @@ def test_training_optimization_fork_preset_three_layer_isolation_and_fail_closed
         _projections.validate_manifest_projections(injected_loop, loop_manifest["composition"], loop_root)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
-@pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize(("workflow", "first", "action", "note", "source"), [
-    ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend"),
-    ("troubleshoot-loop", "root/diagnose", "extend", "Check all ranks", "operator-extend"),
-    ("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer"),
-    ("troubleshoot-loop", "root/diagnose", "revise", "Check all ranks", "operator-acceptance"),
+_NATIVE_WORKSPACE = pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+
+
+@pytest.mark.parametrize(("workflow", "first", "action", "note", "source", "native"), [
+    ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend", False),
+    ("troubleshoot-loop", "root/diagnose", "extend", "Check all ranks", "operator-extend", False),
+    pytest.param("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer", True,
+                 marks=_NATIVE_WORKSPACE),
+    ("troubleshoot-loop", "root/diagnose", "revise", "Check all ranks", "operator-acceptance", False),
 ])
 def test_final_acceptance_revision_scope_and_note_origin(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: str, first: str, action: str, note: str | None, source: str,
-) -> None:
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    init_model(repo)
-    projects.create(state, "demo", repo)
+    projection_repo, request, monkeypatch, workflow, first, action, note, source, native,
+):
+    state, repo, _ = projection_repo
     reviews = []
 
-    def command(self, request):
+    def respond(role, prompt):
         reply = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
-        if request.role == "reviewer":
-            reviews.append(request.prompt)
+        if role == "reviewer":
+            reviews.append(prompt)
             if len(reviews) == 1 and note is None:
                 reply.update(summary="Missing rank evidence", decision="request-changes")
             else:
                 reply["decision"] = "approve"
-        return workspace_reply(request, reply)
+        return reply
+
+    def command(self, req):
+        return workspace_reply(req, respond(req.role, req.prompt))
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/diagnose":
+            # The diagnostic stop policy independently reopens this result before allowing any downstream leaf.
+            assert req["mode"] == "text-only"
+            route = req["routing"]
+            original = agent_runs.run_input(
+                state, req["project"], req["input_dir"], mode=req["mode"], run_id=req["agent_run_id"],
+                input_digest=req["input_digest"], expected_revision=req["expected_revision"],
+                binding_override=route["binding_override"], reason=route["backend_reason"],
+                allow_provider_switch=route["allow_provider_switch"], timeout=req["timeout"],
+            )
+            assert original["status"] == "succeeded", original.get("error")
+            return {"status": "succeeded", "result_sha256": original["result_sha256"],
+                    "result": json.loads((state.root / "runs" / req["agent_run_id"] / "result.json").read_bytes())}
+        prompt = workflow_definitions.inspect_input(req["input_dir"], material=True)["prompt"]
+        return {"status": "succeeded", "result": respond(req["leaf"]["role"], prompt)}
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
+    if native:
+        request.getfixturevalue("source_task_mcp")
+    else:
+        patch_supported_task_mcp_preflight(monkeypatch)
+    leaf_runner = None if native else runner
     run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": workflow, "goal": "Check rank coverage",
         "workspace_dir": str(repo), "auto_accept": False,
@@ -4201,14 +4014,14 @@ def test_final_acceptance_revision_scope_and_note_origin(
             "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
             "allow_provider_switch": True, "backend_reason": "Local native CLI fixture",
         },
-    })
+    }, options=engine.StartOptions(leaf_runner=leaf_runner))
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     pending = run["pending_decision"]
     assert pending["kind"] == "final_acceptance" and action in pending["options"]
     revised = engine.decide_run(
-        State(state.root), run["run_id"], action,
+        State(state.root) if native else state, run["run_id"], action,
         engine.DecisionOptions(
-            expected_decision_id=pending["decision_id"], note=note,
+            expected_decision_id=pending["decision_id"], note=note, leaf_runner=leaf_runner,
             max_rounds=2 if action == "extend" else None,
         ),
     )
@@ -4220,10 +4033,21 @@ def test_final_acceptance_revision_scope_and_note_origin(
                 if node["last_run_id"] == run["node_states"][path]["last_run_id"]}
     assert retained == ({first} if action == "extend" else set())
     done = engine.decide_run(
-        State(state.root), run["run_id"], "approve",
-        engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"]),
+        State(state.root) if native else state, run["run_id"], "approve",
+        engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"], leaf_runner=leaf_runner),
     )
     assert done["status"] == "completed", done.get("stop_reason")
+    directory, stored = _store.load_run_state(State(state.root), run["run_id"])
+    assert stored["round"] == 2 and stored["status"] == "completed"
+    assert stored["feedback_notes"] == revised["feedback_notes"]
+    attempts = {n["last_run_id"] for view in (stored["round_history"][0], stored) for n in view["node_states"].values()}
+    assert len(attempts) == 6 - len(retained)
+    assert attempts == {ev["details"]["agent_run_id"] for ev in persistence.events(directory) if ev["event"] == "leaf_completed"}
+    if not native:
+        # Observer and handoff both authenticate original Agent receipts, which custom runners cannot issue.
+        with pytest.raises(_agent_receipts.ReceiptVerificationError, match="original result receipt is missing"):
+            handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
+        return
     observed = observer_input.read(State(state.root), "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
     assert len(observed["attempts"]) == 6 - len(retained)
     exported = handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
@@ -4231,25 +4055,40 @@ def test_final_acceptance_revision_scope_and_note_origin(
     assert handoff.inspect_handoff(State(state.root), run["run_id"], exported["handoff_id"]) == exported
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
-@pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize("explicit", [False, True])
-def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_path, monkeypatch, explicit):
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    baseline = init_model(repo)
-    projects.create(state, "demo", repo)
+def _replay_explicit_workspace_grants(state, admitted, req):
+    """Check explicit grants against the runner's verified captures without rewriting either run."""
+    leaf = req["leaf"]
+    planner = leaf["path"] == "root/plan"
+    if planner and req["round"] == 1:
+        directory, live = _store.load_run_state(state, admitted["run_id"])
+    else:
+        directory, live = _store.load_run_state(state, req["run_id"])
+        # Both reviewers and the second planner must prefer captures over the explicit baseline.
+        live = {**live, "admission": admitted["admission"], "config": admitted["config"],
+                "initial_context": admitted["initial_context"]}
+    artifacts = None
+    if planner:
+        prompt = _tasks.build_leaf_task(live, leaf).content.decode()
+    else:
+        prompt = workflow_definitions.inspect_input(req["input_dir"], material=True)["prompt"]
+        if leaf["path"] == "root/review":
+            artifacts = [live["node_states"]["root/execute"]["workspace_artifact"]]
+    external, view = _views.leaf_read_grants(directory, live, leaf, extra_grants=(None, artifacts), verify=True)
+    return leaf["path"], prompt, {"repo_view": view, "external_artifacts": external}
+
+
+@pytest.mark.parametrize("explicit", [pytest.param(False, marks=_NATIVE_WORKSPACE), True])
+def test_optimization_replans_from_verified_workspace_and_executor_leads(projection_repo, tmp_path, request, monkeypatch, explicit):
+    state, repo, baseline = projection_repo
     calls = []
     heads = []
     lead = "Advisory profile lead: inspect collective overlap"
     gap = "Measured delta 2 ms, gap 8 ms, launch overhead falsified"
 
-    def command(self, request):
-        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
-        calls.append((scope["instance"], request.prompt, scope))
-        if request.role == "experiment-planner":
+    def respond(role):
+        if role == "experiment-planner":
             reply = {"summary": "Strategy", "artifacts": {"response": f"EXPERIMENT_{len(heads) + 1}"}}
-        elif request.role == "implementer":
+        elif role == "implementer":
             (repo / "model.py").write_text(f"VALUE = {len(heads) + 2}\n", encoding="utf-8")
             subprocess.run(["git", "commit", "-qam", "Experiment"], cwd=repo, check=True)
             heads.append(worktree.git_head(repo))
@@ -4260,18 +4099,43 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_pat
                 "decision": "request-changes" if len(heads) == 1 else "approve",
                 **trial_review(heads[-1], heads[-2] if len(heads) > 1 else baseline, delta=gap),
             }
-        return workspace_reply(request, reply)
+        return reply
 
-    monkeypatch.setattr(AntigravityBackend, "command", command)
-    run = engine.start_run(state, raw_config={
+    config = {
         "project": "demo", "workflow": "training-optimization-loop", "goal": "Reduce step time",
         "workspace_dir": str(repo), "auto_accept": True, "budget": {"max_rounds": 2},
-        "inputs": {"repo_view": {"commit": baseline}} if explicit else {},
         "routing": {
             "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
             "allow_provider_switch": True, "backend_reason": "Local native CLI fixture",
         },
-    })
+    }
+    if explicit:
+        patch_supported_task_mcp_preflight(monkeypatch)
+        # Explicit repo views require native admission. Exercise that boundary independently of execution.
+        pinned = {**config, "inputs": {"repo_view": {"commit": baseline}}}
+        admitted = engine.start_run(state, raw_config=pinned, options=engine.StartOptions(auto_advance=False))
+        assert admitted["initial_context"]["repo_view"]["commit"] == baseline
+        assert admitted["admission"]["revise_from"] == "root/plan"
+
+        def runner(req):
+            calls.append(_replay_explicit_workspace_grants(state, admitted, req))
+            if req["leaf"]["path"] == "root/plan" and req["round"] == 2:
+                assert lead in req["task_text"] and gap in req["task_text"]
+            return {"status": "succeeded", "result": respond(req["leaf"]["role"])}
+
+        with pytest.raises(ValueError, match="inputs.repo_view requires an admitted native task-mcp leaf"):
+            engine.start_run(state, raw_config=pinned, options=engine.StartOptions(leaf_runner=runner))
+        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    else:
+        request.getfixturevalue("source_task_mcp")
+
+        def command(self, req):
+            scope = json.loads(Path(req.task_mcp["args"][-3]).read_bytes())
+            calls.append((scope["instance"], req.prompt, scope))
+            return workspace_reply(req, respond(req.role))
+
+        monkeypatch.setattr(AntigravityBackend, "command", command)
+        run = engine.start_run(state, raw_config=config)
     assert run["status"] == "completed", run.get("stop_reason")
     assert [path for path, _, _ in calls] == ["root/plan", "root/execute", "root/review"] * 2
     assert run["admission"]["revise_from"] == "root/plan"
@@ -4291,6 +4155,10 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_pat
         _, review, review_scope = calls[3 * i + 2]
         assert lead not in review and "EXPERIMENT_" not in review
         assert review_scope["repo_view"]["commit"] == heads[i]
+    if explicit:
+        with pytest.raises(_agent_receipts.ReceiptVerificationError, match="original result receipt is missing"):
+            handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
+        return
     packet = handoff.export_execution_handoff(
         State(state.root), run["run_id"], kind="development-work", output_dir=tmp_path / "handoff",
     )
@@ -4300,14 +4168,9 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(tmp_pat
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")
 @pytest.mark.usefixtures("source_task_mcp")
 def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Native E2E on bundled training-optimization-fork verifies propose/calibrate/review isolation, git refs, and handoff."""
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    incumbent_head = init_model(repo)
-    projects.create(state, "demo", repo)
+    projection_repo, tmp_path, monkeypatch,
+):
+    state, repo, incumbent_head = projection_repo
 
     incumbent_log = tmp_path / "incumbent_metrics.txt"
     incumbent_log.write_text(f"step_time_ms=100.0 flags={SENTINEL_OPT_KNOB}\n", encoding="utf-8")
@@ -4319,14 +4182,12 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
     def stub_agy_cmd(self, request):
         scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
         scope_text = scope_path.read_text(encoding="utf-8") if scope_path and scope_path.is_file() else ""
+        stage = {"experiment-planner": "propose", "implementer": "calibrate", "reviewer": "review"}[request.role]
+        captured[stage] = {
+            "prompt": request.prompt, "mode": request.mode, "task_mcp": request.task_mcp,
+            "cwd": Path(request.cwd).resolve(), "scope_text": scope_text,
+        }
         if request.role == "experiment-planner":
-            captured["propose"] = {
-                "prompt": request.prompt,
-                "mode": request.mode,
-                "task_mcp": request.task_mcp,
-                "cwd": Path(request.cwd).resolve(),
-                "scope_text": scope_text,
-            }
             reply = {
                 "summary": "Clean-slate alternative: fuse projection + flash ring attention",
                 "artifacts": {
@@ -4334,23 +4195,10 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
                 },
             }
         elif request.role == "implementer":
-            captured["calibrate"] = {
-                "prompt": request.prompt,
-                "mode": request.mode,
-                "task_mcp": request.task_mcp,
-                "cwd": Path(request.cwd).resolve(),
-                "scope_text": scope_text,
-            }
             # Simulate Lead Calibration: pre-launch declaration, matched-payload probe, commit, and immutable local git refs.
-            (repo / "model.py").write_text(
-                f"CONFIG = '{SENTINEL_OPT_KNOB}'\nVALUE = 2  # BLIND_PARADIGM_ALTERNATIVE_FUSED_RING_ATTN\n",
-                encoding="utf-8",
-            )
-            subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", f"{SENTINEL_AUTHOR_RATIONALE} calibrated fork"], cwd=repo, check=True)
-            alt_head = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
-            ).stdout.strip()
+            alt_head = commit_files(repo, f"{SENTINEL_AUTHOR_RATIONALE} calibrated fork", {
+                "model.py": f"CONFIG = '{SENTINEL_OPT_KNOB}'\nVALUE = 2  # BLIND_PARADIGM_ALTERNATIVE_FUSED_RING_ATTN\n",
+            })
             subprocess.run(["git", "update-ref", "refs/ergora/fork/e2e/incumbent", incumbent_head], cwd=repo, check=True)
             subprocess.run(["git", "update-ref", "refs/ergora/fork/e2e/alternative", alt_head], cwd=repo, check=True)
             reply = {
@@ -4364,13 +4212,6 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
                 },
             }
         else:
-            captured["review"] = {
-                "prompt": request.prompt,
-                "mode": request.mode,
-                "task_mcp": request.task_mcp,
-                "cwd": Path(request.cwd).resolve(),
-                "scope_text": scope_text,
-            }
             reply = {
                 "summary": "Verified matched-payload fork calibration and immutable git refs factually.",
                 "decision": "approve",
@@ -4415,10 +4256,8 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
     completed = engine.advance_run(State(state.root), admitted["run_id"])
     assert completed["status"] == "completed", completed.get("stop_reason")
 
-    round_end_head = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    assert round_end_head != incumbent_head
+    round_end_head = worktree.git_head(repo)
+    assert round_end_head and round_end_head != incumbent_head
     assert set(captured) == {"propose", "calibrate", "review"}
 
     # 1. Blind proposer: all 3 non-leakage layers proven on real native dispatch.
@@ -4455,16 +4294,10 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
     assert manifest["subject"]["candidate_digest"] == round_end_head
     assert manifest["subject"]["workspace_captures"][0]["round_end_head"] == round_end_head
 
-    # Immutable local git refs retained and working tree clean.
-    assert subprocess.run(
-        ["git", "rev-parse", "refs/ergora/fork/e2e/incumbent"], cwd=repo, capture_output=True, text=True, check=True,
-    ).stdout.strip() == incumbent_head
-    assert subprocess.run(
-        ["git", "rev-parse", "refs/ergora/fork/e2e/alternative"], cwd=repo, capture_output=True, text=True, check=True,
-    ).stdout.strip() == round_end_head
-    assert subprocess.run(
-        ["git", "status", "--short"], cwd=repo, capture_output=True, text=True, check=True,
-    ).stdout.strip() == ""
+    for name, expected in (("incumbent", incumbent_head), ("alternative", round_end_head)):
+        ref = f"refs/ergora/fork/e2e/{name}"
+        assert subprocess.check_output(["git", "rev-parse", ref], cwd=repo, text=True).strip() == expected
+    assert subprocess.check_output(["git", "status", "--short"], cwd=repo) == b""
 
     # 4. Offline handoff export verifies the complete 3-leaf fork cleanly.
     packet_path = tmp_path / "opt-fork-handoff"
@@ -4474,16 +4307,9 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
     assert exported["handoff_sha256"] and Path(exported["exported_path"]).is_file()
 
 
-def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_advance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Disk tampering of projection_policy or admission.preset_leaf_projections fails closed on decide_run and round advance."""
-    _mock_supported_task_mcp_preflight(monkeypatch)
-    state = State(tmp_path / "home")
-    repo = tmp_path / "repo"
-    init_model(repo)
-    projects.create(state, "demo", repo)
+def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_advance(projection_repo, monkeypatch):
+    patch_supported_task_mcp_preflight(monkeypatch)
+    state, repo, _ = projection_repo
 
     def _fork_runner(req: dict[str, Any]) -> dict[str, Any]:
         path = req["leaf"]["path"]
@@ -4522,51 +4348,38 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     assert waiting["status"] == "awaiting_acceptance", waiting.get("stop_reason")
     run_id = waiting["run_id"]
     run_dir = state.root / "autopilot" / "runs" / run_id
-    original_doc = persistence.document(run_dir)
 
-    mutations: list[tuple[str, Any, str]] = [
-        ("strip_policy", lambda d: d.pop("projection_policy", None), "Unsupported projection_policy"),
-        ("delete_preset_map", lambda d: d["admission"].pop("preset_leaf_projections", None), "differs from the frozen preset"),
-        (
-            "weaken_propose",
-            lambda d: d["admission"]["preset_leaf_projections"].__setitem__("root/propose", "default"),
-            "differs from the frozen preset",
-        ),
-        ("empty_preset_map", lambda d: d["admission"].__setitem__("preset_leaf_projections", {}), "non-empty mapping"),
-        (
-            "dict_syntax",
-            lambda d: d["admission"]["preset_leaf_projections"].__setitem__(
-                "root/propose", {"mode": "blind_problem_brief"},
-            ),
-            "Invalid projection mode",
-        ),
-    ]
-    for label, mutate, error_pattern in mutations:
-        doc = persistence.document(run_dir)
-        mutate(doc)
-        persistence.replace_document(run_dir, doc)
-        with pytest.raises(ValueError, match=error_pattern):
+    def rejected_mutations(*, boundary=False):
+        original = persistence.document(run_dir)
+        for label, mutate, reason in (
+            ("strip_policy", lambda d: d.pop("projection_policy"), "Unsupported projection_policy"),
+            ("delete_preset_map", lambda d: d["admission"].pop("preset_leaf_projections"), "differs from the frozen preset"),
+            ("weaken_propose", lambda d: d["admission"]["preset_leaf_projections"].update({"root/propose": "default"}),
+             "differs from the frozen preset"),
+            ("empty_preset_map", lambda d: d["admission"].update(preset_leaf_projections={}), "non-empty mapping"),
+            ("dict_syntax", lambda d: d["admission"]["preset_leaf_projections"].update(
+                {"root/propose": {"mode": "blind_problem_brief"}}), "Invalid projection mode"),
+        ):
+            doc = persistence.document(run_dir)
+            if boundary:
+                doc.update(status="running", pending_decision=None)
+            mutate(doc)
+            persistence.replace_document(run_dir, doc)
+            try:
+                yield label, reason
+            finally:
+                persistence.replace_document(run_dir, original)
+
+    for label, reason in rejected_mutations():
+        with pytest.raises(ValueError, match=reason):
             engine.decide_run(State(state.root), run_id, "approve")
-        with pytest.raises(ValueError, match=error_pattern):
-            engine.decide_run(
-                State(state.root),
-                run_id,
-                "revise",
-                options=engine.DecisionOptions(note=f"retry-{label}", auto_advance=False),
-            )
-        persistence.replace_document(run_dir, original_doc)
+        with pytest.raises(ValueError, match=reason):
+            engine.decide_run(State(state.root), run_id, "revise",
+                              options=engine.DecisionOptions(note=f"retry-{label}", auto_advance=False))
 
-    # Also verify round-boundary advance_run (_advance_round_boundary -> finish_round_or_loop)
-    # and post-revise round-2 advance_run both fail closed when tampered on disk.
-    for _label, mutate, error_pattern in mutations:
-        doc = persistence.document(run_dir)
-        doc["status"] = "running"
-        doc["pending_decision"] = None
-        mutate(doc)
-        persistence.replace_document(run_dir, doc)
-        with pytest.raises(ValueError, match=error_pattern):
+    for _, reason in rejected_mutations(boundary=True):
+        with pytest.raises(ValueError, match=reason):
             engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
-        persistence.replace_document(run_dir, original_doc)
 
     revising = engine.decide_run(
         State(state.root),
@@ -4576,11 +4389,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
     )
     assert revising["status"] == "running" and revising["round"] == 2
     revise_decision_id = revising["decision_history"][-1]["decision_id"]
-    r2_orig = persistence.document(run_dir)
-    for _label, mutate, error_pattern in mutations:
-        doc = persistence.document(run_dir)
-        mutate(doc)
-        persistence.replace_document(run_dir, doc)
+    for _, error_pattern in rejected_mutations():
         with pytest.raises(ValueError, match=error_pattern):
             engine.advance_run(State(state.root), run_id, leaf_runner=_fork_runner)
         with pytest.raises(ValueError, match=error_pattern):
@@ -4595,9 +4404,11 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
                     auto_advance=False,
                 ),
             )
-        persistence.replace_document(run_dir, r2_orig)
 
-    # Non-preset-locked root (training-optimization-loop): injected admission.preset_leaf_projections fails closed on decide_run.
+
+def test_decide_rejects_injected_preset_projections_on_unlocked_workflow(projection_repo, monkeypatch):
+    patch_supported_task_mcp_preflight(monkeypatch)
+    state, repo, _ = projection_repo
     loop_head = worktree.git_head(repo)
     assert loop_head is not None
     loop_waiting = engine.start_run(
@@ -4674,53 +4485,20 @@ def test_custom_workflow_sharing_preset_root_id_does_not_collide_with_bundled_pr
         encoding="utf-8",
     )
     agent_rec = agent_definitions.import_bundle(state, agent_dir)
-    agent_ref = {
-        "kind": "agent",
-        "id": agent_rec["definition"]["id"],
-        "version": agent_rec["definition"]["version"],
-        "digest": agent_rec["digest"],
-    }
-
-    wf_dir = bundles / "custom-fork-v2"
-    wf_dir.mkdir(parents=True)
-    w_instr = b"Custom v2 workflow sharing the bundled root ID.\n"
-    (wf_dir / "instructions.md").write_bytes(w_instr)
-    (wf_dir / "workflow.json").write_text(
-        json.dumps({
-            "schema_version": 1,
-            "id": "ergora-training-optimization-fork",
-            "version": "2.0.0",
-            "description": "Custom user workflow with different leaves",
-            "resources": [
-                {"id": "wf-instr", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(w_instr).hexdigest()},
-            ],
-            "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
-            "limits": {"depth": 4, "instances": 16, "concurrency": 2, "material_bytes": 262144},
-            "inputs": ["task"],
-            "outputs": {"result": {"node": "check", "output": "result"}},
-            "nodes": [
-                {
-                    "id": "plan",
-                    "depends_on": [],
-                    "ref": agent_ref,
-                    "role": "planner",
-                    "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
-                    "inputs": {"task": {"input": "task"}},
-                },
-                {
-                    "id": "check",
-                    "depends_on": ["plan"],
-                    "ref": agent_ref,
-                    "role": "reviewer",
-                    "review_requirement": "required",
-                    "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
-                    "inputs": {"task": {"node": "plan", "output": "result"}},
-                },
-            ],
-        }),
-        encoding="utf-8",
+    agent_ref = workflow_support.ref(agent_rec, "agent")
+    plan = workflow_support.leaf("plan", agent_ref)
+    plan["role"] = "planner"
+    check = workflow_support.leaf("check", agent_ref)
+    check.update(depends_on=["plan"], review_requirement="required", inputs={"task": {"node": "plan", "output": "result"}})
+    for node in (plan, check):
+        node["permissions"]["read"] = ["definitions"]
+    doc = workflow_support.definition("ergora-training-optimization-fork", [plan, check])
+    doc["version"] = "2.0.0"
+    doc["limits"].update(depth=4, instances=16, concurrency=2)
+    bundle = workflow_support.write_bundle(
+        bundles / "custom-fork-v2", doc, "Custom v2 workflow sharing the bundled root ID.\n",
     )
-    workflow_definitions.import_bundle(state, wf_dir)
+    workflow_definitions.import_bundle(state, bundle)
 
     seen_paths: list[str] = []
 
