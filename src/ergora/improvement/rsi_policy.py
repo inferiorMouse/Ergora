@@ -242,7 +242,7 @@ def _record(state: State, owner: Path, row: dict, budget: ObserverBudget | None 
                 if selected != row["snapshot"]:
                     row["selected_digest"] = selected
                     raise ValueError("Incumbent changed before publication")
-                _confirm_replay_selection(owner, row)
+                _certify_replay_selection(owner, row)
                 budget.remaining(require_tokens=False)
                 commit()
         except (ValueError, BlockingIOError) as error:
@@ -284,10 +284,7 @@ def _check_trial(document: dict, proposal: str, report: dict) -> None:
                 raise ValueError("Trial manifest differs from the exact reserved arm")
 
 
-def _confirm_replay_selection(owner: Path, row: dict) -> None:
-    """A retry or interrupted append must prove the same winner without performing inference."""
-    if row["verdict"] != "promote":
-        return
+def _selection_inputs(owner: Path, row: dict) -> tuple[dict, Path, Path]:
     proposal = row["proposal"]
     if not re.fullmatch("[a-f0-9]{64}", proposal) or row.get("winner_arm") not in _WINNER_LABEL:
         raise ValueError("Invalid archived replay proposal or winner")
@@ -297,8 +294,14 @@ def _confirm_replay_selection(owner: Path, row: dict) -> None:
     archive = check_input_path(scratch / "trial" / "ablation.json", owner)
     if row["ablation"]["path"] != archive.relative_to(owner).as_posix():
         raise ValueError("Selected archive path differs from the reserved trial")
-    report = evaluation.ablation_report(check_input_path(scratch / "suite.json", owner), archive, row["ablation"]["sha256"])
-    _check_trial(document, proposal, report)
+    return document, check_input_path(scratch / "suite.json", owner), archive
+
+
+def _certify_replay_selection(owner: Path, row: dict) -> None:
+    """Only current evaluators may authorize a new durable selection."""
+    document, suite, archive = _selection_inputs(owner, row)
+    report = evaluation.ablation_report(suite, archive, row["ablation"]["sha256"])
+    _check_trial(document, row["proposal"], report)
     label = _WINNER_LABEL[row["winner_arm"]]
     expected = _selection_receipt(owner, archive, label, report)
     if (not report["eligible"] or report["winner_arm"] != row["winner_arm"]
@@ -308,6 +311,21 @@ def _confirm_replay_selection(owner: Path, row: dict) -> None:
     for name in ("baseline", *_WINNER_LABEL.values()):
         if name in report["receipts"] and row.get(name + "_replay") != _arm_receipt(owner, archive, name, report):
             raise ValueError("Selected replay differs from its measured case receipts")
+    write_immutable_record(archive.parent / "promotion.json", {
+        "selection_sha256": canonical_sha256(row), "suite_sha256": report["suite_sha256"],
+        "evaluator_sha256": report["evaluator_sha256"], "oracle_sha256": report["oracle_sha256"]})
+
+
+def _confirm_replay_selection(owner: Path, row: dict) -> None:
+    """Recover an already committed decision, including an interrupted ledger append."""
+    if row["verdict"] != "promote":
+        return
+    document, suite, archive = _selection_inputs(owner, row)
+    certificate = bundles.parse_json(read_raw(archive.parent / "promotion.json").decode(), "Promotion receipt", finite=True)
+    if (certificate["selection_sha256"] != canonical_sha256(row) or certificate["suite_sha256"] != document["suite"]
+            or certificate["oracle_sha256"] != document["oracle_sha256"]):
+        raise ValueError("Historical promotion receipt differs from the original winning selection")
+    evaluation.verify_promotion_archive(suite, archive, row["ablation"]["sha256"], certificate)
 
 
 def _selection_receipt(owner, archive, label, report) -> dict:
@@ -569,11 +587,14 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
         except (ValueError, OSError, KeyError, TypeError) as error:
             arms[label] = {"error": str(error)}
 
+    measurements: set[tuple[str, str]] = set()
+
     def measure(label, sample):
         evaluation.workflow_suite(suite, suite_sha)
         result = evaluation.workflow_replay(Path(manifests[label]["path"]), spec, directory / label / sample,
                                             replay, budget, limits, tool_attempts=tool_attempts,
-                                            source_composition=manifests["baseline"]["composition"], source=source)
+                                            source_composition=manifests["baseline"]["composition"], source=source,
+                                            seen_measurements=measurements)
         arms[label][sample + "_sha256"] = result["ref"]
         return result
 

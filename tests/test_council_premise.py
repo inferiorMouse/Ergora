@@ -53,10 +53,19 @@ def test_blind_council_filters_backend_specific_recall_before_both_critics(base)
     facts = {"objective": "Choose the design", "brief": "Compare both proposals", "constraints": ["read-only"],
              "inventory": {"commit": scope["commit"]}, "evidence_manifest": [{"uri": "measurements"}],
              "research_dossier": {"source_trust": "untrusted_external_evidence"}, "experiment_ledger": [{"round": 1}]}
-    digests = {lessons.common_premise_digest({**facts, "critic": critic, "backend": routes[critic],
-                                             "brief": facts["brief"] + text}) for critic, text in supplied.items()}
+    digests = {lessons.common_premise_digest({**facts, "brief": facts["brief"] + text}) for text in supplied.values()}
     assert digests == {canonical_sha256({**facts, "brief": facts["brief"] + common["text"]})}
     frozen = lessons.common_premise_digest(facts)
     assert frozen == lessons.common_premise_digest(dict(reversed(facts.items())))
     for field in facts:
         assert lessons.common_premise_digest({**facts, field: "changed"}) != frozen
+
+
+def test_common_premise_binds_every_supplied_key_including_repository_and_grant():
+    premise = {"repo_oid": "a" * 40, "grant_digest": "b" * 64, "neutral_cards_digest": "c" * 64,
+               "extra": {"nested": [1, 2]}, "backend": "shared"}
+    digest = lessons.common_premise_digest(premise)
+    assert digest == canonical_sha256(premise)
+    for key in premise:
+        assert lessons.common_premise_digest({**premise, key: "changed"}) != digest
+        assert lessons.common_premise_digest({k: v for k, v in premise.items() if k != key}) != digest

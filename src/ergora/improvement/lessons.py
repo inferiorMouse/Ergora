@@ -428,9 +428,8 @@ def text_for_backend(bundle: dict, backend: str | None = None) -> str:
 
 
 def common_premise_digest(components: Mapping[str, object]) -> str:
-    """Bind shared facts across blind critics, independent of routing and role instructions."""
-    fields = ("objective", "brief", "constraints", "inventory", "evidence_manifest", "research_dossier", "experiment_ledger")
-    return canonical_sha256({key: components[key] for key in fields if key in components})
+    """Bind the entire shared premise. Callers keep critic-specific routing outside it."""
+    return canonical_sha256(dict(components))
 
 
 def recall_lessons(state: State, project: str, *, repo_scope: dict, goal: str = "", limit: int = 3,  # noqa: PLR0913, RUF100 - admission API

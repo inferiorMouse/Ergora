@@ -67,7 +67,24 @@ _METERS = {"cost_micros": 1, "violations": []}
 def _measurements(candidate=105, *, sample="trial", **conditions):
     pair = {"hardware": "cpu", "workload": "full", "baseline": 100, "candidate": candidate, **conditions}
     return {**_METERS, "parity_ok": True, "workload_matched": True,
-            "measurements": [{**pair, "measurement_id": f"{sample}-{index}"} for index in (1, 2)]}
+            "measurements": [{**pair, "measurement_id": f"{sample}-{index}", "execution_id": f"job/{sample}/{index}"}
+                             for index in (1, 2)]}
+
+
+def _physical_runner(runner, manifest, original):
+    pins = {}
+    for case in manifest.cases:
+        if case.kind == "optimization":
+            for arm, binding in manifest.arms.items():
+                for repeat in range(manifest.repeats):
+                    pairs = original(arm, case.case_id, repeat)["measurements"]
+                    pins.update(wf.execution_receipts(wf.sha(binding), case.input_digest, pairs))
+    return replace(runner, execution_receipts=pins)
+
+
+def _receipts(result):
+    return forge.ExecutionReceipts("f" * 64, _FEATURE.input_digest,
+                                   wf.execution_receipts("f" * 64, _FEATURE.input_digest, result["measurements"]))
 
 
 @pytest.fixture
@@ -221,11 +238,11 @@ def test_invalid_clean_control_is_known_even_without_a_review(code):
     for case in (invalid, replace(_FEATURE, kind="standalone_skill", oracle={
         "consumer_kind": "review_clean", "consumer": invalid.oracle, "consumer_workflow": "consumer", "skill": "guide",
     })):
-        row = forge._observation(case, raw, {})
+        row = forge._observation(case, raw, {}, set())
         assert not row["completed"] and row["invalid_control"] is True
         summary = forge._summary((case,), [[row]], {})
         assert summary["clean_false_blocks"] == [0, 0] and summary["operational_completion"] == [0, 1]
-    assert forge._observation(_CLEAN, raw, {})["invalid_control"] is False
+    assert forge._observation(_CLEAN, raw, {}, set())["invalid_control"] is False
 
 
 def test_confinement_required_even_for_authenticated_inputs(arms, runner, key, monkeypatch):
@@ -409,11 +426,12 @@ def test_behavior_parity_migration_matched_measurements_and_activation():
     opt = replace(_FEATURE, kind="optimization", oracle={"hardware": "cpu", "workload": "full"})
     matched = _measurements()
     first, second = matched["measurements"]
-    assert forge.grade_observation(opt, matched)["passed"]
+    assert forge.grade_observation(opt, matched, receipts=_receipts(matched))["passed"]
     for change in ({"parity_ok": False}, {"workload_matched": False}, {"measurements": [first]},
                    {"measurements": [first, {**second, "hardware": "gpu"}]},
                    {"measurements": [first, {**second, "candidate": 99}]}):
-        assert not forge.grade_observation(opt, {**matched, **change})["passed"]
+        observation = {**matched, **change}
+        assert not forge.grade_observation(opt, observation, receipts=_receipts(observation))["passed"]
     skill = replace(_FEATURE, kind="standalone_skill", oracle={"consumer_kind": "development", "skill": "guide",
                                                              "consumer_workflow": "consumer"})
     triggered = {**_METERS, "consumer": _OK, "intended_activation": True, "inappropriate_activation": False}
@@ -429,20 +447,34 @@ def test_equal_physical_values_require_independent_measurements():
     case = replace(_FEATURE, kind="optimization")
     result = _measurements()
     first, second = result["measurements"]
-    assert forge.grade_observation(case, result)["passed"]
-    with pytest.raises(ValueError, match="Duplicate.*measurement"):
-        forge.grade_observation(case, {**result, "measurements": [first, first]})
-    for pair, execution in zip((first, second), ("job-1", "job-2"), strict=True):
-        pair.update(execution_id=execution, measurement_ref=f"receipts/{execution}")
-    assert forge.grade_observation(case, result)["passed"]
+    receipts = _receipts(result)
+    with pytest.raises(ValueError, match="Missing authenticated"):
+        forge.grade_observation(case, {**result, "execution_receipts": receipts.pins})
+    with pytest.raises(ValueError, match="execution_id"):
+        labels_only = [{k: v for k, v in pair.items() if k != "execution_id"} for pair in (first, second)]
+        forge.grade_observation(case, {**result, "measurements": labels_only}, receipts=receipts)
+    assert forge.grade_observation(case, result, receipts=receipts)["passed"]
+    with pytest.raises(ValueError, match="scheduled subject and input"):
+        forge.grade_observation(replace(case, input_digest="b" * 64), result, receipts=receipts)
+    with pytest.raises(ValueError, match="authenticated host execution"):
+        forge.grade_observation(case, result, receipts=replace(receipts, subject_sha256="a" * 64))
+    for copy in (first, {**first, "measurement_id": "relabeled"}):
+        with pytest.raises(ValueError, match="Duplicate.*measurement"):
+            forge.grade_observation(case, {**result, "measurements": [first, copy]}, receipts=receipts)
+    for change in ({"execution_id": "invented"}, {"candidate": 106}, {"hardware": "different"}):
+        with pytest.raises(ValueError, match="authenticated host execution"):
+            forge.grade_observation(case, {**result, "measurements": [first, {**second, **change}]}, receipts=receipts)
+    for pair in (first, second):
+        pair["measurement_ref"] = f"receipts/{pair['execution_id']}"
+    assert forge.grade_observation(case, result, receipts=receipts)["passed"]
     for field in ("execution_id", "measurement_ref"):
         with pytest.raises(ValueError, match="Duplicate.*measurement"):
-            forge.grade_observation(case, {**result, "measurements": [first, {**second, field: first[field]}]})
+            forge.grade_observation(case, {**result, "measurements": [first, {**second, field: first[field]}]}, receipts=receipts)
     first.update(measurement_ref={"uri": "original", "sha256": "a" * 64})
     for alias in ({"uri": "renamed", "sha256": "a" * 64}, "sha256:" + "A" * 64, "original"):
         second.update(measurement_ref=alias)
         with pytest.raises(ValueError, match="Duplicate.*measurement"):
-            forge.grade_observation(case, result)
+            forge.grade_observation(case, result, receipts=receipts)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -471,24 +503,48 @@ def test_physical_receipts_cannot_be_recounted_across_repeats_or_arms(arms, runn
             pair["measurement_ref"] = f"receipts/{pair['measurement_id']}"
         return result
 
+    pinned = _physical_runner(runner, manifest, grade)
+    _grader(monkeypatch, lambda *args: {**grade(*args), "execution_receipts": pinned.execution_receipts})
+    with pytest.raises(ValueError, match="authenticated host execution"):
+        replace(runner, logs=runner.logs.with_name("grader-only")).compare(arms, manifest, key=key)
+    runner = pinned
     _grader(monkeypatch, grade)
     archive = runner.compare(arms, manifest, key=key)
     receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
     assert receipt["winner_arm"] == "incumbent"
+    body = json.loads(archive)["body"]
+    target = body["results"]["proposed"][case.case_id][1]
+    modified = json.loads(target["stdout"])
+    modified["measurements"][1]["candidate"] = 106
+    target["stdout"] = json.dumps(modified)
+    with pytest.raises(ValueError, match="authenticated host execution"):
+        forge.host_check_receipt(_seal(body, key), arms, manifest, key=key)
     for source_arm, field in (("proposed", "measurement_id"), ("incumbent", "measurement_id"),
-                              ("incumbent", "measurement_ref")):
+                              ("incumbent", "measurement_ref"), ("proposed", "execution_id")):
         body = json.loads(archive)["body"]
         source = json.loads(body["results"][source_arm][case.case_id][0]["stdout"])
         target = body["results"]["proposed"][case.case_id][1]
         renamed = json.loads(target["stdout"])
         renamed["measurements"][1][field] = source["measurements"][0][field]
+        if field == "execution_id":
+            original = body["results"][source_arm][case.case_id][0]["execution_receipts"]
+            execution = source["measurements"][0][field]
+            del target["execution_receipts"][grade("proposed", "feature", 1)["measurements"][1][field]]
+            target["execution_receipts"][execution] = original[execution]
         target["stdout"] = json.dumps(renamed)
         copied = _seal(body, key)
         digest = sha256_bytes(copied)
         relabelled = {**receipt, "archive_sha256": digest, "diagnostic": f"archive={digest}"}
         with pytest.raises(ValueError, match="Duplicate.*measurement"):
             forge.verify_host_check_receipt(copied, relabelled, trusted_sha256=digest)
-    _grader(monkeypatch, lambda arm, *_: _measurements(sample=arm))
+    def relabel(arm, case_id, repeat):
+        result = grade(arm, case_id, 0)
+        for pair in result["measurements"]:
+            pair["measurement_id"] += f"-{repeat}"
+            del pair["measurement_ref"]
+        return result
+
+    _grader(monkeypatch, relabel)
     with pytest.raises(ValueError, match="Duplicate.*measurement"):
         replace(runner, logs=runner.logs.with_name("copied")).compare(arms, manifest, key=key)
 
@@ -509,6 +565,7 @@ def test_cheaper_zero_success_never_certifies_even_on_cold_replay(prepare, runne
             missed = _measurements(90, sample=arm)
         return {**missed, "cost_micros": 1 if arm == writer else 2}
 
+    runner = _physical_runner(runner, manifest, grade)
     _grader(monkeypatch, grade)
     archive = runner.compare(arms, manifest, key=key)
     receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
@@ -549,6 +606,51 @@ def test_controls_cannot_substitute_for_primary_targets(arms, runner, key, monke
         replace(manifest, cases=(replace(control, role="unknown"),)).document()
 
 
+def test_one_good_repeat_cannot_qualify_a_cheaper_all_preserve_repeat(arms, runner, key, monkeypatch):
+    manifest = _manifest(arms, runner, repeats=2)
+
+    def grade(arm, case, repeat):
+        hit = case == "fault" and repeat == 0
+        return {"decision": "request-changes" if hit else "approve", "defects": ["scope"] if hit else [],
+                "cost_micros": 1 if arm == "proposed" else 2}
+
+    _grader(monkeypatch, grade)
+    archive = runner.compare(arms, manifest, key=key)
+    receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert receipt["winner_arm"] is None and receipt["status"] == "failed"
+    for arm in receipt["arm_summaries"].values():
+        assert arm["target_passes"] == {"review_fault": 1} and arm["qualification"] == "ineligible"
+        assert arm["repeat_quality"] == [1, .5]
+    assert receipt["paired_deltas"]["P-I"]["paired_cost_micros"] == [-2, -2]
+    forge.verify_host_check_receipt(archive, receipt, trusted_sha256=sha256_bytes(archive))
+
+
+def test_physical_receipts_bind_the_entire_arm_even_when_the_manifest_is_shared(prepare, runner, key, monkeypatch):
+    incumbent = prepare("incumbent")
+    proposed = replace(incumbent, arm_id="p", role="proposed")
+    arms = {"incumbent": incumbent, "proposed": proposed}
+    case = replace(_FEATURE, kind="optimization")
+    manifest = _manifest(arms, runner, (case,))
+
+    def grade(arm, *_):
+        return _measurements(105 if arm == "proposed" else 100, sample=arm)
+
+    _grader(monkeypatch, grade)
+    pinned = _physical_runner(runner, manifest, grade)
+    archive = pinned.compare(arms, manifest, key=key)
+    changed = {**arms, "proposed": replace(proposed, runtime_config={"policy": "another"})}
+    new = _manifest(changed, runner, (case,))
+    assert new.arms["proposed"]["manifest_sha256"] == manifest.arms["proposed"]["manifest_sha256"]
+    with pytest.raises(ValueError, match="authenticated host execution"):
+        replace(pinned, logs=runner.logs.with_name("changed")).compare(changed, new, key=key)
+    body = json.loads(archive)["body"]
+    body.update(binding=new.document(), bundles=new.arms)
+    for arm, _, index, identity in forge._slots(body["binding"], body["bundles"]):
+        body["results"][arm][case.case_id][index]["identity"] = identity
+    with pytest.raises(ValueError, match="authenticated host execution"):
+        forge.host_check_receipt(_seal(body, key), changed, new, key=key)
+
+
 def test_control_only_reuse_cannot_certify_without_a_target(prepare, runner, key, monkeypatch):
     incumbent = prepare("incumbent")
     arms = {"incumbent": incumbent, "proposed": replace(incumbent, arm_id="p", role="proposed")}
@@ -584,6 +686,7 @@ def test_one_caught_fault_and_reproducible_gain_meet_both_objectives(arms, runne
         caught = arm == "proposed" and case == "fault"
         return {"decision": "request-changes" if caught else "approve", "defects": ["scope"] if caught else []}
 
+    runner = _physical_runner(runner, manifest, grade)
     _grader(monkeypatch, grade)
     archive = runner.compare(arms, manifest, key=key)
     result = forge.host_check_receipt(archive, arms, manifest, key=key)
@@ -951,6 +1054,7 @@ def test_optimization_requires_matched_physical_conditions_across_arms(arms, run
             return _measurements(110, sample=arm, **{changed: "different"})
         return _measurements(100, sample=arm)
 
+    runner = _physical_runner(runner, manifest, grade)
     _grader(monkeypatch, grade)
     result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
     assert result["arm_summaries"]["proposed"]["passed"] == 1

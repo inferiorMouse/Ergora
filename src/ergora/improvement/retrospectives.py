@@ -445,7 +445,8 @@ def _required_outputs(root: dict) -> set[str]:
     return root["outputs"].keys() - set(root.get("completion", {}).get("optional_outputs", ()))
 
 
-def _port_providers(graph: dict, consumer: str = "root", *, flow_map: str | None = None) -> dict[tuple, str]:
+def port_providers(graph: dict, consumer: str = "root", *, flow_map: str | None = None,
+                   include_optional: bool = False) -> dict[tuple, str]:
     """Resolve public outputs, leaf inputs or a required FlowMap through nested scopes and joins."""
     nodes = {n["path"]: n for n in graph["instances"]}
     result = {}
@@ -479,7 +480,7 @@ def _port_providers(graph: dict, consumer: str = "root", *, flow_map: str | None
         # A FlowMap names an enclosing workflow input, independently of the leaf's task port.
         visit(node["parent"], {"input": flow_map}, (flow_map,))
     elif consumer == "root":
-        for name in _required_outputs(node):
+        for name in node["outputs"] if include_optional else _required_outputs(node):
             visit("root", node["outputs"][name], (name,))
     else:
         for name, binding in node["inputs"].items():
@@ -493,7 +494,7 @@ def _flow_map_obligations(composition: dict, graph) -> dict:
     for leaf in graph.leaves:
         path = leaf["path"]
         if port := nodes[path].get("required_flow_map"):
-            providers = _port_providers(composition, path, flow_map=port)
+            providers = port_providers(composition, path, flow_map=port)
             sources = {source: (nodes[source].get("ref"), nodes[source].get("role"), nodes[source].get("capability"),
                                 source in graph.ancestry[path]) for source in providers.values() if source != "root"}
             obligations[path] = (leaf["role"], leaf["ref"], port, providers, sources)
@@ -524,7 +525,7 @@ def _review_obligations(composition: dict, leaves: list[dict], ancestry: dict, o
         # A final independent approval must still cover every side-effecting agent.
         if writers and writers <= ancestry[path]:
             obligations[check, "all_writers"] += 1
-        received = set(_port_providers(composition, path).values())
+        received = set(port_providers(composition, path).values())
         for field, provider in outputs.items():
             if provider == path or provider in ancestry[path]:
                 obligations[check, field] += 1
@@ -629,7 +630,7 @@ def validate_revision(before: dict, after: dict, *, projections: dict | None = N
             or new_root["inputs"].keys() - old_root["inputs"].keys()
             or old_root.get("response_contract") != new_root.get("response_contract")):
         raise ValueError("Required externally observable workflow ports or response contract changed")
-    original, revised = _port_providers(before), _port_providers(after)
+    original, revised = port_providers(before), port_providers(after)
     if original.keys() - revised.keys():
         raise ValueError("Required output dependency or independent verification source changed")
     old = graph_contracts.verify_compiled_roles(before)

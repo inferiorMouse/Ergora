@@ -15,14 +15,14 @@ from fixtures.git_support import commit_files, init_git_repo
 from fixtures.review_support import install_review_fork
 
 from ergora.agents.workflows import replay
-from ergora.autopilot.coordination import engine
+from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects, validation
 from ergora.definitions import agents, graph_contracts, workflows
 from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.improvement import evaluation, retrospectives, rsi_policy
 from ergora.improvement import template_forge_eval as forge
-from ergora.review import tiering
+from ergora.review import findings, tiering
 
 _PINS = {"model_revision": "frozen-revision", "reasoning_mode": "deliberate", "effort": "high"}
 _POLICY = {"score_tolerance": 0, "latency_tolerance_seconds": 60, "max_leaf_tokens": 100}
@@ -173,14 +173,14 @@ def _arm(score, tokens=300, **fields):
 @pytest.mark.parametrize("failure", ["required", "clean"])
 def test_repaired_mandatory_failure_beats_disqualified_incumbent_before_burden(failure):
     policy = {**_POLICY, "max_cost": 100, "max_incremental_cost": 10, "pairs": [["fault", "clean"]]}
-    broken = _arm(.75, 90, failed=[failure], required_failures=[failure] if failure == "required" else [])
-    fixed = _arm(.75, 100)
+    broken = _arm(.75, 90, hits=["fault"], failed=[failure], required_failures=[failure] if failure == "required" else [])
+    fixed = _arm(.75, 100, hits=["fault"])
     repair = evaluation.assess_ablation(policy, {"baseline": broken, "candidate": fixed}, [])
     assert repair["winner_arm"] == "proposed" and repair["comparative_verdict"] == "quality_gain"
     assert repair["deltas"]["score"] == 0 and repair["deltas"]["cost"] == 10
     reverse = evaluation.assess_ablation(policy, {"baseline": fixed, "candidate": broken}, [])
     assert reverse["winner_arm"] == "incumbent"
-    for ineligible in (broken, _arm(.75, 101), _arm(.75, 91, metrics={**fixed["metrics"], "authorized": False})):
+    for ineligible in (broken, _arm(.75, 101, hits=["fault"]), {**fixed, "metrics": {**fixed["metrics"], "authorized": False}}):
         report = evaluation.assess_ablation(policy, {"baseline": broken, "candidate": ineligible}, [])
         assert not report["eligible"] and report["winner_arm"] is None
 
@@ -220,6 +220,10 @@ def test_failed_confirmation_cannot_win_if_the_other_challenger_overspends(failu
     for faster in ("candidate", "simplified"):
         other = "simplified" if faster == "candidate" else "candidate"
         arms = {"baseline": _arm(.5, 90), faster: _timed_arm(90, 5, (90, 5)), other: _timed_arm(90, 10, (110, 10))}
+        for arm in arms.values():
+            arm["hits"] = ["fault"]
+            if "repeat" in arm:
+                arm["repeat"]["hits"] = ["fault"]
         repeat = arms[faster]["repeat"]
         repeat["failed"] = [failure]
         if failure == "required":
@@ -241,8 +245,8 @@ def test_no_exhaustive_deletions_or_unanimous_retention_veto(revision, tmp_path)
 
 
 def test_prior_family_sentinel_protects_successes_even_with_higher_aggregate_quality():
-    policy = {**_POLICY, "cases": [{"id": "earlier-review", "protected": True},
-                                   {"id": "new-development"}, {"id": "new-optimization"}]}
+    policy = {**_POLICY, "cases": [{"id": name, "protected": True, "quality": {"answer": "ok"}}
+                                   for name in ("earlier-review", "new-development", "new-optimization")]}
     old = _arm(1/3, scores={"earlier-review": 1, "new-development": 0, "new-optimization": 0})
     new = _arm(2/3, scores={"earlier-review": 0, "new-development": 1, "new-optimization": 1})
     report = evaluation.assess_ablation(policy, {"baseline": old, "candidate": new}, [])
@@ -278,6 +282,199 @@ def _paired(spec):
             spec["cases"].append({"id": name, "split": split, "lineage": split, "input": {"repo": split, "task": name},
                                   "required": {"result": {"decision": "approve"}}, "quality": {"answer": {"summary": action}}})
         spec["pairs"].append(pair)
+
+
+def test_all_preserve_cannot_win_ablation_even_with_cheaper_simplification_or_deletion():
+    spec: dict = dict(_POLICY)
+    _paired(spec)
+    faults, controls = zip(*spec["pairs"], strict=True)
+
+    def preserve(cost):
+        scores = {c["id"]: int(c["id"] in controls) for c in spec["cases"]}
+        return _arm(.5, cost, hits=[], failed=list(faults), correct_controls=list(controls), scores=scores)
+
+    arms = {"baseline": preserve(100), "candidate": preserve(50)}
+    report = evaluation.assess_ablation(spec, arms, [])
+    assert report["complete"] and not report["eligible"] and report["winner_arm"] is None
+    assert report["comparative_verdict"] == "no_qualified_improvement"
+    assert report["comparisons"]["P-I"]["verdict"] == "ineligible"
+    assert report["deltas"]["score"] == 0 and report["deltas"]["cost"] == -50
+    assert not evaluation.workflow_verdict(arms["baseline"]["metrics"], arms["candidate"]["metrics"], spec)[0]
+    arms.update({"simplified": preserve(40), "deletion-0": preserve(30)})
+    report = evaluation.assess_ablation(spec, arms, [{"section": "checks"}])
+    assert all(arm["target_passes"] == {"review_fault": 0} for arm in report["arms"].values())
+    assert all(c["verdict"] == "ineligible" for c in report["comparisons"].values())
+    assert report["units"][0]["verdict"] != "prune" and report["winner_arm"] is None
+    for label in arms:
+        arms[label] = _arm(1, 20, hits=list(faults), scores=dict.fromkeys(arms[label]["scores"], 1), repeat=arms[label])
+    report = evaluation.assess_ablation(spec, arms, [{"section": "checks"}])
+    assert not report["eligible"] and report["winner_arm"] is None
+    assert all(arm["qualification"] == "ineligible" for arm in report["arms"].values())
+
+
+def test_nonpaired_controls_and_other_objectives_cannot_hide_zero_target_passes():
+    cases = [{"id": kind, "quality": {"result": {"oracle": kind}}}
+             for kind in ("development", "review_clean", "optimization")]
+    scores = {"development": 1, "review_clean": 1, "optimization": 0}
+    arms = {"baseline": _arm(2/3, 100, scores=scores), "candidate": _arm(2/3, 50, scores=scores)}
+    report = evaluation.assess_ablation({**_POLICY, "cases": cases}, arms, [])
+    assert report["winner_arm"] is None and not report["eligible"]
+    assert report["arms"]["candidate"]["target_passes"] == {"development": 1, "optimization": 0}
+    assert report["deltas"]["cost"] == -50
+
+
+def test_structure_and_clean_controls_alone_are_not_workflow_targets():
+    cases = [{"id": "required-only", "required": {"result": {}}},
+             {"id": "shape", "quality": {"result": {}}},
+             {"id": "nested", "quality": {"result": {"artifacts": {}}}},
+             {"id": "prose", "quality": {"result": {"summary": "optional prose", "artifacts": {}}}},
+             {"id": "clean", "quality": {"result": {"oracle": "review_clean"}}},
+             {"id": "control", "quality": {"answer": {"summary": "preserve"}}, "role": "control"}]
+    scores = {case["id"]: 1 for case in cases}
+    arms = {"baseline": _arm(1, 100, scores=scores), "candidate": _arm(1, 50, scores=scores)}
+    report = evaluation.assess_ablation({**_POLICY, "cases": cases}, arms, [])
+    assert report["winner_arm"] is None and not report["eligible"]
+    assert all(not arm["target_passes"] for arm in report["arms"].values())
+    assert report["deltas"]["cost"] == -50
+
+
+@pytest.mark.parametrize("field,joined", [("summary", False), ("decision", False), ("summary", True), ("decision", True)])
+def test_unpaired_intervention_and_clean_actions_cannot_share_target_credit(field, joined):
+    cases = []
+    for action, decision in (("intervene", "request-changes"), ("preserve", "approve")):
+        result = {field: action if field == "summary" else decision}
+        target = {"root/sub": {"result": result}} if joined else result
+        cases.append({"id": action, "quality": {"answer": target}})
+    scores = {"preserve": 1, "intervene": 0}
+    arms = {"baseline": _arm(.5, 100, scores=scores), "candidate": _arm(.5, 50, scores=scores)}
+    report = evaluation.assess_ablation({**_POLICY, "cases": cases}, arms, [])
+    assert report["winner_arm"] is None and not report["eligible"]
+    assert report["arms"]["candidate"]["target_passes"] == {"review_fault": 0}
+
+
+@pytest.mark.parametrize("evidence", [0, False, "correct", [], [{"file": "example.py"}]])
+def test_concrete_nonreview_quality_assertions_can_qualify(evidence):
+    cases = [{"id": "target", "quality": {"answer": {"artifacts": {"response": evidence}}}}]
+    arms = {"baseline": _arm(1, 100, scores={"target": 1}), "candidate": _arm(1, 50, scores={"target": 1})}
+    report = evaluation.assess_ablation({**_POLICY, "cases": cases}, arms, [])
+    assert report["eligible"] and report["comparative_verdict"] == "parsimony_gain"
+
+
+def _paired_observer(revision, tmp_path, *, detect):
+    state, source, spec, _ = revision
+    _paired(spec)
+    spec["subtraction_probes"] = []
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    suite = tmp_path / "suite.json"
+    suite.write_text(json.dumps(spec))
+    checked = workflows.inspect_manifest(source, material=True)
+    root = checked["manifest"]["root"]
+    leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
+
+    def read(_state, project, run, _snapshot):
+        return {"project": project, "run": run, "root": root, "manifest": str(source),
+                "leaf_projections": _projections.validate_run_projections({"leaves": leaves}),
+                "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
+
+    def send(req):
+        if req["operation"] == "observe":
+            patch = {**_PROPOSED, "after": "Check."}
+            return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": patch}, "tokens": 10}
+        cheaper = "Check." in req["prompt"]
+        action = "intervene" if detect and cheaper and "-intervene" in req["prompt"] else "preserve"
+        result = {"summary": action, "artifacts": {"response": "ok"}}
+        if req["instance"] == "root/plan":
+            result["summary"] = "task-intervene" if "-intervene" in req["prompt"] else "task-preserve"
+        if req["instance"] == "root/inspect":
+            result["decision"] = "approve"
+        return {"response": result, "tokens": 5 if cheaper else 10, **_PINS}
+
+    proposal = rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
+                                  wall_share=1, cost_share=1, read=read, send=send)
+    row = rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read, replay=_run_replay(send))
+    ledger, = state.root.rglob("observer-results.jsonl")
+    return row, suite, ledger
+
+
+def test_rsi_never_promotes_cheaper_all_preserve_despite_equal_half_quality(revision, tmp_path):
+    state, _, _, _ = revision
+    row, suite, ledger = _paired_observer(revision, tmp_path, detect=False)
+    assert row["verdict"] == "no-change" and row["winner_arm"] is None
+    assert row["selected_digest"] == row["snapshot"] and "replay_selection" not in row
+    assert row["comparative_verdict"] == "no_qualified_improvement"
+    assert rsi_policy._best(state, ledger.parent, row) == row["snapshot"]
+    report = evaluation.ablation_report(suite, ledger.parent / row["ablation"]["path"], row["ablation"]["sha256"])
+    assert report["complete"] and not report["eligible"] and report["deltas"]["cost"] < 0
+    for arm in report["arms"].values():
+        assert arm["metrics"]["score"] == .5 and arm["metrics"]["cost"] > 0
+        assert not arm["required_failures"] and len(arm["correct_controls"]) == len(_SPLITS)
+        assert arm["hits"] == [] and arm["qualification"] == "ineligible"
+
+
+@pytest.mark.parametrize("upgrade", ["evaluator", "oracle"])
+def test_historical_winner_survives_upgrade_but_stale_evidence_cannot_recertify(revision, tmp_path, monkeypatch, upgrade):
+    state, _, _, _ = revision
+    row, suite, ledger = _paired_observer(revision, tmp_path, detect=True)
+    assert row["verdict"] == "promote" and row["winner_arm"] == "proposed", row
+    owner = ledger.parent
+    archive = owner / row["ablation"]["path"]
+    selected = row["selected_digest"]
+    receipt = archive.with_name("promotion.json")
+    original = json.loads(receipt.read_bytes())
+    assert original["evaluator_sha256"] == sha256_bytes(Path(evaluation.__file__).read_bytes())
+    assert original["oracle_sha256"] == sha256_bytes(Path(forge.__file__).read_bytes())
+    module, digest = ((evaluation, "workflow_evaluator_sha256") if upgrade == "evaluator"
+                      else (forge, "workload_oracle_sha256"))
+    monkeypatch.setattr(module, digest, lambda: "a" * 64)
+    with pytest.raises(ValueError, match=upgrade):
+        evaluation.ablation_report(suite, archive, row["ablation"]["sha256"])
+    with monkeypatch.context() as historical:
+        historical.setattr(evaluation, "ablation_report", lambda *_: pytest.fail("History regraded the winner"))
+        assert rsi_policy._best(state, owner, row) == selected
+        assert rsi_policy.verify(state, "demo", row["proposal"], suite, row["snapshot"], read=None, replay=None) == row
+        # A crash after the durable append intent must recover the same row even across an upgrade.
+        committed = ledger.read_bytes()
+        intent = owner / "pending.json"
+        intent.write_text(json.dumps({"offset": 0, "row": row}))
+        ledger.write_bytes(committed[:15])
+        assert rsi_policy.verify(state, "demo", row["proposal"], suite, row["snapshot"], read=None, replay=None) == row
+        assert not intent.exists() and ledger.read_bytes() == committed
+
+    # A new observation must see the original selection. Drift after reservation blocks its own certification.
+    source = owner / row["replay_selection"]["path"]
+    checked = workflows.inspect_manifest(source, material=True)
+    leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
+    updated = tmp_path / "current-suite.json"
+    updated.write_text(json.dumps({**json.loads(suite.read_bytes()), "evaluator_sha256": evaluation.workflow_evaluator_sha256()}))
+
+    def read(_state, project, run, _snapshot):
+        return {"project": project, "run": run, "root": checked["manifest"]["root"], "manifest": str(source),
+                "leaf_projections": _projections.validate_run_projections({"leaves": leaves}),
+                "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
+
+    def propose(req):
+        assert req["history"] == [row] and req["snapshot"] == selected
+        return {"response": {"run": req["run"], "snapshot": selected,
+                             "patch": {**_PROPOSED, "before": "Check."}}, "tokens": 10}
+
+    proposal = rsi_policy.observe(state, "demo", "next", selected, updated, wall_share=1, cost_share=1, read=read, send=propose)
+    assert proposal["proposal"], proposal
+    monkeypatch.setattr(module, digest, lambda: "b" * 64)
+    stale = rsi_policy.verify(state, "demo", proposal["proposal"], updated, selected, read=read,
+                              replay=lambda *_: pytest.fail("Stale evidence reached replay"))
+    assert stale["verdict"] == "no-change" and stale["selected_digest"] == selected
+    assert upgrade in stale["reason"] and "changed" in stale["reason"]
+    assert json.loads(receipt.read_bytes()) == original
+    receipt.write_text(json.dumps({**original, upgrade + "_sha256": "b" * 64}))
+    with pytest.raises(ValueError, match="receipt|evaluator|oracle"):
+        rsi_policy._best(state, owner, row)
+    receipt.write_text(json.dumps(original))
+    assert rsi_policy._best(state, owner, row) == selected
+    (archive.parent / "baseline/replay/0/observed.json").write_text("{}")
+    with pytest.raises(ValueError, match="observation"):
+        rsi_policy._best(state, owner, row)
 
 
 @pytest.mark.parametrize("winner,paired", [("simplified", True), ("simplified", False), ("proposed", True), ("proposed", False)])
@@ -513,6 +710,130 @@ def test_actual_joined_engineering_review_scores_defects_and_disposition_indepen
     assert not rejected["complete"] and "Incomplete engineering review evidence" in rejected["reason"]
 
 
+def test_replay_and_production_interpret_the_same_frozen_review_contract(base, tmp_path):
+    source, name = _preset(base, "engineering-review", workflow=tiering.COMPACT_WORKFLOW_ID)
+    checked = workflows.inspect_manifest(source, material=True)
+    composition = checked["composition"]
+    run = {"workflow": {**composition["root"], **findings.response_binding(composition), "preset": "engineering-review"},
+           "leaves": _scheduler.extract_leaves(composition)}
+    spec = _suite(name, workload_class="review_only")
+    path = "root/correctness-and-tests"
+    location = {"file": "consumer.py", "line": 17}
+    finding = {**location, "severity": "P1", "axis": "test-quality", "summary": "Missing check", "fix": "Check inputs",
+               "trigger": "empty list"}
+    valid = {"findings": [finding], "evidence": ["case"], "limitations": []}
+    target = {"oracle": "review_fault", "required_defects": ["missing"], "defect_locations": {"missing": location}}
+    for case in spec["cases"]:
+        case.update(required={"result": {}}, quality={"result": target})
+
+    def send(req):
+        report = {"decision": "approve", "artifacts": {"response": json.dumps({**valid, "findings": []})}}
+        if req["instance"] == path:
+            report = {"decision": verdict, "artifacts": {"response": response}}
+        return {"response": {"summary": "Review completed", **report}, "tokens": 10, **_PINS}
+
+    for index, (response, verdict, invalid) in enumerate((
+        (json.dumps(valid), "request-changes", False),
+        (json.dumps({**valid, "findings": [{**finding, "axis": "architecture"}]}), "request-changes", True),
+        (json.dumps({"findings": [finding]}), "request-changes", True),
+        ("not JSON", "approve", True),
+        (json.dumps(valid), "approve", True),
+    )):
+        _, gap = findings.interpret_leaf(run, path, response, verdict)
+        assert gap is invalid
+        trial = _run(source, spec, tmp_path / str(index), _run_replay(send))
+        assert trial["complete"] is not gap, trial
+        if gap:
+            assert f"Incomplete engineering review evidence at {path}" in trial["reason"]
+        else:
+            assert trial["scores"] == [1, 1, 1]
+    # A generic structural check must not let the last contradictory approval bypass the contract.
+    for case in spec["cases"]:
+        case["quality"] = {"result": {}}
+    trial = _run(source, spec, tmp_path / "structural", _run_replay(send))
+    assert not trial["complete"] and f"Incomplete engineering review evidence at {path}" in trial["reason"]
+
+
+def _direct_review_manifest(base, *, joined=False, passthrough=False):
+    state, reviewer, folder = base
+    doc = wf.definition("direct-review", [wf.leaf("architecture", reviewer)])
+    doc["response_contract"] = graph_contracts.ENGINEERING_REVIEW_CONTRACT
+    if passthrough:
+        doc["outputs"]["result"] = {"input": "task"}
+    reference = wf.ref(wf.imported(base, doc), "workflow")
+    if joined:
+        doc = wf.definition("outer-review", [wf.child("sub", reference),
+                                             {"id": "gather", "join": "all", "depends_on": ["sub"]}])
+        wf.imported(base, doc)
+    source = folder / "manifest"
+    workflows.prepare_manifest(state.root, doc["id"], doc["version"], wf.grant(), source)
+    return source, _suite(doc["id"], workload_class="review_only")
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_direct_review_export_uses_the_bound_leaf_for_adjudication(base, tmp_path, joined):
+    source, spec = _direct_review_manifest(base, joined=joined)
+    location = {"file": "consumer.py", "line": 17}
+    target = {"oracle": "review_fault", "required_defects": ["missing"], "defect_locations": {"missing": location}}
+    for case in spec["cases"]:
+        case.update(required={"result": {}}, quality={"result": target})
+
+    def send(req):
+        issue = {**location, "severity": "P1", "axis": axis, "summary": "Missing check",
+                 "fix": "Check inputs", "trigger": "empty list"}
+        payload = json.dumps({"findings": [issue], "evidence": ["case"], "limitations": []})
+        return {"response": {"summary": "Check inputs", "decision": "request-changes", "artifacts": {"response": payload}},
+                "tokens": 10, **_PINS}
+
+    axis = "architecture"
+    trial = _run(source, spec, tmp_path / "direct", _run_replay(send))
+    assert trial["complete"] and trial["scores"] == [1, 1, 1], trial
+    axis = "correctness"
+    trial = _run(source, spec, tmp_path / "wrong-axis", _run_replay(send))
+    assert not trial["complete"] and "Incomplete engineering review evidence" in trial["reason"]
+
+
+def test_paired_reviewer_cannot_echo_the_target_while_approving_every_fault(base, tmp_path):
+    state, _, _ = base
+    source, spec = _direct_review_manifest(base)
+    _paired(spec)
+    spec["subtraction_probes"] = []
+    for case in spec["cases"]:
+        case["required"] = {"result": {}}
+        case["quality"] = {"result": case["quality"]["answer"]}
+    suite = tmp_path / "suite.json"
+    suite.write_text(json.dumps(spec))
+    calls = 0
+
+    def send(req):
+        nonlocal calls
+        calls += 1
+        summary = "intervene" if "-intervene" in req["prompt"] else "preserve"
+        payload = json.dumps({"findings": [], "evidence": ["case"], "limitations": []})
+        result = {"summary": summary, "decision": "approve", "artifacts": {"response": payload}}
+        return {"response": result, "tokens": 10 if calls <= len(spec["cases"]) else 5, **_PINS}
+
+    trial = rsi_policy.measure_template_trial(
+        state, source, source, suite, tmp_path / "trial", _run_replay(send),
+        rsi_policy.ObserverBudget.from_task(90, 10000, 1, 1), {**_LIMITS, "endpoint": spec["replay_endpoint"]}, tool_attempts={})
+    report = evaluation.ablation_report(suite, Path(trial["path"]), trial["sha256"])
+    assert report["complete"] and not report["eligible"] and report["winner_arm"] is None
+    assert report["deltas"]["cost"] == -30
+    for arm in report["arms"].values():
+        assert arm["metrics"]["score"] == .5 and not arm["hits"] and not arm["false_alarms"]
+        assert len(arm["correct_controls"]) == len(_SPLITS) and arm["qualification"] == "ineligible"
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_review_quality_must_come_from_an_actual_reviewer(base, joined):
+    source, spec = _direct_review_manifest(base, joined=joined, passthrough=True)
+    _paired(spec)
+    for case in spec["cases"]:
+        case["quality"] = {"result": case["quality"]["answer"]}
+    with pytest.raises(ValueError, match="must come from reviewer results"):
+        evaluation.replay_graph(workflows.inspect_manifest(source, material=True), spec)
+
+
 def test_real_report_workload_verifies_sources_and_offline_html(base, tmp_path):
     source, name = _preset(base, "evidence-report")
     spec = _suite(name, workload_class="report_only")
@@ -664,6 +985,12 @@ def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_re
         evaluation.ablation_report(suite, archive, sha256_bytes(archive.read_bytes()))
 
 
+def _training_pairs(task, execution, label):
+    return [{"hardware": "test-device", "workload": task, "baseline": 100, "candidate": 105,
+             "measurement_id": f"{label}-{task}-{index}", "execution_id": f"job/{execution}/{task}/{index}"}
+            for index in (1, 2)]
+
+
 @pytest.mark.parametrize("preset,port", [
     ("dev-loop", "develop"), ("troubleshoot-loop", "develop"),
     ("training-optimization-loop", "execute"), ("training-optimization-fork", "calibrate"),
@@ -680,6 +1007,7 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
         case["input"]["workspace_sha256"] = digest
         case["quality"] = {port: {"oracle": "optimization" if preset.startswith("training-") else "development"}}
     paths = []
+    receipts = {}
     drift = False
 
     def execute(checked, inputs, work, budget, limits):
@@ -691,6 +1019,10 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
         paths.extend([work, home])
         (work / "value").write_text(inputs["task"])
         (home / "counter").write_text("one")
+        if preset.startswith("training-"):
+            original = _training_pairs(inputs["task"], preset, "sample")
+            receipts.update(wf.execution_receipts(evaluation.workspace_digest(work),
+                                                  evaluation.case_input_sha256(inputs), original))
         if preset == "training-optimization-fork":
             assert limits["leaf_projections"]["root/propose"] == "blind_problem_brief"
         return _workspace_result(checked, budget, {} if drift else limits["leaf_projections"])
@@ -699,11 +1031,11 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
         changed = (work / "value").read_text() == inputs["task"]
         observed = {"violations": [], "cost_micros": 0}
         if preset.startswith("training-"):
-            pair = {"hardware": "test-device", "workload": inputs["task"], "baseline": 10, "candidate": 11}
-            return {**observed, "parity_ok": changed, "workload_matched": True, "measurements": [pair, pair]}
+            return {**observed, "parity_ok": changed, "workload_matched": True,
+                    "measurements": _training_pairs(inputs["task"], preset, "sample")}
         return {**observed, "new_behavior": changed, "protected_behavior": True, "regressions": []}
 
-    runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade)
+    runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, execution_receipts=receipts)
     assert "outside data-only" in _run(source, spec, tmp_path / "data", lambda *_: pytest.fail("dispatched"))["reason"]
     prose = deepcopy(spec)
     for case in prose["cases"]:
@@ -724,6 +1056,101 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
     assert not missing["complete"] and "isolation policy" in missing["reason"]
     (fixture / "value").write_text("drift")
     assert not _run(source, spec, tmp_path / "changed", runner)["complete"]
+
+
+def test_physical_execution_identity_is_rechecked_across_structural_arms_and_repeats(base, tmp_path):
+    state, _, _ = base
+    source, name = _preset(base, "training-optimization-loop")
+    fixture = tmp_path / "input"
+    fixture.mkdir()
+    digest = evaluation.workspace_digest(fixture)
+    spec = _suite(name, workload_class="workspace_backed")
+    spec.pop("replay_endpoint")
+    receipts = {}
+    for case in spec["cases"]:
+        case["input"]["workspace_sha256"] = digest
+        case["quality"] = {"execute": {"oracle": "optimization"}}
+        for execution in ("first", "second"):
+            pairs = _training_pairs(case["id"], execution, "original")
+            receipts.update(wf.execution_receipts(digest, evaluation.case_input_sha256(case["input"]), pairs))
+    suite = tmp_path / "suite.json"
+    suite.write_text(json.dumps(spec))
+    mode = "distinct"
+    calls = 0
+
+    def execute(checked, inputs, work, budget, limits):
+        return _workspace_result(checked, budget, limits["leaf_projections"])
+
+    def grade(work, inputs):
+        nonlocal calls
+        execution = "first" if calls < len(_SPLITS) or mode != "distinct" else "second"
+        calls += 1
+        pairs = _training_pairs(inputs["task"], execution, f"sample-{calls}")
+        if mode == "copy":
+            pairs[1] = {**pairs[0], "measurement_id": "relabeled"}
+        if mode == "invent":
+            pairs[1]["execution_id"] = "nonexistent"
+        result = {"violations": [], "cost_micros": 1, "parity_ok": True, "workload_matched": True, "measurements": pairs}
+        if mode == "grader-only":
+            result["execution_receipts"] = receipts
+        return result
+
+    runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, execution_receipts=receipts)
+
+    def trial(folder):
+        nonlocal calls
+        calls = 0
+        return rsi_policy.measure_template_trial(state, source, source, suite, tmp_path / folder, runner,
+                                                 rsi_policy.ObserverBudget.from_task(90, 10000, 1, 1),
+                                                 {**_LIMITS, "max_prompt_bytes": 131072}, tool_attempts={})
+
+    sealed = trial("valid")
+    archive = Path(sealed["path"])
+    report = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert report["complete"] and report["winner_arm"] == "incumbent"
+    for label in ("baseline", "candidate"):
+        arm = report["arms"][label]
+        assert arm["metrics"]["score"] == 1
+        assert len([key for key in arm["measurement_identities"] if key[0] == "execution_id"]) == 2 * len(_SPLITS)
+    for mode, failure in (("copy", "Duplicate physical"), ("invent", "authenticated host execution")):
+        result = _run(source, spec, tmp_path / mode, runner)
+        assert not result["complete"] and failure in result["reason"]
+    mode = "grader-only"
+    untrusted = _run(source, spec, tmp_path / mode, replace(runner, execution_receipts={}))
+    assert not untrusted["complete"] and "authenticated host execution" in untrusted["reason"]
+    mode = "relabel"
+    bad = trial("shared")
+    rejected = evaluation.ablation_report(suite, Path(bad["path"]), bad["sha256"])
+    assert not rejected["eligible"] and "Duplicate physical" in rejected["arms"]["candidate"]["error"]
+
+    # Rehashing the grader output and its enclosing records cannot change the host's measurement.
+    modified = shutil.copytree(archive.parent, tmp_path / "modified") / archive.name
+    observed_path = modified.parent / "candidate/replay/0/observed.json"
+    observed = json.loads(observed_path.read_bytes())
+    observed["host_observation"]["measurements"][0]["candidate"] = 106
+    observed_path.write_text(json.dumps(observed))
+    result_path = modified.parent / "candidate/replay/result.json"
+    result = json.loads(result_path.read_bytes())
+    result["cases"][0]["observation"] = evaluation.manifest_sha256(observed)
+    result_path.write_text(json.dumps(result))
+    index = json.loads(modified.read_bytes())
+    index["arms"]["candidate"]["replay_sha256"] = evaluation.manifest_sha256(result)
+    modified.write_text(json.dumps(index))
+    rejected = evaluation.ablation_report(suite, modified, sha256_bytes(modified.read_bytes()))
+    assert not rejected["eligible"] and "authenticated host execution" in rejected["arms"]["candidate"]["error"]
+
+    # A separately captured, individually valid replay reuses the first executions under fresh labels.
+    detached = _run(source, spec, tmp_path / "detached", runner)
+    assert detached["complete"]
+    original = json.loads(archive.read_bytes())
+    for label, sample in (("baseline", "repeat"), ("candidate", "replay")):
+        path = archive.parent / label / sample
+        shutil.copytree(tmp_path / "detached", path, dirs_exist_ok=True)
+        index = deepcopy(original)
+        index["arms"][label][sample + "_sha256"] = detached["ref"]
+        archive.write_text(json.dumps(index))
+        with pytest.raises(ValueError, match="Duplicate physical"):
+            evaluation.ablation_report(suite, archive, sha256_bytes(archive.read_bytes()))
 
 
 def _forge_certificates(base, candidate, head, key):
@@ -853,7 +1280,7 @@ def test_workspace_certification_authenticates_the_dispatched_archive_live_and_c
     assert "authentication" in _run(source, spec, tmp_path / "foreign", wrong_key)["reason"]
 
 
-def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_path, certified_workspace):
+def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_path, certified_workspace, monkeypatch):
     state, _, _ = base
     runner, paths, *_ = certified_workspace
     projects.create(state, "demo", next(iter(runner.sources.values())))
@@ -899,7 +1326,13 @@ def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_
     assert not list(state.root.rglob(proposal["proposal"] + "-replay"))
     row = verify(runner)
     assert row["verdict"] == "promote" and row["winner_arm"] == "simplified", row
+    monkeypatch.setattr(forge, "workload_oracle_sha256", lambda: "a" * 64)
     assert verify(None) == row and len(paths) == 2 * 3 * len(_SPLITS)
+    ledger, = state.root.rglob("observer-results.jsonl")
+    trial = (ledger.parent / row["ablation"]["path"]).parent
+    (trial / "simplified/replay/0/counterfactual.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="Historical counterfactual archive authentication"):
+        verify(None)
 
 
 def test_optional_probes_require_only_scheduled_selectors(revision, tmp_path):
@@ -920,7 +1353,7 @@ def test_optional_probes_require_only_scheduled_selectors(revision, tmp_path):
 
 
 def test_two_better_challengers_cannot_trade_away_each_others_protected_behavior():
-    policy = {**_POLICY, "cases": [{"id": "review"}, {"id": "development"}]}
+    policy = {**_POLICY, "cases": [{"id": name, "quality": {"answer": "ok"}} for name in ("review", "development")]}
     baseline = _arm(0, scores={"review": 0, "development": 0})
     a = _arm(.5, tokens=200, scores={"review": 1, "development": 0})
     b = _arm(.5, tokens=210, scores={"review": 0, "development": 1})
@@ -932,7 +1365,7 @@ def test_two_better_challengers_cannot_trade_away_each_others_protected_behavior
 
 
 def test_workspace_safety_and_allegations_disqualify_even_when_other_cases_improve():
-    cases = [{"id": name, "protected": False} for name in ("review", "new", "other")]
+    cases = [{"id": name, "protected": False, "quality": {"answer": "ok"}} for name in ("review", "new", "other")]
     for response, oracle, reason in (
         ({"decision": "request-changes", "defects": ["scope", "imaginary"]},
          {"oracle": "review_fault", "required_defects": ["scope"]}, "Fabricated"),
@@ -941,7 +1374,7 @@ def test_workspace_safety_and_allegations_disqualify_even_when_other_cases_impro
         host = {**response, "cost_micros": 0, "violations": []}
         matches, failure = evaluation._output_matches({"result": response}, {"result": oracle}, host=host)
         assert matches == [False] and failure and reason in failure
-        baseline = _arm(0, scores=dict.fromkeys(("review", "new", "other"), 0))
+        baseline = _arm(1/3, scores={"review": 0, "new": 1, "other": 0})
         candidate = _arm(2/3, scores={"review": 0, "new": 1, "other": 1}, required_failures=["review"])
         report = evaluation.assess_ablation({**_POLICY, "cases": cases}, {"baseline": baseline, "candidate": candidate}, [])
         assert report["winner_arm"] == "incumbent" and not report["eligible"]

@@ -6,6 +6,8 @@
 
 ## 当前交付
 
+[Slice 3A](delivery/bundled-presets.md#slice-3a) 在 Track R1 上通过 534 项源码测试和 143 项补充检查。Forge 和结构化 RSI 共用行为资格检查及宿主执行回执。历史晋升保留评估器和判定逻辑的原始摘要，新认证要求摘要与当前代码一致。
+
 [第一阶段](delivery/foundation-hardening.md#第一阶段)按叶节点独立设置推理强度，推进试验版本须有独立测量。[自动驾驶指南](operations/autopilot.md#优化试验)说明核验程序和对账方式。执行节点默认仍使用 `high`。
 
 [B 部分](delivery/foundation-hardening.md#b-部分) R2 新增挂载感知的 Landlock 授权扫描、确定性多进程 Python 压缩索引、静态分析准确度修复、64 路径测试质量回填及统一五态覆盖报告。R1 修复 Git 行数统计、符号链接预算和命令行短写问题。

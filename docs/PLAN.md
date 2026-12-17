@@ -6,6 +6,8 @@ English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
 ## Active delivery
 
+[Slice 3A](delivery/bundled-presets.md#slice-3a) passed 534 source tests on Track R1 and 143 additional checks. Forge and structural RSI share behavioral qualification and host execution receipts. Historical promotions retain their original evaluator and oracle digests. New certification requires current digests.
+
 [Slice 1](delivery/foundation-hardening.md#slice-1) keeps inference effort local to each leaf and requires independent measurement for trial advancement. [Autopilot](operations/autopilot.md#optimization-trials) describes the verifier and reconciliation. The executor still defaults to `high`.
 
 [Part B](delivery/foundation-hardening.md#part-b) R2 adds mount-aware Landlock grant scanning, deterministic multi-worker Python compaction indexing, static-analysis accuracy fixes, 64-path test hygiene backfilling and shared five-state coverage reporting. R1 fixes Git line counts, symlink budgets and partial CLI writes.

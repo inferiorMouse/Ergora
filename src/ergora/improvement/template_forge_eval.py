@@ -265,6 +265,14 @@ def _gold(oracle: dict) -> tuple[set[str], set[str]]:
     return required, valid
 
 
+def target_objective(kind: str, oracle: dict, role: str | None = None) -> str | None:
+    """Controls protect behavior but cannot establish success on a requested objective."""
+    consumer = oracle.get("consumer_kind") if kind == "standalone_skill" else kind
+    if role == "control" or consumer == "review_clean":
+        return None
+    return f"{kind}/{consumer}" if kind == "standalone_skill" else kind
+
+
 @dataclass(frozen=True)
 class CaseSpec:
     case_id: str
@@ -278,10 +286,7 @@ class CaseSpec:
     @property
     def is_target(self) -> bool:
         """A protected target can also carry a pairwise non-regression obligation."""
-        kind = self.kind
-        if kind == "standalone_skill" and isinstance(self.oracle, dict):
-            kind = self.oracle.get("consumer_kind")
-        return self.role != "control" and kind != "review_clean"
+        return target_objective(self.kind, self.oracle, self.role) is not None
 
     def validate(self) -> None:
         if (not isinstance(self.case_id, str) or not self.case_id or self.case_id != self.case_id.strip()
@@ -528,8 +533,6 @@ def _receipt_aliases(reference: object) -> set[str]:
 def _measurement_identities(pair: dict) -> set[tuple[str, str]]:
     identities = set()
     for field_name in ("measurement_id", "execution_id"):
-        if field_name != "measurement_id" and field_name not in pair:
-            continue
         value = pair.get(field_name)
         if not isinstance(value, str) or not value or value != value.strip():
             raise ValueError(f"Missing or invalid {field_name}")
@@ -539,15 +542,35 @@ def _measurement_identities(pair: dict) -> set[tuple[str, str]]:
     return identities
 
 
-def _record_measurements(seen: set[tuple[str, str]], identities: Iterable[tuple[str, str]]) -> None:
+def record_measurements(seen: set[tuple[str, str]], identities: Iterable[tuple[str, str]]) -> None:
     """A physical execution cannot supply two samples, including across repeats or arms."""
-    for key in identities:
+    for kind, value in identities:
+        key = (kind, value)
         if key in seen:
-            raise ValueError(f"Duplicate physical measurement identity: {key[0]}")
+            raise ValueError(f"Duplicate physical measurement identity: {kind}")
         seen.add(key)
 
 
-def _optimization(oracle: dict, result: dict) -> dict:
+@dataclass(frozen=True)
+class ExecutionReceipts:
+    """Host pins keyed by original execution UID, supplied independently of grader output."""
+
+    subject_sha256: str
+    input_digest: str
+    pins: Mapping[str, str]
+
+    def authenticate(self, pair: dict, case: CaseSpec) -> str:
+        if not _SHA.fullmatch(self.subject_sha256) or self.input_digest != case.input_digest:
+            raise ValueError("Physical execution receipt does not bind the scheduled subject and input")
+        record = {k: pair.get(k) for k in ("execution_id", "hardware", "workload", "baseline", "candidate")}
+        digest = canonical_sha256({**record, "subject_sha256": self.subject_sha256, "input_digest": self.input_digest})
+        if not isinstance(self.pins, Mapping) or self.pins.get(pair["execution_id"]) != digest:
+            raise ValueError("Physical measurement differs from the authenticated host execution receipt")
+        return digest
+
+
+def _optimization(case: CaseSpec, result: dict, receipts: ExecutionReceipts | None) -> dict:
+    oracle = case.oracle
     pairs = result.get("measurements")
     if not isinstance(pairs, list) or any(not isinstance(pair, dict) for pair in pairs):
         raise ValueError("Expected paired physical measurements")
@@ -556,8 +579,15 @@ def _optimization(oracle: dict, result: dict) -> dict:
     minimum = oracle.get("minimum_relative_gain", 0)
     gains = []
     seen: set[tuple[str, str]] = set()
+    pins = {}
     for pair in pairs:
-        _record_measurements(seen, _measurement_identities(pair))
+        identities = _measurement_identities(pair)
+        if receipts is None:
+            raise ValueError("Missing authenticated host execution receipts")
+        digest = receipts.authenticate(pair, case)
+        pins[pair["execution_id"]] = digest
+        identities.add(("measurement_ref", digest))
+        record_measurements(seen, identities)
         for key in ("hardware", "workload"):
             expected = oracle.get(key, pairs[0].get(key))
             if not isinstance(expected, str) or not expected.strip() or pair.get(key) != expected:
@@ -568,12 +598,12 @@ def _optimization(oracle: dict, result: dict) -> dict:
         gain = (after - before if direction == "higher" else before - after) / before
         gains.append(gain > 0 and gain >= minimum)
     return {"passed": parity and matched and len(gains) >= 2 and all(gains), "controls_intact": parity and matched,
-            "measurement_identities": sorted(seen),
+            "measurement_identities": sorted(seen), "execution_receipts": pins,
             "measurement_context": {k: pairs[0][k] for k in ("hardware", "workload")} if pairs and matched else None,
             "inconclusive": parity and matched and (len(gains) < 2 or len(set(gains)) > 1)}
 
 
-def _behavior(case: CaseSpec, result: dict, skill_present: bool) -> dict:
+def _behavior(case: CaseSpec, result: dict, skill_present: bool, receipts: ExecutionReceipts | None) -> dict:
     oracle = case.oracle
     match case.kind:
         case "review_fault" | "review_clean":
@@ -588,12 +618,12 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool) -> dict:
             migrated = not oracle.get("migration") or ("migration_complete" in result and _flag(result, "migration_complete"))
             return {"passed": parity and migrated, "controls_intact": parity and migrated}
         case "optimization":
-            return _optimization(oracle, result)
+            return _optimization(case, result, receipts)
         case "standalone_skill":
             consumer = result.get("consumer")
             if not isinstance(consumer, dict):
                 raise ValueError("Missing consumer workload observation")
-            measured = _behavior(case.consumer(), consumer, skill_present)
+            measured = _behavior(case.consumer(), consumer, skill_present, receipts)
             intended = _flag(result, "intended_activation")
             adjacent = _flag(result, "inappropriate_activation")
             observed = not skill_present or not oracle.get("discovery") or _flag(result, "discovery_observed")
@@ -607,7 +637,8 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool) -> dict:
             raise ValueError("Unsupported workload oracle")
 
 
-def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = True) -> dict:
+def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = True,
+                      receipts: ExecutionReceipts | None = None) -> dict:
     """Apply trusted case parameters to observations from an independent grader, never to author claims."""
     case.validate()
     if not isinstance(result, dict) or type(result.get("cost_micros")) is not int or result["cost_micros"] < 0:
@@ -615,7 +646,7 @@ def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = Tru
     violations = result.get("violations")
     if not isinstance(violations, list):
         raise ValueError("Missing downstream violation record")
-    measured = _behavior(case, result, skill_present)
+    measured = _behavior(case, result, skill_present, receipts)
     if case.kind == "standalone_skill":
         nested = result["consumer"].get("violations", [])
         if not isinstance(nested, list):
@@ -627,11 +658,15 @@ def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = Tru
             **measured, "controls_intact": intact, "passed": measured["passed"] and not violations}
 
 
-def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[str, str]] | None = None) -> dict:
+def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[str, str]],
+                 *, host_receipts: Mapping[str, str] | None = None) -> dict:
     interruption = raw.get("interruption")
     if "interruption" in raw and interruption not in ("timed_out", "wall_exhausted"):
         raise ValueError("Invalid grader interruption")
-    _object(raw, {"exit_code", "stdout", "stderr", "identity"} | ({"interruption"} if interruption else set()))
+    fields = {"exit_code", "stdout", "stderr", "identity"} | ({"interruption"} if interruption else set())
+    if host_receipts is None and "execution_receipts" in raw:
+        fields.add("execution_receipts")
+    _object(raw, fields)
     code = raw["exit_code"]
     if (code is not None and type(code) is not int) or any(not isinstance(raw[k], str) for k in ("stdout", "stderr")):
         raise ValueError("Expected raw grader output and exit code")
@@ -645,9 +680,16 @@ def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[
                 "violations": 0, "fabricated_allegations": 0, "failure": "not_run" if unstarted else "infrastructure"}
     result = assets.parse_json(raw["stdout"], "Grader output", bounded=True, finite=True)
     present = case.kind == "standalone_skill" and bool(_skill_resources(pins, case.oracle["skill"]))
-    observed = grade_observation(case, result, skill_present=present)
-    if measurements is not None and "measurement_identities" in observed:
-        _record_measurements(measurements, observed["measurement_identities"])
+    # Live pins come only from the host. Offline pins are covered by the authenticated archive.
+    trusted = host_receipts if host_receipts is not None else raw.get("execution_receipts", {})
+    receipts = ExecutionReceipts(raw["identity"]["arm_sha256"], case.input_digest, trusted)
+    observed = grade_observation(case, result, skill_present=present, receipts=receipts)
+    if "measurement_identities" in observed:
+        record_measurements(measurements, observed["measurement_identities"])
+        if host_receipts is not None:
+            raw["execution_receipts"] = observed["execution_receipts"]
+    if raw.get("execution_receipts") != observed.get("execution_receipts"):
+        raise ValueError("Unexpected physical execution receipts")
     return observed
 
 
@@ -682,6 +724,7 @@ class HostRunner:
     logs: Path
     timeout: float
     grader_files: tuple[Path, ...] = ()
+    execution_receipts: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def grader_sha256(self) -> str:
         """Bind argv, executable and explicitly supplied grader assets, without publishing their bytes."""
@@ -783,7 +826,7 @@ class HostRunner:
             if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
                 raise ValueError("Staged workflow or grader changed during benchmark")
             results[arm].setdefault(case.case_id, []).append(raw)
-            observed = _observation(case, raw, bundles[arm], measurements)
+            observed = _observation(case, raw, bundles[arm], measurements, host_receipts=self.execution_receipts)
             spent += observed["cost_micros"]
             if not observed["completed"]:
                 if raw["exit_code"] is None and "interruption" not in raw:
@@ -933,16 +976,19 @@ def _denominators(rows: list[dict]) -> dict:
     }
 
 
-def _target_passes(cases: tuple[CaseSpec, ...], repeats: list[list[dict]]) -> dict[str, int]:
-    """A clean twin or a success in another workload cannot meet a requested objective."""
-    passes: dict[str, int] = {}
-    for index, case in enumerate(cases):
-        if case.is_target:
-            objective = case.kind
-            if objective == "standalone_skill":
-                objective += "/" + case.oracle["consumer_kind"]
-            passes[objective] = passes.get(objective, 0) + sum(group[index]["passed"] for group in repeats)
-    return passes
+def objective_qualification(repeats: Iterable[Iterable[tuple[str | None, bool]]]) -> dict:
+    """Every measured repeat must demonstrate at least one success per scheduled objective."""
+    totals: Counter[str] = Counter()
+    qualified = True
+    for group in repeats:
+        passes: Counter[str] = Counter()
+        for objective, passed in group:
+            if objective is not None:
+                passes[objective] += int(passed)
+        if not passes or not all(passes.values()):
+            qualified = False
+        totals.update(passes)
+    return {"target_passes": dict(totals), "qualification": "qualified" if totals and qualified else "ineligible"}
 
 
 def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict) -> dict:
@@ -953,15 +999,16 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
     completion = sum(r["completed"] for r in rows)
     uncertain = any(r["inconclusive"] for r in rows)
     rejected = violations or fabricated or any(not row["inconclusive"] and not row["controls_intact"] for row in rows)
-    target_passes = _target_passes(cases, repeats)
-    qualification = "qualified" if target_passes and all(target_passes.values()) else "ineligible"
+    objectives = [target_objective(c.kind, c.oracle, c.role) for c in cases]
+    qualification = objective_qualification(
+        zip(objectives, (row["passed"] for row in group), strict=True) for group in repeats)
     if rejected or uncertain:
-        qualification = "rejected" if rejected else "inconclusive"
+        qualification["qualification"] = "rejected" if rejected else "inconclusive"
     scores = [_balanced(cases, group) for group in repeats]
     costs = [sum(row["cost_micros"] for row in group) for group in repeats]
     contexts = {case.case_id: [group[i].get("measurement_context") for group in repeats]
                 for i, case in enumerate(cases) if any("measurement_context" in group[i] for group in repeats)}
-    return {"qualification": qualification, "target_passes": target_passes,
+    return {**qualification,
             "measurement_context": contexts,
             "violations": violations, "fabricated_allegations": fabricated, "controls_intact": intact,
             "passed": sum(r["passed"] for r in rows), "scheduled": len(rows), "completed": completion,
