@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`293` 个文件（`110,165` 行）
+- **追踪 Python 模块**：`293` 个文件（`110,168` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，75 行）
@@ -40,7 +40,7 @@
 - **`src/ergora/agents/attempts/run_records.py`**（157 行）
   - 公开符号：`attempt_artifact_paths()` (L34), `record_interrupted_attempt()` (L120)
 
-## `agents/backend_adapters`（10 个文件，4,248 行）
+## `agents/backend_adapters`（10 个文件，4,251 行）
 
 - **`src/ergora/agents/backend_adapters/antigravity.py`**（1719 行）
   - 公开符号：`cleanup_workspace_scratch_dir()` (L652), `class ReadonlyToolAudit` (L1087), `class AntigravityBackend` (L1146)
@@ -48,7 +48,7 @@
   - 公开符号：`class ProgressEvent` (L23), `class TokenUsage` (L34), `class ProviderMetrics` (L50), `class AdapterTelemetry` (L91), `token()` (L101), `complete_sum()` (L107)，…（另 6 项）
 - **`src/ergora/agents/backend_adapters/claude.py`**（165 行）
   - 公开符号：`class ClaudeCodeBackend` (L41)
-- **`src/ergora/agents/backend_adapters/codex.py`**（794 行）
+- **`src/ergora/agents/backend_adapters/codex.py`**（797 行）
   - 公开符号：`class CodexBackend` (L311)
 - **`src/ergora/agents/backend_adapters/command.py`**（29 行）
   - 公开符号：`class CommandBackend` (L9)

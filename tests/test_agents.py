@@ -2948,6 +2948,8 @@ def test_restricted_codex_admission_ignores_native_persistent_default(tmp_path, 
     assert "--ignore-user-config" in argv and "persistent" not in str(argv)
     with pytest.raises(ValueError, match="persistent"):
         adapter.check_mode("native")
+    (tmp_path / "config.toml").write_text('profile = "missing"\n')
+    assert adapter.inference_routing(mode)["ambient_model_provider"] is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinked home mount")

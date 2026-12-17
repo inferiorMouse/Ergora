@@ -401,7 +401,10 @@ class CodexBackend(AgentBackend):
         )
         ambient = None if explicit else _ambient_codex_config()
         ambient_detected = ambient is not None
-        ambient_provider = _non_empty_str(_selected_codex_config(ambient or {}).get("model_provider"))
+        try:
+            ambient_provider = _non_empty_str(_selected_codex_config(ambient or {}).get("model_provider"))
+        except ValueError:
+            ambient_provider = None
         warning, remediation = _codex_routing_guidance(
             explicit=explicit,
             provider_name=provider_name,
