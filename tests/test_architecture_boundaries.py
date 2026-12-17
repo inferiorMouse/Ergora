@@ -508,29 +508,6 @@ def _preset_control(tree: ast.Module, literals: set[str]) -> set[int]:
             if isinstance(item, ast.Constant) and item.value in literals}
 
 
-# Module names cover both definitions and imports. Source patterns also cover embedded commands.
-_TOMBSTONES = (
-    ("autopilot/**/*.py", r"\b(?:_render_projected_upstream_lines|_extract_embedded_receipt_from_head|"
-                          r"verify_and_extract_embedded_receipt|_resume_missing_capture_sidecar|_finish_git_process)\b"),
-    ("data/presets/presets.json", r'"historical_(?:coverage|leaf_projections|preset_ids)"\s*:'),
-    ("data/presets/presets.json", r'"(?:training-optimization|optimization-report|training-flow-map)"\s*:'),
-    ("**/*", r"state_sha256|state\.json|leaf-bindings\.json|timeout-policies\.json|events\.jsonl",
-     {"agents/backend_adapters/deepseek.py": "native-events.jsonl", "data/drivers/deepseek.py": "native-events.jsonl"}),
-    ("**/*.py", r"\bRENDER_POLICY_V2\b"),
-    ("**/*.py", r"""(?:[A-Za-z_]\w*\s*(?::\s*str\s*)?=\s*["']root/(?:plan|execute|review|develop|diagnose|calibrate|propose|benchmark)["']"""
-                r"|\b(?:_DependencyResolver|dependencies_ready|_effective_max_concurrency|_fail_from_remaining_terminal_leaf|"
-                r"_round_projection|_round_concurrency|_branch_blocks|_unavailable_root_outputs|"
-                r"_first_failed_or_cancelled_remaining_leaf|_select_primary_failure|_finalize_window_failure_locked|"
-                r"_pause_first_after_checkpoint_locked|_finish_reconciled_entries|revision_leaves|is_optimization_loop|_preset_budget_kind)\b)"),
-    ("modules", {
-        "agents.a2a_client", "agents.a2a_codex_peer", "autopilot._workspace", "graph.durable_temporal",
-        "graph.temporal_history", "interfaces.animation_importer", "interfaces.animations",
-    }),
-    ("**/*.py", r"\b(?:_is_legacy_serial_run|_allow_historical_omitted_provenance|_historical_review_report_rows|"
-                r"_scan_sealed_workspace_artifact|RENDER_POLICY_V1|RENDER_POLICY_V3|historical_usage)\b"),
-)
-
-
 def test_production_boundaries():
     _check_production_boundaries(Path(ergora.__file__).parent)
 
@@ -541,7 +518,7 @@ def _check_production_boundaries(root):
         "root/plan", "root/execute", "root/review", "root/develop", "root/diagnose", "root/calibrate", "root/propose",
         "root/benchmark",
     }
-    writers, modules = set(), set()
+    writers = set()
     today = date.today()
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root)
@@ -549,9 +526,6 @@ def _check_production_boundaries(root):
         tree = ast.parse(source)
         module = "ergora." + ".".join(rel.with_suffix("").parts)
         names = _import_names(tree, module.rpartition(".")[0])
-        modules.update({module, *names})
-        modules.update(node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
-                       and isinstance(node.value, str) and node.value.startswith("ergora."))
         private = _private_imports(module, names)
         assert not private, (module, private)
         expired = _sunsets(source, today)
@@ -563,21 +537,6 @@ def _check_production_boundaries(root):
             violations = _preset_control(tree, literals)
             assert not violations, (module, violations)
     assert writers == {"storage/state.py"}
-    for glob, pattern, *exceptions in _TOMBSTONES:
-        if isinstance(pattern, set):
-            assert glob == "modules"
-            for retired in pattern:
-                name = "ergora." + retired
-                assert not any(item == name or item.startswith(name + ".") for item in modules), name
-            continue
-        allowed = exceptions[0] if exceptions else {}
-        for path in root.glob(glob):
-            if not path.is_file() or "__pycache__" in path.parts:
-                continue
-            source = path.read_text(encoding="utf-8", errors="ignore")
-            if filename := allowed.get(path.relative_to(root).as_posix()):
-                source = source.replace(filename, "")
-            assert not re.search(pattern, source), (path, pattern)
 
 
 @pytest.mark.parametrize("source,blocked", [

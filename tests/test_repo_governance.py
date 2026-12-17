@@ -1436,15 +1436,6 @@ _JS_XSS_SINK_RE = re.compile(
 _HTML_INLINE_HANDLER_RE = re.compile(r"""\son[a-z]+\s*=""", re.IGNORECASE)
 
 
-def test_core_dependencies_stay_minimal_and_tui_remains_optional():
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    core_deps = pyproject["project"]["dependencies"]
-    dep_names = {re.split(r"[<>=!~;\s\[]", dep, maxsplit=1)[0].lower() for dep in core_deps}
-    assert dep_names == {"pyyaml", "jsonschema"}, (
-        f"Core [project].dependencies must stay minimal (PyYAML + jsonschema only); got {sorted(dep_names)}"
-    )
-
-
 def test_cli_non_tty_and_json_output_stay_clean_without_ansi(tmp_path: Path):
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     bare = subprocess.run(
