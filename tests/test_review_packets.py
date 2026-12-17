@@ -31,15 +31,17 @@ import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.review_requests as review_requests
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
+import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
 import ergora.interfaces.cli as cli
 import ergora.review.packets as review_packets
+from ergora._paths import DATA_ROOT
 from ergora.agents import run_inspection
 from ergora.agents.tools import workflow_tools
 from ergora.agents.workflows import graph_execution, graph_recovery, graphs
 from ergora.autopilot.inputs import _patches, _snapshots
 from ergora.autopilot.settlement import _settlement
-from ergora.review import findings, ledger
+from ergora.review import findings, ledger, tiering
 from ergora.runtime.process import processes
 from ergora.storage.state import State
 
@@ -565,24 +567,26 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
         run = run_inspection.runs(state, "demo")[0]
         path = run["input_request"]["instance"]
         response = "Original reply for " + path + ":\n````\nUnicode: \u0085\u2028\u2029\r\n" + "完整审查意见。" * 10000
-        if path.count("/") == 1 and path.split("/")[-1] in {"architecture", "correctness", "code-quality", "test-quality"}:
-            row = {"axis": "correctness", "file": "src/train.py", "line": 1, "severity": "P1",
+        if path in axes or path in tiering.FULL_LEAVES:
+            row = {"axis": axes.get(path, "correctness"), "file": "src/train.py", "line": 1, "severity": "P1",
                    "trigger": "Empty batch reaches division", "summary": "Zero divisor", "fix": "Guard empty batch"}
-            rows = [row] if path == "root/correctness" and decision != "approve" else []
+            rows = [row] if path in axes and decision != "approve" else []
             response = json.dumps({"findings": rows, "evidence": [response], "limitations": []}, ensure_ascii=False, indent=2)
         result = {"summary": path, "artifacts": {"response": response},
-                  "decision": decision if path in ("root/domain/review", "root/correctness") else "approve"}
+                  "decision": decision if path in axes or path == "root/domain/review" else "approve"}
         return _write_native_result(argv, output, result)
 
     monkeypatch.setattr(processes, "run", native)
     decision = "request-changes"
+    axes = {"root/correctness": "correctness"}
 
-    def build(domain="pretraining", domain_decision="request-changes"):
-        nonlocal decision
+    def build(domain="pretraining", domain_decision="request-changes", *, manifest=None, review_axes=None):
+        nonlocal decision, axes
+        axes = review_axes or {"root/correctness": "correctness"}
         decision = domain_decision
         packet = tmp_path / "report-packet"
         receipt = review_packets.prepare(repository, destination=packet, **options)
-        manifest = review_manifest(domain)
+        manifest = manifest or review_manifest(domain)
         graph = workflows.inspect_manifest(Path(manifest["path"]), material=True)["composition"]
         selections = {}
         for number, leaf in enumerate(item for item in graph["instances"] if item["kind"] == "agent"):
@@ -600,6 +604,38 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
             "manifest": Path(manifest["path"]), "manifest_digest": manifest["digest"], "runs": selections}
 
     return build
+
+
+@pytest.mark.parametrize(("fork", "paired_names"), [(False, False), (False, True), (True, False)])
+def test_compact_review_report_requires_exact_bundled_root(reviewed_source, tmp_path, fork, paired_names):
+    definitions = State(tmp_path / "compact-definitions")
+    presets = DATA_ROOT / "presets"
+    bundle = tmp_path / "compact-bundle"
+    shutil.copytree(presets / "workflows" / tiering.COMPACT_WORKFLOW_ID, bundle)
+    path = bundle / "workflow.json"
+    root = json.loads(path.read_bytes())
+    if fork:
+        # Retain both the shipped ID and version. Only the digest distinguishes this fork.
+        root["description"] = "Custom review with the same reviewer names"
+        path.write_text(json.dumps(root))
+    for node in root["nodes"]:
+        if "ref" in node:
+            agent_definitions.import_bundle(definitions, presets / "agents" / node["ref"]["id"])
+    workflows.import_bundle(definitions, bundle)
+    grant = {"schema_version": 1, "permissions": root["permissions"], "limits": root["limits"]}
+    manifest = workflows.prepare_manifest(definitions.root, root["id"], root["version"], grant, tmp_path / "compact")
+    axes = {"root/structure-and-quality": "architecture", "root/correctness-and-tests": "correctness"}
+    if paired_names:
+        axes = {path: path.removeprefix("root/") for path in axes}
+    state, packet, options = reviewed_source(manifest=manifest, review_axes=axes)
+    report = review_requests.report(state, "demo", packet, **options)
+    assert report["coverage"]["verified"] == 2
+    for branch in report["branches"]:
+        assert branch["completed"] is (not fork and not paired_names)
+        if branch["completed"]:
+            assert branch["findings"][0]["axis"] == axes[branch["instance"]]
+        else:
+            assert "contradicts its contract" in branch["error"]
 
 
 @pytest.mark.parametrize("domain,decision", [("pretraining", "request-changes"), ("posttraining", "request-changes"),
@@ -1921,7 +1957,7 @@ def test_ledger_rejects_malformed_finding_spans(raw):
 def test_historical_blockers_require_verified_resolution_even_with_unanimous_approval(severity, state):
 
     finding = {"finding_id": "f", "severity": severity, "reviewer_instance": "root/original"}
-    first = {"reviews": [{"findings": [finding], "dispositions": []}]}
+    first = {"reviews": [{"reviewer_instance": "root/original", "findings": [finding], "dispositions": []}]}
     followup = {"reviews": [{"reviewer_instance": "root/original", "findings": [],
                              "dispositions": [{"finding_id": "f", "state": state}]}]}
     current = {"reviews": [{"reviewer_instance": "root/renamed", "findings": [], "dispositions": []}]}
@@ -1933,7 +1969,8 @@ def test_historical_blockers_require_verified_resolution_even_with_unanimous_app
 
 
 def test_ledger_rejects_cross_reviewer_disposition_ownership():
-    first = {"reviews": [{"findings": [{"finding_id": "f", "severity": "P1", "reviewer_instance": "root/correctness"}],
+    first = {"reviews": [{"reviewer_instance": "root/correctness",
+                          "findings": [{"finding_id": "f", "severity": "P1", "reviewer_instance": "root/correctness"}],
                           "dispositions": []}]}
     hijack = {"reviews": [{"reviewer_instance": "root/architecture", "findings": [],
                            "dispositions": [{"finding_id": "f", "state": "verified"}]}]}

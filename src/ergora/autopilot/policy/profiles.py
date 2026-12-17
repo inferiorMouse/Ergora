@@ -19,6 +19,7 @@ from ergora.configuration import validation as contracts
 from ergora.configuration.document_yaml import load_document_yaml
 from ergora.definitions import skills
 from ergora.definitions import workflows as workflow_definitions
+from ergora.review import tiering
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -149,7 +150,7 @@ _ROUTING_KEYS = frozenset({
     "review_backend",
     "review_model",
     "review_effort",
-    "swap_review_models", "allowed_backends",
+    "swap_review_models", "allowed_backends", *tiering.REVIEW_OPTIONS,
     "allow_provider_switch",
     "backend_reason",
 })
@@ -287,8 +288,8 @@ def _require_int_range(value: Any, label: str, minimum: int, maximum: int) -> in
 
 def _workflow_budget_kind(workflow: str, version: str | None) -> str | None:
     presets = workflow_definitions.presets_by_id()
-    item = presets.get(workflow) or next((p for p in presets.values()
-        if workflow == p["root"]["id"] and version in (None, p["root"]["version"])), {})
+    item = presets.get(workflow) or next((p for p in presets.values() for ref in p["workflows"]
+        if workflow == ref["id"] and version in (None, ref["version"])), {})
     return item.get("runtime")
 
 
@@ -546,7 +547,7 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
     for node in instances:
         if node["kind"] == "workflow":
             kind = runtime if node["path"] == "root" else next(
-                (p["runtime"] for p in presets.values() if p["root"] == node["ref"]), None)
+                (p["runtime"] for p in presets.values() if node["ref"] in p["workflows"]), None)
             if kind in ("review-leaves", "workspace-loop", "optimization-loop"):
                 template_kinds[node["path"]] = kind
     policies = {}
@@ -629,13 +630,7 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
     review_effort = _optional_str(raw.get("review_effort"), "routing.review_effort", max_len=32)
     if review_effort is not None and review_effort not in VALID_EFFORTS:
         raise ValueError(f"routing.review_effort must be one of {sorted(VALID_EFFORTS)}")
-    review_effort = _default_review_effort(
-        backend,
-        review_backend,
-        review_effort,
-        model=model,
-        review_model=review_model,
-    )
+    review_effort = _default_review_effort(backend, review_backend, review_effort, model=model, review_model=review_model)
     allow_switch = _require_bool(raw.get("allow_provider_switch", False), "routing.allow_provider_switch")
     backend_reason = _optional_str(raw.get("backend_reason"), "routing.backend_reason", max_len=512)
     if allow_switch and backend_reason is None:
@@ -657,6 +652,9 @@ def _normalize_routing(raw: Any, maximum: int) -> dict[str, Any]:
         **({"backend_configs": backend_configs} if backend_configs else {}),
         **({"node_overrides": node_overrides} if node_overrides else {}),
     }
+    for key in tiering.REVIEW_OPTIONS.keys() & raw.keys():
+        tiering.validate_option(key, raw[key])
+        normalized[key] = raw[key]
     if "allowed_backends" in raw:
         normalized["allowed_backends"] = _allowed_backends(raw["allowed_backends"])
     if "swap_review_models" in raw:

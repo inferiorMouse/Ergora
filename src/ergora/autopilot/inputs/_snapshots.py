@@ -24,7 +24,7 @@ from ergora.autopilot.policy._types import (
     StartOptions,
 )
 from ergora.autopilot.state import _evidence, _projections
-from ergora.review import hygiene
+from ergora.review import hygiene, tiering
 from ergora.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.assets import check_input_path, read_regular_bytes
@@ -177,10 +177,14 @@ def _snapshot_review_packet(
     context_entries, context_index = _packet_context_entries(packet, prefix, max_entry_bytes=max_entry_bytes)
     diagnostics = _packet_head_diagnostics(ev_docs, repo["head"])
     index = _patches.diff_index(packet)
+    scope = tiering.analyze_packet_scope(packet)
     summary_lines = [
         f"# Verified Review Packet ({packet_sha})",
         f"- repository: `{repo['id']}` (`{repo['object_format']}`)",
         f"- comparison: `{repo['comparison']}` (`base={repo['base']}`, `diff_base={repo['diff_base']}`, `head={repo['head']}`)",
+        f"- diff_scope: +{scope['added_lines']}/-{scope['removed_lines']} lines ({scope['changed_lines']} total), "
+        f"{scope['changed_files']} files ({scope['prod_files']} prod/{scope['test_files']} test/{scope['doc_files']} docs/{scope['config_files']} config), "
+        f"subsystems={scope['prod_subsystems']}, security_surface={[hit['path'] for hit in scope['security_hits']]}",
         "- changed_files: " + (", ".join(f"{item['status']}:{item['path']}" for item in changes) or "(none)"),
         "- context_paths: " + (", ".join(contexts) or "(none)"),
         *context_index,
@@ -242,7 +246,7 @@ def _snapshot_review_packet(
         "repository": dict(repo),
         "changed_paths": [str(item["path"]) for item in changes],
         "requirements_sha256": req["sha256"],
-        "head_changes": {item["path"]: item["after"] for item in changes},
+        "head_changes": tiering.head_changes(packet),
         "diff_index": index,
         **({"inventory_sha256": _views._freeze_packet_sides(staging, verified)} if staging else {}),
         "context_paths": contexts,

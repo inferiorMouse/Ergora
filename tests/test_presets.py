@@ -26,19 +26,20 @@ from ergora.autopilot.state import _store
 from ergora.definitions import agents, evidence_report, skills, workflows
 from ergora.improvement import retrospectives
 from ergora.interfaces.cli import main
+from ergora.review import findings, tiering
 from ergora.review.dags import ReviewDAG
 from ergora.storage.assets import canonical_sha256, digest_tree, inventory_tree
 from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': '5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089',
+    'engineering-review': 'c6a3c4c4e246e235daa8ba5d6f989b8973f07dc3a68a7bbe7f5a4efe43d78e25',
     'evidence-report': '7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39',
     'template-forge': '93c021e1bcad32362ea414799400719dcb45cd05e3f5841d0fda59b35299b32f',
     'training-optimization-loop': '4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315',
     'training-optimization-fork': '101bb3cb74e1aa7e2045143fd0e0c7ae34d40ea8eabf03c3beee970dacb7c899',
-    'dev-loop': 'f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d',
-    'troubleshoot-loop': '673673a5372f9a0735810e8bbb0c8d3941536da64c8cf668e777c895b48014f3',
+    'dev-loop': '577bd31ca666ce177eb71ccd4c26f1cfca2c620baf13267077da026429f07cb3',
+    'troubleshoot-loop': '91231d2d808f1b580c5e874759e33e9a2f4e45d7fd20c44673dad4f1e989f46a',
 }
 _REPORT_SKILL = 'ergora-evidence-report'
 _REPORT_SKILL_DIGEST = '793ca5324d2413e757b392f0c61cea62dd5e1b4a92ffe96d47416549ac254c6f'
@@ -76,7 +77,7 @@ def test_catalog_contains_exact_release_bundles_and_installs_idempotently(tmp_pa
         refs = {kind: sorted(recipe[kind], key=lambda ref: ref['id']) for kind in ('agents', 'workflows')}
         assert canonical_sha256(refs) == _PRESET_BUNDLE_DIGESTS[name]
         assert workflows.install_preset(state, name) == recipe
-    for kind, count in (('agent', 14), ('workflow', 7)):
+    for kind, count in (('agent', 17), ('workflow', 9)):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
         assert len(published) == count
@@ -620,6 +621,40 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     assert workflows.inspect_manifest(manifest)['manifest']['root'] == root
 
 
+@pytest.mark.parametrize(('preset', 'workflow', 'count', 'contract'), [
+    ('engineering-review', tiering.FULL_WORKFLOW_ID, 4, 'engineering-review-v1'),
+    ('engineering-review', tiering.COMPACT_WORKFLOW_ID, 2, 'engineering-review-v1'),
+    ('engineering-review', tiering.TRIAGED_WORKFLOW_ID, 5, 'engineering-review-v1'),
+    ('evidence-report', 'ergora-evidence-report', 1, 'evidence-report-v1'),
+])
+def test_preset_leaf_response_contracts(tmp_path, preset, workflow, count, contract):
+    state = State(tmp_path / 'home')
+    recipe = workflows.install_preset(state, preset)
+    root = next(ref for ref in recipe['workflows'] if ref['id'] == workflow)
+    frozen = _manifest(state, root, tmp_path / 'manifest')
+    graph = workflows.inspect_manifest(frozen, material=True)['composition']
+    leaves = _scheduler.extract_leaves(graph)
+    assert len(leaves) == count
+    for leaf in leaves:
+        assert leaf['response_contract'] == contract
+        assert findings.engineering_leaf({'leaves': leaves}, leaf['path']) is (preset == 'engineering-review')
+        if preset == 'engineering-review':
+            assert (leaf['role'], leaf['review_requirement']) == ('reviewer', 'required')
+
+
+def test_catalog_includes_roles_unique_to_a_non_root_workflow():
+    catalog = json.loads((_PRESETS_ROOT / 'presets.json').read_bytes())['presets']
+    combined = catalog['engineering-review']
+    for kind in ('agents', 'workflows'):
+        combined[kind].extend(catalog['evidence-report'][kind])
+    combined['bundle_sha256'] = workflows.preset_bundle_sha256({
+        kind + 's': [workflows.preset_reference(_PRESETS_ROOT, kind, name) for name in combined[kind + 's']]
+        for kind in ('agent', 'workflow')
+    })
+    item, = workflows.inspect_preset_catalog(_PRESETS_ROOT, {'combined': combined})
+    assert item['roles'] == ['inspector', 'reviewer']
+
+
 def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tmp_path):
     state = State(tmp_path / 'orthogonal-state')
     installed = workflows.install_preset(state, 'engineering-review')
@@ -745,7 +780,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.11')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.13')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -777,7 +812,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
-        (develop, 'ergora-dev-implementer', '1.0.7', expected_astra_exec, expected_astra_exec_min),
+        (develop, 'ergora-dev-implementer', '1.0.9', expected_astra_exec, expected_astra_exec_min),
         (review, 'ergora-dev-reviewer', '1.0.9', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
@@ -1175,7 +1210,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.9')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.11')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 

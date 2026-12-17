@@ -95,7 +95,8 @@ def export_execution_handoff(
     run_dir, run, owner_history = _store.load_handoff_source(state, run_id)
     acceptance, verified_receipts, receipts_sha256 = _handoff_receipts._verify_live_run_for_handoff(state, run, run_dir, owner_history)
     _handoff_payloads._require_compatible_kind(safe_kind, acceptance.owner_head_sha256, verified_receipts)
-    report = {**acceptance.report, "all_reviews_approved": acceptance.all_reviews_approved}
+    report = {**acceptance.report, "all_reviews_approved": acceptance.all_reviews_approved,
+              "review_verdicts": list(acceptance.verified_review_verdicts)}
 
     if safe_kind == "training-experiment":
         kind_payload = _handoff_payloads._build_training_experiment_payload(
@@ -124,7 +125,7 @@ def export_execution_handoff(
             "verdict": "accepted",
             "source": acceptance.acceptance_source,
             "all_reviews_approved": bool(report.get("all_reviews_approved")),
-            "review_verdicts": list(report.get("review_verdicts", [])),
+            "review_verdicts": list(acceptance.verified_review_verdicts),
             "review_provenance": list(acceptance.verified_review_provenance),
             "acceptance_note": run.get("acceptance_note"),
             "finished_at": run.get("finished_at"),
@@ -230,11 +231,12 @@ def _verify_handoff_matches_run(
     _handoff_payloads._require_compatible_kind(record["handoff_kind"], owner_head_sha256, record["leaf_receipts"])
 
 
-def _recorded_provenance_matches(recorded: dict[str, Any], acceptance: _handoff_acceptance._VerifiedRunAcceptance) -> bool:
-    value = recorded.get("review_provenance")
-    if not isinstance(value, list):
-        return False
-    return canonical_json_bytes(value) == canonical_json_bytes(list(acceptance.verified_review_provenance))
+def _review_fields_match(record: dict, acceptance: _handoff_acceptance._VerifiedRunAcceptance) -> bool:
+    section = "scope" if record["handoff_kind"] == "development-work" else "proposed_candidate_summary"
+    summary = record["payload"].get(section)
+    expected = canonical_json_bytes(list(acceptance.verified_review_verdicts))
+    return all(isinstance(row, dict) and row.get("all_reviews_approved") is acceptance.all_reviews_approved
+               and canonical_json_bytes(row.get("review_verdicts")) == expected for row in (record["acceptance"], summary))
 
 
 @assets.without_publication_recovery()
@@ -252,9 +254,8 @@ def inspect_handoff(state: State, run_id: str, handoff_id: str) -> dict[str, Any
     if (
         not isinstance(recorded, dict)
         or recorded.get("source") != acceptance.acceptance_source
-        or recorded.get("all_reviews_approved") is not acceptance.all_reviews_approved
-        or recorded.get("review_verdicts") != acceptance.report["review_verdicts"]
-        or not _recorded_provenance_matches(recorded, acceptance)
+        or not _review_fields_match(record, acceptance)
+        or canonical_json_bytes(recorded.get("review_provenance")) != canonical_json_bytes(list(acceptance.verified_review_provenance))
         or recorded.get("report_sha256") != canonical_sha256(acceptance.report)
     ):
         raise ValueError(f"Autopilot handoff {safe_hid} contradicts verified acceptance; export a fresh handoff")

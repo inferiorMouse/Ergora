@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "id": "ergora-orthogonal-review-triaged",
+  "version": "1.0.1",
+  "description": "Screen large drafts before four parallel engineering reviews.",
+  "resources": [
+    {
+      "id": "ergora-orthogonal-review-triaged-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "6c331bf568764f04d872b2ab3a2761e549cfd74e175ec974b9f695b83b1949ad"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [],
+    "shell": false,
+    "network": []
+  },
+  "limits": {
+    "depth": 8,
+    "instances": 128,
+    "concurrency": 4,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "result": {
+      "node": "gather",
+      "output": "result"
+    }
+  },
+  "ready_order": "declared",
+  "response_contract": "engineering-review-v1",
+  "nodes": [
+    {
+      "id": "triage",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-review-triage-reviewer",
+        "version": "1.0.0",
+        "digest": "5552847213914bab647cd449c9168b1b7de7028cbe815db787dab5e9fad18462"
+      },
+      "role": "reviewer",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "architecture",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-architecture-reviewer",
+        "version": "1.0.12",
+        "digest": "c26e2550a3a5485de492011476d6cd11048070e2867344a50f708822bc9ee3f7"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "triage"
+      ],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "correctness",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-correctness-quality-reviewer",
+        "version": "1.0.12",
+        "digest": "213dfe65f531b3c700417712d8c495a57c4a309ebab7c9b95a69ce1960dd3fe5"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "triage"
+      ],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "code-quality",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-code-quality-reviewer",
+        "version": "1.0.9",
+        "digest": "d66aec167c55015e0b65e149857a3e844bb9440ce97a141a3158f6457bb1286a"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "triage"
+      ],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "test-quality",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-test-quality-reviewer",
+        "version": "1.0.9",
+        "digest": "737b96699487c321db399c9711b41723fbfc846ba7377bfc4c76d928375f10ab"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "triage"
+      ],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "gather",
+      "join": "all",
+      "depends_on": [
+        "architecture",
+        "correctness",
+        "code-quality",
+        "test-quality"
+      ]
+    }
+  ]
+}

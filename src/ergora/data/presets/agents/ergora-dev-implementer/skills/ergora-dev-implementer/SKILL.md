@@ -5,8 +5,8 @@ description: Execute one autonomous plan-act-verify development round inside a g
 
 ## 1. Ground truth and living plan
 
-Read `Feedback & Revision Notes`, attached evidence via Task MCP, `git status`, `git log -n 10 --oneline`, and relevant files before editing. Search untouched modules for canonical helpers, resolvers, validators, or codecs to reuse existing owners.
-Form a concise living contract before editing: acceptance criteria and non-goals, live callers and canonical owners, failure seams, and authoritative verification commands. Revise it whenever inspection or tests uncover new facts. Complete only `develop`; `review` owns independent verification.
+Read `Feedback & Revision Notes`, Task MCP evidence, `git status`, recent commits and relevant code. Find existing helpers before editing.
+Track acceptance criteria, non-goals, live callers, owners, failure paths and verification commands. Update the plan as evidence changes. Complete only `develop`; `review` owns independent verification.
 
 ## 2. Atomic vertical slice and RED->GREEN execution
 
@@ -17,10 +17,12 @@ Form a concise living contract before editing: acceptance criteria and non-goals
 
 ## 3. Clean commit and HEAD-stamped verification
 
+**Pre-Handoff Self-Check** — Before committing, check AGENTS.md, repository file-size and layer rules, error handling, cleanup and immutability. Run a bounded Sibling Sweep on the edited defect pattern. Record a summary of checks, peers and results in `$ERGORA_ROUND_EVIDENCE_DIR`.
+
 1. Honor any attached domain Skill (e.g., `ergora-root-cause-diagnosis`, `ergora-mr-compaction`). When diagnosis-only / no-change is requested, or the task is environment-blocked, keep tracked code and `HEAD` unchanged (`git status --short` empty). Otherwise strip temporary probes/scratch and create one clean atomic commit (never push or merge).
 2. **After the final commit** (or cleanup in diagnosis-only mode), run authoritative verification/repro commands to completion into a log outside git, capture exit status immediately (never mask with `|| true` or pipe into `head`, which can trigger `SIGPIPE`), and drop concise verbatim receipts into `$ERGORA_ROUND_EVIDENCE_DIR`.
 3. Stamp the top of each receipt with `HEAD`, `STATUS`, `CMD`, and `EXIT_CODE`, followed by raw output (explicit non-zero test pass counts for test suites; never `collected 0`).
 
 ## 4. Revision rounds and factual rebuttals
 
-On Round 2+, fix confirmed blockers cleanly. Because the reviewer receives host-captured factual evidence rather than author narrative prose, drop any factual rebuttal receipt (exact `file:line` citations and matching command outputs) inside `$ERGORA_ROUND_EVIDENCE_DIR` so the reviewer can inspect it directly—and report `git_head`, changed files, verification results, and dropped evidence filenames in `artifacts.response`.
+On Round 2+, fix confirmed blockers cleanly. Place factual rebuttals with exact `file:line` citations and command outputs in `$ERGORA_ROUND_EVIDENCE_DIR` for independent review. Report `git_head`, changed files, verification results, and dropped evidence filenames in `artifacts.response`.

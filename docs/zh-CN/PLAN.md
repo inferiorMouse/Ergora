@@ -2,11 +2,13 @@
 
 [English](../PLAN.md) · 简体中文 · [文档索引](../README.zh-CN.md)
 
-修改仓库前，请先阅读根目录的[协作规则](../../AGENTS.md)、本页以及当前活动交付记录，并与实际分支、工作树和近期提交核对一致。历史决策与历史结果只保留其原始适用范围，不能用来证明当前功能或当前候选已通过验收。
+修改前，请对照当前分支、工作树和近期提交，核对[协作规则](../../AGENTS.md)、本计划与当前交付记录。历史结果仅适用于原始范围。
 
 ## 当前交付
 
 [第 8B 步 R4](delivery/bundled-presets.md#第-8b-步)在交接时按冻结图核对节点依赖。每项必需宿主检查都须绑定工作区回执中的写入节点和尝试。局部重跑须重新执行要求宿主检查的审查。真实模型和迁移效果尚未评估。
+
+[分档工程审查](delivery/graph-execution.md#分档工程审查)完成独立报告、循环准入、检查点恢复与终端显示的 R3 修复后，九组测试共 1,282 项全部通过。真实服务表现仍待实测。
 
 [第六步目录重组](delivery/foundation-hardening.md#第六步目录重组)将审查代码移入 `review`，新增目录依赖无环检查。六组 Linux 源码测试通过 5,415 项，跳过 146 项。
 
@@ -26,11 +28,11 @@
 
 ## 历史交付与原始验证范围
 
-[图执行与恢复](delivery/graph-execution.md)记录实时读取、事件回放、实验凭证、故障决策、工作流绑定、资源预算、任务归属和工作区交接的原始验证范围。
+[图执行与恢复](delivery/graph-execution.md)覆盖回放、凭证、决策、角色、预算、作业归属与交接。
 
 [并发恢复](delivery/graph-execution.md#并发恢复)保留分离作业的进程归属、STOP 请求和已提交结果。
 
-[图执行协调](delivery/graph-execution.md#共享图执行协调器)统一独立运行与 Autopilot 的依赖和恢复规则。
+[图执行协调](delivery/graph-execution.md#共享图执行协调器)统一依赖和恢复规则。
 
 [分离作业](delivery/graph-execution.md#分离作业)支持按操作键恢复并记录人工处置。
 
@@ -118,7 +120,7 @@ Autopilot 将完整轮次和局部修订前的轮次快照存入按摘要寻址�
 
 [站点、wheel 与可移植性验证](delivery/site-and-wheel.md)保留原验证范围。参见[作业基准测试](operations/autopilot.md)与[只读回放](improvement/retrospectives.md)。
 
-[预设目录](delivery/bundled-presets.md)现有七项预设。模板编写节点和必需的审查节点继承同一份可编辑的根级技能。独立审查与候选检查参见[开发执行变更记录](delivery/development-runtime-removal.md)。[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)保留先前验证的原范围。
+[预设目录](delivery/bundled-presets.md)中的模板编写与审查节点共用根级技能。另见[执行路径](delivery/development-runtime-removal.md)、[作业运行器](delivery/job-runners.md)和[提示词度量](delivery/autopilot-prompts.md)。
 
 ## 必须保留的契约
 

@@ -47,6 +47,7 @@ from ergora.definitions.graph_contracts import fixed_check_review
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
+from ergora.review import tiering
 from ergora.storage import assets
 from ergora.storage.assets import canonical_sha256, is_link
 from ergora.storage.state import State, now
@@ -105,7 +106,7 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
 def _verify_frozen_leaf_dependencies(
     manifest: dict[str, Any], run: dict[str, Any], *, complete: bool = True,
 ) -> list[dict[str, Any]]:
-    resolved = extract_leaves(manifest["composition"])
+    resolved = _provenance.active_manifest_leaves(run, extract_leaves(manifest["composition"]))
     _admission.verify_manifest_roles(manifest["composition"], run, resolved)
     active = {leaf["path"] for leaf in run["leaves"]}
     if "benchmark" in run["config"].get("loop", {}) and run["leaves"] != resolved:
@@ -942,9 +943,7 @@ def _finalize_window_locked(
 
 
 def _pending_after(run):
-    return next((leaf for leaf in run["leaves"][run["cursor"]:]
-                 if run["node_states"][leaf["path"]]["status"] == "completed"
-                 and _checkpoints.needs_after_checkpoint(run, leaf, run["node_states"][leaf["path"]])), None)
+    return next((leaf for leaf in run["leaves"] if _checkpoints.needs_after_checkpoint(run, leaf["path"])), None)
 
 
 def _needs_workspace_handoff(config, leaf):
@@ -1034,14 +1033,16 @@ def _advance_round_boundary(ctx, run, *, preverified_captures=None):
     while run["status"] == "running":
         if terminal := _settlement.diagnostic_exit(ctx, run):
             return terminal
+        changes = []
+        if not _settle_terminal_leaves(ctx, run, changes) or changes:
+            return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+        if terminal := _settlement.triage_short_circuit(ctx, run, preverified_captures=preverified_captures):
+            return terminal
         cursor = _checkpoints.sync_cursor(run)
         if cursor >= len(run["leaves"]):
             run = _settlement.finish_round_or_loop(ctx, run, preverified_captures=preverified_captures)
             preverified_captures = None
             continue
-        changes = []
-        if not _settle_terminal_leaves(ctx, run, changes) or changes:
-            return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
         break
     return run
 
@@ -1050,7 +1051,7 @@ def _needs_unlocked_capture_preverify(run: dict[str, Any]) -> bool:
     if run["status"] != "running":
         return False
     cursor = _checkpoints.sync_cursor(run)
-    return cursor >= len(run["leaves"])
+    return cursor >= len(run["leaves"]) or _completion.triage_ready(run)
 
 
 def _publish_pending_retry_event_locked(ctx: ExecContext, run: dict[str, Any]) -> None:
@@ -1266,7 +1267,7 @@ def _commit_effects(ctx, run, path, outcome):
         if _isolated_review_failure(run, outcome):
             return kernel.NodeEffects(blocked=[path])
         return kernel.NodeEffects(blocked=[path], control=kernel.RoundControl("failed", outcome.summary, path))
-    if _settlement.diagnostic_pending(ctx, run, path):
+    if (path == tiering.TRIAGE_LEAF and _completion.triage_ready(run)) or _settlement.diagnostic_pending(ctx, run, path):
         return kernel.NodeEffects(control=kernel.RoundControl("paused"))
     return kernel.NodeEffects({path: {}})
 

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
 from ergora.autopilot.policy._types import TERMINAL_STATUSES, ExecContext
@@ -15,7 +15,7 @@ from ergora.autopilot.state import _store, external_ops
 from ergora.autopilot.state._rounds import incumbent_at, stagnation_advisory, trial_slots
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.review import ledger
+from ergora.review import ledger, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
 
@@ -220,11 +220,9 @@ def finish_round_or_loop(
 ) -> dict[str, Any]:
     """Persist a new auto-revision round or the final acceptance state."""
     leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
-    evidence_trust = _admission.evaluate_run_evidence_trust(run)
     try:
-        report = _acceptance.build_acceptance_report(
-            ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
-        )
+        report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified_captures)
+        evidence_trust = report.get("evidence_trust")
         rejected = {row["node"] for row in report["review_verdicts"]
                     if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
         stop = _store.read_stop_reason(ctx.run_dir, run)
@@ -305,3 +303,39 @@ def diagnostic_exit(ctx, run):
         return None
     run["diagnostic_stop"] = marker
     return _progression.finalize_stopped(ctx.run_dir, run, f"diagnostic_stop:{marker['stop_disposition']}", on_event=ctx.on_event)
+
+
+def triage_short_circuit(ctx, run, *, preverified_captures=None):
+    """Settle the verified triage attempt before any specialist becomes dispatchable."""
+    if not _completion.triage_ready(run):
+        return None
+    leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=True)
+    triage = next(leaf for leaf in leaves if leaf["path"] == tiering.TRIAGE_LEAF)
+    entry = _acceptance._acceptance_leaf_entry(ctx, run, triage, preverified=preverified_captures)
+    if stop := _store.read_stop_reason(ctx.run_dir, run):
+        return _progression.finalize_stopped(ctx.run_dir, run, stop, on_event=ctx.on_event)
+    result = entry[0]
+    if result["status"] != "completed":
+        return _progression._end_failed_round(ctx, run, result["summary"])
+    gap = result.get("review_contract_gap")
+    if not gap and result["verdict"] == "approve":
+        diagnostic = tiering.diagnostic(
+            "review_triage_passed", "Proceeding to specialist review", "triage approved the candidate",
+            "--triage-prepass off", round=run["round"], agent_run_id=result["agent_run_id"],
+        )
+        if diagnostic not in run["admission"]["diagnostics"]:
+            run["admission"]["diagnostics"].append(diagnostic)
+            _store.save_run_state(ctx.run_dir, run, changes=[(diagnostic["code"], diagnostic)], on_event=ctx.on_event)
+        return None
+    report = _acceptance.build_acceptance_report(
+        ctx, run, leaves, preverified_captures=preverified_captures, triage_entry=entry,
+    )
+    run.update(acceptance_report=report, stop_reason="triage_short_circuited")
+    diagnostic = tiering.diagnostic(
+        "review_triage_short_circuited", "Skipped specialist dispatch",
+        "triage response contract gap" if gap else "triage requested changes", "--triage-prepass off",
+        skipped_paths=report["skipped_by_triage"], round=run["round"], agent_run_id=result["agent_run_id"],
+    )
+    run["admission"]["diagnostics"].append(diagnostic)
+    event = _pauses._pause_final_acceptance(ctx, run, report, rejected=True, evidence_trust=report.get("evidence_trust"))
+    return _store.save_run_state(ctx.run_dir, run, changes=[(diagnostic["code"], diagnostic), event], on_event=ctx.on_event)

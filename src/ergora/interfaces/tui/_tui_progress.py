@@ -108,7 +108,7 @@ def snapshot_from_run_and_events(
     report_trust = raw_report.get("evidence_trust") if isinstance(raw_report, dict) else None
     return {
         "run_id": run["run_id"],
-        "workflow": run["workflow"]["preset"] or run["workflow"]["id"],
+        "workflow": autopilot_engine.workflow_label(run["workflow"]),
         "status": run["status"],
         "phase": run["status"],
         "round": run["round"],

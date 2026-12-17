@@ -409,7 +409,10 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             raise ValueError("Review Agent definition differs from its frozen manifest reference")
         selected[path] = agent["definition"]
     task_sha256 = hashlib.sha256(_task(material, source_kind, source_sha256, manifest_digest)).hexdigest()
-    review_run = {"workflow": composition, "leaves": members.values()}
+    root = composition["root"]
+    bundled = next((item for item in workflow_definitions.presets_by_id().values() if root in item["workflows"]), None)
+    workflow = {**root, **({"preset": bundled["id"]} if bundled else {}), **findings.response_binding(composition)}
+    review_run = {"workflow": workflow, "leaves": list(members.values())}
     branches = []
     for path in sorted(members):
         branch = {"instance": path, "agent": selected[path], "run_id": runs.get(path),

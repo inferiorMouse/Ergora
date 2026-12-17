@@ -85,6 +85,9 @@ class StartOptions:
     review_packet: Path | None = None
     preflight: Path | None = None
     prior_review: str | None = None
+    review_tier: str | None = None
+    triage_prepass: str | None = None
+    re_review_mode: str | None = None
     swap_review_models: bool | None = None
     repo_view: str | None = None
     allowed_tools: tuple[str, ...] = ()

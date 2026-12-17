@@ -3189,7 +3189,7 @@ def _native_attempt(run, original, *, verdict=None, document=None, task_sha=None
     request = {**original.request, "task_sha256": digest}
     verified = _agent_receipts.VerifiedLeafReceipt(receipt, document or {}, {"request": request}, original.task, 1)
     report = {
-        "node": path, "status": "completed", "agent_run_id": receipt["agent_run_id"], "verdict": verdict,
+        "node": path, "role": receipt["role"], "status": "completed", "agent_run_id": receipt["agent_run_id"], "verdict": verdict,
         "input_digest": receipt["input_digest"], "output_sha256": receipt["result_sha256"],
     }
     return verified, report

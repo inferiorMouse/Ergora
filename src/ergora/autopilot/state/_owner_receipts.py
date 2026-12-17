@@ -13,7 +13,7 @@ from ergora.autopilot.policy import _control_flow
 from ergora.autopilot.policy._types import StartOptions
 from ergora.autopilot.policy.profiles import FINAL_ACCEPT_GATE
 from ergora.autopilot.state import _records
-from ergora.autopilot.state._rounds import resolve_round_history
+from ergora.autopilot.state._rounds import report_leaves, resolve_round_history
 from ergora.definitions.workflows import has_owner_manifest_marker
 from ergora.graph.kernel import RoundPlan
 from ergora.runtime import budget_clock
@@ -187,7 +187,7 @@ def _acceptance_original(run: dict[str, Any], checkpoint: Any) -> dict[str, Any]
     ):
         raise ValueError("Autopilot owner acceptance differs from its original decision")
     picked = _completed(run)
-    if {item["node"] for item in picked} != {leaf["path"] for leaf in run["leaves"]}:
+    if {item["node"] for item in picked} != {leaf["path"] for leaf in report_leaves(run, run["leaves"])}:
         raise ValueError("The original acceptance did not settle the complete leaf selection")
     return {"checkpoint": checkpoint, "source": "human_final_accept", "selected": picked}
 
@@ -371,7 +371,8 @@ def _verify_acceptance_selection(receipts: list[dict[str, Any]], run: dict[str, 
     active = _original_reservations(receipts, leaves)
     if any(attempt.get("used_custom_runner") is not False for attempt in active.values()):
         raise ValueError("Autopilot owner acceptance requires original native leaf reservations")
-    if _retained_attempts(active, original["selected"]).keys() != leaves.keys():
+    expected = {leaf["path"] for leaf in report_leaves(run, run["leaves"])}
+    if active.keys() != expected or _retained_attempts(active, original["selected"]).keys() != expected:
         raise ValueError("Autopilot acceptance differs from the complete original reservation selection")
 
 

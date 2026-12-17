@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "ergora-review-triage-reviewer",
+  "version": "1.0.0",
+  "description": "Screen large drafts for verified blockers before independent review.",
+  "roles": [
+    "reviewer"
+  ],
+  "specialties": [
+    "review-triage"
+  ],
+  "backend": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-high",
+    "effort": "high"
+  },
+  "resources": [
+    {
+      "id": "ergora-review-triage-reviewer-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "190dba761509c24ae5e9db32e3fa3a4a31b5c9bc7c62a87fe33844fd261ea4d4"
+    },
+    {
+      "id": "ergora-review-triage-reviewer-skill",
+      "kind": "skill",
+      "path": "skills/ergora-review-triage-reviewer",
+      "digest": "303728d07da20f4984e1bc5b95bd867590cf20952d1378f8bf5258c163fd642c"
+    }
+  ],
+  "invocation_minimum": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "high"
+  }
+}

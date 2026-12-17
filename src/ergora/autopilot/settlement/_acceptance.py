@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from ergora.autopilot.attempts import _agent_receipts, _completion
-from ergora.autopilot.inputs import _provenance
+from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _preverify
@@ -14,7 +14,7 @@ from ergora.autopilot.state import _store
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.graph.kernel import RoundPlan
-from ergora.review import findings
+from ergora.review import findings, tiering
 
 
 def _acceptance_leaf_entry(
@@ -86,6 +86,9 @@ def _retained_rejections(start: str | None, leaves: Sequence[dict], verdicts: li
 
 def _has_revision_producer(run: dict[str, Any], leaves: Sequence[dict[str, Any]], report: dict) -> bool:
     """Return True if the revision scope includes a producer leaf or multi-stage dependency."""
+    # A clean pre-pass unlocks reviewers but cannot change the candidate they rejected.
+    if findings.triaged(run.get("workflow", {})):
+        return False
     by_path = {leaf["path"]: leaf for leaf in leaves}
     start = _control_flow.revision_target(run, report)
     target_paths = RoundPlan(leaves).affected(start) if start else set(by_path)
@@ -234,10 +237,20 @@ def build_acceptance_report(
     run: dict[str, Any],
     leaves: Sequence[dict],
     *,
-    evidence_trust: dict[str, Any] | None = None,
     preverified_captures: dict[str, Any] | None = None,
+    triage_entry: tuple[dict, tuple[str | None, str | None] | None, bool] | None = None,
 ) -> dict[str, Any]:
-    leaf_entries = [_acceptance_leaf_entry(ctx, run, leaf, preverified=preverified_captures) for leaf in leaves]
+    evidence_trust = _admission.evaluate_run_evidence_trust(run)
+    previous = run.get("acceptance_report") or {}
+    exclusion = {}
+    if triage_entry is not None or _completion.has_triage_exclusion(previous):
+        skipped = [leaf["path"] for leaf in leaves if leaf["path"] != tiering.TRIAGE_LEAF]
+        exclusion = {"triage_short_circuited": True, "skipped_by_triage": skipped}
+        evidence = exclusion if triage_entry is not None else previous
+        leaves = _completion.report_leaves(run, list(leaves), report=evidence)
+    leaf_entries = [triage_entry] if triage_entry is not None else [
+        _acceptance_leaf_entry(ctx, run, leaf, preverified=preverified_captures) for leaf in leaves
+    ]
     review_provenance = [
         _provenance_for_reviewer_entry(ctx, run, leaf, entry)
         for entry, leaf in zip(leaf_entries, leaves, strict=True)
@@ -247,6 +260,7 @@ def build_acceptance_report(
     review_verdicts = [
         findings.review_row(row, leaf) for row, leaf in zip(leaf_rows, leaves, strict=True) if leaf["role"] == "reviewer"
     ]
+    review_verdicts.extend(_provenance.carried_verdicts(run))
     report: dict[str, Any] = {
         "schema_version": 1,
         "run_id": run["run_id"],
@@ -262,9 +276,12 @@ def build_acceptance_report(
         "review_verdicts": review_verdicts,
         "review_provenance": review_provenance,
         "leaf_results": leaf_rows,
+        **exclusion,
     }
     if failure := _completion.required_host_check_failure(run, leaves):
         report["host_check_failure"] = failure
+    if exclusion and not findings.triage_rejected(leaf_rows[0]):
+        raise ValueError("Triage exclusion requires a verified rejection")
     if history := _provenance.review_ledger(run, leaf_rows, review_provenance):
         report["review_ledger"] = history
     for row in leaf_rows:

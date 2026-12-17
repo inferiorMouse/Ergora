@@ -3165,7 +3165,7 @@ def _packet_review(tmp_path, *, large=False):
         "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
                     "allow_provider_switch": True, "backend_reason": "Exercise scoped native review"},
     }
-    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, review_packet=directory))
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, review_packet=directory, review_tier="full", triage_prepass="off"))
     return state, run
 
 

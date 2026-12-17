@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "ergora-correctness-test-reviewer",
+  "version": "1.0.0",
+  "description": "Trace behavioral changes and verify their regression tests in one read-only pass.",
+  "roles": [
+    "reviewer"
+  ],
+  "specialties": [
+    "correctness-review",
+    "test-quality"
+  ],
+  "backend": {
+    "tool": "codex",
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "xhigh"
+  },
+  "resources": [
+    {
+      "id": "ergora-correctness-test-reviewer-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "288bba12c3a4d7cb64a1bd15771f2cc9e9504297d372544c2839c52dc2ee0280"
+    },
+    {
+      "id": "ergora-correctness-test-reviewer-skill",
+      "kind": "skill",
+      "path": "skills/ergora-correctness-test-reviewer",
+      "digest": "911ad7aa1564784f72a25198e396978301b0331f01f0f63cfb3d322240636318"
+    }
+  ],
+  "invocation_minimum": {
+    "tool": "codex",
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "xhigh"
+  }
+}

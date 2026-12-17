@@ -314,7 +314,7 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 只读并行审查默认采用工作流声明的并发上限，最多 8 个。工程审查默认可同时运行 4 个轴。可写工作流默认并发 2。显式上限优先。若实际隔离低于请求，准入诊断会显示 `isolation_degraded`。工作进程确认的降级可在运行状态中查看。
 
-设置 `budget.max_concurrency: 2` 后，预设先派发 `architecture` 与 `correctness`，让两个默认提供方都能预热缓存，再派发 `code-quality` 与 `test-quality`。四项审查均为必需且相互独立。
+设置叶节点覆盖前，请先核对[审查档位](../review/invoke-and-aggregate.md#选择工程审查档位)。设置 `budget.max_concurrency: 2` 后，完整四轴工作流先派发 `architecture` 与 `correctness`，让两个默认提供方都能预热缓存，再派发 `code-quality` 与 `test-quality`。四项审查均为必需且相互独立。
 
 每个审查者在 `artifacts.response` 字符串中返回含 `findings`、`evidence` 和 `limitations` 的 JSON 对象。`findings[].file` 使用不含 `repo/` 前缀的规范仓库相对路径（不得使用不透明的 `operator-evidence/...` URI），仅对非仓库材料包条目使用逻辑附件文件名或 `""`（行号为 `0`，显示在 `(general)` 下）。命令行的可读输出仅合并文件、行号、严重程度、摘要和修复建议完全相同的问题，列出所有报告该问题的叶路径和运行 ID，并对格式错误的问题给出警告。每份原始裁决和摘要均独立保留。
 

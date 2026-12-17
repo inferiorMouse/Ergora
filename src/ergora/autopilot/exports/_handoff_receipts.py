@@ -95,12 +95,7 @@ def _verify_single_leaf_receipt(
     run = verify_ctx.run
     original = _receipts.verify_leaf(verify_ctx.state, run, leaf)
     receipt = original.receipt
-    if (
-        report_row.get("status") != "completed" or report_row.get("agent_run_id") != receipt["agent_run_id"]
-        or report_row.get("input_digest") != receipt["input_digest"] or report_row.get("output_sha256") != receipt["result_sha256"]
-        or report_row.get("verdict") != receipt["verdict"]
-    ):
-        raise ValueError(f"Leaf {leaf['path']} acceptance_report receipt differs from run node state")
+    _completion.verify_report_leaf(report_row, receipt)
     node = run["node_states"][leaf["path"]]
     if verify_ctx.owner_backed and node.get("used_custom_runner") is True:
         raise ValueError(f"Leaf {leaf['path']} is missing original Agent evidence from its custom runner")
@@ -131,7 +126,7 @@ def _verify_manifest_leaf_binding(
     leaves: list[dict[str, Any]],
     manifest_agents: dict[str, dict[str, Any]],
     run_id: str,
-) -> list[str]:
+) -> None:
     expected_nodes: list[str] = []
     for leaf in leaves:
         if not isinstance(leaf, dict) or not isinstance(leaf.get("path"), str):
@@ -155,7 +150,6 @@ def _verify_manifest_leaf_binding(
         raise ValueError(f"Autopilot run {run_id} contains duplicate leaf paths")
     if expected_nodes != list(manifest_agents):
         raise ValueError(f"Autopilot run {run_id} leaves do not match frozen manifest agent instance order")
-    return expected_nodes
 
 
 def _verify_all_leaf_receipts(
@@ -168,12 +162,12 @@ def _verify_all_leaf_receipts(
     report_rows = report.get("leaf_results")
     if not isinstance(leaves, list) or not leaves or not isinstance(report_rows, list):
         raise ValueError(f"Autopilot run {run['run_id']} has missing leaf receipts")
-    expected_nodes = _verify_manifest_leaf_binding(
-        leaves, manifest_agents, str(run["run_id"])
-    )
+    _verify_manifest_leaf_binding(leaves, manifest_agents, str(run["run_id"]))
     _admission.verify_leaf_dependencies(leaves, {
         path: inst.get("leaf_depends_on", inst.get("depends_on")) for path, inst in manifest_agents.items()
     })
+    leaves = _completion.report_leaves(run, leaves, report=report)
+    expected_nodes = [leaf["path"] for leaf in leaves]
     row_by_node: dict[str, dict[str, Any]] = {}
     for row in report_rows:
         if not isinstance(row, dict) or not isinstance(row.get("node"), str) or row["node"] in row_by_node:

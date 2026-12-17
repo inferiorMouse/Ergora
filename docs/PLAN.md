@@ -2,11 +2,13 @@
 
 English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
-Read the root [cooperation rules](../AGENTS.md), this page and the active delivery before repository changes. Reconcile them with the actual branch, working tree and recent commits. Older decisions and results retain their original scope; they do not prove a current feature or candidate.
+Before editing, check the [rules](../AGENTS.md), plan and active delivery against the branch, working tree and recent commits. Past results cover only their original scope.
 
 ## Active delivery
 
 [Step 8B R4](delivery/bundled-presets.md#step-8b) verifies handoff dependencies against the frozen graph. Every required host check binds to the captured writer attempt. Partial reruns refresh required host reviews. Live model quality and transfer remain open.
+
+[Tiered engineering review](delivery/graph-execution.md#tiered-engineering-review) passed all 1,282 tests across nine suites after R3 fixes for standalone reports, loop admission, checkpoint recovery and CLI output. Live measurements remain open.
 
 [Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
 
@@ -26,11 +28,11 @@ Phase 2A integrates [automatic test hygiene](delivery/foundation-hardening.md#au
 
 ## Earlier deliveries and their original validation scopes
 
-[Graph execution and recovery](delivery/graph-execution.md) records the original checks for live reads, replay, experiment evidence, incident decisions, role bindings, resource budgets, Job ownership and workspace handoffs.
+[Graph execution and recovery](delivery/graph-execution.md) covers replay, evidence, decisions, roles, budgets, Job ownership and handoffs.
 
 [Concurrent recovery](delivery/graph-execution.md#concurrent-recovery) preserves detached Job ownership, STOP requests and committed results.
 
-[Graph coordination](delivery/graph-execution.md#shared-graph-coordination) shares dependency and recovery rules across standalone runs and Autopilot.
+[Graph coordination](delivery/graph-execution.md#shared-graph-coordination) unifies dependency and recovery rules.
 
 [Detached Jobs](delivery/graph-execution.md#detached-jobs) support recovery by operation key and audited decisions.
 
@@ -120,7 +122,7 @@ Review recovery now checks the original native attempt before retrying. Packet a
 
 [Site, wheel and portability results](delivery/site-and-wheel.md) retain their original scope. [Job benchmarks](operations/autopilot.md) · [Read-only replay](improvement/retrospectives.md)
 
-The [catalog](delivery/bundled-presets.md) now includes seven presets. The template author and required auditor inherit one editable root Skill. Standalone review and candidate checks retain their [execution routes](delivery/development-runtime-removal.md). Earlier [job runner](delivery/job-runners.md) and [prompt measurement](delivery/autopilot-prompts.md) results retain their original scope.
+In the [catalog](delivery/bundled-presets.md), author and auditor share a root Skill. See [execution routes](delivery/development-runtime-removal.md), [job runners](delivery/job-runners.md) and [prompt measurements](delivery/autopilot-prompts.md).
 
 ## Contracts to preserve
 

@@ -18,7 +18,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
 from ergora.graph import kernel
-from ergora.review import preflight
+from ergora.review import findings, preflight, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
@@ -333,8 +333,26 @@ def _manifest_binding(composition: dict, run: dict, key: str) -> dict | None:
     return None
 
 
+def validate_loop_controls(run: dict, leaves: list[dict]) -> None:
+    rule = run["config"].get("loop", {})
+    if "feedback_node" in rule:
+        path = rule["feedback_node"]
+        if not any(leaf["path"] == path and "capability" not in leaf for leaf in leaves):
+            raise ValueError("Loop feedback_node must select an admitted Agent leaf")
+        if findings.engineering_leaf({**run, "leaves": leaves}, path):
+            raise ValueError("Loop feedback_node cannot use an engineering-review response for metric feedback")
+    if findings.triaged(run["workflow"]):
+        if "revise_from" in rule and rule["revise_from"] != tiering.TRIAGE_LEAF:
+            raise ValueError("Loop revise_from cannot select a specialist skipped by triage")
+        if routes := rule.get("revise_routes"):
+            paths = {routes["source"], routes["default"], *routes["routes"].values()}
+            if paths != {tiering.TRIAGE_LEAF}:
+                raise ValueError("Loop revise_routes cannot reference specialists skipped by triage")
+
+
 def verify_manifest_roles(composition: dict, run: dict, resolved: list[dict]) -> None:
     """Require identical bindings on dispatch, acceptance and handoff, including absent legacy fields."""
+    validate_loop_controls(run, resolved)
     admission = run.get("admission") or {}
     for key in ("trial_roles", "benchmark_roles"):
         if key not in composition and key not in admission:
@@ -465,7 +483,7 @@ def bind_frozen_review_requirements(
     leaves = run["leaves"]
     require_unique_leaf_paths(instances, "Frozen Autopilot manifest")
     require_unique_leaf_paths(leaves, "Stored Autopilot run")
-    agents = {instance["path"]: instance for instance in instances}
+    agents = {instance["path"]: instance for instance in _provenance.active_manifest_leaves(run, instances)}
     bound_leaves = [_bind_manifest_leaf(leaf, agents, run["run_id"]) for leaf in leaves]
     manifest_reviewers = {path for path, instance in agents.items() if instance.get("role") == "reviewer"}
     bound_reviewers = {leaf["path"] for leaf in bound_leaves if leaf["role"] == "reviewer"}

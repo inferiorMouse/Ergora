@@ -19,6 +19,7 @@ from ergora.autopilot.policy._types import (
 )
 from ergora.autopilot.state import _records
 from ergora.graph import kernel
+from ergora.review import tiering
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import now
 
@@ -367,13 +368,15 @@ def format_event_line(entry: dict[str, Any]) -> str:
     parts = [f"[#{seq}] {event_type}"]
     if event_type == "run_started":
         wf = details.get("workflow")
-        wf_name = (wf.get("preset") or wf.get("id")) if isinstance(wf, dict) else wf
+        wf_name = tiering.workflow_label(wf) if isinstance(wf, dict) else wf
         if wf_name:
             parts.append(f"workflow={_sanitize_inline_text(wf_name, max_len=128)}")
         if details.get("mode"):
             parts.append(f"mode={_sanitize_inline_text(details['mode'], max_len=32)}")
         if details.get("max_concurrency") is not None:
             parts.append(f"max_concurrency={details['max_concurrency']}")
+    if event_type.startswith("review_triage_") and details.get("message"):
+        parts.append(_sanitize_inline_text(details["message"]))
     parts.extend(_event_extra_fields(event_type, details))
     if event_type == "checkpoint_waiting" and details.get("node") == "final_accept" and details.get("summary"):
         reason = _sanitize_inline_text(details["summary"])

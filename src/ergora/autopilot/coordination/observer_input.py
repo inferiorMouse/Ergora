@@ -198,6 +198,7 @@ def _completed(state, directory, run, frozen, *, verified_excerpts=False):
     _completion.load_admitted_acceptance_command(directory, run)
     selected_benchmark = "benchmark" in run["config"].get("loop", {})
     _scheduler.verify_dispatch_leaves(checked, run, leaves, observation=True)
+    final_leaves = _completion.report_leaves(run, leaves)
     if selected_benchmark:
         _progression.verify_benchmark_history(state, directory, run)
     root = checked["manifest"]["root"]
@@ -214,7 +215,7 @@ def _completed(state, directory, run, frozen, *, verified_excerpts=False):
     has_jobs, metered_agents, tokens = _collect_completed(state, directory, run, leaves, attempts)
     tokens += sum(count for count in retried.values() if type(count) is int)
     metered_agents &= retried_metered
-    final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in leaves]
+    final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in final_leaves]
     _completion.verify_completed_final_decision(directory, run, leaves=leaves, verified_receipts=final_receipts, policy=_completion.ApprovalPolicy(observer=True))
     _incident_projection.verify_completion_events(events, attempts, retried)
     if (_store.load_run_state(state, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]

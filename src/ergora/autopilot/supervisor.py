@@ -260,7 +260,7 @@ def sync_goal_contract(
 def _decision_summary(run, pending):
     commands = [f"approve {pending['decision_id']}" if option == "approve" else option for option in pending["options"]]
     lines = [
-        f"Run {run['run_id']} ({run['workflow']['preset'] or run['workflow']['id']}) is waiting for your decision.",
+        f"Run {run['run_id']} ({engine.workflow_label(run['workflow'])}) is waiting for your decision.",
         f"  Checkpoint : {pending['short_node']} ({pending['phase']}, round {pending['round']})",
         f"  Decision ID: {pending['decision_id']}",
         f"  Summary    : {pending['summary']}",
@@ -289,7 +289,7 @@ def _run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
     lines = [
         f"Run {run['run_id']} status={status} (round {run['round']}/{run['config']['budget']['max_rounds']})",
         f"  Project  : {run['project']}",
-        f"  Workflow : {run['workflow']['preset'] or run['workflow']['id']}@{run['workflow']['version']}",
+        f"  Workflow : {engine.workflow_label(run['workflow'])}@{run['workflow']['version']}",
         f"  Progress : {sum(1 for s in run['node_states'].values() if s['status'] == 'completed')}/{len(run['leaves'])} leaves completed",
     ]
     active = run.get("in_flight_leaves")

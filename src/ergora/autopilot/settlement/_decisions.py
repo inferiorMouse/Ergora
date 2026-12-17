@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from ergora.autopilot.attempts import _agent_receipts, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _completion, tool_nodes
 from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
@@ -34,6 +34,8 @@ def _completed_node_checkpoint_scope(
 ) -> str:
     pending = run.get("pending_decision")
     if isinstance(pending, dict) and pending.get("node") == canonical and pending.get("phase") == "after":
+        return "current_round"
+    if spec["when"] in ("after", "both") and _checkpoints.needs_after_checkpoint(run, canonical):
         return "current_round"
     completed_round = int(node_state.get("completed_round") or run["round"])
     if int(node_state.get("after_approved_round", 0)) >= completed_round:
@@ -72,7 +74,6 @@ def _approve_node_checkpoint(ctx: ExecContext, run: dict) -> None:
         if result["status"] != "completed":
             raise ValueError(result["summary"])
         node["after_approved_round"] = int(node.get("completed_round") or run["round"])
-        _checkpoints.sync_cursor(run)
     run["pending_decision"] = None
     run["status"] = "running"
 
@@ -108,10 +109,8 @@ def release_pending_checkpoint_if_unblocked(
         require_release_id()
         _approve_node_checkpoint(ctx, run)
         return True
-    evidence_trust = _admission.evaluate_run_evidence_trust(run)
-    report = _acceptance.build_acceptance_report(
-        ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=ctx.preverified_captures,
-    )
+    report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=ctx.preverified_captures)
+    evidence_trust = report.get("evidence_trust")
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
     exhausted = run.get("loop_stop_reason") in ("max_rounds", "recurring_stall")
@@ -142,10 +141,8 @@ def apply_final_decision(
 ) -> tuple[str, dict]:
     action, note = request.action, request.note
     if action == "approve":
-        evidence_trust = _admission.evaluate_run_evidence_trust(run)
-        report = _acceptance.build_acceptance_report(
-            ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
-        )
+        report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified_captures)
+        evidence_trust = report.get("evidence_trust")
         failure = _acceptance._receipt_failure(report)
         if evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]:
             reason = (
@@ -326,10 +323,7 @@ def _apply_round_budget_extension(
         source, effective_note = "operator-extend", request.note
         revision = _acceptance.verified_revision(ctx, run)
     else:
-        evidence_trust = _admission.evaluate_run_evidence_trust(run)
-        report = _acceptance.build_acceptance_report(
-            ctx, run, leaves, evidence_trust=evidence_trust, preverified_captures=preverified_captures,
-        )
+        report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified_captures)
         rejected = {
             row["node"] for row in report["review_verdicts"]
             if row["review_requirement"] == "required" and row["verdict"] == "request-changes"
@@ -337,11 +331,11 @@ def _apply_round_budget_extension(
         if not rejected:
             raise ValueError("Action 'extend' at final_acceptance requires --note when no reviewer requested changes")
         source = "independent-reviewer"
-        effective_note = _progression._reviewer_rejection_notes(ctx, run, leaves, report, rejected)
+        executed = _completion.report_leaves(run, list(leaves), report=report)
+        effective_note = _progression._reviewer_rejection_notes(ctx, run, executed, report, rejected)
         revision = _control_flow.revision_fields(report)
     _commit_budget_fields(run, request)
     run["pending_decision"] = None
-    run["stop_reason"] = None
     run.pop("loop_stop_reason", None)
     run["status"] = "running"
     details = _progression.begin_next_round(
@@ -561,4 +555,6 @@ def apply_decision(
             planned.insert(1 if request.action == "abort" else 0, {"event": name, "details": details})
     entry["planned_events"] = planned
     run["decision_history"].append(entry)
+    if entry["phase"] == "after" and entry["action"] == "approve":
+        _checkpoints.sync_cursor(run)
     return entry

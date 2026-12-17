@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-loop",
-  "version": "1.0.11",
+  "version": "1.0.13",
   "description": "Closed-loop planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
   "resources": [
     {
@@ -47,8 +47,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.7",
-        "digest": "06b03e1b734abe5b96c7132c5c8f04e338a8378154ea8b4964d45e577e27b7e3"
+        "version": "1.0.9",
+        "digest": "3089814caf4be01f1bd9e9f9192677cbe21caaeb809e88d57b9987932a2ab270"
       },
       "role": "implementer",
       "depends_on": [],

@@ -16,6 +16,12 @@ from ergora.autopilot.inputs._review_rotation import (
     achieved_rotation as achieved_rotation,
 )
 from ergora.autopilot.inputs._review_rotation import (
+    active_manifest_leaves as active_manifest_leaves,
+)
+from ergora.autopilot.inputs._review_rotation import (
+    carried_verdicts as carried_verdicts,
+)
+from ergora.autopilot.inputs._review_rotation import (
     require_allowed_backend as require_allowed_backend,
 )
 from ergora.autopilot.inputs._review_rotation import (
@@ -28,7 +34,7 @@ from ergora.autopilot.inputs._review_rotation import (
     rotate_review_models as rotate_review_models,
 )
 from ergora.autopilot.state import _events, _records
-from ergora.review import findings, ledger
+from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
 QUOTA_DECISION_KIND = PROVIDER_QUOTA_EXHAUSTED
@@ -42,17 +48,21 @@ def control_bindings(config: dict) -> dict:
     """Pin operator controls that are absent from the immutable composition."""
     result = {}
     routing = config.get("routing", {})
-    if "allowed_backends" in routing:
-        result["allowed_backends"] = routing["allowed_backends"]
-    if routes := config.get("loop", {}).get("revise_routes"):
-        result["revise_routes"] = routes
+    result.update({key: routing[key] for key in ("allowed_backends", *tiering.REVIEW_OPTIONS) if key in routing})
+    if loop := config.get("loop"):
+        result["loop"] = {key: loop[key] for key in ("feedback_node", "revise_from", "revise_routes") if key in loop}
     if floor := config.get("budget", {}).get("min_leaf_start_seconds"):
         result["min_leaf_start_seconds"] = floor
     return result
 
 
-def _review_carry_digest(context: dict) -> str:
-    return canonical_sha256({key: context.get(key, []) for key in ("prior_review", "prior_adjudications")})
+def _review_carry_digest(run: dict) -> str:
+    context = run["initial_context"]
+    return canonical_sha256({"workflow": run["workflow"], "root_digest": run["admission"]["coverage"]["root_digest"],
+                             "prior_review": context.get("prior_review", []),
+                             "prior_review_contract": context.get("prior_review_contract"),
+                             "prior_adjudications": context.get("prior_adjudications", []),
+                             "carried_review_axes": run.get("admission", {}).get("carried_review_axes", {})})
 
 
 def bind_context(bindings: dict, run: dict) -> None:
@@ -60,7 +70,7 @@ def bind_context(bindings: dict, run: dict) -> None:
     if "owner_clock" in run:
         bindings["context_sha256"] = canonical_sha256(run["initial_context"])
     if findings.engineering(run["workflow"]):
-        bindings["review_carry_sha256"] = _review_carry_digest(run["initial_context"])
+        bindings["review_carry_sha256"] = _review_carry_digest(run)
 
 
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
@@ -81,7 +91,7 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
     if verify_context and "owner_clock" in run and record.get("context_sha256") != canonical_sha256(run["initial_context"]):
         raise ValueError("Autopilot owner task context differs from the original admission")
     if (("review_carry_sha256" in record or findings.engineering(run.get("workflow")))
-            and record.get("review_carry_sha256") != _review_carry_digest(run["initial_context"])):
+            and record.get("review_carry_sha256") != _review_carry_digest(run)):
         raise ValueError("Autopilot review history differs from the original admission")
     return record["leaves"]
 

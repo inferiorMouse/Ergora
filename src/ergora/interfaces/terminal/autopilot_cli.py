@@ -17,7 +17,7 @@ from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.definitions.workflows import presets_by_id
 from ergora.interfaces.terminal.exp_cli import maybe_emit_advisory
 from ergora.review import findings as review_findings
-from ergora.review import ledger
+from ergora.review import ledger, tiering
 from ergora.storage.assets import parse_json, read_raw, without_publication_recovery, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
@@ -39,9 +39,7 @@ class AdmissionFormatLimits:
 
 
 def _clean_inline(value: Any) -> str:
-    if not isinstance(value, str):
-        return ""
-    stripped = _ANSI_ESCAPE_RE.sub("", value)
+    stripped = _ANSI_ESCAPE_RE.sub("", value) if isinstance(value, str) else ""
     return " ".join(_CONTROL_SPACE_RE.sub(" ", stripped).split())
 
 
@@ -54,17 +52,12 @@ def _format_context_files(raw_files: Any, max_items: int) -> str:
     shown = files[:max_items]
     extra = len(files) - len(shown)
     summary = ", ".join(shown)
-    if extra > 0:
-        summary = f"{summary}, +{extra} more"
-    return f"{len(files)} ({summary})"
+    suffix = f", +{extra} more" if extra else ""
+    return f"{len(files)} ({summary}{suffix})"
 
 
 def _format_admission_header_lines(
-    mode: str,
-    context: dict[str, Any] | None,
-    *,
-    sub: str,
-    max_context_files: int,
+    mode: str, context: dict[str, Any] | None, *, sub: str, max_context_files: int,
 ) -> list[str]:
     lines: list[str] = []
     access = _clean_inline(context.get("access")) if context is not None else ""
@@ -81,9 +74,7 @@ def _format_admission_header_lines(
         task_file = _clean_inline(context.get("task_file"))
         material_parts.append(f"task_file={task_file or 'none'}")
     if "context_files" in context:
-        material_parts.append(
-            f"context_files={_format_context_files(context.get('context_files'), max_context_files)}"
-        )
+        material_parts.append(f"context_files={_format_context_files(context.get('context_files'), max_context_files)}")
     if material_parts:
         lines.append(f"{sub}Materials   : {' | '.join(material_parts)}")
     return lines
@@ -162,7 +153,8 @@ def _format_admission_diagnostic_lines(raw_diags: Any, *, sub: str, max_diagnost
         return []
     lines = [f"{sub}Diagnostics ({len(diagnostics)}):"]
     visible = diagnostics[:max_diagnostics]
-    visible.extend(d for d in diagnostics[max_diagnostics:] if d.get("code") == "isolation_degraded")
+    visible.extend(d for d in diagnostics[max_diagnostics:] if d.get("code") == "isolation_degraded"
+                   or _clean_inline(d.get("code")).startswith(("review_triage_", "review_targeted_")))
     for diag in visible:
         severity = (_clean_inline(diag.get("severity")) or "info").upper()
         code = _clean_inline(diag.get("code")) or "diagnostic"
@@ -286,12 +278,7 @@ def format_advisory_blocker_lines(raw_blockers: Any, *, indent: str = "", max_it
     return lines
 
 
-def format_admission_lines(
-    admission: Any,
-    *,
-    indent: str = "  ",
-    limits: AdmissionFormatLimits | None = None,
-) -> list[str]:
+def format_admission_lines(admission: Any, *, indent: str = "  ", limits: AdmissionFormatLimits | None = None) -> list[str]:
     """Render a read-only ``run.admission`` dict into compact plain-text display lines."""
     if not isinstance(admission, dict):
         return []
@@ -321,15 +308,13 @@ def format_admission_lines(
         body.append(f"{sub}security_surface_touched: {_clean_inline(hit['path'])} ({', '.join(hit['reasons'])})")
     if review_scope := _clean_inline(admission.get("review_scope")):
         body.append(f"{sub}Review scope: {review_scope}")
-    if not body:
-        return []
-    return [f"{indent}Admission:", *body]
+    return [f"{indent}Admission:", *body] if body else []
 
 
 def _format_run_overview_lines(run: dict[str, Any]) -> list[str]:
     raw_workflow = run.get("workflow")
     workflow: dict[str, Any] = raw_workflow if isinstance(raw_workflow, dict) else {}
-    workflow_name = _clean_inline(workflow.get("preset")) or _clean_inline(workflow.get("id")) or "unknown"
+    workflow_name = _clean_inline(engine.workflow_label(workflow)) or "unknown"
     workflow_ver = _clean_inline(workflow.get("version"))
     workflow_label = f"{workflow_name}@{workflow_ver}" if workflow_ver else workflow_name
     raw_config = run.get("config")
@@ -373,17 +358,17 @@ def _format_pending_decision_lines(run: dict[str, Any]) -> list[str]:
 
 
 _SEVERITY_RANK = {
-    "p0": 0,
-    "critical": 0,
-    "blocker": 0,
-    "p1": 1,
-    "high": 1,
-    "p2": 2,
-    "medium": 2,
-    "p3": 3,
-    "low": 3,
-    "info": 4,
+    "p0": 0, "critical": 0, "blocker": 0,
+    "p1": 1, "high": 1,
+    "p2": 2, "medium": 2,
+    "p3": 3, "low": 3, "info": 4,
 }
+
+
+def _finding_leaf_label(item: dict) -> str:
+    leaf = _clean_inline(item.get("leaf", item.get("reviewer_instance")))
+    axis = _clean_inline(item.get("axis"))
+    return f"{leaf} [{axis}]" if leaf and axis and axis != leaf.rsplit("/", 1)[-1] and not re.search(r"[\ud800-\udfff]", axis) else leaf
 
 
 def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -398,15 +383,16 @@ def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]
             key = (item["file"], item["line"], item["severity"], item["summary"], item["fix"], item.get("trigger"))
         entry = exact.get(key) if key is not None else None
         if entry is None:
-            entry = {**item, "axes": [], "leaves": [], "agent_run_ids": [], "finding_sources": {}}
+            entry = {**item, "axes": [], "leaves": [], "leaf_labels": [], "agent_run_ids": [], "finding_sources": {}}
             if key is not None:
                 exact[key] = entry
             file_key = _clean_inline(item.get("file")) or "(general)"
             grouped.setdefault(file_key, []).append(entry)
+        label = _finding_leaf_label(item)
         if fid := _clean_inline(item.get("finding_id")):
-            entry["finding_sources"][fid] = (_clean_inline(item.get("leaf")), _clean_inline(item.get("agent_run_id")))
-        for field, sources in (("axis", "axes"), ("leaf", "leaves"), ("agent_run_id", "agent_run_ids")):
-            value = item.get(field)
+            entry["finding_sources"][fid] = (label, _clean_inline(item.get("agent_run_id")))
+        for value, sources in ((item.get("axis"), "axes"), (item.get("leaf"), "leaves"),
+                               (item.get("agent_run_id"), "agent_run_ids"), (label, "leaf_labels")):
             if isinstance(value, str) and value and value not in entry[sources]:
                 entry[sources].append(value)
     ordered: list[dict[str, Any]] = []
@@ -491,7 +477,9 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
                 for item in review["dispositions"]:
                     fid = item["finding_id"]
                     origin = origins[fid]
-                    label = _clean_inline(f"{origin['file']}:{origin['line']} {origin['summary']} ({origin['run_id']})")
+                    owner = _finding_leaf_label(origin)
+                    attempt = origin["run_id"] if owner == path else f"{owner} | {origin['run_id']}"
+                    label = _clean_inline(f"{origin['file']}:{origin['line']} {origin['summary']} ({attempt})")
                     disposition = _clean_inline(decisions.get(fid, item["state"]))
                     lines.append(f"  {source} finding_id={fid} {disposition} | {label}")
             findings.extend({**row, "leaf": path, "agent_run_id": run_id} for row in rows)
@@ -507,7 +495,7 @@ def _finding_lines(findings: list[dict], decisions: dict) -> list[str]:
                 lines.append(f"    Line {cluster[0]['line']}" if cluster[0]["line"] == cluster[-1]["line"] else f"    Lines {cluster[0]['line']}-{cluster[-1]['line']}")
             for row in cluster:
                 severity, summary, fix = (_clean_inline(row[key]) for key in ("severity", "summary", "fix"))
-                leaves = ", ".join(map(_clean_inline, row["leaves"]))
+                leaves = ", ".join(row["leaf_labels"])
                 attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
                 lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
                 for fid, (leaf, run_id) in row["finding_sources"].items():
@@ -604,6 +592,18 @@ def _format_leaf_summary_lines(run: dict[str, Any], state: State | None = None) 
     return [*lines, "Leaves:", *rows]
 
 
+def _review_coverage_lines(report: Any) -> list[str]:
+    lines = []
+    if isinstance(report, dict):
+        for row in report.get("review_verdicts") or ():
+            if isinstance(row, dict) and row.get("carried_from_round"):
+                lines.append(_clean_inline(f"Carried {row.get('node')} approval from round {row['carried_from_round']} "
+                                           f"(run {row.get('carried_from_run_id')})"))
+        if skipped := report.get("skipped_by_triage"):
+            lines.append("  Skipped by triage: " + ", ".join(map(_clean_inline, skipped)))
+    return lines
+
+
 def format_run_human(
     run: dict[str, Any],
     *,
@@ -635,6 +635,7 @@ def format_run_human(
         elig = report.get("measured_adoption_eligible")
         elig_text = "yes" if elig is True else "no" if elig is False else "unknown"
         lines.append(f"  Trust    : stage={stage} | level={level} | measured_adoption_eligible={elig_text}")
+    lines.extend(_review_coverage_lines(report))
     lines.extend(_format_leaf_summary_lines(run, state))
     lines.extend(_format_review_findings(run, state))
     lines.extend(format_admission_lines(run.get("admission"), indent=""))
@@ -846,6 +847,9 @@ def _register_start_parser(ops: Any) -> None:
                            help="Enable or disable automatic project Skills while retaining explicit --leaf-skill selections")
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
                            help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
+    start_cmd.add_argument("--review-tier", choices=sorted(tiering.VALID_REVIEW_TIERS), help="Pair lenses on small packets or run all four axes")
+    start_cmd.add_argument("--triage-prepass", choices=sorted(tiering.VALID_TRIAGE_MODES), help="Screen full reviews for blockers before specialist dispatch")
+    start_cmd.add_argument("--re-review-mode", choices=sorted(tiering.VALID_RE_REVIEW_MODES), help="Reuse unaffected prior approvals or repeat all axes")
     start_cmd.add_argument("--prior-review", help="For a follow-up structured engineering-review run, supply a settled prior run ID and a new --review-packet")
     start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
     start_cmd.add_argument("--swap-review-models", action=argparse.BooleanOptionalAction, default=None,
@@ -1169,7 +1173,7 @@ def _handle_start(state: State, args: Any) -> int:
     on_event = _build_stream_callback(stream_enabled, stream_format)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
                                                             "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models", "project_skills",
-                                                            "workspace_dir", "codex_config")}
+                                                            "workspace_dir", "codex_config", *tiering.REVIEW_OPTIONS)}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)
     acceptance_timeout = getattr(args, "acceptance_timeout", None)

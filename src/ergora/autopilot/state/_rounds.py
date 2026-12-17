@@ -16,6 +16,7 @@ from ergora.autopilot.state import _records
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete
 from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.review import findings, tiering
 from ergora.storage.assets import (
     check_document_tree,
     decode_record,
@@ -25,6 +26,36 @@ from ergora.storage.assets import (
     write_atomic_bytes,
     write_exclusive_bytes_at,
 )
+
+
+def triage_ready(run: dict) -> bool:
+    if not findings.triaged(run.get("workflow", {})):
+        return False
+    states = run["node_states"]
+    history = run["round_history"]
+    previous = history[-1]["node_states"] if history else {}
+    return (states[tiering.TRIAGE_LEAF]["status"] == "completed"
+            and all(states[path]["status"] == "pending" and states[path]["last_run_id"] is None
+                    and states[path]["attempts"] == previous.get(path, {}).get("attempts", 0)
+                    for path in tiering.FULL_LEAVES))
+
+
+def has_triage_exclusion(report: dict) -> bool:
+    return "triage_short_circuited" in report or "skipped_by_triage" in report
+
+
+def report_leaves(run: dict, leaves: list[dict], *, report: dict | None = None) -> list[dict]:
+    """Validate the only permitted partial settlement against the admitted graph and attempt history."""
+    if report is None:
+        report = run.get("acceptance_report") or {}
+    if not has_triage_exclusion(report):
+        return leaves
+    skipped = [leaf["path"] for leaf in leaves if leaf["path"] != tiering.TRIAGE_LEAF]
+    executed = [leaf for leaf in leaves if leaf["path"] == tiering.TRIAGE_LEAF]
+    if (report.get("triage_short_circuited") is not True or report.get("skipped_by_triage") != skipped
+            or set(skipped) != tiering.FULL_LEAVES or len(executed) != 1 or not triage_ready(run)):
+        raise ValueError("Invalid triage exclusions in review report")
+    return executed
 
 
 def admission_coverage(run: dict) -> dict:
@@ -240,6 +271,18 @@ def _check_review_order(lists: tuple[list, list, list, list]) -> None:
         raise ValueError("Autopilot review rounds differ from the ordered prior history")
 
 
+def _carried_axes(run: dict) -> dict:
+    admission = run.get("admission", {})
+    if not isinstance(admission, dict) or not isinstance(axes := admission.get("carried_review_axes", {}), dict):
+        raise ValueError("Invalid carried_review_axes mapping")
+    for path, row in axes.items():
+        if (not isinstance(path, str) or not isinstance(row, dict) or not isinstance(row.get("prior_observation"), dict)
+                or type(row.get("carried_from_round")) is not int or row["carried_from_round"] < 1
+                or not isinstance(row.get("carried_from_run_id"), str) or not isinstance(row.get("reason"), str)):
+            raise ValueError(f"Invalid carried_review_axes entry for {path}")
+    return axes
+
+
 def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Callable[[_ReviewBlob, dict], dict]) -> dict:
     prior, carried, rounds, adjudications = lists
     if prior or carried:
@@ -249,6 +292,10 @@ def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Call
         if carried:
             context["prior_adjudications"] = [convert(_ADJUDICATION, row) for row in carried]
         run = {**run, "initial_context": context}
+    if axes := _carried_axes(run):
+        converted = {path: {**row, "prior_observation": convert(_REVIEW, row["prior_observation"])}
+                     for path, row in axes.items()}
+        run = {**run, "admission": {**run["admission"], "carried_review_axes": converted}}
     if rounds or adjudications:
         report = run["acceptance_report"]
         ledger = dict(report["review_ledger"])
@@ -418,7 +465,8 @@ def compact_round_history(directory: Path, run: dict) -> dict:
 def iter_completed_round_leaves(run: dict[str, Any], leaves: list[dict[str, Any]]):
     for history in (*run.get("round_history", []), run):
         view = {**run, **history}
-        for leaf in leaves:
+        selected = report_leaves(run, leaves) if history is run else leaves
+        for leaf in selected:
             path = leaf["path"]
             node = view["node_states"][path]
             attempt = node["last_run_id"]

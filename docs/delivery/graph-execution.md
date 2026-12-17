@@ -4,6 +4,89 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Tiered engineering review
+
+The [review selection guide](../review/invoke-and-aggregate.md#choose-the-engineering-review-tier) describes the three controls. The seven-preset catalog retains the full root. The compact and triaged workflows share the engineering response contract. Triage uses the fixed high-effort Gemini variant. Its invocation minimum permits escalation to xhigh. The implementer records a pre-handoff self-check. The frozen packet precedes the reviewer manifest.
+
+Local provider substitutes exercised early exit, blocker graduation, active-axis rotation, chained carry, receipt tampering and handoff replay. The nine selected Linux suites passed all 761 tests with five pytest workers, including 30 tier and lifecycle tests. The architecture checks found no directory or module cycles. Full Pyright, Ruff, preset synchronization and both generated code maps passed. A separate 501-line Git change selected five, four and two reviewers under automatic selection, disabled triage and forced small review respectively. Live provider quality, latency and prompt-cache savings remain unmeasured.
+
+The baseline produced 80 diagnostics in a full Pyright run. Installing the missing optional packages and correcting fixture types cleared them without changing the gates. Initial regression runs exposed missing reviewer identities and roles in three fixture builders. The corrected fixtures exercise the same ownership and handoff checks. Independent review caught header-like changes inside hunks, unassignable triage blockers, repeated specialist dispatch and missing historical attempts after revision.
+
+After rebasing onto Step 8A (`6e1b3bf5`), all 11 Agent leaves across the full, compact and triaged workflows compiled with `engineering-review-v1`. The report author retained `evidence-report-v1`. The four specialist references in the triaged workflow matched the full workflow by version and digest. Preset synchronization, both code maps, Ruff and Pyright passed. The merged English plan initially exceeded its 16,000-byte limit by 160 bytes. Both plans were shortened and the size check passed.
+
+### R3 sign-off fixes
+
+Standalone reports match the compiled root against the bundled catalog by ID, version and digest. Compact reviews accept canonical axes and reject paired leaf names. The test fork retains the shipped ID and version with a different digest. Human status identifies the original reviewer, axis and attempt on transferred dispositions. A malformed surrogate in one axis leaves the valid findings readable.
+
+Admission rejects engineering review responses as metric feedback and prevents triage from skipping a required revision source or target. Targeted review keeps the revision target active. Replay checks the saved loop routing against the original admission.
+
+Recovery scans all completed leaves and rebuilds the cursor. A saved approval requires a matching decision for that leaf and result. The recovery tests advance the cursor past triage, set an unsupported approval marker and change a before decision to an after decision. Edits scheduled for the next round still leave consumed results alone.
+
+The two initial regression runs reproduced 12 failures and passed five cases. The first focused rerun passed 51 cases and flagged one fixture expression in Ruff. Reusing the full reviewer set cleared the diagnostic. All 52 focused checks then passed.
+
+Five workers passed all 1,282 tests in the nine selected Linux source suites with no skips. Preset synchronization, both code maps, Ruff and whitespace checks passed. Pyright reported zero errors and warnings. The module, directory and package graphs were acyclic, with zero cross-package private imports. Governance baselines were unchanged. Live provider performance remains unmeasured.
+
+#### R3 Sibling Sweep
+
+The three searches covered 24 lines for report identity, receipts and display, 32 for checkpoints, decisions and recovery, and 84 for loop controls, topology and targeted selection. The additional runs passed 23 cases across review, web checkpoints, metric feedback and route selection, plus three storage and recovery cases. These counts overlap the focused and integration checks.
+
+Standalone reports still require direct root task inputs. A specialist that depends on triage cannot run independently. The same checkpoint predicate now governs backfill, recovery and edits to completed leaves.
+
+```sh
+git grep -nE 'interpret_leaf\(|findings\.engineering_leaf\(|findings\.triaged\(|tiering\.bundled\(|display_sources\(|_finding_leaf_label\(|displayable\(|review_requests\.report\(' -- 'src/ergora/*.py'
+git grep -nE 'after_approved_round|needs_after_checkpoint\(|sync_cursor\(|_pending_after\(|checkpoint_scope\(|verify_decision_history\(' -- src/ergora/autopilot
+git grep -nE 'feedback_node|revise_from|revise_routes|control_bindings\(|targeted_plan\(' -- src/ergora/autopilot src/ergora/definitions/graph_contracts.py
+```
+
+### R2 swapped review fixes
+
+The initial focused run passed 80 cases and failed 14. It reproduced the missed after-checkpoint under two settings, both compact escalation failures and the omission of a feedback reviewer. The new recovery tests interrupt the run after the triage result commits. With `after` or `both`, recovery now requests the remaining approval before final acceptance and preserves the original attempt. A revision clears the previous stop reason.
+
+The ledger records specialist routing only for bundled rounds in histories involving a paired or triage reviewer. On escalation, all four specialists verified their assigned blockers with the original IDs. The two routes used an automatic selection after editing `tests/pyproject.toml` and an explicit full review after a test edit. Custom reviewers keep their own axes, rotation and ownership. Admission and replay retain the loop feedback reviewer. Preset and workflow ID pins reject conflicting selections.
+
+The complexity gate flagged the tier selector and CLI grouping. Separate functions now select the inherited tier and format a finding source. The focused rerun passed all 96 tier tests and both governance checks.
+
+The first ten-suite run passed 1,319 tests and failed two exact-size checks. Recording a flag on every round added two JSON values to full reviews. Restricting the flag to histories that need transfers preserves the original size limits.
+
+Both original size assertions passed alongside all 96 tier tests. Five workers then passed all 1,322 tests in the ten selected Linux source suites with no skips. Ruff, Pyright, preset synchronization, both code maps and whitespace checks passed. Module, directory and package dependencies were acyclic, with zero cross-package private imports. All governance baselines stayed unchanged. Live provider performance remains unmeasured.
+
+#### R2 Sibling Sweep
+
+The two searches matched 39 and 50 lines. The first compared live settlement with recovery, all three round transitions, dispatch, receipt verification and handoff. The second compared full, paired, triaged and custom review across selection, rotation, prompts, ledger replay and human status. CLI and HTTP rejection tests run separately. Extension now shares the revision reset. No other affected callers were found.
+
+```sh
+git grep -nE 'triage_short_circuit\(|_settle_terminal_leaves\(|begin_next_round\(|feedback_node|active_manifest_leaves\(|_verify_manifest_leaf_binding\(|triage_rejected\(|_has_revision_producer\(' -- src/ergora/autopilot
+git grep -nE 'TRIAGE_LEAF|COMPACT_LEAVES|ALLOWED_AXES_BY_LEAF_ID|effective_owner\(|blocker_owners\(|target_owners=|workflow_version|finding_sources|rotate_review_models\(' -- src/ergora/{autopilot,review,interfaces}
+```
+
+### R1 four-axis fixes
+
+The first regression run reproduced configuration paths classified as tests, invalid triage axes, incomplete owner acceptance and mismatched leaf counts during extension. The first governance run flagged five new complexity violations. The fixes share one executed selection across acceptance, owner reservations, revision and replay. Resuming after triage commits preserves its receipt and creates one pending decision. The incident view now applies authenticated decisions before counting unresolved blockers.
+
+Reuse checks the frozen workflow digest, reviewer reference, response contract and review requirement. A leaf Skill, checkpoint or projection requires dispatch. Codex and Antigravity command substitutes captured identical UTF-8 bytes through the final packet attachment before backend-specific advice. These checks do not measure live cache behavior.
+
+The first integration run found two large-ledger failures. Repeating identity fields per observation pushed one round past the 100,000-value boundary. Admission now pins the prior manifest contract once per run. Both original size assertions and all 76 tier tests passed in the focused rerun.
+
+The first test command could not collect `tests/test_tui.py`. The baseline and Linux CI list use `tests/test_ui_cli_tui.py`. With that path, five workers ran 16 source suites. They passed 2,019 tests and skipped eight requiring separate ForgeKernel, Forge or mini-swe-agent installations. The additional Autopilot web and console, archive and quota provenance suites passed 182 tests. Ruff, Pyright, preset sync, both code maps and whitespace checks passed. The directory, module and package graphs were acyclic with zero cross-package private imports. Governance limits were unchanged.
+
+#### R1 Sibling Sweep
+
+The searches below found 39 and 32 matches. The comparison covered the full, compact and triaged workflows. Admission, scheduling, settlement, history, owner receipts, observation and both handoff types use the same selection checks. CLI, HTTP, TUI, supervisor, stream and console views were compared for omitted decisions and workflow identities. Only the ledger defines the triage path. The other path classifiers serve hygiene, inventory and offline analysis and cannot authorize reuse. These unchanged callers are `slice_metrics.py:187`, `compaction_index.py:194,304,330`, `hotspots.py:430`, `hygiene.py:252–253,607,655`, `partitions.py:360` and `topology.py:556`. No further dispatch or replay gaps were found.
+
+```sh
+git grep -nE 'report_leaves\(|triage_short_circuited|skipped_by_triage|carried_review_axes|prior_review_contract|review_contract\(|root/triage' -- src/ergora/{autopilot,review,interfaces} src/ergora/data/console/autopilot.js
+git grep -nE '_review_category\(|classify_change_path\(|head_changes\(|workflow_label\(|text_for_backend\(|select_targeted_re_review\(|active_manifest_leaves\(' -- src/ergora/{autopilot,review,interfaces}
+```
+
+### Sibling Sweep
+
+The two searches below returned 13 and 10 matches respectively. Comparing the full, paired and triaged workflows revealed that dispatch, admission and handoff each needed the same check for omitted reviewers. History, incident and completion readers now check the executed verdicts. Both handoff payloads preserve the original review fields. CLI, HTTP, profiles and start options expose all three controls. No unresolved sibling was found.
+
+```sh
+rg -n 'verify_report_reviewer_verdicts\(|active_manifest_leaves\(|review_targeted_full|review_tier_selected|triage_short_circuit\(' src/ergora/{autopilot,review} -g '*.py'
+rg -n 'REVIEW_OPTIONS|review_tier|triage_prepass|re_review_mode' src/ergora/{autopilot/{coordination/engine,policy/{_types,profiles}},interfaces/{terminal/autopilot_cli,http/autopilot_http}}.py
+```
+
 ## Typed incident custody
 
 Serial integration on Linux passed 565 source tests for Step 4C, 387 for Step 5A with four Windows-only skips, and 378 for Step 5B-1. The Step 5B-2 custody hardening suite passed 39 tests. Replay tests count actual calls within confinement. File targets retain signed snapshots and bundles retain import paths.

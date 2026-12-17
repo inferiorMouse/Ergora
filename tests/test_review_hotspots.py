@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ def _make_blob(text: str) -> tuple[str, dict[str, Any]]:
     return oid, {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
 
 
-def _make_packet(files: Sequence[tuple[str, str, str | None, str | None]]) -> dict[str, Any]:
+def _make_packet(files: Iterable[tuple[str, str, str | None, str | None]]) -> dict[str, Any]:
     """Build a minimal packet mapping from ``(path, status, before_text, after_text)`` tuples."""
     blobs: dict[str, dict[str, Any]] = {}
     changes: list[dict[str, Any]] = []

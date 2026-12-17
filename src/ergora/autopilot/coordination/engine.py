@@ -20,8 +20,8 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
-from ergora.autopilot.attempts import _agent_receipts, _completion, _routing, tool_nodes
-from ergora.autopilot.coordination import _scheduler, observer_input
+from ergora.autopilot.attempts import _agent_receipts, _routing, tool_nodes
+from ergora.autopilot.coordination import _review_planning, _scheduler, observer_input
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _snapshots, _sources, _views
 from ergora.autopilot.policy import _isolation_hints, benchmark, profiles, slice_metrics
 from ergora.autopilot.policy._types import (
@@ -43,7 +43,7 @@ from ergora.autopilot.policy._types import (
     LeafRunner,
     StartOptions,
 )
-from ergora.autopilot.prompts import _capacity, _feedback, _project_skills, _tasks
+from ergora.autopilot.prompts import _capacity, _feedback, _project_skills
 from ergora.autopilot.settlement import _decisions, _preverify, _progression
 from ergora.autopilot.state import _checkpoints, _events, _evidence, _owner_receipts, _projections, _records, _store
 from ergora.autopilot.state._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
@@ -55,7 +55,7 @@ from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import execution_capability_matrix
 from ergora.graph.kernel import RoundPlan, root_input_port
 from ergora.improvement import lessons, rsi_policy
-from ergora.review import findings, hotspot_tool, ledger, packets, preflight
+from ergora.review import findings, hotspot_tool, packets, preflight, tiering
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -66,10 +66,12 @@ from ergora.storage.assets import (
 )
 from ergora.storage.state import State, now
 
+verified_review_history = _review_planning.verified_review_history
 AdvanceInProgress = _scheduler.AdvanceInProgress
 is_leaf_retry_eligible = _scheduler.is_leaf_retry_eligible
 resolve_checkpoint_target = _checkpoints.resolve_checkpoint_target
 format_event_line = _events.format_event_line
+workflow_label = tiering.workflow_label
 
 __all__ = [
     "MAX_CONTEXT_FILE_BYTES",
@@ -168,12 +170,14 @@ def _apply_budget_start_overrides(merged: dict[str, Any], options: StartOptions)
 
 def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
     merged = _copy_config_for_overrides(config, options)
-    if options.swap_review_models is not None:
+    overrides = {key: value for key in ("swap_review_models", *tiering.REVIEW_OPTIONS)
+                 if (value := getattr(options, key)) is not None}
+    if overrides:
         raw = merged.get("routing")
         routing = {} if raw is None else raw
         if not isinstance(routing, dict):
             raise ValueError("Autopilot routing must be a mapping")
-        merged["routing"] = {**routing, "swap_review_models": options.swap_review_models}
+        merged["routing"] = {**routing, **overrides}
     if options.project_skills is not None:
         merged["project_skills"] = options.project_skills
     if options.goal is not None:
@@ -218,15 +222,18 @@ def _apply_runtime_checkpoint_overrides(
 
 
 def _resolve_workflow(
-    state: State, workflow_name: str, workflow_version: str | None, preset_map: dict[str, dict],
+    state: State, config: dict, preset_map: dict[str, dict], workflow_id: str | None,
 ) -> tuple[str, str, str | None]:
+    workflow_name = tiering.ENGINEERING_PRESET if workflow_id else config["workflow"]
+    workflow_version = config["workflow_version"]
     if workflow_name in preset_map:
-        root_ref = preset_map[workflow_name]["root"]
+        preset = preset_map[workflow_name]
+        root_ref = preset["root"] if workflow_id is None else next(ref for ref in preset["workflows"] if ref["id"] == workflow_id)
         root_id, root_version = str(root_ref["id"]), str(root_ref["version"])
-        if workflow_version is not None and workflow_version != root_version:
-            raise ValueError(
-                f"Preset {workflow_name!r} pins workflow {root_id}@{root_version}, not version {workflow_version!r}"
-            )
+        requested_id = preset["root"]["id"] if config["workflow"] == workflow_name else config["workflow"]
+        if workflow_version is not None and (requested_id, workflow_version) != (root_id, root_version):
+            raise ValueError(f"workflow_version pins {requested_id}@{workflow_version}, "
+                             f"but preset {workflow_name!r} selected {root_id}@{root_version}")
         installed = {(item["id"], item["version"]) for item in workflow_definitions.definitions(state)}
         if (root_id, root_version) not in installed:
             workflow_definitions.install_preset(state, workflow_name)
@@ -468,10 +475,7 @@ def _admit_topology(stub_run, previewed, bundled):
     return slots, kind
 
 
-def _round_options(previewed, config, leaves, opts, timeouts):
-    if "feedback_node" in config.get("loop", {}) and not any(item["kind"] == "agent" and item["path"] == config["loop"]["feedback_node"]
-                                    for item in previewed["instances"]):
-        raise ValueError("Loop feedback_node must select an admitted Agent leaf")
+def _round_options(config, leaves, opts, timeouts):
     overrides = config["routing"].get("node_overrides", {})
     mode_paths = frozenset(path for path, fields in overrides.items() if "mode" in fields)
     return graph_bindings.RoundOptions("autopilot", config["budget"]["max_prompt_bytes"],
@@ -787,51 +791,6 @@ def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
 
 
-@without_publication_recovery()
-def verified_review_history(state: State, prior: dict) -> tuple[list[dict], list[dict]]:
-    """Rebuild observations from original Agent results and verify the full ledger before use."""
-    directory = _store.run_dir(state, prior["run_id"])
-    report = _completion.review_report(prior)
-    leaves = _admission.bind_frozen_review_requirements(directory, prior, complete=True)
-    receipts = []
-    for leaf in leaves:
-        original = _agent_receipts.verify_agent_leaf(state, prior, leaf)
-        _tasks.verify_opening_rendering(original.task, prior, leaf,
-            _tasks.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"]), original.supplied_input["request"])
-        receipts.append(original.receipt)
-    _completion.verify_report_reviewer_verdicts(prior["run_id"], report, {leaf["path"]: leaf for leaf in leaves}, receipts)
-    _provenance.verify_report_review_provenance(directory, prior, report, receipts)
-    rounds = report["review_ledger"]["rounds"]
-    return rounds, _completion.carried_adjudications(directory, prior, rounds)
-
-
-def _admit_review_context(state: State, opts: StartOptions, config: dict, graph: dict) -> dict:
-    run_id = opts.prior_review
-    if run_id is None:
-        return {}
-    _, prior = _store.load_run_state(state, run_id)
-    if (not findings.engineering(graph) or not findings.engineering(prior["workflow"])
-            or prior["project"] != config["project"] or opts.review_packet is None
-            or prior["status"] not in ("awaiting_acceptance", "completed", "aborted")):
-        raise ValueError("Select a settled engineering review of the same project and a new packet")
-    rounds, combined = verified_review_history(state, prior)
-    owners = {node["path"] for node in graph["instances"] if node.get("role") == "reviewer" and node["kind"] == "agent"}
-    if missing := ledger.blocker_owners(rounds, combined) - owners:
-        raise ValueError(f"Re-review would orphan open blockers owned by {sorted(missing)}")
-    return {"prior_review": rounds, **({"prior_adjudications": combined} if combined else {})}
-
-
-def _validate_review_candidate(config: dict, graph: dict, context: dict) -> None:
-    if not findings.engineering(graph) or "review_packet" not in context:
-        return
-    current = ledger.candidate({**context, "repo_view": config["inputs"].get("repo_view", {})})
-    if not (rounds := context.get("prior_review")):
-        return
-    if (current["baseline"] != rounds[0]["baseline"]
-            or any(record["candidate_head"] == current["candidate_head"] for record in rounds)):
-        raise ValueError("Re-review requires an unchanged baseline and requirements with a new candidate")
-
-
 def _review_concurrency(stub_run: dict, previewed: dict) -> int:
     """Inherit a larger grant only for independent reviewers with no shared serial scope."""
     leaves = stub_run["leaves"]
@@ -862,44 +821,51 @@ def _prepare_start_admission(
     state: State, config: dict[str, Any], project: dict[str, Any], opts: StartOptions, staging: ExitStack,
 ) -> dict[str, Any]:
     preset_map = workflow_definitions.presets_by_id()
-    root_id, root_version, preset_id = _resolve_workflow(
-        state, config["workflow"], config["workflow_version"], preset_map,
-    )
+    review = _review_planning.select(state, config, opts, preset_map)
+    root_id, root_version, preset_id = _resolve_workflow(state, config, preset_map, review.workflow_id)
     root_doc = workflow_definitions.get(state, root_id, root_version, material=True)
     definition = root_doc["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     previewed = workflow_definitions.preview(state.root, root_id, root_version, grant)
-    effective_leaves = _scheduler.extract_leaves(previewed)
-    bundled = next((item for item in preset_map.values() if item["root"] == previewed["root"]), {})
+    declared_leaves = _scheduler.extract_leaves(previewed)
+    bundled = next((item for item in preset_map.values() if previewed["root"] in item["workflows"]), {})
     if preset_id and preset_id != bundled.get("id"):
         raise ValueError("Installed workflow differs from the pinned preset root")
-    admission_meta = _initial_admission_meta(previewed["root"], effective_leaves, preset_map)
-    stub_run = _admission_stub_run(config, effective_leaves, admission=admission_meta)
+    admission_meta = _initial_admission_meta(previewed["root"], declared_leaves, preset_map)
+    stub_run = _admission_stub_run(config, declared_leaves, admission=admission_meta)
     slots, kind = _admit_topology(stub_run, previewed, bundled)
+    _validate_override_paths(config, declared_leaves)
+    _project_skills.validate_targets(config, declared_leaves)
+    checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], declared_leaves)
+    effective_checkpoints = _apply_runtime_checkpoint_overrides(checkpoints, config, declared_leaves, opts)
+    if _projections.is_reviewer_only_workflow(stub_run):
+        config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
+    _projections.validate_run_projections(stub_run)
+    stub_run["workflow"] = {"id": root_id, "version": root_version, "preset": bundled.get("id"),
+                            **findings.response_binding(previewed)}
+    effective_leaves = review.active_leaves(stub_run)
+    stub_run["leaves"] = effective_leaves
+    _bind_revision_target(admission_meta, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
+    _admission.validate_loop_controls(stub_run, effective_leaves)
     profiles.bind_workflow_budget(config, kind, default_concurrency=_review_concurrency(stub_run, previewed))
     benchmark_grant = config.get("loop", {}).get("benchmark")
-    base_resolved_checkpoints = _checkpoints.resolve_checkpoint_map(config["checkpoints"], effective_leaves)
-    effective_checkpoints = _apply_runtime_checkpoint_overrides(base_resolved_checkpoints, config, effective_leaves, opts)
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     _admission.admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
-    if _projections.is_reviewer_only_workflow(stub_run):
-        config["inputs"]["extra"] = profiles.normalize_extra(config["inputs"]["extra"], reviewer_only=True)
-    _projections.validate_run_projections(stub_run)
     _check_review_inputs(stub_run, opts)
     # Resolve verified history before routes, and freeze evidence only after modes are known.
-    initial_context = _admit_review_context(state, opts, config, previewed)
-    rotation_diags = _provenance.rotate_review_models(config, previewed, initial_context.get("prior_review"))
-    _validate_override_paths(config, effective_leaves)
+    initial_context = review.context
+    rotation_diags = _provenance.rotate_review_models(config, previewed, initial_context.get("prior_review"),
+                                                      workflow=stub_run["workflow"], active_paths={leaf["path"] for leaf in effective_leaves})
     timeouts = profiles.resolve_timeouts(config, effective_leaves, previewed["instances"], preset_map, kind)
-    options = _round_options(previewed, config, effective_leaves, opts, timeouts)
+    options = _round_options(config, effective_leaves, opts, timeouts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
     snapshot, repo_paths = _freeze_start_context(
         config, project, (effective_leaves, admission_meta), opts, artifacts,
     )
     initial_context.update(snapshot)
-    _validate_review_candidate(config, previewed, initial_context)
+    _review_planning.validate_candidate(config, previewed, initial_context, review.packet_digest)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     leaf_modes = {leaf["path"]: _agent_receipts.effective_leaf_mode(config, leaf["path"], run=stub_run)
@@ -939,14 +905,13 @@ def _prepare_start_admission(
         routes,
         _snapshots.AdmissionSections(
             workspace_requested=workspace_requested,
-            diagnostics=[*mode_diags, *flow_map_diags, *trust_diags, *skill_diagnostics, *rotation_diags],
+            diagnostics=[*review.diagnostics, *mode_diags, *flow_map_diags, *trust_diags, *skill_diagnostics, *rotation_diags],
             metadata=admission_meta,
             flow_map_requirements=flow_map_reqs,
             evidence_trust=evidence_trust,
         ),
     )
     _admission.record_skill_attachments(admission, mandatory_skills, optional_skills)
-    _bind_revision_target(admission, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
     admission.update(configured_max_concurrency=config["budget"]["max_concurrency"], effective_max_concurrency=bound.concurrency)
     admission["resolved_timeouts"] = bound.resolved_timeouts
     _admission.attach_workspace_admission(state, config, initial_context, admission,
@@ -968,7 +933,7 @@ def _prepare_start_admission(
         "repo_paths": repo_paths,
         "owner_clock": owner_clock,
         "leaf_bindings": bound.leaf_bindings,
-        "root_id": root_id, "root_version": root_version, "preset_id": bundled.get("id"),
+        "workflow": stub_run["workflow"],
         "grant": grant,
         "previewed": previewed,
         "leaves": effective_leaves,
@@ -1092,7 +1057,6 @@ def start_run(
     state_persisted = False
     try:
         admitted = _prepare_start_admission(state, config, project, opts, staging)
-        root_id, root_version, preset_id = admitted["root_id"], admitted["root_version"], admitted["preset_id"]
         owner_clock = admitted["owner_clock"]
         admission = admitted["admission"]
 
@@ -1101,15 +1065,13 @@ def start_run(
         with _store.state_lock(run_dir):
             owner_run_id = run_id if owner_clock is not None else None
             _publish_read_grants(run_dir, admitted, config, project)
-            workflow_meta = {"id": root_id, "version": root_version, "preset": preset_id,
-                             **findings.response_binding(admitted["previewed"])}
             run = _build_initial_run_doc(
                 run_id,
                 config,
                 profile_name,
                 {
                     "project_revision": project_revision,
-                    "workflow": workflow_meta,
+                    "workflow": admitted["workflow"],
                     "manifest_digest": None,
                     "preview_sha256": admitted["previewed"]["preview_sha256"],
                     "checkpoints": admitted["checkpoints"],
@@ -1355,6 +1317,10 @@ def _prepare_advance_context(
         raise ValueError("Owner-backed dispatch requires the native runner")
     _grants.external_context(run_dir, run["initial_context"], verify=True)
     _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
+    if run["status"] == "running" and any(
+        entry["phase"] == "after" and entry["action"] == "approve" for entry in run["decision_history"]
+    ):
+        _provenance.verify_decision_history(run, _events._iter_events(run_dir))
     _progression.verify_benchmark_history(state, run_dir, run)
     return ExecContext(state, run_dir, leaf_runner, clock, on_event)
 
@@ -1465,6 +1431,8 @@ def set_checkpoint(
                 }
                 run["checkpoints"][canonical] = spec
                 run["checkpoint_changes"].append(change_record)
+                if released_pending:
+                    _checkpoints.sync_cursor(run)
                 return _store.save_run_state(run_dir, run, changes=[("checkpoint_updated", change_record)])
         except _preverify.PreverifyStaleError:
             continue
@@ -1774,7 +1742,7 @@ def list_runs(state: State, *, project_id: str | None = None) -> list[dict[str, 
             "run_id": run["run_id"],
             "project": run["project"],
             "profile_name": run["profile_name"],
-            "workflow": run["workflow"]["preset"] or run["workflow"]["id"],
+            "workflow": workflow_label(run["workflow"]),
             "status": run["status"],
             "round": run["round"],
             "pending_node": run["pending_decision"]["short_node"] if run["pending_decision"] else None,

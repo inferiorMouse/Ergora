@@ -2587,7 +2587,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         return directory
 
     config = {**REVIEW_CONFIG, "mode": "text-only"}
-    first = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=packet(1)))
+    first = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=packet(1), review_tier="full"))
     assert first["status"] == "completed", first["stop_reason"]
     return state, config, first, packet
 
@@ -2645,7 +2645,7 @@ def test_prior_review_respects_explicit_model_delegation_and_leaf_routes(review_
     codex.write_text('model = "gpt-custom-reviewer"\n')
     candidate = packet(2)
     command = ["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance",
-               "--review-packet", str(candidate), "--profile", "review", "--codex-config", str(codex)]
+               "--review-packet", str(candidate), "--profile", "review", "--codex-config", str(codex), "--review-tier", "full"]
     for routing in (
         {"review_backend": "codex", "review_effort": "xhigh"},
         {"backend": "codex", "effort": "xhigh", "allow_provider_switch": True, "backend_reason": "Codex only"},
@@ -2793,10 +2793,9 @@ def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leave
     assert set(run["admission"]["leaf_skills"]) == {CORRECTNESS}
     assert len(run["leaves"]) == 4 and all(leaf["review_requirement"] == "required" for leaf in run["leaves"])
     blind = {**REVIEW_CONFIG, "inputs": {"extra": {"leaf_projections": {"correctness": "blind_problem_brief"}}}}
-    for choice in ({"preflight": output}, {"prior_review": run["run_id"]}):
-        with pytest.raises(ValueError, match="Blind leaf root/correctness"):
-            engine.start_run(state, raw_config=blind,
-                             options=engine.StartOptions(review_packet=packet, auto_advance=False, **choice))
+    with pytest.raises(ValueError, match="Blind leaf root/correctness"):
+        engine.start_run(state, raw_config=blind,
+                         options=engine.StartOptions(review_packet=packet, auto_advance=False, preflight=output))
     output.unlink()
     checks.unlink()
     for ticket in prepare_review_inputs(state, run):

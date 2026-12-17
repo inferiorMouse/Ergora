@@ -1393,3 +1393,35 @@ def test_http_run_rotation_and_project_skill_overrides(autopilot_console):
     run = response.json()
     assert run["config"]["project_skills"] is False and run["config"]["routing"]["swap_review_models"] is True
     assert {"review_rotation_active", "project_skills_disabled"} <= {d["code"] for d in run["admission"]["diagnostics"]}
+
+
+def test_console_review_variant_and_verdict_sources():
+    run_console(_AUTOPILOT, _DASHBOARD, """
+    const run = makeRun('aaaabbbbccccdddd', 'Review', {
+      path: 'root/triage', short_path: 'triage', role: 'reviewer', readonly_safe: true,
+    });
+    run.workflow = { preset: 'engineering-review', id: 'ergora-orthogonal-review-triaged', version: '1.0.1' };
+    run.status = 'awaiting_acceptance';
+    run.pending_decision = {
+      kind: 'final_acceptance', short_node: 'final_accept', phase: 'after',
+      decision_id: '12345678abcdef00', options: ['approve', 'abort'],
+    };
+    run.acceptance_report = {
+      review_verdicts: [{node: 'triage', verdict: 'request-changes'}],
+      skipped_by_triage: ['root/architecture', 'root/correctness'],
+    };
+    await mount({ runs: [run] });
+    assert.ok(get('run-detail').textContent.includes('engineering-review (ergora-orthogonal-review-triaged)'));
+    assert.ok(get('decision-card').textContent.includes('Skipped by triage: root/architecture, root/correctness'));
+    """)
+    run_console(_AUTOPILOT, _DASHBOARD, """
+    const run = makeRun('aaaabbbbccccdddd', 'Follow-up', {
+      path: 'root/test-quality', short_path: 'test-quality', role: 'reviewer', readonly_safe: true,
+    });
+    run.status = 'completed';
+    run.acceptance_report = {review_verdicts: [
+      {node: 'architecture', verdict: 'approve', carried_from_round: 2, carried_from_run_id: 'abc123'},
+    ]};
+    await mount({ runs: [run] });
+    assert.ok(get('run-detail').textContent.includes('carried from round 2, run abc123'));
+    """)

@@ -14,19 +14,24 @@
       "bundle_sha256": "7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39"
     },
     "engineering-review": {
-      "description": "Readonly four-leaf engineering review covering architecture, code quality, behavioral correctness, and test quality.",
+      "description": "Read-only engineering review with paired or independent axes and an optional blocker triage pass.",
       "runtime": "review-leaves",
       "root": "ergora-orthogonal-review",
       "agents": [
         "ergora-architecture-reviewer",
         "ergora-code-quality-reviewer",
         "ergora-correctness-quality-reviewer",
-        "ergora-test-quality-reviewer"
+        "ergora-test-quality-reviewer",
+        "ergora-structure-quality-reviewer",
+        "ergora-correctness-test-reviewer",
+        "ergora-review-triage-reviewer"
       ],
       "workflows": [
-        "ergora-orthogonal-review"
+        "ergora-orthogonal-review",
+        "ergora-orthogonal-review-compact",
+        "ergora-orthogonal-review-triaged"
       ],
-      "bundle_sha256": "5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089"
+      "bundle_sha256": "c6a3c4c4e246e235daa8ba5d6f989b8973f07dc3a68a7bbe7f5a4efe43d78e25"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
@@ -94,7 +99,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d"
+      "bundle_sha256": "577bd31ca666ce177eb71ccd4c26f1cfca2c620baf13267077da026429f07cb3"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -109,7 +114,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "673673a5372f9a0735810e8bbb0c8d3941536da64c8cf668e777c895b48014f3"
+      "bundle_sha256": "91231d2d808f1b580c5e874759e33e9a2f4e45d7fd20c44673dad4f1e989f46a"
     }
   }
 }

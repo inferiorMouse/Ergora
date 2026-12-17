@@ -92,25 +92,32 @@ def needs_before_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: d
     )
 
 
-def needs_after_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: dict[str, Any]) -> bool:
-    gate = gate_for_leaf(run, leaf["path"])
+def needs_after_checkpoint(run: dict[str, Any], path: str) -> bool:
+    nstate = run["node_states"][path]
+    if nstate["status"] != "completed" or not nstate.get("last_run_id"):
+        return False
+    gate = gate_for_leaf(run, path)
+    if gate["mode"] != "human" or gate["when"] not in ("after", "both"):
+        return False
     completed_round = int(nstate.get("completed_round") or run["round"])
-    return (
-        nstate["status"] == "completed" and bool(nstate.get("last_run_id"))
-        and gate["mode"] == "human"
-        and gate["when"] in ("after", "both")
-        and int(nstate.get("after_approved_round", 0)) < completed_round
+    # A consumed result can be sealed before the operator adds a gate for the next round.
+    edit = next((item for item in reversed(run["checkpoint_changes"]) if item["node"] == path), None)
+    if edit and edit["round"] >= completed_round and edit["applies_to"] == "next_round" and edit["updated"] == gate:
+        return False
+    return nstate.get("after_approved_round") != completed_round or not any(
+        entry["node"] == path and completed_round <= entry["round"] <= run["round"]
+        and entry["phase"] == "after" and entry["action"] == "approve"
+        for entry in reversed(run["decision_history"])
     )
 
 
 def sync_cursor(run: dict[str, Any]) -> int:
-    """Advance run['cursor'] over the contiguous completed and after-approved prefix."""
+    """Rebuild the completed and after-approved prefix independently of the saved cursor."""
     leaves = run["leaves"]
-    cursor = max(0, int(run.get("cursor", 0)))
+    cursor = 0
     while cursor < len(leaves):
-        leaf = leaves[cursor]
-        nstate = run["node_states"][leaf["path"]]
-        if nstate["status"] != "completed" or needs_after_checkpoint(run, leaf, nstate):
+        path = leaves[cursor]["path"]
+        if run["node_states"][path]["status"] != "completed" or needs_after_checkpoint(run, path):
             break
         cursor += 1
     run["cursor"] = cursor

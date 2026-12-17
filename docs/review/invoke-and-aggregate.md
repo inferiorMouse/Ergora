@@ -20,15 +20,35 @@ Provide raw requirements, exact baseline, complete changes and actual validation
 
 Set scope before selecting/freezing reviewers. Once a formal review graph is selected, retain all required members, coverage and original six-stage order. Record stage-irrelevant axes as deferred with reasons, rather than inventing an all-axis gate or deleting an already-required contract. Original deterministic tests, numerical/quality/performance/evidence gates, candidate binding, resource budgets, STOP and cleanup remain with their owners.
 
+### Choose the engineering review tier
+
+Autopilot selects a workflow inside the `engineering-review` preset. Use `--no-advance` to inspect `admission.diagnostics` and routes. The packet summary shows line counts, file categories, production subsystems and security hits.
+
+| Start option | Automatic behavior | Explicit selection |
+|---|---|---|
+| `--review-tier` | A first packet with fewer than 400 added and removed lines, at most six files, at most one production subsystem and no security, CI, build or configuration changes gets two reviewers. Each covers two axes. Other first reviews use four specialists. | `small` pairs architecture with code quality and correctness with test quality. `full` assigns one specialist per axis. |
+| `--triage-prepass` | On the first full packet review, triage runs above 500 changed lines or at 12 or more files across at least two production subsystems. | `on` requires the full tier. `off` starts the specialists directly. |
+| `--re-review-mode` | A follow-up can reuse unaffected approvals for a test-only or documentation-only change. | `targeted` uses the same safety checks. `full` runs every axis in the selected tier. |
+
+All three options default to `auto`. Profiles use `routing.review_tier`, `routing.triage_prepass` and `routing.re_review_mode`. HTTP start requests accept the same field names at the top level. Setting `workflow_version` pins the requested workflow ID and version. For a preset this pins its root. Admission rejects a tier or triage selection that would change either value.
+
+A verified triage objection pauses the run before specialist dispatch. An `after` or `both` checkpoint on `root/triage` still requires approval before final acceptance, including after recovery. Inspect `skipped_by_triage` and the original findings. After remediation, pass the run ID with `--prior-review`. The four specialists recheck blockers by canonical axis. A malformed response also pauses dispatch and cannot supply a verified ledger. A clean triage result allows all four specialists to proceed.
+
+Automatic follow-ups inherit the prior tier unless triage or configuration changes require full coverage. CI, build and configuration files require full coverage even under test or documentation directories. Reuse requires the same bundled workflow, reviewer definition and review obligations. A leaf Skill, checkpoint, input projection or `loop.revise_from` keeps that reviewer active.
+
+Metric feedback requires experiment cards. Admission rejects `loop.feedback_node` on an engineering review leaf. In a triaged workflow, `loop.revise_from` and every source and target in `loop.revise_routes` must refer to `root/triage` because triage can skip all specialists.
+
+Autopilot compares the new packet's file identities and modes with the previous candidate. For test-only edits it repeats test quality and any reviewer with outstanding objections. For Markdown or reStructuredText edits it repeats architecture and code quality plus outstanding objections. A pair runs if either member needs review. Production, configuration, mixed or uncertain changes keep all reviewers active. Check `carried_review_axes` for the original Agent run, review round, reason and observation. Only dispatched reviewers produce new receipts.
+
 ### Outer review-fix macro loop and cross-model axis rotation
 
 When `engineering-review` cooperates with an external coding executor, treat review and remediation as an **outer macro loop** that continues until **no unresolved P0 or P1 findings** remain:
 
 ```text
-Round 1 review (2+2 axes) -> external executor fixes outstanding P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
+Round 1 review (paired or full) -> external executor fixes outstanding P0/P1 -> Round 2 review (rotated models) -> fix -> ... -> approve (0 P0/P1)
 ```
 
-Start a new `engineering-review` run for each updated packet. With `--prior-review`, each axis moves to the next eligible family when its last verified effective family matches its default. A fallback, missing history or node override affects only that axis. Global and reviewer backend, model or effort overrides and `use_project_bindings` preserve the operator’s routes.
+Start a new `engineering-review` run for each updated packet. With `--prior-review`, each active specialist moves to the next eligible family when its last verified effective family matches its default. A fallback, missing history or node override affects only that axis. Global and reviewer backend, model or effort overrides and `use_project_bindings` preserve the operator’s routes.
 
 Rotation uses reviewer-only workflows. Autopilot checks declared bindings in order against `routing.allowed_backends`, local invocation prerequisites and the destination’s `invocation_minimum`. These checks run without inference. Recognized families include `gemini`, `gpt`, `claude` and `deepseek`. If automatic rotation cannot proceed, `review_rotation_skipped` gives the reason and affected axes. Use `--no-advance` to inspect `review_rotation_active` and the frozen routes.
 
@@ -47,7 +67,7 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 Use a new candidate in the same project with unchanged requirements, comparison baseline and review scope. Supply the previous Autopilot run ID. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.
 
-The bundled engineering review workflow declares `"response_contract": "engineering-review-v1"` directly in its root definition, freezing the structured contract into every manifest independent of later catalog upgrades. A custom workflow can declare the same field in its root definition. Follow-ups must retain the reviewer path that owns each unresolved P0/P1. Automatic acceptance requires every historical blocker to be verified by its reviewer or cleared by an operator in an earlier final approval.
+The bundled engineering review workflow declares `"response_contract": "engineering-review-v1"` directly in its root definition, freezing the structured contract into every manifest independent of later catalog upgrades. A custom workflow can declare the same field in its root definition. Follow-ups retain each unresolved P0/P1 owner. When a bundled follow-up replaces triage or a paired reviewer with specialists, each specialist receives the findings for its axis. Human status shows the axis alongside the original reviewer, run and finding ID. Custom workflows retain their own reviewer identities. Automatic acceptance requires every historical blocker to be verified by its reviewer or cleared by an operator in an earlier final approval.
 
 Use `ergora workflow autopilot status RUN_ID --format human` to find the exact IDs. At final approval, record a false positive as `dismissed` or a known risk as `accepted-risk`. This approves the run. It preserves the original verdicts and leaves every unlisted blocker open for the next candidate. Measured adoption still requires eligible evidence and independent approval.
 

@@ -314,7 +314,7 @@ For `engineering-review`, set `inputs.extra.review_scope` independently of the f
 
 Read-only parallel reviews use the workflow concurrency limit by default, up to eight. Engineering review can run all four axes at once. Write-capable workflows default to two. Explicit limits take priority. Admission diagnostics show `isolation_degraded` when observed isolation falls below the request. Check run status for downgrades detected by the worker.
 
-With `budget.max_concurrency: 2`, the preset dispatches `architecture` and `correctness` first so both default providers can warm their caches, followed by `code-quality` and `test-quality`. All four reviewers are required and independent.
+Check [review tier selection](../review/invoke-and-aggregate.md#choose-the-engineering-review-tier) before setting leaf overrides. With `budget.max_concurrency: 2`, the full four-axis workflow dispatches `architecture` and `correctness` first so both default providers can warm their caches, followed by `code-quality` and `test-quality`. All four reviewers are required and independent.
 
 Each reviewer returns a JSON object in the `artifacts.response` string with `findings`, `evidence` and `limitations`. Finding `file` values use canonical repository-relative paths without a `repo/` prefix (never opaque `operator-evidence/...` URIs), using logical attachment basenames or `""` (at line `0`, displayed under `(general)`) only for non-repo packet items. The human CLI groups findings only when file, line, severity, summary and fix match exactly. It lists the reporting leaves and run IDs and warns about malformed findings. Each original decision and summary remains separate.
 

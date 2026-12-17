@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "id": "ergora-orthogonal-review-compact",
+  "version": "1.0.1",
+  "description": "Review small candidates on two parallel paired axes.",
+  "resources": [
+    {
+      "id": "ergora-orthogonal-review-compact-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "3603f01c4f8dee75f0c68b0276291007bb857ca584af4df52d1472fa6924d8a6"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [],
+    "shell": false,
+    "network": []
+  },
+  "limits": {
+    "depth": 8,
+    "instances": 128,
+    "concurrency": 2,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "result": {
+      "node": "gather",
+      "output": "result"
+    }
+  },
+  "ready_order": "declared",
+  "response_contract": "engineering-review-v1",
+  "nodes": [
+    {
+      "id": "structure-and-quality",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-structure-quality-reviewer",
+        "version": "1.0.0",
+        "digest": "2b855ca46393d4f214a81987f5477c72f5a798df36d0e60cb419f9cc5ad60432"
+      },
+      "role": "reviewer",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "correctness-and-tests",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-correctness-test-reviewer",
+        "version": "1.0.0",
+        "digest": "80ab37ec2b6406d73fec7c4c61716486221e3c0509010703b233d466ecafc79b"
+      },
+      "role": "reviewer",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    },
+    {
+      "id": "gather",
+      "join": "all",
+      "depends_on": [
+        "structure-and-quality",
+        "correctness-and-tests"
+      ]
+    }
+  ]
+}

@@ -10,11 +10,20 @@ from typing import Any, NamedTuple
 from ergora.autopilot.inputs import _admission, _provenance, _views
 from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.autopilot.state import _events, _projections, _records
+from ergora.autopilot.state._rounds import (
+    has_triage_exclusion as has_triage_exclusion,
+)
+from ergora.autopilot.state._rounds import (
+    report_leaves as report_leaves,
+)
+from ergora.autopilot.state._rounds import (
+    triage_ready as triage_ready,
+)
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import graph_contracts
-from ergora.review import findings, ledger
+from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 
 
@@ -254,20 +263,56 @@ def verify_completed_acceptance_command(
     return all_passed
 
 
+def verify_report_leaf(report_row: dict, receipt: dict) -> None:
+    if (
+        report_row.get("status") != "completed" or report_row.get("agent_run_id") != receipt["agent_run_id"]
+        or report_row.get("input_digest") != receipt["input_digest"] or report_row.get("output_sha256") != receipt["result_sha256"]
+        or report_row.get("verdict") != receipt["verdict"] or report_row.get("role") != receipt["role"]
+        or report_row.get("review_contract_gap") is not receipt.get("review_contract_gap")
+    ):
+        raise ValueError(f"Leaf {receipt['node']} acceptance_report receipt differs from run node state")
+
+
+def _verify_review_rows(report: dict, receipts: list[dict]) -> None:
+    rows = report.get("leaf_results")
+    if not isinstance(rows, list) or len(rows) != len(receipts):
+        raise ValueError("Review report differs from executed leaf selection")
+    for row, receipt in zip(rows, receipts, strict=True):
+        if not isinstance(row, dict) or row.get("node") != receipt["node"]:
+            raise ValueError("Review report leaf identity differs from original receipt")
+        verify_report_leaf(row, receipt)
+
+
+def _executed_reviewers(run: dict, report: dict, specs: dict, receipts: list[dict]) -> set[str]:
+    reviewers = {path for path, inst in specs.items() if inst.get("role") == "reviewer"}
+    excluded = has_triage_exclusion(report)
+    if excluded or report.get("review_ledger"):
+        _verify_review_rows(report, receipts)
+    if excluded:
+        report_leaves(run, run["leaves"], report=report)
+        if (len(receipts) != 1 or receipts[0]["node"] != tiering.TRIAGE_LEAF
+                or not findings.triage_rejected(receipts[0])):
+            raise ValueError("Triage exclusion requires a verified rejection")
+        reviewers -= tiering.FULL_LEAVES
+    return reviewers
+
+
 def verify_report_reviewer_verdicts(
-    label_id: str,
+    run: dict,
     report: dict[str, Any],
     leaf_specs: dict[str, dict[str, Any]],
     verified_receipts: list[dict[str, Any]],
 ) -> tuple[tuple[dict[str, Any], ...], bool]:
     """Recompute and verify reviewer verdicts and all_reviews_approved against reopened leaf receipts."""
-    manifest_reviewers = {path for path, inst in leaf_specs.items() if inst.get("role") == "reviewer"}
+    label_id = run["run_id"]
+    manifest_reviewers = _executed_reviewers(run, report, leaf_specs, verified_receipts)
     reviewer_receipts = [receipt for receipt in verified_receipts if receipt.get("role") == "reviewer"]
     if manifest_reviewers and not reviewer_receipts:
         raise ValueError(f"Autopilot run {label_id} has zero verified reviewer receipts for frozen manifest")
-    if {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
+    if len(reviewer_receipts) != len(manifest_reviewers) or {receipt["node"] for receipt in reviewer_receipts} != manifest_reviewers:
         raise ValueError(f"Autopilot run {label_id} verified reviewer receipts do not match frozen manifest reviewers")
     expected_reviews = tuple(findings.review_row(item, leaf_specs[item["node"]]) for item in reviewer_receipts)
+    expected_reviews += tuple(_provenance.carried_verdicts(run))
     recorded_reviews = report.get("review_verdicts")
     expected_report_rows = list(expected_reviews)
     expected_all_approved = findings.approved(expected_report_rows) and not any(item.get("review_contract_gap") for item in expected_reviews)
@@ -276,7 +321,7 @@ def verify_report_reviewer_verdicts(
         raise ValueError(
             f"Autopilot run {label_id} acceptance_report.all_reviews_approved contradicts verified leaf verdicts"
         )
-    if recorded_reviews != expected_report_rows:
+    if canonical_json_bytes(recorded_reviews) != canonical_json_bytes(expected_report_rows):
         raise ValueError(
             f"Autopilot run {label_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
         )
@@ -413,7 +458,7 @@ def verify_completed_final_decision(
     approval = policy.approval or approval_for_run(run, label_id, observer=policy.observer)
     report = approval.report
     specs = policy.leaf_specs if policy.leaf_specs is not None else {str(leaf["path"]): leaf for leaf in leaves}
-    expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(label_id, report, specs, verified_receipts)
+    expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(run, report, specs, verified_receipts)
     provenance = tuple(_provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts))
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
     if failure := required_host_check_failure(run, leaves):

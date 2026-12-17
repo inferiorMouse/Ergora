@@ -9,12 +9,12 @@ English · [简体中文](../zh-CN/review/materials.md) · [Documentation](../RE
 ```sh
 ergora run review import-preflight --packet ./review-packet --sarif ./report.sarif --output ./preflight.json
 ergora workflow autopilot start ./review.json --review-packet ./review-packet --preflight ./preflight.json \
-  --leaf-skill root/correctness=ergora-security-review
+  --review-tier full --leaf-skill root/correctness=ergora-security-review
 ```
 
 Use a reviewer-only config. Repeat `--sarif` for SARIF 2.1.0 or `--checks` for JSON such as `{"checks":[{"check_id":"tests","status":"passed","executed":12}]}`. The importer reads up to 64 reports totaling 10 MB. It runs no scanner and follows no remote references. Keep the output outside the packet directory. Select `--subject head` for a repository view at the candidate head. Otherwise the subject defaults to the packet digest. Match `--review-scope verified-ci` to the review config when applicable.
 
-The bundle binds packet, candidate, subject, scope and report hashes. The sorted summary includes omitted counts within 16,384 UTF-8 bytes. Missing reports increment `unavailable`. Imported reports are `operator_attestation` with `authority_effect: none`. Only independently verified fixed checks can certify coverage. Admission lists paths and reasons in `security_surface_touched`. The optional Skill is pinned only on explicit selection. Four reviewers remain required.
+The bundle binds packet, candidate, subject, scope and report hashes. The sorted summary includes omitted counts within 16,384 UTF-8 bytes. Missing reports increment `unavailable`. Imported reports are `operator_attestation` with `authority_effect: none`. Only independently verified fixed checks can certify coverage. Admission lists paths and reasons in `security_surface_touched`. The optional Skill is pinned only on explicit selection. For [paired review](invoke-and-aggregate.md#choose-the-engineering-review-tier), select `--review-tier small` and attach the Skill to `root/correctness-and-tests`.
 
 ## Navigate the frozen comparison
 

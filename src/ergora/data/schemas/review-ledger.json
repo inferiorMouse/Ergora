@@ -8,6 +8,7 @@
     "source_digest": {"$ref": "#/$defs/digest"},
     "baseline": {"type": "object", "required": ["repository", "base", "diff_base", "requirements", "scope"]},
     "changes": {"type": "object"},
+    "specialist_routing": {"const": true},
     "reviews": {"type": "array", "minItems": 1, "items": {
       "type": "object", "required": ["reviewer_instance", "run_id", "result_sha256", "source_digest", "manifest_digest",
         "verdict", "findings", "dispositions", "provenance"],

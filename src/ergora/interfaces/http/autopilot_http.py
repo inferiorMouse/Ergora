@@ -44,6 +44,9 @@ class StartRunPayload(AutopilotPayload):
     project_skills: bool | None = None
     swap_review_models: bool | None = None
     prior_review: str | None = None
+    review_tier: Literal["auto", "small", "full"] | None = None
+    triage_prepass: Literal["auto", "on", "off"] | None = None
+    re_review_mode: Literal["auto", "targeted", "full"] | None = None
     review_packet: dict[str, Any] | None = None
     leaf_skills: dict[str, str | list[str]] | None = None
     human_gates: list[str] = Field(default_factory=list, max_length=128)

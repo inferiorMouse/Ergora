@@ -304,7 +304,7 @@ def _outcome(directory, run, leaves, receipts, result):
         return
     if run["status"] != "completed":
         specs = {leaf["path"]: leaf for leaf in leaves}
-        _completion.verify_report_reviewer_verdicts(run["run_id"], report, specs, final)
+        _completion.verify_report_reviewer_verdicts(run, report, specs, final)
         _provenance.verify_report_review_provenance(directory, run, report, final)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
     facts = _pauses.quality_facts(run, report, leaves)
@@ -317,8 +317,9 @@ def _outcome(directory, run, leaves, receipts, result):
         raise ValueError("Unexpected acceptance command")
     outcome.update(**facts, all_reviews_approved=report["all_reviews_approved"] if verdicts else None, verdicts=verdicts or None)
     if history := report.get("review_ledger"):
-        items = ledger.latest(history["rounds"]).values()
-        outcome["open_blockers"] = sum(i["severity"] in ("P0", "P1") and i["state"] != "verified" for i in items)
+        decisions = _completion.carried_adjudications(directory, run, history["rounds"])
+        items = ledger.latest(history["rounds"], decisions).values()
+        outcome["open_blockers"] = sum(i["severity"] in ("P0", "P1") and i["state"] not in ledger.CLEARED_STATES for i in items)
         outcome["finding_counts"] = dict(Counter(i["severity"] for i in items))
 
 

@@ -326,7 +326,8 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
     if ("owner_clock" in run) != _owner_receipts.requires_owner_receipts(directory):
         raise ValueError("Owner-backed Autopilot state requires its original owner receipts")
     if "owner_clock" in run:
-        projection["owner_history"] = _owner_receipts.extend(directory, projection, epoch)
+        # Triage exclusions need the original per-round attempt counts before archive compaction.
+        projection["owner_history"] = _owner_receipts.extend(directory, body, epoch)
         encoded = canonical_json_bytes(projection)
     # The reader bounds the whole JSON tree, including separately budgeted owner receipts.
     check_document_tree(json.loads(encoded), "Autopilot run state")

@@ -278,12 +278,13 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 "available_shared_skills": shared_skills.copy(),
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
+                "workflows": [_reference(doc, "workflow") for doc in wf_docs],
             }
             leaf_nodes = _preset_workflow_leaf_nodes(
                 {doc["definition"]["id"]: doc for doc in agent_docs},
-                {doc["definition"]["id"]: doc for doc in wf_docs}, root,
-            )
-            item["roles"] = sorted({node["role"] for node, _ in leaf_nodes.values()})
+                {doc["definition"]["id"]: doc for doc in wf_docs}, root)
+            item["roles"] = sorted({node["role"] for doc in wf_docs for node in doc["definition"]["nodes"]
+                                    if node.get("ref", {}).get("kind") == "agent"})
             if "revise_from" in entry:
                 item["revise_from"] = entry["revise_from"]
             if "leaf_projections" in entry:
@@ -964,9 +965,7 @@ class _Compilation:
                               "runtime port values, complete input capacity and durable execution"]}
         result.update(graph_contracts.response_binding(document["definition"]))
         if self.attached:
-            unknown = self.attached.keys() - {item["path"] for item in self.instances if item["kind"] == "agent"}
-            if unknown:
-                raise ValueError(f"leaf_skills requires an existing Agent leaf: {', '.join(sorted(unknown))}")
+            skill_material.validate_leaf_targets(self.attached, {item["path"] for item in self.instances if item["kind"] == "agent"})
             result["leaf_skills"] = {
                 path: [{"skill_id": item["id"], "tree_digest": item["digest"], "relative_path": "assets/" + item["path"],
                         **({"indexed_skill": True} if item.get("indexed_skill") else {}),

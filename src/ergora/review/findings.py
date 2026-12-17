@@ -7,7 +7,7 @@ from typing import Any
 from ergora.configuration import validation
 from ergora.definitions.graph_contracts import ENGINEERING_REVIEW_CONTRACT
 from ergora.definitions.graph_contracts import response_binding as response_binding
-from ergora.review import ledger
+from ergora.review import ledger, tiering
 from ergora.storage.assets import parse_json, relative_path
 
 _OPAQUE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
@@ -31,6 +31,14 @@ def engineering_leaf(run: dict, path: str) -> bool:
     return engineering(run.get("workflow"))
 
 
+def triaged(workflow: dict) -> bool:
+    return tiering.bundled(workflow) and workflow["id"] == tiering.TRIAGED_WORKFLOW_ID
+
+
+def triage_rejected(receipt: dict) -> bool:
+    return receipt["verdict"] == "request-changes" or receipt.get("review_contract_gap") is True
+
+
 def valid_file(path: str, line: int) -> bool:
     if not path:
         return line == 0
@@ -46,15 +54,26 @@ def valid_file(path: str, line: int) -> bool:
 def displayable(row: Any) -> bool:
     if not isinstance(row, dict) or type(row.get("line")) is not int or row["line"] < 0:
         return False
-    for key in ("severity", "file", "summary", "fix", "trigger"):
-        value = row.get(key, "" if key == "trigger" else None)
+    for key in ("severity", "file", "summary", "fix", "trigger", "axis"):
+        value = row.get(key, "" if key in ("trigger", "axis") else None)
         if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
             return False
     return bool(row["summary"].strip())
 
 
+def _axis_gap(visible: list[dict], axis: str, allowed: frozenset[str] | None) -> bool:
+    allowed = allowed or frozenset({axis})
+    gap = False
+    for row in visible:
+        if not isinstance(row.get("axis"), str) or row["axis"] not in allowed or not valid_file(row["file"], row["line"]):
+            gap = True
+        if len(allowed) == 1:
+            row["axis"] = axis
+    return gap
+
+
 def interpret(response: str | None, *, axis: str | None, verdict: str | None = None,
-              prior: dict | None = None) -> tuple[list[dict], bool]:
+              prior: dict | None = None, allowed_axes: frozenset[str] | None = None) -> tuple[list[dict], bool]:
     """Return display rows and a contract gap. Only engineering reviews require structured output."""
     if not response or not response.lstrip().startswith("{"):
         return [], axis is not None
@@ -74,10 +93,7 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
         json.dumps(document, ensure_ascii=False).encode()
     except (ValueError, RecursionError):
         gap = True
-    for row in visible:
-        if row.get("axis") != axis or not valid_file(row["file"], row["line"]):
-            gap = True
-        row["axis"] = axis
+    gap = _axis_gap(visible, axis, allowed_axes) or gap
     if prior is not None:
         return visible, gap or not ledger.validate_followup(document, prior, verdict or "unknown")
     if document.get("dispositions") or any("origin_id" in row or "basis" in row for row in visible):
@@ -91,8 +107,10 @@ def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | No
     context = run.get("initial_context", {})
     history = context.get("prior_review")
     axis = path.rsplit("/", 1)[-1] if engineering_leaf(run, path) else None
-    return interpret(response, axis=axis, verdict=verdict,
-                     prior=ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ())) if history else None)
+    prior = ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ()),
+                            target_owners=tiering.transfer_targets(run)) if history else None
+    allowed = tiering.ALLOWED_AXES_BY_LEAF_ID.get(axis) if axis and tiering.bundled(run.get("workflow", {})) else None
+    return interpret(response, axis=axis, verdict=verdict, prior=prior, allowed_axes=allowed)
 
 
 def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:

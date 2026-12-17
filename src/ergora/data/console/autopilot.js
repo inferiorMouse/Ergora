@@ -1049,6 +1049,20 @@ function renderProfilesAndLaunchSection(container, expectedScope) {
   );
 }
 
+function renderReviewVerdicts(report) {
+  if (!Array.isArray(report.review_verdicts) || !report.review_verdicts.length) return null;
+  const rows = report.review_verdicts.map((rv) => {
+    const source = rv.carried_from_round
+      ? ` (沿用第 ${rv.carried_from_round} 轮 / carried from round ${rv.carried_from_round}, run ${rv.carried_from_run_id})`
+      : "";
+    return `${rv.node}=${rv.verdict || "unknown"}${source}`;
+  });
+  if (Array.isArray(report.skipped_by_triage) && report.skipped_by_triage.length) {
+    rows.push(`分诊跳过 / Skipped by triage: ${report.skipped_by_triage.join(", ")}`);
+  }
+  return node("div", { className: "autopilot-meta" }, `审查结论: ${rows.join(" · ")}`);
+}
+
 function renderDecisionCard(container, expectedScope, run) {
   const pending = run?.pending_decision;
   if (
@@ -1129,15 +1143,7 @@ function renderDecisionCard(container, expectedScope, run) {
                 )
               : null,
           ),
-          Array.isArray(run.acceptance_report.review_verdicts) && run.acceptance_report.review_verdicts.length
-            ? node(
-                "div",
-                { className: "autopilot-meta" },
-                `审查结论: ${run.acceptance_report.review_verdicts
-                  .map((rv) => `${rv.node}=${rv.verdict || "unknown"}`)
-                  .join(" · ")}`,
-              )
-            : null,
+          renderReviewVerdicts(run.acceptance_report),
         )
       : null;
 
@@ -1473,11 +1479,15 @@ function renderRunDetail(container, expectedScope, run) {
       : empty("暂无记录的进度事件。"),
   );
 
+  const { preset, id } = run.workflow || {};
+  const workflowLabel = preset === "engineering-review" && id && id !== "ergora-orthogonal-review"
+    ? `${preset} (${id})` : preset || id || "";
   const reportNode = run.acceptance_report
     ? node(
         "details",
         {},
         node("summary", {}, "验收报告详情 / Acceptance Report"),
+        renderReviewVerdicts(run.acceptance_report),
         pre(run.acceptance_report),
       )
     : null;
@@ -1495,7 +1505,7 @@ function renderRunDetail(container, expectedScope, run) {
         node(
           "div",
           { className: "autopilot-meta" },
-          `${run.project} · ${run.workflow?.preset || run.workflow?.id || ""}@${run.workflow?.version || ""} · Goal: ${run.initial_context?.goal || "—"}`,
+          `${run.project} · ${workflowLabel}@${run.workflow?.version || ""} · Goal: ${run.initial_context?.goal || "—"}`,
         ),
       ),
       statusBadge(run.status),

@@ -9,12 +9,12 @@
 ```sh
 ergora run review import-preflight --packet ./review-packet --sarif ./report.sarif --output ./preflight.json
 ergora workflow autopilot start ./review.json --review-packet ./review-packet --preflight ./preflight.json \
-  --leaf-skill root/correctness=ergora-security-review
+  --review-tier full --leaf-skill root/correctness=ergora-security-review
 ```
 
 配置应只包含审查者。可重复使用 `--sarif` 导入 SARIF 2.1.0，或用 `--checks` 导入形如 `{"checks":[{"check_id":"tests","status":"passed","executed":12}]}` 的 JSON。最多读取 64 份报告，共计 10 MB。导入器不执行扫描器，也不访问远程引用。输出必须放在材料包目录外。使用候选提交的仓库视图时选 `--subject head`，否则默认使用材料包摘要。验证范围也应与配置一致，需要时指定 `--review-scope verified-ci`。
 
-预检包绑定材料包、候选、检查对象、范围和报告摘要。排序后的汇总含省略数，限 16,384 个 UTF-8 字节。缺失的报告计入 `unavailable`。导入报告标为 `operator_attestation` 和 `authority_effect: none`，只有独立核实的固定检查可证明覆盖。准入预览在 `security_surface_touched` 列出路径和原因。只有显式选择才固定可选技能，四个审查者仍全部必需。
+预检包绑定材料包、候选、检查对象、范围和报告摘要。排序后的汇总含省略数，限 16,384 个 UTF-8 字节。缺失的报告计入 `unavailable`。导入报告标为 `operator_attestation` 和 `authority_effect: none`，只有独立核实的固定检查可证明覆盖。准入预览在 `security_surface_touched` 列出路径和原因。只有显式选择才固定可选技能。[配对审查](invoke-and-aggregate.md#选择工程审查档位)可用 `--review-tier small` 并将技能挂载到 `root/correctness-and-tests`。
 
 ## 浏览冻结的对比材料
 

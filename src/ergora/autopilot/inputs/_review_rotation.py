@@ -5,8 +5,10 @@ from __future__ import annotations
 import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.configuration.catalog as catalog
 from ergora.autopilot.policy import profiles
+from ergora.autopilot.state import _projections
 from ergora.configuration.routing import model_family
-from ergora.review import ledger
+from ergora.review import findings, ledger, tiering
+from ergora.storage.assets import canonical_json_bytes
 
 
 def _observed_family(provenance: dict) -> str | None:
@@ -102,15 +104,18 @@ def _rotate_axes(nodes: list[dict], selected: list[dict], routing: dict, prior: 
     return axes, skipped
 
 
-def rotate_review_models(config: dict, previewed: dict, prior_rounds: list[dict] | None = None) -> list[dict]:
+def rotate_review_models(config: dict, previewed: dict, prior_rounds: list[dict] | None = None, *,
+                         workflow: dict | None = None, active_paths: set[str] | None = None) -> list[dict]:
     routing = config["routing"]
     swap = routing.get("swap_review_models")
     if swap is False:
         return [{"code": "review_rotation_disabled", "severity": "info", "message": "Reviewer rotation disabled"}]
     if not swap and not prior_rounds:
         return []
-    nodes = [node for node in previewed["instances"] if node["kind"] in ("agent", "tool")]
-    selected = _rotation_axes(nodes, routing)
+    triaged = findings.triaged(workflow or {})
+    nodes = [node for node in previewed["instances"] if node["kind"] in ("agent", "tool")
+             and not (triaged and node["path"] == tiering.TRIAGE_LEAF)]
+    selected = [node for node in _rotation_axes(nodes, routing) if active_paths is None or node["path"] in active_paths]
     if not selected and not swap:
         return []
     if not selected:
@@ -150,5 +155,49 @@ def review_ledger(run: dict, receipts: list[dict], provenance: list[dict]) -> di
     routes = {actual["node"]: review_route(run, actual) for actual in provenance}
     if any(row["provenance"] != routes.get(row["reviewer_instance"]) for row in reviews):
         raise ValueError("Review observations differ from verified reviewer provenance")
+    for _, carry in sorted(run.get("admission", {}).get("carried_review_axes", {}).items()):
+        # Reference the original candidate and attempt without replaying its findings or dispositions.
+        original = carry["prior_observation"]
+        reviews.append({**original, **_carry_fields(carry), "findings": [], "dispositions": [], "evidence": []})
     return ledger.append(context.get("prior_review", []), ledger.candidate(context), reviews,
-                         adjudications=context.get("prior_adjudications", ()))
+                         bundled=tiering.bundled(run["workflow"]), adjudications=context.get("prior_adjudications", ()))
+
+
+def _carry_fields(carry: dict) -> dict:
+    return {"carried_from_round": carry["carried_from_round"], "carried_from_run_id": carry["carried_from_run_id"],
+            "carry_reason": carry["reason"]}
+
+
+def carried_verdicts(run: dict) -> list[dict]:
+    return [{"node": path.removeprefix("root/"), "verdict": carry["prior_observation"]["verdict"],
+             "review_requirement": "required", **_carry_fields(carry)}
+            for path, carry in sorted(run.get("admission", {}).get("carried_review_axes", {}).items())]
+
+
+def targeted_plan(run: dict, leaves: list[dict], context: dict, changes: dict) -> tuple[dict, list[dict]]:
+    """Use the same declared obligations and operator selections at admission and replay."""
+    config = run["config"]
+    contract = tiering.review_contract(run, leaves)
+    forced = set(config.get("leaf_skills", {})) | set(config["checkpoints"])
+    loop = config.get("loop", {})
+    forced.update(loop[key] for key in ("feedback_node", "revise_from") if key in loop)
+    forced.update(path for path in contract["reviewers"] if _projections.declared_projection_mode(config, path) is not None)
+    return tiering.select_targeted_re_review(
+        context, changes, contract, forced_active_paths=forced,
+        re_review_mode=config["routing"].get("re_review_mode", "auto"),
+    )
+
+
+def active_manifest_leaves(run: dict, leaves: list[dict]) -> list[dict]:
+    """Recompute the exact permitted omissions from the frozen graph and pinned prior review."""
+    carried = run.get("admission", {}).get("carried_review_axes", {})
+    if not carried:
+        return leaves
+    context = run["initial_context"]
+    workflow = run["workflow"]
+    if not context.get("prior_review") or not tiering.bundled(workflow) or findings.triaged(workflow):
+        raise ValueError("Carried review axes require an eligible follow-up review")
+    plan, _ = targeted_plan(run, leaves, context, ledger.candidate(context)["changes"])
+    if canonical_json_bytes(carried) != canonical_json_bytes(plan["carried_review_axes"]):
+        raise ValueError("Carried review axes differ from verified prior approvals")
+    return [leaf for leaf in leaves if leaf["path"] not in carried]

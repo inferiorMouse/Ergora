@@ -4,6 +4,89 @@
 
 本记录描述下列修订中的实现和检查。当前作业与图执行接口见[模块地图](../architecture/module-map.md)。
 
+## 分档工程审查
+
+[审查档位指南](../review/invoke-and-aggregate.md#选择工程审查档位)说明三项控制。七个预设保留完整审查根工作流。配对和初筛工作流共用工程审查响应合同。初筛使用固定高强度的 Gemini 变体，调用下限允许提高到 `xhigh`。实现者在交接前记录自查结果。冻结材料包排在审查事实清单前。
+
+本地模型替身已覆盖提前停止、阻断项移交、实际调度维度的模型轮换、跨轮沿用、回执篡改和交接回放。使用五个 pytest 工作进程执行所选九组 Linux 源码测试，761 项全部通过，含 30 项档位及生命周期测试。架构检查未发现目录或模块环。完整 Pyright、Ruff、预设同步和双语代码地图检查均已通过。另用新增 501 行的 Git 变更验证准入，自动选择、关闭初筛、指定小档位分别选中五名、四名和两名审查者。真实服务的审查质量、延迟和提示缓存收益尚未实测。
+
+基线在完整 Pyright 检查中出现 80 条诊断。安装缺失的可选依赖并修正测试数据类型后已清零，检查门槛保持不变。首轮回归发现三处测试数据缺少审查者身份或角色，修正后继续验证相同的归属和交接规则。独立复核发现了补丁正文被误当作文件头、初筛阻断项缺少接收维度、专家重复调度和修订后历史尝试遗漏等问题，均已修复。
+
+变基到第 8A 步（`6e1b3bf5`）后，完整、配对和初筛工作流编译出的 11 个 Agent 叶节点均绑定 `engineering-review-v1`，报告作者仍绑定 `evidence-report-v1`。初筛工作流中的四个专家引用与完整工作流的版本和摘要一致。预设同步、双语代码地图、Ruff 和 Pyright 均通过。合并后英文计划比 16,000 字节的上限多出 160 字节，精简双语计划后大小检查通过。
+
+### R3 签核修复
+
+独立报告按编译根工作流的 ID、版本和摘要匹配内置目录。紧凑审查接受规范维度，拒绝配对叶节点名。测试分支沿用内置 ID 和版本，仅摘要不同。问题移交后，终端处置行标明原审查者、维度和运行 ID。单个维度包含未配对的代理码点时，其他有效问题仍能正常显示。
+
+准入时禁止将工程审查响应作为度量反馈，并防止初筛跳过修订所需的来源或目标。定向复核保留修订目标，回放时将循环路由与原始准入记录核对。
+
+恢复时遍历全部已完成叶节点，重新计算游标。审批标记必须匹配相应节点和结果的审批记录。回归测试覆盖游标越过初筛、无审批记录的批准标记及将执行前批准改为执行后批准的情形。下一轮才生效的检查点编辑不会影响已被下游使用的结果。
+
+两次初始回归共复现 12 项失败，另有 5 项通过。首轮聚焦复测通过 51 项，Ruff 指出一处测试条件表达式问题。复用完整审查者集合后，52 项聚焦检查全部通过。
+
+使用五个工作进程执行所选九组 Linux 源码测试，1,282 项全部通过，无跳过。预设同步、双语代码地图、Ruff 和空白检查均通过。Pyright 报告零错误、零警告。模块、目录和包依赖均无环，跨包私有导入为零。治理基线保持不变。真实服务性能仍待实测。
+
+#### R3 同类检查
+
+三组搜索分别命中 24 行报告身份、回执与显示逻辑，32 行检查点、决策与恢复逻辑，以及 84 行循环控制、拓扑与定向选择逻辑。补充检查通过 23 项审查、网页检查点、度量反馈与路由选择用例，另通过 3 项存储与恢复用例。以上计数与聚焦及集成测试有重叠。
+
+独立报告仍要求叶节点直接使用根任务输入，依赖初筛的专家不能单独运行。补位调度、恢复和已完成节点的检查点编辑现已共用执行后审批判断。
+
+```sh
+git grep -nE 'interpret_leaf\(|findings\.engineering_leaf\(|findings\.triaged\(|tiering\.bundled\(|display_sources\(|_finding_leaf_label\(|displayable\(|review_requests\.report\(' -- 'src/ergora/*.py'
+git grep -nE 'after_approved_round|needs_after_checkpoint\(|sync_cursor\(|_pending_after\(|checkpoint_scope\(|verify_decision_history\(' -- src/ergora/autopilot
+git grep -nE 'feedback_node|revise_from|revise_routes|control_bindings\(|targeted_plan\(' -- src/ergora/autopilot src/ergora/definitions/graph_contracts.py
+```
+
+### R2 交换维度复核修复
+
+首次针对性测试通过 80 项，失败 14 项，复现了两种检查点配置被跳过、两种配对审查升级失败和反馈节点被遗漏的问题。新增恢复测试在初筛结果提交后中断运行。对 `after` 和 `both` 两种配置，恢复时先请求尚缺的批准，再进入最终验收，并保留原始尝试。开始修订时清除上一轮的停止原因。
+
+只有历史中包含内置配对审查或初筛时，台账才为相应的内置审查轮次记录专家移交标记。修改 `tests/pyproject.toml` 后自动升级和修改测试后显式选择完整审查两条路径中，四名专家均用原始问题 ID 核实各自的阻断项。自定义审查者保留自己的维度、轮换和归属规则。准入与回放均保留循环反馈节点。预设和工作流 ID 的版本固定规则均拒绝冲突的选择。
+
+复杂度检查发现档位选择和命令行分组超限。继承档位的选择和问题来源的格式化现由独立函数负责。针对性复测通过全部 96 项档位测试及两项治理检查。
+
+首次运行十组测试通过 1,319 项，两项精确大小检查失败。每轮都记录标记会使完整审查多出两个 JSON 值。将标记限定于需要移交的历史后，保留了原始大小限制。
+
+两项原始大小断言和全部 96 项档位测试一起通过。随后使用五个工作进程运行十组 Linux 源码测试，1,322 项全部通过，无跳过。Ruff、Pyright、预设同步、双语代码地图和空白字符检查均通过。模块、目录及包依赖均无环，跨包私有导入为零。治理基线保持不变。真实服务性能仍待实测。
+
+#### R2 同类检查
+
+以下检索分别命中 39 和 50 行。第一条对照实时结算、崩溃恢复、三种新轮次入口、调度、回执核验与交接。第二条对照完整、配对、初筛和自定义工作流的选择、轮换、提示词、台账回放与命令行展示。CLI 和 HTTP 的拒绝用例分别执行。扩轮和修订共用停止原因重置逻辑。未发现其他受影响的调用点。
+
+```sh
+git grep -nE 'triage_short_circuit\(|_settle_terminal_leaves\(|begin_next_round\(|feedback_node|active_manifest_leaves\(|_verify_manifest_leaf_binding\(|triage_rejected\(|_has_revision_producer\(' -- src/ergora/autopilot
+git grep -nE 'TRIAGE_LEAF|COMPACT_LEAVES|ALLOWED_AXES_BY_LEAF_ID|effective_owner\(|blocker_owners\(|target_owners=|workflow_version|finding_sources|rotate_review_models\(' -- src/ergora/{autopilot,review,interfaces}
+```
+
+### R1 四维审查修复
+
+首轮回归复现配置路径误判为测试、初筛维度无效、所有者验收不完整和扩轮时叶节点数量不匹配。首次治理检查发现五处新增复杂度超限。修复后，验收、所有者预约、修订和回放共用实际执行的叶节点集合。初筛结果提交后中断推进，恢复时保留原始回执并生成一项待决事项。故障视图先应用已核验的裁决，再统计未解决的阻断项。
+
+沿用批准时核对冻结工作流摘要、审查者引用、响应合同和审查要求。指定叶节点技能、检查点或投影时必须执行该节点。Codex 和 Antigravity 命令替身捕获的 UTF-8 提示词从开头到最后一个材料包附件结束完全一致，随后才出现后端专属建议。这些检查未测量真实缓存效果。
+
+首次集成验证发现两项大型台账测试失败。逐条观察重复记录身份信息，导致一轮数据超过 100,000 个 JSON 值的边界。现在每次运行仅在准入时绑定一次上一轮的清单合同。针对性复测通过两项原始大小断言及全部 76 项档位测试。
+
+首次测试命令因缺少 `tests/test_tui.py` 未能收集用例。改用基线和 Linux CI 清单中的 `tests/test_ui_cli_tui.py` 后，五个工作进程运行 16 组源码测试，通过 2,019 项，跳过 8 项需要单独安装 ForgeKernel、Forge 或 mini-swe-agent 的测试。另行运行的 Autopilot 网页与控制台、归档、配额与来源核验测试通过 182 项。Ruff、Pyright、预设同步、双语代码地图和空白字符检查均通过。目录、模块和包依赖均无环，跨包私有导入为零。治理门槛未变。
+
+#### R1 同类检查
+
+以下检索分别命中 39 和 32 处，对照范围覆盖完整、配对和初筛工作流。准入、调度、结算、历史、所有者回执、观察和两种交接都遵循相同的选择校验。逐一对照命令行、HTTP、TUI、主管、事件流和控制台的决策及工作流标识。仅台账定义初筛路径。其余路径分类用于测试治理、清单统计和离线分析，不能授权沿用批准。保留原逻辑的调用点为 `slice_metrics.py:187`、`compaction_index.py:194,304,330`、`hotspots.py:430`、`hygiene.py:252–253,607,655`、`partitions.py:360` 和 `topology.py:556`。未发现其他调度或回放遗漏。
+
+```sh
+git grep -nE 'report_leaves\(|triage_short_circuited|skipped_by_triage|carried_review_axes|prior_review_contract|review_contract\(|root/triage' -- src/ergora/{autopilot,review,interfaces} src/ergora/data/console/autopilot.js
+git grep -nE '_review_category\(|classify_change_path\(|head_changes\(|workflow_label\(|text_for_backend\(|select_targeted_re_review\(|active_manifest_leaves\(' -- src/ergora/{autopilot,review,interfaces}
+```
+
+### 同类检查
+
+以下两条检索分别命中 13 和 10 处。对照完整、配对和初筛工作流后，调度、准入和交接统一核验省略的审查者。历史、故障和完成状态读取均核对实际执行的裁决。两种交接载荷保留原始审查字段。命令行、HTTP、配置文件和启动选项均支持三项控制。未发现遗留的同类问题。
+
+```sh
+rg -n 'verify_report_reviewer_verdicts\(|active_manifest_leaves\(|review_targeted_full|review_tier_selected|triage_short_circuit\(' src/ergora/{autopilot,review} -g '*.py'
+rg -n 'REVIEW_OPTIONS|review_tier|triage_prepass|re_review_mode' src/ergora/{autopilot/{coordination/engine,policy/{_types,profiles}},interfaces/{terminal/autopilot_cli,http/autopilot_http}}.py
+```
+
 ## 分类型故障托管
 
 串行集成的 Linux 源码检查中，第 4C 步通过 565 项，第 5A 步通过 387 项并跳过 4 项 Windows 专用测试，第 5B-1 步通过 378 项。第 5B-2 步托管加固检查通过 39 项。回放测试在隔离范围内检查实际调用次数，文件目标保留签名快照，资源包保留导入路径。

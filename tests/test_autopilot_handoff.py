@@ -490,9 +490,12 @@ def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: 
     def incorrect_verdicts(doc: dict[str, Any]) -> None:
         doc["acceptance"]["review_verdicts"] = [{"node": "synthesize", "verdict": "approve"}]
 
+    def forged_summary(doc: dict[str, Any]) -> None:
+        doc["payload"]["proposed_candidate_summary"]["review_verdicts"] = [{"node": "absent", "verdict": "approve"}]
+
     handoff_path = Path(exported["path"])
     original_handoff = json.loads(handoff_path.read_bytes())
-    for historical_projection in (old_handoff_review, incorrect_verdicts):
+    for historical_projection in (old_handoff_review, incorrect_verdicts, forged_summary):
         _resign_handoff(handoff_path, original_handoff, historical_projection)
         old_handoff_bytes = handoff_path.read_bytes()
         assert [item["handoff_id"] for item in handoff.list_handoffs(state, run_id)] == [exported["handoff_id"]]
@@ -3075,7 +3078,7 @@ def test_large_operator_evidence_admission_and_sealed_parts(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="byte limit"):
         engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=opts)
     mixed = {**config, "workflow": "engineering-review", "mode": "task-mcp",
-             "routing": {"node_overrides": {"root/architecture": {"mode": "text-only"}}}}
+             "routing": {"review_tier": "full", "node_overrides": {"root/architecture": {"mode": "text-only"}}}}
     with pytest.raises(ValueError, match="byte limit"):
         engine.start_run(state, raw_config=mixed, options=opts)
     run = engine.start_run(state, raw_config={**config, "mode": "task-mcp"}, options=opts)
@@ -3180,7 +3183,7 @@ def review_ledger_candidates(tmp_path, monkeypatch, ledger_source):
             review = default_review if reviewer is default_reviewer else reviewer
             _install_inprocess_backends(tmp_path, monkeypatch, review=review)
         return engine.start_run(state, raw_config=config,
-            options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance, owner_receipts=owner))
+            options=engine.StartOptions(review_packet=directory, review_tier="full" if not prior else None, prior_review=prior, auto_advance=advance, owner_receipts=owner))
 
     return state, config, options, start
 
@@ -3371,7 +3374,7 @@ def test_engineering_review_ledger_large_followup(review_ledger_candidates, case
     calls = tmp_path / "reviewers"
 
     if case == "owner-boundary-1":
-        reviewer = None
+        reply = None
         _install_stub_backends(tmp_path, monkeypatch)
         write_stub_cli(tmp_path / "stub-bin", "claude", f"""import json, sys
 prompt = sys.stdin.read()
@@ -3399,9 +3402,9 @@ result = dict(decision=decision, summary="Reviewed", artifacts=dict(response=jso
 print(json.dumps(dict(type="result", structured_output=result, is_error=False)))
 """)
     else:
-        reviewer = partial(_large_followup_reply, case=case, calls=calls)
+        reply = partial(_large_followup_reply, case=case, calls=calls)
 
-    first = start(1, None, "open", reviewer=reviewer)
+    first = start(1, None, "open", reviewer=reply)
     history = first["acceptance_report"]["review_ledger"]
     assert len(history["states"]) == 800 and set(history["states"].values()) == {"open"}
     config["auto_accept"] = case in ("dissent", "measured-adoption")
@@ -3412,7 +3415,7 @@ print(json.dumps(dict(type="result", structured_output=result, is_error=False)))
     owner = case.startswith("owner-")
     if owner:
         config["budget"].update(max_concurrency=int(case[-1]), leaf_timeout_seconds=360)
-    run = start(2, first["run_id"], "verified", reviewer=reviewer, owner=owner)
+    run = start(2, first["run_id"], "verified", reviewer=reply, owner=owner)
     run_id = run["run_id"]
     assert ("owner_clock" in run) == owner
     if case == "human":

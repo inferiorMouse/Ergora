@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot.attempts import _agent_receipts, _receipts, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, tool_nodes
 from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import _control_flow, benchmark, experiment_cards
 from ergora.autopilot.policy._types import EventCallback, ExecContext
@@ -90,11 +90,12 @@ def begin_next_round(
         if any(run["node_states"][path]["status"] != "completed" for path in preserved):
             raise ValueError("Selective revision requires an admitted target and completed preserved leaves")
     carried = _select_carryover_blockers(run, carryover_blockers)
-    _archive_round(run)
+    _archive_round(run, partial=len(_completion.report_leaves(run, run["leaves"])) < len(leaves))
     run["round_history"][-1].update(revision)
     run["round"] += 1
     run["cursor"] = next(index for index, path in enumerate(leaves) if path in reset)
     run["acceptance_report"] = None
+    run["stop_reason"] = None
     run["advisory_blocker_handoffs"] = carried
     if "host_check_receipts" in run:
         run["host_check_receipts"] = []

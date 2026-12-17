@@ -17,6 +17,9 @@ MAX_DISPOSITIONS: int = RESPONSE_SCHEMA["properties"]["dispositions"]["maxItems"
 _SCHEMA = json.loads((DATA_ROOT / "schemas/review-ledger.json").read_text(encoding="utf-8"))
 
 
+TRIAGE_LEAF = "root/triage"
+COMPACT_LEAVES = frozenset({"root/structure-and-quality", "root/correctness-and-tests"})
+_TRANSFERABLE_OWNERS = COMPACT_LEAVES | {TRIAGE_LEAF}
 ADJUDICATION_DISPOSITIONS = frozenset({"dismissed", "accepted-risk"})
 CLEARED_STATES = frozenset({"verified", "dismissed", "accepted-risk", "superseded"})
 _FIELDS = {"finding_id", "disposition", "reason", "evidence_ref", "actor"}
@@ -169,10 +172,18 @@ def _can_replace(previous: dict | None, finding: dict) -> bool:
             and (previous["severity"] == "P2") == (finding["severity"] == "P2"))
 
 
-def _apply_review(states: dict[str, dict], review: dict) -> None:
+def effective_owner(item: dict, target_owners: set[str] | None = None) -> str:
+    owner = item["reviewer_instance"]
+    specialist = item.get("specialist")
+    if target_owners is not None and owner not in target_owners and specialist in target_owners:
+        return specialist
+    return owner
+
+
+def _apply_review(states: dict[str, dict], review: dict, owners: set[str] | None) -> None:
     for item in review["dispositions"]:
         key = item["finding_id"]
-        if key not in states or review["reviewer_instance"] != states[key]["reviewer_instance"]:
+        if key not in states or review["reviewer_instance"] != effective_owner(states[key], owners):
             raise ValueError("Disposition does not belong to this reviewer")
         if states[key]["state"] == "superseded":
             raise ValueError("Cannot return a disposition for a superseded finding")
@@ -184,17 +195,23 @@ def _apply_review(states: dict[str, dict], review: dict) -> None:
         if finding.get("basis") == "unresolved":
             origin = finding.get("origin_id")
             if (not origin or not _can_replace(states.get(origin), finding)
-                    or states[origin]["reviewer_instance"] != review["reviewer_instance"]):
+                    or effective_owner(states[origin], owners) != review["reviewer_instance"]):
                 raise ValueError("Unresolved finding requires an active origin owned by this reviewer")
             states[origin] = {**states[origin], "state": "superseded", "superseded_by": key}
         states[key] = {**finding, "state": "open"}
+        # Derive a successor only for bundled observations. Keep the source and its ID immutable.
+        if owners is not None and review["reviewer_instance"] in _TRANSFERABLE_OWNERS:
+            states[key]["specialist"] = f"root/{finding['axis']}"
 
 
 def latest(rounds: list[dict], adjudications: Sequence[dict] = ()) -> dict[str, dict]:
     states = {}
     for record in rounds:
+        owners = None
+        if record.get("specialist_routing") is True:
+            owners = {review["reviewer_instance"] for review in record["reviews"]}
         for review in record["reviews"]:
-            _apply_review(states, review)
+            _apply_review(states, review, owners)
     for item in adjudications:
         adj = _adjudication(item, allow_provenance=True)
         key = adj["finding_id"]
@@ -210,9 +227,9 @@ def _check_capacity(path: str, count: int) -> None:
         raise ValueError(f"Reviewer {path} requires {count} dispositions, exceeding the response limit of {MAX_DISPOSITIONS}")
 
 
-def blocker_owners(rounds: list[dict], adjudications: Sequence[dict] = ()) -> set[str]:
+def blocker_owners(rounds: list[dict], adjudications: Sequence[dict] = (), *, target_owners: set[str] | None = None) -> set[str]:
     prior = latest(rounds, adjudications)
-    counts = Counter(prior[key]["reviewer_instance"] for key in _required(prior))
+    counts = Counter(effective_owner(prior[key], target_owners) for key in _required(prior))
     for path, count in sorted(counts.items()):
         _check_capacity(path, count)
     return set(counts)
@@ -248,8 +265,8 @@ def settled(context: dict, report: dict) -> bool:
             and not _required(latest(rounds, prior_adj)))
 
 
-def assigned(rounds: list[dict], path: str, adjudications: Sequence[dict] = ()) -> dict[str, dict]:
-    return {key: item for key, item in latest(rounds, adjudications).items() if item["reviewer_instance"] == path}
+def assigned(rounds: list[dict], path: str, adjudications: Sequence[dict] = (), *, target_owners: set[str] | None = None) -> dict[str, dict]:
+    return {key: item for key, item in latest(rounds, adjudications).items() if effective_owner(item, target_owners) == path}
 
 
 def _valid_new_blocker(row: dict, prior: dict, dispositions: dict) -> bool:
@@ -304,13 +321,18 @@ def observation(response: str, identity: dict, verdict: str) -> dict:
             "evidence": document["evidence"] if observations else []}
 
 
-def append(rounds: list[dict], candidate: dict, reviews: list[dict], *, adjudications: Sequence[dict] = ()) -> dict:
+def append(rounds: list[dict], candidate: dict, reviews: list[dict], *,
+           bundled: bool = False, adjudications: Sequence[dict] = ()) -> dict:
     if any(r["candidate_head"] == candidate["candidate_head"] for r in rounds):
         raise ValueError("A review follow-up requires a new candidate")
     if rounds and rounds[0]["baseline"] != candidate["baseline"]:
         raise ValueError("Review baseline or original requirements changed")
     validate_carried(rounds, adjudications)
     record = {**candidate, "reviews": reviews}
+    # Only histories with a bundled triage or paired reviewer need transfer authority on replay.
+    if bundled and (any(row["reviewer_instance"] in _TRANSFERABLE_OWNERS for row in reviews)
+                    or any(prior.get("specialist_routing") for prior in rounds)):
+        record["specialist_routing"] = True
     validation.validate(record, _SCHEMA, "Review ledger round")
     history = [*rounds, record]
     return {"rounds": history, "states": {key: item["state"] for key, item in latest(history, adjudications).items()},
@@ -352,31 +374,34 @@ def _compact_finding(item: dict) -> dict:
     return row
 
 
-def _brief_findings(rounds: list[dict], path: str, prior: dict) -> tuple[list[dict], dict]:
+def _brief_findings(rounds: list[dict], prior: dict) -> tuple[list[dict], dict]:
     recent = {row["finding_id"] for review in rounds[-1]["reviews"] for row in review["findings"]}
     full = {key for key, item in prior.items() if item["state"] not in CLEARED_STATES
             and (item["severity"] != "P2" or key in recent)}
     rows = [item if key in full else _compact_finding(item) for key, item in prior.items()]
     evidence = {
         review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
-        if review["reviewer_instance"] == path and review["evidence"]
+        if review["evidence"]
         and any(row["finding_id"] in full for row in review["findings"])
     }
     return rows, evidence
 
 
-def brief(ctx: dict, path: str) -> dict:
+def remediation_paths(before: dict, after: dict) -> list[str]:
+    return sorted(key for key in before.keys() | after.keys() if before.get(key, "unchanged") != after.get(key, "unchanged"))
+
+
+def brief(ctx: dict, path: str, *, target_owners: set[str] | None = None) -> dict:
     rounds = ctx["prior_review"]
     before, after = rounds[-1], candidate(ctx)
     adjudications = ctx.get("prior_adjudications", ())
-    prior = assigned(rounds, path, adjudications)
+    prior = assigned(rounds, path, adjudications, target_owners=target_owners)
     required = _required(prior)
     _check_capacity(path, len(required))
-    rows, evidence = _brief_findings(rounds, path, prior)
+    rows, evidence = _brief_findings(rounds, prior)
     # Bind all decisions even if the new graph no longer includes their original reviewer.
     history = {"rounds": rounds, "adjudications": adjudications} if adjudications else rounds
-    changed = sorted(key for key in before["changes"].keys() | after["changes"].keys()
-                     if before["changes"].get(key, "unchanged") != after["changes"].get(key, "unchanged"))
+    changed = remediation_paths(before["changes"], after["changes"])
     return {"round": len(rounds) + 1, "previous_head": before["candidate_head"], "candidate_head": after["candidate_head"],
             "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": canonical_sha256(history),
             "prior_findings": rows, "original_evidence": evidence,

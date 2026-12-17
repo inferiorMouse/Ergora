@@ -10,7 +10,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _completion
 from ergora.autopilot.coordination import _scheduler
 from ergora.autopilot.exports import _handoff_files
-from ergora.autopilot.inputs import _admission
+from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.settlement import _settlement
 from ergora.autopilot.state import _projections, _rounds
@@ -188,7 +188,7 @@ def _verify_manifest_on_disk(
     manifest_root = _extract_verified_manifest_root(checked, run)
     if checked.get("owner_run_id") != (run["run_id"] if "owner_clock" in run else None):
         raise ValueError(f"Autopilot run {run['run_id']} differs from its original owner manifest")
-    extracted_leaves = _scheduler.extract_leaves(checked["composition"])
+    extracted_leaves = _provenance.active_manifest_leaves(run, _scheduler.extract_leaves(checked["composition"]))
     _admission.verify_manifest_roles(checked["composition"], run, extracted_leaves)
     _projections.validate_manifest_projections(
         {**run, "leaves": extracted_leaves}, checked["composition"], manifest_root,
@@ -211,4 +211,4 @@ def _verify_manifest_on_disk(
             manifest_agents[inst_path] = entry
     if not manifest_agents:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest contains no agent leaves")
-    return manifest_agents, manifest_root
+    return {path: item for path, item in manifest_agents.items() if path in flat_deps}, manifest_root

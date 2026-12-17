@@ -18,6 +18,11 @@ _INDEX_BYTES = 4096
 _EAGER_BYTES = 16384
 
 
+def validate_targets(config: dict, leaves: list[dict]) -> None:
+    agents = {leaf["path"] for leaf in leaves if "capability" not in leaf}
+    skill_material.validate_leaf_targets(config.get("leaf_skills", {}), agents)
+
+
 def _priority(head: dict) -> tuple[int, str]:
     scope = head["applies_to"]
     return (0 if "leaves" in scope else 1 if scope else 2, head["name"])

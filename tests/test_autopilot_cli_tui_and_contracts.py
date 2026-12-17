@@ -2307,7 +2307,7 @@ def test_start_run_with_review_packet_verifies_and_freezes_candidate_evidence(tm
             "goal": "Review prepared local packet",
             "mode": mode,
         },
-        options=engine.StartOptions(auto_advance=False, review_packet=packet_dir),
+        options=engine.StartOptions(auto_advance=False, review_packet=packet_dir, review_tier="full"),
     )
     meta = started["initial_context"]["review_packet"]
     assert meta["packet_sha256"] == prepared["packet_sha256"]
@@ -2411,6 +2411,21 @@ def test_malformed_review_findings_visible_only_for_expected_json(response):
            "leaves": [{"path": CORRECTNESS, "role": "reviewer"}],
            "node_states": {CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": response}}}
     assert "malformed JSON findings from root/correctness (r1)" in autopilot_cli.format_run_human(run)
+
+
+def test_surrogate_axis_cannot_break_human_review_status():
+    leaf = "root/structure-and-quality"
+    bad = {**_FINDING, "axis": "\ud800", "summary": "Invalid axis"}
+    payload = json.dumps({"findings": [bad, {**_FINDING, "axis": "architecture"}], "evidence": [], "limitations": []})
+    run = {"workflow": {"preset": "engineering-review", "id": "ergora-orthogonal-review-compact",
+                        "response_contract": "engineering-review-v1"},
+           "leaves": [{"path": leaf, "role": "reviewer"}],
+           "node_states": {leaf: {"status": "completed", "last_run_id": "r1", "response_excerpt": payload}}}
+    rendered = autopilot_cli.format_run_human(run).encode("utf-8")
+    assert b"malformed JSON findings" in rendered and b"Invalid axis" not in rendered
+    assert b"root/structure-and-quality [architecture]" in rendered
+    grouped, = autopilot_cli.group_review_findings([{**bad, "leaf": leaf}])
+    assert grouped["findings"][0]["leaf_labels"] == [leaf]
 
 
 def test_other_workflows_allow_reviewer_markdown_but_surface_broken_json():
@@ -3353,7 +3368,7 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
     assert [r["node"] for r in report["review_verdicts"] if r.get("review_contract_gap")] == ["correctness"]
     specs = {leaf["path"]: leaf for leaf in run["leaves"]}
     with pytest.raises(ValueError, match="contradicts verified leaf verdicts"):
-        _completion.verify_report_reviewer_verdicts(run["run_id"], {**report, "all_reviews_approved": True},
+        _completion.verify_report_reviewer_verdicts(run, {**report, "all_reviews_approved": True},
                                                specs, report["leaf_results"])
 
 

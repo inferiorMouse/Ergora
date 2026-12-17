@@ -19,6 +19,11 @@ class SkillBindings:
         (directory / "bindings.json").write_bytes(canonical_json_bytes(asdict(self)))
 
 
+def validate_leaf_targets(bindings: dict, agents: set[str]) -> None:
+    if unknown := bindings.keys() - agents:
+        raise ValueError(f"leaf_skills requires an existing Agent leaf: {', '.join(sorted(unknown))}")
+
+
 def rendered_bytes(item: dict, *, separator: bool = True) -> int:
     return len(render_resource(item).encode("utf-8")) + (2 if separator else 0)
 

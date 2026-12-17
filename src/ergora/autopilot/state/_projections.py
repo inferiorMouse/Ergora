@@ -14,7 +14,7 @@ from ergora.autopilot.state import _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import workflows as workflow_definitions
 from ergora.identity import canonical_sha256
-from ergora.review import ledger, preflight
+from ergora.review import ledger, preflight, tiering
 
 PROJECTION_POLICY_V1 = "leaf-projection-v1"
 PROJECTION_DEFAULT = "default"
@@ -1668,7 +1668,7 @@ def project_reviewer_factual_manifest(
     if context.get("prior_review"):
         if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
-        subject["re_review"] = ledger.brief(context, leaf["path"])
+        subject["re_review"] = ledger.brief(context, leaf["path"], target_owners=tiering.transfer_targets(run))
     if hints := reviewer_hygiene(run, leaf, ws_list):
         subject["test_hygiene"] = hints
     if bundle := reviewer_preflight(run, leaf, ws_list):

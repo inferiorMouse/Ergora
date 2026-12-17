@@ -380,6 +380,7 @@ def _context_lines(
         for route in run["admission"]["routes"]
     ):
         lines.extend(["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
+    lines.extend(_operator_evidence_lines(run, path))
     if recalled := ctx.get("recalled_lessons"):
         route = _routing._selected_route(run, path)
         if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):
@@ -393,7 +394,6 @@ def _context_lines(
             live_dispatch=live_dispatch,
         )
     )
-    lines.extend(_operator_evidence_lines(run, path))
     return lines
 
 
