@@ -442,11 +442,18 @@ def append(rounds: list[dict], candidate: dict, reviews: list[dict], *,
             **({"adjudications": list(adjudications)} if adjudications else {})}
 
 
+def _context_sha256(item: dict) -> str:
+    if isinstance(item.get("raw"), bytes):  # Frozen in memory before transport selection.
+        return item["sha256"]
+    if "handle" in item:
+        return item["handle"]["sha256"]
+    return hashlib.sha256(item["text"].encode()).hexdigest()
+
+
 def _premise(ctx: dict, packet: dict) -> str:
     # Preflight is rebound to every new packet. Compare the attested facts across candidates.
     preflight = ctx.get("preflight", {})
-    context = [(item["source"], item["handle"]["sha256"] if "handle" in item else hashlib.sha256(item["text"].encode()).hexdigest())
-               for item in ctx.get("context_files", ())]
+    context = [(item["source"], _context_sha256(item)) for item in ctx.get("context_files", ())]
     return canonical_sha256({
         "packet": packet["premise_sha256"], "evidence": packet.get("operator_evidence", []),
         "repo_view_paths": packet.get("repo_view_paths"),
@@ -509,6 +516,17 @@ def _brief_findings(rounds: list[dict], prior: dict, required: set[str]) -> tupl
 
 def remediation_paths(before: dict, after: dict) -> list[str]:
     return sorted(key for key in before.keys() | after.keys() if before.get(key, "unchanged") != after.get(key, "unchanged"))
+
+
+def history_artifacts(ctx: dict) -> dict:
+    raw = ctx.get("review_history_artifacts", {})
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid reviewer history artifacts")
+    for owner, handle in raw.items():
+        if (not isinstance(handle, dict) or not isinstance(handle.get("provenance"), dict)
+                or handle["provenance"].get("reviewer_instance") != owner):
+            raise ValueError("Invalid reviewer history artifact")
+    return raw
 
 
 def prepare_brief(ctx: dict, path: str, *, target_owners: set[str] | None = None,

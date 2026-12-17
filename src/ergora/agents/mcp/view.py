@@ -1,6 +1,7 @@
 """Mount a verified resource view and resolve scoped tool requests."""
 
 import base64
+import codecs
 import hashlib
 import os
 import time
@@ -39,6 +40,7 @@ class ResourceView:
         self.max_response_bytes: int = document.get("max_response_bytes", git_blobs._PAGE_BYTES)
         self.external = mcp_resources._external_resources(document)
         self.repo_files: dict[str, dict] = {}
+        self._repo_text_lines: dict[str, int] = {}
         self._git_store: git_object_store._GitObjectStore | git_proxy._RemoteGitObjectStore | None = None
         self._scope = scope
         self._query_slots = count()
@@ -108,7 +110,18 @@ class ResourceView:
 
     def has_repo_line(self, path: str, line: int) -> bool:
         uri = f"repo/{path}"
-        return uri in self.repo_files and 0 < line <= mcp_resources.repo_resource(self.contents, uri).line_index.total_lines
+        if uri not in self.repo_files or line <= 0:
+            return False
+        if uri not in self._repo_text_lines:
+            resource = mcp_resources.repo_resource(self.contents, uri)
+            step = git_blobs._PAGE_BYTES
+            blocks = (resource.read(i, min(i + step, resource.size)) for i in range(0, resource.size, step))
+            try:
+                text = all("\0" not in chunk for chunk in codecs.iterdecode(blocks, "utf-8"))
+            except UnicodeDecodeError:
+                text = False
+            self._repo_text_lines[uri] = resource.line_index.total_lines if text else 0
+        return line <= self._repo_text_lines[uri]
 
     def _load_inline_files(self, document: dict, scope: Path | None) -> None:
         total = 0

@@ -353,6 +353,11 @@ def _format_pending_decision_lines(run: dict[str, Any]) -> list[str]:
         f"  Summary    : {_clean_inline(pending.get('summary'))}",
         f"  Options    : {options}",
     ]
+    card = pending.get("decision_card")
+    if isinstance(card, dict) and (kind := _clean_inline(card.get("kind"))):
+        lines.append(f"  Card       : {kind}")
+        if "remaining_budget" in card:
+            lines.append(f"  Budget left: {json.dumps(card['remaining_budget'], ensure_ascii=False)}")
     if "action" in pending:
         lines.append(f"  Action     : {json.dumps(pending['action'], ensure_ascii=False)} ({pending['action_sha256']})")
     expires_at = _clean_inline(pending.get("expires_at"))

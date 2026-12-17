@@ -14,6 +14,7 @@ from ergora.autopilot.attempts import _agent_receipts
 from ergora.autopilot.inputs import _grants, _provenance
 from ergora.autopilot.policy import profiles
 from ergora.configuration import validation as contracts
+from ergora.review import ledger
 from ergora.storage.state import State
 
 _COMPOSITION_PROMPT_CEILING = contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]
@@ -114,7 +115,7 @@ def _backend_overflow_detail(
 def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
     context = run["initial_context"]
     external = (leaf.get("depends_on") or _grants.spilled_evidence(context) or _grants.spilled_context(context, leaf)
-                or leaf["path"] in context.get("review_history_artifacts", {}))
+                or leaf["path"] in ledger.history_artifacts(context))
     repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
     return mcp_scope.scope_tools({"query": True} if external else None, {} if repo else None)
 

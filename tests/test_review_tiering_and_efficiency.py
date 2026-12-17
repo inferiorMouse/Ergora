@@ -323,6 +323,21 @@ def test_triage_can_cite_a_frozen_repo_line_outside_the_packet(review, source_ta
     assert engine.verified_review_history(State(state.root), run)[0]
 
 
+def test_triage_grounding_wraps_damaged_packet_inventory(review):
+    state, start, _ = review
+    triage = tiering.TRIAGE_LEAF
+    run = start(review_tier="full", triage_prepass="on", replies={triage: [_finding("correctness")]})
+    leaf = next(item for item in run["leaves"] if item["path"] == triage)
+    inventory = _store.run_dir(state, run["run_id"]) / "artifacts/packet/inventory.json"
+    inventory.unlink()
+    for error in (FileNotFoundError, ValueError):
+        if error is ValueError:
+            inventory.write_text("{}")
+        with pytest.raises(_agent_receipts.ReceiptVerificationError, match=triage) as exc:
+            _agent_receipts.verify_agent_leaf(state, run, leaf)
+        assert isinstance(exc.value.__cause__, error)
+
+
 @pytest.mark.parametrize("gap", [True, False])
 def test_triage_contract_gap_blocks_and_clean_pass_dispatches(review, gap):
     state, start, calls = review
@@ -395,6 +410,24 @@ def test_followup_reuses_only_unaffected_approvals_and_rotates_active_axes(revie
     path.write_text(json.dumps(forged))
     with pytest.raises(ValueError, match="contradicts verified acceptance"):
         handoff.inspect_handoff(state, result["run_id"], exported["handoff_id"])
+
+
+def test_empty_repo_view_invalidates_unrestricted_carry_on_test_only_edit(review, source_task_mcp):
+    pytest.importorskip("mcp")
+    _, start, _ = review
+    view: dict = {"commit": "packet-head"}
+    config = {**REVIEW_CONFIG, "inputs": {"repo_view": view},
+              "routing": {"review_backend": "antigravity-cli", "review_model": "gemini-4-neon-xhigh",
+                          "allow_provider_switch": True, "backend_reason": "Read the frozen repository"}}
+    first = start(config=config, mode="task-mcp")
+    assert first["status"] == "completed", first.get("stop_reason")
+    followup = {"config": config, "mode": "task-mcp", "re_review_mode": "targeted", "auto_advance": False}
+    same = start(first["run_id"], edit="tests/test_app.py", **followup)
+    assert same["admission"]["carried_review_axes"]
+    view["paths"] = []
+    empty = start(first["run_id"], **followup)
+    assert ledger.candidate(empty["initial_context"])["premise_sha256"] != ledger.candidate(same["initial_context"])["premise_sha256"]
+    assert set(empty["node_states"]) == tiering.COMPACT_LEAVES and not empty["admission"].get("carried_review_axes")
 
 
 @pytest.mark.parametrize("change", [
@@ -555,6 +588,8 @@ def test_continue_specialists_replays_one_same_round_release(review, invocations
     assert card["skipped_leaves"] == initial["acceptance_report"]["skipped_by_triage"]
     assert card["remaining_budget"]["wall_seconds"] == initial["config"]["budget"]["wall_seconds"] - initial["execution_elapsed_seconds"]
     assert card["remaining_budget"]["rounds_after_current"] == 0
+    human = autopilot_cli.format_run_human(initial, state=state)
+    assert "triage_short_circuit\n" in human and '"rounds_after_current": 0' in human and "wall_seconds" in human
     for stale in (None, "expired"):
         with pytest.raises(engine.AutopilotConflictError):
             engine.decide_run(state, run_id, action, engine.DecisionOptions(expected_decision_id=stale))
@@ -659,6 +694,24 @@ def test_specialist_checkpoint_keeps_the_released_budget_and_triage_attempt(revi
         result = engine.decide_run(cold, run_id, "approve")
     assert result["status"] == "awaiting_acceptance" and not _rounds.has_triage_exclusion(result["acceptance_report"])
     assert ledger.blocker_owners(engine.verified_review_history(cold, result)[0]) == {triage}
+
+
+def test_incident_rechecks_triage_release_after_aborting_mid_specialists(review):
+    state, start, _ = review
+    config = {**REVIEW_CONFIG, "checkpoints": {"root/architecture": {"mode": "human", "when": "after"}}}
+    paused = start(config=config, review_tier="full", triage_prepass="on", max_concurrency=1,
+                   replies={tiering.TRIAGE_LEAF: [_finding("correctness")]})
+    run_id = paused["run_id"]
+    release = engine.DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"])
+    engine.decide_run(state, run_id, "continue_specialists", release)
+    aborted = engine.decide_run(state, run_id, "abort")
+    assert aborted["status"] == "aborted" and aborted["acceptance_report"] is None
+    assert observer_input.read_incident_projection(state, run_id)["completeness"] == "verified"
+    events = engine.read_run_events(state, run_id)["events"]
+    pause = next(e["details"] for e in events if e["event"] == "checkpoint_waiting")
+    pause["decision_card"]["triage_attempt_id"] = "another-attempt"
+    replace_events(_store.run_dir(state, run_id), events)
+    assert observer_input.read_incident_projection(state, run_id)["completeness"] == "incomplete"
 
 
 def test_specialist_release_binds_verified_pause_before_commit_and_dispatch(review, invocations):

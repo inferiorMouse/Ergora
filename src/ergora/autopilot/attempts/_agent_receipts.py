@@ -663,11 +663,14 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
     if path == tiering.TRIAGE_LEAF and findings.triaged(run["workflow"]):
         locations = findings.triage_locations(receipt.get("review_observation", {}))
         if locations:
-            grounded = _views.has_packet_line(run_dir, run, leaf, locations)
-            if not grounded and "repo_view" in run["initial_context"] and "scope_sha256" in scope:
-                source = state.root / "runs" / f"{run_id}.scope.json"
-                with ResourceView.load(source, scope["scope_sha256"]) as view:
-                    grounded = any(view.has_repo_line(file, line) for file, line in locations)
+            try:
+                grounded = _views.has_packet_line(run_dir, run, leaf, locations)
+                if not grounded and "repo_view" in run["initial_context"] and "scope_sha256" in scope:
+                    source = state.root / "runs" / f"{run_id}.scope.json"
+                    with ResourceView.load(source, scope["scope_sha256"]) as view:
+                        grounded = any(view.has_repo_line(file, line) for file, line in locations)
+            except (OSError, ValueError) as error:
+                raise ReceiptVerificationError(path, str(error)) from error
             receipt["triage_grounded"] = grounded
     if trial is not None:
         receipt["trial"] = trial

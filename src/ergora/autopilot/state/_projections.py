@@ -210,10 +210,10 @@ def split_reviewer_feedback(text: str) -> tuple[str, str]:
         # Plain-text findings can start with a Markdown marker. A power state in prose is not a label.
         if priority := _FINDING_PRIORITY.match(line.lstrip()):
             in_blocker = priority[1] in ("0", "1")
-        elif not line.strip():
+        elif re.match(r"#{1,6}(?:\s|$)", line.lstrip()):
             in_blocker = False
         (blockers if in_blocker else narrative).append(line)
-    return "\n".join(blockers), "\n".join(narrative).strip()
+    return "\n".join(blockers).rstrip(), "\n".join(narrative).strip()
 
 
 def reviewer_blockers(text: str) -> str:
@@ -1731,7 +1731,7 @@ def project_reviewer_factual_manifest(
     if context.get("prior_review"):
         if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
-        handle = context.get("review_history_artifacts", {}).get(leaf["path"])
+        handle = ledger.history_artifacts(context).get(leaf["path"])
         brief = ledger.brief(context, leaf["path"], target_owners=tiering.transfer_targets(run), paged=handle is not None)
         if handle is not None:
             ref = brief.get("history_artifact")

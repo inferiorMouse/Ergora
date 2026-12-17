@@ -12,6 +12,7 @@ import ergora.agents.mcp.resources as mcp_resources
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
+from ergora.review import ledger
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import read_regular_bytes, write_atomic_bytes
 
@@ -90,12 +91,10 @@ def external_context(directory: Path, context: dict, *, verify: bool = False, le
         resources[item["uri"]] = {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}
     resources.update(_verify_spilled_evidence_grants(directory, context, tables, verify=verify))
     history = directory / "artifacts/review-history"
-    for owner, handle in context.get("review_history_artifacts", {}).items():
+    for owner, handle in ledger.history_artifacts(context).items():
         if leaf is not None and owner != leaf["path"]:
             continue
-        if (not isinstance(handle, dict) or handle.get("sealed_readonly") is not True
-                or handle.get("locator") != f"{handle.get('sha256')}.json"
-                or handle.get("provenance", {}).get("reviewer_instance") != owner):
+        if handle.get("sealed_readonly") is not True or handle.get("locator") != f"{handle.get('sha256')}.json":
             raise ValueError("Invalid reviewer history artifact")
         if verify:
             LocalReadOnlyArtifactStore().verify(handle, grant_root=history, block_table_dir=tables, verify_all_blocks=True)

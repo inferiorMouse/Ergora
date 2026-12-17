@@ -2912,6 +2912,12 @@ def test_revise_from_requires_an_admitted_leaf(tmp_path):
                          "loop": {"revise_from": "root/group/parallel-memory"}})
 
 
+def test_human_pending_card_without_budget():
+    run = {"status": "awaiting_decision", "pending_decision": {"decision_card": {"kind": "assumption_challenge"}}}
+    human = autopilot_cli.format_run_human(run)
+    assert "assumption_challenge" in human and "Budget left" not in human
+
+
 def test_human_final_accept_wait_reason(tmp_path):
     state, _ = _make_project(tmp_path)
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
@@ -3294,6 +3300,13 @@ def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_pa
         assert not _projections.binding_note(optional) and blocker not in optional["note"]
         if case == "metric":
             assert "large " * 3000 in optional["note"]
+
+
+@pytest.mark.parametrize("heading", ["P2 cleanup", "### P3 polish", "## Notes"])
+def test_plain_text_blockers_retain_separate_fix_paragraphs(heading):
+    required = "P0 lost writes\nTrigger on timeout\n\nRestore pending writes.\n\nP1 stale state\n\nRefresh the cache."
+    optional = f"{heading}\nConsider a rename."
+    assert _projections.split_reviewer_feedback(f"{required}\n\n{optional}") == (required, optional)
 
 
 def test_trial_power_states_are_not_binding_findings():

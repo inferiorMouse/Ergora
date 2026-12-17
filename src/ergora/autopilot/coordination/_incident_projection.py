@@ -375,11 +375,11 @@ def _verify_attempts(state, directory, run, result, readers):
         except _INVALID:
             result["workflow_digest"] = None
             raise
-    replay_reviews = completed is None and _receipts.has_review_retry(run)
-    if replay_reviews:
-        _receipts.verify_decision_receipts(directory, run)
-    if replay_reviews or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
-        failures = readers[1](state, directory, run, leaves, verified)
+    if completed is None:
+        if _receipts.requires_review_journal(run):
+            _receipts.verify_decision_receipts(directory, run)
+        if _receipts.has_review_retry(run) or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
+            failures = readers[1](state, directory, run, leaves, verified)
     if not _verify_writer_captures(directory, run, result, failures, absent):
         return
     result["settlements"] = list(_settlements(run, receipts))

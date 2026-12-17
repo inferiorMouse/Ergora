@@ -3811,6 +3811,30 @@ def test_engineering_review_ledger_status_missing_binding(review_ledger_candidat
     assert "Reject empty batch" in summary
 
 
+def test_default_task_mcp_keeps_context_inline_on_followup(review_ledger_candidates, source_task_mcp, tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    state, config, options, start = review_ledger_candidates
+    del config["mode"]
+    config["inputs"]["context_files"] = ["design.md"]
+    design = "D" * (60 * 1024)
+    (tmp_path / "source/.git/info/exclude").write_text("/design.md\n")
+    (tmp_path / "source/design.md").write_text(design)
+    options["evidence"][0].write_bytes(b"E" * (220 * 1024))
+
+    def approve(prompt):
+        return {"summary": "Reviewed", "decision": "approve", "artifacts": persistence.CLEAN_REVIEW}
+
+    prior = None
+    for index in (1, 2):
+        run = start(index, prior, "verified", advance=False, reviewer=approve)
+        assert run["config"]["mode"] == "task-mcp"
+        assert run["initial_context"]["context_files"] == [{"source": "design.md", "text": design}]
+        prior = run["run_id"]
+        with monkeypatch.context() as patch:
+            done = _advance_reading_task_mcp(state, prior, tmp_path, patch)
+        assert done["status"] == "completed", done.get("stop_reason")
+
+
 def test_paged_review_history_retains_every_obligation_and_authenticates_replay(
     review_ledger_candidates, source_task_mcp, tmp_path, monkeypatch,
 ):

@@ -461,6 +461,15 @@ def test_second_round_recovers_only_the_original_reservation_with_verified_histo
     assert recovered["node_states"][attempt["node"]]["last_run_id"] == attempt["agent_run_id"]
 
 
+@pytest.mark.parametrize("artifacts", [
+    [], {"root/review": None},
+    {"root/review": {"sealed_readonly": True, "locator": "abc.json", "sha256": "abc", "provenance": []}},
+])
+def test_malformed_review_history_artifacts_are_rejected(tmp_path, artifacts):
+    with pytest.raises(ValueError, match="reviewer history"):
+        _grants.external_context(tmp_path, {"review_history_artifacts": artifacts})
+
+
 def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
     from ergora.autopilot.policy import profiles
 
@@ -471,11 +480,13 @@ def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
     for name in files:
         (repo / name).write_bytes(b"x" * 65536)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis", "inputs": {"context_files": files}})
-    context = _snapshots.freeze_inputs(config, {"repo": repo}, artifact_staging=directory / "artifacts").resolve()
+    frozen = _snapshots.freeze_inputs(config, {"repo": repo}, artifact_staging=directory / "artifacts")
+    assert not (directory / "artifacts/context").exists()
+    (repo / "five").unlink()
+    context = frozen.resolve()
     assert [item["source"] for item in context["context_files"]] == files
     assert [len(item.get("text", "")) for item in context["context_files"]] == [65536] * 4 + [0]
     assert context["context_files"][-1]["handle"]["sha256"] == hashlib.sha256(b"x" * 65536).hexdigest()
-    (repo / "five").unlink()
     assert tuple(_grants.external_context(directory, context, verify=True)) == ("context/0004",)
 
 

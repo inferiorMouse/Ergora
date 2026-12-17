@@ -3357,6 +3357,15 @@ def test_task_mcp_receipt_verification_rejects_malformed_run_binding(
             observer_input._resources(state, {"run": mutated, "input": snapshot_prepared}, leaf, run_id, "workspace-task-mcp")
 
 
+def test_repo_line_grounding_requires_utf8_text(tmp_path: Path):
+    prefix = b"x" * (git_blobs._PAGE_BYTES - 1)
+    files = {"assets/logo.png": prefix + b"\n\x00data", "invalid": b"header\n\xc2", "text": prefix + "正常\r\n".encode()}
+    with ResourceView(seal_repo_view(tmp_path, "grounding", files)) as view:
+        assert not view.has_repo_line("assets/logo.png", 1)
+        assert not view.has_repo_line("invalid", 1)
+        assert view.has_repo_line("text", 1) and not view.has_repo_line("text", 2)
+
+
 def test_grep_line_numbers_previews_pagination_and_boundaries(tmp_path: Path):
     exact_160 = b"a" * 77 + b"TOKEN" + b"b" * 78
     assert len(exact_160) == 160

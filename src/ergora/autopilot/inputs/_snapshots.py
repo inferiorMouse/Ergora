@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -27,7 +27,7 @@ from ergora.autopilot.policy._types import (
 from ergora.autopilot.state import _evidence, _projections
 from ergora.review import hygiene, ledger, tiering
 from ergora.review import packets as review_packets
-from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import check_input_path, read_regular_bytes, write_atomic_bytes
 
 
@@ -429,48 +429,26 @@ def _validate_inline_evidence(files: list[dict], combined_bytes: int) -> None:
                          f"({combined_bytes} bytes including {[item['name'] for item in files]}). Use --evidence-file with Task MCP.")
 
 
-def _context_file(repo: Path, source: str, remaining: int, staging: Path | None, index: int) -> tuple[dict[str, Any], int]:
+def _context_file(repo: Path, source: str) -> dict[str, Any]:
     path = check_input_path(repo / source, repo)
     before = path.stat()
-    entry: dict[str, Any]
     if before.st_size > mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES:
         raise ValueError(f"Context file {source} exceeds the 8 MiB limit ({before.st_size} > {mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES} bytes). Use --evidence-file with Task MCP.")
-    if before.st_size <= min(remaining, MAX_CONTEXT_FILE_BYTES):
-        raw = read_regular_bytes(path, max_bytes=min(remaining, MAX_CONTEXT_FILE_BYTES), reject_symlink_ancestors=True)
-        text = raw.decode("utf-8")
-        if "\x00" in text:
-            raise ValueError(f"inputs.context_files must be UTF-8 text without NUL bytes: {source}")
-        entry, used = {"source": source, "text": text}, len(raw)
-    else:
-        if staging is None:
-            raise ValueError(f"Context file {source} needs run-owned artifact storage. Inline context exceeds its budget ({before.st_size} > {min(remaining, MAX_CONTEXT_FILE_BYTES)} bytes). Use --evidence-file with Task MCP.")
-        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name == "posix":
-            staging.chmod(0o700)
-        root = staging / "context"
-        root.mkdir(mode=0o700, exist_ok=True)
-        if os.name == "posix":
-            root.chmod(0o700)
-        locator = f"{index:04d}"
-        with VerifiedBlockFile(repo, source).open(before.st_size) as blocks, (root / locator).open("xb") as output:
-            blocks.scan(lambda _: None, copy_to=output)
-            output.flush()
-            os.fsync(output.fileno())
-        (root / locator).chmod(0o400)
-        raw = read_regular_bytes(root / locator, max_bytes=mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES, reject_symlink_ancestors=True)
-        preview = mcp_resources.context_preview(source, raw)
-        handle = LocalReadOnlyArtifactStore().register(root, locator, block_table_dir=staging / "blocks",
-            media_type="text/plain", provenance={"source": source}, sealed_readonly=True)
-        if hashlib.sha256(raw).hexdigest() != handle["sha256"]:
-            raise ValueError("Context changed before sealing")
-        entry, used = {"source": source, "uri": f"context/{locator}", "handle": handle, "preview": preview}, 0
+    raw = read_regular_bytes(path, max_bytes=mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES, reject_symlink_ancestors=True)
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Context file must be UTF-8: {source}") from error
+    if b"\0" in raw:
+        raise ValueError(f"inputs.context_files must be UTF-8 text without NUL bytes: {source}")
+    entry: dict[str, Any] = {"source": source, "raw": raw, "sha256": hashlib.sha256(raw).hexdigest()}
     if (canon_rel := _sources._repo_canonical_rel(path, repo)) is not None and canon_rel != source:
         entry["source_paths"] = [canon_rel]
     after = path.stat()
     if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise ValueError(f"Context file changed while freezing {source}")
-    return entry, used
+    return entry
 
 
 @dataclass(frozen=True)
@@ -485,8 +463,14 @@ class FrozenInputs:
 
     def resolve(self) -> dict:
         """Choose inline or paged transport only after the active routes are known."""
+        remaining = MAX_TOTAL_CONTEXT_BYTES - self.total_bytes
+        evidence_bytes = sum(item["size"] for item in self.evidence)
+        # Inline evidence takes priority over optional context files. Larger evidence needs a paged route.
+        if evidence_bytes <= remaining and not self.paged({}):
+            remaining -= evidence_bytes
+        used = _resolve_context_files(self, remaining)
         if self.evidence:
-            inline, spilled = _resolve_evidence_snapshots(self)
+            inline, spilled = _resolve_evidence_snapshots(replace(self, total_bytes=self.total_bytes + used))
             if inline:
                 self.context["evidence_files"] = inline
             if spilled:
@@ -567,17 +551,24 @@ def _resolve_evidence_snapshots(
     return inline_raw, spilled
 
 
-def _snapshot_context_files(
-    repo: Path, sources: list[str], remaining: int, artifact_staging: Path | None,
-) -> tuple[list[dict[str, Any]], int]:
-    snapshots: list[dict[str, Any]] = []
-    used_total = 0
-    for index, source in enumerate(sources):
-        snapshot, size = _context_file(repo, source, remaining, artifact_staging, index)
-        snapshots.append(snapshot)
-        remaining -= size
-        used_total += size
-    return snapshots, used_total
+def _resolve_context_files(plan: FrozenInputs, remaining: int) -> int:
+    used = 0
+    for index, item in enumerate(plan.context["context_files"]):
+        source = item["source"]
+        raw = item.pop("raw")
+        del item["sha256"]
+        limit = min(remaining - used, MAX_CONTEXT_FILE_BYTES)
+        if len(raw) <= limit:
+            item["text"] = raw.decode("utf-8")
+            used += len(raw)
+        else:
+            if plan.artifact_staging is None:
+                raise ValueError(f"Context file {source} needs run-owned artifact storage. Inline context exceeds its budget "
+                                 f"({len(raw)} > {limit} bytes). Use --evidence-file with Task MCP.")
+            uri = f"context/{index:04d}"
+            handle = _seal_attachment(plan.artifact_staging, uri, raw, "text/plain", {"source": source})
+            item.update(uri=uri, handle=handle, preview=mcp_resources.context_preview(source, raw))
+    return used
 
 
 def _snapshot_task_file(repo: Path, task_file: str | None) -> tuple[dict[str, Any] | None, int]:
@@ -630,19 +621,12 @@ def freeze_inputs(
         enforce_inline_total=artifact_staging is None,
         project_repo=repo,
     )
-    evidence_bytes = sum(item["size"] for item in raw_evidence)
-    remaining = MAX_TOTAL_CONTEXT_BYTES - total_bytes
     paged = paged_evidence or (lambda _: config["mode"] == "task-mcp")
-    # Inline evidence takes priority over optional context files. Larger evidence needs a paged route.
-    if evidence_bytes <= remaining and not paged({}):
-        remaining -= evidence_bytes
-    context_snapshots, context_bytes = _snapshot_context_files(repo, inputs["context_files"], remaining, artifact_staging)
-    total_bytes += context_bytes
     context: dict[str, Any] = {
         "goal": config["goal"],
         "task_text": inputs["task_text"],
         "task_file": task_file_snapshot,
-        "context_files": context_snapshots,
+        "context_files": [_context_file(repo, source) for source in inputs["context_files"]],
         "extra": inputs["extra"],
     }
     if "problem_brief" in inputs:
@@ -656,6 +640,7 @@ def freeze_inputs(
         if options.evidence_files:
             packet_meta["operator_evidence"] = [[item["name"], item["sha256"]] for item in raw_evidence[len(packet_entries):]]
         if "repo_view" in inputs:
-            packet_meta["repo_view_paths"] = sorted(set(inputs["repo_view"].get("paths", ())))
+            paths = inputs["repo_view"].get("paths")
+            packet_meta["repo_view_paths"] = "all" if paths is None else sorted(set(paths))
         context["review_packet"] = packet_meta
     return FrozenInputs(context, raw_evidence, base_files, bool(source_excerpt_specs), artifact_staging, paged, total_bytes)
