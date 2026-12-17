@@ -15,7 +15,7 @@ For each claimed post-fix test, lint, or typecheck require raw output with exact
 
 Check every original requirement, `Feedback & Revision Notes`, and explicitly delivered domain Skill against live callers. Trace normal execution and the highest-consequence failure path through error propagation, persisted/in-flight state, partial writes, lock/resource cleanup, recovery, and rollback.
 
-Use Task MCP `grep` across untouched files when new helpers, parsers, resolvers, validators, normalizers, or codecs are introduced to catch duplicate owners (cite both at `file:line`), and run 1–2 bounded `grep` checks for confirmed P0/P1 defect signatures (reporting directly exposed siblings as findings and out-of-scope `file:line` siblings as follow-up notes). Block bypassed write owners, private-class subclassing, and unablated speculative toggles.
+Use Task MCP `grep` across untouched files when new helpers, parsers, resolvers, validators, normalizers, or codecs are introduced to catch duplicate owners (cite both at `file:line`), and run 1–2 bounded `grep` checks for confirmed P0/P1 defect signatures (reporting directly exposed siblings as findings and out-of-scope `file:line` siblings as follow-up notes). Block bypassed write owners, private-class subclassing, and unablated speculative toggles. Trace tuple/dict bags and thin wrappers to use. Flag false success on skipped work.
 
 Trace tests through real callers to independent oracles. Before deletion map surviving coverage for crash/OOM/rollback/partial-write recovery, concurrency/STOP races, untrusted or malformed boundaries, active persisted/wire formats, numerical/distributed invariants and pinned incident repros.
 

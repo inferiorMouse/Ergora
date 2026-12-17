@@ -344,6 +344,6 @@ inputs:
 
 在工作区回执中查看 `change_metrics`。触发警告或违反硬性上限时，`ergora workflow autopilot status RUN_ID --json` 还会显示 `compaction_advisory`。只有显式硬性上限会阻止验收，包括相应指标无法测量的情况。不可拆分的工作可在最终验收时执行 `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "原因"`，决策记录会保存豁免原因。
 
-批准、压缩变更或给出可执行试验结论前，应完整读取授权的 `workspace/ws-*.md`，可乱序分页。各证据文件仍按需读取。普通修改请求无需完整读取。
+批准、压缩变更或给出可执行试验结论前，应完整读取授权的 `workspace/ws-*.md`，可乱序分页。列出对应的 `workspace/evidence-<attempt>/` 目录，完整读取标有 `required_read=true` 的文件，包括溢出表 `CONTENTS.md` 和未完整内联的小型文本证据。其他目录成员仍可按需读取。普通修改请求无需完整读取。
 
 只读节点遇到暂时断流时，每轮可在原截止时间内自动重试一次。驱动中断后执行 `advance RUN_ID`。确认写入进程已清理后，宿主可在剩余预算内封存干净提交或留存的证据文件。原尝试仍记为失败。显式重试写入节点前，请检查回执和外部操作。采集不调用模型总结，也不执行回滚。

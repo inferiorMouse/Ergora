@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ def _make_blob(text: str) -> tuple[str, dict[str, Any]]:
     return oid, {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "text": text}
 
 
-def _make_packet(files: list[tuple[str, str, str | None, str | None]]) -> dict[str, Any]:
+def _make_packet(files: Sequence[tuple[str, str, str | None, str | None]]) -> dict[str, Any]:
     """Build a minimal packet mapping from ``(path, status, before_text, after_text)`` tuples."""
     blobs: dict[str, dict[str, Any]] = {}
     changes: list[dict[str, Any]] = []
@@ -1127,7 +1127,7 @@ def test_reviewer_tail_only_projects_hygiene_for_the_visible_clean_candidate():
     packet = {"repository": {"head": head}, "test_hygiene": hints}
     writer = {"path": "root/write", "role": "author"}
     leaf = {"path": "root/review", "role": "reviewer", "depends_on": [writer["path"]]}
-    state = {"workspace_artifact": {"uri": "workspace.json", "sha256": "c" * 64}}
+    state: dict[str, dict] = {"workspace_artifact": {"uri": "workspace.json", "sha256": "c" * 64}}
     # Benchmark reviewers keep the default projection with an upstream workspace.
     run = {"projection_policy": _projections.PROJECTION_POLICY_V1, "config": {"loop": {"benchmark": {}}},
            "leaves": [writer, leaf],

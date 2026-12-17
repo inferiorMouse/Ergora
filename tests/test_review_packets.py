@@ -11,6 +11,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fixtures import workflow_support as workflow_fixture
@@ -60,7 +61,7 @@ def test_review_hotspots_cli_reads_the_exact_packet(source, tmp_path, capsys):
     git(repository, "add", "src/train.py")
     candidate = commit(repository, "add one branch")
     packet = tmp_path / "hotspot-packet"
-    receipt = review_packets.prepare(repository, destination=packet, **{**options, "head": candidate})
+    receipt = review_packets.prepare(repository, destination=packet, **dict[str, Any](options, head=candidate))
     original = (packet / "packet.json").read_bytes()
 
     command = ["run", "review", "hotspots", str(packet), "--sha256"]
@@ -458,7 +459,7 @@ def test_source_bound_domain_input_preserves_complete_material_and_frozen_ancest
     request = tmp_path / "different-request.md"
     request.write_text("A different original requirement.", encoding="utf-8")
     other = tmp_path / "other-packet"
-    other_receipt = review_packets.prepare(repository, destination=other, **{**options, "requirements": request})
+    other_receipt = review_packets.prepare(repository, destination=other, **dict[str, Any](options, requirements=request))
     with pytest.raises(ValueError, match="complete selected source or manifest identity"):
         review_requests.verify(destination, input_digest=selected["input_digest"], source=other,
             source_kind="local", source_sha256=other_receipt["packet_sha256"], manifest_digest=manifest["digest"])
@@ -1157,7 +1158,7 @@ def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_s
     result = review_packets.prepare(
         repository,
         destination=destination,
-        **{**options, "base": base, "head": head, "context_paths": ["CLAUDE.md"]},
+        **dict[str, Any](options, base=base, head=head, context_paths=["CLAUDE.md"]),
     )
     packet = review_packets.read(destination, sha256=result["packet_sha256"])["packet"]
     assert "AGENTS.md" not in packet["source"]["scope"]
@@ -1169,7 +1170,7 @@ def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_s
         review_packets.prepare(
             repository,
             destination=tmp_path / "explicit-context-symlink",
-            **{**options, "base": base, "head": head, "context_paths": ["AGENTS.md"]},
+            **dict[str, Any](options, base=base, head=head, context_paths=["AGENTS.md"]),
         )
 
     # Modifying a symlinked AGENTS.md in the diff must still fail closed.
@@ -1180,7 +1181,7 @@ def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_s
         review_packets.prepare(
             repository,
             destination=tmp_path / "changed-agents-symlink",
-            **{**options, "base": base, "head": changed_head},
+            **dict[str, Any](options, base=base, head=changed_head),
         )
 
     # A symlink-to-regular transition on base (base != diff_base in merge-base mode) must fail closed.
@@ -1193,7 +1194,7 @@ def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_s
         review_packets.prepare(
             repository,
             destination=tmp_path / "base-transition-fail",
-            **{**options, "base": base_with_regular, "head": head, "comparison": "merge-base"},
+            **dict[str, Any](options, base=base_with_regular, head=head, comparison="merge-base"),
         )
 
     # A gitlink (160000) or directory at AGENTS.md must still fail closed.
@@ -1208,7 +1209,7 @@ def test_unchanged_ancestor_agents_symlink_is_skipped_while_changed_or_context_s
         review_packets.prepare(
             repository,
             destination=tmp_path / "gitlink-agents-fail",
-            **{**options, "base": gitlink_base, "head": gitlink_head},
+            **dict[str, Any](options, base=gitlink_base, head=gitlink_head),
         )
 
 
@@ -1744,7 +1745,7 @@ def test_settlement_preserves_json_types_in_carried_history(replacement):
     first = _observed_round("a", "P2")
     first["reviews"][0]["findings"][0]["line"] = 1
     ctx = _brief_context([first])
-    history = {"rounds": [json.loads(json.dumps(first)), _observed_round("b", "P2")]}
+    history: dict = {"rounds": [json.loads(json.dumps(first)), _observed_round("b", "P2")]}
     report = {"review_ledger": history}
     assert ledger.settled(ctx, report)
     history["rounds"][0]["reviews"][0]["findings"][0]["line"] = replacement
@@ -1965,5 +1966,5 @@ def test_packet_scope_counts_only_committed_ancestor_instructions(source, tmp_pa
     scope = packet["source"]["scope"]
     assert len(scope) == 500 and "unit1/AGENTS.md" in scope and "unit2/AGENTS.md" not in scope
     with pytest.raises(ValueError, match="500.*plan.*compaction-index") as exc:
-        review_packets.prepare(repo, destination=tmp_path / "over", **{**options, "context_paths": ["caller.py"]})
+        review_packets.prepare(repo, destination=tmp_path / "over", **dict[str, Any](options, context_paths=["caller.py"]))
     assert len(str(exc.value)) < 400 and "unit2/AGENTS.md" not in str(exc.value)

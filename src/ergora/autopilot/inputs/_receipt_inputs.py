@@ -14,14 +14,15 @@ from ergora.autopilot.inputs import _grants, _views
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.state import _evidence, _projections
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import evidence_report
 from ergora.definitions import workflows as workflow_definitions
+from ergora.definitions.agents import MAX_RESULT_BYTES, response_text
 from ergora.evidence import agent_sources
 from ergora.storage.assets import parse_json, read_regular_bytes
 from ergora.storage.state import State
 
 _AGENT_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
-MAX_RESULT_BYTES = 8_388_608
 _MCP_MODES = frozenset({"task-mcp", "workspace-task-mcp"})
 
 
@@ -34,12 +35,6 @@ class ReceiptVerificationError(ValueError):
         super().__init__(f"Leaf {leaf_path} {reason}")
 
 
-def response_text(document: dict[str, Any]) -> str | None:
-    artifacts = document.get("artifacts")
-    response = artifacts.get("response") if isinstance(artifacts, dict) else None
-    return response if isinstance(response, str) and response.strip() not in ("", "null") else None
-
-
 def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str, Any] | None = None) -> str:
     """Return the explicit mode for this instance, inheriting the run mode when omitted."""
     if _projections.is_blind_proposer_leaf(config, leaf_path, run=run):
@@ -50,13 +45,15 @@ def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str
     return str(config["mode"])
 
 
-def requires_mcp_receipt(run: dict, leaf: dict, *, include_optional_skills: bool = True) -> bool:
+def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
     if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
     context, admission = run["initial_context"], run.get("admission") or {}
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
-            or (include_optional_skills and leaf["path"] in admission.get("optional_skill_references", ()))
+            # Even a report without attachments must replay host rejections against its native audit.
+            or (native and (evidence_report.is_evidence_report_leaf(leaf)
+                            or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]) or requires_candidate_repo_view(run, leaf))
@@ -131,6 +128,7 @@ def requires_leaf_envelope(
 ) -> bool:
     return (
         "owner_clock" in run
+        or evidence_report.is_evidence_report_leaf(leaf)
         or requires_mcp_receipt(run, leaf)
         or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None
     )
@@ -269,6 +267,12 @@ def task_header(
 
 def _verify_task_envelope(envelope: object, run: dict, leaf: dict, dispatch_round: int, eff_budget: dict) -> None:
     path = leaf["path"]
+    if evidence_report.is_evidence_report_leaf(leaf):
+        public = evidence_report.public_audience_from_initial_context(run["initial_context"])
+        if not isinstance(envelope, dict) or envelope.get("public_audience") is not public:
+            raise ReceiptVerificationError(path, "report audience differs from frozen operator inputs")
+    elif isinstance(envelope, dict) and "public_audience" in envelope:
+        raise ReceiptVerificationError(path, "unexpected report audience on a non-report leaf")
     spilled_upstream = envelope.get("spilled_upstream") if isinstance(envelope, dict) else None
     workspace_artifacts = envelope.get("workspace_artifacts") if isinstance(envelope, dict) else None
     mode = effective_leaf_mode(run["config"], path, run=run)
@@ -365,6 +369,7 @@ def _verified_input(observed: dict, run: dict, leaf: dict, node: dict) -> dict:
         or original.get("result_sha256") != node["output_sha256"] or observed["result"]["sha256"] != node["output_sha256"]
         or request.get("instance") != path or request.get("preview_sha256") != run["preview_sha256"]
         or instance.get("kind") != "agent" or instance.get("ref") != leaf["ref"]
+        or instance.get("response_contract") != leaf.get("response_contract")
     ):
         raise ReceiptVerificationError(path, f"failed independent agent_runs.inspect_run verification ({node['last_run_id']})")
     return supplied

@@ -3523,7 +3523,7 @@ def test_linux_task_mcp_remediation_reflects_optional_dependency(tmp_path, monke
     assert agy_present.startswith("Use --mode task-mcp with antigravity-cli") and "ergora[task-mcp]" not in agy_present
 
 
-def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch):
+def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch, source_task_mcp):
     from ergora.definitions import workflows
 
     state, _ = project(tmp_path)
@@ -3550,7 +3550,7 @@ def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch)
 
     monkeypatch.setattr(agent_runs.agents, "invoke", invoke)
     for limit in (None, 5399, 7200, 86401, True):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Run wall grant|Agent timeout"):
             agent_runs.run_input(state, "demo", source, timeout=5400, max_timeout_seconds=limit)
     run = agent_runs.run_input(state, "demo", source, remaining=lambda: 9000, deadline=time.monotonic() + 8000)
     assert run["max_timeout_seconds"] == 3600 and 0 < windows[-1][0] <= 3600
@@ -3661,3 +3661,183 @@ def test_task_mcp_preflight_readback_from_original_audit(tmp_path, monkeypatch, 
         with pytest.raises(ValueError, match="preflight audit"):
             verify()
         del native["preflight"][key]
+
+
+def test_standalone_and_nested_report_validation_at_native_boundary(tmp_path, monkeypatch):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import REPORT_RESPONSE, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.inputs import _admission, _receipt_inputs
+    from ergora.definitions import workflows
+
+    state, _ = project(tmp_path)
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    author, = workflows.get(state, root["id"], root["version"])["definition"]["nodes"]
+    parent = workflow_support.definition("paired", [
+        workflow_support.child("report", root), {**author, "id": "plain"},
+    ])
+    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "paired", parent))
+    grant = workflow_support.grant()
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, "paired", "1.0.0", grant, manifest)
+    composition = workflows.inspect_manifest(manifest, material=True)["composition"]
+    nested, plain = "root/report/author", "root/plain"
+    contracts = {item["path"]: item.get("response_contract") for item in composition["instances"]}
+    assert contracts == {"root": None, plain: None, "root/report": "evidence-report-v1", nested: "evidence-report-v1"}
+    leaves = {item["path"]: item for item in _scheduler.extract_leaves(composition)}
+    assert leaves[nested]["response_contract"] == "evidence-report-v1" and "response_contract" not in leaves[plain]
+    run = {"config": {"mode": "task-mcp"}, "initial_context": {}, "workflow": composition}
+    assert _receipt_inputs.requires_mcp_receipt(run, leaves[nested])
+    assert not _receipt_inputs.requires_mcp_receipt(run, leaves[plain])
+    forged = [{**item, "response_contract": "evidence-report-v1"} for item in leaves.values()]
+    with pytest.raises(ValueError, match="response_contract"):
+        _admission.verify_manifest_roles(composition, {**run, "leaves": forged}, list(leaves.values()))
+
+    def command(self, request):
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    path = "/home/alice/secret.py"
+    for index, (instance, task, summary, response, reason) in enumerate([
+        ("root/author", b"Report", "Done", "{}", "expected_four_fields"),
+        ("root/author", b"Report", path, REPORT_RESPONSE, None),
+        ("root/author", b'\xef\xbb\xbf{"audience":"external"}', path, REPORT_RESPONSE, "private_path_in_public_report"),
+        ("root/author", b'{"inputs":{"audience":"external"}}', path, REPORT_RESPONSE, "private_path_in_public_report"),
+        ("root/author", b"Audience: public", "Done", REPORT_RESPONSE.replace("Results", path), "private_path_in_public_report"),
+        (nested, b"Report", "Done", "ordinary prose", "invalid_json"),
+        (plain, b"Report", "Done", "ordinary prose", None),
+    ]):
+        reply = {"summary": summary, "artifacts": {"response": response}}
+        source = tmp_path / f"input-{index}"
+        if instance == "root/author":
+            workflows.prepare_input(state.root, root["id"], root["version"], instance, grant, task, source, 100_000)
+        else:
+            workflows.prepare_input_from_manifest(manifest, instance, task, source, 100_000)
+        saved = workflows.inspect_input(source, material=True)
+        assert saved["task"] == task.decode("utf-8-sig")
+        assert saved["request"]["task_sha256"] == hashlib.sha256(task).hexdigest()
+        result = agent_runs.run_input(state, "demo", source, mode="text-only")
+        if reason:
+            assert result["status"] == "failed" and result["failure_kind"] == "invalid_evidence_report", result
+            assert result["failure_diagnostic"]["reason"] == reason
+            assert result["host_validation"]["provider_status"] == "succeeded"
+        else:
+            assert result["status"] == "succeeded", result
+        raw = (state.root / "runs" / result["id"] / "result.json").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == result["result_sha256"] and json.loads(raw) == reply
+
+
+def test_native_report_root_keeps_nested_engineering_review_contract(tmp_path, monkeypatch):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import CLEAN_REVIEW, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.definitions import workflows
+
+    state, _ = project(tmp_path)
+    name = workflow_support.install_report_with_nested_review(state, tmp_path)
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, name, "1.0.0", workflow_support.grant(), manifest)
+
+    def command(self, request):
+        reply = {"summary": "Reviewed", "artifacts": CLEAN_REVIEW}
+        if request.role == "reviewer":
+            reply["decision"] = "approve"
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+
+    def run(instance):
+        source = tmp_path / instance
+        workflows.prepare_input_from_manifest(manifest, instance, b"Review", source, 100_000)
+        return agent_runs.run_input(state, "demo", source, mode="text-only")
+
+    review = run("root/review/architecture")
+    assert review["status"] == "succeeded", review
+    author = run("root/author")
+    assert author["failure_kind"] == "invalid_evidence_report"
+    assert author["failure_diagnostic"]["reason"] == "expected_four_fields"
+
+    envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                "inputs_extra": {}, "upstream": [], "public_audience": 1}
+    with pytest.raises(ValueError, match="Invalid frozen leaf envelope"):
+        workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", tmp_path / "bad", 100_000, leaf_envelope=envelope)
+
+
+@pytest.mark.parametrize("audience,public", [("public", True), ("internal", False)])
+def test_standalone_report_rejects_contradictory_leaf_audience(tmp_path, monkeypatch, audience, public):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import REPORT_RESPONSE, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.definitions import workflows
+    from ergora.storage.assets import canonical_json_bytes
+
+    state, _ = project(tmp_path)
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    manifest, source = tmp_path / "manifest", tmp_path / "input"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], workflow_support.grant(), manifest)
+    envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                "inputs_extra": {"audience": audience}, "upstream": [], "public_audience": public}
+    conflicting = {**envelope, "public_audience": not public}
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        return workspace_reply(request, {"summary": "Done", "artifacts": {"response": REPORT_RESPONSE}})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", source, 100_000, leaf_envelope=envelope)
+    assert workflows.inspect_input(source, material=True)["leaf_envelope"] == envelope
+    assert agent_runs.run_input(state, "demo", source, mode="text-only")["status"] == "succeeded"
+
+    (source / "leaf-envelope.json").write_bytes(canonical_json_bytes(conflicting))
+    with pytest.raises(ValueError, match="public_audience"):
+        workflows.inspect_input(source)
+    with pytest.raises(ValueError, match="public_audience"):
+        agent_runs.run_input(state, "demo", source, mode="text-only")
+    assert calls == ["inspector"]
+    with pytest.raises(ValueError, match="public_audience"):
+        workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", tmp_path / "bad", 100_000,
+                                              leaf_envelope=conflicting)
+
+
+@pytest.mark.parametrize("task", [b'{"audience":"external"}', b'{"inputs":{"public":true}}'])
+def test_standalone_report_checks_task_audience_before_launch(tmp_path, monkeypatch, task):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import REPORT_RESPONSE, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.definitions import workflows
+
+    state, _ = project(tmp_path)
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], workflow_support.grant(), manifest)
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        return workspace_reply(request, {"summary": summary, "artifacts": {"response": REPORT_RESPONSE}})
+
+    def prepare(public):
+        source = tmp_path / str(public)
+        envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                    "inputs_extra": {}, "upstream": [], "public_audience": public}
+        workflows.prepare_input_from_manifest(manifest, "root/author", task, source, 100_000, leaf_envelope=envelope)
+        return source
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    summary = "Done"
+    conflicting = prepare(False)
+    with pytest.raises(ValueError, match="Invalid frozen leaf envelope: public_audience"):
+        agent_runs.run_input(state, "demo", conflicting, mode="text-only")
+    assert not calls
+    matching = prepare(True)
+    assert agent_runs.run_input(state, "demo", matching, mode="text-only")["status"] == "succeeded"
+    summary = "/home/alice/private.py"
+    rejected = agent_runs.run_input(state, "demo", matching, mode="text-only")
+    assert rejected["failure_kind"] == "invalid_evidence_report"
+    assert rejected["failure_diagnostic"] == {"field": "summary", "reason": "private_path_in_public_report"}

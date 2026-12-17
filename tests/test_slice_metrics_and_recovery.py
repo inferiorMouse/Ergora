@@ -278,7 +278,7 @@ def external_reads(intervals, *, delivered=True, digest="a" * 64):
         }))
     scope = {"external_artifacts": {item["uri"]: {"handle": handle}}}
     reads = run_delivery._external_read_receipts(scope, "\n".join(events).encode(), frozenset(["b" * 64] if delivered else []))
-    return {"external_reads": reads}, [item, {"uri": "workspace/evidence-1/raw.log"}]
+    return {"external_reads": reads}, [item]
 
 
 @pytest.mark.parametrize("intervals", [[(0, 5)], [(0, 50)] * 2, [(0, 60), (20, 90)], [(0, 25), (26, 100)]])
@@ -555,3 +555,79 @@ def test_native_approval_gap_and_waiver_replay(tmp_path, repo, monkeypatch, sour
     mutate_run(state, rid, lambda doc: doc["decision_history"][-1].pop("slice_budget_waiver"))
     with pytest.raises(ValueError, match="audited final waiver"):
         handoff.inspect_handoff(state, rid, exported["handoff_id"])
+
+
+def test_scoped_decisive_members_and_explicit_index_require_complete_delivery():
+    delivery, workspace = external_reads([(0, 100)])
+    verify = _agent_receipts.verify_workspace_artifact_reads
+    item = workspace[0]
+    index = {**item, "uri": "workspace/evidence-1/INDEX.md"}
+    log = {**item, "uri": "workspace/evidence-1/check.log"}
+    other = {**item, "uri": "workspace/evidence-11/check.log"}
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError, match=index["uri"]):
+        verify(delivery, [item, index], role="reviewer", verdict="approve")
+    delivery = {**delivery, "required_workspace_evidence": [other, log]}
+    verify(delivery, workspace, role="reviewer", verdict="request-changes")
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError, match=log["uri"]):
+        verify(delivery, workspace, role="reviewer", verdict="approve")
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as failure:
+        verify(delivery, [item, index], role="reviewer", verdict="approve")
+    assert [row["uri"] for row in failure.value.missing] == [index["uri"], log["uri"]]
+    delivery["external_reads"][log["uri"]] = {**delivery["external_reads"][item["uri"]], "size": 99}
+    with pytest.raises(ValueError, match="differs from sealed artifact"):
+        verify(delivery, [item, index], role="reviewer", verdict="approve")
+    delivery["external_reads"][log["uri"]] = delivery["external_reads"][item["uri"]]
+    verify(delivery, workspace, role="reviewer", verdict="approve")
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError, match=other["uri"]):
+        verify(delivery, [], role="reviewer", verdict="approve")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace dispatch requires Linux")
+@pytest.mark.parametrize("decision", ["approve", "request-changes"])
+def test_native_approval_requires_spilled_log_and_retries_only_reviewer(tmp_path, repo, monkeypatch, source_task_mcp, decision):
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        reply = {"summary": "Complete", "artifacts": {"response": "Checked"}}
+        if request.role == "reviewer":
+            reply["decision"] = decision
+            return workspace_reply(request, reply, omit_evidence=len(calls) == 2)
+        commit(repo, **{"new.py": b"pass\n"})
+        argv, stdin = workspace_reply(request, reply)
+        argv[2] = ("import os, pathlib; drop = pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']); "
+                   "(drop / 'check.log').write_bytes(b'check passed\\n' * 400); "
+                   "(drop / 'parity.tsv').write_bytes(b'a\\tb\\n0\\t\\n'); " + argv[2])
+        return argv, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=native_development_config(repo))
+    if decision == "request-changes":
+        review = run["node_states"]["root/review"]
+        assert review["status"] == "completed" and review["verdict"] == decision, run["stop_reason"]
+        assert calls == ["implementer", "reviewer"]
+        return
+    assert run["status"] == "failed", run["stop_reason"]
+    writer = run["node_states"]["root/develop"]["last_run_id"]
+    prefix = f"workspace/evidence-{writer}/"
+    required = {prefix + "check.log", prefix + "parity.tsv"}
+    directory = _store.run_dir(state, run["run_id"]) / "artifacts"
+    assert (directory / prefix / "parity.tsv").read_bytes() == b"a\tb\n0\t\n"
+    manifest = json.loads((directory / f"workspace/evidence-{writer}.json").read_bytes())
+    assert manifest["parity.tsv"]["provenance"]["required_read"] is True
+    markdown = (directory / run["node_states"]["root/develop"]["workspace_artifact"]["uri"]).read_bytes()
+    assert b"a\tb\n0\n" in markdown and b"a\tb\n0\t\n" not in markdown
+    node = run["node_states"]["root/review"]
+    assert node["failure_kind"] == "incomplete_evidence_delivery"
+    missing = node["failure_diagnostic"]["missing_resources"]
+    assert {row["uri"] for row in missing} == required
+    assert all(row["covered_bytes"] == 0 for row in missing)
+    assert engine.is_retry_target_eligible(state, run, "root/review")
+    accepted = engine.retry_failed_run(state, run["run_id"])
+    assert accepted["status"] == "completed", accepted["stop_reason"]
+    assert calls == ["implementer", "reviewer", "reviewer"]
+    review = next(leaf for leaf in accepted["leaves"] if leaf["role"] == "reviewer")
+    receipt = _agent_receipts.verify_agent_leaf(state, accepted, review)
+    assert all(uri.encode() in receipt.task for uri in required)

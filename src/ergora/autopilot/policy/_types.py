@@ -182,6 +182,8 @@ class DispatchTicket:
     required_coverage: bool = False
     result_schema: dict | None = None
     trial_review: bool = False
+    evidence_report: bool = False
+    public_audience: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None
     acceptance_command: dict[str, Any] | None = None
@@ -207,6 +209,8 @@ class RunVerificationPolicy:
     require_repo_view: bool = False
     required_coverage: bool = False
     trial_review: bool = False
+    evidence_report: bool = False
+    public_audience: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None
     allow_external_wait: bool = False

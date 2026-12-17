@@ -16,7 +16,7 @@ from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
-from ergora.review import findings, preflight
+from ergora.review import preflight
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
@@ -344,7 +344,9 @@ def verify_manifest_roles(composition: dict, run: dict, resolved: list[dict]) ->
         configured = run.get("config", {}).get("loop", {}).get(key) if key == "revise_routes" else None
         if admission.get(key) != composition.get(key, configured):
             raise ValueError(f"Autopilot {key} differs from the frozen manifest")
-    for field in ("stage", "min_start_seconds"):
+    if graph_contracts.response_binding(composition) != graph_contracts.response_binding(run.get("workflow") or {}):
+        raise ValueError("Review contract differs from frozen manifest")
+    for field in ("stage", "min_start_seconds", "response_contract"):
         expected = {leaf["path"]: leaf[field] for leaf in resolved if field in leaf}
         if expected != {leaf["path"]: leaf[field] for leaf in run["leaves"] if field in leaf}:
             raise ValueError(f"Autopilot leaf {field} differs from the frozen manifest")
@@ -371,6 +373,7 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
     if (
         instance is None
         or instance.get("role", "tool") != leaf["role"]
+        or instance.get("response_contract") != leaf.get("response_contract")
         or instance.get("stage") != leaf.get("stage")
         or instance.get("min_start_seconds") != leaf.get("min_start_seconds")
         or instance.get("capability") != leaf.get("capability")
@@ -447,8 +450,6 @@ def bind_frozen_review_requirements(
         checked = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
     if checked["digest"] != run["manifest_digest"] or checked["manifest"]["preview_sha256"] != run["preview_sha256"]:
         raise ValueError(f"Autopilot run {run['run_id']} frozen manifest digest mismatch on disk")
-    if findings.engineering(checked["composition"]) != findings.engineering(run.get("workflow")):
-        raise ValueError("Review contract differs from frozen manifest")
     verify_leaf_skill_bindings(checked, run)
     instances = [instance for instance in checked["composition"]["instances"] if instance["kind"] in {"agent", "tool"}]
     leaves = run["leaves"]

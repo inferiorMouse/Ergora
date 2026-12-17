@@ -6,6 +6,8 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
+[Step 8A R5](delivery/foundation-hardening.md#step-8a) checks decoded report text and attributes for sensitive data and validates SVG presentation URLs. Integration review remains open.
+
 [Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
 
 [Typed incident custody](delivery/graph-execution.md#typed-incident-custody) binds replay to files and bundles. Assessment checks actual dispatch, reads across attempts and each writer capture. Live provider replay remains open.

@@ -34,7 +34,16 @@ DEMO_FLOW_MAP_RESPONSE = json.dumps(
 REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
                   "goal": "Review candidate changes", "auto_accept": True}
 CORRECTNESS = "root/correctness"
+REPORT_RESPONSE = json.dumps({"markdown": "Results", "html": "", "sources": [], "limitations": []})
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
+
+
+def report_document(**updates):
+    return {"artifacts": {"response": json.dumps({**json.loads(REPORT_RESPONSE), **updates})}}
+
+
+def report_success(summary="Report ready"):
+    return {"status": "succeeded", "result": {"summary": summary, "artifacts": {"response": REPORT_RESPONSE}}}
 
 
 def patch_supported_task_mcp_preflight(
@@ -117,7 +126,7 @@ def install_reader(state: State, stage: Path, node: str) -> str:
     identity = "test-reader-" + node
     if not any(item["id"] == identity for item in workflows.definitions(state)):
         preset = "evidence-report" if node == "author" else "training-optimization-loop"
-        role = {"plan": "experiment-planner", "review": "reviewer", "author": "implementer"}[node]
+        role = {"plan": "experiment-planner", "review": "reviewer", "author": "inspector"}[node]
         agents = workflows.install_preset(state, preset)["agents"]
         leaf = {**workflow_support.leaf(node, agents[-1 if node == "review" else 0]), "role": role}
         doc = workflow_support.definition(identity, [leaf])
@@ -244,7 +253,8 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
 
 
 def workspace_reply(
-    request, reply, *, read=True, omit_last_byte=False, usage=None, list_workspace=False, prelude: str = "",
+    request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None,
+    list_workspace=False, prelude: str = "",
 ):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
@@ -260,7 +270,7 @@ def workspace_reply(
             *scope_doc.get("external_artifacts", ()),
             *(["repo/model.py"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
         ]
-    reads = [{"path": uri} for uri in req_uris]
+    reads = [{"path": uri} for uri in req_uris if not (omit_evidence and uri.startswith("workspace/evidence-"))]
     if omit_last_byte:
         for args in reads:
             if args["path"].startswith("workspace/ws-"):

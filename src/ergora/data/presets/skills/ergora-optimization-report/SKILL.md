@@ -15,6 +15,8 @@ Number baseline and retained trials. Show inherited keys, change, mechanism, pai
 
 State warmup, sync, timing boundaries, repetitions, rank aggregation, and uncertainty. Separate profiles from uninstrumented timing, useful work from padding, device from global rates, wall from kernel time, and allocated from reserved memory. Recompute MFU after scope changes and label estimates. Short finite runs do not prove training quality.
 
+Recompute headline metrics from immutable originals. Withhold unsupported claims when ranks, windows, units or identities conflict. Apply audience redaction to every field (`summary`, `markdown`, `html`, `sources`, `limitations`), including paths and source IDs.
+
 ## Diagnosis and decision
 
 Link each row to original task/output, code, config, environment, command, samples, and numerical/gradient/quality oracles. Bind profiles to candidate, phase, requested vs. actual tool, window, and trace; cite observed overlap and bottlenecks. Mark inaccessible figures and failures (screenshots cannot authenticate unseen values). Preserve exit status in quoted diagnostic commands, reconcile tables with headlines, and close with supported decisions, owner, remaining gaps, and next bounded check.

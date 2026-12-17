@@ -17,6 +17,7 @@ from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_
 from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS, DispatchTicket, LeafOutcome, RunVerificationPolicy
 from ergora.autopilot.state import external_ops
+from ergora.definitions import evidence_report
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
@@ -314,7 +315,15 @@ def _verify_succeeded_with_mcp_reads(
         ws_artifacts = ((observed.get("input") or {}).get("leaf_envelope") or {}).get("workspace_artifacts")
         require_repo_view = bool(target.policy and target.policy.require_repo_view)
         trial_review = bool(target.policy and target.policy.trial_review)
-        if ws_artifacts or require_repo_view or trial_review:
+        if target.policy and target.policy.evidence_report:
+            try:
+                _agent_receipts.verify_report_audience(observed["input"], target.policy)
+                evidence_report.validate_evidence_report_document(
+                    observed["result"]["document"], public_audience=target.policy.public_audience,
+                )
+            except ValueError as error:
+                return _reconciliation_outcome("needs_reconciliation", str(error))
+        if ws_artifacts or require_repo_view or trial_review or (verified_mcp or {}).get("required_workspace_evidence"):
             caps = ((observed.get("run") or {}).get("policy") or {}).get("capabilities") or {}
             repo_granted = (
                 (caps.get("workspace_read") or {}).get("effective") == "repo-ro"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
 from ergora.agents.repository.git_blobs import line_break_count
@@ -59,6 +58,17 @@ def _indexed_capture(request: ws_identity.CaptureRequest, receipt: dict, section
     return "\n".join([title, *index, rest]) + "".join(sections) + "\n"
 
 
+class EvidenceFile(NamedTuple):
+    rel: str
+    name: str
+    raw: bytes
+    media_type: str
+    tier: int
+    body: str
+    size: int
+    clipped: bool
+
+
 class DiffSections(NamedTuple):
     request: ws_identity.CaptureRequest
     round: tuple[str, bool]
@@ -66,26 +76,27 @@ class DiffSections(NamedTuple):
 
 
 def _build_body_sections(
-    diffs: DiffSections, body_budget: int, dropped: list[tuple[str, str, int, bool]], inventory_paths: list[str],
+    diffs: DiffSections, body_budget: int, dropped: list[EvidenceFile], inventory_paths: list[str],
     acceptance_output: tuple[dict[str, Any], str, str] | None,
-) -> tuple[list[str], list[dict[str, Any]], bool]:
+) -> tuple[list[str], list[dict[str, Any]], bool, set[str]]:
     budget = max(0, body_budget)
     body_sections: list[str] = []
 
-    def _append_section(header: str, fence: str, text: str, already_truncated: bool) -> tuple[bool, bool]:
+    def _append_section(header: str, fence: str, text: str, already_truncated: bool) -> tuple[str | None, bool]:
         nonlocal budget
         if not text.strip():
-            return False, already_truncated
+            return None, already_truncated
         overhead = ws_drops._section_overhead(header, fence)
         if budget <= overhead + 128:
-            return False, True
+            return None, True
         fitted, clipped = ws_drops._truncate_utf8(text.rstrip(), budget - overhead)
         truncated = already_truncated or clipped
         suffix = " (truncated)" if truncated else ""
-        block = f"\n{header}{suffix}\n```{fence}\n{fitted.rstrip()}\n```"
+        rendered = fitted.rstrip()
+        block = f"\n{header}{suffix}\n```{fence}\n{rendered}\n```"
         budget -= len(block.encode("utf-8"))
         body_sections.append(block)
-        return True, truncated
+        return rendered, truncated
 
     round_diff, base_diff = diffs.round, diffs.baseline
     round_start_head, baseline_head = diffs.request.round_start_head, diffs.request.baseline_head
@@ -110,15 +121,19 @@ def _build_body_sections(
             _append_section(f"## Host Acceptance Command {stream.title()}", "text", output, bool(acc_receipt.get(stream + "_truncated")))
 
     inventory: list[dict[str, Any]] = []
+    inlined: set[str] = set()
     inline_remaining = _MAX_INLINE_EVIDENCE_BYTES
-    for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
+    for idx, item in enumerate(dropped):
+        rel, body, orig_size, truncated = item.rel, item.body, item.size, item.clipped
         receipt_path = inventory_paths[idx]
         header = ws_drops._evidence_header(rel, orig_size)
-        retained = len(body.encode())
-        if retained <= inline_remaining and (ws_drops._file_tier(PurePosixPath(rel).name, orig_size) == 0 or len(dropped) == 1):
-            appended, _ = _append_section(header, "text", body, truncated)
-            if appended:
-                inline_remaining -= retained
+        retained = len(item.raw) if item.media_type == "text/plain" else len(body.encode())
+        if retained <= inline_remaining and (item.tier == 0 or len(dropped) == 1):
+            rendered, clipped = _append_section(header, "text", body, truncated)
+            inline_remaining -= retained if rendered is not None else 0
+            if (item.media_type == "text/plain" and rendered is not None and not clipped and retained == orig_size
+                    and "```" not in body and rendered in (body, body.removesuffix("\n"))):
+                inlined.add(rel)
         # The sealed evidence view retains files independently of optional inline excerpts.
         included, final_trunc = bool(body) or orig_size == 0, truncated
         inventory.append({
@@ -127,7 +142,7 @@ def _build_body_sections(
             "included": included,
             "truncated": included and final_trunc,
         })
-    return body_sections, inventory, diff_truncated
+    return body_sections, inventory, diff_truncated, inlined
 
 
 def _validate_capture_request_identity(request: ws_identity.CaptureRequest) -> None:

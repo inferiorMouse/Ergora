@@ -5,19 +5,30 @@ import re
 from typing import Any
 
 from ergora.configuration import validation
+from ergora.definitions.graph_contracts import ENGINEERING_REVIEW_CONTRACT
+from ergora.definitions.graph_contracts import response_binding as response_binding
 from ergora.review import ledger
 from ergora.storage.assets import parse_json, relative_path
 
-_CONTRACT = "engineering-review-v1"
 _OPAQUE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
 
 
 def engineering(workflow: Any) -> bool:
-    return isinstance(workflow, dict) and workflow.get("response_contract") == _CONTRACT
+    return isinstance(workflow, dict) and workflow.get("response_contract") == ENGINEERING_REVIEW_CONTRACT
 
 
-def response_binding(composition: dict) -> dict[str, str]:
-    return {"response_contract": _CONTRACT} if engineering(composition) else {}
+def engineering_leaf(run: dict, path: str) -> bool:
+    """Use the selected leaf's contract when the run carries per-leaf bindings."""
+    leaves = run.get("leaves", ())
+    leaf = next((item for item in leaves if item["path"] == path), None)
+    if leaf is not None:
+        if "capability" in leaf:
+            return False
+        if "response_contract" in leaf:
+            return leaf["response_contract"] == ENGINEERING_REVIEW_CONTRACT
+        if any("response_contract" in item for item in leaves):
+            return False
+    return engineering(run.get("workflow"))
 
 
 def valid_file(path: str, line: int) -> bool:
@@ -79,13 +90,13 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
 def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> tuple[list[dict], bool]:
     context = run.get("initial_context", {})
     history = context.get("prior_review")
-    axis = path.rsplit("/", 1)[-1] if engineering(run.get("workflow")) else None
+    axis = path.rsplit("/", 1)[-1] if engineering_leaf(run, path) else None
     return interpret(response, axis=axis, verdict=verdict,
                      prior=ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ())) if history else None)
 
 
 def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:
-    if not engineering(run.get("workflow")):
+    if not engineering_leaf(run, path):
         return {}
     _, gap = interpret_leaf(run, path, response, verdict or "unknown")
     return {"review_contract_gap": True} if gap else {}

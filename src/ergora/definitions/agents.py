@@ -1,13 +1,22 @@
 """Static specialist recipes: verified bundles and an immutable-version library."""
 
 from pathlib import Path
-from typing import TypedDict, Unpack
+from typing import Any, TypedDict, Unpack
 
 import ergora.definitions.bundles as definition_bundles
 from ergora.configuration import bindings
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.storage.state import State
+
+MAX_RESULT_BYTES = 8_388_608
+SUMMARY_FIELDS = ("summary", "response", "message", "conclusion", "report")
+
+
+def response_text(document: dict[str, Any]) -> str | None:
+    artifacts = document.get("artifacts")
+    response = artifacts.get("response") if isinstance(artifacts, dict) else None
+    return response if isinstance(response, str) and response.strip() not in ("", "null") else None
 
 
 def result_schema(names: list[str], review: bool = False) -> dict:

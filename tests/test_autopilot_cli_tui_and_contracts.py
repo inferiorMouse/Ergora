@@ -20,11 +20,14 @@ from fixtures.autopilot_support import (
     DEMO_BASELINE_SHA,
     DEMO_FLOW_MAP_RESPONSE,
     DEMO_SOURCE_SHA,
+    REPORT_RESPONSE,
     REVIEW_CONFIG,
     RUN_FORMAT,
     install_flow_workflow,
+    install_reader,
     install_training_dag,
     prepare_review_inputs,
+    report_success,
     write_stub_cli,
 )
 from fixtures.autopilot_support import make_project as _make_project
@@ -46,7 +49,7 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.workflows.flow_map import FlowMapBlocked
 from ergora.autopilot import handoff, supervisor
-from ergora.autopilot.attempts import _completion
+from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.dispatch import _invocation
 from ergora.autopilot.inputs import _admission, _snapshots, _views
@@ -594,7 +597,7 @@ def _run_with_heartbeat(state, wait_seconds):
     def slow_heartbeat_runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["short_path"] == "author":
             assert map_heartbeat.wait(timeout=wait_seconds), "Map leaf did not emit a heartbeat"
-        return {"status": "succeeded", "result": {"summary": "mapped with heartbeat"}}
+        return report_success("mapped with heartbeat")
 
     run = engine.start_run(
         state,
@@ -2223,7 +2226,7 @@ def test_unencodable_optional_advisories_preserve_durable_leaf_completion(tmp_pa
 
     run = engine.start_run(
         state,
-        raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Verify original Unicode"},
+        raw_config={"project": "demo-proj", "workflow": install_reader(state, tmp_path, "author"), "goal": "Verify original Unicode"},
         options=engine.StartOptions(
             leaf_runner=lambda _: {
                 "status": "succeeded",
@@ -2835,7 +2838,7 @@ def test_human_final_accept_wait_reason(tmp_path):
     state, _ = _make_project(tmp_path)
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
                            "goal": "Report the evidence", "auto_accept": False},
-                           options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Report ready"}}))
+                           options=engine.StartOptions(leaf_runner=lambda _: report_success("Report ready")))
     assert run["status"] == "awaiting_acceptance"
     waiting, = [row for row in engine.read_run_events(state, run["run_id"])["events"] if row["event"] == "checkpoint_waiting"]
     assert run["pending_decision"]["summary"] in autopilot_cli.format_stream_event_line(waiting)
@@ -3017,7 +3020,7 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     def ok_runner(attempt):
         if attempt["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "result": {"summary": "advisory ok", "verdict": "approve"}}
-        return {"status": "succeeded", "result": {"summary": "mapped cleanly"}}
+        return report_success("mapped cleanly")
 
     # 1. Pure read-only 0-reviewer workflow (evidence-report) auto-completes when auto_accept=True,
     # while keeping all_reviews_approved strictly False and still blocking execution handoff.
@@ -3351,3 +3354,236 @@ def test_start_stream_format_uses_last_option_on_argument_error(capsys):
         cli.main([*args, "--max-concurrency", "invalid"])
     assert exc.value.code == 2
     assert "usage:" in capsys.readouterr().err
+
+
+def test_report_custom_runner_enforces_size_and_rejects_unsafe_html(tmp_path):
+    state, _ = _make_project(tmp_path)
+    limit = _agent_receipts.MAX_RESULT_BYTES
+    for doc, field in [(persistence.report_document(html="<script>"), "html"), ({"artifacts": {"response": "x" * (limit + 1)}}, "artifacts.response")]:
+        run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Report"},
+                               options=engine.StartOptions(leaf_runner=lambda _, result=doc: {"status": "succeeded", "result": result}))
+        assert run["status"] == "failed", run["stop_reason"]
+        node = run["node_states"]["root/author"]
+        assert node["failure_kind"] == "invalid_evidence_report"
+        assert node["failure_diagnostic"]["field"] == field
+        if field == "artifacts.response":
+            assert node["failure_diagnostic"] == {"field": field, "reason": "exceeds_max_bytes", "limit": limit, "actual": limit + 1}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
+def test_report_grants_repo_spilled_context_and_packet_together(tmp_path):
+    from fixtures.review_support import make_packet_source
+
+    from ergora.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    directory = tmp_path / "packet"
+    packets.prepare(repo, destination=directory, **options)
+    (repo / "trace").write_bytes(b"x" * 65537)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    config = {"project": "demo", "workflow": "evidence-report", "goal": "Summarize", "mode": "task-mcp",
+              "inputs": {"repo_view": {"commit": "packet-head"}, "context_files": ["trace"]}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=directory, auto_advance=False))
+    leaf, = run["leaves"]
+    assert leaf["role"] == "inspector" and not findings.engineering(run["workflow"])
+    grants, view = _views.leaf_read_grants(_store.run_dir(state, run["run_id"]), run, leaf, verify=True)
+    assert grants and "context/0000" in grants and any(uri.startswith("packet/") for uri in grants)
+    assert view and view["commit"] == options["head"]
+    ticket, = prepare_review_inputs(state, run)
+    assert ticket.evidence_report and ticket.mode == "task-mcp"
+    with pytest.raises(ValueError, match="Missing original report audience"):
+        _agent_receipts.host_verification_policy(run, leaf, {"round": 1})
+    wrong = _agent_receipts.host_verification_policy(run, leaf, {"round": 1, "public_audience": True})
+    supplied = workflow_definitions.inspect_input(ticket.input_dir, material=True)
+    with pytest.raises(ValueError, match="audience differs from the frozen input"):
+        _agent_receipts.verify_report_audience(supplied, wrong)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
+@pytest.mark.parametrize("inputs,summary,response,diagnostic", [
+    ({}, "Reported", "{}", b"field=artifacts.response, reason=expected_four_fields"),
+    ({"task_text": "Audience: public Q3 summary", "context_files": ["notes.md"]}, "/home/alice/private.py", REPORT_RESPONSE,
+     b"field=summary, reason=private_path_in_public_report"),
+    ({"extra": {"audience": "external"}}, "/home/alice/private.py", REPORT_RESPONSE, b"field=summary, reason=private_path_in_public_report"),
+    ({"task_text": '{"inputs": {"public": true}}'}, "Reported", REPORT_RESPONSE.replace("Results", "file:///Users/bob/data"),
+     b"field=markdown, reason=private_path_in_public_report"),
+    ({"extra": {"public": True}}, "Reported", persistence.report_document(html=(
+        '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+        """<meta http-equiv="Content-Security-Policy" content="default-src 'none'"></head>"""
+        '<body><code>&#47;home&#47;alice&#47;secret.py</code></body></html>'
+    ))["artifacts"]["response"], b"field=html, reason=private_path_in_public_report"),
+])
+def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, monkeypatch, source_task_mcp, inputs, summary, response, diagnostic):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state, _ = _make_project(tmp_path, notes="Audience: internal\nContext only")
+    responses = iter([(summary, response), ("Reported", REPORT_RESPONSE)])
+
+    def command(self, request):
+        assert request.role == "inspector"
+        message, text = next(responses)
+        return persistence.workspace_reply(request, {"summary": message, "artifacts": {"response": text}})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "task-mcp", "goal": "Report", "auto_accept": True, "inputs": inputs}
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed", run["stop_reason"]
+    assert run["node_states"]["root/author"]["failure_kind"] == "invalid_evidence_report"
+    assert engine.is_retry_target_eligible(state, run, "root/author")
+    done = engine.retry_failed_run(state, run["run_id"])
+    assert done["status"] == "completed", done["stop_reason"]
+    receipt = _agent_receipts.verify_agent_leaf(state, done, done["leaves"][0])
+    assert diagnostic in receipt.task
+    if inputs.get("context_files"):
+        assert b"Audience: internal" in receipt.task
+        assert receipt.supplied_input["leaf_envelope"]["public_audience"] is True
+
+
+@pytest.mark.parametrize("inputs,blocked", [
+    ({"task_text": "Audience: public"}, True),
+    ({"task_text": "Audience: internal"}, False),
+    ({"task_text": '{"audience":"private","note":"public report"}'}, False),
+    ({"task_text": "External report", "extra": {"public": False}}, False),
+    ({"extra": {"public": True}}, True),
+    ({}, False),
+])
+def test_custom_report_uses_frozen_audience_and_preserves_rejected_excerpt(tmp_path, inputs, blocked):
+    state, _ = _make_project(tmp_path)
+    doc = {"summary": "Report /home/alice/secret.py", **persistence.report_document()}
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "inputs": inputs}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    ticket, = prepare_review_inputs(state, run)
+    ctx = _types.ExecContext(state, _store.run_dir(state, run["run_id"]), leaf_runner=lambda _: {"status": "succeeded", "result": doc})
+    outcome = _invocation._invoke_custom_runner(ctx, ticket, lambda: False)
+    assert outcome.response_excerpt == doc["artifacts"]["response"]
+    if blocked:
+        assert outcome.failure_kind == "invalid_evidence_report"
+        assert outcome.failure_diagnostic == {"field": "summary", "reason": "private_path_in_public_report"}
+    else:
+        assert outcome.status == "succeeded", outcome.error
+
+
+def test_autopilot_report_root_keeps_nested_engineering_review_contract(tmp_path):
+    from fixtures.workflow_support import install_report_with_nested_review
+
+    state, _ = _make_project(tmp_path)
+    name = install_report_with_nested_review(state, tmp_path)
+    config = {"project": "demo-proj", "workflow": name, "workflow_version": "1.0.0", "goal": "Review", "mode": "text-only"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    tickets = {ticket.leaf["path"]: ticket for ticket in prepare_review_inputs(state, run)}
+    review, author = tickets["root/review/architecture"], tickets["root/author"]
+    assert review.leaf["response_contract"] == "engineering-review-v1" and not review.evidence_report
+    assert author.leaf["response_contract"] == "evidence-report-v1" and author.evidence_report
+    reply = {"summary": "Reviewed", "decision": "approve", "artifacts": CLEAN_REVIEW}
+    ctx = _types.ExecContext(state, _store.run_dir(state, run["run_id"]), leaf_runner=lambda _: {"status": "succeeded", "result": reply})
+    outcome = _invocation._invoke_custom_runner(ctx, review, lambda: False)
+    assert outcome.status == "succeeded" and outcome.verdict == "approve", outcome.error
+    rejected = _invocation._invoke_custom_runner(ctx, author, lambda: False)
+    assert rejected.failure_kind == "invalid_evidence_report"
+    assert rejected.failure_diagnostic == {"field": "artifacts.response", "reason": "expected_four_fields"}
+    supplied = workflow_definitions.inspect_input(review.input_dir, material=True)
+    supplied["leaf_envelope"] = {"public_audience": False}
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="unexpected report audience"):
+        _agent_receipts.read_bound_leaf_task(supplied, run, review.leaf, 1, ctx.run_dir)
+
+
+@pytest.mark.parametrize("artifacts,gap", [
+    pytest.param(CLEAN_REVIEW, False, id="clean"),
+    pytest.param({"response": json.dumps({"findings": [{**_FINDING, "axis": "architecture"}],
+                                         "evidence": [], "limitations": []})}, True, id="contradictory"),
+    pytest.param({"response": "LGTM"}, True, id="malformed"),
+])
+def test_nested_review_approval_at_acceptance_and_replay(tmp_path, monkeypatch, artifacts, gap):
+    from fixtures.workflow_support import install_report_with_nested_review
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state, _ = _make_project(tmp_path)
+    name = install_report_with_nested_review(state, tmp_path)
+
+    def command(self, request):
+        reply = ({"summary": "Reviewed", "decision": "approve", "artifacts": artifacts}
+                 if request.role == "reviewer" else {"summary": "Reported", **persistence.report_document()})
+        return persistence.workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": name, "workflow_version": "1.0.0", "goal": "Review",
+              "mode": "text-only", "auto_accept": True}
+    run = engine.start_run(state, raw_config=config)
+    leaf = next(item for item in run["leaves"] if item["path"] == "root/review/architecture")
+    receipt = _agent_receipts.verify_agent_leaf(state, run, leaf).receipt
+    report = run["acceptance_report"]
+    verdict, = report["review_verdicts"]
+    assert receipt["verdict"] == verdict["verdict"] == "approve"
+    assert receipt.get("review_contract_gap", False) is gap
+    assert verdict.get("review_contract_gap", False) is gap
+    assert findings.approved([findings.review_row(receipt, leaf)]) is (not gap)
+    assert report["all_reviews_approved"] is (not gap)
+    assert run["status"] == ("awaiting_acceptance" if gap else "completed")
+
+
+def test_engineering_root_does_not_apply_to_plain_siblings_or_tools():
+    workflow = {"response_contract": "engineering-review-v1"}
+    plain = {"path": "root/plain"}
+    tool = {"path": "root/check", "capability": "job.local"}
+    run = {"workflow": workflow, "leaves": [plain, tool]}
+    assert findings.engineering_leaf(run, plain["path"])
+    assert not findings.engineering_leaf(run, tool["path"])
+    run["leaves"].append({"path": "root/review", **workflow})
+    assert not findings.engineering_leaf(run, plain["path"])
+    assert findings.engineering_leaf(run, "root/absent")
+
+
+@pytest.mark.parametrize("task,goal", [("Audience: public", "Report"), ('{"topic":"q3"}', "Audience: public Q3 summary")])
+def test_report_binds_operator_audience_despite_inline_material(tmp_path, task, goal):
+    state, repo = _make_project(tmp_path, notes="Audience: internal\nContext only")
+    evidence = repo / "analysis.txt"
+    evidence.write_text("Audience: internal\nEvidence only", encoding="utf-8")
+    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "text-only",
+              "goal": goal, "inputs": {"task_text": task, "context_files": ["notes.md"]}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, evidence_files=(evidence,)))
+    ticket, = prepare_review_inputs(state, run)
+    supplied = workflow_definitions.inspect_input(ticket.input_dir, material=True)
+    assert "Context only" in supplied["task"] and "Evidence only" in supplied["task"]
+    assert ticket.public_audience is True and supplied["leaf_envelope"]["public_audience"] is True
+    document = {"summary": "Ready", **persistence.report_document(markdown="/home/alice/secret.py")}
+    directory = _store.run_dir(state, run["run_id"])
+    ctx = _types.ExecContext(state, directory, leaf_runner=lambda _: {"status": "succeeded", "result": document})
+    outcome = _invocation._invoke_custom_runner(ctx, ticket, lambda: False)
+    assert outcome.failure_diagnostic == {"field": "markdown", "reason": "private_path_in_public_report"}
+
+    leaf = ticket.leaf
+    policy = _agent_receipts.host_verification_policy(run, leaf, {"round": 1, "public_audience": True})
+    _agent_receipts.verify_report_audience(supplied, policy)
+    _, raw = _agent_receipts.read_bound_leaf_task(supplied, run, leaf, 1, directory)
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="private_path_in_public_report"):
+        _agent_receipts._verified_response(run, leaf, document, raw, supplied["leaf_envelope"])
+    supplied["leaf_envelope"]["public_audience"] = False
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="audience"):
+        _agent_receipts.read_bound_leaf_task(supplied, run, leaf, 1, directory)
+    with pytest.raises(ValueError, match="audience differs"):
+        _agent_receipts.verify_report_audience(supplied, policy)
+    del supplied["leaf_envelope"]["public_audience"]
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="audience"):
+        _agent_receipts.read_bound_leaf_task(supplied, run, leaf, 1, directory)
+
+
+@pytest.mark.parametrize("field", ["top", "message", "conclusion", "report", "response"])
+def test_custom_report_rejects_untruncated_summary_sources(tmp_path, field):
+    state, _ = _make_project(tmp_path)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Public report"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    ticket, = prepare_review_inputs(state, run)
+    ctx = _types.ExecContext(state, _store.run_dir(state, run["run_id"]), leaf_runner=lambda _: reply)
+    for prefix in ("", "x" * engine.MAX_SUMMARY_CHARS + " "):
+        for value, reason in (("ghp_" + "a" * 20, "leaked_secret"), ("/home/alice/secret.py", "private_path_in_public_report")):
+            reply = {"status": "succeeded", "result": persistence.report_document()}
+            if field == "top":
+                reply["summary"] = prefix + value
+            else:
+                reply["result"][field] = prefix + value
+            outcome = _invocation._invoke_custom_runner(ctx, ticket, lambda: False)
+            assert outcome.failure_kind == "invalid_evidence_report"
+            assert outcome.failure_diagnostic == {"field": "summary" if field == "top" else field, "reason": reason}
+            assert value not in outcome.summary

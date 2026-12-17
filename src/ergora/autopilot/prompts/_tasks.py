@@ -17,6 +17,7 @@ from ergora.autopilot.state import _projections, external_ops
 from ergora.autopilot.state._rounds import incumbent_at, trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import evidence_report
 
 UPSTREAM_HEADING = "Completed Upstream Evidence:"
 _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
@@ -111,7 +112,7 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
         ]
         detail = "; ".join(items) if items else reason
         text = f"previous attempt {prev_id} failed {kind}: {detail}"
-    elif kind == _agent_receipts.INVALID_TRIAL_FEEDBACK and isinstance(diag, dict):
+    elif kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT) and isinstance(diag, dict):
         parts = [f"{k}={diag[k]}" for k in ("field", "reason", "limit", "actual") if diag.get(k) is not None]
         detail = ", ".join(parts) if parts else reason
         text = f"previous attempt {prev_id} failed {kind} ({detail})"

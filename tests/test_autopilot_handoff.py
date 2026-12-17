@@ -11,6 +11,7 @@ import os
 import shutil
 import stat
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -3398,8 +3399,7 @@ result = dict(decision=decision, summary="Reviewed", artifacts=dict(response=jso
 print(json.dumps(dict(type="result", structured_output=result, is_error=False)))
 """)
     else:
-        def reviewer(prompt):
-            return _large_followup_reply(prompt, case, calls)
+        reviewer = partial(_large_followup_reply, case=case, calls=calls)
 
     first = start(1, None, "open", reviewer=reviewer)
     history = first["acceptance_report"]["review_ledger"]
@@ -3476,8 +3476,10 @@ def test_engineering_review_ledger_large_followup_adjudications(review_ledger_ca
             decision = 'approve'
             if index < 3 and f'Target Leaf: root/{axis} ' in prompt:
                 decision = 'request-changes'
-                row = dict(axis=axis, file='src/train.py', summary='Check size', fix='Check sign',
-                           severity='P1', trigger='Negative size')
+                row: dict[str, str | list[str]] = dict(
+                    axis=axis, file='src/train.py', summary='Check size', fix='Check sign',
+                    severity='P1', trigger='Negative size',
+                )
                 if index == 2:
                     row.update(basis='regression', justification='Changed expression', evidence_refs=['src/train.py:1'],
                                contract_violation='Size must be positive', material_consequence='Invalid allocation')
@@ -3494,6 +3496,7 @@ def test_engineering_review_ledger_large_followup_adjudications(review_ledger_ca
             assert len(items) == 64
             accepted = engine.decide_run(state, prior, "approve", engine.DecisionOptions(finding_adjudications=items))
             assert accepted["status"] == "completed"
+    assert prior is not None
     assert len(history["adjudications"]) == 128
     assert sum(len(item["reason"].encode()) for item in history["adjudications"]) == 1_048_576
     assert len(history["states"]) == 128 and set(history["states"].values()) == {"dismissed"}

@@ -1,5 +1,6 @@
 """Real SDK/model factory and tool-call parser with a local completion response."""
 
+import importlib
 import json
 import re
 import runpy
@@ -7,9 +8,11 @@ import shlex
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 with redirect_stdout(sys.stderr):
-    import litellm
+    # The optional SDK lives in the interpreter selected by ERGORA_MINI_TEST_PYTHON.
+    litellm = importlib.import_module("litellm")
 
 
 driver, request_path, action = sys.argv[1:]
@@ -41,6 +44,6 @@ def completion(**kwargs):
             "tool_calls": [{"id": str(calls), "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]}}])
 
 
-litellm.completion = completion
 sys.argv = [driver, request_path]
-runpy.run_path(driver, run_name="__main__")
+with patch.object(litellm, "completion", completion):
+    runpy.run_path(driver, run_name="__main__")

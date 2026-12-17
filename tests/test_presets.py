@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fixtures.autopilot_support import REPORT_RESPONSE, report_document
 from fixtures.git_support import init_git_repo
 from fixtures.workflow_support import sha
 
@@ -20,8 +21,9 @@ import ergora.agents.mcp.view as mcp_view
 from ergora.agents.workflows import flow_map
 from ergora.autopilot.coordination import _scheduler
 from ergora.autopilot.inputs import _views
+from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS
 from ergora.autopilot.state import _store
-from ergora.definitions import agents, skills, workflows
+from ergora.definitions import agents, evidence_report, skills, workflows
 from ergora.improvement import retrospectives
 from ergora.interfaces.cli import main
 from ergora.review.dags import ReviewDAG
@@ -30,16 +32,16 @@ from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': 'e02a3fc0b2e96bb5de7f0dba87ce30d584894bcc1199c4a45cb460759f1f72b2',
-    'evidence-report': '725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c',
+    'engineering-review': '5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089',
+    'evidence-report': '7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39',
     'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
-    'training-optimization-loop': 'c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca',
-    'training-optimization-fork': '81a1a15c570cc8ccfd73c58aa05ad0b997fd98d6da3c0d786d29f316492b64bd',
-    'dev-loop': '2c2abb2dc4852131718e446e6d21b51f7ddeb878550f8d041287c67a67afb5c6',
-    'troubleshoot-loop': 'e82cfcc1e3637672c42be33afe3569d33a36f5ce029e3b74452e9420ec588fb2',
+    'training-optimization-loop': '4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315',
+    'training-optimization-fork': '101bb3cb74e1aa7e2045143fd0e0c7ae34d40ea8eabf03c3beee970dacb7c899',
+    'dev-loop': 'f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d',
+    'troubleshoot-loop': '673673a5372f9a0735810e8bbb0c8d3941536da64c8cf668e777c895b48014f3',
 }
 _REPORT_SKILL = 'ergora-evidence-report'
-_REPORT_SKILL_DIGEST = '63938eddbec77f6fc9d9b1d758f129839a4f4bc7e575f1948bff6f0c2c012891'
+_REPORT_SKILL_DIGEST = '793ca5324d2413e757b392f0c61cea62dd5e1b4a92ffe96d47416549ac254c6f'
 _FORGE_ROOT = 'ergora-template-forge'
 _FORGE_METHOD = f'skills/{_FORGE_ROOT}/SKILL.md'
 _AUTHOR = 'author-and-pack'
@@ -221,7 +223,7 @@ def test_preset_with_embedded_skills_does_not_allocate_shared_staging(tmp_path, 
 
 
 @pytest.mark.parametrize('preset, leaf_path, role', [
-    ('evidence-report', 'root/author', 'implementer'),
+    ('evidence-report', 'root/author', 'inspector'),
 ])
 def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, leaf_path, role):
     state = State(tmp_path / 'state')
@@ -612,7 +614,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.20'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.21'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -647,19 +649,19 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.11',
+            '1.0.12',
             ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
              'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
         'root/code-quality': (
             'ergora-code-quality-reviewer',
-            '1.0.8',
+            '1.0.9',
             ('Guard proportionality and stacked fallbacks', 'Safe subtraction (post-P0/P1)',
-             'Delegate cross-repo peer `grep` only when an `architecture` reviewer covers the run'),
+             'Check local peers and, in standalone review'),
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.11',
+            '1.0.12',
             ('Spec compliance and target-caller reachability', 'Fail-closed security and zero-bypass gates',
              'Domain numerical, GPU, and distributed invariants', 'terminal states cannot silently regress'),
         ),
@@ -732,7 +734,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.10')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.11')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -765,7 +767,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
         (develop, 'ergora-dev-implementer', '1.0.7', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', '1.0.8', expected_gemini, expected_gemini),
+        (review, 'ergora-dev-reviewer', '1.0.9', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == expected_req
@@ -901,7 +903,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'Single semantic owner' in dev_refactor
     assert 'per integrable change' not in dev_refactor
 
-    # Code-quality keeps standalone peer lookup while delegating cross-repo grep when architecture runs.
+    # Code-quality checks local peers and retains repository-wide lookup in standalone review.
     code_quality = (
         _PRESETS_ROOT / 'agents' / 'ergora-code-quality-reviewer' / 'skills' / 'ergora-code-quality-reviewer' / 'SKILL.md'
     ).read_text(encoding='utf-8')
@@ -986,7 +988,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.11',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.13',
     )
     assert recipe['workflows'] == [root]
 
@@ -1017,12 +1019,16 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert (review['path'], review['role'], review['review_requirement'], review['depends_on']) == (
         'root/review', 'reviewer', 'required', ['root/calibrate'],
     )
+    for actor in (propose, calibrate, review):
+        assert actor['material_bytes'] == len(actor['prompt'].encode()) <= 12_000
     assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
     assert calibrate['ref']['id'] == 'ergora-optimization-executor'
     _, cal_prompt = workflows.compile_input(checked['composition'], calibrate['path'], b'Calibrate proposal.', 190_000)
+    assert len(cal_prompt) <= 12_000
     assert b'refs/ergora/fork/' in cal_prompt and b'base-plus-patch' in cal_prompt
     assert b'trusted runner readback' in cal_prompt and b'SHA-256' in cal_prompt
     _, rev_prompt = workflows.compile_input(checked['composition'], review['path'], b'Assess remote results.', 190_000)
+    assert len(rev_prompt) <= 12_000
     assert b'NOT the `training-optimization-loop` JSON trial contract' in rev_prompt
     assert b'base-plus-patch' in rev_prompt and b'SHA-256' in rev_prompt
     assert b'trusted training/quality readback' in rev_prompt
@@ -1158,7 +1164,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.8')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.9')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1356,3 +1362,310 @@ def test_experiment_designer_optional_references_are_on_demand_and_validated(tmp
     assert 'exceeds 2500' in _sync_presets(*sync_args, expected=2)
     card_copy.unlink()
     assert 'missing declared optional reference' in _sync_presets(*sync_args, expected=2)
+
+
+_OFFLINE_HEAD = """<html><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>body {color: navy}</style></head><body>"""
+_OFFLINE_END = "</body></html>"
+
+
+@pytest.mark.parametrize("html", [
+    "", _OFFLINE_HEAD + '<a href="https://example.org/paper" style="color: blue">Source</a>' + _OFFLINE_END,
+])
+def test_report_accepts_markdown_and_passive_offline_citations(html):
+    source = {"id": "A", "reference": "paper", "identity": "not supplied", "coverage": "abstract"}
+    doc = report_document(html=html, sources=[source], limitations=["Abstract only"])
+    assert evidence_report.validate_evidence_report_document(doc) == json.loads(doc["artifacts"]["response"])
+
+
+@pytest.mark.parametrize("response", [
+    None, "", "  ", "not JSON", "[]", "{}", "```json\n" + REPORT_RESPONSE + "\n```", REPORT_RESPONSE + "\n```",
+    REPORT_RESPONSE.replace('"Results"', "NaN"), REPORT_RESPONSE.replace('"Results"', "1e999"),
+    '{"markdown":"first",' + REPORT_RESPONSE[1:], "[" * 1200 + "]" * 1200, "\ud800",
+    REPORT_RESPONSE.replace("Results", r"\ud800"),
+])
+def test_report_requires_one_unfenced_bounded_json_object(response):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="artifacts.response"):
+        evidence_report.validate_evidence_report_document({"artifacts": {"response": response}})
+
+
+@pytest.mark.parametrize("updates", [
+    {"extra": True}, {"markdown": " "}, {"markdown": False}, {"html": None}, {"html": " "},
+    {"sources": {}}, {"sources": ["unknown"]}, {"sources": [{"id": "S"}]},
+    {"sources": [{"id": "S", "reference": "R", "identity": "I", "coverage": ""}]},
+    {"sources": [{"id": "S", "reference": "R", "identity": "I", "coverage": "full", "extra": True}]},
+    {"limitations": ""}, {"limitations": [" "]}, {"limitations": [1]},
+])
+def test_report_checks_each_field_and_nested_source_shape(updates):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="Invalid evidence report"):
+        evidence_report.validate_evidence_report_document(report_document(**updates))
+
+
+@pytest.mark.parametrize("insert", [
+    "<SCRIPT></SCRIPT>", "< script>", "<iframe>", "<form>", "<object>", "<embed>", "<base>",
+    '<meta http-equiv="Refresh" content="0">', '<meta http-equiv=" Refresh " content="0">',
+    "<p onClick='x'>", "<svg onload>",
+    '<img src="https://example.org">', '<video poster="//example.org">', '<p background="http://example.org">',
+    '<img srcset="local 1x, //example.org 2x">', '<link href="https://example.org">', '<use xlink:href="//example.org">',
+    '<link rel="preload" as="image" imagesrcset="https://example.org/x.png 1x">',
+    '<link rel="preload" as="image" imagesrcset="data:image/png;base64,AA== 1x, //example.org/x.png 2x">',
+    '<a href="https://example.org" ping="https://example.org/p">Source</a>', '<a ping>Source</a>',
+    '<a href="java&#x09;script:run()">', '<input formaction="vbscript:run()">', '<p srcdoc="data:text/html,test">',
+    '<style>@im/**/port "local.css"</style>', '<style>p{background:url("https://example.org")}</style>',
+    '<div style="background:u/**/rl(//example.org)">',
+])
+def test_report_denies_active_markup_and_external_assets(insert):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="html"):
+        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+
+
+@pytest.mark.parametrize("remove", ["<html>", "</head>", "<body>", "</body>", "</html>", "charset", "viewport",
+                                    "width=device-width", "Content-Security-Policy", "default-src 'none'"])
+def test_report_requires_complete_offline_document(remove):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="html"):
+        evidence_report.validate_evidence_report_document(report_document(html=(_OFFLINE_HEAD + _OFFLINE_END).replace(remove, "")))
+
+
+@pytest.mark.parametrize("unsafe", ["*", "https://site", "//site", "'unsafe-eval'", "'unsafe-inline'", "http:", "data:"])
+def test_report_denies_unsafe_script_sources(unsafe):
+    html = _OFFLINE_HEAD.replace("style-src", f"script-src {unsafe}; style-src") + _OFFLINE_END
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="unsafe_csp"):
+        evidence_report.validate_evidence_report_document(report_document(html=html))
+
+
+@pytest.mark.parametrize("policy", [
+    "", "style-src 'none'", "default-src 'self'", "default-src", "default-src 'none' 'none'",
+    "default-src&#xa0;'none'", "default-src&#x0b;'none'", "default-src\v'none'", "\vdefault-src 'none'",
+    "default-src 'none'&#xa0;",
+    *("default-src 'none'; " + clause for clause in [
+        "img-src https:", "img-src example.org", "style-src 'self'", "connect-src 'self'", "img-src *",
+        "script-src 'unsafe-inline'", "foo-src 'none'", "style-src 'none' 'unsafe-inline'", "img-src 'none' data:",
+        "img-src", "style-src 'none'; style-src 'unsafe-inline'", "font-src blob:", "font-src http:",
+        "worker-src ws:", "media-src wss:", "img-src data:,", r"img-src d\ata:", "base-uri data:",
+    ]),
+])
+def test_report_requires_offline_csp_allowlist(policy):
+    head = _OFFLINE_HEAD.replace("default-src 'none'; style-src 'unsafe-inline'", policy)
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="csp"):
+        evidence_report.validate_evidence_report_document(report_document(html=head + _OFFLINE_END))
+
+
+def test_report_requires_exact_csp_http_equiv():
+    head = _OFFLINE_HEAD.replace("Content-Security-Policy", " content-security-policy")
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="missing_csp"):
+        evidence_report.validate_evidence_report_document(report_document(html=head + _OFFLINE_END))
+
+
+@pytest.mark.parametrize("insert", [
+    "<svg><style>path{fill:red}</style></svg>",
+    "<svg><foreignObject><style>p{color:red}</style></foreignObject></svg>",
+    "<math><style>mi{color:red}</style></math>",
+])
+def test_report_forbids_style_elements_in_foreign_content(insert):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="forbidden_foreign_style"):
+        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+
+
+@pytest.mark.parametrize("insert", [
+    '<style>p{content:"/*"; background:url("https://example.org/x.png"); content:"*/"}</style>',
+    '<style>p{background:image-set("https://example.org/x.png" 1x)}</style>',
+    '<style>p{background:image-set(url("plot.png") 1x)}</style>',
+    '<style>p{background:image-set(plot.png 1x)}</style>',
+    '<style>p{background:image-set(url(#icon) 1x, "plot.png" 2x)}</style>',
+    """<style>p{background:image-set('#a' 1x, '../x.png' 2x)}</style>""",
+    """<style>p{background:url('plot.png')}</style>""",
+    '<style>p{background:url(data:image/svg+xml;base64,AA)}</style>',
+    '<style>p{background:url(data:text/html;base64,AA)}</style>',
+    '<style>p{background:url(//example.org)}</style>', '<style>@import "local.css"</style>',
+    r'<style>p{background:u\72l(./x.png)}</style>', '<style>/* unclosed</style>',
+    """<style>p{content:'unclosed}</style>""", '<style>p{content:"unclosed}</style>',
+    '<svg><style>body{background:url(&#x68;ttps://example.org/x.png)}</style></svg>',
+    '<svg><rect fill="url(palette.svg#series)"/></svg>',
+    '<svg><rect filter="url(https://example.org/f.svg#x)"/></svg>',
+    '<svg><path stroke="&#x55;RL(https://example.org/p.svg#g)"/></svg>',
+    '<svg><path mask="u&#x09;rl(mask.svg#m)"/></svg>',
+    r'<svg><path marker-end="u\72l(arrow.svg#a)"/></svg>',
+    """<svg><path cursor="image-set('pointer.png' 1x)"/></svg>""",
+    '<math><style>body{background:&#x75;rl(plot.png)}</style></math>',
+    '<style>p{content:"a</foo>b";background:url("https://example.org/x.png")}</style>',
+    '<style>p{color:red}',
+    '<img src="&#x01;https://example.org/x.png">', '<img src="plot.png">', '<img src="/etc/passwd">',
+    '<link rel="stylesheet" href="a.css">', '<link href="./a.css">', '<img src="../img.png">',
+    '<img src="data:image/svg+xml,<svg onload=alert(1)>">', '<img src="file:///plot.png">',
+    '<video poster="blob:x">', '<img src="#">', '<img src="">', '<image xlink:href="local.png">',
+    '<img srcset="data:image/png;base64,AA== 1x, //example.org/x.png 2x">',
+    '<img srcset="data:image/png;base64,AA==,plot.png 2x">',
+    '<img srcset="data:image/png;base64 1x, plot.png 2x">',
+    '<a href="data:image/png;base64,AA==">Link</a>', '<area href="d&#x09;ata:font/woff;base64,AA==">',
+    '<span title="ja&#x01;vascript:run()">', '<p id="vb&#x09;script:run()">', '<summary onfocus="">',
+])
+def test_report_denies_local_assets_or_hidden_external_references(insert):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="html"):
+        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+
+
+def test_report_allows_embedded_images_fonts_fragments_and_citations():
+    head = _OFFLINE_HEAD.replace("style-src 'unsafe-inline'", "style-src 'unsafe-inline'; img-src data:; font-src DATA:")
+    head = head.replace("</style>", "svg path{fill:url(#icon)}</style>")
+    body = """<style>p{content:"/* @import */";background:image-set("data:image/png;base64,AA==" 1x,url(#icon) 2x)}
+    @font-face{src:url('data:font/woff2;base64,AA==')}</style>
+    <img src="data:image/png;base64,AA==" srcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
+    <link rel="preload" as="image" imagesrcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
+    <svg><use href="#icon"></use><rect fill="url(#grad)"/></svg>
+    <a href="https://example.com/pr/1">PR</a><a href="http://example.org">Site</a><a href="#findings">Findings</a>"""
+    assert evidence_report.validate_evidence_report_document(report_document(html=head + body + _OFFLINE_END))["html"]
+
+
+@pytest.mark.parametrize("insert", [
+    "<code>&#47;home&#47;alice&#47;secret.py</code>",
+    '<span title="&#47;home&#47;alice&#47;secret.py">Details</span>',
+    '<img title="&#47;home&#47;alice&#47;secret.py"/>',
+])
+def test_report_checks_decoded_html_paths_for_public_audiences(insert):
+    html = _OFFLINE_HEAD + insert + _OFFLINE_END
+    document = report_document(html=html)
+    validate = evidence_report.validate_evidence_report_document
+    assert validate(document, public_audience=False)["html"] == html
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report") as caught:
+        validate(document, public_audience=True)
+    assert caught.value.field == "html"
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("insert", ["<code>{}</code>", '<img title="{}"/>'])
+def test_report_rejects_decoded_html_secrets_for_every_audience(insert, public):
+    html = _OFFLINE_HEAD + insert.format("ghp&#95;" + "a" * 20) + _OFFLINE_END
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="leaked_secret"):
+        evidence_report.validate_evidence_report_document(report_document(html=html), public_audience=public)
+
+
+def test_report_checks_adjacent_decoded_chunks_through_eof():
+    parser = evidence_report._OfflineHTML(public_audience=True)
+    parser.feed(_OFFLINE_HEAD + "&#47;<code>home/alice/secret.py</code>" + _OFFLINE_END)
+    parser.feed("&#47;")
+    parser.feed("home/alice/secret.py")
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report"):
+        parser.close()
+
+
+@pytest.mark.parametrize("task,extra,public", [
+    (None, None, False), ("Review workspace", {}, False), ("audience: public", None, True),
+    (b'{"audience":"external"}', None, True), ('{"inputs":{"public":true}}', None, True),
+    (b'\xef\xbb\xbf{"audience":"external"}', None, True), ('\ufeff{"audience":"external"}', None, True),
+    ('{"audience": "public", "note": "Explain audience: internal"}', None, True),
+    ('{"note":"audience: public"}', None, False), ('{"public":false,"audience":"external"}', None, True),
+    ('{"inputs":{"audience":"private"}}', None, False), ('{"note":"public report"}', None, False),
+    ('{"task":"audience: public\\nSummarize"}', None, True),
+    ('{"task":"public report","audience":"internal"}', None, False),
+    ("AUDIENCE=external", None, True), ("audience=internal public report", None, False),
+    ("audience: private audience=public", None, True), ("Write a public release", None, True),
+    ("Audience: internal\nExplain audience: public", None, False), ("Audience: public\nAudience: internal", None, True),
+    ("External summary", None, True), ("not public view", None, False), ("non-public report", None, False),
+    ("no external audience", None, False), ("audience=private", {"public": True}, True),
+    ("external report", {"public": False}, False), ('{"public":true}', {"audience": "internal"}, False),
+    ("", {"audience": "external"}, True),
+])
+def test_report_audience_follows_only_frozen_directives(task, extra, public):
+    assert evidence_report.public_audience_from_task(task, inputs_extra=extra) is public
+
+
+@pytest.mark.parametrize("context,public", [
+    ({"task_text": '{"topic":"q3"}', "goal": "Audience: public Q3 summary"}, True),
+    ({"task_text": "Audience: private", "task_file": {"text": "External report"}}, True),
+    ({"task_text": "public report", "goal": "Audience: internal"}, True),
+    ({"task_file": {"text": "Audience: external"}, "extra": {"public": False}}, False),
+    ({"extra": {"audience": "private", "public": True}}, True),
+    ({key: [{"text": "Audience: public"}] for key in ("context_files", "evidence_files", "source_excerpts", "upstream")}, False),
+])
+def test_report_audience_combines_only_operator_fields(context, public):
+    assert evidence_report.public_audience_from_initial_context(context) is public
+
+
+@pytest.mark.parametrize("extra,public", [
+    ({"audience": "public"}, True), ({"audience": "internal"}, False),
+    ({"public": True}, True), ({"public": False}, False),
+])
+def test_report_frozen_audience_must_agree_with_structured_inputs(extra, public):
+    audience = evidence_report.public_audience_from_input
+    envelope = {"inputs_extra": extra, "public_audience": public}
+    assert audience("Report", envelope) is public
+    assert audience(json.dumps({"public": not public}), envelope) is public
+    with pytest.raises(ValueError, match="public_audience"):
+        audience("Report", {**envelope, "public_audience": not public})
+    with pytest.raises(ValueError, match="public_audience"):
+        audience("Report", {**envelope, "public_audience": int(public)})
+
+
+@pytest.mark.parametrize("task,public", [
+    (b'{"audience":"external"}', True), (b'{"inputs":{"public":true}}', True),
+    ("Audience: public", True), ('{"audience":"internal"}', False),
+])
+def test_standalone_report_envelope_must_agree_with_task(task, public):
+    audience = evidence_report.public_audience_from_input
+    envelope = {"inputs_extra": {}, "public_audience": not public}
+    with pytest.raises(ValueError, match="Invalid frozen leaf envelope: public_audience"):
+        audience(task, envelope)
+    assert audience(task, envelope, trusted_envelope=True) is (not public)
+    assert audience(task, {**envelope, "public_audience": public}) is public
+    assert audience("Report", envelope) is (not public)
+
+
+@pytest.mark.parametrize("field", ["summary", "response", "message", "conclusion", "report", "extra", "named"])
+@pytest.mark.parametrize("value,reason", [
+    ("ghp_" + "a" * 20, "leaked_secret"), ("/home/alice/secret.py", "private_path_in_public_report"),
+])
+def test_report_checks_untruncated_summaries_even_when_shadowed(field, value, reason):
+    document = {"summary": "Ready", **report_document()}
+    text = "x" * MAX_SUMMARY_CHARS + " " + value
+    extras = ()
+    if field == "extra":
+        extras = (text,)
+    elif field == "named":
+        extras = ("safe", (field, text))
+    else:
+        document[field] = text
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match=reason) as caught:
+        evidence_report.validate_evidence_report_document(document, summary="Safe", extra_summaries=extras, public_audience=True)
+    assert caught.value.field == ("summary" if field == "extra" else field)
+
+
+@pytest.mark.parametrize("field", [
+    "summary", "markdown", "html", "sources[0].id", "sources[0].reference", "sources[0].identity",
+    "sources[0].coverage", "limitations[0]",
+])
+def test_report_redaction_covers_every_text_field_for_each_audience(field):
+    def document(value):
+        source = dict.fromkeys(("id", "reference", "identity", "coverage"), "safe")
+        if field.startswith("sources"):
+            source[field.split(".")[1]] = value
+        return {"summary": value if field == "summary" else "safe", **report_document(
+            markdown=value if field == "markdown" else "safe",
+            html=_OFFLINE_HEAD + (value if field == "html" else "safe") + _OFFLINE_END,
+            sources=[source], limitations=[value if field == "limitations[0]" else "safe"],
+        )}
+
+    validate = evidence_report.validate_evidence_report_document
+    for public in (False, True):
+        with pytest.raises(evidence_report.InvalidEvidenceReportError, match="leaked_secret") as caught:
+            validate(document("ghp_" + "a" * 20), public_audience=public)
+        assert caught.value.field == field
+    for path in ("/home/alice/secret.py", "file:///Users/bob/data", "FILE:///Users/bob/data", "FILE:///tmp/data",
+                 r"C:\Users\bob\secret.py", "c:/users/bob/secret.py", "C:/Users/bob/secret.py", "/root/file"):
+        validate(document(path))
+        with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report") as caught:
+            validate(document(path), public_audience=True)
+        assert caught.value.field == field
+    validate(document("[redacted]"), public_audience=True)
+
+
+@pytest.mark.parametrize("secret", [
+    "-----BEGIN RSA PRIVATE KEY-----", "glpat-" + "z" * 10, "AKIA" + "0" * 16, "Bearer " + "x" * 20,
+])
+def test_report_checks_explicit_summary_without_echoing_credentials(secret):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="summary") as caught:
+        evidence_report.validate_evidence_report_document(report_document(), summary=secret)
+    assert caught.value.diagnostic() == {"field": "summary", "reason": "leaked_secret"}
+    assert secret not in str(caught.value)

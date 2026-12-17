@@ -3739,7 +3739,10 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
         ({"end_line": 1, "offset": 0}, "Cannot combine start_line/end_line with offset"),
     ):
         with raises(ValueError, match=reason):
-            view.read("repo/lf_trailing.txt", **bad_kwargs)
+            view.read(
+                "repo/lf_trailing.txt", start_line=bad_kwargs.get("start_line"),
+                end_line=bad_kwargs.get("end_line"), offset=bad_kwargs.get("offset"),
+            )
 
     # 4. Split CRLF right across the 64 KiB block boundary: start_line=2 seeks cleanly to byte 65537.
     split_l2 = view.read("repo/split_crlf.txt", start_line=2)

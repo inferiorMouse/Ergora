@@ -16,6 +16,7 @@ import pytest
 from fixtures.autopilot_support import (
     CLEAN_REVIEW,
     CORRECTNESS,
+    REPORT_RESPONSE,
     REVIEW_CONFIG,
     install_asymmetric_dag_workflow,
     install_flow_workflow,
@@ -24,6 +25,7 @@ from fixtures.autopilot_support import (
     install_workspace_workflow,
     patch_supported_task_mcp_preflight,
     prepare_review_inputs,
+    report_success,
     write_stub_cli,
 )
 from fixtures.autopilot_support import make_project as _make_project
@@ -174,7 +176,7 @@ def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
     assert run_inspection.runs(state, "demo-proj") == []
 
 
-@pytest.mark.parametrize("source", ["operator-override", "project-binding:implementer"])
+@pytest.mark.parametrize("source", ["operator-override", "project-binding:inspector"])
 def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
     state, _ = _make_project(tmp_path)
     binding = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
@@ -182,7 +184,7 @@ def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
     if source == "operator-override":
         routing.update(backend=binding["tool"], model=binding["model"], effort=binding["effort"])
     else:
-        projects.bind_roles(state, "demo-proj", {"implementer": binding}, expected_revision=1)
+        projects.bind_roles(state, "demo-proj", {"inspector": binding}, expected_revision=1)
         routing["use_project_bindings"] = True
 
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
@@ -814,7 +816,7 @@ def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, mon
         "import json, pathlib, sys\nsys.stdin.read()\n"
         f"pathlib.Path({str(argv)!r}).write_text(json.dumps(sys.argv))\n"
         "result = pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1])\n"
-        "result.write_text(json.dumps({'summary': 'Done', 'artifacts': {'response': 'Results'}}))\n"
+        f"result.write_text(json.dumps({{'summary': 'Done', 'artifacts': {{'response': {REPORT_RESPONSE!r}}}}}))\n"
         "print(json.dumps({'type': 'turn.completed'}))\n",
     )
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
@@ -860,7 +862,7 @@ def test_non_codex_workflow_ignores_ambient_provider(tmp_path, ambient_provider)
     run = engine.start_run(
         state,
         raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Trace", "auto_accept": True},
-        options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Done"}}),
+        options=engine.StartOptions(leaf_runner=lambda _: report_success("Done")),
     )
     assert run["status"] == "completed"
     assert {row["tool"] for row in run["admission"]["routes"]} == {"antigravity-cli"}
@@ -939,7 +941,7 @@ def test_implicit_mode_uses_resolved_backend_and_preserves_profile(tmp_path, mon
     assert "\nmode:" not in profiles.export_profile_yaml(saved)
 
     cfg["routing"]["node_overrides"] = {
-        "root/author": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+        "root/author": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"},
     }
     run = engine.start_run(state, raw_config=cfg, options=opts)
     route, = run["admission"]["routes"]
@@ -979,7 +981,7 @@ def test_unavailable_task_mcp_falls_back_only_for_optional_reads(tmp_path, monke
     state, repo = _make_project(tmp_path)
     cfg = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Read the evidence",
            "routing": {"node_overrides": {"root/author": {
-               "backend": "codex", "model": "gpt-6.3-astra", "effort": "medium"}}}}
+               "backend": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"}}}}
     opts = engine.StartOptions(auto_advance=False)
 
     def missing_sdk():
@@ -1113,7 +1115,7 @@ def test_task_mcp_mode_config_cli_dispatch(tmp_path, task_mcp_project, monkeypat
 
     def capture_mode_runner(req: dict[str, Any]) -> dict[str, Any]:
         seen_reqs.append(req)
-        return {"status": "succeeded", "result": {"summary": "task-mcp ok"}}
+        return report_success("task-mcp ok")
 
     completed = engine.advance_run(state, started_cli["run_id"], leaf_runner=capture_mode_runner)
     assert completed["status"] == "awaiting_acceptance"
@@ -1619,15 +1621,15 @@ def test_node_effort_below_floor_identifies_leaf_and_role_before_dispatch(tmp_pa
     state, _ = _make_project(tmp_path)
     with pytest.raises(
         ValueError,
-        match=r"root/author.*role=implementer.*requires effort at least medium",
+        match=r"root/author.*role=inspector.*requires reasoning_effort at least xhigh",
     ):
         engine.start_run(
             state,
             raw_config={
                 "project": "demo-proj",
                 "workflow": "evidence-report",
-                "goal": "Check the performance analyst floor",
-                "routing": {"node_overrides": {"root/author": {"effort": "low"}}},
+                "goal": "Check the report inspector floor",
+                "routing": {"node_overrides": {"root/author": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}},
             },
         )
     assert not (state.root / "autopilot" / "runs").exists()
@@ -1687,6 +1689,10 @@ def test_mechanical_preset_accepts_effort_only_override(tmp_path, workflow, path
                         "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
         cfg["workspace_dir"] = str(repo)
     opts = engine.StartOptions(auto_advance=False)
+    if workflow == "evidence-report":
+        with pytest.raises(ValueError, match=f"root/author.*conflicts with --effort={effort}.*--effort=xhigh"):
+            engine.start_run(state, raw_config=cfg, options=opts)
+        return
     if workflow == "template-forge" and effort == "medium":
         with pytest.raises(ValueError, match="requires reasoning_effort at least high"):
             engine.start_run(state, raw_config=cfg, options=opts)
@@ -1829,7 +1835,7 @@ def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, 
         assert comparison["prompt_bytes"] - request["prompt_bytes"] > sum(map(len, bodies))
         record_property("inline_prompt_bytes", comparison["prompt_bytes"])
         record_property("scoped_prompt_bytes", request["prompt_bytes"])
-        return {"status": "succeeded", "result": {"summary": "Read frozen evidence"}}
+        return report_success("Read frozen evidence")
 
     ticket, = prepare_review_inputs(state, run)
     inspect_dispatch(vars(ticket))
@@ -2427,12 +2433,12 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
     )
     route, = node_run["admission"]["routes"]
     assert route["tool"] == "codex" and route["model"] == "gpt-6.2-astra"
-    leaf_route = _routing.routing_for_leaf(node_run["config"]["routing"], "implementer", leaf_path="root/author")
+    leaf_route = _routing.routing_for_leaf(node_run["config"]["routing"], "inspector", leaf_path="root/author")
     assert leaf_route["allow_provider_switch"] is True
     assert leaf_route["backend_reason"] == "explicit routing.node_overrides['root/author']"
 
     # 2. invocation_minimum floor is STILL strictly enforced on explicit node_overrides.
-    with pytest.raises(ValueError, match=r"root/author.*got 'low'.*requires reasoning_effort at least medium"):
+    with pytest.raises(ValueError, match=r"root/author.*got 'low'.*requires reasoning_effort at least xhigh"):
         engine.start_run(
             state,
             raw_config={
@@ -3124,9 +3130,9 @@ def test_bundle_capacity_types(tmp_path, strict):
 
     tree = tmp_path / "bundle"
     (tree / "one" / "two").mkdir(parents=True)
-    for limit in ({"max_directories": 1}, {"max_depth": 1}):
+    for directories, depth in ((1, None), (None, 1)):
         with pytest.raises(BundleCapacityError, match="directory count or depth limit"):
-            inventory_tree(tree, reject_symlink_ancestors=strict, **limit)
+            inventory_tree(tree, reject_symlink_ancestors=strict, max_directories=directories, max_depth=depth)
     with (tree / "large").open("wb") as stream:
         stream.truncate(MAX_TREE_BYTES + 1)
     with pytest.raises(BundleCapacityError, match="10 MB / 500 files"):

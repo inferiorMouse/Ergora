@@ -717,7 +717,7 @@ def test_http_execution_budgets_require_json_integers(console, monkeypatch, rout
     def observe_call(application_state, project_id, *args, public_binding=None):
         assert application_state.root == state.root and project_id == "demo"
         if route == "research-runs":
-            assert public_binding["tool"] == "urls"
+            assert public_binding is not None and public_binding["tool"] == "urls"
             accepted.append((args[1].max_bytes, args[1].timeout))
         else:
             accepted.append(args[budget_offset:budget_offset + len(limits)])
@@ -887,7 +887,7 @@ def test_search_endpoint_private_dns_rejected_on_binding_and_probe(console, monk
     import socket
 
     client, state, _ = console
-    binding = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
+    binding: dict[str, str | list[str]] = {"tool": "search-endpoint", "endpoint": "https://search.example/query"}
     if bypass:
         binding.update(proxy_mode="explicit", proxy_url="http://proxy.example", no_proxy=["search.example"])
     lookups = []

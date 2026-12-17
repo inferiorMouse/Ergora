@@ -168,6 +168,21 @@ def _completed_delivery(state, project_id, run_id, identity, *, rejected=False):
     return common
 
 
+def required_workspace_evidence(scope: dict) -> list[dict[str, Any]]:
+    """Recover decisive spilled files from the sealed grant, independently of observed reads."""
+    required = []
+    for uri, entry in sorted((scope.get("external_artifacts") or {}).items()):
+        handle = entry.get("handle") or {}
+        if uri.startswith("workspace/evidence-") and handle.get("provenance", {}).get("required_read") is True:
+            required.append({"uri": uri, "sha256": handle["sha256"], "size": handle["size_bytes"]})
+    return required
+
+
+def external_delivery(scope: dict, raw: bytes, delivered: frozenset[str] | None) -> dict:
+    return {"external_reads": _external_read_receipts(scope, raw, delivered),
+            "required_workspace_evidence": required_workspace_evidence(scope)}
+
+
 def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> dict:
     """Reopen an original successful restricted attempt using the owner's reserved identities and grant."""
     common = _completed_delivery(state, project_id, run_id, identity)
@@ -176,13 +191,13 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identi
         "dispatch_round": identity.get("dispatch_round"), "input_digest": identity["input_digest"], "grant_sha256": common["grant"], "scope_sha256": common["digest"],
         "native": common["receipt"], "preflight_cleanup": common["preflight_cleanup"],
         "coverage": mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"]),
-        "external_reads": _external_read_receipts(common["scope"], common["raw"], common["delivered"]),
+        **external_delivery(common["scope"], common["raw"], common["delivered"]),
         "cleanup": common["cleanup"],
     }
 
 
 def verify_rejected_task_mcp_delivery(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> None:
-    """A rejected trial still needs intact delivery and cleanup before a read-only retry."""
+    """A rejected response still needs intact delivery and cleanup before a read-only retry."""
     common = _completed_delivery(state, project_id, run_id, identity, rejected=True)
     mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"])
 
@@ -204,7 +219,7 @@ def verify_task_mcp_incomplete_delivery_receipt(
     try:
         mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"])
         if verify_external:
-            verify_external(_external_read_receipts(common["scope"], common["raw"], common["delivered"]))
+            verify_external(external_delivery(common["scope"], common["raw"], common["delivered"]))
     except mcp_audit.IncompleteResourceCoverageError as coverage_error:
         return {
             "run_id": run_id,

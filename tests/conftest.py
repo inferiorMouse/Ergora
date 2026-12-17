@@ -106,21 +106,21 @@ def review_manifest(tmp_path: Path):
 
 
 @pytest.fixture(scope="session")
-def _staged_task_mcp_interpreter(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    if sys.platform != "linux":
-        pytest.skip("Task MCP isolated interpreter staging requires Linux")
-
+def source_interpreter(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Stage this checkout once per worker for isolated commands that ignore PYTHONPATH."""
     import compileall
+    import os
     import shutil
     import site
+    import sysconfig
     import venv
 
     from ergora._paths import IMPORT_ROOT
 
     # Exercise canonical -I -m startup with this checkout and the invoking interpreter's SDK.
-    interpreter = tmp_path_factory.mktemp("task-mcp-interpreter") / "interpreter"
-    venv.EnvBuilder(with_pip=False, symlinks=True).create(interpreter)
-    packages, = interpreter.glob("lib/python*/site-packages")
+    interpreter = tmp_path_factory.mktemp("source-interpreter") / "interpreter"
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(interpreter)
+    packages = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(interpreter)}))
     shutil.copytree(IMPORT_ROOT / "ergora", packages / "ergora", ignore=shutil.ignore_patterns("__pycache__"))
     # Landlocked children can read this installation but cannot populate its bytecode cache.
     if not compileall.compile_dir(packages / "ergora", quiet=1, optimize=0):
@@ -128,13 +128,15 @@ def _staged_task_mcp_interpreter(tmp_path_factory: pytest.TempPathFactory) -> Pa
     # A worktree venv can itself load the SDK from another site-packages via a .pth file.
     dependencies = dict.fromkeys([*site.getsitepackages(), *(p for p in sys.path if Path(p).name == "site-packages")])
     (packages / "dependencies.pth").write_text("\n".join(dependencies) + "\n", encoding="utf-8", newline="\n")
-    return interpreter
+    return interpreter / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 @pytest.fixture
-def source_task_mcp(_staged_task_mcp_interpreter: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(sys, "executable", str(_staged_task_mcp_interpreter / "bin/python"))
-    return _staged_task_mcp_interpreter
+def source_task_mcp(source_interpreter: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    if sys.platform != "linux":
+        pytest.skip("Task MCP isolated interpreter staging requires Linux")
+    monkeypatch.setattr(sys, "executable", str(source_interpreter))
+    return source_interpreter.parent.parent
 
 
 @pytest.fixture

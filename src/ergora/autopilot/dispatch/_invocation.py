@@ -34,6 +34,7 @@ from ergora.autopilot.state import _events, _owner_receipts, _store
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.definitions import evidence_report
 
 
 def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
@@ -121,6 +122,40 @@ def _custom_result_doc(raw_payload: Any) -> dict[str, Any]:
     return {"artifacts": {"response": raw_payload if isinstance(raw_payload, str) else ""}}
 
 
+def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, document: dict, *, result_doc: dict) -> LeafOutcome:
+    if ticket.evidence_report:
+        try:
+            evidence_report.validate_evidence_report_document(
+                document, summary=result_doc.get("summary"), extra_summaries=(outcome.summary,),
+                public_audience=ticket.public_audience,
+            )
+        except evidence_report.InvalidEvidenceReportError as error:
+            msg = str(error)[:MAX_SUMMARY_CHARS]
+            return LeafOutcome(status="failed", summary=msg, error=msg, response_excerpt=outcome.response_excerpt,
+                               failure_kind=evidence_report.INVALID_EVIDENCE_REPORT, failure_diagnostic=error.diagnostic())
+    if ticket.trial_review:
+        if outcome.verdict is not None and "decision" not in document and "verdict" not in document:
+            document["decision"] = outcome.verdict
+        try:
+            trial = _agent_receipts.validate_trial_review_document(
+                document,
+                expected_candidate=ticket.expected_trial_candidate,
+                expected_comparator=ticket.expected_trial_comparator,
+            )
+            outcome = replace(outcome, trial=trial)
+        except _agent_receipts.InvalidTrialFeedbackError as error:
+            msg = str(error)[:MAX_SUMMARY_CHARS]
+            return LeafOutcome(
+                status="failed",
+                summary=msg,
+                response_excerpt=outcome.response_excerpt,
+                error=msg,
+                failure_kind=_agent_receipts.INVALID_TRIAL_FEEDBACK,
+                failure_diagnostic=error.diagnostic(),
+            )
+    return outcome
+
+
 def _invoke_custom_runner(
     ctx: ExecContext,
     ticket: DispatchTicket,
@@ -157,29 +192,12 @@ def _invoke_custom_runner(
         explicit_timeout=ticket.timeout,
         has_leaf_timeout_cap=ticket.leaf_cap_enforced,
     )
-    if ticket.trial_review and outcome.status == "succeeded":
-        trial_doc = _custom_result_doc(result_doc.get("result"))
-        if outcome.verdict is not None and "decision" not in trial_doc and "verdict" not in trial_doc:
-            trial_doc["decision"] = outcome.verdict
-        try:
-            trial = _agent_receipts.validate_trial_review_document(
-                trial_doc,
-                expected_candidate=ticket.expected_trial_candidate,
-                expected_comparator=ticket.expected_trial_comparator,
-            )
-            outcome = replace(outcome, trial=trial)
-        except _agent_receipts.InvalidTrialFeedbackError as error:
-            msg = str(error)[:MAX_SUMMARY_CHARS]
-            return LeafOutcome(
-                status="failed",
-                summary=msg,
-                response_excerpt=outcome.response_excerpt,
-                error=msg,
-                failure_kind=_agent_receipts.INVALID_TRIAL_FEEDBACK,
-                failure_diagnostic=error.diagnostic(),
-            )
+    if outcome.status != "succeeded":
+        return outcome
+    document = _custom_result_doc(result_doc.get("result"))
+    outcome = _validate_custom_response(ticket, outcome, document, result_doc=result_doc)
     if ticket.workspace_dir is not None and outcome.status == "succeeded":
-        outcome = _outcomes.apply_external_wait(outcome, _custom_result_doc(result_doc.get("result")))
+        outcome = _outcomes.apply_external_wait(outcome, document)
         if outcome.external_wait_handoff is not None:
             return outcome
     if outcome.status == "succeeded":
@@ -278,6 +296,7 @@ def _invoke_agent_backend(
                 on_progress=monitor.observe,
                 deadline=deadline,
                 post_validate=post_validate,
+                _trusted_report_envelope=ticket.evidence_report,
                 **extra_kwargs,
             )
     except (OSError, ValueError, RuntimeError) as error:
@@ -337,6 +356,8 @@ def _invoke_agent_backend(
                 require_repo_view=ticket.require_repo_view,
                 required_coverage=ticket.required_coverage,
                 trial_review=ticket.trial_review,
+                evidence_report=ticket.evidence_report,
+                public_audience=ticket.public_audience,
                 expected_trial_candidate=ticket.expected_trial_candidate,
                 expected_trial_comparator=ticket.expected_trial_comparator,
                 allow_external_wait=ticket.workspace_dir is not None,

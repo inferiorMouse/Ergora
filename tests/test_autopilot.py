@@ -24,6 +24,7 @@ from fixtures.autopilot_support import (
     DEMO_BASELINE_SHA,
     DEMO_FLOW_MAP_RESPONSE,
     DEMO_SOURCE_SHA,
+    REPORT_RESPONSE,
     REVIEW_CONFIG,
     RUN_FORMAT,
     install_asymmetric_dag_workflow,
@@ -32,6 +33,7 @@ from fixtures.autopilot_support import (
     install_training_dag,
     prepare_review_inputs,
     record_native_failure,
+    report_success,
     write_stub_cli,
 )
 from fixtures.autopilot_support import make_project as _make_project
@@ -1302,7 +1304,7 @@ elif mode == "hard_cap":
         print(json.dumps({{"type": "item.progress", "tick": idx}}), flush=True)
         time.sleep(0.2)
 out_path.write_text(
-    json.dumps({{"summary": "Continuous leaf finished", "artifacts": {{"response": "verified body"}}}}),
+    json.dumps({{"summary": "Continuous leaf finished", "artifacts": {{"response": {REPORT_RESPONSE!r}}}}}),
     encoding="utf-8",
 )
 print(json.dumps({{"type": "turn.completed"}}), flush=True)
@@ -3430,7 +3432,7 @@ def test_stop_committed_after_final_review_blocks_automatic_completion(tmp_path,
     with pytest.raises(engine.AutopilotConflictError, match="STOP"):
         engine.start_run(state, raw_config={
             "project": "demo-proj", "workflow": "evidence-report", "goal": "Summarize results", "auto_accept": True,
-        }, options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"verdict": "approve"}}))
+        }, options=engine.StartOptions(leaf_runner=lambda _: report_success()))
     summary, = engine.list_runs(state)
     assert summary["status"] == "stopped"
     assert "run_completed" not in {e["event"] for e in engine.read_run_events(state, summary["run_id"])["events"]}
@@ -3442,7 +3444,7 @@ def test_interrupted_auto_acceptance_can_publish_the_terminal_event_on_resume(tm
 
     def review(request):
         calls.append(request["leaf"]["path"])
-        return {"status": "succeeded", "result": {"verdict": "approve"}}
+        return report_success()
 
     with state.transaction() as db:
         db.execute("""CREATE TRIGGER interrupt_completion BEFORE INSERT ON autopilot_events

@@ -2,7 +2,7 @@
 
 [English](../../review/evidence-reports.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.7`、工作流根 `ergora-evidence-report@1.0.8` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为简洁的 Markdown，仅在明确要求时附上静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
+`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.9`、工作流根 `ergora-evidence-report@1.0.10` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为简洁的 Markdown，仅在明确要求时附上静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
 
 ## 优化报告
 
@@ -39,7 +39,7 @@ ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-opti
 
 ```bash
 ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.8 --material
+ergora workflow show ergora-evidence-report 1.0.10 --material
 ```
 
 按新根的精确只读上限保存 `report-grant.json`：
@@ -47,13 +47,13 @@ ergora workflow show ergora-evidence-report 1.0.8 --material
 ```json
 {
   "schema_version": 1,
-  "permissions": {"read": ["definitions"], "write": [], "shell": false, "network": []},
-  "limits": {"depth": 4, "instances": 8, "concurrency": 1, "material_bytes": 131072}
+  "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": false, "network": []},
+  "limits": {"depth": 4, "instances": 8, "concurrency": 1, "material_bytes": 262144}
 }
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.8 \
+ergora workflow prepare-manifest ergora-evidence-report 1.0.10 \
   --grant ./report-grant.json --directory ./report-manifest
 ergora workflow prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
@@ -63,7 +63,7 @@ ergora workflow run-input my-project ./report-input --mode text-only --timeout 3
 ergora run graph leaf my-project RUN_ID > ./report-observation.json
 ```
 
-完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2），可单独指定 `medium` 或 `high` 选择同系列相应档位。覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。失败不自动回退或隐式重发；失败、未知或超时的原运行须保留并沿原所有者对账。
+完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2）。`root/author` 使用 `inspector` 角色，最低推理强度为 `xhigh`。覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。失败不自动回退或隐式重发；失败、未知或超时的原运行须保留并沿原所有者对账。
 
 ## 检查原结果并导出阅读视图
 
@@ -76,7 +76,13 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 |`sources`|包含 `id`/`reference`/`identity`/`coverage` 字符串字段的对象数组，记录实际读取与身份核验覆盖|
 |`limitations`|缺失、未读、未验证或不适用范围的字符串数组|
 
-这是提示词约定，并非额外的可信运行时 schema。外层结果信封有效不证明内层 JSON 合法、事实准确、双视图一致、CSP 有效或浏览器布局已检查。请先审阅原结果、保留观察记录与全部原始机器可读材料，再显式导出到新目录，例如：
+独立 `workflow run-input` 和自动驾驶在主机记录成功前都执行 `evidence-report-v1`。自动驾驶在回放时再次校验。嵌套报告工作流的作者叶子也受该契约约束。校验失败会记录 `invalid_evidence_report`，并保留提供方的原始结果和遥测数据。
+
+内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。非空 HTML 必须包含完整文档结构、字符集、视口和离线内容安全策略，例如 `default-src 'none'; style-src 'unsafe-inline'; img-src data:`。资源只能使用文档内片段或允许的内联位图和字体。脚本、事件处理器、表单、框架、相对路径资源及外部加载均禁止。引用可以使用普通 HTTP、HTTPS 和页内链接。
+
+主机检查摘要和全部报告字段中明显的凭据。公开或对外报告还必须移除私有本地路径。在任务中写明 `audience: public` 或 `audience: internal`。结构化受众参数优先，未指定时按内部报告处理。
+
+两种调用方式都需要核实事实、双视图一致性及浏览器呈现。保留原始观察记录和机器可读材料，将阅读视图导出到新目录。
 
 ```bash
 python - ./report-observation.json ./report-views <<'PY'

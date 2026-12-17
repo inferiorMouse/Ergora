@@ -1224,7 +1224,7 @@ def _workspace_provider(monkeypatch, respond):
 
 
 def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=False, files=0, responses=None,
-                   host=True, log="ok", approve=True, change="edit"):
+                   host: bool | None = True, log="ok", approve=True, change="edit"):
     import subprocess
 
     from fixtures.git_support import commit_files, init_git_repo

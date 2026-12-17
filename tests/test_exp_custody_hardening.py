@@ -531,27 +531,38 @@ def test_same_hostname_without_process_generation_uses_lease_only(staged):
         assert scratch.is_dir()
 
 
-_READONLY_CACHE = (
-    "import sys\n"
-    "from pathlib import Path\n"
-    "cache = Path('cache')\n"
-    "cache.mkdir()\n"
-    "(cache / 'item').touch(mode=0o444)\n"
-    "if sys.platform == 'linux':\n"
-    "    for mode in (0o111, 0o000):\n"
-    "        nested = cache / oct(mode)\n"
-    "        nested.mkdir()\n"
-    "        (nested / 'item').touch(mode=mode)\n"
-    "        nested.chmod(mode)\n"
-    "cache.chmod(0o555)\n"
-)
+_CACHE = """from pathlib import Path
+cache = Path("cache")
+cache.mkdir()
+(cache / "item").touch(mode=0o444)
+"""
+
+
+def _restrict_cache(cache):
+    # Only the host can chmod a populated directory under the offline replay policy.
+    for mode in (0o111, 0o000):
+        nested = cache / oct(mode)
+        nested.mkdir()
+        (nested / "item").touch(mode=mode)
+        nested.chmod(mode)
+    cache.chmod(0o555)
 
 
 @requires_landlock
-def test_verifier_cleans_nonempty_readonly_cache(staged, capsys):
+def test_verifier_cleans_nonempty_readonly_cache(staged, capsys, monkeypatch):
+    from ergora.runtime.process import processes
+
+    run = processes.run
+
+    def restrict_output(argv, output, *args, **kwargs):
+        result = run(argv, output, *args, **kwargs)
+        _restrict_cache(output / "cache")
+        return result
+
+    monkeypatch.setattr(processes, "run", restrict_output)
     state, _, args = staged
     verifier = Path(args[-1])
-    verifier.write_text(_READONLY_CACHE + verifier.read_text())
+    verifier.write_text(_CACHE + verifier.read_text())
     assert _cli(state, capsys, *args, "--delta-cost=0", "--reported-cost-complete")["verdict"] == "eligible"
     assert not list((state.root / "tmp").iterdir())
 
@@ -564,7 +575,7 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     root = state.root / "tmp"
     other = root / "rsi-unrelated"
     other.mkdir(parents=True)
-    Path(args[-1]).write_text(_READONLY_CACHE + "import time\nPath('ready').touch()\ntime.sleep(30)\n")
+    Path(args[-1]).write_text(_CACHE + "import time\nPath('ready').touch()\ntime.sleep(30)\n")
     command = [sys.executable, "-m", "ergora", "--home", str(state.root), "exp", *args, "--delta-cost=0"]
     with subprocess.Popen(command) as child:
         try:
@@ -580,6 +591,7 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
             scratch, = set(root.iterdir()) - {other}
             assert (scratch / "before" / "candidate").read_bytes() == b"old"
             assert (scratch / "before" / "output" / "cache" / "item").is_file()
+            _restrict_cache(scratch / "before" / "output" / "cache")
             (scratch / "external").symlink_to(other, target_is_directory=True)
             other.chmod(0o750)
         finally:
@@ -591,3 +603,35 @@ def test_direct_reconcile_after_owner_kill(staged, capsys, resolution):
     assert list(root.iterdir()) == [other]
     assert other.stat().st_mode & 0o777 == 0o750
     assert "revision" in _cli(state, capsys, *reconcile, code=2)
+
+
+@requires_landlock
+def test_replay_rejects_socket_creation(staged, capsys):
+    state, _, args = staged
+    Path(args[-1]).write_text("""import errno, socket, sys
+from pathlib import Path
+if Path(sys.argv[1]).read_bytes() == b"old":
+    sys.exit(1)
+try:
+    socket.socket()
+except PermissionError as error:
+    sys.exit(73 if error.errno == errno.EPERM else 74)
+""")
+    receipt = _cli(state, capsys, *args, "--reported-cost-complete", "--delta-cost=0")
+    assert receipt["exit_codes"] == {"before": 1, "after": 73, "control": 73}
+    assert receipt["verdict"] == "rejected"
+
+
+def test_replay_preserves_network_policy_on_newer_landlock(tmp_path, monkeypatch):
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 4, "linux", "x86_64", 8191, ""))
+    work = tmp_path / "work"
+    output = work / "output"
+    output.mkdir(parents=True)
+    path = tmp_path / "policy.json"
+    argv = rsi_artifacts._command(work / "verify.py", work / "candidate", "replay", output, policy_file=path)
+    policy = json.loads(path.read_bytes())
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o400
+    assert policy["restrict_tcp_network"] is True and policy["min_abi"] == 4
+    assert argv[argv.index("--policy-json") + 1] == str(path)
+    assert argv[argv.index("--seccomp-profile") + 1] == "acceptance"

@@ -2985,7 +2985,9 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(projection_
     manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
     ctx = _types.ExecContext(state=state, run_dir=run_dir)
     valid_task = _tasks.build_leaf_task(run_state, rev_leaf)
-    booked, = _dispatch.prepare_tickets_locked(ctx, run_state, [rev_leaf], verify_leaves=lambda _m, _r, leaves: leaves)
+    tickets = _dispatch.prepare_tickets_locked(ctx, run_state, [rev_leaf], verify_leaves=lambda _m, _r, leaves: leaves)
+    assert tickets is not None
+    booked, = tickets
     _, opening_run = _store.load_run_state(state, run["run_id"])
     attempt, = opening_run["in_flight_leaves"]
     if "owner_clock" not in opening_run:

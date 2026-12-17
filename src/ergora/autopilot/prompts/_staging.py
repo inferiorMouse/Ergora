@@ -17,6 +17,7 @@ from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import evidence_report
 
 
 def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
@@ -125,6 +126,8 @@ def _compile_leaf_tasks(
                 "dispatch_round": run["round"],
                 "inputs_extra": run["initial_context"]["extra"],
                 "upstream": references,
+                **({"public_audience": evidence_report.public_audience_from_initial_context(run["initial_context"])}
+                   if evidence_report.is_evidence_report_leaf(leaf) else {}),
                 **({"spilled_upstream": spilled_upstream} if spilled_upstream else {}),
                 **({"workspace_artifacts": workspace_artifacts} if workspace_artifacts else {}),
             }

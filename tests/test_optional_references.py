@@ -317,7 +317,7 @@ def test_optional_only_workspace_writer_retains_mcp_receipt_and_text_only_permit
     assert "root/develop" in admitted["admission"]["optional_skill_references"]
     dev_leaf = next(leaf for leaf in admitted["leaves"] if leaf["path"] == "root/develop")
     assert _agent_receipts.requires_mcp_receipt(admitted, dev_leaf) is True
-    assert _agent_receipts.requires_mcp_receipt(admitted, dev_leaf, include_optional_skills=False) is False
+    assert _agent_receipts.requires_mcp_receipt(admitted, dev_leaf, native=False) is False
 
     # End-to-end: custom runner executes optional-only writer without MCP grant; mandatory attachment still blocks it.
     called_paths: list[str] = []
@@ -430,7 +430,7 @@ def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
 def _report_run(state, **overrides):
     config = {"project": "demo", "workflow": "evidence-report", "goal": "Analyze", "mode": "task-mcp",
               "routing": {"node_overrides": {"root/author": {
-                  "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}
+                  "backend": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"}}}}
     return engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, **overrides))
 
 
@@ -515,7 +515,7 @@ def test_project_skill_index_orders_scoped_heads_and_caps_by_count_and_utf8(tmp_
     for name in [*(f"guide-{i:02}" for i in range(13)), "role", "specific"]:
         source = tmp_path / name
         source.mkdir()
-        scope = {"specific": "leaves: [author]", "role": "roles: [implementer]"}.get(name, "")
+        scope = {"specific": "leaves: [author]", "role": "roles: [inspector]"}.get(name, "")
         (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\napplies_to: {{{scope}}}\n---\nBody")
         skills.import_bundle(state, "demo", source)
     baseline = _report_run(state, project_skills=False)
@@ -741,6 +741,7 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
     assert check()["status"] == "waiting_external"
     original = paused["in_flight"]["agent_run_id"]
     op = external_ops.operation_for_attempt(state, run_id, original)
+    assert op is not None
     if action == "stop":
         resumed = engine.stop_run(state, run_id)
     else:
