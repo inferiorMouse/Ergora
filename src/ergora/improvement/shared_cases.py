@@ -8,6 +8,7 @@ import re
 import stat
 import tempfile
 import unicodedata
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -270,6 +271,94 @@ def search(library: Path, query: str, *, limit: int = DEFAULT_LIMIT, facts: dict
                           _provided_facts(facts))
     results = [result for _, result in heapq.nsmallest(limit, matches, key=lambda item: item[0])]
     return {"scope": "shared", "observed_at": observed_at, "results": results}
+
+
+_DIAGNOSTIC_NOISE = re.compile(
+    r"\b(?:(?:local|global)[_ -]?)?(?:rank|pid)\s*(?:[_:=#-]\s*)?\d+\b"
+    r"|\b(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\b"
+    r"|\b0x[0-9a-f]+\b"
+    r"|(?<![\w/])/(?:tmp|var/tmp|private/tmp|dev/shm)/[^\s'\"\]\[(),:]+(?::\d+)*",
+    re.IGNORECASE,
+)
+_SIBLING_LIMIT = 3
+_SIBLING_BYTES = 600
+
+
+def normalize_diagnostic_signature(text: str) -> str:
+    """Remove per-process context without splitting or lowercasing operative symbols."""
+    stable = _DIAGNOSTIC_NOISE.sub(" ", unicodedata.normalize("NFKC", text))
+    stable = re.sub(r"\[[\s,:-]*\]|\([\s,:-]*\)", " ", stable)
+    return " ".join(stable.split()).strip(" .,:|-")
+
+
+def _keywords(text: str) -> dict[str, str]:
+    return {word.casefold(): word for word in re.findall(r"\w+", text) if not word.isdecimal()}
+
+
+def _sibling_candidates(library: Path, signatures: set[str], words: set[str], hardware: set[str], excluded: str):
+    for _, record in _active_cases(_case_root(library), datetime.fromisoformat(now())):
+        facts = record["applicability"]
+        if record["status"] != "verified" or (excluded and _normalize(facts.get("project", "")) == excluded):
+            continue
+        diagnostics = [normalize_diagnostic_signature(item) for item in record["error_signatures"]]
+        exact = [item for item in diagnostics if item.casefold() in signatures]
+        terms = _keywords(" ".join([record["title"], *record["aliases"], facts.get("technology", ""), *diagnostics]))
+        common = words.intersection(terms)
+        if not common:
+            continue
+        environment = hardware.intersection(_keywords(facts["environment"]))
+        rank = (not exact, -len(common), -len(environment), record["id"], record["revision"])
+        # A single matching term is enough context. Keep titles, bodies, sources and claims out of prompts.
+        candidates = _keywords(" ".join(exact)) if exact else terms
+        keyword = min(common.intersection(candidates) or common, key=lambda word: (-len(word), word))
+        yield rank, {"case_id": record["id"], "revision": record["revision"], "sha256": record["sha256"],
+                     "uri": f"shared-case://{record['id']}/{record['revision']}", "keyword": terms[keyword],
+                     "match": "error_signature" if exact else "mechanism"}
+
+
+def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):
+    if type(limit) is not int or type(max_bytes) is not int or min(limit, max_bytes) < 0:
+        raise ValueError("Sibling count and byte budget must be nonnegative integers")
+    remaining = min(max_bytes, _SIBLING_BYTES)
+    count = min(limit, _SIBLING_LIMIT)
+    if not count or not remaining:
+        return
+    for item in pointers:
+        case_id, revision = validate_id(item["case_id"]), item["revision"]
+        uri = f"shared-case://{case_id}/{revision}"
+        if (type(revision) is not int or not 1 <= revision <= MAX_REVISION or item["uri"] != uri
+                or not memory.valid_digest(item["sha256"]) or not re.fullmatch(r"\w+", item["keyword"])):
+            raise ValueError("Invalid pinned sibling pointer")
+        line = (f"[ADVISORY ONLY] {uri} sha256={item['sha256']} "
+                f"{item['keyword']} (different project/revision, verify locally)")
+        size = len(line.encode("utf-8"))
+        if size <= remaining:
+            yield item, line
+            remaining -= size + 1  # The next complete line needs a newline separator.
+            count -= 1
+            if not count:
+                break
+
+
+def sibling_pointers(library: Path, *, query_text: str = "", error_signatures: Iterable[str] = (),
+                     hardware: str | None = None, exclude_project: str | None = None,
+                     limit: int = _SIBLING_LIMIT, max_bytes: int = _SIBLING_BYTES) -> list[dict]:
+    """Select advisory references to freeze for a Mode-B actor, outside strict lesson applicability."""
+    if isinstance(error_signatures, str):
+        error_signatures = (error_signatures,)
+    signatures = {normalize_diagnostic_signature(line).casefold() for line in (*query_text.splitlines(), *error_signatures)}
+    signatures.discard("")
+    words = set(_keywords(" ".join(signatures)))
+    if not words:
+        return []
+    ranked = _sibling_candidates(library, signatures, words, set(_keywords(hardware or "")), _normalize(exclude_project or ""))
+    selected = (item for _, item in sorted(ranked, key=lambda pair: pair[0]))
+    return [item for item, _ in _bounded_siblings(selected, limit, max_bytes)]
+
+
+def render_sibling_pointers(pointers: Iterable[dict], *, max_bytes: int = _SIBLING_BYTES) -> str:
+    """Render complete, digest-pinned advisory lines without consulting the live library."""
+    return "\n".join(line for _, line in _bounded_siblings(pointers, _SIBLING_LIMIT, max_bytes))
 
 
 def _case_facts(scope: dict, card_scope: dict) -> dict:

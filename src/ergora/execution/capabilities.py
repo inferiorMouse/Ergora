@@ -1,13 +1,89 @@
 """Execution controls observed on the current host."""
 
 import os
+import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
 from ergora.execution.sandbox import Sandbox
 from ergora.runtime import landlock
 from ergora.runtime.jobs.isolation import probe_blackbox_isolation, supports_blackbox_landlock
+
+_WORKBENCH_TOOLS = (
+    "rg", "fd", "ast-grep", "jq", "duckdb", "yq", "difft", "html-to-markdown", "nsys", "ncu",
+    "py-spy", "hyperfine", "ruff", "pyright", "pytest", "uv", "uvx", "gitleaks",
+)
+_NETWORK_FS = {"nfs", "nfs4", "gpfs", "lustre", "ceph", "fuse.juicefs", "cifs", "smb3"}
+_LOCAL_FS = {"xfs", "ext4", "tmpfs", "overlay", "btrfs"}
+
+
+def _mount_types() -> dict[Path, str]:
+    if not sys.platform.startswith("linux"):
+        return {}
+    try:
+        lines = Path("/proc/mounts").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return {}
+    mounts = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3 or not fields[1].startswith("/"):
+            continue
+        # procfs octal-escapes whitespace and backslashes in mount points.
+        location = re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), fields[1])
+        mounts[Path(location)] = fields[2]
+    return mounts
+
+
+def _storage_tier(path: Path, mounts: dict[Path, str]) -> dict[str, str]:
+    filesystem = "unknown"
+    if mounts:
+        try:
+            target = path.resolve()
+            filesystem = next((mounts[p] for p in (target, *target.parents) if p in mounts), "unknown")
+        except (OSError, RuntimeError, ValueError):
+            pass
+    tier = "network" if filesystem in _NETWORK_FS else "local" if filesystem in _LOCAL_FS else "unknown"
+    return {"fs_type": filesystem, "tier": tier}
+
+
+def probe_host_workbench(workspace_path: Path | str, tmp_dir: Path | str | None = None) -> dict:
+    """Observe the effective PATH and mounts once at admission, without executing tools."""
+    workspace = Path(workspace_path)
+    scratch = Path(tmp_dir) if tmp_dir is not None else Path("/tmp")
+    mounts = _mount_types()
+    return {
+        "tools": {tool: shutil.which(tool) is not None for tool in _WORKBENCH_TOOLS},
+        "workspace": _storage_tier(workspace, mounts),
+        "tmp": _storage_tier(scratch, mounts),
+        "default_tmp": scratch == Path("/tmp"),
+        "grouped_ci": os.path.isfile(workspace / "scripts/ci/qualify.py"),
+    }
+
+
+def render_host_workbench_lines(snapshot: dict) -> list[str]:
+    """Project only frozen observations, in stable tool order, without host paths or live probes."""
+    tools = snapshot["tools"]
+    available = " ".join(name for name in _WORKBENCH_TOOLS if tools.get(name) is True) or "none"
+    missing = " ".join(name for name in _WORKBENCH_TOOLS if tools.get(name) is not True)
+    path = f"- PATH tools available: {available}" + (f". Unavailable: {missing}" if missing else "")
+    syntax = "Use ast-grep outline/run" if tools.get("ast-grep") is True else "ast-grep unavailable"
+
+    def storage(key: str) -> str:
+        kind = snapshot[key]["fs_type"]
+        return kind if re.fullmatch(r"[a-zA-Z0-9_.-]{1,32}", kind) else "unknown"
+
+    label = "/tmp" if snapshot["default_tmp"] else "scratch"
+    mounts = f"- Storage workspace={storage('workspace')} {label}={storage('tmp')}."
+    if snapshot["workspace"]["tier"] == "network":
+        verb = "Use" if snapshot["tmp"]["tier"] == "local" else "Find"
+        mounts += f" Network workspace. {verb} private local scratch for TMPDIR and pytest --basetemp."
+    lines = [path, f"- {syntax}. sg may invoke newgrp.", mounts]
+    if snapshot["grouped_ci"]:
+        lines.append("- Grouped CI via scripts/ci/qualify.py")
+    return lines
 
 
 def _cgroup_delegation() -> dict[str, bool]:

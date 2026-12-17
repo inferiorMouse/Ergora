@@ -1,0 +1,310 @@
+"""One logical sprint can produce several immutable shots before blind review."""
+
+import hashlib
+import itertools
+import json
+
+import pytest
+from fixtures.autopilot_support import seed_run
+
+from ergora.autopilot.policy import trial_custody as custody
+from ergora.autopilot.state import external_ops
+from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.runtime.jobs import JobHandle
+from ergora.storage import blobs
+from ergora.storage.state import State
+
+_RUN = "a" * 32
+_REQUEST = {"candidate_commit": "c" * 40, "configuration_ref": "workloads/train.yaml", "purpose": "trial"}
+_CONTRACT = {
+    "run_id": _RUN, "candidate_commit": _REQUEST["candidate_commit"], "comparator_commit": "b" * 40,
+    "contract_sha256": "1" * 64, "workload_digest": "2" * 64, "evaluator_digest": "3" * 64,
+    "hardware_class": "H100-SXM", "scoring_window_digest": "4" * 64, "comparison_policy_digest": "5" * 64,
+    "metric": "latency", "unit": "ms", "direction": "at_most",
+}
+
+
+def _shot(ordinal=1, *, number=1, candidate=_REQUEST["candidate_commit"], status="measured", **changes):
+    intent = custody.validate_measure_request({**_REQUEST, "candidate_commit": candidate},
+                                              run_id=_RUN, round=number, ordinal=ordinal)
+    result = {**_CONTRACT, "candidate_commit": candidate, "round": number, "ordinal": ordinal,
+              "op_id": intent["operation_key"], "candidate_ref": intent["candidate_ref"],
+              "request_sha256": intent["request_sha256"], "package_sha256": "6" * 64,
+              "producer_kind": "host_collector_verified", "status": status, "peak_hbm_gib": 74.2,
+              "quality_passed": status == "measured", "cleanup_confirmed": True, "warning_signatures": []}
+    if status == "measured":
+        result.update(paired_samples=[[20, 18], [21, 19]], profiled=False)
+    return {**result, **changes}
+
+
+def _admission(*shots, **pins):
+    bindings = {s["op_id"]: canonical_sha256(s) for s in shots}
+    return {**_CONTRACT, "authenticated_receipts": bindings, **pins}
+
+
+def _challenge(*refs, **changes):
+    return {"assumption_challenge": {"subject": "parity_tolerance", "contract_sha256": _CONTRACT["contract_sha256"],
+                                     "claim": "Two byte-identical controls disagree.", "evidence_refs": list(refs),
+                                     "requested_change": "Regrade against a calibrated tolerance.", **changes}}
+
+
+def _card(response, *, authenticated_refs=None, **history):
+    inventory: custody.ChallengeRefs = {"control": "control"} if authenticated_refs is None else authenticated_refs
+    return custody.build_challenge_decision_card(response, authenticated_refs=inventory,
+                                                 contract_sha256=_CONTRACT["contract_sha256"], **history)
+
+
+def test_three_shot_sprint_seals_oom_holds_rejected_candidate_then_finds_winner(tmp_path):
+    state = State(tmp_path / "home")
+    shots = [_shot(1, candidate="1" * 40, status="oom", warning_signatures=["OutOfMemoryError"]),
+             _shot(2, candidate="2" * 40, status="numerical_rejected"), _shot(3)]
+    saved = []
+    for ordinal, shot in enumerate(shots, 1):
+        assert shot["candidate_ref"] == f"refs/ergora/trials/{_RUN}/r1/m{ordinal}"
+        digest = blobs.put_blob(state, canonical_json_bytes(shot), "application/json")
+        assert custody.canonical_receipt_digest(shot) == digest
+        saved.append(json.loads(blobs.get_blob(state, digest)))
+    assert saved == shots
+    admission = _admission(*saved)
+    assert custody.evaluate_measurement_stagnation(saved[:1], admitted_contract=admission)["oom_streak"] == 1
+    rejected = custody.evaluate_measurement_stagnation(saved[:2], admitted_contract=admission)
+    assert rejected["numerical_rejection_streak"] == 1
+    assert rejected["stagnation_advisory"] is None
+    ref = custody.canonical_receipt_digest(saved[1])
+    response = {**_challenge("control"), "salvageable_candidate": {"measurement_ref": ref}}
+    card = _card(response, authenticated_refs={"control": "control", ref: "measurement"})
+    assert card and card["kind"] == "assumption_challenge"
+    assert card["salvageable_candidate"] == {"measurement_ref": ref}
+    assert "candidate_disposition" not in card
+    assert [custody.is_promotion_eligible_measurement(s, admitted_contract={**admission, "candidate_commit": s["candidate_commit"]})
+            for s in saved] == [False, False, True]
+    assert custody.evaluate_measurement_stagnation(saved, admitted_contract=admission)["numerical_rejection_streak"] == 0
+
+
+def test_request_replay_uses_original_operation_and_conflicts_before_a_second_send(tmp_path):
+    state = State(tmp_path / "home")
+    seed_run(state.root / "autopilot" / "runs" / _RUN)
+    sent = []
+
+    def submit(key):
+        sent.append(key)
+        return JobHandle("local", "b" * 32, "train", "original")
+
+    def send(payload):
+        intent = custody.validate_measure_request(payload, run_id=_RUN, round=2, ordinal=3)
+        assert intent["request_sha256"] == hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+        return external_ops.job_submit(state, run_id=_RUN, leaf_path="root/execute", attempt_id="b" * 32,
+                                       operation_key=intent["operation_key"], request_digest=intent["request_sha256"],
+                                       provider="local", fencing_epoch=1, submit=submit)
+
+    first = send(_REQUEST)
+    assert send(dict(reversed(_REQUEST.items())))["op_id"] == first["op_id"]
+    for change in ({"purpose": "milestone"}, {"configuration_ref": "other"}, {"candidate_commit": "d" * 40}):
+        with pytest.raises(ValueError, match="different request digest"):
+            send({**_REQUEST, **change})
+    assert sent == [f"measurement:{_RUN}:2:3"]
+
+
+@pytest.mark.parametrize("change", [{"candidate_commit": "main"}, {"configuration_ref": "  "}, {"purpose": "approve"},
+                                    {"configuration_ref": "x\nx"}, {"operation_key": "writer-selected"}])
+def test_writer_cannot_choose_slot_or_submit_unpinned_candidate(change):
+    with pytest.raises(ValueError, match="measure_request"):
+        custody.validate_measure_request({**_REQUEST, **change}, run_id=_RUN, round=1, ordinal=1)
+
+
+@pytest.mark.parametrize("change", [{"run_id": "../run"}, {"round": 0}, {"round": True}, {"ordinal": 1.0}, {"ordinal": -1}])
+def test_invalid_host_slot(change):
+    with pytest.raises(ValueError, match="run ID|round and ordinal"):
+        custody.validate_measure_request(_REQUEST, **{"run_id": _RUN, "round": 1, "ordinal": 1, **change})
+
+
+def test_receipt_digest_detaches_nested_values_and_rejects_tampering():
+    original = _shot(warning_signatures=["fallback"])
+    sealed = custody.validate_measurement_receipt(original)
+    digest = custody.canonical_receipt_digest(dict(reversed(original.items())))
+    original["paired_samples"][0][1] = 1
+    original["warning_signatures"].clear()
+    assert sealed["paired_samples"] == [[20, 18], [21, 19]] and sealed["warning_signatures"] == ["fallback"]
+    assert digest == canonical_sha256(sealed) != custody.canonical_receipt_digest(original)
+    assert not custody.is_promotion_eligible_measurement(original, admitted_contract=_admission(sealed))
+
+
+@pytest.mark.parametrize(("field", "bad"), [
+    ("op_id", "different"), ("candidate_ref", f"refs/ergora/trials/{_RUN}/r1/m2"), ("candidate_commit", "HEAD"),
+    ("comparator_commit", "b" * 39), ("request_sha256", "bad"), ("package_sha256", "F" * 64),
+    ("contract_sha256", ""), ("workload_digest", None), ("hardware_class", ""), ("status", "running"),
+    ("scoring_window_digest", 123), ("producer_kind", "writer"), ("warning_signatures", "one"),
+    ("peak_hbm_gib", float("inf")), ("cleanup_confirmed", 1), ("quality_passed", 1),
+    ("metric", "not a metric"), ("unit", "a" * 65),
+    ("direction", "wrong"), ("paired_samples", [[10, True]]), ("paired_samples", [[float("nan"), 3]]),
+    ("paired_samples", [[0, 1]]), ("paired_samples", [[1]]), ("paired_samples", []), ("measured_gain", True),
+])
+def test_malformed_terminal_cannot_be_sealed_or_promoted(field, bad):
+    shot = _shot(**{field: bad})
+    with pytest.raises(ValueError, match="measurement|Measurement|paired_samples"):
+        custody.canonical_receipt_digest(shot)
+    assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=_CONTRACT)
+
+
+@pytest.mark.parametrize("producer", ["unverified_observation", "reviewer", "independent_reviewer", "reviewer_measurement"])
+def test_reviewer_or_unverified_origin_cannot_authorize_promotion_even_with_a_digest(producer):
+    shot = _shot(producer_kind=producer)
+    assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=_admission(shot))
+
+
+@pytest.mark.parametrize("producer", ["pinned_local_verifier", "host_collector_verified"])
+def test_gain_needs_an_authenticated_exact_receipt_and_is_recomputed_from_pairs(producer):
+    shot = _shot(producer_kind=producer, direction="at_least", paired_samples=[[1, 2], [3, 2.5]])
+    contract = _admission(shot, direction="at_least")
+    assert custody.is_promotion_eligible_measurement(shot, admitted_contract=contract)
+    assert not custody.is_promotion_eligible_measurement(shot, admitted_contract={**contract, "authenticated_receipts": {}})
+    unsigned = _shot(producer_kind=producer)
+    assert not custody.is_promotion_eligible_measurement(unsigned, admitted_contract=_CONTRACT)
+
+
+@pytest.mark.parametrize("field", [*_CONTRACT, "request_sha256", "package_sha256", "op_id", "producer_kind"])
+def test_every_frozen_identity_or_scoring_mismatch_blocks_gain(field):
+    shot = _shot()
+    assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=_admission(shot, **{field: "f" * 64}))
+
+
+def test_earlier_gain_on_the_same_commit_cannot_satisfy_a_later_shot():
+    win = _shot()
+    loss = _shot(2, number=2, paired_samples=[[18, 21]])
+    pins = {field: loss[field] for field in ("round", "ordinal", "candidate_ref")}
+    contract = _admission(win, loss, **pins)
+    assert not custody.is_promotion_eligible_measurement(win, admitted_contract=contract)
+    assert not custody.is_promotion_eligible_measurement(loss, admitted_contract=contract)
+    for field, value in (*pins.items(), ("round", True), ("ordinal", 1.0)):
+        assert not custody.is_promotion_eligible_measurement(win, admitted_contract=_admission(win, **{field: value}))
+    request = custody.validate_measure_request(_REQUEST, run_id=_RUN, round=2, ordinal=2)
+    assert win["request_sha256"] == loss["request_sha256"] == request["request_sha256"]
+    selected = _admission(win, loss, operation_key=request["operation_key"], request_sha256=request["request_sha256"])
+    assert not custody.is_promotion_eligible_measurement(win, admitted_contract=selected)
+    assert custody.is_promotion_eligible_measurement(win, admitted_contract={**selected, "operation_key": win["op_id"]})
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "oom"}, {"status": "numerical_rejected"}, {"status": "infra_failed"}, {"status": "timed_out"},
+    {"status": "incomplete"}, {"quality_passed": False}, {"cleanup_confirmed": False}, {"profiled": True},
+    {"paired_samples": [[21, 21]]}, {"paired_samples": [[20, 21]]},
+])
+def test_only_complete_verified_improvement_is_eligible(change):
+    shot = {**_shot(), **change}
+    assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=_admission(shot))
+
+
+@pytest.mark.parametrize("missing", ["metric", "unit", "direction", "paired_samples", "profiled", "quality_passed",
+                                      "cleanup_confirmed"])
+def test_missing_proof_cannot_be_inferred_from_a_success_status(missing):
+    shot = _shot()
+    del shot[missing]
+    contract = _admission(shot)
+    assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=contract)
+    replay = custody.evaluate_measurement_stagnation([shot], admitted_contract=contract)
+    assert replay["comparable_non_improvements"] == 0
+
+
+def test_cohort_replay_separates_scientific_streaks_and_deduplicates_operations():
+    first = _shot(1, candidate="d" * 40, paired_samples=[[20, 20]])
+    second = _shot(2, paired_samples=[[20, 22]])
+    wall = [_shot(i, status="oom") for i in (3, 4)]
+    rejected = [_shot(i, status="numerical_rejected") for i in (5, 6)]
+    failures = [_shot(i, status=status) for i, status in enumerate(("infra_failed", "timed_out", "incomplete"), 7)]
+    winner = _shot(1, number=2)
+    admission = _admission(first, second, *wall, *rejected, *failures, winner)
+    replay = [first, first, second, *wall, *failures]
+    stats = custody.evaluate_measurement_stagnation(replay, admitted_contract=admission)
+    assert stats["comparable_non_improvements"] == 2 and stats["oom_streak"] == 2
+    assert stats["numerical_rejection_streak"] == 0 and stats["excluded_infra_count"] == 3
+    advisory = stats["stagnation_advisory"]
+    assert advisory["advisory_only"] and advisory["recommended_action"] == "ergora-design-council"
+    assert advisory["triggering_receipt_sha256"] == canonical_sha256(second)
+    assert advisory["key"] == canonical_sha256([stats["cohort_id"], canonical_sha256(second)])
+    assert custody.evaluate_measurement_stagnation([first, second], admitted_contract=admission)["stagnation_advisory"] == advisory
+    assert custody.evaluate_measurement_stagnation(replay, admitted_contract=admission, threshold=3)["stagnation_advisory"] is None
+    stats = custody.evaluate_measurement_stagnation([*replay, *rejected], admitted_contract=admission)
+    assert stats["oom_streak"] == 0 and stats["numerical_rejection_streak"] == 2
+    stats = custody.evaluate_measurement_stagnation([*replay, winner], admitted_contract=admission)
+    assert stats["comparable_non_improvements"] == 0 and stats["stagnation_advisory"] is None
+    with pytest.raises(ValueError, match="Conflicting terminal"):
+        custody.evaluate_measurement_stagnation([first, {**first, "status": "oom"}], admitted_contract=admission)
+    with pytest.raises(ValueError, match="threshold"):
+        custody.evaluate_measurement_stagnation([], admitted_contract=admission, threshold=False)
+
+
+@pytest.mark.parametrize("field", ["comparator_commit", "workload_digest", "evaluator_digest", "comparison_policy_digest",
+                                   "hardware_class", "scoring_window_digest"])
+def test_returning_to_a_prior_cohort_does_not_revive_its_streak(field):
+    first = _shot(1, paired_samples=[[20, 20]])
+    change = {**_shot(2), field: "f" * 64}
+    last = _shot(3, paired_samples=[[20, 23]])
+    stats = custody.evaluate_measurement_stagnation([first, change, last], admitted_contract=_admission(first, change, last))
+    assert stats["comparable_non_improvements"] == 1 and stats["stagnation_advisory"] is None
+
+
+def test_unverified_or_incomplete_measurement_is_neither_a_gain_nor_a_regression():
+    bad = [_shot(1, producer_kind="unverified_observation"), _shot(2, cleanup_confirmed=False),
+           _shot(3, quality_passed=False), _shot(4, profiled=True), _shot(5, candidate=_CONTRACT["comparator_commit"])]
+    unknown = _shot(6)
+    no_pairs = _shot(7)
+    del no_pairs["paired_samples"]
+    bad.append(no_pairs)
+    stats = custody.evaluate_measurement_stagnation([*bad, unknown], admitted_contract=_admission(*bad))
+    assert stats["comparable_non_improvements"] == 0 and stats["stagnation_advisory"] is None
+
+
+def test_challenge_dedup_uses_only_authenticated_canonical_controls_and_one_hold_per_sprint():
+    refs = {"x": "control", "control": "control"}
+    first = _card(_challenge("x", "control", "control", "unresolved"), authenticated_refs=refs)
+    assert first and first["evidence_refs"] == ["control", "x"]
+    rephrased = _challenge("control", "x", subject="Parity tolerance", claim="Null comparison\nfailed.",
+                           requested_change="Reassess error bars.")
+    second = _card(rephrased, authenticated_refs=refs)
+    assert second and first["dedup_key"] == second["dedup_key"]
+    assert first["challenge_sha256"] != second["challenge_sha256"]
+    assert _card(rephrased, authenticated_refs=refs, seen_keys=[first["dedup_key"]]) is None
+    assert _card(_challenge("control", subject="other"), sprint_challenge_used=True) is None
+    assert _card(_challenge("control", contract_sha256="d" * 64)) is None
+
+
+def test_prose_only_never_holds_and_salvage_requires_a_resolved_reference():
+    assert _card({}) is None
+    for response in (_challenge(), _challenge("writer-assertion")):
+        challenge = custody.validate_assumption_challenge(response, authenticated_refs={"control": "control"})
+        assert challenge and challenge["advisory_only"] and challenge["evidence_refs"] == []
+        assert _card(response) is None
+    with pytest.raises(ValueError, match="authenticated measurement_ref"):
+        _card({**_challenge("control"), "salvageable_candidate": {"measurement_ref": "unknown"}})
+
+
+def test_candidate_measurement_and_contradictory_control_roles_are_not_interchangeable():
+    refs = {"null-run": "control", "rejected-shot": "measurement"}
+    assert _card(_challenge("rejected-shot"), authenticated_refs=refs) is None
+    for ref in refs:
+        swapped = {**_challenge(ref), "salvageable_candidate": {"measurement_ref": "null-run"}}
+        with pytest.raises(ValueError, match="authenticated measurement_ref"):
+            _card(swapped, authenticated_refs=refs)
+    with pytest.raises(ValueError, match="typed inventory"):
+        _card(_challenge("rejected-shot"), authenticated_refs=set(refs))
+
+
+@pytest.mark.parametrize("subject", ["nan_inf", "dirty_tree", "commit_mismatch", "oom_safety", "NaN/Inf", "OOM-safety"])
+def test_safety_conditions_are_never_negotiable(subject):
+    with pytest.raises(ValueError, match="immutable safety"):
+        _card(_challenge("control", subject=subject))
+
+
+def test_review_bypass_truth_table():
+    head = _CONTRACT["comparator_commit"]
+    for admitted, same, held, final, pending, clean in itertools.product((False, True), repeat=6):
+        skip = custody.should_skip_milestone_review(
+            admitted_optimization_sprint=admitted, round_end_head=head if same else _REQUEST["candidate_commit"],
+            incumbent_commit=head, has_held_challenge=held, is_final_delivery=final, needs_reconciliation=pending,
+            workspace_clean=clean,
+        )
+        assert skip is ((admitted, same, held, final, pending, clean) == (True, True, False, False, False, True))
+    assert not custody.should_skip_milestone_review(
+        admitted_optimization_sprint=True, round_end_head=None, incumbent_commit=None, has_held_challenge=False,
+        is_final_delivery=False, needs_reconciliation=False, workspace_clean=True,
+    )
