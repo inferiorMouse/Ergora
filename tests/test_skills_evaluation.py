@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from fixtures import autopilot_support as persistence
+from fixtures.git_support import init_git_repo
 
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
@@ -181,10 +182,35 @@ def test_evaluation_suite_read_requires_frozen_manifest_identity(skill_project):
     assert evaluation.listing(state, "demo")["runs"] == []
 
 
+def _run_fixture_evaluator_in_process(monkeypatch, scorer):
+    """Run the same test-owned scorer and retain the exact streams consulted by archive verification."""
+    import io
+    import runpy
+
+    def process(argv, cwd, output, timeout, stdin, **options):
+        assert list(argv) == [str(Path(sys.executable).resolve()), str(scorer)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with monkeypatch.context() as streams:
+            streams.setattr(sys, "stdin", io.StringIO(stdin))
+            streams.setattr(sys, "stdout", stdout)
+            streams.setattr(sys, "stderr", stderr)
+            try:
+                runpy.run_path(str(scorer), run_name="__main__")
+            except SystemExit as exit_status:
+                assert exit_status.code == 0
+        result = _reported_outcome(output, stdout.getvalue())
+        (output / "stdin.txt").write_text(stdin, encoding="utf-8", newline="\n")
+        (output / "stderr.txt").write_text(stderr.getvalue(), encoding="utf-8", newline="\n")
+        return result
+
+    monkeypatch.setattr(evaluation.processes, "run", process)
+
+
 @pytest.mark.parametrize("changed", ["snapshot", "split", "missing-result", "result-bytes", "summary",
                                      "skill", "case-input", "input-bytes"])
 def test_adoption_requires_matching_original_evaluation_archive(skill_project, monkeypatch, changed):
-    state, _, source, baseline, suite = skill_project
+    state, repo, source, baseline, suite = skill_project
+    _run_fixture_evaluator_in_process(monkeypatch, repo / "evaluate.py")
     skill = source / "SKILL.md"
     skill.write_text(skill.read_text().replace("BASELINE", "IMPROVED"))
     candidate = skill_assets.import_bundle(state, "demo", source)
@@ -238,7 +264,7 @@ def test_adoption_requires_matching_original_evaluation_archive(skill_project, m
 
 
 @pytest.mark.parametrize("drift", [None, "provider", "model", "cost_unit", "missing"])
-def test_pinned_rsi_execution_identity_gates_adoption_and_cost_units(skill_project, drift):
+def test_pinned_rsi_execution_identity_gates_adoption_and_cost_units(skill_project, monkeypatch, drift):
     state, repo, source, baseline, _ = skill_project
     identity = {"provider": "controlled-provider", "model": "controlled-model", "cost_unit": "USD"}
     scorer = repo / "identity-scorer.py"
@@ -256,6 +282,7 @@ if improved and request["case"] == "validation" and drift:
         result["execution_identity"][drift] = "changed"
 print(json.dumps(result))
 ''', encoding="utf-8")
+    _run_fixture_evaluator_in_process(monkeypatch, scorer)
     suite = evaluation.register(state, "demo", {"schema_version": 1, "evaluator_argv": [sys.executable, str(scorer)],
         "evaluator_files": [str(scorer)], "timeout_seconds": 5, "minimum_gain": .1, "max_reported_cost": 1,
         "execution_identity": identity,
@@ -524,7 +551,7 @@ def _reported_outcome(output, raw, *, status="succeeded"):
 @pytest.mark.parametrize("cost,returncode,expected_status", [
     (0, 0, "failed"), (.25, 0, "failed"), (None, 0, "failed"), (2, 0, "budget_exhausted"), (.25, 2, "failed"),
 ])
-def test_unevaluable_local_process_keeps_report_and_blocks_adoption(skill_project, cost, returncode, expected_status):
+def test_unevaluable_local_process_keeps_report_and_blocks_adoption(skill_project, monkeypatch, cost, returncode, expected_status):
     state, repo, source, baseline, original = skill_project
     skill_file = source / "SKILL.md"
     skill_file.write_text(skill_file.read_text().replace("BASELINE", "IMPROVED"))
@@ -542,6 +569,9 @@ if request["case"]["split"] == "validation" and "IMPROVED" in Path(request["skil
     sys.exit({returncode})
 print({scored_response!r})
 ''', encoding="utf-8")
+    # Keep the nonzero exit on the real process boundary, including its original stderr.
+    if returncode == 0:
+        _run_fixture_evaluator_in_process(monkeypatch, scorer)
     manifest = {key: value for key, value in original["manifest"].items() if key not in ("file_sha256", "path_bindings")}
     manifest.update(evaluator_argv=[sys.executable, str(scorer)], evaluator_files=[str(scorer)])
     suite = evaluation.register(state, "demo", manifest)
@@ -1231,14 +1261,10 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
 
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
     variant = getattr(request, "param", None)
     if variant == "template-forge":
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
-        (repo / "model.py").write_text("value = 1\n", encoding="utf-8")
-        subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+        request.getfixturevalue("source_task_mcp")
+    init_git_repo(repo, {"model.py": "value = 1\n"}, message="init")
     projects.create(state, "demo", repo)
     installed, optional_nodes = _install_observer_workflow(state, tmp_path, variant)
     selected_benchmark = variant == "benchmark"
@@ -1315,6 +1341,8 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
         options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if variant == "template-forge":
         config["workspace_dir"] = str(repo)
+    else:
+        config["mode"] = "text-only"
     run = engine.start_run(state, raw_config=config, options=options)
     if run["status"] == "awaiting_acceptance":
         run = engine.decide_run(state, run["run_id"], "approve",
@@ -1343,6 +1371,132 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     return state, run, digest, suite, cli
 
 
+def _patch_inference_connection(monkeypatch, cli, send):
+    """Keep the CLI's HTTPS framing and JSON parsing, with no network traffic."""
+    from io import BytesIO
+
+    class Connection:
+        def __init__(self, url, *, timeout):
+            assert timeout > 0 and url.scheme == "https"
+            self.url = url
+            self.sock = None
+
+        def connect(self):
+            self.sock = SimpleNamespace(shutdown=lambda how: None)
+
+        def request(self, method, path, payload, headers):
+            assert self.sock is not None and method == "POST" and path == self.url.path
+            assert headers == {"Content-Type": "application/json"}
+            data = json.loads(payload)
+            host = "observer.invalid" if data["operation"] == "observe" else "replay.invalid"
+            assert self.url.hostname == host
+            self.body = BytesIO(json.dumps(send(f"https://{host}{path}", data), allow_nan=False).encode())
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=self.body.read)
+
+        def close(self):
+            self.sock = None
+
+    monkeypatch.setattr(cli, "direct_https", Connection)
+
+
+def _ratchet_inference(run, digest, change, seen):
+    def send(data):
+        if data["operation"] == "observe":
+            assert data["snapshot"] == digest
+            assert not {"suite", "cases"} & data.keys()
+            assert data["files"] and any(e["event"] == "run_completed" for e in data["telemetry"]["events"])
+            patch = {"path": "instructions.md", "before": "Redundant rule.", "after": ""}
+            if change in {"add", "remove"}:
+                patch = {"operation": change, "optional_node": "explain"}
+            elif change == "format":
+                patch["after"] = "Redundant rule!"
+            elif change == "quality":
+                patch["after"] = "Use the correct answer."
+            elif change == "break":
+                patch["after"] = "Drop holdout."
+            elif change == "verifier":
+                patch["path"] = "suite.json"
+            response = {"run": run["run_id"], "snapshot": digest, "patch": patch}
+            if change == "self":
+                response["approve"] = True
+        else:
+            path, prompt = data["instance"], data["prompt"]
+            seen.append(path)
+            if path == "root/review":
+                assert "produced-value" in prompt
+                response = {"summary": "verified", "artifacts": {"response": "valid"}, "decision": "approve"}
+                if "malformed-value" in prompt:
+                    response["decision"] = "request-changes"
+            else:
+                malformed = "Drop holdout." in prompt and '"holdout"' in prompt
+                response = {"summary": "produced-value", "artifacts": {"response": "malformed-value" if malformed else "valid"}}
+                if "Use the correct answer." in prompt:
+                    response["artifacts"]["response"] = "correct answer"
+        return {"response": response, "tokens": data["max_total_tokens"] if change == "over-budget" and seen else 10}
+
+    return send
+
+
+def _interrupt_ledger_append(monkeypatch):
+    # Interrupt the real append after publication and a prefix of the terminal record.
+    original_open = Path.open
+    def interrupt_append(path, mode="r", *args, **kwargs):
+        stream = original_open(path, mode, *args, **kwargs)
+        if path.name == "observer-results.jsonl" and mode == "a+b":
+            write = stream.write
+            def partial(data):
+                write(data[:15])
+                raise OSError("Lost acknowledgement during ledger append")
+            stream.write = partial
+        return stream
+    monkeypatch.setattr(Path, "open", interrupt_append)
+
+
+def _check_interrupted_append(monkeypatch, state, verify, seen):
+    with monkeypatch.context() as fault:
+        _interrupt_ledger_append(fault)
+        with pytest.raises(OSError, match="Lost acknowledgement"):
+            verify()
+    assert seen.count("root/review") == 6
+    ledger, = state.root.rglob("observer-results.jsonl")
+    partial_row = ledger.read_bytes()
+    with pytest.raises(ValueError, match="conflict"):
+        verify(expected="f" * 64)
+    assert ledger.read_bytes() == partial_row
+
+
+def _check_selected_workflow_history(state, suite, ledger, decided):
+    from ergora.autopilot.coordination import engine, observer_input
+    from ergora.definitions import workflows
+    from ergora.improvement import rsi_policy
+
+    next_run = engine.start_run(state, raw_config={"project": "demo", "workflow": decided["workflow"],
+        "workflow_version": decided["version"], "goal": "Use selected revision", "auto_accept": True, "mode": "text-only"},
+        options=engine.StartOptions(clock=itertools.count(1_000_000.0, 20.0).__next__))
+    assert next_run["status"] == "completed"
+
+    def keep(request):
+        assert request["snapshot"] == decided["selected_digest"] and request["history"] == [decided]
+        request["history"].clear()
+        return {"tokens": 1, "response": {"run": request["run"], "snapshot": request["snapshot"], "patch": None}}
+    second = rsi_policy.observe(state, "demo", next_run["run_id"], decided["selected_digest"], suite,
+                                wall_share=1, cost_share=.5, read=observer_input.read, send=keep)
+    assert [json.loads(line) for line in ledger.read_bytes().splitlines()] == [decided, second]
+    assert second["reason"] == "Observer proposed no change"
+    installed = workflows.library(state.root)
+    selected = installed.get(decided["workflow"], decided["version"])
+    newer = {**selected["definition"], "version": "2.0.0"}
+    current = installed.revise(decided["workflow"], decided["version"], decided["selected_digest"], newer, publish=True)
+    old_run = engine.start_run(state, raw_config={"project": "demo", "workflow": decided["workflow"],
+        "workflow_version": decided["version"], "goal": "Check the previously selected revision", "auto_accept": True, "mode": "text-only"},
+        options=engine.StartOptions(clock=itertools.count(1_000_000.0, 20.0).__next__))
+    stale = rsi_policy.observe(state, "demo", old_run["run_id"], decided["selected_digest"], suite,
+                               wall_share=1, cost_share=.5, read=observer_input.read, send=keep)
+    assert stale["selected_digest"] == current["digest"] and stale["reason"] == "Stale selected workflow head"
+
+
 @pytest.mark.parametrize(("observer_run", "change", "verdict"), [
     ("remove", "remove", "promote"), (None, "delete", "promote"), ("add", "add", "no-change"),
     (None, "format", "no-change"), (None, "break", "no-change"), ("advisory", "delete", "no-change"),
@@ -1351,8 +1505,12 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     (None, "changed-telemetry", "no-change"), (None, "interrupted-append", "promote"),
     (None, "quality", "promote"), (None, "new-version", "no-change"),
 ], indirect=["observer_run"])
-def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monkeypatch, capsys):
-    state, run, digest, suite, cli = observer_run
+def test_observer_workflow_ratchet(observer_run, change, verdict, monkeypatch):
+    from ergora.agents.workflows import replay
+    from ergora.autopilot.coordination import observer_input
+    from ergora.improvement import rsi_policy
+
+    state, run, digest, suite, _ = observer_run
     spec = json.loads(suite.read_bytes())
     incumbent = digest
     if change == "quality":
@@ -1373,48 +1531,16 @@ def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monke
 
     unchanged = originals()
     seen = []
-    def send(endpoint, data):
-        if data["operation"] == "observe":
-            assert data["snapshot"] == digest
-            assert not {"suite", "cases"} & data.keys()
-            assert data["files"] and any(e["event"] == "run_completed" for e in data["telemetry"]["events"])
-            patch = {"path": "instructions.md", "before": "Redundant rule.", "after": ""}
-            if change in {"add", "remove"}:
-                patch = {"operation": change, "optional_node": "explain"}
-            elif change == "format":
-                patch["after"] = "Redundant rule!"
-            elif change == "quality":
-                patch["after"] = "Use the correct answer."
-            elif change == "break":
-                patch["after"] = "Drop holdout."
-            elif change == "verifier":
-                patch["path"] = "suite.json"
-            response = {"run": run["run_id"], "snapshot": digest, "patch": patch}
-            if change == "self":
-                response["approve"] = True
-        else:
-            assert endpoint == spec["replay_endpoint"]
-            path, prompt = data["instance"], data["prompt"]
-            seen.append(path)
-            if path == "root/review":
-                assert "produced-value" in prompt
-                response = {"summary": "verified", "artifacts": {"response": "valid"}, "decision": "approve"}
-                if "malformed-value" in prompt:
-                    response["decision"] = "request-changes"
-            else:
-                malformed = "Drop holdout." in prompt and '"holdout"' in prompt
-                response = {"summary": "produced-value", "artifacts": {"response": "malformed-value" if malformed else "valid"}}
-                if "Use the correct answer." in prompt:
-                    response["artifacts"]["response"] = "correct answer"
-        return {"response": response, "tokens": data["max_total_tokens"] if change == "over-budget" and seen else 10}
+    send = _ratchet_inference(run, digest, change, seen)
 
-    monkeypatch.setattr(cli, "_observer_request", send)
-    args = ["--home", str(state.root), "run", "retrospective"]
-    def command(arguments):
-        assert cli.main(args + arguments) == 0
-        return json.loads(capsys.readouterr().out)
-    observed = command(["observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
-                        "--endpoint", "https://observer.invalid/model", "--wall-share", "1", "--cost-share", "0.001" if change == "over-budget" else "0.5"])
+    def replay_case(manifest, case, directory, budget, limits):
+        assert limits["endpoint"] == spec["replay_endpoint"]
+        return replay.run_case(manifest, case, directory, replay.ReplayRequest(budget, limits), send=send)
+
+    observed = rsi_policy.observe(
+        state, "demo", run["run_id"], digest, suite, wall_share=1,
+        cost_share=.001 if change == "over-budget" else .5, read=observer_input.read, send=send,
+    )
     if "verdict" in observed:
         if change == "delete":
             assert "independent required reviewer" in observed["reason"]
@@ -1430,49 +1556,29 @@ def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monke
         if change == "changed-suite":
             suite.write_bytes(original_suite + b"\n")
             original_suite = suite.read_bytes()
-        verify = ["verify", "demo", "--proposal", observed["proposal"], "--suite", str(suite),
-                  "--expected-best", "f" * 64 if change == "stale" else digest]
+        def verify(source=suite, expected="f" * 64 if change == "stale" else digest):
+            return rsi_policy.verify(state, "demo", observed["proposal"], source, expected,
+                                     read=observer_input.read, replay=replay_case)
+
         if change == "changed-telemetry":
             events = persistence.events(run_dir)
             events[0]["details"]["diagnostics"].append({"message": "Different observation"})
             persistence.replace_events(run_dir, events)
             unchanged = originals()
         if change == "interrupted-append":
-            # Interrupt the real append after publication and a prefix of the terminal record.
-            original_open = Path.open
-            def interrupt_append(path, mode="r", *args, **kwargs):
-                stream = original_open(path, mode, *args, **kwargs)
-                if path.name == "observer-results.jsonl" and mode == "a+b":
-                    write = stream.write
-                    def partial(data):
-                        write(data[:15])
-                        raise OSError("Lost acknowledgement during ledger append")
-                    stream.write = partial
-                return stream
-            with monkeypatch.context() as fault:
-                fault.setattr(Path, "open", interrupt_append)
-                assert cli.main(args + verify) != 0
-                capsys.readouterr()
-            assert seen.count("root/review") == 6
-            ledger, = state.root.rglob("observer-results.jsonl")
-            partial_row = ledger.read_bytes()
-            assert cli.main(args + verify[:-1] + ["f" * 64]) != 0
-            assert "conflict" in capsys.readouterr().err.lower()
-            assert ledger.read_bytes() == partial_row
-        decided = command(verify)
+            _check_interrupted_append(monkeypatch, state, verify, seen)
+        decided = verify()
         ledger, = state.root.rglob("observer-results.jsonl")
         settled = ledger.read_bytes()
-        assert command(verify) == decided
+        assert verify() == decided
         assert ledger.read_bytes() == settled
         if change in {"delete", "stale", "changed-suite"}:
             other_suite = suite.with_name("other-suite.json")
             other_suite.write_bytes(original_suite.removesuffix(b"\n") if change == "changed-suite" else original_suite + b"\n")
             other_best = decided["selected_digest"] if change != "changed-suite" else "f" * 64
-            for option, value in (("--suite", str(other_suite)), ("--expected-best", other_best)):
-                conflict = verify.copy()
-                conflict[conflict.index(option) + 1] = value
-                assert cli.main(args + conflict) != 0
-                assert "conflict" in capsys.readouterr().err.lower()
+            for conflict in ({"source": other_suite}, {"expected": other_best}):
+                with pytest.raises(ValueError, match="conflict"):
+                    verify(**conflict)
                 assert ledger.read_bytes() == settled
     assert decided["verdict"] == verdict, decided
     assert suite.read_bytes() == original_suite and originals() == unchanged
@@ -1495,34 +1601,55 @@ def test_observer_cli_full_workflow_ratchet(observer_run, change, verdict, monke
     ledger, = state.root.rglob("observer-results.jsonl")
     assert [json.loads(line) for line in ledger.read_bytes().splitlines()] == [decided]
     if change == "delete" and verdict == "promote":
-        from ergora.autopilot.coordination import engine, observer_input
-        from ergora.improvement import rsi_policy
+        _check_selected_workflow_history(state, suite, ledger, decided)
 
-        next_run = engine.start_run(state, raw_config={"project": "demo", "workflow": decided["workflow"],
-            "workflow_version": decided["version"], "goal": "Use selected revision", "auto_accept": True},
-            options=engine.StartOptions(clock=itertools.count(1_000_000.0, 20.0).__next__))
-        assert next_run["status"] == "completed"
-        from ergora.definitions import workflows
 
-        def keep(request):
-            assert request["snapshot"] == decided["selected_digest"] and request["history"] == [decided]
-            request["history"].clear()
-            return {"tokens": 1, "response": {"run": request["run"], "snapshot": request["snapshot"], "patch": None}}
-        second = rsi_policy.observe(state, "demo", next_run["run_id"], decided["selected_digest"], suite,
-                                    wall_share=1, cost_share=.5, read=observer_input.read, send=keep)
-        assert [json.loads(line) for line in ledger.read_bytes().splitlines()] == [decided, second]
-        assert second["reason"] == "Observer proposed no change"
-        installed = workflows.library(state.root)
-        selected = installed.get(decided["workflow"], decided["version"])
-        newer = {**selected["definition"], "version": "2.0.0"}
-        current = installed.revise(decided["workflow"], decided["version"], decided["selected_digest"], newer, publish=True)
-        old_run = engine.start_run(state, raw_config={"project": "demo", "workflow": decided["workflow"],
-            "workflow_version": decided["version"], "goal": "Check the previously selected revision", "auto_accept": True},
-            options=engine.StartOptions(clock=itertools.count(1_000_000.0, 20.0).__next__))
-        stale = rsi_policy.observe(state, "demo", old_run["run_id"], decided["selected_digest"], suite,
-                                   wall_share=1, cost_share=.5, read=observer_input.read, send=keep)
-        assert stale["selected_digest"] == current["digest"] and stale["reason"] == "Stale selected workflow head"
+@pytest.mark.parametrize("interrupted", [False, True], ids=["stale", "interrupted-append"])
+def test_observer_cli_verify_retries_and_conflicts(observer_run, interrupted, monkeypatch, capsys):
+    state, run, digest, suite, cli = observer_run
+    seen = []
+    send = _ratchet_inference(run, digest, "delete", seen)
+    _patch_inference_connection(monkeypatch, cli, lambda url, data: send(data))
+    args = ["--home", str(state.root), "run", "retrospective"]
+    assert cli.main([*args, "observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
+                     "--endpoint", "https://observer.invalid/model", "--wall-share", "1", "--cost-share", "0.5"]) == 0
+    proposal = json.loads(capsys.readouterr().out)["proposal"]
+    stale = "f" * 64
+    expected, conflict = (digest, stale) if interrupted else (stale, digest)
 
+    def verify(best):
+        return cli.main([*args, "verify", "demo", "--proposal", proposal, "--suite", str(suite), "--expected-best", best])
+
+    def reject_conflict(ledger, before):
+        assert verify(conflict) != 0
+        assert "conflict" in capsys.readouterr().err.lower()
+        assert ledger.read_bytes() == before
+
+    if interrupted:
+        with monkeypatch.context() as fault:
+            _interrupt_ledger_append(fault)
+            assert verify(expected) != 0
+            assert "Lost acknowledgement" in capsys.readouterr().err
+        assert seen.count("root/review") == 6
+        ledger, = state.root.rglob("observer-results.jsonl")
+        partial = ledger.read_bytes()
+        assert len(partial) == 15
+        reject_conflict(ledger, partial)
+
+    assert verify(expected) == 0
+    decided = json.loads(capsys.readouterr().out)
+    assert decided["verdict"] == ("promote" if interrupted else "no-change")
+    if not interrupted:
+        assert "Stale expected incumbent" in decided["reason"]
+        assert decided["selected_digest"] == digest
+    ledger, = state.root.rglob("observer-results.jsonl")
+    settled = ledger.read_bytes()
+    assert [json.loads(line) for line in settled.splitlines()] == [decided]
+    assert verify(expected) == 0
+    assert json.loads(capsys.readouterr().out) == decided
+    assert ledger.read_bytes() == settled
+    reject_conflict(ledger, settled)
+    assert seen.count("root/review") == (6 if interrupted else 0)
 
 
 @pytest.mark.parametrize("observer_run", ["single-leaf"], indirect=True)
@@ -1685,8 +1812,8 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
     def no_job(*args, **kwargs):
         pytest.fail("Observer or replay attempted live job dispatch")
     monkeypatch.setattr(graph_execution._GraphRun, "reserve_tool", no_job)
-    monkeypatch.setattr(job_tool, "_runner", no_job)
-    monkeypatch.setattr(cli, "_observer_request", send)
+    monkeypatch.setattr(job_tool, "get_job_runner", no_job)
+    _patch_inference_connection(monkeypatch, cli, send)
     args = ["--home", str(state.root), "run", "retrospective"]
     assert cli.main([*args, "observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/model", "--wall-share", "1", "--cost-share", "0.5"]) == 0
@@ -1777,7 +1904,7 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeyp
             return {"response": {"run": run["run_id"], "snapshot": digest, "patch": patch}, "tokens": 10}
         return {"response": cases[0]["required"]["result"], "tokens": 10, "model_revision": data["model_revision"]}
 
-    monkeypatch.setattr(cli, "_observer_request", send)
+    _patch_inference_connection(monkeypatch, cli, send)
     assert cli.main(["--home", str(state.root), "run", "retrospective", "observe", "demo",
                      "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1"]) == 0
@@ -1795,9 +1922,7 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeyp
     assert "capabilities outside data-only replay" in report["arms"]["baseline"]["error"]
 
 
-@pytest.mark.parametrize("observer_run", [None], indirect=True)
-@pytest.mark.parametrize("port", ["answer", "result"])
-def test_readonly_paired_replay_requires_producer_port(observer_run, port, monkeypatch, capsys):
+def _prepare_readonly_pair(observer_run, monkeypatch, port):
     state, run, digest, suite, cli = observer_run
     spec = json.loads(suite.read_bytes())
     response = json.dumps({"action": "reuse", "base": digest, "change": "Use the installed template.",
@@ -1818,21 +1943,36 @@ def test_readonly_paired_replay_requires_producer_port(observer_run, port, monke
             result = cases[0]["required"]["result"]
         return {"response": result, "tokens": 10, "model_revision": data["model_revision"]}
 
+    _patch_inference_connection(monkeypatch, cli, send)
+    return pairs
+
+
+def test_readonly_paired_replay_requires_producer_port(observer_run, monkeypatch, capsys):
+    state, run, digest, suite, cli = observer_run
+    _prepare_readonly_pair(observer_run, monkeypatch, "result")
+    assert cli.main(["--home", str(state.root), "run", "retrospective", "observe", "demo",
+                     "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
+                     "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1"]) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed["verdict"] == "no-change" and "must come from a producer" in observed["reason"]
+
+
+def test_observer_cli_observe_verify_ablate(observer_run, monkeypatch, capsys):
+    state, run, digest, suite, cli = observer_run
+    pairs = _prepare_readonly_pair(observer_run, monkeypatch, "answer")
+
     def command(*argv):
         assert cli.main(["--home", str(state.root), "run", "retrospective", *argv]) == 0
         return json.loads(capsys.readouterr().out)
 
-    monkeypatch.setattr(cli, "_observer_request", send)
     observed = command("observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                        "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1")
-    if port == "result":
-        assert observed["verdict"] == "no-change" and "must come from a producer" in observed["reason"]
-        return
     assert observed["proposal"], observed
-    verified = command("verify", "demo", "--proposal", observed["proposal"], "--suite", str(suite))
+    verified = command("verify", "demo", "--proposal", observed["proposal"], "--suite", str(suite),
+                       "--expected-best", digest)
     ledger, = state.root.rglob("observer-results.jsonl")
     archive = verified["ablation"]
-    monkeypatch.setattr(cli, "_observer_request", lambda *_: pytest.fail("Offline ablation invoked inference"))
+    monkeypatch.setattr(cli, "direct_https", lambda *a, **kw: pytest.fail("Offline ablation invoked inference"))
     report = command("ablate", "--suite", str(suite), "--archive", str(ledger.parent / archive["path"]),
                      "--archive-sha256", archive["sha256"])
     assert report["complete"] and report["units"]
@@ -1891,7 +2031,7 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
             result = {"summary": action, "artifacts": {"response": evidence}}
         return {"response": result, "tokens": 10, "model_revision": data["model_revision"]}
 
-    monkeypatch.setattr(cli, "_observer_request", send)
+    _patch_inference_connection(monkeypatch, cli, send)
     args = ["--home", str(state.root), "run", "retrospective"]
     def command(argv, code=0):
         status = cli.main(args + argv)
@@ -1909,12 +2049,15 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
     pin = row["ablation"]["sha256"]
     def offline(*args, **kwargs):
         pytest.fail("Readback invoked an inference service or replay")
-    monkeypatch.setattr(cli, "_observer_request", offline)
-    monkeypatch.setattr(cli, "_replay_workflow_case", offline)
+    from ergora.agents.workflows import replay
+
+    monkeypatch.setattr(cli, "direct_https", offline)
+    monkeypatch.setattr(replay, "run_case", offline)
     assert command(verify) == row
     args[1] = str(tmp_path / "unused-home")
     ablate = ["ablate", "--suite", str(suite), "--archive", str(archive), "--archive-sha256", pin]
     report = command(ablate, 1 if mode in {"missing-meter", "byte-cap", "last-budget", "broken-bypass"} else 0)
+    assert evaluation.ablation_report(suite, archive, pin) == report
     assert report["eligible"] == (mode in ("quality", "timing")), report
     assert not (tmp_path / "unused-home").exists()
     if not report["complete"]:

@@ -3,26 +3,31 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
 from fixtures import workflow_support
-from fixtures.autopilot_support import install_reader, record_native_failure, trial_review, workspace_reply
+from fixtures.autopilot_support import (
+    install_reader,
+    record_native_failure,
+    trial_review,
+    use_host_acceptance_abi,
+    workspace_reply,
+)
 from fixtures.git_support import init_git_repo
 
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import handoff
-from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.prompts import _task_context, _tasks, _tickets
-from ergora.autopilot.state import _projections, _store, external_ops
+from ergora.autopilot.state import _projections, _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
-from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
@@ -90,21 +95,50 @@ def install_trial_workflow(state, directory):
 
 
 @pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize("paths", [("root/plan", "root/execute", "root/review"),
-                                   ("root/design", "root/run-trial", "root/audit")], ids=["catalog", "custom"])
-def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, monkeypatch, paths, tmp_path):
-    state, repo, config = campaign
+@pytest.mark.parametrize("paths", [
+    ("root/plan", "root/execute", "root/review"),
+    ("root/design", "root/run-trial", "root/audit"),
+], ids=["catalog", "custom"])
+def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, monkeypatch, tmp_path, paths):
+    state, _, config = campaign
     if paths[0] == "root/design":
         config["workflow"] = install_trial_workflow(state, tmp_path / "workflow")
+    done, incumbent = _exercise_trial_restart(campaign, monkeypatch, paths)
+    assert done["working_incumbent_head"] == incumbent
+    packet = _check_training_handoff(state, done, incumbent)
+    if paths[0] == "root/design":
+        assert packet["payload"]["predecessor_stages"]["expected"] == ["design", "run-trial", "audit"]
+    review = done["leaves"][-1]
+    original = _agent_receipts.verify_agent_leaf(state, done, review)
+    assert original.dispatch_round == 4
+    prior = {**done, **done["round_history"][0]}
+    verify = run_delivery.verify_task_mcp_receipt
+    monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", lambda *a, **kw: {**verify(*a, **kw), "external_reads": {}})
+    with pytest.raises(ValueError, match="read receipt"):
+        _agent_receipts.verify_agent_leaf(state, prior, review)
+    _agent_receipts.verify_agent_leaf(state, done, review)
+
+
+def _check_training_handoff(state, done, incumbent):
+    packet = handoff.export_execution_handoff(state, done["run_id"], kind="training-experiment")
+    assert packet["working_incumbent_head"] == incumbent
+    assert packet["payload"]["proposed_candidate_summary"]["working_incumbent_head"] == incumbent
+    assert handoff.inspect_handoff(state, done["run_id"], packet["handoff_id"]) == packet
+    return packet
+
+
+def _exercise_trial_restart(campaign, monkeypatch, paths):
+    state, repo, config = campaign
     plans, heads, starts, writers = [], [], [], []
     baseline = git(repo, "rev-parse", "HEAD")
 
     def command(self, request):
         scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
-        if request.role == "experiment-planner":
+        role = request.role
+        if role == "experiment-planner":
             plans.append(scope)
             reply = {"summary": "Plan", "artifacts": {"response": "Measure"}}
-        elif request.role == "implementer":
+        elif role == "implementer":
             writers.append(scope)
             starts.append(git(repo, "rev-parse", "HEAD"))
             heads.append(starts[-1] if len(plans) == 3 else commit(repo, len(plans)))
@@ -135,12 +169,15 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
         with pytest.raises(RuntimeError, match="Interrupted after reset"):
             engine.advance_run(state, run["run_id"])
     assert git(repo, "rev-parse", "HEAD") == heads[0]
-    run = engine.advance_run(State(state.root), run["run_id"])
+    assert len(heads) == 2
+    state = State(state.root)
+    run = engine.advance_run(state, run["run_id"])
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     assert starts == [baseline, heads[0], heads[0], heads[0]]
-    assert [p["repo_view"]["commit"] for p in plans] == starts
+    assert [p["repo_view"]["commit"] for p in plans[1:]] == starts[1:]
     assert all(not w.get("repo_view") for w in writers)
-    assert run["initial_context"]["repo_view"]["commit"] == baseline
+    assert run["initial_context"]["workspace_baseline_head"] == baseline
+    assert plans[0]["repo_view"]["commit"] == run["initial_context"]["repo_view"]["commit"] == baseline
     assert tuple(leaf["path"] for leaf in run["leaves"]) == paths
     second = run["round_history"][1]["node_states"][paths[1]]
     assert list(plans[2]["external_artifacts"]) == [second["workspace_artifact"]["uri"]]
@@ -148,12 +185,13 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
         assert git(repo, "rev-parse", f"refs/ergora/abandoned/{run['run_id']}/r{number}") == heads[number - 1]
     assert run["round_history"][2]["settlement"]["candidate_disposition"] == "diagnostic_only"
     plan = _agent_receipts.verify_agent_leaf(state, {**run, **run["round_history"][2]}, run["leaves"][0])
-    ledger = json.loads(plan.task.split(b"Experiment Ledger (host-settled):\n")[1].splitlines()[0])
+    supplied, task = plan.supplied_input, plan.task
+    ledger = json.loads(task.split(b"Experiment Ledger (host-settled):\n")[1].splitlines()[0])
     assert [row["measured_candidate"] for row in ledger["trajectory"]] == heads[:2]
     assert ledger["working_incumbent_head"] == heads[0]
     assert ledger["prior_trial"]["sha256"] == second["workspace_artifact"]["sha256"]
-    assert not plan.supplied_input["leaf_envelope"]["upstream"]
-    assert not plan.supplied_input["leaf_envelope"].get("workspace_artifacts")
+    assert not supplied["leaf_envelope"]["upstream"]
+    assert not supplied["leaf_envelope"].get("workspace_artifacts")
     assert run["working_incumbent_head"] == git(repo, "rev-parse", "HEAD") == heads[0]
     assert not list(directory.glob("*rollback*json"))
     done = engine.decide_run(
@@ -163,19 +201,7 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
         engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
     )
     assert done["acceptance_report"]["working_incumbent_head"] == heads[0]
-    packet = handoff.export_execution_handoff(state, run["run_id"], kind="training-experiment")
-    assert packet["working_incumbent_head"] == heads[0]
-    assert packet["payload"]["proposed_candidate_summary"]["working_incumbent_head"] == heads[0]
-    assert handoff.inspect_handoff(state, run["run_id"], packet["handoff_id"]) == packet
-    review = done["leaves"][-1]
-    original = _agent_receipts.verify_agent_leaf(state, done, review)
-    assert original.dispatch_round == 4
-    prior = {**done, **done["round_history"][0]}
-    verify = run_delivery.verify_task_mcp_receipt
-    monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", lambda *a, **kw: {**verify(*a, **kw), "external_reads": {}})
-    with pytest.raises(ValueError, match="read receipt"):
-        _agent_receipts.verify_agent_leaf(state, prior, review)
-    _agent_receipts.verify_agent_leaf(state, done, review)
+    return done, heads[0]
 
 
 @pytest.mark.usefixtures("source_task_mcp")
@@ -317,7 +343,6 @@ def test_ten_round_ledger_pressure_and_frozen_allowance(campaign):
     assert ledger["falsified_constraints"][0]["round"] == 1
     assert "launch bound falsified" in plans[-1] and "short sequences" in plans[-1]
     assert [item["round"] for item in ledger["trajectory"]] == [6, 7, 8, 9]
-    from ergora.autopilot.state import _rounds
 
     original = {**run, "admission": {k: v for k, v in run["admission"].items() if k != "ledger_window"}}
     full = _rounds.experiment_ledger(original, 10, ledger["contract"])
@@ -352,18 +377,12 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
     attempt = "b" * 32
     drop, ident = ws_drops.create_round_evidence_dir(directory, 1, attempt, exclusive=True)
     (drop / "sample.log").write_bytes(b"sample one\rprogress\r\n## Embedded heading\nsample two\n")
+    use_host_acceptance_abi(monkeypatch)
     check = {
-        "argv": ["check"],
-        "isolation": "test",
-        "head": candidate,
-        "executed": True,
-        "passed": True,
-        "reason": "passed",
-        "exit_code": 0,
-        "timed_out": False,
-        "mutated_workspace": False,
+        "argv": ["/bin/sh", "-c", "printf 'first\nsecond'; printf warning >&2"],
+        "timeout_seconds": 10,
+        "expose_output": True,
     }
-    monkeypatch.setattr(ws_acceptance, "_run_acceptance_command", lambda *a, **kw: (check, "first\nsecond", "warning"))
     receipt, artifact = ws_capture.capture_round_evidence(
         directory,
         repo,
@@ -375,9 +394,10 @@ def test_capture_index_and_post_acceptance_failure(campaign, tmp_path, monkeypat
             start,
             drop,
             expected_drop_identity=ident,
-            acceptance_command={},
+            acceptance_command=check,
         ),
     )
+    assert receipt["acceptance_check"]["passed"] and receipt["acceptance_check"]["head"] == candidate
     lines = (directory / "artifacts/workspace" / artifact["handle"]["locator"]).read_text().splitlines()
     assert "## Section Index" in lines[:10] and "Cumulative Diff" not in "\n".join(lines)
     ranges = re.findall(r"^- L(\d+)-L(\d+) (.+)$", "\n".join(lines), re.M)
@@ -413,21 +433,18 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
     baseline = git(repo, "rev-parse", "HEAD")
     config.update(auto_accept=True, budget={"max_rounds": 1})
     if case.endswith("check"):
-        config["acceptance_command"] = {"argv": ["check"]}
-        monkeypatch.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda ws: (True, None))
+        use_host_acceptance_abi(monkeypatch)
+        config["acceptance_command"] = {"argv": ["/bin/sh", "-c", "exit 1" if case == "failed_check" else "exit 0"]}
 
-        def acceptance(directory, request, workspace, end, context):
-            spec = context["acceptance_spec"]
-            check = ws_acceptance._acceptance_base_receipt(spec, end)
-            check.update(
-                executed=True, sandboxed=True, passed=case != "failed_check", exit_code=1 if case == "failed_check" else 0,
-                reason="nonzero_exit:1" if case == "failed_check" else "passed", post_head=end,
-            )
-            if case == "unverified_check":
-                check["argv"] = ["other"]
-            return check, "", ""
+    if case == "unverified_check":
+        capture = ws_capture.capture_round_evidence
 
-        monkeypatch.setattr(ws_acceptance, "_run_acceptance_command", acceptance)
+        def capture_other_command(run_dir, workspace, request):
+            assert request.acceptance_command["argv"] == ["/bin/sh", "-c", "exit 0"]
+            command = {**request.acceptance_command, "argv": ["/bin/sh", "-c", "true"]}
+            return capture(run_dir, workspace, replace(request, acceptance_command=command))
+
+        monkeypatch.setattr(ws_capture, "capture_round_evidence", capture_other_command)
 
     def runner(req):
         if req["leaf"]["path"] == "root/execute":
@@ -446,6 +463,19 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
         assert not run.get("settlement")
         if case == "unverified_check":
             assert run["status"] == "needs_reconciliation"
+            writer = run["node_states"]["root/execute"]
+            receipt, _ = ws_seal.load_verified_round_capture(
+                _store.run_dir(state, run["run_id"]), instance="root/execute", agent_run_id=writer["last_run_id"],
+                expected_round=1, expected_start_head=baseline, expected_artifact_sha256=writer["workspace_artifact"]["sha256"],
+            )
+            check = receipt["acceptance_check"]
+            assert check["passed"] and check["sandboxed"] and check["executed"]
+            assert check["argv"] == ["/bin/sh", "-c", "true"]
+            admitted = run["admission"]["acceptance_command"]
+            assert admitted["argv"] == ["/bin/sh", "-c", "exit 0"]
+            with pytest.raises(ValueError, match="lacks matching sealed acceptance_command receipt"):
+                _completion.producer_acceptance_passed(receipt, admitted, "root/execute")
+            assert _completion.producer_acceptance_passed(receipt, {**admitted, "argv": check["argv"]}, "root/execute")
         else:
             assert run["status"] == "failed"
             assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
@@ -467,23 +497,12 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
 
 def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkeypatch):
     from ergora.autopilot.state import _events
-    from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
-    from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 
     state, repo, config = campaign
-    config.update(budget={"max_rounds": 2}, acceptance_command={"argv": ["check"]})
-    monkeypatch.setattr(ws_sandbox, "probe_acceptance_host_sandbox", lambda ws: (True, None))
+    use_host_acceptance_abi(monkeypatch)
+    check = ["/bin/sh", "-c", 'read -r line < model.py && test "$line" = "VALUE = 2"']
+    config.update(budget={"max_rounds": 2}, acceptance_command={"argv": check})
     baseline = git(repo, "rev-parse", "HEAD")
-
-    def acceptance(directory, request, workspace, end, context):
-        spec = context["acceptance_spec"]
-        failed = request.round_num == 1
-        check = ws_acceptance._acceptance_base_receipt(spec, end)
-        check.update(executed=True, sandboxed=True, passed=not failed, exit_code=1 if failed else 0,
-                     reason="nonzero_exit:1" if failed else "passed", post_head=end)
-        return check, "", ""
-
-    monkeypatch.setattr(ws_acceptance, "_run_acceptance_command", acceptance)
 
     def runner(req):
         if req["leaf"]["path"] == "root/execute":
@@ -497,6 +516,7 @@ def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkey
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert run["round"] == 2
+    assert run["settlement"]["candidate_disposition"] == "advance_incumbent"
     events = list(_events._iter_events(_store.run_dir(state, run["run_id"])))
     downgrades = [e for e in events if e["event"] == "trial_disposition_downgraded"]
     assert len(downgrades) == 1 and downgrades[0]["details"]["round"] == 1
@@ -567,7 +587,6 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
 ])
 def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys):
     from ergora.autopilot import supervisor
-    from ergora.autopilot.state import _rounds
     from ergora.interfaces.cli import main
 
     state, repo, config = campaign
@@ -614,6 +633,10 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         assert "stagnation_advisory" not in run
         if "advance" in sequence:
             assert run["working_incumbent_head"] != baseline
+        elif "invalid" in sequence:
+            assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
+            if sequence[:2] == ("discard", "discard"):
+                assert notices[0]["round"] == 2
 
 
 def test_stagnation_advisory_ignores_prose_keywords_on_valid_measured_discards(campaign):
@@ -690,7 +713,6 @@ def test_stagnation_advisory_counts_falsified_diagnostic_rounds_but_not_pure_pro
 
 def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None, require_file: tuple[str, str] | None = None):
     usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
-    argv, stdin_text = workspace_reply(request, reply, usage=usage)
     prefix = ""
     if drop_file is not None:
         name, text = drop_file
@@ -704,8 +726,7 @@ def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | Non
             f"actual = (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).read_text(encoding='utf-8'); "
             f"assert actual == {expected!r}, actual; "
         )
-    argv[2] = prefix + argv[2]
-    return argv, stdin_text
+    return workspace_reply(request, reply, usage=usage, prelude=prefix)
 
 
 @pytest.mark.usefixtures("source_task_mcp")
@@ -889,7 +910,18 @@ def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
         "escaped_duplicate_key", "escaped_oversized",
     ],
 )
-def test_external_wait_malformed_payloads_fail_with_invalid_external_wait(campaign, raw_response):
+def test_external_wait_malformed_payloads_fail_with_invalid_external_wait(raw_response):
+    document = {"artifacts": {"response": raw_response}}
+    with pytest.raises(ValueError, match="external_wait") as rejected:
+        external_ops.extract_agent_external_wait(document)
+    outcome = _outcomes.apply_external_wait(_outcomes.LeafOutcome(status="succeeded", summary="Done"), document)
+    assert outcome.status == "failed" and outcome.failure_kind == "invalid_external_wait"
+    assert outcome.external_wait_handoff is None
+    assert outcome.error == str(rejected.value) and outcome.failure_diagnostic == {"error": outcome.error}
+
+
+def test_invalid_external_wait_persists_failure_without_operation(campaign):
+    raw_response = '{"external_wait": null}'
     state, _, config = campaign
     config["budget"] = {"max_rounds": 1}
 
@@ -901,6 +933,10 @@ def test_external_wait_malformed_payloads_fail_with_invalid_external_wait(campai
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert run["status"] == "failed"
     assert run["node_states"]["root/execute"]["failure_kind"] == "invalid_external_wait"
+    _, persisted = _store.load_run_state(State(state.root), run["run_id"])
+    assert persisted["status"] == "failed"
+    assert persisted["node_states"]["root/execute"]["failure_kind"] == "invalid_external_wait"
+    assert "Invalid external_wait" in persisted["stop_reason"] == run["stop_reason"]
     with state.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM external_operations WHERE run_id=?", (run["run_id"],)).fetchone()[0] == 0
 
@@ -1261,7 +1297,6 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
 def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_writer):
     from ergora.autopilot.coordination import _scheduler
     from ergora.autopilot.inputs import _admission, _views
-    from ergora.autopilot.state import _rounds
     from ergora.definitions import graph_contracts
 
     state, extra, directory = base

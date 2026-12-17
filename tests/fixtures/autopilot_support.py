@@ -5,15 +5,55 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from fixtures import workflow_support
 
+from ergora.autopilot.state import _projections
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
 from ergora.storage.state import State
 
+RUN_FORMAT = {
+    "schema_version": 1, "kind": "autopilot-run", "dependency_graph_version": 2,
+    "render_policy": workflows.RENDER_POLICY, "projection_policy": _projections.PROJECTION_POLICY_V1,
+}
+DEMO_BASELINE_SHA = "a" * 64
+DEMO_SOURCE_SHA = "b" * 64
+DEMO_FLOW_MAP_RESPONSE = json.dumps(
+    {
+        "schema_version": 1,
+        "kind": "training-flow-map",
+        "baseline_sha256": DEMO_BASELINE_SHA,
+        "source_sha256": DEMO_SOURCE_SHA,
+        "map": "Step 1: forward -> backward -> optimizer overlap boundary verified",
+    },
+    sort_keys=True,
+)
+REVIEW_CONFIG = {"project": "demo-proj", "workflow": "engineering-review",
+                  "goal": "Review candidate changes", "auto_accept": True}
+CORRECTNESS = "root/correctness"
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
+
+
+def patch_supported_task_mcp_preflight(
+    monkeypatch, *, abi: int = 5, mock_mcp_available: bool = True, linux_platform: bool = True,
+) -> None:
+    """Simulate admission only. Native launch tests must probe the real kernel."""
+    from ergora.agents.backend_adapters import antigravity
+    from ergora.agents.mcp import scope
+    from ergora.runtime import landlock
+
+    if mock_mcp_available:
+        monkeypatch.setattr(scope, "check_available", lambda: None)
+    if linux_platform:
+        monkeypatch.setattr(antigravity, "sys", SimpleNamespace(platform="linux"))
+    probe = landlock.LandlockProbe(
+        supported=True, abi_version=abi, platform="linux", machine="x86_64",
+        handled_access_fs=landlock._abi_fs_mask(abi), reason=f"Simulated Linux Landlock ABI v{abi}",
+    )
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
 
 
 def use_host_acceptance_abi(monkeypatch):
@@ -123,6 +163,23 @@ def install_benchmark(state: State, stage: Path, capability: str = "job.local", 
     return workflow_support.ref(workflows.import_bundle(state, source), "workflow")
 
 
+def install_flow_workflow(state: State, stage: Path, *, reviewed: bool = False) -> str:
+    """Keep the nested flow/map address for prompt and checkpoint tests."""
+    flow = workflow_support.leaf("map", analysis_agent(state, stage, "performance-analyst"))
+    flow["role"] = "performance-analyst"
+    inner = workflow_support.definition("test-map-only", [flow])
+    installed = workflows.import_bundle(state, workflow_support.write_bundle(stage / inner["id"], inner))
+    nodes = [workflow_support.child("flow", workflow_support.ref(installed, "workflow"))]
+    if reviewed:
+        reviewers = workflows.install_preset(state, "training-optimization-loop")["agents"]
+        reviewer = next(item for item in reviewers if item["id"] == "ergora-measurement-reviewer")
+        nodes.append({**workflow_support.leaf("review", reviewer), "depends_on": ["flow"], "review_requirement": "required"})
+    identity = "test-reviewed-flow" if reviewed else "test-flow"
+    doc = workflow_support.definition(identity, nodes)
+    workflows.import_bundle(state, workflow_support.write_bundle(stage / identity, doc))
+    return identity
+
+
 def install_training_dag(state: State, stage: Path, *, require_flow_map: bool = True) -> str:
     """Install flow, parallel analysis, kernel assessment and required review leaves."""
     suffix = "" if require_flow_map else "-exploratory"
@@ -186,7 +243,9 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
-def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None):
+def workspace_reply(
+    request, reply, *, read=True, omit_last_byte=False, usage=None, list_workspace=False, prelude: str = "",
+):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
     init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
@@ -206,8 +265,18 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=No
         for args in reads:
             if args["path"].startswith("workspace/ws-"):
                 args["max_bytes"] = scope_doc["external_artifacts"][args["path"]]["handle"]["size_bytes"] - 1
+    discovery = ""
+    if list_workspace and mcp_argv:
+        # Exercise list -> read discovery in the provider process, without consulting host-side grant paths.
+        discovery = (
+            "listing = {'jsonrpc': '2.0', 'id': 'list-workspace', 'method': 'tools/call', 'params': {'name': 'list', 'arguments': {}}}; "
+            "p.stdin.write(json.dumps(listing) + '\\n'); p.stdin.flush(); "
+            "listed = json.loads(p.stdout.readline())['result']; "
+            "files = (listed.get('structuredContent') or json.loads(listed['content'][0]['text']))['files']; "
+            "req_uris.extend({'path': e['uri']} for e in files if e['uri'].startswith('workspace/')); "
+        )
     program = (
-        "import json, subprocess, sys; "
+        f"{prelude}import json, subprocess, sys; "
         "mcp_argv, req_uris, cid, init_ev, reply = "
         "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
         "sys.stdin.read(); "
@@ -220,6 +289,7 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=No
         "{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},"
         "]; "
         "[(p.stdin.write(json.dumps(c) + '\\n'), p.stdin.flush(), ('id' in c and p.stdout.readline())) for c in calls] if p else None; "
+        f"{discovery}"
         "[("
         "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': u}}) + '\\n'), "
         "p.stdin.flush(), "
@@ -242,13 +312,15 @@ def trial_review(candidate, comparator, disposition="advance_incumbent", *, cons
     })}}
 
 
-def record_native_failure(state: State, run: dict[str, Any], path: str, status: str) -> None:
+def record_native_failure(
+    state: State, run: dict[str, Any], path: str, status: str, *, digest: str | None = None,
+) -> None:
     node = run["node_states"][path]
     record = {
         "kind": "composition-agent-run",
         "project": run["project"],
         "id": node["last_run_id"],
-        "input_digest": node["last_input_digest"],
+        "input_digest": digest or node["last_input_digest"],
         "status": status,
     }
     with state.connect() as db:
@@ -311,3 +383,38 @@ def native_development_config(repo):
             "workspace_dir": str(repo), "budget": {"max_rounds": 1},
             "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
                         "allow_provider_switch": True, "backend_reason": "Local process fixture"}}
+
+
+def install_asymmetric_dag_workflow(
+    state: State,
+    tmp_path: Path,
+    workflow_id: str = "asymmetric-backfill-dag",
+    *,
+    slow_first: bool = False,
+) -> str:
+    agent = agents.import_bundle(state, workflow_support.EXAMPLES / "agents/architecture-reviewer")
+    agent_ref = workflow_support.ref(agent, "agent")
+    fast_a = workflow_support.leaf("fast-a", agent_ref)
+    fast_b = {**workflow_support.leaf("fast-b", agent_ref), "depends_on": ["fast-a"]}
+    slow_c = workflow_support.leaf("slow-c", agent_ref)
+    final_join = {**workflow_support.leaf("final-join", agent_ref), "depends_on": ["fast-b", "slow-c"]}
+    leaves = [slow_c, fast_a, fast_b, final_join] if slow_first else [fast_a, fast_b, slow_c, final_join]
+    doc = workflow_support.definition(workflow_id, leaves)
+    bundle_dir = workflow_support.write_bundle(tmp_path / f"{workflow_id}-bundle", doc, "Asymmetric DAG sliding-window test workflow.\n")
+    workflows.import_bundle(state, bundle_dir)
+    return workflow_id
+
+
+def prepare_review_inputs(state, run):
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.dispatch import _dispatch
+    from ergora.autopilot.policy import _types
+    from ergora.autopilot.state import _store
+
+    directory, frozen = _store.load_run_state(state, run["run_id"])
+    with _store.state_lock(directory):
+        tickets = _dispatch.prepare_tickets_locked(
+            _types.ExecContext(state, directory), frozen, frozen["leaves"], verify_leaves=_scheduler.verify_dispatch_leaves,
+        )
+    assert tickets
+    return tickets

@@ -12,12 +12,13 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import record_native_failure, trial_review
+from fixtures.autopilot_support import record_native_failure, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 
 import ergora.agents.mcp.resources as mcp_resources
@@ -50,6 +51,8 @@ from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import workflows as workflow_definitions
 from ergora.interfaces.cli import main as cli_main
+from ergora.runtime.process import subreaper
+from ergora.storage import git
 from ergora.storage.state import State
 
 pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
@@ -1502,7 +1505,11 @@ def published_snapshot(tmp_path: Path):
 @_LINUX_WORKSPACE
 def test_cached_snapshot_bypasses_live_precheck_and_materialization_margin(published_snapshot, monkeypatch) -> None:
     run_dir, repo, dest, ref = published_snapshot
-    monkeypatch.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: "git ls-tree failed: broken")
+    # The published descriptor still authenticates its original Git store.
+    def reject_live_tree(*args, **kwargs):
+        raise OSError("git ls-tree failed: broken")
+
+    monkeypatch.setattr(git, "run_bounded", reject_live_tree)
     assert ws_helper._freeze_workspace_repo_view(run_dir, repo, dest.name) == (ref, None)
     monkeypatch.setattr(ws_helper.time, "monotonic", lambda: 1000.0)
     hit = (True, f"HIT:{ref['sha256']}".encode(), False, "")
@@ -1522,17 +1529,26 @@ def test_snapshot_cleanup_refuses_bookkeeping_and_published_tree(published_snaps
     assert dest.is_dir() and meta.is_file()
 
 
+def _fail_snapshot_spawn(monkeypatch, reason):
+    spawn = subreaper.spawn_linux_subreaper_process
+
+    def fail_check(command, *args, **kwargs):
+        if "--check-only" in command:
+            raise OSError(reason)
+        return spawn(command, *args, **kwargs)
+
+    monkeypatch.setattr(subreaper, "spawn_linux_subreaper_process", fail_check)
+
+
 @_LINUX_WORKSPACE
 @pytest.mark.parametrize("reason", ["repository snapshot timed out", "spawn fail"])
 def test_cached_snapshot_helper_failure_preserves_tree(published_snapshot, monkeypatch, reason) -> None:
     run_dir, repo, dest, _ = published_snapshot
 
-    def fail(*args, **kwargs):
-        if reason == "spawn fail":
-            raise OSError(reason)
-        return False, b"", False, reason
-
-    monkeypatch.setattr(ws_helper, "_run_bounded_repo_helper", fail)
+    if reason == "spawn fail":
+        _fail_snapshot_spawn(monkeypatch, reason)
+    else:
+        monkeypatch.setattr(ws_helper, "_run_bounded_repo_helper", lambda *a, **kw: (False, b"", False, reason))
     assert ws_helper._freeze_workspace_repo_view(run_dir, repo, dest.name) == (None, reason)
     assert dest.is_dir() and dest.with_suffix(".json").is_file()
 
@@ -1550,7 +1566,6 @@ def test_cached_snapshot_rejects_invalid_metadata(published_snapshot, monkeypatc
     else:
         meta.write_bytes(dest.with_suffix(".json").read_bytes())
         monkeypatch.setenv("PYTHONOPTIMIZE", "1")
-        monkeypatch.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
     try:
         ref, err = ws_helper._freeze_workspace_repo_view(run_dir, repo, commit)
         assert ref is None and err is not None and reason in err.lower()
@@ -1605,7 +1620,7 @@ def test_orphan_cleanup_rejects_symlinked_parent(tmp_path, link, commit, name, c
     victim = outside / dest.relative_to(parent) / name
     victim.parent.mkdir(parents=True)
     victim.write_text(contents, encoding="utf-8")
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="Not a directory|cannot use symlinks or reparse points"):
         ws_helper._remove_uncommitted_repo_dir(dest.parent, dest)
     assert victim.read_text(encoding="utf-8") == contents
 
@@ -1628,7 +1643,8 @@ def test_stop_interrupts_missing_commit_or_helper_error(tmp_path, monkeypatch, c
             return True, b"MISS", False, ""
         return False, b"", False, "repository snapshot timed out"
 
-    monkeypatch.setattr(ws_helper, "_precheck_repo_tree", lambda *a, **k: None)
+    if fail_at == 3:
+        commit = init_git_repo(tmp_path / "repo")  # Real precheck before the materialization timeout.
     monkeypatch.setattr(ws_helper, "_run_bounded_repo_helper", fail_during_stop)
     with pytest.raises(ws_identity.CaptureStoppedError):
         ws_helper._freeze_workspace_repo_view(
@@ -1711,7 +1727,7 @@ def test_stdout_overflow_confirms_live_subreaper_cleanup() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and sealed artifacts require Linux")
-def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_path: Path) -> None:
+def test_stage2_workspace_retry_failed_preserves_wip_on_writer_timeout(tmp_path: Path) -> None:
     import shutil
 
     from ergora.interfaces.terminal import autopilot_cli
@@ -1798,6 +1814,9 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     assert resumed_a["feedback_notes"] == []
     assert (repo_a / "wip_feature.py").exists()
 
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and sealed artifacts require Linux")
+def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path) -> None:
     # Case B: Writer succeeds cleanly; reviewer times out; retry skips writer and verifies sealed capture & repo/ view.
     state_b = State(tmp_path / "home-b")
     repo_b = tmp_path / "repo-b"
@@ -1841,7 +1860,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     sidecar_b.chmod(0o600)
     sidecar_b.write_bytes(b"{}")
     sidecar_b.chmod(0o400)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Workspace capture receipt has invalid schema version"):
         engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     sidecar_b.chmod(0o600)
     sidecar_b.write_bytes(orig_sidecar)
@@ -1853,7 +1872,7 @@ def test_stage2_workspace_retry_failed_preserves_wip_and_completed_writer(tmp_pa
     repo_meta_b.chmod(0o600)
     repo_meta_b.write_bytes(b"{}")
     repo_meta_b.chmod(0o400)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Workspace repository view differs from its original capture"):
         engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
     repo_meta_b.chmod(0o600)
@@ -1942,7 +1961,7 @@ def test_capture_round_evidence_full_8mib_budget_with_max_repo_skip_reason(
     for idx in range(9):
         (drop_dir / f"ev-{idx:02d}.log").write_bytes(payload)
     skip_msg = ("skipped: " + '\\"' * 64 + "z" * 200)[:256]
-    monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
+    _fail_snapshot_spawn(monkeypatch, skip_msg)
     req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
@@ -1968,14 +1987,12 @@ def test_portable_windows_repo_helper_guards_and_reparse_classification(
     import stat as _stat
     import time as _time
 
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_helper, "_MAX_HELPER_ERR_BYTES", 1024)
-        ok_err, _, _, msg_err = ws_helper._run_bounded_repo_helper_windows(
-            "from __future__ import annotations\nimport sys\nsys.stderr.write('x' * 4096); sys.stderr.flush()",
-            [],
-            dict(os.environ),
-            ws_helper.HelperLimits(1024, _time.monotonic() + 30.0, None, None),
-        )
+    ok_err, _, _, msg_err = ws_helper._run_bounded_repo_helper_windows(
+        f"import sys; sys.stderr.write('x' * {ws_helper._MAX_HELPER_ERR_BYTES + 1}); sys.stderr.flush()",
+        [],
+        dict(os.environ),
+        ws_helper.HelperLimits(1024, _time.monotonic() + 30.0, None, None),
+    )
     assert ok_err is False and "stderr exceeds limit" in msg_err
     assert ws_helper._parse_freeze_helper_output(b"MI\xffSS") == (None, False)
     assert ws_repository._META_TMP_RE.fullmatch(".meta.notes.tmp") is None
@@ -2036,13 +2053,14 @@ def test_write_exclusive_meta_fd_fsyncs_parent_before_unlink(
     assert (tmp_path / "commit.json").read_bytes() == b'{"ok":true}\n'
 
 
+_OPT_USAGE = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Native extended wall grants and workspace-task-mcp require Linux")
 @pytest.mark.usefixtures("source_task_mcp")
-def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_interrupted_retry_head(
+def test_r14_default_optimization_loop_native_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ergora.autopilot.state import _events
-
     # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=28800, leaf=7200 defaulted) dispatches natively.
     state_opt = State(tmp_path / "home-opt")
     repo_opt = tmp_path / "repo-opt"
@@ -2050,52 +2068,12 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     projects.create(state_opt, "opt-demo", repo_opt)
 
     def stub_agy_cmd(self, request):
-        review_payload = json.dumps({
-            "candidate_disposition": "diagnostic_only",
-            "measured_candidate": opt_head,
-            "comparator_commit": opt_head,
-            "measured_delta_summary": "",
-            "falsified_constraints": [],
-        })
         reply = (
-            {"summary": "Reviewed", "decision": "request-changes", "artifacts": {"response": review_payload}}
+            {"summary": "Reviewed", "decision": "request-changes", **trial_review(opt_head, opt_head, "diagnostic_only")}
             if request.role == "reviewer"
             else {"summary": "Optimized", "artifacts": {"response": "ok"}}
         )
-        cid = "conv-opt-r14"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        lines = [
-            json.dumps(init_ev),
-            json.dumps({"event": "step_update", "conversation_id": cid, "step_update": {"conversation_id": cid, "step_type": "user_input"}}),
-            json.dumps({
-                "event": "result",
-                "conversation_id": cid,
-                "result": {
-                    "conversation_id": cid,
-                    "status": "SUCCESS",
-                    "num_turns": 1,
-                    "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
-                    "structured_output": reply,
-                },
-            }),
-        ]
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
-        mcp_calls = [
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        ]
-        program = (
-            "import json, subprocess, sys; "
-            "mcp_argv, calls = json.loads(sys.argv[1]), json.loads(sys.argv[2]); "
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None; "
-            "[((p.stdin.write(c + '\\n'), p.stdin.flush()), ('id' in json.loads(c) and p.stdout.readline())) for c in calls] if p else None; "
-            "(p.stdin.close(), p.wait()) if p else None; "
-            "sys.stdout.write(sys.stdin.read())"
-        )
-        return [sys.executable, "-c", program, json.dumps(mcp_argv), json.dumps(mcp_calls)], "\n".join(lines) + "\n"
+        return workspace_reply(request, reply, read=False, usage=_OPT_USAGE)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     admitted = engine.start_run(
@@ -2157,6 +2135,11 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
     with pytest.raises(ValueError, match="missing its frozen timeout policy"):
         _tickets._frozen_timeout_policy(missing_row, "root/execute")
 
+
+@_LINUX_WORKSPACE
+def test_r13_envelope_and_interrupted_retry_head(tmp_path, monkeypatch):
+    from ergora.autopilot.state import _events
+
     # 2. Codex R14 P1 #2 + R15 P2 #3: Authentic on-disk envelope-free (pre-R13) and envelope-present (R13) writers pass replay.
     state_env = State(tmp_path / "home-env")
     repo_env = tmp_path / "repo-env"
@@ -2215,22 +2198,8 @@ def test_r14_default_optimization_loop_native_dispatch_and_r13_envelope_and_inte
         )
 
     # 3. Codex R14 P1 #3: Interrupted retry followed by external commit refreshes retry_context.current_head on ordinary advance.
-    dev_node = failed_env["node_states"]["root/develop"]
-    with state_env.connect() as db:
-        db.execute(
-            "INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
-            (
-                dev_node["last_run_id"],
-                "env-demo",
-                json.dumps({
-                    "kind": "composition-agent-run",
-                    "project": "env-demo",
-                    "id": dev_node["last_run_id"],
-                    "input_digest": dev_node["last_input_digest"],
-                    "status": "timed_out",
-                }),
-            ),
-        )
+    record_native_failure(state_env, failed_env, "root/develop", "timed_out")
+
     def fail_retry_event(rdir, details, **kw):
         raise OSError("Simulated event write crash after save_run_state")
 
@@ -2317,71 +2286,47 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     assert retry_receipt == receipt and retry_artifact == artifact
 
     # 2. High-escape git status paths (> 300 KiB JSON-expanded across 64 lines) stay bounded, non-empty, and round-trip.
-    real_run_git = ws_identity._run_git
+    real_run_git = git.run_bounded
     high_escape_status = "\n".join(
         f'?? "dir_{idx:02d}/' + ('\\"\\\\' + "\x01") * 180 + '.tmp"'
         for idx in range(64)
     )
 
-    def status_injected_git(ws: Path, args: list[str], **kwargs: Any) -> tuple[bool, str, bool, str]:
-        if args and args[0] == "status":
-            return True, high_escape_status, False, ""
-        return real_run_git(ws, args, **kwargs)
+    def status_injected_git(command, *args, **kwargs):
+        if "status" in command:
+            return git.GitOutput(0, high_escape_status.encode(), b"", False)
+        return real_run_git(command, *args, **kwargs)
 
     run_id_status = "f" * 32
-    req_status = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=run_id_status,
-        baseline_head=baseline_head,
-        round_start_head=baseline_head,
-        evidence_drop_dir=None,
-        expected_identity=ws_identity.workspace_identity(repo),
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_identity, "_run_git", status_injected_git)
+    req_status = replace(req, agent_run_id=run_id_status)
+    # Real git quotes SOH before the 64 KiB stdout cap. Inject the expanded lines to reach the JSON cap.
+    with monkeypatch.context() as status_patch:
+        status_patch.setattr(git, "run_bounded", status_injected_git)
         st_receipt, st_artifact = ws_capture.capture_round_evidence(run_dir, repo, req_status)
         st_retry_receipt, st_retry_artifact = ws_capture.capture_round_evidence(run_dir, repo, req_status)
-    assert st_retry_receipt == st_receipt and st_retry_artifact == st_artifact
-    assert st_receipt["git_status_short"]  # dirty tree must never collapse to []
-    assert (ws_root / f"ws-{run_id_status}.receipt.json").stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
-    st_loaded_r, st_loaded_a = ws_seal.load_verified_round_capture(
-        run_dir, instance="root/develop", agent_run_id=run_id_status, expected_round=1,
-    )
-    assert st_loaded_r == st_receipt and st_loaded_a == st_artifact
+        assert st_retry_receipt == st_receipt and st_retry_artifact == st_artifact
+        assert st_receipt["git_status_short"]  # dirty tree must never collapse to []
+        assert (ws_root / f"ws-{run_id_status}.receipt.json").stat().st_size <= ws_report._MAX_RECEIPT_SIDECAR_BYTES
+        st_loaded_r, st_loaded_a = ws_seal.load_verified_round_capture(
+            run_dir, instance="root/develop", agent_run_id=run_id_status, expected_round=1,
+        )
+        assert st_loaded_r == st_receipt and st_loaded_a == st_artifact
 
-    # 3. Progressive tier fallback under tight budget + fail-closed before sealing on irreducible overflow.
-    run_id_tight = "1" * 32
-    req_tight = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=run_id_tight,
-        baseline_head=baseline_head,
-        round_start_head=baseline_head,
-        evidence_drop_dir=None,
-        expected_identity=ws_identity.workspace_identity(repo),
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(ws_report, "_MAX_RECEIPT_SIDECAR_BYTES", 4096)
-        mp.setattr(ws_identity, "_run_git", status_injected_git)
-        tight_r, tight_a = ws_capture.capture_round_evidence(run_dir, repo, req_tight)
-        assert tight_r["git_status_short"]
-        assert (ws_root / f"ws-{run_id_tight}.receipt.json").stat().st_size <= 4096
-        assert ws_seal.load_verified_round_capture(
-            run_dir, instance="root/develop", agent_run_id=run_id_tight, expected_round=1,
-        ) == (tight_r, tight_a)
-        assert ws_capture.capture_round_evidence(run_dir, repo, req_tight) == (tight_r, tight_a)
+        # 3. Progressive tier fallback under tight budget + fail-closed before sealing on irreducible overflow.
+        run_id_tight = "1" * 32
+        req_tight = replace(req, agent_run_id=run_id_tight)
+        with monkeypatch.context() as mp:
+            mp.setattr(ws_report, "_MAX_RECEIPT_SIDECAR_BYTES", 4096)
+            tight_r, tight_a = ws_capture.capture_round_evidence(run_dir, repo, req_tight)
+            assert tight_r["git_status_short"]
+            assert (ws_root / f"ws-{run_id_tight}.receipt.json").stat().st_size <= 4096
+            assert ws_seal.load_verified_round_capture(
+                run_dir, instance="root/develop", agent_run_id=run_id_tight, expected_round=1,
+            ) == (tight_r, tight_a)
+            assert ws_capture.capture_round_evidence(run_dir, repo, req_tight) == (tight_r, tight_a)
 
     run_id_impossible = "2" * 32
-    req_impossible = ws_identity.CaptureRequest(
-        round_num=1,
-        instance="root/develop",
-        agent_run_id=run_id_impossible,
-        baseline_head=baseline_head,
-        round_start_head=baseline_head,
-        evidence_drop_dir=None,
-        expected_identity=ws_identity.workspace_identity(repo),
-    )
+    req_impossible = replace(req, agent_run_id=run_id_impossible)
     with monkeypatch.context() as mp:
         mp.setattr(ws_report, "_MAX_RECEIPT_SIDECAR_BYTES", 512)
         with pytest.raises(ValueError, match="exceeds maximum byte limit"):
@@ -2389,6 +2334,10 @@ def test_capture_round_evidence_256kib_high_escape_git_log_and_status_roundtrip(
     assert not (ws_root / f"ws-{run_id_impossible}.md").exists()
     assert not (ws_root / f"ws-{run_id_impossible}.receipt.json").exists()
 
+    _assert_oversized_registration_rejected(run_dir, ws_root, baseline_head, receipt_fields)
+
+
+def _assert_oversized_registration_rejected(run_dir, ws_root, baseline_head, receipt_fields):
     # 4. Direct _register_workspace_capture guard never seals an unreadable oversized header or sidecar.
     run_id_direct = "3" * 32
     req_direct = ws_identity.CaptureRequest(
@@ -2508,7 +2457,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
             handle.write("ok-测试🚀\n".encode())
 
     skip_msg = ("skipped: " + '\\"' * 64 + "测" * 200)[:256]
-    monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, skip_msg))
+    _fail_snapshot_spawn(monkeypatch, skip_msg)
     req = ws_identity.CaptureRequest(
         round_num=1,
         instance="root/develop",
@@ -2520,6 +2469,7 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
         expected_drop_identity=drop_ident,
     )
     receipt, artifact = ws_capture.capture_round_evidence(run_dir, repo, req)
+    assert receipt["workspace_repo_view_skipped"] == skip_msg
     assert artifact["size"] < 256 * 1024
     grants = _grants.verify_workspace_artifact_grants(run_dir, [artifact], receipts={})
     retained = sum(row["handle"]["size_bytes"] for name, row in grants.items() if name.endswith(".txt"))
@@ -2899,7 +2849,7 @@ def test_exit_lstat_error_rolls_back_workspace_links(tmp_path, monkeypatch) -> N
 
 
 @_LINUX_WORKSPACE
-def test_republication_preserves_original_files_if_workspace_directory_swapped(tmp_path, monkeypatch) -> None:
+def test_republication_preserves_original_files_if_workspace_directory_swapped(tmp_path) -> None:
     publication = _workspace_publication(tmp_path, "f" * 32)
     run_dir, request, _, _ = publication
     ws_seal._register_workspace_capture(*publication)
@@ -2908,17 +2858,15 @@ def test_republication_preserves_original_files_if_workspace_directory_swapped(t
     replacement.mkdir(mode=0o700)
     names = (f"ws-{request.agent_run_id}.md", f"ws-{request.agent_run_id}.receipt.json")
     originals = {name: (root / name).read_bytes() for name in names}
-    check = ws_identity._check_capture_controls
 
-    def swap_before_sidecar(deadline, stop_requested):
-        check(deadline, stop_requested)
+    def swap_before_sidecar():
         if not archived.exists():
             root.rename(archived)
             replacement.rename(root)
+        return False
 
-    monkeypatch.setattr(ws_identity, "_check_capture_controls", swap_before_sidecar)
     with pytest.raises(ValueError, match="Directory changed during publication"):
-        ws_seal._register_workspace_capture(*publication)
+        ws_seal._register_workspace_capture(run_dir, replace(request, stop_requested=swap_before_sidecar), *publication[2:])
     for name, raw in originals.items():
         assert (archived / name).read_bytes() == raw
         assert not (root / name).exists()
@@ -2939,7 +2887,7 @@ def test_registered_handle_digest_mismatch_rolls_back_workspace_links(tmp_path, 
 @_LINUX_WORKSPACE
 def test_workspace_publication_requires_directory_descriptors(tmp_path, monkeypatch) -> None:
     publication = _workspace_publication(tmp_path, "1" * 32)
-    monkeypatch.setattr(ws_evidence, "_supports_dir_fd_publish", lambda: False)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd - {os.link})
     _assert_publication_rolled_back(publication, OSError, "dir_fd-capable publication")
 
 
@@ -3293,10 +3241,10 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
     ).stdout.strip() == ""
 
 
-def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_subdir_fairness(
+def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces(
     tmp_path: Path,
 ) -> None:
-    """Two-phase bounded discovery prioritizes small verification logs over multi-MB traces and balances subdirectories."""
+    """Two-phase bounded discovery prioritizes small verification logs over multi-MB traces."""
     # The bounded head/tail pages alone exceed the artifact budget.
     repo1, run_dir1 = tmp_path / "repo1", tmp_path / "run1"
     head1 = init_git_repo(repo1)
@@ -3344,6 +3292,8 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     for body in small_receipts.values():
         assert body.strip() in md1
 
+
+def test_evidence_capture_balances_equal_tier_subdirectories(tmp_path):
     # Case 2: 60 top-level scratch files + A/ and C/ subdirectories (80 total > 64) -> both subdirs represented fairly.
     repo2, run_dir2 = tmp_path / "repo2", tmp_path / "run2"
     head2 = init_git_repo(repo2)
@@ -3420,6 +3370,10 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
         assert all(f"z_results/{name}" in inventory for name in names)
         assert len(inventory) == 64 and capture[0]["evidence_omitted_by_count"] > 0
 
+
+def test_evidence_capture_exact_selection_and_metadata_limits(tmp_path):
+    repo1 = tmp_path / "repo"
+    head1 = init_git_repo(repo1)
     # Case 3: Exact selection and global metadata limits across bounded directories.
     for tag, total_files, exp_limit, exp_incomplete, exp_omitted in (
         ("exact64", 64, False, False, 0),
@@ -3467,6 +3421,23 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
             assert "Bounded capture" not in hdr
 
 
+def _on_drop_scan(patch, drop, *, before=None, after=None):
+    """Inject a filesystem race at the real directory scan, with either a path or pinned fd."""
+    scan = os.scandir
+
+    @contextmanager
+    def scan_drop(directory):
+        target = os.path.samestat(os.fstat(directory), drop.stat()) if isinstance(directory, int) else Path(directory) == drop
+        if target and before:
+            before()
+        with scan(directory) as entries:
+            yield entries
+        if target and after:
+            after()
+
+    patch.setattr(os, "scandir", scan_drop)
+
+
 def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_bounds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3487,33 +3458,30 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
         os.mkfifo(drop / "pipe.fifo")
 
     # Simulate replacement race between Phase 1 discovery and Phase 2 reopen.
-    orig_select = ws_drops._select_drop_candidates
-
-    def _raced_select(discovered: list[Any]) -> tuple[list[Any], int]:
+    def replace_receipt():
         raced = drop / "raced_receipt.log"
         if raced.exists():
             replacement = tmp_path / "replacement"
             replacement.write_text("REPLACED_CONTENT\n", encoding="utf-8")
             with raced.open("rb") if os.name == "posix" else nullcontext():
                 replacement.replace(raced)
-        return orig_select(discovered)
 
-    monkeypatch.setattr(ws_drops, "_select_drop_candidates", _raced_select)
-    receipt, artifact = ws_capture.capture_round_evidence(
-        run_dir,
-        repo,
-        ws_identity.CaptureRequest(
-            round_num=1,
-            instance="root/execute",
-            agent_run_id=run_id,
-            baseline_head=head,
-            round_start_head=head,
-            evidence_drop_dir=drop,
-            expected_identity=ws_identity.workspace_identity(repo),
-            expected_drop_identity=drop_ident,
-        ),
-    )
-    monkeypatch.setattr(ws_drops, "_select_drop_candidates", orig_select)
+    with monkeypatch.context() as patch:
+        _on_drop_scan(patch, drop, after=replace_receipt)
+        receipt, artifact = ws_capture.capture_round_evidence(
+            run_dir,
+            repo,
+            ws_identity.CaptureRequest(
+                round_num=1,
+                instance="root/execute",
+                agent_run_id=run_id,
+                baseline_head=head,
+                round_start_head=head,
+                evidence_drop_dir=drop,
+                expected_identity=ws_identity.workspace_identity(repo),
+                expected_drop_identity=drop_ident,
+            ),
+        )
     md = (run_dir / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
     assert "VERIFIED_OK" in md
     assert "FORBIDDEN_OUTSIDE_SECRET" not in md
@@ -3528,12 +3496,8 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
     for phase in ("discovery", "read"):
         stopped = []
 
-        target = "_scan_bounded_entries" if phase == "discovery" else "_select_drop_candidates"
-        original = getattr(ws_drops, target)
-
-        def interrupt(*args, signal=stopped, operation=original, **kwargs):
+        def interrupt(signal=stopped):
             signal.append(True)
-            return operation(*args, **kwargs)
 
         request = ws_identity.CaptureRequest(
             round_num=1, instance="root/execute", agent_run_id=retry_id,
@@ -3541,7 +3505,10 @@ def test_evidence_capture_rejects_links_fifos_replacement_race_stop_and_sidecar_
             expected_drop_identity=retry_identity, stop_requested=lambda signal=stopped: bool(signal),
         )
         with monkeypatch.context() as patch:
-            patch.setattr(ws_drops, target, interrupt)
+            if phase == "discovery":
+                _on_drop_scan(patch, retry_drop, before=interrupt)
+            else:
+                _on_drop_scan(patch, retry_drop, after=interrupt)
             with pytest.raises(ws_identity.CaptureStoppedError):
                 ws_capture.capture_round_evidence(run_dir, repo, request)
         assert not list((run_dir / "artifacts").rglob(f"*{retry_id}*"))
@@ -3686,9 +3653,21 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
     assert diag_exc.value.reason == "diagnostic_only_requires_unchanged_commit"
 
 
+def _assert_invalid_trial_attempt(state, rev_attempt_id):
+    # Native attempt recorded terminal failed with preserved provider result and stage_timing.
+    observed_rev = run_inspection.inspect_run(State(state.root), "opt-demo", rev_attempt_id)
+    assert observed_rev["run"]["status"] == "failed"
+    assert observed_rev["run"]["failure_kind"] == _agent_receipts.INVALID_TRIAL_FEEDBACK
+    assert observed_rev["run"]["host_validation"]["provider_status"] == "succeeded"
+    assert observed_rev["result"]["available"] is True
+    assert observed_rev["stage_timing"]["status"] == "succeeded"
+
+
 @pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
 @pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize("crash", ["before_event", "after_event", "after_commit"])
+@pytest.mark.parametrize("crash", [
+    "before_event", "after_event", "after_commit",
+])
 def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_and_retries_review_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: str,
 ) -> None:
@@ -3704,98 +3683,25 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     candidate_box: dict[str, str] = {}
 
     def stub_agy_cmd(self, request):
-        cid = f"review-{sum(call_counts.values())}"
-        init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
-        if request.mode == "task-mcp":
-            init_ev["init"]["agent"] = "ergora-task-mcp"
-        mcp_argv = [request.task_mcp["command"], *request.task_mcp["args"]] if request.task_mcp else []
+        read_ws = False
         if request.role == "experiment-planner":
             call_counts["plan"] += 1
             reply = {"summary": "Plan", "artifacts": {"response": "Try kernel fusion"}}
-            exec_script = ""
-            read_ws = False
         elif request.role == "implementer":
             call_counts["execute"] += 1
             reply = {"summary": "Executed", "artifacts": {"response": "Committed candidate"}}
-            exec_script = (
-                f"import pathlib, subprocess; "
-                f"ws = pathlib.Path({str(repo)!r}); "
-                "(ws / 'model.py').write_text('VALUE = 2\\n', encoding='utf-8'); "
-                "subprocess.run(['git', 'add', 'model.py'], cwd=ws, check=True); "
-                "subprocess.run(['git', 'commit', '-qm', 'candidate change'], cwd=ws, check=True)"
-            )
-            read_ws = False
+            commit_files(repo, "candidate change", {"model.py": "VALUE = 2\n"})
         else:
             call_counts["review"] += 1
             cand = candidate_box.get("head") or ws_identity.git_head(repo)
             assert cand is not None
             candidate_box["head"] = cand
-            if call_counts["review"] == 1:
-                # 2,049-char summary must fail pre-persistence as typed invalid_trial_feedback.
-                summary_text = "测" * 2049
-                decision = "request-changes"
-                read_ws = False
-            else:
-                # 2,048-char summary with verified workspace artifact read must succeed and advance incumbent.
-                summary_text = "测" * 2048
-                decision = "approve"
-                read_ws = True
+            read_ws = call_counts["review"] > 1
             reply = {
-                "summary": "Reviewed",
-                "decision": decision,
-                "artifacts": {
-                    "response": json.dumps({
-                        "candidate_disposition": "advance_incumbent",
-                        "measured_candidate": cand,
-                        "comparator_commit": incumbent_head,
-                        "measured_delta_summary": summary_text,
-                        "falsified_constraints": [],
-                    })
-                },
+                "summary": "Reviewed", "decision": "approve" if read_ws else "request-changes",
+                **trial_review(cand, incumbent_head, delta="测" * (2048 if read_ws else 2049)),
             }
-            exec_script = ""
-
-        lines = [
-            json.dumps(init_ev),
-            json.dumps({"event": "step_update", "conversation_id": cid, "step_update": {"conversation_id": cid, "step_type": "user_input"}}),
-            json.dumps({
-                "event": "result",
-                "conversation_id": cid,
-                "result": {
-                    "conversation_id": cid,
-                    "status": "SUCCESS",
-                    "num_turns": 1,
-                    "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
-                    "structured_output": reply,
-                },
-            }),
-        ]
-        program = (
-            "import json, subprocess, sys\n"
-            "mcp_argv, exec_code, read_ws, cid = json.loads(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]\n"
-            "if exec_code:\n"
-            "    exec(exec_code)\n"
-            "p = subprocess.Popen(mcp_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if mcp_argv else None\n"
-            "def rpc(msg):\n"
-            "    p.stdin.write(json.dumps(msg) + '\\n')\n"
-            "    p.stdin.flush()\n"
-            "    return json.loads(p.stdout.readline()) if 'id' in msg else None\n"
-            "extra_events = []\n"
-            "if p:\n"
-            "    rpc({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'t','version':'1'}}})\n"
-            "    rpc({'jsonrpc':'2.0','method':'notifications/initialized'})\n"
-            "    rpc({'jsonrpc':'2.0','id':2,'method':'tools/list'})\n"
-            "    if read_ws:\n"
-            "        listed = json.loads(rpc({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'list','arguments':{}}})['result']['content'][0]['text'])\n"
-            "        for idx, res in enumerate([r for r in listed['files'] if r['uri'].startswith('workspace/')], 10):\n"
-            "            out = rpc({'jsonrpc':'2.0','id':idx,'method':'tools/call','params':{'name':'read','arguments':{'path':res['uri'],'offset':0,'max_bytes':4096}}})['result']['content'][0]['text']\n"
-            "            extra_events.append(json.dumps({'event':'step_update','conversation_id':cid,'step_update':{'conversation_id':cid,'step_type':'tool','state':'DONE','tool_name':'mcp_ergora_task_read','tool_info':{'name':'mcp_ergora_task_read','output':out}}}))\n"
-            "    p.stdin.close()\n"
-            "    p.wait()\n"
-            "in_lines = sys.stdin.read().splitlines()\n"
-            "sys.stdout.write('\\n'.join([*in_lines[:-1], *extra_events, in_lines[-1]]) + '\\n')\n"
-        )
-        return [sys.executable, "-c", program, json.dumps(mcp_argv), exec_script, json.dumps(read_ws), cid], "\n".join(lines) + "\n"
+        return workspace_reply(request, reply, read=False, list_workspace=read_ws, usage=_OPT_USAGE)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     admitted = engine.start_run(
@@ -3856,14 +3762,8 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     assert rev_state["status"] == "failed"
     assert rev_state["failure_kind"] == _agent_receipts.INVALID_TRIAL_FEEDBACK
 
-    # Native attempt recorded terminal failed with preserved provider result and stage_timing.
     rev_attempt_id = rev_state["last_run_id"]
-    observed_rev = run_inspection.inspect_run(State(state.root), "opt-demo", rev_attempt_id)
-    assert observed_rev["run"]["status"] == "failed"
-    assert observed_rev["run"]["failure_kind"] == _agent_receipts.INVALID_TRIAL_FEEDBACK
-    assert observed_rev["run"]["host_validation"]["provider_status"] == "succeeded"
-    assert observed_rev["result"]["available"] is True
-    assert observed_rev["stage_timing"]["status"] == "succeeded"
+    _assert_invalid_trial_attempt(state, rev_attempt_id)
 
     # Observer input verifies the host-validation failure without falsifying provider telemetry.
     run_dir = state.root / "autopilot" / "runs" / admitted["run_id"]
@@ -3899,13 +3799,12 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
 
 
 def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Legitimate host override from advance_incumbent persists downgrade_reason and emits trial_disposition_downgraded."""
     from ergora.autopilot.state import _events
 
     # End-to-end host override when workspace_repo_view is unavailable during capture.
-    monkeypatch.setattr(ws_helper, "_freeze_workspace_repo_view", lambda *a, **k: (None, "snapshot_too_large"))
     state = State(tmp_path / "home")
     repo = tmp_path / "repo"
     incumbent = init_git_repo(repo)
@@ -3919,6 +3818,9 @@ def test_trial_settlement_records_downgrade_reason_and_event_on_missing_view(
         if path == "root/execute":
             commit_files(repo, "candidate", {"model.py": "VALUE = 9\n"})
             cand_box["head"] = ws_identity.git_head(repo) or ""
+            cache = _store.run_dir(state, req["run_id"]) / "artifacts/workspace-repo"
+            cache.mkdir(parents=True, exist_ok=True)
+            (cache / f"{cand_box['head']}.json").write_bytes(b"{}")
             return {"status": "succeeded", "summary": "executed", "result": {"artifacts": {"response": "done"}}}
         return {
             "status": "succeeded",
@@ -4020,14 +3922,8 @@ def test_capture_rechecks_file_size_and_discovery_errors(tmp_path, monkeypatch, 
     target.write_bytes(b"before")
     if fallback:
         monkeypatch.setattr(ws_drops, "pinned_directory", lambda path: nullcontext(None))
-    select = ws_drops._select_drop_candidates
-
-    def mutate(items):
-        target.write_bytes(b"after")
-        return select(items)
-
     with monkeypatch.context() as patch:
-        patch.setattr(ws_drops, "_select_drop_candidates", mutate)
+        _on_drop_scan(patch, tmp_path, after=lambda: target.write_bytes(b"after"))
         result = ws_drops._collect_drop_files(tmp_path)
     assert result.read_failures == 1 and not result.files
 
@@ -4123,7 +4019,7 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     target.chmod(0o600)
     target.write_bytes(raw.replace(b"999", b"000"))
     target.chmod(0o400)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Artifact content or block hashes changed"):
         ws_seal.load_verified_round_capture(directory, instance="root/execute", agent_run_id=attempt)
 
 
