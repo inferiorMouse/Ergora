@@ -32,7 +32,7 @@ from ergora.autopilot.inputs import _admission, _patches, _provenance, _snapshot
 from ergora.autopilot.policy import _types
 from ergora.autopilot.prompts import _feedback, _task_context, _tasks, _tickets, _upstream
 from ergora.autopilot.settlement import _decisions, _progression
-from ergora.autopilot.state import _checkpoints, _projections, _rounds, _store
+from ergora.autopilot.state import _checkpoints, _projections, _records, _rounds, _store
 from ergora.autopilot.workspace.git import identity as worktree
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
@@ -2824,7 +2824,7 @@ def test_frozen_host_checks_reject_inline_list_in_place_of_snapshot(factual_hand
     run = factual_handoff.run
     run["dispatched_host_checks_by_attempt"]["e" * 32] = []
     with pytest.raises(ValueError, match="Corrupted frozen host_check_receipts snapshot"):
-        _task_context._resolve_frozen_host_checks(run, "e" * 32)
+        _records.frozen_host_checks(run, "e" * 32)
 
 
 def test_non_owner_replay_rejects_verified_summary_after_valid_opening(factual_handoff):

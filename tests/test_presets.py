@@ -34,7 +34,7 @@ _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
     'engineering-review': '5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089',
     'evidence-report': '7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39',
-    'template-forge': '280004fc065d24f734a06bf99cac36c525d6b64b42efb74398f7556490b7176f',
+    'template-forge': '93c021e1bcad32362ea414799400719dcb45cd05e3f5841d0fda59b35299b32f',
     'training-optimization-loop': '4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315',
     'training-optimization-fork': '101bb3cb74e1aa7e2045143fd0e0c7ae34d40ea8eabf03c3beee970dacb7c899',
     'dev-loop': 'f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d',
@@ -442,7 +442,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.7')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.8')
     assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
@@ -470,6 +470,7 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     workflow, author, audit = workflows.inspect_manifest(manifest, material=True)['composition']['instances']
     task = {'input': 'task'}
     proposal = {'node': _AUTHOR, 'output': 'result'}
+    assert audit['required_host_check'] == 'template-forge.counterfactual'
     assert workflow['ref'] == root and bundle['definition']['inputs'] == ['task']
     assert workflow['outputs'] == {'proposal': proposal, 'result': {'node': _AUDITOR, 'output': 'result'}}
     assert (author['path'], author['role'], author['depends_on']) == ('root/' + _AUTHOR, 'implementer', [])
@@ -580,7 +581,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.7') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.8') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -598,7 +599,8 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '2.0.8' and ref['digest'] != root['digest']
+    major, minor, patch = map(int, root['version'].split('.'))
+    assert ref['version'] == f'{major}.{minor}.{patch + 1}' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}

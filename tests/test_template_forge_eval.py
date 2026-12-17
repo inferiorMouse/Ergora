@@ -24,9 +24,11 @@ from ergora.improvement.template_forge_eval import (
     verify_counterfactual_archive,
 )
 from ergora.runtime import landlock
+from ergora.storage import assets
 
 _GRADER = """
 import json, pathlib, sys
+assert pathlib.Path.cwd().name == "work"
 request = json.load(sys.stdin)
 workflow = pathlib.Path(request["candidate"])
 assert (workflow / "workflow.json").is_file()
@@ -66,20 +68,108 @@ def _project(receipt):
 
 def test_paired_host_receipt_and_offline_predicate(paired):
     before, after, binding, key, archive = paired
-    assert not verify_counterfactual_archive(archive, before, binding, key=key)
+    assert not verify_counterfactual_archive(archive, before, binding, expected_role="before", key=key)
     receipt = host_check_receipt(archive, after, binding, key=key)
     assert _project(receipt)["certifies_candidate"] is True
+    assert _project(receipt)["product_inventory_sha256"] == sha256_bytes(canonical_json_bytes(binding.product_inventory))
     assert sha256_bytes(archive) in receipt["diagnostic"]
     with pytest.raises(ValueError, match="after bundle"):
         host_check_receipt(archive, before, binding, key=key)
     with pytest.raises(ValueError, match="authentication"):
-        verify_counterfactual_archive(archive, after, binding, key=secrets.token_bytes(32))
+        verify_counterfactual_archive(archive, after, binding, expected_role="after", key=secrets.token_bytes(32))
+    pin = sha256_bytes(archive)
+    assert verify_counterfactual_archive(archive, after, binding, expected_role="after", trusted_sha256=pin)
     with pytest.raises(ValueError, match="authentication"):
-        verify_counterfactual_archive(archive + b" ", after, binding, trusted_sha256=sha256_bytes(archive))
+        verify_counterfactual_archive(archive, after, binding, expected_role="after", trusted_sha256="0" * 64)
+    noncanonical = archive + b" "
+    with pytest.raises(ValueError, match="authentication"):
+        verify_counterfactual_archive(noncanonical, after, binding, expected_role="after", trusted_sha256=sha256_bytes(noncanonical))
+
+
+def test_reject_invalid_trust_before_parsing(paired):
+    _, after, binding, key, _ = paired
+    for anchors, reason in [({}, "one independent"), ({"key": key, "trusted_sha256": "0" * 64}, "one independent"),
+                            ({"key": b"short"}, "host-only"), ({"trusted_sha256": "0" * 64}, "authentication")]:
+        with pytest.raises(ValueError, match=reason):
+            verify_counterfactual_archive(b"not-json", after, binding, expected_role="after", **anchors)
+
+
+def _reverse_archive(paired, tmp_path):
+    incumbent, candidate, binding, key, _ = paired
+    pins = {**binding.product_inventory, "workflow/review/1.0.0": incumbent.digests()["workflow"]}
+    reversed_binding = replace(binding, product_inventory=pins)
+    runner = HostRunner((sys.executable, "-I", "-c", _GRADER), tmp_path / "reverse", 10)
+    return reversed_binding, runner.run(candidate, incumbent, reversed_binding, key=key)
+
+
+def test_reversed_archive_rejects_candidate_in_after_and_control(paired, tmp_path):
+    incumbent, candidate, *_ = paired
+    reversed_binding, archive = _reverse_archive(paired, tmp_path)
+    pin = sha256_bytes(archive)
+    assert verify_counterfactual_archive(archive, candidate, reversed_binding, expected_role="before", trusted_sha256=pin)
+    assert not verify_counterfactual_archive(archive, incumbent, reversed_binding, expected_role="after", trusted_sha256=pin)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        verify_counterfactual_archive(archive, incumbent, reversed_binding, expected_role="before", trusted_sha256=pin)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        verify_counterfactual_archive(archive, candidate, reversed_binding, expected_role="after", trusted_sha256=pin)
+
+
+def test_reuse_requires_both_identical_arms_to_pass(paired, tmp_path):
+    _, after, binding, key, _ = paired
+    runner = HostRunner((sys.executable, "-I", "-c", _GRADER), tmp_path / "reuse", 10)
+    archive = runner.run(after, after, binding, key=key)
+    assert verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
+    assert _project(host_check_receipt(archive, after, binding, key=key))["certifies_candidate"]
+    body = json.loads(archive)["body"]
+    body["results"]["before"]["fault"] = body["results"]["before"]["clean"]
+    assert not verify_counterfactual_archive(_signed(body, key), after, binding, expected_role="after", key=key)
+
+
+def test_host_rejects_invalid_inputs_before_creating_logs(paired, tmp_path):
+    before, after, binding, key, _ = paired
+    runner = HostRunner((sys.executable, "-I", "-c", _GRADER), tmp_path / "new-logs", 10)
+    with pytest.raises(ValueError, match="Missing staged dependency directory"):
+        replace(before, deps=tmp_path / "missing").digests()
+    with pytest.raises(ValueError, match="pinned product inventory"):
+        replace(binding, product_inventory=["invalid"]).document()
+    with pytest.raises(ValueError, match="timeout"):
+        replace(runner, timeout=True).run(before, after, binding, key=key)
+    with pytest.raises(ValueError, match="traversal"):
+        replace(runner, logs=after.deps / ".." / "unsafe").run(before, after, binding, key=key)
+    assert not (after.deps.parent / "unsafe").exists()
+    assert not runner.logs.exists()
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlinks"):
+        replace(runner, logs=link / "new-logs").run(before, after, binding, key=key)
+    assert not runner.logs.exists()
 
 
 def _signed(body, key):
     return canonical_json_bytes({"body": body, "hmac": hmac.digest(key, canonical_json_bytes(body), "sha256").hex()})
+
+
+def test_unrelated_defect_cannot_certify_candidate(paired):
+    _, after, binding, key, archive = paired
+    body = json.loads(archive)["body"]
+    fault = body["results"]["after"]["fault"]
+    result = json.loads(fault["stdout"])
+    assert result["decision"] == "request-changes"
+    fault["stdout"] = json.dumps({**result, "defects": ["unrelated"]})
+    signed = _signed(body, key)
+    assert not verify_counterfactual_archive(signed, after, binding, expected_role="after", key=key)
+    assert _project(host_check_receipt(signed, after, binding, key=key))["certifies_candidate"] is False
+
+
+@pytest.mark.parametrize("target", ["root", "dependency"])
+def test_empty_directory_drift_preserves_file_manifest(paired, target):
+    _, after, binding, key, archive = paired
+    path = after.candidate if target == "root" else next((after.deps / "agent").iterdir())
+    manifest = assets.digest_tree(path)
+    (path / "new-empty-directory").mkdir()
+    assert assets.digest_tree(path) == manifest
+    with pytest.raises(ValueError, match="digest mismatch"):
+        verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
 
 
 def test_resigned_incomplete_or_pregraded_results_fail_closed(paired):
@@ -88,7 +178,7 @@ def test_resigned_incomplete_or_pregraded_results_fail_closed(paired):
     pair = body["results"]["after"]
     pair["passed"] = True
     with pytest.raises(ValueError, match="authentication"):
-        verify_counterfactual_archive(canonical_json_bytes({**json.loads(archive), "body": body}), after, binding, key=key)
+        verify_counterfactual_archive(canonical_json_bytes({**json.loads(archive), "body": body}), after, binding, expected_role="after", key=key)
     with pytest.raises(ValueError, match="Expected exactly"):
         host_check_receipt(_signed(body, key), after, binding, key=key)
     del pair["passed"]
@@ -108,7 +198,7 @@ def test_stale_installed_pin_and_unrelated_incumbent_block_launch(paired, tmp_pa
     body = json.loads(archive)["body"]
     body["binding"] = stale.document()
     with pytest.raises(ValueError, match="inventory differs"):
-        verify_counterfactual_archive(_signed(body, key), after, stale, key=key)
+        verify_counterfactual_archive(_signed(body, key), after, stale, expected_role="after", key=key)
     path = before.candidate / "workflow.json"
     path.write_bytes(canonical_json_bytes({**json.loads(path.read_bytes()), "id": "unrelated"}))
     with pytest.raises(ValueError, match="share an ID"):
@@ -130,20 +220,23 @@ def test_bundle_dependency_and_identity_drift(paired):
     original = source.read_bytes()
     source.write_bytes(original + b"\n")
     with pytest.raises(ValueError, match="digest mismatch"):
-        verify_counterfactual_archive(archive, after, binding, key=key)
+        verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
     source.write_bytes(original)
     dep, = (after.deps / "agent").iterdir()
     (dep / "agent.json").write_bytes((dep / "agent.json").read_bytes() + b"\n")
     with pytest.raises(ValueError, match="dependency digest mismatch"):
-        verify_counterfactual_archive(archive, after, binding, key=key)
+        verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
 
 
 @pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_acceptance_sandbox(min_abi=1)[0],
                     reason="Requires enforced offline replay")
-def test_offline_replay_uses_staged_bytes_without_signing_key(paired, base):
+@pytest.mark.parametrize("reverse", [False, True])
+def test_offline_replay_uses_staged_bytes_without_signing_key(paired, base, reverse):
     state, _, folder = base
     before, after, binding, key, archive = paired
-    receipt = host_check_receipt(archive, after, binding, key=key)
+    if reverse:
+        binding, archive = _reverse_archive(paired, folder)
+    receipt = host_check_receipt(archive, before if reverse else after, binding, key=key)
     assert sha256_bytes(archive) in receipt["diagnostic"]
     verifier = folder / "verify.py"
     verifier.write_text(f"""import os, sys
@@ -151,12 +244,19 @@ from pathlib import Path
 sys.path.insert(0, {str(IMPORT_ROOT)!r})
 from ergora.improvement.template_forge_eval import Binding, StagedWorkflow, verify_counterfactual_archive
 stage = StagedWorkflow(Path(sys.argv[1]), Path(os.environ["ERGORA_VERIFY_DEPS_DIR"]))
-ok = verify_counterfactual_archive({archive!r}, stage, {binding!r}, trusted_sha256={sha256_bytes(archive)!r})
+role = "before" if sys.argv[2] == "replay" and stage.digests()["workflow"] == {before.digests()["workflow"]!r} else "after"
+ok = verify_counterfactual_archive({archive!r}, stage, {binding!r}, expected_role=role, trusted_sha256={sha256_bytes(archive)!r})
 sys.exit(int(not ok))
 """, encoding="utf-8")
     replay = CandidateReplay(verifier, before.candidate, after.candidate, True, 0)
     proposal = {"artifact_kind": "workflow", "incumbent_digest": before.digests()["workflow"], "target": {"id": "review"}}
     with rsi_artifacts.freeze(state, proposal, replay) as (frozen, pending), state.transaction() as db:
         pending.publish(state, db)
+    if reverse:
+        for phase in ("after", "control"):
+            code, unchanged = rsi_artifacts.replay_phase(state, folder / phase, phase, frozen, 15)
+            assert unchanged and code != 0
+            assert "after bundle or dependency digest mismatch" in (folder / f"{phase}-logs/stderr.txt").read_text()
+        return
     assert [rsi_artifacts.replay_phase(state, folder / phase, phase, frozen, 15)
             for phase in ("before", "after", "control")] == [(1, True), (0, True), (0, True)]

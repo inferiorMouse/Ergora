@@ -152,7 +152,7 @@ def flatten_composition_leaves(composition: dict) -> list[dict]:
             leaf["capability"] = item["capability"]
         else:
             leaf["ref"] = dict(item["ref"])
-            leaf.update({key: item[key] for key in ("stage", "min_start_seconds") if key in item})
+            leaf.update({key: item[key] for key in ("stage", "min_start_seconds", "required_host_check") if key in item})
             if leaf["role"] == "reviewer":
                 leaf["review_requirement"] = item.get("review_requirement", "required")
         leaves.append(leaf)
@@ -331,6 +331,9 @@ def verify_compiled_roles(composition: dict) -> _Topology:
         raise ValueError("Invalid Agent min_start_seconds")
     leaves = flatten_composition_leaves(composition)
     graph = _Topology(leaves, ancestors_map(leaves))
+    for leaf in leaves:
+        if "required_host_check" in leaf:
+            _verify_workspace_loop(leaves, frozenset(), graph.ancestry, reviewer=leaf)
     if composition.keys() & {"revise_routes", "stop_on", "trial_roles"}:
         slots = _admit_trial(leaves, None, composition, frozenset(), graph.ancestry)
         _verify_control(graph, composition, {}, frozenset(), slots)
@@ -342,13 +345,14 @@ def verify_compiled_roles(composition: dict) -> _Topology:
     return graph
 
 
-def _verify_workspace_loop(leaves, blind_paths, ancestry) -> None:
+def _verify_workspace_loop(leaves, blind_paths, ancestry, *, reviewer=None) -> None:
     writers = [leaf for leaf in leaves if is_workspace_writer_leaf(leaf)]
     if len(writers) != 1:
         raise ValueError("Workspace loop requires a unique workspace writer")
     writer, = writers
+    reviewers = leaves if reviewer is None else [reviewer]
     if not any(is_required_reviewer(r) and is_independent_reviewer(writer, r) and writer["path"] in ancestry[r["path"]]
-               and r["path"] not in blind_paths for r in leaves):
+               and r["path"] not in blind_paths for r in reviewers):
         raise ValueError("Workspace loop requires an independent required downstream reviewer")
     if not blind_paths <= ancestry[writer["path"]]:
         raise ValueError("Blind proposals must precede the workspace writer")

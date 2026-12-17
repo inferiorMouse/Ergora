@@ -195,7 +195,7 @@ def _can_auto_accept(
     report: dict[str, Any],
     evidence_trust: dict[str, Any] | None,
 ) -> bool:
-    if slice_metrics.budget_exceeded(run) or not ledger.settled(run.get("initial_context", {}), report):
+    if report.get("host_check_failure") or slice_metrics.budget_exceeded(run) or not ledger.settled(run.get("initial_context", {}), report):
         return False
     if trial_slots(run) and report.get("candidate_disposition") != "advance_incumbent":
         return False

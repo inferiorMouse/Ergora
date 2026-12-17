@@ -941,7 +941,7 @@ class _Compilation:
                                "role": node["role"], "backend_request": child["definition"]["backend"],
                                **({"invocation_minimum": child["definition"]["invocation_minimum"]}
                                   if "invocation_minimum" in child["definition"] else {}),
-                               **{key: node[key] for key in ("stage", "review_requirement", "required_flow_map", "min_start_seconds") if key in node},
+                               **{key: node[key] for key in ("stage", "review_requirement", "required_host_check", "required_flow_map", "min_start_seconds") if key in node},
                                **({"route_choices": route_choices[name]} if name in route_choices else {}),
                                "depends_on": dependencies, "inputs": node["inputs"], "outputs": ["result"],
                                "permissions": node["permissions"], "resources": selected, "prompt": prompt,

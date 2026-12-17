@@ -484,6 +484,12 @@
             "stage": {
               "enum": ["planning", "contract", "execution", "review", "other"]
             },
+            "required_host_check": {
+              "description": "Autopilot requires this check to certify the same workspace HEAD and product inventory at reviewer dispatch and completion.",
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$"
+            },
             "review_requirement": {
               "enum": [
                 "required",

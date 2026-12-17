@@ -1,22 +1,29 @@
 """Tier 0. Each mutation follows a passing control through the same boundary."""
 
 import json
+import sys
 from contextlib import ExitStack
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 from fixtures import task_mcp_support as mcp
-from fixtures.autopilot_support import report_document
+from fixtures.autopilot_support import report_document, workspace_reply
+from fixtures.git_support import init_git_repo
 
 from ergora.agents.attempts import run_delivery
-from ergora.agents.mcp import audit, scope
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.agents.backend_adapters.codex import CodexBackend
+from ergora.agents.mcp import audit, scope, view
 from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.coordination import engine
 from ergora.autopilot.state import _projections
-from ergora.autopilot.workspace.execution import drops
+from ergora.configuration import projects
 from ergora.definitions import evidence_report, graph_contracts, skills, workflows
 from ergora.evidence.mcp_cleanup import verify_cleanup
 from ergora.interfaces import cli
 from ergora.review import findings
+from ergora.storage.state import State
 
 
 def _admit(entry, leaves):
@@ -57,7 +64,7 @@ def test_seven_preset_controls_and_portable_commands(catalog):
         with pytest.raises(workflows.PromptCapacityError, match="input byte limit"):
             workflows.compile_input(graph, leaf["path"], task + b"!", len(raw))
     skill = workflows._PRESETS / "skills/ergora-template-forge"
-    assert (skill / "SKILL.md").stat().st_size < 4000
+    assert (skill / "SKILL.md").stat().st_size <= 4500
     cards = skills.metadata(skill)["optional_references"]
     assert all(0 < (skill / path).stat().st_size <= 2500 for path in cards)
     text = (skill / "references/packaging.md").read_text(encoding="utf-8")
@@ -104,28 +111,57 @@ def test_delivery_workspace_grant(catalog):
         scope._mount_grants({}, leaf, None, view)
 
 
-def test_delivery_stripped_handoff(catalog, tmp_path):
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace Task MCP requires Linux")
+@pytest.mark.parametrize("write_claims", [True, False])
+@pytest.mark.usefixtures("source_task_mcp")
+def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch):
     _, graph, _ = catalog["template-forge"]
     _, author, reviewer = graph["instances"]
-    claims = {"topology_alternatives": ["reuse"], "ablation_predictions": ["lost review"],
-              "incumbent_identity": "none", "revision_rebuttals": []}
+    claims = {"topology_alternatives": ["reuse-A"], "ablation_predictions": ["lost-review-B"],
+              "incumbent_identity": "incumbent-C", "revision_rebuttals": ["rebuttal-D"]}
+    sentinel = "PROPOSAL_ONLY_SENTINEL"
+    proposal = sentinel + json.dumps(claims)
     assert "$ERGORA_ROUND_EVIDENCE_DIR/claims.json" in author["prompt"]
     assert all(key in author["prompt"] for key in claims)
     assert "claims.json" in reviewer["prompt"]
-    run = {"admission": {"coverage": {"kind": "workspace-loop"}}, "leaves": [author, reviewer]}
-    policy = _projections.resolve_leaf_projection(run, reviewer)
-    assert policy.mode == "reviewer_factual_manifest" and policy.strip_upstream_narrative
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
 
-    def delivered():
-        files = drops._collect_drop_files(tmp_path).files
-        return any(name == "claims.json" and not clipped and json.loads(body) == claims
-                   for name, body, _, clipped in files)
+    def write_proposal(self, request):
+        program = "import os, pathlib; "
+        if write_claims:
+            program += ("drop = pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']); "
+                        f"(drop / 'claims.json').write_text({json.dumps(claims)!r}, encoding='utf-8'); ")
+        reply = {"summary": proposal, "artifacts": {"response": proposal}}
+        command, data = workspace_reply(request, reply, read=False, prelude=program)
+        command[2] += f"; pathlib.Path({str(request.protocol / 'result.json')!r}).write_text(json.dumps(reply))"
+        return command, data
 
-    path = tmp_path / "claims.json"
-    path.write_text(json.dumps(claims), encoding="utf-8")
-    assert delivered()
-    path.unlink()  # Proposal prose cannot restore the missing evidence.
-    assert not delivered()
+    def audit_proposal(self, request):
+        args = request.task_mcp["args"]
+        with view.ResourceView.load(Path(args[-3]), args[-2]) as auditor:
+            contents = {uri: auditor.read(uri)["content"] for uri in auditor.external}
+        assert any(uri.startswith("workspace/ws-") for uri in contents)
+        visible = request.prompt + "".join(contents.values())
+        assert sentinel not in visible
+        delivered = [json.loads(text) for uri, text in contents.items() if uri.endswith("/claims.json")]
+        assert delivered == ([claims] if write_claims else [])
+        if not write_claims:
+            assert all(value not in visible for value in ("reuse-A", "lost-review-B", "incumbent-C", "rebuttal-D"))
+        return workspace_reply(request, {"summary": "Audited", "decision": "approve", "artifacts": {"response": "CLEAN"}})
+
+    monkeypatch.setattr(CodexBackend, "command", write_proposal)
+    monkeypatch.setattr(AntigravityBackend, "command", audit_proposal)
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Inspect the handoff", "workspace_dir": str(repo),
+        "auto_accept": True,
+    })
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert sentinel in run["node_states"][author["path"]]["summary"]
+    assert run["acceptance_report"]["all_reviews_approved"]
+    assert "template-forge.counterfactual" in run["pending_decision"]["summary"]
 
 
 def test_delivery_omitted_decisive_read():

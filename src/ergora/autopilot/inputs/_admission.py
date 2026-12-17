@@ -346,7 +346,7 @@ def verify_manifest_roles(composition: dict, run: dict, resolved: list[dict]) ->
             raise ValueError(f"Autopilot {key} differs from the frozen manifest")
     if graph_contracts.response_binding(composition) != graph_contracts.response_binding(run.get("workflow") or {}):
         raise ValueError("Review contract differs from frozen manifest")
-    for field in ("stage", "min_start_seconds", "response_contract"):
+    for field in ("stage", "min_start_seconds", "response_contract", "required_host_check"):
         expected = {leaf["path"]: leaf[field] for leaf in resolved if field in leaf}
         if expected != {leaf["path"]: leaf[field] for leaf in run["leaves"] if field in leaf}:
             raise ValueError(f"Autopilot leaf {field} differs from the frozen manifest")
@@ -374,6 +374,7 @@ def _bind_manifest_leaf(leaf: dict[str, Any], agents: dict[str, dict[str, Any]],
         instance is None
         or instance.get("role", "tool") != leaf["role"]
         or instance.get("response_contract") != leaf.get("response_contract")
+        or instance.get("required_host_check") != leaf.get("required_host_check")
         or instance.get("stage") != leaf.get("stage")
         or instance.get("min_start_seconds") != leaf.get("min_start_seconds")
         or instance.get("capability") != leaf.get("capability")

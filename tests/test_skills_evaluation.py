@@ -1264,7 +1264,7 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     variant = getattr(request, "param", None)
     if variant == "template-forge":
         request.getfixturevalue("source_task_mcp")
-    init_git_repo(repo, {"model.py": "value = 1\n"}, message="init")
+    head = init_git_repo(repo, {"model.py": "value = 1\n"}, message="init")
     projects.create(state, "demo", repo)
     installed, optional_nodes = _install_observer_workflow(state, tmp_path, variant)
     selected_benchmark = variant == "benchmark"
@@ -1341,9 +1341,13 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
         options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if variant == "template-forge":
         config["workspace_dir"] = str(repo)
+        options = engine.StartOptions(auto_advance=False, clock=options.clock)
+        admitted = engine.start_run(state, raw_config=config, options=options)
+        engine.record_host_check_receipt(state, admitted["run_id"], persistence.forge_check(head))
+        run = engine.advance_run(state, admitted["run_id"], clock=options.clock)
     else:
         config["mode"] = "text-only"
-    run = engine.start_run(state, raw_config=config, options=options)
+        run = engine.start_run(state, raw_config=config, options=options)
     if run["status"] == "awaiting_acceptance":
         run = engine.decide_run(state, run["run_id"], "approve",
                                 options=engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
@@ -1889,6 +1893,19 @@ def _pair_replay_cases(spec, port, response):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 @pytest.mark.parametrize("observer_run", ["template-forge"], indirect=True)
+def test_completed_forge_rechecks_live_host_receipts(observer_run):
+    from ergora.autopilot.coordination import observer_input
+
+    state, run, digest, _, _ = observer_run
+    observer_input.read(state, "demo", run["run_id"], digest)
+    failed = {**run["host_check_receipts"][-1], "status": "failed", "exit_code": 1}
+    persistence.mutate_run(state, run["run_id"], lambda doc: doc["host_check_receipts"].append(failed))
+    with pytest.raises(ValueError, match="Required host check template-forge.counterfactual"):
+        observer_input.read(state, "demo", run["run_id"], digest)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
+@pytest.mark.parametrize("observer_run", ["template-forge"], indirect=True)
 def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeypatch, capsys):
     """Stage-2 workspace template-forge must refuse fake data-only replay outside a real workspace."""
     state, run, digest, suite, cli = observer_run
@@ -1899,8 +1916,8 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeyp
 
     def send(_endpoint, data):
         if data["operation"] == "observe":
-            patch = {"path": "instructions.md", "before": "Closed-loop template engineering workflow:",
-                     "after": "Stage-2 closed-loop template engineering workflow:"}
+            patch = {"path": "instructions.md", "before": "The author packages or verifies reuse.",
+                     "after": "The author packages or verifies reuse and records the evidence."}
             return {"response": {"run": run["run_id"], "snapshot": digest, "patch": patch}, "tokens": 10}
         return {"response": cases[0]["required"]["result"], "tokens": 10, "model_revision": data["model_revision"]}
 

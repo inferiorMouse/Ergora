@@ -2913,17 +2913,24 @@ def test_review_only_workflow_does_not_auto_loop_even_with_higher_max_rounds(tmp
     assert run["acceptance_report"]["all_reviews_approved"] is False
 
 
+def _forge_project(tmp_path):
+    from fixtures.review_support import packet_commit, packet_git
+
+    state, repo = _make_project(tmp_path)
+    packet_git(repo, "add", ".")
+    return state, repo, packet_commit(repo, "Clean workspace baseline")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(tmp_path):
-    state, repo = _make_project(tmp_path)
-    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                    "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
+    state, repo, head = _forge_project(tmp_path)
     mixed_calls: list[tuple[int, str]] = []
 
     def mixed_review(attempt):
         mixed_calls.append((attempt["round"], attempt["leaf"]["path"]))
         if attempt["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "result": {"summary": "blocked", "verdict": "request-changes"}}
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_check(head))
         return {"status": "succeeded", "result": {"summary": "authored"}}
 
     mixed_run = engine.start_run(
@@ -2948,7 +2955,7 @@ def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(t
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
 
-    state, repo = _make_project(tmp_path)
+    state, repo, head = _forge_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
 
     def runner(attempt):
@@ -2957,6 +2964,7 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
         if attempt["leaf"]["role"] == "reviewer":
             verdict = "request-changes" if attempt["round"] == 1 else "approve"
             return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} verdict", "verdict": verdict}}
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_check(head, attempt["round"]))
         return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} proposal"}}
 
     run = engine.start_run(
@@ -3091,7 +3099,7 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
 def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path):
 
-    state, repo = _make_project(tmp_path)
+    state, repo, head = _forge_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
     detailed_finding = "BLOCKER: src/core.py:42 leaks state across rounds.\n" + ("evidence-line\n" * 1000)
 
@@ -3108,6 +3116,7 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
                     },
                 }
             return {"status": "succeeded", "result": {"summary": "Fix verified", "decision": "approve", "artifacts": {"response": "OK"}}}
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_check(head, attempt["round"]))
         return {"status": "succeeded", "result": {"summary": f"proposal r{attempt['round']}"}}
 
     run = engine.start_run(

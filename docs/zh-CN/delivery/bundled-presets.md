@@ -4,18 +4,20 @@
 
 ## 第 8B 步
 
-`template-forge@2.0.7` 的两个节点共用 3,068 字节的核心技能，按需读取打包和删减指南。编写者明确选择内置预设或外部包。独立调用仍传递提案。自动驾驶会剥离编写者的叙述，审查者从 `claims.json` 读取四项主张，对照冻结的源文件及回执逐项核实。复用须证明覆盖完整、提交未变且工作区干净。编写者的冒烟测试不计入验收。
+`template-forge@2.0.8` 的两个节点共用 3,068 字节的核心技能，按需读取打包和删减指南。编写者明确选择内置预设或外部包。独立调用仍传递提案。自动驾驶会剥离编写者的叙述，审查者从 `claims.json` 读取四项主张，对照冻结的源文件及回执逐项核实。复用须证明覆盖完整、提交未变且工作区干净。编写者的冒烟测试不计入验收。
 
 ### 宿主对照实验
 
-1. 启动时设置 `checkpoints: {root/author-and-pack: {mode: human, when: after}}`，在派发审查前暂停。在独立工作树验收干净提交，检查物化工作流、授权预览、锁文件和同步可用性。在代理权限之外准备只读的前后两份工作流及其 `deps/<kind>/<digest>` 依赖闭包。
+1. 启动时设置 `checkpoints: {root/author-and-pack: {mode: human, when: after}}`，并配置 `acceptance_command`，指定 `isolation: detached-worktree`，检查物化工作流、授权预览、锁文件和同步可用性。审查者核对封存工作区回执的 `acceptance_check`，在 `workspace/ws-*.md` 的 **Host Acceptance Command Summary** 中确认命令、候选 HEAD、验收结果和工作区完整性。也可在暂停期间由宿主在独立工作树执行这些检查，再用 `record_host_check_receipt` 单独登记打包验收回执。此时审查者在 Reviewer Factual Manifest 中核对同轮、同一 HEAD 下该检查最新的 `host_verified` 条目，确认检查范围及 `certifies_candidate=true`。对照实验回执仅覆盖行为。宿主在代理权限之外准备只读的前后两份工作流及各自的 `deps/<kind>/<digest>` 依赖闭包。
 2. 宿主通过 [评估模块](../../../src/ergora/improvement/template_forge_eval.py) 构造 `Binding`，独立提供运行、节点、尝试、轮次、提交、已安装产品摘要清单（变更后闭包中的每个 `kind/id/version` 映射到对应摘要）以及工作负载、模型、路由、评分器和缺陷标识。用 `HostRunner.run` 调用可信评分命令四次。标准输入是包含路径、绑定、摘要和用例的 JSON。评分器隔离答案和下游执行，标准输出只返回 `decision`、`defects`、`violations` 和非负整数 `cost_micros`。宿主保存签封字节和私有日志。
 3. 在派发审查前，用仅宿主持有的密钥调用 `host_check_receipt`，将结果交给 `record_host_check_receipt(state, binding.run_id, receipt)`。记录回执后再恢复运行。仅当缺陷侧指出目标缺陷且要求修改、干净侧无缺陷且批准时，才可通过。宿主投影按当前轮次和提交判定 `certifies_candidate`。
-4. 离线 `verify.py` 固定宿主已认证的归档摘要和预期绑定，密钥留在宿主。对每个暂存目录执行同一 `verify_counterfactual_archive`。行为未达标返回假，证据无效则抛错。[本地测试](../../../tests/test_template_forge_eval.py)在隔离环境中验证了退出码 `1 / 0 / 0`。实际模型、隐藏迁移集与人工采纳尚未验证。
+4. 在可信的离线 `verify.py` 中固定已认证归档的 SHA-256、预期绑定和已见证的基线摘要，密钥留在宿主。调用 `verify_counterfactual_archive` 时，仅在回放模式下核验基线时指定 `expected_role="before"`。核验候选和执行对照阶段时均指定 `"after"`。行为未达标返回假，证据无效则抛错。复用相同目录树时，两组观察都须达标。
 
-本地验证覆盖七项预设和十二组变异对照，13 项测试共用时 2.61 秒（含启动），未调用模型。五项宿主测试通过。独立复核发现旧安装清单可能通过签封，现已在启动与回放时核实清单并补充回归测试。实际预设的可移植同步检查返回 `ready`，使用本地评分器的复用检查通过。
+审查者对照已安装产品清单核验 `template-forge.counterfactual`。结算及完成状态复核会比较派发快照与同一检查、轮次及干净 HEAD 下的最新回执。两者须认证同一个产品清单摘要 `product_inventory_sha256`。后续失败会阻止完成，派发快照保持原样。
 
-**同类排查** 用 `rg -n 'earliest mutable|adversarial pair experiment|sync_presets.py' src/ergora/data/presets` 对照全部七项预设的编写、审查和修订入口，仅模板编写预设涉及此流程。用 `rg -n 'product_inventory|class HostRunner|host_check_receipt' src/ergora/improvement` 对照签封、回放和回执，三处共用清单核验逻辑。没有其他同类缺陷。
+运行 `python -m pytest -q tests/test_template_forge_mutants.py tests/test_template_forge_eval.py` 检查本地评分器、回放和交接。隔离回放用例需要 Linux Landlock。[工作区循环测试](../../../tests/test_stage2_workspace_loop.py)覆盖审查期间追加回执的场景。真实模型效果、隐藏集迁移和人工采纳尚未验证。
+
+**同类排查** 使用 `rg -n 'template-forge\.counterfactual|presets\.json|sync_presets\.py' src/ergora/data/presets -g 'SKILL.md' -g 'instructions.md' -g 'workflow.json'` 对照七项预设，仅模板审查者和对应工作流要求该检查，核心技能均未引用这两个仓库文件。使用 `rg -n 'verify_counterfactual_archive\(|_can_auto_accept\(|verify_completed_final_decision\(|apply_final_decision\(' src tests/test_template_forge_eval.py` 核对离线验证、结算、检查点放行、最终批准、观察和交接入口，各路径分别共用方向或回执核验逻辑。
 
 ## 测试治理第一阶段
 

@@ -87,26 +87,6 @@ def _round_node_states(run: dict[str, Any], dispatch_round: int | None) -> dict[
     return raw if isinstance(raw, dict) else {}
 
 
-def _resolve_frozen_host_checks(run: dict[str, Any], attempt_id: str) -> list[dict[str, Any]] | None:
-    if "dispatched_host_checks_by_attempt" in run and not isinstance(run["dispatched_host_checks_by_attempt"], dict):
-        raise ValueError("Corrupted dispatched_host_checks_by_attempt map in run state")
-    by_attempt = run.get("dispatched_host_checks_by_attempt")
-    if not isinstance(by_attempt, dict) or attempt_id not in by_attempt:
-        return None
-    raw_frozen = by_attempt[attempt_id]
-    if isinstance(raw_frozen, str):
-        snapshots = run.get("host_check_snapshots")
-        if not isinstance(snapshots, dict) or raw_frozen not in snapshots or not isinstance(snapshots[raw_frozen], list):
-            raise ValueError(f"Missing or corrupted host_check_snapshots entry {raw_frozen!r} for attempt {attempt_id}")
-        snap = snapshots[raw_frozen]
-        if any(not isinstance(item, dict) for item in snap):
-            raise ValueError(f"Corrupted host_check_snapshots entry {raw_frozen!r} for attempt {attempt_id}")
-        if canonical_sha256(snap) != raw_frozen:
-            raise ValueError(f"Corrupted host_check_snapshots digest for attempt {attempt_id}")
-        return list(snap)
-    raise ValueError(f"Corrupted frozen host_check_receipts snapshot for attempt {attempt_id}")
-
-
 def _round_host_check_receipts(
     run: dict[str, Any],
     leaf: dict[str, Any],
@@ -130,7 +110,7 @@ def _round_host_check_receipts(
         if isinstance(nstate, dict) and isinstance(nstate.get("last_run_id"), str) and nstate["last_run_id"]:
             resolved_attempt = nstate["last_run_id"]
     if isinstance(resolved_attempt, str) and resolved_attempt:
-        if (resolved := _resolve_frozen_host_checks(run, resolved_attempt)) is not None:
+        if (resolved := _records.frozen_host_checks(run, resolved_attempt)) is not None:
             return resolved
         if (
             _projections.effective_run_projection(run, leaf).mode == _projections.PROJECTION_REVIEWER_FACTUAL

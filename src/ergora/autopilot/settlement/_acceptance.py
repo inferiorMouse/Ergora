@@ -32,7 +32,7 @@ def _acceptance_leaf_entry(
         "agent_run_id": node.get("last_run_id"), "input_digest": node.get("last_input_digest"),
         "output_sha256": node.get("output_sha256"),
     }
-    if (run.get("admission", {}).get("slice_policy") or {}).get("caps") and ws_identity.workspace_authorized(run["config"], leaf):
+    if ws_identity.workspace_authorized(run["config"], leaf) and _completion.requires_workspace_verification(run):
         _, error = _preverify._resolve_verified_workspace_capture(ctx, run, leaf, preverified)
         if error:
             return {**row, "status": "unverified", "verdict": None, "summary": error}, None, False
@@ -73,7 +73,7 @@ def _receipt_failure(report: dict) -> str | None:
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and acc.get("integrity_errors"):
         return f"Host acceptance_command evidence could not be verified: {'; '.join(acc['integrity_errors'])}"
-    return None
+    return report.get("host_check_failure")
 
 
 def _retained_rejections(start: str | None, leaves: Sequence[dict], verdicts: list[dict]) -> list[str]:
@@ -263,6 +263,8 @@ def build_acceptance_report(
         "review_provenance": review_provenance,
         "leaf_results": leaf_rows,
     }
+    if failure := _completion.required_host_check_failure(run, leaves):
+        report["host_check_failure"] = failure
     if history := _provenance.review_ledger(run, leaf_rows, review_provenance):
         report["review_ledger"] = history
     for row in leaf_rows:

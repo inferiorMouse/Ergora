@@ -83,7 +83,7 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
         entry: dict[str, Any] = {
             "path": path,
             "short_path": path.removeprefix("root/"),
-            **{key: item[key] for key in ("stage", "min_start_seconds", "response_contract") if key in item},
+            **{key: item[key] for key in ("stage", "min_start_seconds", "response_contract", "required_host_check") if key in item},
             "role": str(item.get("role", "tool")),
             **({"capability": item["capability"]} if item["kind"] == "tool" else {"ref": dict(item["ref"])}),
             "depends_on": resolved_deps.get(path, []),

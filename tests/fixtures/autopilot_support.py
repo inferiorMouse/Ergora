@@ -38,6 +38,11 @@ REPORT_RESPONSE = json.dumps({"markdown": "Results", "html": "", "sources": [], 
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 
 
+def forge_check(head, number=1, **changes):
+    return {"check_id": "template-forge.counterfactual", "round": number, "subject_digest": head,
+            "status": "passed", "exit_code": 0, "product_inventory_sha256": DEMO_SOURCE_SHA, **changes}
+
+
 def report_document(**updates):
     return {"artifacts": {"response": json.dumps({**json.loads(REPORT_RESPONSE), **updates})}}
 

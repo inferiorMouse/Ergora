@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Step 8B](delivery/bundled-presets.md#step-8b) keeps the template author and auditor separate. A host grader runs paired controls for offline replay. The 13 Tier 0 and five host tests passed locally. Live models and held-out transfer remain untested.
+[Step 8B R1](delivery/bundled-presets.md#step-8b) binds offline replay to the incumbent and candidate. Settlement rechecks the latest host receipt against the product the auditor reviewed. Live models and transfer remain untested.
 
 [Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
 

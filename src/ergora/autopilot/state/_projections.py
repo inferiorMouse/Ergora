@@ -1335,6 +1335,11 @@ def normalize_host_check_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "subject_digest": observed_digest,
     }
+    if "product_inventory_sha256" in receipt:
+        inventory = receipt["product_inventory_sha256"]
+        if not isinstance(inventory, str) or not _SHA256_RE.fullmatch(inventory):
+            raise ValueError("Invalid host check product inventory SHA-256")
+        normalized["product_inventory_sha256"] = inventory
     _normalize_optional_host_check_fields(receipt, normalized)
     if normalized["status"] == "passed" and "exit_code" in normalized and normalized["exit_code"] != 0:
         raise ValueError(
@@ -1472,6 +1477,8 @@ def _project_check_receipt(
         projected["exit_code"] = raw_exit
     if (ev_ref := _safe_evidence_ref(run, leaf, projection, receipt.get("evidence_ref"))) is not None:
         projected["evidence_ref"] = ev_ref
+    if host_verified and "product_inventory_sha256" in receipt:
+        projected["product_inventory_sha256"] = receipt["product_inventory_sha256"]
     if host_verified and isinstance(receipt.get("diagnostic"), str) and receipt["diagnostic"].strip():
         projected["diagnostic"] = receipt["diagnostic"]
     return projected
@@ -1487,34 +1494,22 @@ def _project_checks(
 ) -> list[dict[str, Any]]:
     projected: list[dict[str, Any]] = []
     if isinstance(host_check_receipts, list):
-        host_dicts = [item for item in host_check_receipts if isinstance(item, dict)]
-        latest_idx: dict[tuple[str, str], int] = {}
-        for idx, item in enumerate(host_dicts):
-            item_round = item.get("round")
-            if type(item_round) is not int or item_round != dispatch_round:
+        seen: set[tuple[str, str]] = set()
+        for item in reversed(host_check_receipts):
+            if not isinstance(item, dict):
                 continue
             cid, invalid_id = _sanitize_check_id_checked(item, host_verified=True)
-            if invalid_id:
-                continue
             obs_digest, invalid_digest = _sanitize_subject_digest(item.get("subject_digest"))
-            if obs_digest is None or invalid_digest:
-                continue
-            latest_idx[(cid, obs_digest)] = idx
-        for idx, item in enumerate(host_dicts):
-            cid, invalid_id = _sanitize_check_id_checked(item, host_verified=True)
-            item_round = item.get("round")
-            same_round = type(item_round) is int and item_round == dispatch_round
-            obs_digest, invalid_digest = _sanitize_subject_digest(item.get("subject_digest"))
-            key = (cid, obs_digest) if (not invalid_id and obs_digest is not None and not invalid_digest) else None
-            superseded = same_round and key is not None and key in latest_idx and idx < latest_idx[key]
-            projected.append(
-                _project_check_receipt(
-                    item,
-                    candidate,
-                    flags=(True, superseded, dispatch_round),
-                    visibility=visibility,
-                )
-            )
+            superseded = False
+            if (type(item.get("round")) is int and item["round"] == dispatch_round
+                    and not invalid_id and obs_digest is not None and not invalid_digest):
+                key = (cid, obs_digest)
+                superseded = key in seen
+                seen.add(key)
+            projected.append(_project_check_receipt(
+                item, candidate, flags=(True, superseded, dispatch_round), visibility=visibility,
+            ))
+        projected.reverse()
     raw_extra = extra.get("check_receipts") if isinstance(extra.get("check_receipts"), list) else extra.get("checks")
     if isinstance(raw_extra, list):
         projected.extend(

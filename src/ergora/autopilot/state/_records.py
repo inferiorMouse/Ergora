@@ -7,10 +7,10 @@ from contextlib import contextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from threading import local
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from ergora.autopilot.policy._types import RUN_ID_RE, AutopilotConflictError, AutopilotNotFoundError
-from ergora.storage.assets import parse_json
+from ergora.storage.assets import canonical_sha256, parse_json
 from ergora.storage.state import State, file_lock
 
 _workspace_guards = local()
@@ -73,6 +73,26 @@ def projection(state: State, run_id: str, *, strict_round: bool = True) -> dict:
     if row is None:
         raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
     return decode(row, strict_round=strict_round)
+
+
+def frozen_host_checks(run: dict[str, Any], attempt_id: str) -> list[dict[str, Any]] | None:
+    if "dispatched_host_checks_by_attempt" in run and not isinstance(run["dispatched_host_checks_by_attempt"], dict):
+        raise ValueError("Corrupted dispatched_host_checks_by_attempt map in run state")
+    by_attempt = run.get("dispatched_host_checks_by_attempt")
+    if not isinstance(by_attempt, dict) or attempt_id not in by_attempt:
+        return None
+    raw_frozen = by_attempt[attempt_id]
+    if isinstance(raw_frozen, str):
+        snapshots = run.get("host_check_snapshots")
+        if not isinstance(snapshots, dict) or raw_frozen not in snapshots or not isinstance(snapshots[raw_frozen], list):
+            raise ValueError(f"Missing or corrupted host_check_snapshots entry {raw_frozen!r} for attempt {attempt_id}")
+        snap = snapshots[raw_frozen]
+        if any(not isinstance(item, dict) for item in snap):
+            raise ValueError(f"Corrupted host_check_snapshots entry {raw_frozen!r} for attempt {attempt_id}")
+        if canonical_sha256(snap) != raw_frozen:
+            raise ValueError(f"Corrupted host_check_snapshots digest for attempt {attempt_id}")
+        return list(snap)
+    raise ValueError(f"Corrupted frozen host_check_receipts snapshot for attempt {attempt_id}")
 
 
 def run_round(run: dict) -> int:

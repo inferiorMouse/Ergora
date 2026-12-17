@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from ergora.autopilot.inputs import _admission, _provenance, _views
 from ergora.autopilot.policy import profiles, slice_metrics
-from ergora.autopilot.state import _events, _records
+from ergora.autopilot.state import _events, _projections, _records
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
@@ -161,6 +162,42 @@ def producer_acceptance_passed(
     )
 
 
+def requires_workspace_verification(run: dict) -> bool:
+    return bool((run.get("admission", {}).get("slice_policy") or {}).get("caps")) or any(
+        "required_host_check" in leaf for leaf in run["leaves"]
+    )
+
+
+def required_host_check_failure(run: dict, leaves: Sequence[dict]) -> str | None:
+    """Compare the reviewer's attested product with the active check on the sealed writer HEAD."""
+    for reviewer in leaves:
+        if "required_host_check" not in reviewer:
+            continue
+        check_id = reviewer["required_host_check"]
+        writers = [leaf for leaf in leaves if ws_identity.workspace_authorized(run["config"], leaf)]
+        if len(writers) != 1:
+            return f"Required host check {check_id} lacks a unique workspace writer"
+        receipt = run["node_states"][writers[0]["path"]].get("workspace_receipt") or {}
+        attempt = run["node_states"][reviewer["path"]]["last_run_id"]
+        snapshot = _records.frozen_host_checks(run, attempt)
+        reviewed = _certifying_check(run, reviewer, receipt, snapshot or [])
+        current = _certifying_check(run, reviewer, receipt, run.get("host_check_receipts", []))
+        if (reviewed is None or current is None or not reviewed.get("product_inventory_sha256")
+                or reviewed["product_inventory_sha256"] != current.get("product_inventory_sha256")):
+            return f"Required host check {check_id} does not certify the reviewed product for this round and HEAD"
+    return None
+
+
+def _certifying_check(run: dict, reviewer: dict, receipt: dict, checks: list[dict]) -> dict | None:
+    if not ws_identity.verified_clean(receipt) or not receipt.get("round_end_head"):
+        return None
+    manifest = _projections.project_reviewer_factual_manifest(
+        run, reviewer, workspace_receipts=[receipt], dispatch_round=run["round"], host_check_receipts=checks,
+    )
+    return next((row for row in manifest["checks"] if row["check_id"] == reviewer["required_host_check"]
+                 and row["certifies_candidate"] and row["subject_digest"] == receipt["round_end_head"]), None)
+
+
 def verify_completed_acceptance_command(
     run_dir: Path,
     run: dict[str, Any],
@@ -174,7 +211,7 @@ def verify_completed_acceptance_command(
         raise ValueError(f"Autopilot run {label_id} has unreconciled acceptance_command artifacts")
     expected_acc = load_admitted_acceptance_command(run_dir, run)
     if expected_acc is None:
-        if (run.get("admission", {}).get("slice_policy") or {}).get("caps"):
+        if requires_workspace_verification(run):
             producers = (leaf for leaf in leaves or run["leaves"] if ws_identity.workspace_authorized(run["config"], leaf))
             for leaf in producers:
                 verify_completed_workspace_leaf(run_dir, run, leaf)
@@ -369,6 +406,8 @@ def verify_completed_final_decision(
     expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(label_id, report, specs, verified_receipts)
     provenance = tuple(_provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts))
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
+    if failure := required_host_check_failure(run, leaves):
+        raise ValueError(failure)
     if slice_metrics.budget_exceeded(run) and not _has_human_final_approval(run, require_waiver=True):
         raise ValueError("Binding slice budget requires audited final waiver")
     readonly_reviewless_auto = (

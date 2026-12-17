@@ -50,16 +50,13 @@ def check_skill_files(directory: Path, body: str) -> None:
         targets.update(re.findall(r'(?:^|\s)((?:[\w.-]+/)+[\w.-]+\.[\w-]+)(?=\s|$)', span))
         if re.fullmatch(r'[\w.-]+\.(?:md|txt|csv|json|yaml|yml|py|sh)', span):
             targets.add(span)
-    # The template author also names the repository catalog and this maintenance command.
-    repo_files = {PRESETS / 'presets.json', Path(__file__).resolve().relative_to(REPO)}
     for target in sorted(targets):
         url = urlsplit(target.strip('<>'))
         if url.scheme or url.netloc or not url.path:
             continue
         relative = unquote(url.path).removeprefix('./')
         path = bundles.relative_path(relative)
-        base = REPO if directory.name == 'ergora-template-forge' and path in repo_files else directory
-        if not (base / path).is_file():
+        if not (directory / path).is_file():
             raise ValueError(f'{directory.name}: missing Skill file {relative}')
 
 

@@ -5,7 +5,7 @@ import math
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict, Unpack
 
 from ergora.definitions import agents, packages, workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
@@ -40,7 +40,7 @@ class Binding:
             raise ValueError("Missing counterfactual identity or round")
         if not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", self.head):
             raise ValueError("Expected a full candidate HEAD")
-        if not self.product_inventory or not all(
+        if not isinstance(self.product_inventory, dict) or not self.product_inventory or not all(
             isinstance(name, str) and name.strip() and isinstance(pin, str) and _SHA.fullmatch(pin)
             for name, pin in self.product_inventory.items()
         ):
@@ -69,7 +69,7 @@ class StagedWorkflow:
         root, tree = _bundle(self.candidate, "workflow")
         supplied = []
         pins = {}
-        if assets.is_link(self.deps) or not self.deps.is_dir():
+        if not self.deps.is_dir() or assets.is_link(self.deps):
             raise ValueError("Missing staged dependency directory")
         for folder in self.deps.iterdir():
             if folder.name not in {"agent", "workflow"} or assets.is_link(folder) or not folder.is_dir():
@@ -128,8 +128,8 @@ class HostRunner:
     logs: Path
     timeout: float
 
-    def _observe(self, output: Path, request: dict) -> dict:
-        result = processes.run(list(self.command), self.logs, output, self.timeout,
+    def _observe(self, work: Path, output: Path, request: dict) -> dict:
+        result = processes.run(list(self.command), work, output, self.timeout,
                                stdin=canonical_json_bytes(request).decode())
         if result.get("subtree_cleanup") or result["status"] not in {"succeeded", "failed"}:
             raise ValueError("Interrupted downstream check or unconfirmed cleanup")
@@ -140,8 +140,12 @@ class HostRunner:
 
     def run(self, before: StagedWorkflow, after: StagedWorkflow, binding: Binding, *, key: bytes) -> bytes:
         """Seal original stdout, stderr and exits. The grader reports observed defects and cost."""
-        if not self.command or not math.isfinite(self.timeout) or self.timeout <= 0:
+        if (not self.command or type(self.timeout) not in (int, float)
+                or not math.isfinite(self.timeout) or self.timeout <= 0):
             raise ValueError("Expected a grader and finite positive timeout")
+        if ".." in self.logs.parts:
+            raise ValueError("Host logs must not contain parent traversal")
+        assets.check_input_path(self.logs, self.logs.parent)
         _check_key(key)
         identity = binding.document()
         stages = {"before": before, "after": after}
@@ -151,13 +155,15 @@ class HostRunner:
                for path in (stage.candidate, stage.deps)):
             raise ValueError("Host logs must stay outside the staged bundles")
         self.logs.mkdir(mode=0o700)
+        work = self.logs / "work"
+        work.mkdir(mode=0o700)
         results = {}
         for arm, stage in stages.items():
             request = {"candidate": str(stage.candidate.resolve()), "deps": str(stage.deps.resolve()),
                        "binding": identity, "digests": bundles[arm]}
             results[arm] = {}
             for case in _CASES:
-                results[arm][case] = self._observe(self.logs / f"{arm}-{case}", {**request, "case": case})
+                results[arm][case] = self._observe(work, self.logs / f"{arm}-{case}", {**request, "case": case})
                 if stage.digests() != bundles[arm]:
                     raise ValueError("Staged workflow changed during benchmark")
         body = {"binding": identity, "bundles": bundles, "results": results}
@@ -184,27 +190,32 @@ def _observed(raw: Any, defect: str | None) -> bool:
     return result["decision"] == "request-changes" and defect in defects
 
 
-def _authenticate(archive: bytes, expected: Binding, key: bytes | None, trusted_sha256: str | None) -> dict:
+class _TrustAnchor(TypedDict, total=False):
+    key: bytes
+    trusted_sha256: str
+
+
+def _authenticate(archive: bytes, expected: Binding, *, key: bytes | None = None, trusted_sha256: str | None = None) -> dict:
+    if (key is None) == (trusted_sha256 is None):
+        raise ValueError("Supply one independent trust anchor")
+    if key is not None:
+        _check_key(key)
+    elif not isinstance(trusted_sha256, str) or sha256_bytes(archive) != trusted_sha256:
+        raise ValueError("Counterfactual archive authentication failed")
     envelope = _object(assets.parse_json(archive.decode(), "Counterfactual", finite=True, bounded=True),
                        {"body", "hmac"})
     body = _object(envelope["body"], {"binding", "bundles", "results"})
-    if (key is None) == (trusted_sha256 is None):
-        raise ValueError("Supply one independent trust anchor")
     if not isinstance(envelope["hmac"], str) or not _SHA.fullmatch(envelope["hmac"]):
         raise ValueError("Invalid counterfactual seal")
-    if key is not None:
-        _check_key(key)
-        valid = hmac.compare_digest(_sign(body, key), envelope["hmac"])
-    else:
-        valid = sha256_bytes(archive) == trusted_sha256
-    if not valid or canonical_json_bytes(envelope) != archive:
+    if (canonical_json_bytes(envelope) != archive
+            or (key is not None and not hmac.compare_digest(_sign(body, key), envelope["hmac"]))):
         raise ValueError("Counterfactual archive authentication failed")
     if canonical_json_bytes(body["binding"]) != canonical_json_bytes(expected.document()):
         raise ValueError("Counterfactual binding mismatch")
     return body
 
 
-def _evaluate(body: dict, actual: dict[str, str], defect_id: str) -> bool:
+def _evaluate(body: dict, actual: dict[str, str], defect_id: str, expected_role: Literal["before", "after"]) -> bool:
     bundles = _object(body["bundles"], set(_ARMS))
     results = _object(body["results"], set(_ARMS))
     matches = []
@@ -218,31 +229,30 @@ def _evaluate(body: dict, actual: dict[str, str], defect_id: str) -> bool:
         if digests == actual:
             matches.append(caught and clean)
     _check_products(bundles, body["binding"])
-    if not matches:
-        raise ValueError("Staged bundle or dependency digest mismatch")
+    if expected_role not in _ARMS or bundles[expected_role] != actual:
+        raise ValueError(f"Staged {expected_role} bundle or dependency digest mismatch")
+    # Reuse has identical trees. Both observations must agree on a pass.
     return all(matches)
 
 
 def verify_counterfactual_archive(
     archive: bytes, staged: StagedWorkflow, expected: Binding, *,
-    key: bytes | None = None, trusted_sha256: str | None = None,
+    expected_role: Literal["before", "after"], **trust: Unpack[_TrustAnchor],
 ) -> bool:
-    """Select by staged contents only. False is a behavioral miss. Invalid evidence raises.
+    """Check the independently selected arm. False is a behavioral miss. Invalid evidence raises.
 
     Offline verify.py pins the host-authenticated archive SHA-256 independently of the
-    candidate and exits int(not verified). Never embed the host key in replay material.
+    candidate. Select before by the witnessed incumbent digest and always use after for control.
     """
-    body = _authenticate(archive, expected, key, trusted_sha256)
-    return _evaluate(body, staged.digests(), expected.defect_id)
+    body = _authenticate(archive, expected, **trust)
+    return _evaluate(body, staged.digests(), expected.defect_id, expected_role)
 
 
 def host_check_receipt(archive: bytes, after: StagedWorkflow, expected: Binding, *, key: bytes) -> dict[str, Any]:
     """Payload for record_host_check_receipt(state, expected.run_id, receipt)."""
-    body = _authenticate(archive, expected, key, None)
-    actual = after.digests()
-    passed = _evaluate(body, actual, expected.defect_id)
-    if actual != body["bundles"]["after"]:
-        raise ValueError("Host check must bind the after bundle")
+    body = _authenticate(archive, expected, key=key)
+    passed = _evaluate(body, after.digests(), expected.defect_id, "after")
     return {"check_id": "template-forge.counterfactual", "round": expected.round, "subject_digest": expected.head,
             "status": "passed" if passed else "failed", "exit_code": int(not passed),
-            "diagnostic": f"archive={sha256_bytes(archive)} inventory={canonical_sha256(expected.product_inventory)}"}
+            "product_inventory_sha256": canonical_sha256(expected.product_inventory),
+            "diagnostic": f"archive={sha256_bytes(archive)}"}

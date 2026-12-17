@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import record_native_failure, trial_review, workspace_reply
+from fixtures.autopilot_support import forge_check, record_native_failure, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 
 import ergora.agents.mcp.resources as mcp_resources
@@ -1079,6 +1079,52 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
     assert loaded_receipt == receipt and loaded_artifact == artifact
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace Task MCP requires Linux")
+@pytest.mark.parametrize("late,expected", [
+    ({"status": "failed", "exit_code": 1}, "awaiting_acceptance"),
+    ({"product_inventory_sha256": "c" * 64}, "awaiting_acceptance"),
+    (None, "awaiting_acceptance"),
+    ({"check_id": "other", "status": "failed", "exit_code": 1}, "completed"),
+    ({"subject_digest": "b" * 40, "status": "failed", "exit_code": 1}, "completed"),
+])
+def test_template_forge_host_check_after_reviewer_dispatch(tmp_path, late, expected):
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    head = init_git_repo(repo)
+    _register_project(state, repo)
+    passed = forge_check(head)
+    if late is None:
+        passed.pop("product_inventory_sha256")
+        late = {}
+
+    def runner(req):
+        if req["leaf"]["role"] != "reviewer":
+            return {"status": "succeeded", "summary": "Reuse existing workflow"}
+        assert '"certifies_candidate": true' in req["task_text"]
+        engine.record_host_check_receipt(state, req["run_id"], {**passed, **late})
+        return {"status": "succeeded", "summary": "Reviewed dispatched evidence", "verdict": "approve"}
+
+    paused = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "workspace_dir": str(repo),
+        "goal": "Review existing workflow", "auto_accept": True,
+        "checkpoints": {"root/author-and-pack": {"mode": "human", "when": "after"}},
+    }, options=engine.StartOptions(leaf_runner=runner))
+    rid = paused["run_id"]
+    recorded = engine.record_host_check_receipt(state, rid, passed)
+    run = engine.decide_run(state, rid, "approve", engine.DecisionOptions(
+        expected_decision_id=paused["pending_decision"]["decision_id"], leaf_runner=runner,
+    ))
+    assert run["status"] == expected, run.get("pending_decision")
+    assert run["acceptance_report"]["all_reviews_approved"]
+    attempt = run["node_states"]["root/adversarial-stress-auditor"]["last_run_id"]
+    snapshot = run["dispatched_host_checks_by_attempt"][attempt]
+    assert run["host_check_snapshots"][snapshot] == recorded["host_check_receipts"]
+    assert len(run["host_check_receipts"]) == 2
+    if expected == "awaiting_acceptance":
+        assert passed["check_id"] in run["pending_decision"]["summary"]
+        assert "approve" not in run["pending_decision"]["options"]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
 def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tmp_path: Path) -> None:
     """Downstream read-only reviewers automatically get repo_view at round_end_head for untouched-file grep."""
@@ -1091,7 +1137,8 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["path"] == "root/author-and-pack":
             ws = req["workspace_dir"]
-            commit_files(ws, "add caller", {"forked_caller.py": "def duplicate_resolver(x):\n    return x * 2\n"})
+            head = commit_files(ws, "add caller", {"forked_caller.py": "def duplicate_resolver(x):\n    return x * 2\n"})
+            engine.record_host_check_receipt(state, req["run_id"], forge_check(head))
             return {"status": "succeeded", "summary": "Committed caller", "response": "done"}
         return {"status": "succeeded", "summary": "Audited", "verdict": "approve", "response": "ok"}
 
