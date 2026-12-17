@@ -161,27 +161,27 @@ routing:
 
 The reviewer keeps its own effort. Inspect `admission.routes` for requested and effective values. A persistent leaf may stay silent until its booked deadline unless you set `inactivity_timeout_seconds`. STOP and the original hard deadline still apply. The writer budget reserves time for downstream review, host verification, capture and cleanup within the remaining wall grant.
 
-Put the objective, a list of hard constraints and the measured target in `inputs.problem_brief`. These facts reach the writer and reviewer. An explicitly briefed blind proposer receives only the brief. Keep any development limits under `inputs.extra.hard_constraints.slice`.
+Supply one brief in `inputs.problem_brief` or `inputs.extra.problem_brief`. The host freezes the objective, list of hard constraints, measured target and relevant physics summary for the proposer, writer and factual reviewer. An explicitly briefed blind proposer receives only those facts. Keep development limits separate under `inputs.extra.hard_constraints.slice`.
 
 ### Evidence for advancing the incumbent
 
-Use an independent Python verifier you control outside the writer’s checkout. Set `acceptance_command.argv` to the absolute path of the Python interpreter running Ergora, `-I`, and the absolute path of a regular `.py` file without links. Optional script arguments follow. The host pins the script’s SHA-256 at admission and runs a verified read-only copy in the sandbox. A changed or missing verifier stops advancement for reconciliation. Ordinary shell commands and scripts inside the candidate can still run checks.
+Advancement requires a clean, complete workspace capture with a matching candidate view and an independent trial review bound to both commits. Every configured `acceptance_command` must pass. A passing check alone cannot establish a gain.
 
-The working directory contains a read-only copy of the candidate. The verifier must supply trusted baseline data and check that the workload, comparator, hardware and quality criteria match. Keep the verdict independent of candidate code. A script that simply echoes the writer’s output cannot establish a gain.
+For remote GPU trials, `external_wait`, ordinary shell checks and separate Python environments, the independent reviewer verifies the captured measurement evidence and includes a `measurement` object in the JSON inside `artifacts.response`. The reviewer must check the workload, hardware, baseline and quality criteria against the original evidence.
 
-An exit code of zero can pass an ordinary check. To certify a gain the verifier also emits one complete JSON object on stdout. Include these fields.
+To use a local verifier, set `acceptance_command.argv` to the absolute interpreter path running Ergora, `-I`, optionally `-B`, and the absolute path of a regular `.py` file outside the checkout. The script path must contain no symlinks. Script arguments may follow. The host pins its SHA-256 at admission and runs a verified copy against a read-only candidate. Once pinned, only that verifier can certify the gain. It emits one complete JSON object on stdout. Both measurement sources use these fields.
 
 | Field | Value |
 | --- | --- |
-| `measured_candidate`, `comparator_commit` | The commits actually tested. Match the host values in `ERGORA_MEASURED_CANDIDATE` and `ERGORA_COMPARATOR_COMMIT`. |
+| `measured_candidate`, `comparator_commit` | The candidate and entering incumbent commits actually tested. The host passes these to a pinned verifier in `ERGORA_MEASURED_CANDIDATE` and `ERGORA_COMPARATOR_COMMIT`. |
 | `metric`, `unit`, `comparison` | Metric name, unit and either `at_most` for lower or `at_least` for higher. |
 | `window_sha256` | SHA-256 of the matched measurement window, in lowercase hexadecimal. |
 | `quality_passed`, `profiled` | `true` and `false` respectively. |
 | `paired_samples` | Positive numeric `[comparator, candidate]` pairs, for example `[[20, 18], [21, 19]]`. |
 
-The host compares the means, binds the result to both commits and seals the output digest. Raw output stays private unless `expose_output` is enabled. A reviewer can request `advance_incumbent` with `request-changes` for a verified gain below target. Missing or incomplete proof prevents advancement and automatic acceptance. A missing candidate snapshot or unverified advancement retains the checkout for reconciliation. Use a separate leaf for generic metric feedback.
+The host compares the means and seals a digest of the reviewer measurement or pinned verifier output. Command output stays private unless `expose_output` is enabled. A reviewer can request `advance_incumbent` with `request-changes` for a verified gain below target. Trial workflows reject generic metric `loop.feedback_node` settings at admission. Missing or incomplete proof prevents advancement and automatic acceptance. A missing candidate snapshot or unverified advancement retains the checkout for reconciliation.
 
-Either participant can flag `evidence_incomplete` in its JSON response. Use `outcome_reason` with `local_preflight_aborted` or `infra_env_abort` for aborts before trustworthy measurement. These trials cannot certify an improvement, contribute to a stagnation advisory or teach a falsified constraint.
+The writer, reviewer or pinned verifier can flag `evidence_incomplete` in its JSON response. Use `outcome_reason` with `local_preflight_aborted` or `infra_env_abort` for aborts before trustworthy measurement. These trials cannot certify an improvement, contribute to a stagnation advisory or teach a falsified constraint.
 
 ## 2. Default Automation, Concurrency, Timeout Semantics, and Checkpoints
 

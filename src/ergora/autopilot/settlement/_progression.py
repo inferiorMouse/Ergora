@@ -76,6 +76,7 @@ def begin_next_round(
     note: str,
     carryover_blockers: Sequence[str] | None = None,
     review_blockers: str = "",
+    review_context: str = "",
     revision: dict | None = None,
 ) -> dict[str, Any]:
     leaves = [leaf["path"] for leaf in run["leaves"]]
@@ -101,8 +102,13 @@ def begin_next_round(
     if "host_check_receipts" in run:
         run["host_check_receipts"] = []
     if review_blockers:
-        run["feedback_notes"].append({"round": run["round"], "source": "independent-reviewer", "note": review_blockers})
-    run["feedback_notes"].append({"round": run["round"], "source": source, "note": note, **revision})
+        run["feedback_notes"].append({
+            "round": run["round"], "source": "independent-reviewer", "note": review_blockers, "binding": True,
+        })
+    if review_context:
+        run["feedback_notes"].append({"round": run["round"], "source": "independent-reviewer", "note": review_context})
+    if note:
+        run["feedback_notes"].append({"round": run["round"], "source": source, "note": note, **revision})
     overrides = run.get("leaf_backend_overrides")
     for path in reset:
         node = run["node_states"][path]
@@ -320,7 +326,6 @@ def _reviewer_rejection_notes(
         if leaf["role"] != "reviewer" or leaf.get("review_requirement", "required") != "required":
             continue
         if report is None:
-            # A new operator note replaces narrative, never an authenticated blocker.
             node = run["node_states"][leaf["path"]]
             if node.get("status") != "completed" or node.get("verdict") != "request-changes":
                 continue
@@ -335,22 +340,30 @@ def _reviewer_rejection_notes(
         ref = f" [run={run_id} sha256={str(sha)[:12]}]" if run_id and sha else ""
         origin = f"{row['short_node']}{ref}"
         response = (_verified_reviewer_response(ctx, run, leaf) or "").strip()
-        required = _projections.reviewer_blockers(response)
+        # An omitted summary may have been filled from a truncated response. Parse the complete source once.
+        if response and response.startswith(summary):
+            summary = ""
+        required, response = _projections.split_reviewer_feedback(response)
         if required:
             blockers.append(f"{origin}: {required}")
-            response = ""
-        if summary_blockers := _projections.reviewer_blockers(summary):
-            if summary_blockers not in required:
-                blockers.append(f"{origin}: {summary_blockers}")
-            summary = ""
-        items.append((f"{origin}: {summary}", response if response and response != summary else None))
+        summary_blockers, summary = _projections.split_reviewer_feedback(summary)
+        if summary_blockers and summary_blockers not in required:
+            blockers.append(f"{origin}: {summary_blockers}")
+        if summary or response:
+            items.append((f"{origin}: {summary}".rstrip(), response if response and response != summary else None))
     protected = "\n\n".join(blockers)
-    if protected and len(protected.encode()) > run["config"]["budget"]["max_prompt_bytes"]:
-        raise ValueError("Unresolved reviewer blockers exceed prompt capacity")
+    excerpt_prefix = "\nFindings excerpt:\n"
+    if protected:
+        available = run["config"]["budget"]["max_prompt_bytes"] - len(protected.encode())
+        if available < 0:
+            raise ValueError("Unresolved reviewer blockers exceed prompt capacity")
+        # Keep complete sibling findings and limitations for the normal per-leaf prompt fitting pass.
+        context = "\n\n".join(header + (excerpt_prefix + text if text else "") for header, text in items)
+        if len(context.encode()) <= available:
+            return context, protected
     with_excerpts = sum(1 for _, exc in items if exc is not None)
     separator = "\n\n" if with_excerpts else "; "
     header_chars = sum(len(header) for header, _ in items) + len(separator) * max(0, len(items) - 1)
-    excerpt_prefix = "\nFindings excerpt:\n"
     remaining_for_excerpts = max(0, _MAX_TOTAL_REVIEWER_FEEDBACK_CHARS - header_chars - with_excerpts * len(excerpt_prefix))
     per_excerpt = (
         min(_MAX_REVIEWER_FEEDBACK_EXCERPT_CHARS, remaining_for_excerpts // with_excerpts)

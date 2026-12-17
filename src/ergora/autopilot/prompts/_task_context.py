@@ -348,7 +348,10 @@ def diagnostic_evidence_refs(run: dict, leaf: dict, original: _agent_receipts.Ve
     projection = _projections.effective_run_projection(run, leaf)
     refs = {uri for uri in original.receipt.get("observed_uris", ())
             if uri.startswith(("repo/", "packet/", "context/", "operator-evidence/", "workspace/", "evidence/", "upstream/"))}
-    for item in original.supplied_input["request"].get("operator_evidence", ()):
+    request = original.supplied_input["request"]
+    for proof in request.get("inlined_evidence", ()):
+        refs.update((proof["name"], proof["sha256"]))
+    for item in request.get("operator_evidence", ()):
         if item["uri"] in refs:
             refs.update((item["name"], item["sha256"], f"operator-evidence/{item['ordinal']:04d}"))
     for key, label, field in (("context_files", "Context File", "source"), ("evidence_files", "Operator Evidence", "name")):

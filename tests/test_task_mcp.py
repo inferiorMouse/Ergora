@@ -103,6 +103,7 @@ from ergora.evidence import git_commands, mcp_cleanup
 from ergora.evidence.mcp_cleanup import parse_audit_events, verify_cleanup
 from ergora.interfaces.cli import main
 from ergora.runtime import landlock
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.runtime.process import process_identity, processes
 from ergora.storage.git import GitLimits
 from ergora.storage.state import State
@@ -635,15 +636,18 @@ def test_attachment_delivery_requires_continuous_actual_read_ranges(scope, tmp_p
     assert all(item['size'] == item['covered_bytes'] for item in coverage.values())
 
 
+async def _standalone_preflight(configuration, stderr, *, stop_requested, remaining):
+    assert 0 < remaining() <= MAX_AGENT_WALL_SECONDS
+    return {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
+
+
 @mark.parametrize("entry", ("cli", "http"))
 @mark.parametrize("explicit", [False, True])
 def test_successful_model_cannot_substitute_for_missing_native_mcp_connection(scoped, monkeypatch, capsys, entry, explicit):
     state, prepared, _ = scoped
-    async def preflight(*args):
-        return {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
     def model(*args, **kwargs):
         return {"status": "succeeded", "returncode": 0}
-    monkeypatch.setattr(task_mcp, "probe", preflight)
+    monkeypatch.setattr(task_mcp, "probe", _standalone_preflight)
     monkeypatch.setattr(agents, "invoke", model)
     if entry == "cli":
         mode = ["--mode", "task-mcp"] if explicit else []
@@ -685,9 +689,6 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
     state, prepared, _ = scoped
     result = {"summary": "Review completed", "artifacts": {"response": "Evidence"}, "decision": "approve"}
 
-    async def preflight(*args):
-        return {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
-
     def native(argv, cwd, output, *args, **kwargs):
         running = run_inspection.runs(state, "demo")[0]
         audit = state.root / "runs" / (running["id"] + ".mcp-native.jsonl")
@@ -714,7 +715,7 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
         (output / "stdout.txt").write_text("".join(dumps(event) + "\n" for event in events), encoding="utf-8")
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
-    monkeypatch.setattr(task_mcp, "probe", preflight)
+    monkeypatch.setattr(task_mcp, "probe", _standalone_preflight)
     monkeypatch.setattr(processes, "run", native)
     code = _input_cli(state, prepared, "run-input", "--mode", "task-mcp", "--backend", backend)
     run = loads(capsys.readouterr().out)
@@ -751,9 +752,6 @@ def test_broken_optional_sdk_import_is_a_finished_failure_before_model_call(scop
 def test_malformed_native_stream_finishes_durably(scoped, monkeypatch, capsys, event):
     state, prepared, _ = scoped
 
-    async def preflight(*args):
-        return {"initialized": True, "tools": ["list", "read"]}
-
     def native(argv, cwd, output, *args, **kwargs):
         output.mkdir()
         result = {"type": "result", "is_error": False, "structured_output": {
@@ -761,7 +759,7 @@ def test_malformed_native_stream_finishes_durably(scoped, monkeypatch, capsys, e
         (output / "stdout.txt").write_text(dumps(event) + "\n" + dumps(result) + "\n", encoding="utf-8")
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
 
-    monkeypatch.setattr(task_mcp, "probe", preflight)
+    monkeypatch.setattr(task_mcp, "probe", _standalone_preflight)
     monkeypatch.setattr(processes, "run", native)
     assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp", "--backend", "claude-code") == 1
     run = loads(capsys.readouterr().out)
@@ -795,7 +793,8 @@ def test_replaced_scope_links_and_fifo_fail_without_blocking(scope, tmp_path, ki
 def test_interrupt_during_preflight_is_a_durable_cancelled_run(scoped, monkeypatch, capsys):
     state, prepared, _ = scoped
 
-    async def interrupted(*args):
+    async def interrupted(configuration, stderr, *, stop_requested, remaining):
+        assert 0 < remaining() <= MAX_AGENT_WALL_SECONDS
         raise KeyboardInterrupt
 
     monkeypatch.setattr(task_mcp, "probe", interrupted)
@@ -1155,17 +1154,25 @@ def test_mcp_audit_verifiers_reject_strict_json_violations_on_otherwise_valid_au
     bad_native_bytes = (native_lines[0] + "\n" + inject(native_lines[1])).encode("utf-8")
     audit_path = tmp_path / f"strict-native-{case}.jsonl"
     audit_path.write_bytes(bad_native_bytes)
-    with raises(ValueError):
+    reason = {
+        "duplicate-key": "Duplicate JSON key",
+        "nan": "Non-finite JSON number",
+        "infinity": "Non-finite JSON number",
+        "neg-infinity": "Non-finite JSON number",
+        "depth-bound-70": "exceeds 64 levels / 100000 values",
+        "recursion-depth-2000": "exceeds maximum JSON nesting depth",
+    }[case]
+    with raises(ValueError, match=reason):
         verify_native(audit_path, scope_sha)
 
     cleanup_lines = [dumps(event) for event in valid_cleanup_events(scope_sha)]
     bad_cleanup_bytes = (cleanup_lines[0] + "\n" + inject(cleanup_lines[1])).encode("utf-8")
-    with raises(ValueError):
+    with raises(ValueError, match=reason):
         verify_cleanup(bad_cleanup_bytes, scope_sha)
 
     read_line = dumps(valid_read_events(uri, digest, size)[0])
     bad_read_bytes = inject(read_line).encode("utf-8")
-    with raises(ValueError):
+    with raises(ValueError, match=reason):
         verify_reads(scope_doc, bad_read_bytes)
 
 

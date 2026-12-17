@@ -349,6 +349,8 @@ def _verify_succeeded_with_mcp_reads(
                     required_coverage=bool(target.policy and target.policy.required_coverage),
                     trial=validated_trial,
                 )
+                if validated_trial is not None:
+                    outcome = replace(outcome, trial_fields={"trial": validated_trial})
             except ValueError as error:
                 return _reconciliation_outcome("needs_reconciliation", str(error))
     return outcome

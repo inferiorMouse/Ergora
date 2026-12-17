@@ -1102,6 +1102,29 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
     assert budget.wall_cap == 180.0 and budget.tokens == 65_536
 
 
+@pytest.mark.parametrize("effort,grant,wall,idle", [
+    ("persistent", 300, 300, 300), ("persistent", 420, 300, 300),
+    ("persistent", 93.5, 93.5, 93.5), ("high", 300, 300, 180),
+])
+def test_distillation_inactivity_respects_effort_and_effective_wall(monkeypatch, effort, grant, wall, idle):
+    from types import SimpleNamespace
+
+    from ergora.autopilot.coordination import engine
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, **options):
+        assert binding["reasoning_effort"] == effort and role == "reviewer" and options["mode"] == "text-only"
+        assert timeout == wall and options["deadline"] == 42 + wall and options["inactivity_timeout"] == idle
+        output.mkdir()
+        result = output / "result.json"
+        result.write_text(json.dumps({"artifacts": {"response": json.dumps({"selected_fact": None})}}))
+        return {"status": "succeeded", "result": str(result), "telemetry": {"total_tokens": 20}}
+
+    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: 42))
+    monkeypatch.setattr(engine.agent_invocation, "invoke", invoke)
+    send = engine._build_distill_sender("codex", model="gpt-6.3-astra", effort=effort)
+    assert send({"timeout_seconds": grant}) == {"tokens": 20, "response": {"selected_fact": None}}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, monkeypatch, capsys):
     import json

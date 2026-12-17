@@ -342,12 +342,16 @@ def _paired_score(trial):
     return statistics.mean(pair[1] for pair in pairs)
 
 
-def measured_workspace_gain(stdout: bytes, candidate: str, comparator: str | None) -> bool:
-    """Recognize a full paired result from the admitted host verifier, never an Agent response."""
+def review_measurement_sha256(trial: dict) -> str | None:
+    measurement = trial.get("measurement")
+    return canonical_sha256(measurement) if isinstance(measurement, dict) else None
+
+
+def measured_workspace_gain(trial: dict, candidate: str, comparator: str | None) -> bool:
+    """Apply the same numerical and identity checks to both authorized measurement sources."""
     if not comparator or candidate == comparator:
         return False
     try:
-        trial = decode_record(stdout)
         comparison = trial.get("comparison")
         if (trial.get("measured_candidate") != candidate or trial.get("comparator_commit") != comparator
                 or not _name(trial.get("metric")) or not _name(trial.get("unit"))
@@ -358,8 +362,19 @@ def measured_workspace_gain(stdout: bytes, candidate: str, comparator: str | Non
         reference = statistics.mean(pair[0] for pair in trial["paired_samples"])
         return score > reference if comparison == "at_least" else score < reference
     except (ValueError, RecursionError):
-        # Ordinary acceptance commands have no measurement contract.
         return False
+
+
+def verifier_observations(stdout: bytes, candidate: str, comparator: str | None) -> dict:
+    """Seal the verdict without exposing the verifier's private stream."""
+    try:
+        trial = decode_record(stdout)
+    except ValueError:
+        return {"evidence_incomplete": True}
+    observations = evidence_exclusion(trial)
+    if measured_workspace_gain(trial, candidate, comparator):
+        observations["measured_gain"] = True
+    return observations
 
 
 def candidates_sha256(grant):

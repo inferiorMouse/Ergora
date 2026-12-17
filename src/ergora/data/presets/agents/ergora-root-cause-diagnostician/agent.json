@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-root-cause-diagnostician",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Perform upfront read-only root-cause diagnosis, competing-hypothesis analysis, and falsifiable probe/repro planning over the frozen baseline repository and attached evidence.",
   "roles": [
     "inspector",
@@ -22,7 +22,7 @@
       "id": "ergora-root-cause-diagnostician-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "152f57d867459e436f65f0c63bf672d93ed3aedb272376a6a7b1a90791385a4e"
+      "sha256": "a764b36cf64380dbddf33821eafe461878cede5539055f4c0ee20b326f7205b7"
     },
     {
       "id": "ergora-root-cause-diagnosis-skill",

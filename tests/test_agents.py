@@ -425,7 +425,7 @@ def test_formal_codex_config_cannot_override_role_sandbox(tmp_path, monkeypatch,
         assert "--ignore-user-config" in argv and "--ignore-rules" in argv
         assert [argv[i + 1] for i, value in enumerate(argv) if value == "--disable"] == ["plugins", "apps"]
         settings = [argv[i + 1] for i, value in enumerate(argv) if value == "-c"]
-        assert settings == ['model="config-model"', 'model_reasoning_effort=' + json.dumps(effort or "low"),
+        assert settings == ['model="binding-model"', 'model_reasoning_effort=' + json.dumps(effort or "low"),
                             'model_providers.fixture.base_url="https://example.invalid/v1"']
         assert argv[argv.index("--model") + 1] == "binding-model"
         output.mkdir()
@@ -2866,6 +2866,125 @@ def test_codex_restricted_options_preserve_transport_and_context_window_while_st
     assert not any('unsafe_provider_flag' in token for token in opts)
 
 
+@pytest.mark.parametrize("mode", ["native", "text-only", "task-mcp"])
+def test_selected_codex_profile_is_resolved_before_routing_and_command(tmp_path, mode):
+    from ergora.agents.backend_adapters import registry
+
+    path = tmp_path / "codex.toml"
+    config = {"codex": {"config": path}}
+    binding = {"tool": "codex"}
+    request = registry.Invocation("reviewer", "Check", tmp_path, tmp_path, 60, None, mode=mode)
+    path.write_text(
+        'profile = "custom"\nmodel_provider = "openai"\nmodel = "root-default"\nmodel_reasoning_effort = "low"\n'
+        '[profiles.unused]\nmodel_reasoning_effort = "persistent"\n'
+        '[profiles.custom]\nmodel_provider = "gateway"\nmodel = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n'
+        '[model_providers.gateway]\nname = "Gateway"\nbase_url = "https://example.invalid/v1"\n'
+        '[model_providers.unused]\nbase_url = "https://unused.invalid/v1"\nenv_key = "unused-invalid-name"\n'
+    )
+    backend = registry.for_binding(binding, config)
+    routing = backend.inference_routing(mode)
+    assert routing["effective_model"] == "gpt-6.3-astra" and routing["effective_reasoning_effort"] == "high"
+    if mode != "native":
+        assert routing["model_provider"] == "gateway" and not routing["provider_table_missing"]
+    argv, _ = backend.command(request)
+    assert {'model="gpt-6.3-astra"', 'model_provider="gateway"', 'model_reasoning_effort="high"'} <= set(argv)
+    assert not any(word in arg for arg in argv for word in ("profile", "persistent", "root-default", "unused"))
+    path.write_text(path.read_text().replace('"high"', '"persistent"'))
+    for call in (lambda: backend.check_mode(mode), lambda: backend.inference_routing(mode), lambda: backend.command(request)):
+        with pytest.raises(ValueError, match="persistent"):
+            call()
+    override = registry.for_binding({**binding, "reasoning_effort": "high"}, config)
+    argv, _ = override.command(request)
+    assert 'model_reasoning_effort="high"' in argv and "persistent" not in str(argv)
+    path.write_text('profile = "missing"\n')
+    with pytest.raises(ValueError, match="profile"):
+        backend.check_mode(mode)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_native_codex_profile_uses_only_selected_inference_settings(tmp_path, monkeypatch, bound, explicit):
+    from ergora.agents.backend_adapters import registry
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'profile = "custom"\nmodel_provider = "openai"\nmodel = "root-model"\nmodel_reasoning_effort = "low"\n'
+        '[profiles.custom]\nmodel_provider = "gateway"\nmodel = "review-model"\nmodel_reasoning_effort = "high"\n'
+        '[model_providers.gateway]\nname = "Gateway"\nbase_url = "https://example.invalid/v1"\nenv_key = "GATEWAY_KEY"\n'
+        '[model_providers.unused]\nbase_url = "https://unused.invalid/?token=private"\n'
+        '[mcp_servers.other]\ncommand = "unused-tool"\n'
+    )
+    binding = {"tool": "codex"}
+    if bound:
+        binding.update(model="bound-model", reasoning_effort="medium")
+    adapter = registry.for_binding(binding, {"codex": {"config": path}} if explicit else None)
+    request = registry.Invocation("reviewer", "Check", tmp_path, tmp_path, 60, None, mode="native")
+    argv, _ = adapter.command(request)
+    assert "--ignore-user-config" in argv and ("--ignore-rules" in argv) == explicit
+    assert {'model_provider="gateway"', 'model_providers.gateway.env_key="GATEWAY_KEY"'} <= set(argv)
+    assert ('model="bound-model"' if bound else 'model="review-model"') in argv
+    assert ('model_reasoning_effort="medium"' if bound else 'model_reasoning_effort="high"') in argv
+    assert not any(key in str(argv) for key in ("profile", "unused", "private", "root-model"))
+    path.write_text(path.read_text().replace("https://example.invalid/v1", "https://example.invalid/?token=private"))
+    with pytest.raises(ValueError, match="provider URL"):
+        adapter.check_mode("native")
+    path.write_text('profile = "custom"\n[profiles.custom]\nmodel_provider = "missing"\n')
+    with pytest.raises(ValueError, match="model_providers"):
+        adapter.command(request)
+
+
+@pytest.mark.parametrize("mode", ["text-only", "task-mcp"])
+def test_restricted_codex_admission_ignores_native_persistent_default(tmp_path, monkeypatch, mode):
+    from ergora.agents.backend_adapters import registry
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('profile = "custom"\n[profiles.custom]\nmodel_reasoning_effort = "persistent"\n')
+    adapter = registry.for_binding({"tool": "codex"})
+    assert registry.scoped_mode(mode, adapter=adapter, path="root/review", required=False,
+                                check_available=lambda: None) == (mode, None)
+    assert adapter.inference_routing(mode)["effective_reasoning_effort"] is None
+    argv, _ = adapter.command(registry.Invocation("reviewer", "Check", tmp_path, tmp_path, 60, None, mode=mode))
+    assert "--ignore-user-config" in argv and "persistent" not in str(argv)
+    with pytest.raises(ValueError, match="persistent"):
+        adapter.check_mode("native")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinked home mount")
+@pytest.mark.parametrize("use_codex_home", [False, True])
+def test_codex_allows_symlinked_home_mount_but_pins_dotfiles(tmp_path, monkeypatch, use_codex_home):
+    from ergora.agents.backend_adapters import registry
+
+    mount = tmp_path / "home"
+    storage = tmp_path / "mounted"
+    storage.mkdir()
+    mount.symlink_to(storage, target_is_directory=True)
+    home = mount / "user"
+    base = home / ("codex" if use_codex_home else ".codex")
+    base.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    if use_codex_home:
+        monkeypatch.setenv("CODEX_HOME", str(base))
+    else:
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+    path = base / "config.toml"
+    path.write_text('profile = "work"\n[profiles.work]\nmodel = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n')
+    binding = {"tool": "codex"}
+    assert registry.effective_leaf_binding(binding, None, "native") == {
+        **binding, "model": "gpt-6.3-astra", "reasoning_effort": "high",
+    }
+    target = path.rename(home / "other.toml")
+    path.symlink_to(target)
+    with pytest.raises(ValueError, match="Cannot verify native"):
+        registry.effective_leaf_binding(binding, None, "native")
+    path.unlink()
+    target.rename(path)
+    actual = base.rename(home / "other")
+    base.symlink_to(actual, target_is_directory=True)
+    with pytest.raises(ValueError, match="Cannot verify native"):
+        registry.effective_leaf_binding(binding, None, "native")
+
+
 def test_codex_composition_policy_inference_routing_exposes_default_vs_explicit_without_leaking_secrets(
     tmp_path, monkeypatch
 ):
@@ -3563,8 +3682,10 @@ def test_native_leaf_timeout_uses_explicit_run_wall_grant(tmp_path, monkeypatch,
     run = agent_runs.run_input(state, "demo", source, remaining=lambda: 9000, deadline=time.monotonic() + 8000)
     assert run["max_timeout_seconds"] == 3600 and 0 < windows[-1][0] <= 3600
     assert windows[-1][2] == run["deadline_monotonic"]
-    agent_runs.run_input(state, "demo", source)
-    assert windows[-1] == (None, run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT, None)
+    bounded = agent_runs.run_input(state, "demo", source)
+    timeout, idle, deadline = windows[-1]
+    assert 0 < timeout <= bounded["max_timeout_seconds"] == 3600
+    assert idle == run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT and deadline == bounded["deadline_monotonic"]
     # A generous remaining callback cannot renew a wall exhausted by the snapshot copy.
     from types import SimpleNamespace
 
@@ -3866,6 +3987,69 @@ def test_saved_session_freezes_reasoning_override_without_changing_role_authorit
     assert state.project("demo")["bindings"]["implementer"]["reasoning_effort"] == "xhigh"
     for line in (repo / "native-calls.jsonl").read_text().splitlines():
         assert 'model_reasoning_effort="persistent"' in json.loads(line)["argv"]
+
+
+def test_saved_session_pins_ambient_dotfiles_below_linked_home(native_session_case, monkeypatch):
+    state, repo, config, runs = native_session_case
+    mount = repo.parent / "mount"
+    storage = repo.parent / "storage"
+    storage.mkdir()
+    mount.symlink_to(storage, target_is_directory=True)
+    home = mount / "user"
+    base = home / ".codex"
+    base.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    def start(intent):
+        return runs.run_agent(state, "demo", "reviewer", "review", session_intent=intent,
+                              expected_revision=state.project("demo")["revision"])
+
+    path = base / "config.toml"
+    path.symlink_to(config)
+    with pytest.raises(session_records.SessionRejected):
+        start("linked-file")
+    path.unlink()
+    path.write_bytes(config.read_bytes())
+    target = base.rename(home / "other")
+    base.symlink_to(target, target_is_directory=True)
+    with pytest.raises(session_records.SessionRejected):
+        start("linked-directory")
+    assert not (repo / "native-calls.jsonl").exists()
+    base.unlink()
+    target.rename(base)
+    path.write_text(
+        'profile = "work"\n[profiles.work]\nmodel = "gpt-6.3-astra"\nmodel_reasoning_effort = "persistent"\n'
+        '[model_providers.unused]\nenv_key = "unused-invalid-name"\n'
+    )
+    with pytest.raises(session_records.SessionRejected):
+        start("inherited-persistent")
+    path.write_text(path.read_text().replace('"persistent"', '"high"'))
+    assert start("linked-home")["status"] == "succeeded"
+    argv = json.loads((repo / "native-calls.jsonl").read_text())["argv"]
+    assert "--ignore-user-config" in argv and 'model_reasoning_effort="high"' in argv
+    assert not any(arg.startswith(("profile=", "profiles.")) for arg in argv)
+
+
+def test_one_shot_records_delegated_effort_before_backend_entry(native_session_case, monkeypatch):
+    state, _, config, runs = native_session_case
+    config.write_text('profile = "review"\n[profiles.review]\nmodel = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n')
+    observed = []
+
+    def invoke(binding, role, prompt, cwd, output, *args, **kwargs):
+        row = agent_sources.find_run(State(state.root), "demo", output.name)
+        assert row["status"] == "running" and row["binding"] == binding
+        assert row["binding"]["model"] == "gpt-6.3-astra"
+        assert row["effective_effort"] == binding["reasoning_effort"] == "high"
+        assert row["requested_effort"] is None
+        observed.append(row["id"])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    with pytest.raises(KeyboardInterrupt):
+        runs.run_agent(state, "demo", "reviewer", "review", codex_config=config)
+    interrupted = agent_sources.find_run(state, "demo", observed[0])
+    assert interrupted["status"] == "unknown" and interrupted["effective_effort"] == "high"
 
 
 def test_one_shot_and_saved_reviewer_do_not_inherit_persistent(native_session_case, monkeypatch):

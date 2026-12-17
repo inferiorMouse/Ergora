@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "stop_on": {
     "producer": "root/diagnose",
     "dispositions": [
@@ -58,8 +58,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-root-cause-diagnostician",
-        "version": "1.0.5",
-        "digest": "dee83c4280ad02a443819c8117246db3f8b8f2acfaffb9ed361a8b68f5079c52"
+        "version": "1.0.6",
+        "digest": "2de8d08563d68157b923b2e07f671376a0d2a997553ada43e0cff1781b68d2df"
       },
       "role": "inspector",
       "depends_on": [],

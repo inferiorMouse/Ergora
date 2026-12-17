@@ -207,8 +207,8 @@ def _change(before: dict[str, Any] | None, run: dict[str, Any]) -> tuple[str, di
             else {}
         )
         if checkpoint is None and "revise_routes" in run["admission"]:
-            note = run["feedback_notes"][-1]
-            extra.update(revise_route=note["revise_route"], revise_target=note["revise_target"])
+            # A blocker-only rejection need not produce an optional feedback note.
+            extra.update(_control_flow.revision_fields(run["round_history"][-1]))
             _revision_target(run["admission"], extra)
         return "revision", {
             "checkpoint": checkpoint, "from_round": before["round"], "retained": _completed(run), **extra,

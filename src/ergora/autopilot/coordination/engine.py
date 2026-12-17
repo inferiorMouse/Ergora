@@ -193,6 +193,14 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
     if options.auto_accept is True and profiles.FINAL_ACCEPT_GATE in options.human_gates:
         raise ValueError("Conflicting options: --auto-accept cannot be combined with --human-gate final_accept")
     normalized = profiles.normalize_config(merged, require_goal=True)
+    inputs = normalized["inputs"]
+    if "problem_brief" in inputs["extra"]:
+        # Freeze one brief before binding root parameters and the initial context.
+        extra = dict(inputs["extra"])
+        inputs["problem_brief"] = _projections.problem_brief_facts(extra.pop("problem_brief"))
+        if not inputs["problem_brief"]:
+            raise ValueError("problem_brief requires an objective, constraints, target or physics summary")
+        inputs["extra"] = extra
     if options.codex_config is not None:
         routing = normalized["routing"]
         routing["codex_config"] = profiles.normalize_codex_config(options.codex_config, routing.get("backend_configs", {}))
@@ -1202,7 +1210,7 @@ def _build_distill_sender(
             raise ValueError("Retrospective wall or cost cap exhausted")
         timeout = min(_DISTILL_MAX_WALL_SECONDS, float(raw_timeout))
         deadline = time.monotonic() + timeout
-        inactivity = min(180.0, timeout)
+        inactivity = timeout if effort == "persistent" else min(180.0, timeout)
         with TemporaryDirectory(prefix="ergora-distill-") as tmp:
             root = Path(tmp)
             cwd = root / "cwd"

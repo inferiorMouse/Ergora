@@ -60,11 +60,11 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
     document.update(id=run_id, started=now(), status='running',
                     configuration=configuration,
                     prompt_sha256=hashlib.sha256(prepared.encode()).hexdigest())
-    run_records._store(state, document)
     try:
         cwd = Path(state.project(project_id)['repo'])
         document["binding"] = agent_backends.effective_leaf_binding(document["binding"], codex_config, "native")
         document["effective_effort"] = components.binding_effort(document["binding"])
+        run_records._store(state, document)
         invocation_entered = True
         document.update(agents.invoke(document['binding'], role, prepared, cwd, output, timeout, schema,
                                       codex_config=codex_config))
@@ -223,17 +223,21 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
     mode = str(document["policy"]["mode"])
     document["id"] = agent_sources.session_id(run_id, "Agent run ID") if run_id is not None else uuid.uuid4().hex
     cancel_before_launch = deadline is not None
-    deadline = run_delivery._input_wall(state, document, prepared, max_timeout_seconds, timeout, deadline, remaining, started)
-    if "wall_grant_sha256" in document:
-        document["native_input_sha256"] = run_delivery._native_input_digest(document["input_digest"],
-            document.get("scope_grant_sha256", run_delivery.task_mcp_grant_digest()), document["wall_grant_sha256"])
-    if document["binding"].get("reasoning_effort") == "persistent" and deadline is not None and inactivity_timeout is None:
-        inactivity_timeout = max(1, math.ceil(deadline - started))
-    elif deadline is None and inactivity_timeout is None and not supervised:
-        inactivity_timeout = run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT
+    standalone = not supervised and deadline is None and remaining is None
+    deadline = run_delivery._input_wall(state, document, prepared, max_timeout_seconds, timeout, deadline, started)
+    document["native_input_sha256"] = run_delivery._native_input_digest(document["input_digest"],
+        document.get("scope_grant_sha256", run_delivery.task_mcp_grant_digest()), document["wall_grant_sha256"])
+    ceiling = document["max_timeout_seconds"]
+    persistent = document["binding"].get("reasoning_effort") == "persistent"
+    default_wall = standalone and timeout is None and "wall_reservation" not in document
+    if inactivity_timeout is None:
+        if persistent:
+            # Monotonic addition can round the difference just above an integer grant.
+            inactivity_timeout = min(ceiling, max(1, math.ceil(deadline - started)))
+        elif default_wall:
+            inactivity_timeout = min(ceiling, run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT)
     if inactivity_timeout is not None:
-        contracts.validate(inactivity_timeout, {"type": "integer", "minimum": 1,
-                           "maximum": document.get("max_timeout_seconds", MAX_AGENT_WALL_SECONDS)}, "Agent inactivity timeout")
+        contracts.validate(inactivity_timeout, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Agent inactivity timeout")
     if timeout_sources is not None:
         document["timeout_sources"] = dict(timeout_sources)
     if expected_revision is not None and document['project_revision'] != expected_revision:
@@ -252,6 +256,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
         workspace=resolved_workspace, workspace_lock_fd=workspace_lock_fd,
         stop_requested=stop_requested, remaining=remaining, record_lifecycle=record_lifecycle, deadline=deadline,
         cancel_before_launch=cancel_before_launch,
+        check_unstarted_stop=default_wall and max_timeout_seconds is None and not persistent,
         observe_direct_child_start=observe_direct_child_start, inactivity_timeout=inactivity_timeout,
         on_progress=on_progress,
         external_artifacts=external_artifacts, repo_view=repo_view,
@@ -290,7 +295,8 @@ def run_workspace(state: State, project_id: str, source: Path, cwd: Path, author
 
 def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, result_schema, env,
                   codex_bin, supervised, workspace=None, workspace_lock_fd=None, stop_requested=None, remaining=None,
-                  record_lifecycle=False, deadline=None, cancel_before_launch=False, observe_direct_child_start=False,
+                  record_lifecycle=False, deadline=None, cancel_before_launch=False, check_unstarted_stop=False,
+                  observe_direct_child_start=False,
                   allow_omitted_response=False, inactivity_timeout=None, on_progress=None,
                   external_artifacts=None, repo_view=None, post_validate=None, _trusted_report_envelope=False):
     """One immutable snapshot, MCP lifecycle and native invocation evidence owner."""
@@ -419,7 +425,9 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if document["status"] == "succeeded":
             _apply_post_validation(document, output, delivery, post_validate, saved,
                                    _trusted_report_envelope=_trusted_report_envelope)
-        if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
+        # A default wall does not change how the caller owns a STOP before native spawn.
+        stopped_before_spawn = document["status"] == "cancelled" and document.get("returncode") is None
+        if document["status"] not in ("timed_out", "cancelled") or (stopped_before_spawn and check_unstarted_stop):
             active()
     except _NativeWallExpired as error:
         document.update(status="timed_out", error=str(error))

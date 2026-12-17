@@ -91,13 +91,21 @@ _RESERVED_CHECK_FIELD_KEYS = frozenset({
 _REVIEWER_FORBIDDEN_NESTED_KEYS = _AUTHOR_NARRATIVE_KEYS | _RESERVED_CHECK_FIELD_KEYS
 
 _BLIND_FORBIDDEN_KEYS = frozenset({
+    "candidate_subject",
+    "flag",
+    "flags",
     "incumbent",
     "incumbent_config",
     "incumbent_digest",
     "incumbent_flags",
+    "knob",
+    "knobs",
     "launch_args",
     "launch_command",
     "launch_script",
+    "prior_review",
+    "round_history",
+    "trajectory",
 })
 
 _POLICY_EXTRA_KEYS = frozenset({
@@ -171,31 +179,45 @@ def render_advisory_blocker_lines(blockers: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-_HIGH_PRIORITY = re.compile(r"\bP[01]\b", re.IGNORECASE)
+_FINDING_PRIORITY = re.compile(r"(?:[0-9]+[.)])?[\s#>*+_\[`-]*P([0-9])\b", re.IGNORECASE)
 
 
-def reviewer_blockers(text: str) -> str:
-    """Extract whole unresolved findings before clipping optional reviewer narrative."""
+def split_reviewer_feedback(text: str) -> tuple[str, str]:
+    """Return unresolved blockers and the remaining, evictable review context."""
     if text.lstrip().startswith("{"):
         try:
             payload = parse_json(text, "Review feedback", bounded=True, finite=True)
         except (ValueError, RecursionError):
             payload = None
-        if isinstance(payload, dict) and isinstance(payload.get("findings"), list):
-            return "\n".join(
-                json.dumps(row, ensure_ascii=False, separators=(",", ":"))
-                for row in payload["findings"] if isinstance(row, dict) and row.get("status") != "resolved"
-                and (row.get("severity") in ("P0", "P1") or row.get("priority") in ("P0", "P1"))
-            )
-    lines = []
+        if isinstance(payload, dict):
+            findings = payload.get("findings")
+            if not isinstance(findings, list):
+                return "", text
+            required, other = [], []
+            for row in findings:
+                if isinstance(row, dict) and (row.get("severity") in ("P0", "P1") or row.get("priority") in ("P0", "P1")):
+                    if row.get("status") != "resolved":
+                        required.append(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+                else:
+                    other.append(row)
+            payload["findings"] = other
+            has_context = any(value not in (None, "", [], {}) for value in payload.values())
+            context = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) if has_context else ""
+            return "\n".join(required), context
+    blockers, narrative = [], []
     in_blocker = False
     for line in text.splitlines():
-        if not line.strip():
+        # Plain-text findings can start with a Markdown marker. A power state in prose is not a label.
+        if priority := _FINDING_PRIORITY.match(line.lstrip()):
+            in_blocker = priority[1] in ("0", "1")
+        elif not line.strip():
             in_blocker = False
-        if in_blocker or _HIGH_PRIORITY.search(line):
-            lines.append(line)
-            in_blocker = True
-    return "\n".join(lines)
+        (blockers if in_blocker else narrative).append(line)
+    return "\n".join(blockers), "\n".join(narrative).strip()
+
+
+def reviewer_blockers(text: str) -> str:
+    return split_reviewer_feedback(text)[0]
 
 
 def binding_note(note: dict) -> bool:
@@ -204,8 +226,7 @@ def binding_note(note: dict) -> bool:
         return True
     if note.get("status") == "resolved":
         return False
-    return (note.get("severity") in ("P0", "P1") or note.get("priority") in ("P0", "P1")
-            or bool(_HIGH_PRIORITY.search(note.get("note", ""))))
+    return note.get("binding") is True or note.get("severity") in ("P0", "P1") or note.get("priority") in ("P0", "P1")
 
 
 def dispatch_notes(run: dict, leaf: dict) -> list[dict]:
@@ -1775,7 +1796,17 @@ def sanitized_structured_extra(
         # Factual-manifest fields, internal routing metadata, and author/check narratives are projected or stripped.
         excluded = _FACTUAL_EXTRA_KEYS | _REVIEWER_FORBIDDEN_NESTED_KEYS | _PROJECTION_INTERNAL_EXTRA_KEYS
         return {k: _strip_reviewer_nested_keys(v) for k, v in extra.items() if k not in excluded}
-    return {k: v for k, v in extra.items() if k not in _POLICY_EXTRA_KEYS}
+    return {k: v for k, v in extra.items() if k not in _PROJECTION_INTERNAL_EXTRA_KEYS}
+
+
+def problem_brief_facts(source: dict) -> dict:
+    """Keep only supported facts safe for both blind and factual projections."""
+    forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS
+    return {
+        key: _strip_keys(source[key], forbidden)
+        for key in ("objective", "hard_constraints", "measured_target", "relevant_physics_summary")
+        if source.get(key) is not None and (key != "hard_constraints" or isinstance(source[key], list))
+    }
 
 
 def admitted_problem_brief(run: dict[str, Any]) -> dict[str, Any] | None:
@@ -1785,7 +1816,7 @@ def admitted_problem_brief(run: dict[str, Any]) -> dict[str, Any] | None:
     supplied = (run.get("config") or {}).get("inputs", {}).get("problem_brief")
     if "problem_brief" in ctx or supplied is not None or digest is not None:
         frozen = ctx.get("problem_brief")
-        if not isinstance(frozen, dict) or frozen != supplied or digest != canonical_sha256(frozen):
+        if not isinstance(frozen, dict) or digest != canonical_sha256(frozen) or digest != canonical_sha256(supplied):
             raise ValueError("Problem brief differs from admission")
         return frozen
     return None
@@ -1799,17 +1830,7 @@ def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
     extra = _extract_extra(run)
     raw_brief_obj = extra.get("problem_brief")
     raw_brief: dict[str, Any] = raw_brief_obj if isinstance(raw_brief_obj, dict) else {}
-    forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS
-    brief: dict[str, Any] = {}
-    if ctx.get("goal"):
-        brief["objective"] = ctx["goal"]
-    for key in ("hard_constraints", "measured_target", "relevant_physics_summary"):
-        value = raw_brief.get(key) if key in raw_brief else extra.get(key)
-        if key == "hard_constraints" and not isinstance(value, list):
-            # Slice-budget policy is a separate mapping, never a blind problem constraint.
-            continue
-        if value is not None:
-            brief[key] = _strip_keys(value, forbidden)
+    brief = problem_brief_facts({**extra, **raw_brief, "objective": ctx.get("goal") or None})
     return ["", BLIND_BRIEF_HEADING, json.dumps(brief, sort_keys=True, ensure_ascii=False)]
 
 

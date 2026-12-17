@@ -12,7 +12,6 @@ from ergora.autopilot.coordination import _scheduler
 from ergora.autopilot.exports import _handoff_files
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import profiles
-from ergora.autopilot.settlement import _settlement
 from ergora.autopilot.state import _projections, _rounds
 
 _TRUST_REPORT_FIELDS = (
@@ -142,9 +141,7 @@ def handoff_approval(run: dict, safe_run_id: str) -> _completion.Approval:
     ):
         raise ValueError(f"Autopilot run {safe_run_id} has unresolved pending, reconciliation, or in-flight state")
 
-    approval = _completion.approval_for_run(run, safe_run_id)
-    _settlement.verify_settled_incumbent(run, approval.report)
-    return approval
+    return _completion.approval_for_run(run, safe_run_id)
 
 
 def _extract_verified_manifest_root(checked: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:

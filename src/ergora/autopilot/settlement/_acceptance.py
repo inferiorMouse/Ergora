@@ -13,6 +13,7 @@ from ergora.autopilot.settlement import _preverify
 from ergora.autopilot.state import _store
 from ergora.autopilot.state._rounds import trial_exclusion, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.graph.kernel import RoundPlan
 from ergora.review import findings, tiering
 
@@ -116,7 +117,7 @@ def _evaluate_acceptance_leaf_check(
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
     receipt = verified[0] if verified is not None else {}
     try:
-        passed = _completion.producer_acceptance_passed(receipt, expected, path)
+        passed = ws_acceptance.producer_acceptance_passed(receipt, expected, path)
     except ValueError as error:
         detail = str(error)
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, detail
@@ -271,7 +272,8 @@ def build_acceptance_report(
     }
     if slots := trial_slots(run):
         by_path = {row["node"]: row for row in leaf_rows}
-        report.update(trial_exclusion(by_path[slots.writer], by_path[slots.reviewer]))
+        receipt = run["node_states"][slots.writer].get("workspace_receipt") or {}
+        report.update(trial_exclusion(by_path[slots.writer], by_path[slots.reviewer], receipt))
     if failure := _completion.required_host_check_failure(run, leaves):
         report["host_check_failure"] = failure
     if exclusion and not findings.triage_rejected(leaf_rows[0]):

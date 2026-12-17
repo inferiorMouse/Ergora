@@ -19,10 +19,10 @@ from ergora.autopilot.state._rounds import (
     stagnation_advisory,
     trial_exclusion,
     trial_slots,
-    verified_advance,
 )
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.evidence.workspace import evidence_exclusion
 from ergora.review import ledger, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
@@ -69,8 +69,10 @@ def _require_verified_trial(
     return trial, str(requested)
 
 
-def _resolve_trial_disposition(run: dict, trial: dict, receipt: dict, report: dict) -> tuple[str, str | None, str | None]:
-    """Return the disposition, host measurement identity and any explicit check failure."""
+def _resolve_trial_disposition(
+    run: dict, trial: dict, receipt: dict, report: dict, reviewer: dict,
+) -> tuple[str, str | None, str | None]:
+    """Return the disposition, measurement identity and any explicit check failure."""
     requested = trial["candidate_disposition"]
     changed = receipt.get("round_end_head") != receipt.get("round_start_head")
     view = receipt.get("workspace_repo_view") or {}
@@ -83,9 +85,10 @@ def _resolve_trial_disposition(run: dict, trial: dict, receipt: dict, report: di
         reason = next((check["reason"] for check in acceptance["checks"]
                        if not check["passed"] and check.get("reason")), "failed")
         return "discard_to_incumbent", None, f"acceptance_command_failed:{reason}"
-    measurement = advancement_measurement(run, receipt, trial)
-    if not measurement or report.get("evidence_incomplete") or acceptance.get("passed") is not True:
-        raise ValueError("Incumbent advancement requires a complete, verified paired measurement from acceptance_command")
+    measurement = advancement_measurement(run, receipt, trial, reviewer)
+    if (not measurement or evidence_exclusion(report)
+            or (run["admission"].get("acceptance_command") is not None and acceptance.get("passed") is not True)):
+        raise ValueError("Incumbent advancement requires a complete, verified paired measurement")
     return requested, measurement, None
 
 
@@ -105,7 +108,9 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     rows = {row["node"]: row for row in report["leaf_results"]}
     review = rows[slots.reviewer]
     trial, requested = _require_verified_trial(run, report, review, candidate, incumbent)
-    disposition, measurement, downgrade_reason = _resolve_trial_disposition(run, trial, receipt, report)
+    disposition, measurement, downgrade_reason = _resolve_trial_disposition(
+        run, trial, receipt, report, run["node_states"][slots.reviewer],
+    )
     advance = disposition == "advance_incumbent"
     settlement: dict[str, Any] = {
         "round": run["round"], "candidate_disposition": disposition, "measured_candidate": candidate,
@@ -117,9 +122,9 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     }
     if measurement is not None:
         settlement["measurement_sha256"] = measurement
-    settlement.update(trial_exclusion(rows[slots.writer], review))
-    if (report.get("acceptance_command") or {}).get("passed") is False:
-        settlement["evidence_incomplete"] = True
+        if "verifier_sha256" not in (receipt.get("acceptance_check") or {}):
+            settlement["measurement"] = trial["measurement"]
+    settlement.update(trial_exclusion(rows[slots.writer], review, receipt))
     if downgrade_reason is not None:
         settlement["requested_disposition"] = requested
         settlement["downgrade_reason"] = downgrade_reason
@@ -149,41 +154,6 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
         run.pop("stagnation_advisory", None)
     report.update(_acceptance.incumbent_fields(run))
     return intent_id
-
-
-def _verified_advancement(run: dict, report: dict, slots) -> bool:
-    rows = {row["node"]: row for row in report.get("leaf_results", ())}
-    review = rows.get(slots.reviewer, {})
-    if slots.writer not in rows or trial_exclusion(rows[slots.writer], review):
-        return False
-    receipt = run.get("node_states", {}).get(slots.writer, {}).get("workspace_receipt") or {}
-    acceptance = report.get("acceptance_command") or {}
-    settlement = run.get("settlement") or {}
-    checks = [item for item in acceptance.get("checks", ()) if item.get("node") == slots.writer]
-    return (not report.get("evidence_incomplete") and acceptance.get("passed") is True
-            and len(checks) == 1 and checks[0].get("passed") is True
-            and checks[0].get("measurement_sha256") == settlement.get("measurement_sha256")
-            and checks[0].get("verifier_sha256") == (receipt.get("acceptance_check") or {}).get("verifier_sha256")
-            and verified_advance(run, settlement, receipt, review.get("trial") or {}))
-
-
-def verify_settled_incumbent(run: dict, report: dict) -> None:
-    if not (slots := trial_slots(run)):
-        return
-    settlement = run.get("settlement") or {}
-    entering, _ = incumbent_at(run, run["round"], slots)
-    candidate = run["node_states"][slots.writer]["workspace_receipt"]["round_end_head"]
-    advanced = settlement.get("candidate_disposition") == "advance_incumbent"
-    if advanced and not _verified_advancement(run, report, slots):
-        raise ValueError("Acceptance lacks a verified incumbent measurement")
-    incumbent = candidate if advanced else entering
-    if (not incumbent or settlement.get("comparator_commit") != entering
-            or settlement.get("working_incumbent_view") != run.get("working_incumbent_view")
-            or (advanced and (run.get("working_incumbent_view") or {}).get("commit") != candidate)
-            or settlement.get("measured_candidate") != candidate
-            or run.get("working_incumbent_head") != incumbent or settlement.get("working_incumbent_head") != incumbent
-            or any(report.get(k) != v for k, v in _acceptance.incumbent_fields(run).items())):
-        raise ValueError("Acceptance differs from settled working incumbent")
 
 
 def _save_settled(
@@ -226,9 +196,9 @@ def _can_auto_accept(
     if (report.get("host_check_failure") or report.get("evidence_incomplete") or slice_metrics.budget_exceeded(run)
             or not ledger.settled(run.get("initial_context", {}), report)):
         return False
-    if (slots := trial_slots(run)) and (
-        report.get("candidate_disposition") != "advance_incumbent" or not _verified_advancement(run, report, slots)
-    ):
+    try:
+        _completion.verify_settled_incumbent(run, report, automatic=True)
+    except ValueError:
         return False
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and not acc.get("passed"):
@@ -285,6 +255,7 @@ def finish_round_or_loop(
         details = _progression.begin_next_round(
             run, source="loop-feedback" if metric_loop else "independent-reviewer", note=carried if metric_loop else notes,
             revision=_control_flow.revision_fields(report), review_blockers=blockers,
+            review_context=notes if metric_loop else "",
         )
         return _save_settled(ctx, run, intent_id, ("round_started", details), settled)
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})

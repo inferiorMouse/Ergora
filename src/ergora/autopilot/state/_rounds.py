@@ -11,8 +11,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from ergora.autopilot.policy import benchmark
 from ergora.autopilot.policy._types import MAX_RUN_STATE_BYTES
 from ergora.autopilot.state import _records
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete, evidence_exclusion
 from ergora.identity import canonical_json_bytes, canonical_sha256
@@ -99,36 +102,65 @@ def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     )
 
 
-def trial_exclusion(writer: dict, review: dict) -> dict:
-    """Either original participant can disclose an incomplete or aborted trial."""
-    return {**evidence_exclusion(writer), **evidence_exclusion(review.get("trial") or {})}
-
-
-def advancement_measurement(run: dict, receipt: dict, trial: dict) -> str | None:
-    """Require a sealed, passing measurement of this pair, independent of the review text."""
+def _capture_exclusion(receipt: dict) -> dict:
     check = receipt.get("acceptance_check") or {}
+    exclusion = {**evidence_exclusion(receipt), **evidence_exclusion(check)}
+    if check.get("passed") is False:
+        exclusion["evidence_incomplete"] = True
+    return exclusion
+
+
+def trial_exclusion(writer: dict, review: dict, receipt: dict) -> dict:
+    """Keep exclusions from any participant, including the sealed host check."""
+    return {**evidence_exclusion(writer), **evidence_exclusion(review),
+            **evidence_exclusion(review.get("trial") or {}), **_capture_exclusion(receipt)}
+
+
+def advancement_measurement(run: dict, receipt: dict, trial: dict, reviewer: dict) -> str | None:
+    """Use the pinned verifier when admitted, otherwise the independent review's measured pair."""
     candidate, comparator = receipt.get("round_end_head"), receipt.get("round_start_head")
-    digest = check.get("stdout_sha256")
-    verifier = (run.get("admission", {}).get("acceptance_command") or {}).get("verifier_sha256")
-    if (not isinstance(verifier, str) or not re.fullmatch("[0-9a-f]{64}", verifier)
-            or check.get("verifier_sha256") != verifier
-            or not candidate or not comparator or candidate == comparator
-            or any(evidence_exclusion(row) for row in (trial, receipt, check))
+    if (not candidate or not comparator or candidate == comparator
+            or receipt.get("git_observations_ok") is not True or not ws_identity.verified_clean(receipt)
+            or not capture_complete(receipt) or _capture_exclusion(receipt) or evidence_exclusion(trial)
             or trial.get("candidate_disposition") != "advance_incumbent"
             or trial.get("measured_candidate") != candidate or trial.get("comparator_commit") != comparator
-            or (receipt.get("workspace_repo_view") or {}).get("commit") != candidate
-            or check.get("measured_gain") is not True or check.get("passed") is not True
-            or check.get("head") != candidate or check.get("stdout_truncated") is not False
-            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+            or (receipt.get("workspace_repo_view") or {}).get("commit") != candidate):
         return None
-    return digest
+    command = run.get("admission", {}).get("acceptance_command")
+    if command is not None:
+        try:
+            if not ws_acceptance.producer_acceptance_passed(receipt, command, "Trial writer"):
+                return None
+        except (KeyError, ValueError):
+            return None
+        if "verifier_sha256" in command:
+            check = receipt["acceptance_check"]
+            verifier, digest = command["verifier_sha256"], check.get("stdout_sha256")
+            if (not isinstance(verifier, str) or not re.fullmatch("[0-9a-f]{64}", verifier)
+                    or check.get("measured_gain") is not True or check.get("stdout_truncated") is not False
+                    or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+                return None
+            return digest
+    elif receipt.get("acceptance_check") is not None or run.get("config", {}).get("acceptance_command") is not None:
+        return None
+    measurement = trial.get("measurement")
+    if (isinstance(measurement, dict) and benchmark.measured_workspace_gain(measurement, candidate, comparator)
+            and benchmark.review_measurement_sha256(trial) == reviewer.get("trial_measurement_sha256")):
+        return reviewer["trial_measurement_sha256"]
+    return None
 
 
-def verified_advance(run: dict, settlement: dict, receipt: dict, review: dict) -> bool:
-    measurement = advancement_measurement(run, receipt, review)
+def verified_advance(run: dict, settlement: dict, receipt: dict, reviewer: dict, trial: dict | None = None) -> bool:
+    """Recheck the pair against the original reviewer or verifier digest, including archived rounds."""
+    measurement = advancement_measurement(run, receipt, settlement if trial is None else trial, reviewer)
     return (measurement is not None and not evidence_exclusion(settlement)
             and settlement.get("candidate_disposition") == "advance_incumbent"
+            and settlement.get("working_incumbent_head") == receipt["round_end_head"]
+            and settlement.get("working_incumbent_view") == receipt["workspace_repo_view"]
+            and settlement.get("artifact_sha256") == receipt.get("artifact_sha256")
             and settlement.get("measurement_sha256") == measurement
+            and (("verifier_sha256" in (receipt.get("acceptance_check") or {}))
+                 or benchmark.review_measurement_sha256(settlement) == measurement)
             and settlement.get("measured_candidate") == receipt["round_end_head"]
             and settlement.get("comparator_commit") == receipt["round_start_head"])
 
@@ -149,8 +181,10 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
                     or settlement["artifact_sha256"] != writer["workspace_artifact"]["sha256"]
                     or settlement["review_sha256"] != entry["node_states"][slots.reviewer]["output_sha256"]):
                 raise ValueError("Experiment history differs from the verified trial")
+            if any(settlement.get(k) != v for k, v in _capture_exclusion(receipt).items()):
+                raise ValueError("Experiment history lost an exclusion from the sealed workspace")
             if settlement["candidate_disposition"] == "advance_incumbent":
-                if not verified_advance(run, settlement, receipt, settlement):
+                if not verified_advance(run, settlement, receipt, entry["node_states"][slots.reviewer]):
                     raise ValueError("Experiment history lacks a verified measurement for advancement")
                 head, source = settlement["measured_candidate"], entry["round"]
             if settlement["working_incumbent_head"] != head:
@@ -178,7 +212,7 @@ def _non_advancing_trial(entry: dict, head: str, number: int, slots: graph_contr
                 and receipt.get("round_start_head") == head and trial.get("review_sha256")
                 and trial["review_sha256"] == (nodes.get(slots.reviewer) or {}).get("output_sha256")
                 and trial.get("artifact_sha256") and trial["artifact_sha256"] == (writer.get("workspace_artifact") or {}).get("sha256")
-                and capture_complete(receipt))
+                and capture_complete(receipt) and not _capture_exclusion(receipt))
 
 
 def stagnation_advisory(run: dict) -> dict | None:

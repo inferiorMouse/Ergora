@@ -46,10 +46,13 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
     experiment = []
     if slots := trial_slots(run):
         head, _ = incumbent_at(run, dispatch_round, slots)
+        command = (run.get("admission") or {}).get("acceptance_command") or {}
         experiment = [
             f"- Working incumbent HEAD: {head}",
             "- Optionally put up to two brief planner leads in the JSON response array advisory_observations.",
-            "- Advancement requires a matched gain from the host acceptance command and independent verification.",
+            ("- The pinned verifier must confirm a matched gain for independent review."
+             if "verifier_sha256" in command else
+             "- Leave paired samples, workload identity and quality evidence for the independent measurement reviewer."),
         ]
         node = _task_context._round_node_states(run, dispatch_round).get(leaf["path"], {})
         if sample := node.get("campaign_time"):

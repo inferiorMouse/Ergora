@@ -18,7 +18,7 @@ from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes, _
 from ergora.autopilot.attempts._routing import LeafAdmissionRejectionError
 from ergora.autopilot.dispatch import _dispatch, _external_wait, _invocation
 from ergora.autopilot.inputs import _admission, _grants, _provenance
-from ergora.autopilot.policy import _control_flow, _isolation_hints, profiles
+from ergora.autopilot.policy import _control_flow, _isolation_hints, benchmark, profiles
 from ergora.autopilot.policy._types import (
     MAX_SUMMARY_CHARS,
     SUPPORTED_INSTANCE_KINDS,
@@ -156,6 +156,9 @@ def _apply_observed_leaf_result(
         nstate["response_excerpt"] = outcome.response_excerpt
         nstate["verdict"] = outcome.verdict
         nstate["output_sha256"] = outcome.output_sha256
+        # Bind the reviewer's original measurement before the round can settle or be archived.
+        if digest := benchmark.review_measurement_sha256((outcome.trial_fields or {}).get("trial", {})):
+            nstate["trial_measurement_sha256"] = digest
         nstate["timeout_reason"] = None
         nstate.pop("failure_kind", None)
         nstate.pop("failure_diagnostic", None)

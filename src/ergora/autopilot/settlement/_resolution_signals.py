@@ -1,9 +1,9 @@
 """Derive a repair lesson from the completed observer's authenticated attempts."""
 
 from ergora.autopilot.attempts import _agent_receipts, _completion
-from ergora.autopilot.settlement import _settlement
 from ergora.autopilot.state import _rounds
 from ergora.autopilot.workspace.git import identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete
 from ergora.improvement import memory
@@ -52,7 +52,7 @@ def _host_rejection(run: dict, receipt: dict) -> str | None:
             or not _completion.acceptance_report_matches(command, spec)):
         return "host-acceptance-failed"
     try:
-        passed = _completion.producer_acceptance_passed(receipt, spec, "Workspace producer")
+        passed = ws_acceptance.producer_acceptance_passed(receipt, spec, "Workspace producer")
     except ValueError:
         return "host-acceptance-failed"
     return None if passed else "host-acceptance-failed"
@@ -78,7 +78,7 @@ def _accepted_change(run: dict, writer: str, review: dict) -> bool:
     if not settlement or not trial or (slots.writer, slots.reviewer) != (writer, review["node"]):
         return False
     # Incident projection already matched the settlement to the sealed capture and original trial.
-    _settlement.verify_settled_incumbent(run, report)
+    _completion.verify_settled_incumbent(run, report)
     return (settlement["candidate_disposition"] == trial["candidate_disposition"] == "advance_incumbent"
             and not settlement.get("abandoned_ref") and not settlement.get("downgrade_reason"))
 

@@ -766,11 +766,14 @@ def test_short_path_blind_policy_agreement_and_nested_blind_scrubbing(tmp_path: 
                         "hard_constraints": [
                             SENTINEL_HARD_CONSTRAINT,
                             {"incumbent": {"flags": [SENTINEL_OPT_KNOB]}, "launch_script": SENTINEL_OPT_KNOB},
+                            {"limits": {"flags": [SENTINEL_OPT_KNOB], "prior_review": SENTINEL_AUTHOR_RATIONALE}},
                         ],
                         "measured_target": "step_time_ms < 80",
                         "relevant_physics_summary": {
                             "bottleneck": "HBM bandwidth",
                             "incumbent_config": {"arg": SENTINEL_OPT_KNOB},
+                            "knob": SENTINEL_OPT_KNOB,
+                            "trajectory": ["prior-run-17"],
                             "author_rationale": SENTINEL_AUTHOR_RATIONALE,
                         },
                     },
@@ -787,6 +790,7 @@ def test_short_path_blind_policy_agreement_and_nested_blind_scrubbing(tmp_path: 
     assert _projections.resolve_leaf_projection(run, blind_leaf).mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF
     assert _views.leaf_read_grants(run_dir, run, blind_leaf) == (None, None)
     blind_task = _tasks.build_leaf_task(run, blind_leaf).content.decode("utf-8")
+    assert "HBM bandwidth" in blind_task and "prior-run-17" not in blind_task
     assert SENTINEL_OPT_KNOB not in blind_task
     assert SENTINEL_AUTHOR_RATIONALE not in blind_task
     assert SENTINEL_HARD_CONSTRAINT in blind_task
@@ -4019,6 +4023,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
     reviews = []
 
     def command(self, request):
+        assert "retain parity" in request.prompt and "85 ms" in request.prompt
         reply = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
         if request.role == "reviewer":
             reviews.append(request.prompt)
@@ -4616,30 +4621,46 @@ def test_preset_leaf_projections_catalog_lookup_rejects_ambiguity_and_malformed_
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace routes require Linux")
-def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp_path):
+@pytest.mark.parametrize("nested", [False, True])
+def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp_path, nested):
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     init_model(repo)
     projects.create(state, "demo", repo)
-    brief = {"objective": "Reduce step time", "hard_constraints": ["Preserve quality"],
+    brief = {"objective": "Reduce step time", "hard_constraints": ["retain parity"],
              "measured_target": "85 ms", "relevant_physics_summary": "Memory bound"}
     config = {"project": "demo", "workflow": "training-optimization-fork", "workspace_dir": str(repo),
               "goal": f"incumbent --knob={SENTINEL_OPT_KNOB}",
               "inputs": {"problem_brief": brief, "extra": {"hard_constraints": {"slice": {"round": {"files": 2}}}}}}
+    if nested:
+        config["inputs"]["extra"]["problem_brief"] = {
+            **config["inputs"].pop("problem_brief"), "author_rationale": SENTINEL_AUTHOR_RATIONALE,
+            "incumbent_config": {"flag": SENTINEL_OPT_KNOB},
+        }
     opts = engine.StartOptions(auto_advance=False)
+    if nested:
+        for key in ("objective", "measured_target"):
+            unsafe = {**brief, key: {"trajectory": ["prior-run-17"], "knob": SENTINEL_OPT_KNOB}}
+            with pytest.raises(ValueError, match=rf"problem_brief\.{key}"):
+                engine.start_run(state, raw_config={**config, "inputs": {"extra": {"problem_brief": unsafe}}}, options=opts)
     for bad in ({"incumbent": "x"}, {"knob": "x"}, {"trajectory": []}, {"objective": 4},
                 {"hard_constraints": [{"flag": True}]}, {"measured_target": 99}):
         with pytest.raises(ValueError, match="problem_brief"):
             engine.start_run(state, raw_config={**config, "inputs": {"problem_brief": {**brief, **bad}}}, options=opts)
     run = engine.start_run(state, raw_config=config, options=opts)
     assert run["admission"]["problem_brief_sha256"] == workflow_support.sha(brief)
+    assert run["initial_context"]["problem_brief"] == run["config"]["inputs"]["problem_brief"] == brief
+    assert run["initial_context"]["extra"] == run["config"]["inputs"]["extra"]
+    assert "problem_brief" not in run["initial_context"]["extra"]
+    assert ("problem_brief" in config["inputs"]["extra"]) == nested
     leaf = run["leaves"][0]
     assert leaf["path"] == "root/propose"
     task = _tasks.build_leaf_task(run, leaf)
     directory = _store.run_dir(state, run["run_id"])
     composition = workflow_definitions.inspect_manifest(directory / "manifest", material=True)["composition"]
     _, prompt = workflow_definitions.compile_input(composition, leaf["path"], task.content, 262144, shared_task_bytes=task.shared_size)
-    assert SENTINEL_OPT_KNOB.encode() not in prompt and b"Reduce step time" in prompt
+    assert SENTINEL_OPT_KNOB.encode() not in prompt and b"Reduce step time" in prompt and b"retain parity" in prompt
+    assert SENTINEL_AUTHOR_RATIONALE.encode() not in prompt
     assert _extract_json_after_heading(task.content.decode(), _projections.BLIND_BRIEF_HEADING) == brief
     from ergora.autopilot.policy import slice_metrics
 
@@ -4660,6 +4681,7 @@ def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp
         if peer["role"] == "reviewer":
             contract = _extract_json_after_heading(text, _projections.REVIEWER_MANIFEST_HEADING)["contract"]
             assert contract["problem_brief"] == brief and contract["hard_constraints"] == extra["hard_constraints"]
+            assert SENTINEL_AUTHOR_RATIONALE not in text
     run["initial_context"]["problem_brief"]["objective"] = "Changed"
     for peer in run["leaves"]:
         with pytest.raises(ValueError, match="differs from admission"):

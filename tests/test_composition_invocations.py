@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -94,6 +95,30 @@ def test_selected_specialist_floor_rejects_lower_override_before_any_native_call
 @pytest.fixture
 def prepared(tmp_path):
     return make_restricted_composition_prepared(tmp_path)
+
+
+@pytest.mark.parametrize("effort,cap,expected_idle", [("high", None, 1200), ("persistent", 3600, 3600)])
+def test_standalone_wall_and_default_inactivity_survive_monotonic_rounding(prepared, monkeypatch, effort, cap, expected_idle):
+    state, _, source = prepared(binding={"tool": "codex", "model": "gpt-6.3-astra", "reasoning_effort": effort})
+    started = math.nextafter(3996.0, -math.inf)
+    assert math.ceil((started + 3600) - started) == 3601
+    ticks = [started]
+    monkeypatch.setattr(agent_runs, "time", SimpleNamespace(monotonic=lambda: ticks[0]))
+    windows = []
+
+    def invoke(binding, role, prompt, cwd, output, timeout, schema, **options):
+        windows.append((timeout, options["deadline"], options["inactivity_timeout"]))
+        ticks[0] = options["deadline"]
+        return {"status": "succeeded", "returncode": 0}
+
+    monkeypatch.setattr(agents, "invoke", invoke)
+    run = agent_runs.run_input(state, "demo", source, mode="text-only", max_timeout_seconds=cap)
+    assert run["status"] == "timed_out"
+    assert run["max_timeout_seconds"] == (cap or 86_400) and run["inactivity_timeout"] == expected_idle
+    assert run["wall_grant_sha256"] and run["native_input_sha256"]
+    (timeout, deadline, idle), = windows
+    assert deadline == run["deadline_monotonic"] == started + (cap or 86_400)
+    assert timeout == deadline - started and idle == expected_idle
 
 
 @pytest.mark.parametrize('case', ['success', 'failed-first', 'result-budget', 'lost-outcome'])
@@ -3830,8 +3855,10 @@ def test_independent_call_fractional_allowance_reaches_original_process_lifecycl
     assert not (state.root / 'runs' / (run['id'] + '.preparation-cleanup')).exists()
 
 
-@pytest.mark.parametrize('boundary', ['command', 'result'])
-def test_independent_call_original_stop_fences_final_spawn_and_result(prepared, monkeypatch, boundary):
+@pytest.mark.parametrize("boundary,timeout,status", [
+    ("command", None, "failed"), ("result", None, "failed"), ("command", 30, "cancelled"),
+])
+def test_independent_call_original_stop_fences_final_spawn_and_result(prepared, monkeypatch, boundary, timeout, status):
     state, _, source = prepared()
     stopped, calls = False, []
     method = 'command' if boundary == 'command' else 'read_result'
@@ -3852,8 +3879,8 @@ def test_independent_call_original_stop_fences_final_spawn_and_result(prepared, 
 
     monkeypatch.setattr(agent_backends.CodexBackend, method, stop_boundary)
     monkeypatch.setattr(processes, 'run', native)
-    run = agent_runs.run_input(state, 'demo', source, mode='text-only', stop_requested=lambda: stopped)
-    assert run['status'] == 'failed' and 'result' not in run
+    run = agent_runs.run_input(state, 'demo', source, mode='text-only', timeout=timeout, stop_requested=lambda: stopped)
+    assert run['status'] == status and 'result' not in run
     assert len(calls) == (0 if boundary == 'command' else 1)
     assert run_inspection.runs(State(state.root), 'demo')[0] == run
 

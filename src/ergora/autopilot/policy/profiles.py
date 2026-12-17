@@ -909,9 +909,21 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
         "context_files": context_files,
         "extra": normalize_extra(raw.get("extra", {})),
     }
-    if "problem_brief" in raw:
-        if "problem_brief" in result["extra"]:
+    if "problem_brief" in result["extra"]:
+        if "problem_brief" in raw:
             raise ValueError("Provide a single inputs.problem_brief")
+        nested = result["extra"]["problem_brief"]
+        if not isinstance(nested, dict) or not nested:
+            raise ValueError("inputs.extra.problem_brief requires a non-empty mapping")
+        if "hard_constraints" in nested and not isinstance(nested["hard_constraints"], list):
+            raise ValueError("inputs.extra.problem_brief.hard_constraints must be a list")
+        # Scalar fields must not carry arbitrary structured state into a blind brief.
+        brief = dict(nested)
+        for key in ("objective", "measured_target"):
+            if key in brief:
+                brief[key] = _require_str(brief[key], f"inputs.extra.problem_brief.{key}")
+        result["extra"] = {**result["extra"], "problem_brief": brief}
+    elif "problem_brief" in raw:
         result["problem_brief"] = _problem_brief(raw["problem_brief"])
     if "repo_view" in raw:
         result["repo_view"] = _normalize_repo_view(raw["repo_view"])

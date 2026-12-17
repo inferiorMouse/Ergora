@@ -318,15 +318,17 @@ def validate_trial_review_document(
                 limit=_MAX_FALSIFIED_CONSTRAINT_BYTES,
                 actual=item_bytes,
             )
-    return {
-        **evidence_exclusion(document),
-        **evidence_exclusion(payload),
+    trial = {
+        **_response_exclusion(document, payload),
         "candidate_disposition": disposition,
         "measured_candidate": measured_candidate,
         "comparator_commit": comparator_commit,
         "measured_delta_summary": delta,
         "falsified_constraints": constraints,
     }
+    if isinstance(measurement := payload.get("measurement"), dict):
+        trial["measurement"] = measurement
+    return trial
 
 
 def expected_trial_review_commits(run: dict, leaf: dict) -> tuple[bool, str | None, str | None]:
@@ -430,9 +432,16 @@ def verify_host_validation_receipt(
     return kind
 
 
+def _response_exclusion(document: dict, payload: dict) -> dict:
+    result = {**evidence_exclusion(document), **evidence_exclusion(payload)}
+    if isinstance(measurement := payload.get("measurement"), dict):
+        result.update(evidence_exclusion(measurement))
+    return result
+
+
 def trial_observations(document: dict) -> dict:
     payload = trial_payload(document, limit=MAX_RESULT_BYTES)
-    result = {**evidence_exclusion(document), **evidence_exclusion(payload)}
+    result = _response_exclusion(document, payload)
     observations = payload.get("advisory_observations")
     if isinstance(observations, list):
         result["advisory_observations"] = [v[:256] for v in observations[:2] if isinstance(v, str)]
@@ -586,6 +595,8 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
     scope = {}
     envelope = supplied.get("leaf_envelope") or {}
     trial = _verified_response(run, leaf, document, task, envelope)
+    if trial is not None and benchmark.review_measurement_sha256(trial) != node.get("trial_measurement_sha256"):
+        raise ReceiptVerificationError(path, "Recorded measurement differs from the original trial review")
     spilled_upstream = envelope.get("spilled_upstream")
     workspace_artifacts = envelope.get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:

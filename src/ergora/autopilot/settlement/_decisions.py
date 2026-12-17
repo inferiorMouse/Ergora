@@ -163,7 +163,7 @@ def apply_final_decision(
                                           request.finding_adjudications)
         if slice_metrics.budget_exceeded(run) and not request.slice_budget_waiver:
             raise ValueError("Binding slice budget exceeded or unavailable. Approval requires --waive-slice-budget REASON")
-        _settlement.verify_settled_incumbent(run, report)
+        _completion.verify_settled_incumbent(run, report)
         run["acceptance_report"] = report
         run["status"] = "completed"
         run["acceptance_note"] = note
@@ -174,7 +174,7 @@ def apply_final_decision(
         raise ValueError("Action 'revise' requires a non-empty --note describing what to change")
     if run["round"] >= run["config"]["budget"]["max_rounds"]:
         raise ValueError("Cannot start another revision round: budget.max_rounds reached")
-    _, blockers = _progression._reviewer_rejection_notes(ctx, run, leaves)
+    context, blockers = _progression._reviewer_rejection_notes(ctx, run, leaves)
     run["pending_decision"] = None
     run["status"] = "running"
     details = _progression.begin_next_round(
@@ -182,6 +182,7 @@ def apply_final_decision(
         source="operator-acceptance",
         note=note,
         review_blockers=blockers,
+        review_context=context,
         carryover_blockers=request.carryover_blockers,
     )
     return "round_started", details
@@ -321,8 +322,9 @@ def _apply_round_budget_extension(
     previous_budget, updated_budget = _validated_budget_extension(run, request, "final_acceptance")
     # Validate carryover blocker IDs BEFORE mutating budget or decision state.
     _progression._select_carryover_blockers(run, request.carryover_blockers)
+    context = ""
     if request.note is not None:
-        _, blockers = _progression._reviewer_rejection_notes(ctx, run, leaves)
+        context, blockers = _progression._reviewer_rejection_notes(ctx, run, leaves)
         source, effective_note = "operator-extend", request.note
         revision = _acceptance.verified_revision(ctx, run)
     else:
@@ -346,6 +348,7 @@ def _apply_round_budget_extension(
         source=source,
         note=effective_note,
         review_blockers=blockers,
+        review_context=context,
         revision=revision,
         carryover_blockers=request.carryover_blockers,
     )

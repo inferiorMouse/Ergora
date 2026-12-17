@@ -2698,6 +2698,7 @@ def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, caps
         "findings": [], "evidence": ["Candidate plan"], "limitations": [],
     }))
     config = _training_run_config(workflow=workflow, auto_accept=True)
+    config["inputs"]["extra"]["problem_brief"] = {"hard_constraints": ["retain parity"]}
     config["budget"]["max_concurrency"] = 2
     source = tmp_path / "workflow.json"
     source.write_text(json.dumps(config), encoding="utf-8")
@@ -2708,6 +2709,8 @@ def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, caps
         return json.loads(capsys.readouterr().out)
 
     opening = run_cli("start", str(source), "--no-advance", "--human-gate", "final_accept", "--owner-receipts")
+    assert opening["initial_context"]["problem_brief"] == {"hard_constraints": ["retain parity"]}
+    assert "problem_brief" not in opening["config"]["inputs"]["extra"]
     run_id = opening["run_id"]
     if kind == "training-experiment":
         assert len(opening["leaves"]) == 5

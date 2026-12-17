@@ -161,27 +161,27 @@ routing:
 
 审查节点保留自己的推理强度。`admission.routes` 分别记录各节点请求和实际使用的强度。选择 `persistent` 后，除非显式设置 `inactivity_timeout_seconds`，节点可持续静默直到已预留的截止时间。STOP 与原始硬时限仍生效。主机会从剩余运行时间中为下游审查、宿主核验、工作区采集和清理预留时间。
 
-将目标、硬约束列表和测量目标写入 `inputs.problem_brief`。写入节点和审查节点都会收到这些事实。显式提供简报时，盲提案节点只接收简报。开发范围限额仍使用 `inputs.extra.hard_constraints.slice`。
+在 `inputs.problem_brief` 或 `inputs.extra.problem_brief` 中任选一处提供简报。主机冻结目标、硬约束列表、测量目标和相关物理原理摘要，并将同一份事实交给提案、写入和事实审查节点。显式提供简报时，盲提案节点只接收这些事实。开发范围限额单独使用 `inputs.extra.hard_constraints.slice`。
 
 ### 推进当前最佳版本所需的证据
 
-将你控制的独立 Python 核验脚本放在写入节点的工作区之外。`acceptance_command.argv` 依次填写运行 Ergora 的 Python 解释器绝对路径、`-I` 和无链接的普通 `.py` 文件绝对路径，后面可跟脚本参数。宿主在准入时固定脚本的 SHA-256，执行时在沙箱内运行已核实的只读副本。脚本变更或丢失时，保留候选并转入对账。普通 Shell 命令和候选内的脚本仍可执行一般检查。
+推进前，主机须确认工作区干净、采集完整、候选快照匹配，且独立试验审查与两次提交相符。配置了 `acceptance_command` 时，命令必须通过。仅通过普通检查无法证明收益。
 
-当前目录是候选提交的只读副本。核验脚本必须提供可信的基线数据，检查完整工作负载、对照版本、硬件和质量标准是否匹配，并独立判定。直接转发写入节点的输出无法证明收益。
+在远程 GPU 试验、`external_wait`、普通 Shell 检查或独立 Python 环境中，审查者须独立核实采集到的测量证据，并在 `artifacts.response` 的 JSON 中提供 `measurement` 对象。审查者须根据原始证据核对工作负载、硬件、基线和质量标准。
 
-退出码为零可通过普通检查。要证明存在收益，核验程序还需在标准输出中写入一个完整的 JSON 对象，包含下列字段。
+如需本地核验，请在 `acceptance_command.argv` 中依次填写运行 Ergora 的 Python 解释器绝对路径、`-I`、可选的 `-B` 和工作区外普通 `.py` 文件的绝对路径。脚本路径不能含符号链接，后面可跟脚本参数。主机在准入时固定脚本的 SHA-256，在只读候选副本上运行经核实的脚本。固定后，只有该脚本能证明收益。它须向标准输出写入一个完整的 JSON 对象。两类测量证据都使用下列字段。
 
 | 字段 | 取值 |
 | --- | --- |
-| `measured_candidate`、`comparator_commit` | 实际接受测量的提交，须与宿主传入的 `ERGORA_MEASURED_CANDIDATE` 和 `ERGORA_COMPARATOR_COMMIT` 相符。 |
+| `measured_candidate`、`comparator_commit` | 实际测量的候选提交和进入本轮时的最佳提交。主机通过 `ERGORA_MEASURED_CANDIDATE` 和 `ERGORA_COMPARATOR_COMMIT` 将两者传给固定的核验程序。 |
 | `metric`、`unit`、`comparison` | 指标名称、单位和方向。越低越好用 `at_most`，越高越好用 `at_least`。 |
 | `window_sha256` | 匹配测量窗口的 SHA-256 小写十六进制摘要。 |
 | `quality_passed`、`profiled` | 分别为 `true` 和 `false`。 |
 | `paired_samples` | 由正数组成的 `[对照值, 候选值]` 配对列表，例如 `[[20, 18], [21, 19]]`。 |
 
-主机比较均值，将结果绑定到两次提交并封存输出摘要。仅在启用 `expose_output` 时公开原始输出。已核实的收益尚未达标时，审查者可同时给出 `advance_incumbent` 和 `request-changes`。证据缺失或不完整时，禁止推进并禁止自动验收。候选快照缺失或无法核实推进请求时，保留工作区以便对账。通用指标反馈请使用独立的叶节点。
+主机比较均值并封存审查者的测量对象或固定核验程序输出的摘要。仅在启用 `expose_output` 时公开命令原始输出。已核实的收益尚未达标时，审查者可同时给出 `advance_incumbent` 和 `request-changes`。试验工作流在准入时拒绝通用指标反馈配置 `loop.feedback_node`。证据缺失或不完整时，禁止推进并禁止自动验收。候选快照缺失或无法核实推进请求时，保留工作区以便对账。
 
-执行者和审查者都可在 JSON 响应中标记 `evidence_incomplete`。如果本地预检或基础设施问题导致试验在取得可信测量前中止，请将 `outcome_reason` 分别设为 `local_preflight_aborted` 或 `infra_env_abort`。此类试验不能证明改进，不计入停滞提示，也不会被采纳为已证伪的约束。
+执行者、审查者和固定的核验程序都可在 JSON 响应中标记 `evidence_incomplete`。如果本地预检或基础设施问题导致试验在取得可信测量前中止，请将 `outcome_reason` 分别设为 `local_preflight_aborted` 或 `infra_env_abort`。此类试验不能证明改进，不计入停滞提示，也不会被采纳为已证伪的约束。
 
 ## 2. 默认全自动、受控并发、超时语义与可插拔检查点
 

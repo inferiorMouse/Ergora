@@ -21,8 +21,10 @@ from ergora.autopilot.state._rounds import (
 )
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import graph_contracts
+from ergora.evidence.workspace import evidence_exclusion
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
 
@@ -145,37 +147,6 @@ def acceptance_report_matches(report: dict, expected: dict) -> bool:
             and all(key in expected and report.get(key) == expected[key] for key in ("argv", "isolation", "timeout_seconds")))
 
 
-def producer_acceptance_passed(
-    receipt: dict[str, Any], expected_acc: dict[str, Any], label: str,
-) -> bool:
-    acc = receipt.get("acceptance_check")
-    end_head = receipt.get("round_end_head")
-    if (
-        not isinstance(acc, dict)
-        or acc.get("argv") != expected_acc["argv"]
-        or acc.get("isolation") != expected_acc["isolation"]
-        or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
-        or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
-        or acc.get("head") != end_head
-        or acc.get("verifier_sha256") != expected_acc.get("verifier_sha256")
-        or (acc.get("measured_gain") and not expected_acc.get("verifier_sha256"))
-    ):
-        raise ValueError(f"{label} lacks matching sealed acceptance_command receipt")
-    if acc.get("needs_reconciliation"):
-        raise ValueError(f"{label} has unresolved acceptance_command cleanup reconciliation")
-    return (
-        acc.get("executed") is True
-        and acc.get("sandboxed") is True
-        and acc.get("passed") is True
-        and acc.get("exit_code") == 0
-        and acc.get("timed_out") is False
-        and acc.get("mutated_workspace") is False
-        and isinstance(end_head, str)
-        and bool(end_head)
-        and acc.get("post_head") == end_head
-    )
-
-
 def acceptance_check_row(receipt: dict, path: str, passed: bool) -> dict:
     """Expose the host verdict and measurement identity without disclosing private streams."""
     acc = receipt["acceptance_check"]
@@ -189,8 +160,9 @@ def acceptance_check_row(receipt: dict, path: str, passed: bool) -> dict:
         "reason": str(acc.get("reason") or ("passed" if passed else "failed")),
         "head": acc.get("head"),
         "isolation": acc.get("isolation"),
-        **({"measurement_sha256": acc["stdout_sha256"], "verifier_sha256": acc["verifier_sha256"]}
-           if passed and acc.get("measured_gain") else {}),
+        **evidence_exclusion(acc),
+        **({"verifier_sha256": acc["verifier_sha256"]} if "verifier_sha256" in acc else {}),
+        **({"measurement_sha256": acc["stdout_sha256"]} if passed and acc.get("measured_gain") else {}),
     }
 
 
@@ -252,7 +224,9 @@ def verify_completed_acceptance_command(
         raise ValueError(f"Autopilot run {label_id} has unreconciled acceptance_command artifacts")
     expected_acc = load_admitted_acceptance_command(run_dir, run)
     if expected_acc is None:
-        if requires_workspace_verification(run):
+        if (run.get("acceptance_report") or {}).get("acceptance_command") is not None:
+            raise ValueError("Unexpected acceptance_command report without a frozen command")
+        if requires_workspace_verification(run) or _rounds.trial_slots(run):
             producers = (leaf for leaf in leaves or run["leaves"] if ws_identity.workspace_authorized(run["config"], leaf))
             for leaf in producers:
                 verify_completed_workspace_leaf(run_dir, run, leaf)
@@ -275,7 +249,7 @@ def verify_completed_acceptance_command(
         receipt = verified[0] if verified is not None else None
         if not isinstance(receipt, dict):
             raise ValueError(f"Autopilot run {label_id} producer {leaf['path']} lacks sealed capture")
-        producer_passed = producer_acceptance_passed(
+        producer_passed = ws_acceptance.producer_acceptance_passed(
             receipt, expected_acc, f"Autopilot run {label_id} producer {leaf['path']}",
         )
         all_passed = all_passed and producer_passed
@@ -508,6 +482,56 @@ class FinalDecision(NamedTuple):
     provenance: tuple[dict[str, Any], ...]
 
 
+def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False) -> None:
+    """Check the same settled trial against verified report rows at acceptance and on replay."""
+    if not (slots := _rounds.trial_slots(run)):
+        return
+    settled = run.get("settlement") or {}
+    disposition = settled.get("candidate_disposition")
+    advanced = disposition == "advance_incumbent"
+    if automatic and not advanced:
+        raise ValueError("Automatic acceptance requires verified incumbent advancement")
+    nodes = run["node_states"]
+    writer = nodes[slots.writer]
+    receipt = writer.get("workspace_receipt") or {}
+    rows = {row["node"]: row for row in report.get("leaf_results", ())}
+    review = rows.get(slots.reviewer, {})
+    trial = review.get("trial") or {}
+    entering, _ = _rounds.incumbent_at(run, run["round"], slots)
+    candidate = receipt.get("round_end_head")
+    incumbent = candidate if advanced else entering
+    if (not entering or not candidate or receipt.get("round_start_head") != entering
+            or settled.get("round") != run["round"] or settled.get("comparator_commit") != entering
+            or settled.get("measured_candidate") != candidate or report.get("candidate_disposition") != disposition
+            or settled.get("working_incumbent_view") != run.get("working_incumbent_view")
+            or any(row.get("working_incumbent_head") != incumbent for row in (settled, report, run))
+            or slots.writer not in rows or not review.get("output_sha256")
+            or review["output_sha256"] != nodes[slots.reviewer].get("output_sha256")
+            or review["output_sha256"] != settled.get("review_sha256") or review.get("verdict") != settled.get("verdict")
+            or settled.get("artifact_sha256") != (writer.get("workspace_artifact") or {}).get("sha256")
+            or settled.get("requested_disposition", disposition) != trial.get("candidate_disposition")):
+        raise ValueError("Acceptance differs from settled working incumbent")
+    exclusion = _rounds.trial_exclusion(rows[slots.writer], review, receipt)
+    if any(settled.get(k) != v or report.get(k) != v for k, v in exclusion.items()):
+        raise ValueError("Acceptance lost an exclusion from the original trial")
+    if not advanced:
+        return
+    if (exclusion or evidence_exclusion(report)
+            or not _rounds.verified_advance(run, settled, receipt, nodes[slots.reviewer], trial)):
+        raise ValueError("Acceptance lacks a verified incumbent measurement")
+    acceptance = report.get("acceptance_command")
+    command = run["admission"].get("acceptance_command")
+    if command is None:
+        if acceptance is not None:
+            raise ValueError("Unexpected acceptance_command report without a frozen command")
+        return
+    if (not isinstance(acceptance, dict) or not acceptance_report_matches(acceptance, command)
+            or acceptance.get("passed") is not True
+            or [item for item in acceptance.get("checks", ()) if item.get("node") == slots.writer]
+            != [acceptance_check_row(receipt, slots.writer, True)]):
+        raise ValueError("Acceptance lacks a matching passed acceptance_command check")
+
+
 def verify_completed_final_decision(
     run_dir: Path,
     run: dict[str, Any],
@@ -523,26 +547,7 @@ def verify_completed_final_decision(
     expected_reviews, expected_all_approved = verify_report_reviewer_verdicts(run, report, specs, verified_receipts)
     provenance = tuple(_provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts))
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
-    if slots := _rounds.trial_slots(run):
-        settled = run.get("settlement") or {}
-        advanced = settled.get("candidate_disposition") == "advance_incumbent"
-        if (not settled or report.get("candidate_disposition") != settled.get("candidate_disposition")
-                or report.get("working_incumbent_head") != settled.get("working_incumbent_head")
-                or run.get("working_incumbent_head") != settled.get("working_incumbent_head")):
-            raise ValueError("Final approval differs from the settled trial")
-        if not approval.human and not advanced:
-            raise ValueError("Automatic acceptance requires verified incumbent advancement")
-        if advanced:
-            by_path = {row["node"]: row for row in verified_receipts}
-            review = by_path[slots.reviewer]
-            receipt = run["node_states"][slots.writer]["workspace_receipt"]
-            if (not acc_passed or (report.get("acceptance_command") or {}).get("passed") is not True
-                    or settled.get("review_sha256") != review.get("result_sha256")
-                    or settled.get("working_incumbent_head") != receipt.get("round_end_head")
-                    or settled.get("verdict") != review.get("verdict") or report.get("evidence_incomplete")
-                    or _rounds.trial_exclusion(by_path[slots.writer], review)
-                    or not _rounds.verified_advance(run, settled, receipt, review.get("trial") or {})):
-                raise ValueError("Final approval lacks a verified incumbent measurement")
+    verify_settled_incumbent(run, report, automatic=not approval.human)
     if failure := required_host_check_failure(run, leaves):
         raise ValueError(failure)
     if slice_metrics.budget_exceeded(run) and not _has_human_final_approval(run, require_waiver=True):

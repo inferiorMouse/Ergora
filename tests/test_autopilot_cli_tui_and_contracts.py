@@ -3181,7 +3181,7 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires a workspace writer")
-@pytest.mark.parametrize("case", ["late", "metric", "oversize"])
+@pytest.mark.parametrize("case", ["late", "metric", "mixed", "oversize"])
 def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_path, case):
     state, repo, head = _forge_project(tmp_path)
     config = {"project": "demo-proj", "workflow": "template-forge", "workspace_dir": str(repo),
@@ -3190,10 +3190,12 @@ def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_pa
         config["loop"] = {"feedback_node": "root/author-and-pack", "metric": "checks", "target": 2, "comparison": "at_least"}
     seen = []
     blocker = "core.py:42 must preserve committed state"
-    if case == "metric":
-        response = json.dumps({"notes": "large " * 3000, "findings": [
+    if case in {"mixed", "metric"}:
+        response = json.dumps({"details": "large " * 3000 if case == "metric" else "",
+                               "limitations": ["GPU trace unavailable"], "notes": "Lock was released too early", "findings": [
             {"severity": "P1", "status": "resolved", "summary": "old resolved issue"},
-            {"severity": "P0", "summary": blocker, "fix": "Restore the missing write."},
+            {"severity": "P0" if case == "metric" else "P1", "summary": blocker, "fix": "Restore the missing write."},
+            {"severity": "P2", "summary": "Reduce redundant writes"},
         ]})
     else:
         response = "background\n" * 1200 + "P1 " + blocker + "\nRestore the missing write."
@@ -3220,8 +3222,32 @@ def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_pa
     assert run["status"] == "completed" and seen, run.get("stop_reason")
     assert all(blocker in task and "Restore the missing write." in task and "old resolved issue" not in task for task in seen)
     protected, = [item for item in run["feedback_notes"] if _projections.binding_note(item)]
-    assert protected["source"] == "independent-reviewer" and blocker in protected["note"]
+    assert protected["binding"] is True and protected["source"] == "independent-reviewer" and blocker in protected["note"]
     assert "background" not in protected["note"] and "large " not in protected["note"]
+    if case in {"mixed", "metric"}:
+        for context in ("Reduce redundant writes", "GPU trace unavailable", "Lock was released too early", "Reviewed"):
+            assert context not in protected["note"] and all(context in task for task in seen)
+        optional, = [item for item in run["feedback_notes"] if "Reduce redundant writes" in item["note"]]
+        assert not _projections.binding_note(optional) and blocker not in optional["note"]
+        if case == "metric":
+            assert "large " * 3000 in optional["note"]
+
+
+def test_trial_power_states_are_not_binding_findings():
+    response = json.dumps({"candidate_disposition": "discard_to_incumbent",
+                           "measured_delta_summary": "GPU was in P0 power state then P1 power state"})
+    assert _projections.reviewer_blockers(response) == ""
+    assert _projections.split_reviewer_feedback(response) == ("", response)
+    optional = {"round": 1, "source": "independent-reviewer", "note": response}
+    assert not _projections.binding_note(optional)
+    assert not _projections.binding_note({**optional, "note": "GPU was in P0 power state"})
+    assert _projections.reviewer_blockers("GPU was in P0 power state") == ""
+    assert _projections.reviewer_blockers("- **[P1]** Fix parity") == "- **[P1]** Fix parity"
+    assert _projections.binding_note({**optional, "binding": True})
+    blocker, remainder = _projections.split_reviewer_feedback("Root cause\nP1 data loss\nRestore writes\nP2 cleanup")
+    assert blocker == "P1 data loss\nRestore writes" and remainder == "Root cause\nP2 cleanup"
+    blocker, remainder = _projections.split_reviewer_feedback('{"findings":[{"priority":"P0"}],"reproduced":false}')
+    assert json.loads(blocker) == {"priority": "P0"} and json.loads(remainder)["reproduced"] is False
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp and frozen repo_view require Linux")

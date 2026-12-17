@@ -55,7 +55,7 @@ def _config(project, **fields):
     return {"project": "demo", "workflow": "control-test", "goal": "Check execution", "mode": "text-only"}
 
 
-def _provider(monkeypatch, *, response="ready", route: object = ...):
+def _provider(monkeypatch, *, response="ready", route: object = ..., rejection_summary=None):
     calls = []
 
     def respond(argv, _cwd, output, _timeout, stdin, *_args, **_kwargs):
@@ -66,6 +66,8 @@ def _provider(monkeypatch, *, response="ready", route: object = ...):
             result["artifacts"]["revise_route"] = route
             if calls.count(path) == 1:
                 result["decision"] = "request-changes"
+                if rejection_summary is not None:
+                    result["summary"] = rejection_summary
         Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
         output.mkdir()
         return {"status": "succeeded", "returncode": 0, "output": str(output)}
@@ -365,9 +367,10 @@ def test_invalid_stop_marker(marker):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native owner receipts require Linux")
-def test_null_revision_route_retains_original_owner_attempt(project, monkeypatch):
+@pytest.mark.parametrize("response", ["ready", "P1 preserve the original attempt"])
+def test_null_revision_route_retains_original_owner_attempt(project, monkeypatch, response):
     state, _, _ = project
-    calls = _provider(monkeypatch, route=None)
+    calls = _provider(monkeypatch, route=None, response=response, rejection_summary=response)
     routes = {**ROUTES, "default": "root/edit", "routes": {"all": "root/prepare"}}
     run = engine.start_run(state, raw_config=_config(project, revise_routes=routes),
                            options=engine.StartOptions(owner_receipts=True))
@@ -375,6 +378,9 @@ def test_null_revision_route_retains_original_owner_attempt(project, monkeypatch
     assert calls == ["prepare", "edit", "check", "edit", "check"]
     first = run["round_history"][0]
     assert first["revise_route"] is None and first["revise_target"] == "root/edit"
+    if response.startswith("P1"):
+        blocker, = run["feedback_notes"]
+        assert blocker["binding"] is True and response in blocker["note"]
     reopened = State(state.root)
     decision = engine.inspect_run(reopened, run["run_id"])["pending_decision"]
     done = engine.decide_run(reopened, run["run_id"], "approve",

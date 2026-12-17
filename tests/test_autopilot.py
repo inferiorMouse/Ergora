@@ -53,8 +53,8 @@ from ergora.autopilot.attempts import _agent_receipts, _outcomes, _routing
 from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.dispatch import _dispatch, _invocation
 from ergora.autopilot.inputs import _admission
-from ergora.autopilot.policy import _types, profiles
-from ergora.autopilot.prompts import _capacity, _tasks, _tickets
+from ergora.autopilot.policy import _control_flow, _types, profiles
+from ergora.autopilot.prompts import _capacity, _task_context, _tasks, _tickets
 from ergora.autopilot.settlement import _progression
 from ergora.autopilot.state import _events, _store
 from ergora.configuration import projects
@@ -3169,6 +3169,24 @@ def _packet_review(tmp_path, *, large=False):
     }
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, review_packet=directory, review_tier="full", triage_prepass="off"))
     return state, run
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux Task MCP")
+def test_diagnostic_stop_accepts_only_delivered_inline_patch_names_and_digests(tmp_path):
+    pytest.importorskip("mcp")
+    state, run = _packet_review(tmp_path, large=True)
+    ticket = prepare_review_inputs(state, run)[0]
+    supplied = workflow_definitions.inspect_input(ticket.input_dir, material=True)
+    proof, = supplied["request"]["inlined_evidence"]
+    original = _agent_receipts.VerifiedLeafReceipt({}, {}, supplied, (ticket.input_dir / "task.txt").read_bytes(), 1)
+    refs = _task_context.diagnostic_evidence_refs(run, ticket.leaf, original)
+    cites = [proof["name"], proof["sha256"]]
+    marker = {"stop_disposition": "diagnosis_only", "evidence_refs": cites}
+    assert _control_flow.stop_marker(json.dumps(marker), ["diagnosis_only"], observed_refs=refs) == marker
+    unread = supplied["request"]["operator_evidence"][0]
+    for unverified in ("0" * 64, "absent.patch", unread["name"], unread["sha256"]):
+        with pytest.raises(ValueError, match="delivered to this attempt"):
+            _control_flow.stop_marker(json.dumps({**marker, "evidence_refs": [unverified]}), ["diagnosis_only"], observed_refs=refs)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux Task MCP")

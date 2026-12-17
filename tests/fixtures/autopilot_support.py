@@ -354,10 +354,11 @@ def measurement_check(monkeypatch, *, verifier=None, **overrides):
     return {"argv": command, "timeout_seconds": 5, "expose_output": True}
 
 
-def trial_review(candidate, comparator, disposition="advance_incumbent", *, constraints=(), delta=""):
+def trial_review(candidate, comparator, disposition="advance_incumbent", *, constraints=(), delta="", measurement=None):
     return {"artifacts": {"response": json.dumps({
         "candidate_disposition": disposition, "measured_candidate": candidate, "comparator_commit": comparator,
         "measured_delta_summary": delta, "falsified_constraints": list(constraints),
+        **({"measurement": measurement} if measurement is not None else {}),
     })}}
 
 

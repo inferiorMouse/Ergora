@@ -65,7 +65,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315"
+      "bundle_sha256": "f6e87f70e8a0ed3869bca27687cce42a3941c129c89ba8adb801a31b00df21a6"
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",
@@ -114,7 +114,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "91231d2d808f1b580c5e874759e33e9a2f4e45d7fd20c44673dad4f1e989f46a"
+      "bundle_sha256": "36da6fb459ad261d7e485f8e936992287aea26fae04497ae182387423f79e95c"
     }
   }
 }

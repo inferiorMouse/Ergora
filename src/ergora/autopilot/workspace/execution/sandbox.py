@@ -75,8 +75,11 @@ def _resolve_acceptance_command_argv(
             resolved_prog = Path(prog).resolve()
             if any(resolved_prog == ex or resolved_prog.is_relative_to(ex) for ex in excluded):
                 raise ValueError(f"Acceptance command executable must not target live workspace checkout: {prog!r}")
+            # A venv's Python symlink also needs its own pyvenv.cfg and site-packages.
+            executable = Path(prog)
+            venv = executable.parent.name == "bin" and (executable.parent.parent / "pyvenv.cfg").is_file()
             roots = landlock.executable_readonly_roots(
-                resolved_prog, excluded_roots=excluded, allow_relative=False,
+                executable if venv else resolved_prog, excluded_roots=excluded, allow_relative=False,
             )
             return list(argv), roots
         mat_root = exec_cwd.resolve()
@@ -90,16 +93,21 @@ def _resolve_acceptance_command_argv(
     return list(argv), roots
 
 
+def verifier_script_index(argv: list[str]) -> int:
+    return 3 if argv[2:3] == ["-B"] else 2
+
+
 def measurement_verifier_digest(
     argv: list[str], workspace: Path, *, stage: Path | None = None, request: ws_identity.CaptureRequest | None = None,
 ) -> str | None:
-    """Only an isolated host interpreter running an external, pinned script can certify a gain."""
-    if len(argv) < 3 or argv[1] != "-I" or not os.path.isabs(argv[0]):
+    """Recognize the optional local verifier without mistaking another venv for the host."""
+    index = verifier_script_index(argv)
+    # Distinct virtual environments can symlink to the same Python binary.
+    if len(argv) <= index or argv[1] != "-I" or argv[0] != sys.executable:
         return None
-    script = Path(argv[2])
+    script = Path(argv[index])
     if (not script.is_absolute() or script.suffix != ".py" or script.is_relative_to(workspace)
-            or script != script.resolve() or Path(argv[0]).is_relative_to(workspace)
-            or not os.path.samefile(argv[0], sys.executable)):
+            or script != script.resolve() or Path(argv[0]).is_relative_to(workspace)):
         return None
     digest = hashlib.sha256()
     with (

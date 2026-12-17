@@ -38,7 +38,11 @@ Codex 的绑定可添加 `reasoning_effort`，Claude Code 或 Antigravity CLI �
 
 项目角色在“工具绑定”表单或 `project bind` 中设置；专长实例在各自的 `agent.json.backend` 或正式任务的 `composition.backend_overrides[实例路径].binding` 中设置。正式任务会冻结这份完整配置；修改项目绑定或发布新的 Agent 版本不会改写已有任务。并行审查分支可分别选择后端、模型和强度，沿原 DAG 与祖先并发配额调度。
 
-Codex 的可选值为 `low/medium/high/xhigh/max/ultra`。显式绑定会覆盖 `--codex-config` 文件中的 `model_reasoning_effort`。Antigravity CLI 1.5.22 与 Claude Code 2.1.312 的帮助均列出 `low/medium/high/xhigh/max`，两者都通过原生 `--effort` 接收该值。Claude Code 2.1.312 也接受 `ultracode`，这是受模型和账户条件限制的工作流模式。省略字段时由原生 CLI 决定强度。Claude 的组织策略可以限制实际强度，JSON 模式的上限警告可能只出现在原生调试日志中。
+Codex 的固定强度为 `low/medium/high/xhigh/max/ultra`。使用 `gpt-6.3-astra` 时，可在对应的 Codex 叶节点上显式选择 `persistent`。审查者不会从执行者或共享配置继承这个模式。是否保存原生会话可单独选择。
+
+显式绑定优先于模型和强度的默认设置。TOML 文件中指定 `profile = "work"` 时，Ergora 会先解析 `[profiles.work]`，再检查提供方、模型和强度。原生调用直接传递选定的推理设置，CLI 无需再次读取文件内的 profile 选择器。受限调用忽略用户环境中的默认设置。使用自定义路由时，通过 `--codex-config` 提供所选提供方的配置表，凭据使用环境变量名。
+
+Antigravity CLI 1.5.22 与 Claude Code 2.1.312 的帮助均列出 `low/medium/high/xhigh/max`，两者都通过原生 `--effort` 接收该值。Claude Code 2.1.312 也接受 `ultracode`，这是受模型和账户条件限制的工作流模式。省略字段时由原生 CLI 决定强度。Claude 的组织策略可以限制实际强度，JSON 模式的上限警告可能只出现在原生调试日志中。
 
 参数说明见 [Codex 官方配置](https://developers.openai.com/codex/config-reference/)、[Claude CLI 参数](https://code.claude.com/docs/en/cli-reference#cli-flags) 和 [Claude 模型配置](https://code.claude.com/docs/en/model-config)。绑定校验会拒绝不支持的字段；已接受字段在模型端能否工作，仍需通过实际调用确认。
 

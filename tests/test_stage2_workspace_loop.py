@@ -25,6 +25,7 @@ from fixtures.autopilot_support import (
     measurement_check,
     mutate_run,
     native_development_config,
+    paired_measurement,
     record_native_failure,
     trial_review,
     workspace_reply,
@@ -369,9 +370,12 @@ def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tm
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp requires Linux")
+@pytest.mark.parametrize("pinned", [True, False])
 def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: bool,
 ) -> None:
+    from ergora.autopilot.state import _projections, _rounds
+
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -411,9 +415,11 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
                 "result": {"summary": f"committed round {round_num}", "artifacts": {"response": json.dumps({"advisory_observations": [f"round {round_num} done"]})}},
             }
         assert path == "root/review"
-        trial = trial_review(ws_identity.git_head(repo), subprocess.check_output(
-            ["git", "rev-parse", "HEAD^"], cwd=repo, text=True,
-        ).strip())
+        candidate = ws_identity.git_head(repo)
+        previous = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=repo, text=True).strip()
+        measurement = paired_measurement(candidate, previous, metric="mfu", unit="percent", comparison="at_least",
+                                         paired_samples=[[30, 35] if round_num == 1 else [35, 41.2]])
+        trial = trial_review(candidate, previous, delta="GPU in P0 power state", measurement=None if pinned else measurement)
         # Downstream factual reviewer receives commit IDs without author commit subjects, plus the mid-run note.
         round_short_head = subprocess.run(
             ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
@@ -429,7 +435,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             return {
                 "status": "succeeded",
                 "verdict": "request-changes",
-                "result": {**trial, "summary": "MFU 35.0% below 40% target; optimize model_cost next"},
+                "result": {**trial, "summary": "GPU in P0 power state. MFU 35.0% below 40% target. Optimize model_cost next."},
             }
         return {
             "status": "succeeded",
@@ -445,7 +451,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Push MFU above 40% with parity",
-            "acceptance_command": measurement_check(monkeypatch),
+            **({"acceptance_command": measurement_check(monkeypatch)} if pinned else {}),
             "workspace_dir": str(repo),
             "auto_accept": True,
         },
@@ -468,7 +474,22 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     assert "round 1 done" in seen_tasks[3][2]
     r2_exec_task = seen_tasks[4][2]
     assert injected_note in r2_exec_task
-    assert "optimize model_cost next" in r2_exec_task
+    assert "Optimize model_cost next" in r2_exec_task
+    assert "P0 power state" in r2_exec_task
+    assert all(note["source"] != "independent-reviewer" for note in _projections.dispatch_notes(run, run["leaves"][0]))
+    _, cold = _store.load_run_state(State(state.root), run["run_id"])
+    first = cold["round_history"][0]["settlement"]
+    slots = _rounds.trial_slots(cold)
+    assert slots is not None
+    assert _rounds.incumbent_at(cold, 2, slots) == (first["measured_candidate"], 1)
+    assert cold["settlement"]["comparator_commit"] == first["measured_candidate"]
+    if pinned:
+        first["measurement_sha256"] = "0" * 64
+    else:
+        first["measurement"]["paired_samples"] = [[30, 36]]
+        first["measurement_sha256"] = wf.sha(first["measurement"])
+    with pytest.raises(ValueError, match="verified measurement"):
+        _rounds.incumbent_at(cold, 2, slots)
 
     # Verify host-captured sealed workspace artifact on disk and tamper fail-closed check.
     run_dir = _store.run_dir(state, run["run_id"])
@@ -1433,7 +1454,8 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
         "feedback_notes": [
             {"round": 1, "source": "user", "note": "RETAIN_ORIGINAL_GOAL"},
             {"round": 1, "source": "loop-feedback", "note": "OLD_METRICS" + ("旧" * 6000)},
-            {"round": 1, "source": "independent-reviewer", "note": "P1 preserve verification"},
+            {"round": 1, "source": "independent-reviewer", "note": "P1 preserve verification", "binding": True},
+            {"round": 1, "source": "independent-reviewer", "note": '{"measured_delta_summary":"OLD_GPU in P0 power state"}'},
             {"round": 1, "source": "independent-reviewer", "note": "OLD_" + ("旧" * 3000)},
             {"round": 2, "source": "independent-reviewer", "note": "LATEST_KEEP_ME"},
         ],

@@ -318,7 +318,7 @@ def _wall_digest(document):
         "reservation": document.get("wall_reservation")})
 
 
-def _input_wall(state, document, prepared, maximum, timeout, deadline, remaining, started):
+def _input_wall(state, document, prepared, maximum, timeout, deadline: float | None, started: float) -> float:
     run_id = document["id"]
     reservation = _wall_reservation(state, run_id)
     # Extended parent grants require a reservation tied to the original attempt.
@@ -336,9 +336,6 @@ def _input_wall(state, document, prepared, maximum, timeout, deadline, remaining
     if maximum is not None:
         contracts.validate(maximum, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Run wall grant")
         ceiling = maximum
-    if (document["binding"].get("reasoning_effort") != "persistent"
-            and all(value is None for value in (reservation, maximum, timeout, deadline, remaining))):
-        return None
     if timeout is not None:
         contracts.validate(timeout, {"type": "integer", "minimum": 1, "maximum": ceiling}, "Agent timeout")
     limits = [started + (timeout or ceiling)]

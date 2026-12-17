@@ -8,9 +8,9 @@ This record describes the implementations and checks at the revisions cited belo
 
 Repository checks retain import direction, storage ownership, safety, typing and resource closure. File size, repeated prose, heading style and complexity are review signals. The portable publisher serializes on the directory so its lock cannot enter the sealed inventory.
 
-Codex `persistent` is explicit per leaf. The restricted CLI smoke exercised a single structured reply, without tool grants. It did not measure long-horizon reasoning quality or speed. Changing the executor default still requires matched workload, quality and cost measurements.
+Codex `persistent` is explicit per leaf. With Codex CLI 0.177.3 and a local test provider, all nine native and restricted calls returned structured replies. Only the four explicit `persistent` calls included the CLI’s persistent instructions. The test provider saw `reasoning.effort="disabled"` on those requests. This checks CLI mode selection and reviewer isolation. Provider-side reasoning, quality and cost still require matched live measurements before changing the executor default.
 
-Trial settlement uses the [admitted host verifier](../operations/autopilot.md#evidence-for-advancing-the-incumbent). Missing measurements or a missing candidate view preserve the checkout for reconciliation. Advisory contract gaps remain visible when verified required reviews approve. Revision tests reproduced a lost P1 finding when an operator supplied a new note. Both `revise` and `extend` now carry the required finding alongside the note.
+Trial settlement uses [paired evidence from a pinned verifier or independent reviewer](../operations/autopilot.md#evidence-for-advancing-the-incumbent). Missing measurements or a missing candidate view preserve the checkout for reconciliation. Advisory contract gaps remain visible when verified required reviews approve. Revision tests reproduced a lost P1 finding when an operator supplied a new note. Both `revise` and `extend` now carry the required finding alongside the note.
 
 ## Part B
 

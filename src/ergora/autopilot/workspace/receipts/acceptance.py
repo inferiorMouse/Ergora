@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
-import sys
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -20,6 +19,37 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.git import manifest as ws_manifest
 from ergora.autopilot.workspace.git import objects as ws_objects
 from ergora.storage.assets import canonical_json_bytes, write_atomic_bytes
+
+
+def producer_acceptance_passed(
+    receipt: dict[str, Any], expected_acc: dict[str, Any], label: str,
+) -> bool:
+    acc = receipt.get("acceptance_check")
+    end_head = receipt.get("round_end_head")
+    if (
+        not isinstance(acc, dict)
+        or acc.get("argv") != expected_acc["argv"]
+        or acc.get("isolation") != expected_acc["isolation"]
+        or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
+        or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
+        or acc.get("head") != end_head
+        or acc.get("verifier_sha256") != expected_acc.get("verifier_sha256")
+        or (acc.get("measured_gain") and not expected_acc.get("verifier_sha256"))
+    ):
+        raise ValueError(f"{label} lacks matching sealed acceptance_command receipt")
+    if acc.get("needs_reconciliation"):
+        raise ValueError(f"{label} has unresolved acceptance_command cleanup reconciliation")
+    return (
+        acc.get("executed") is True
+        and acc.get("sandboxed") is True
+        and acc.get("passed") is True
+        and acc.get("exit_code") == 0
+        and acc.get("timed_out") is False
+        and acc.get("mutated_workspace") is False
+        and isinstance(end_head, str)
+        and bool(end_head)
+        and acc.get("post_head") == end_head
+    )
 
 
 def _acceptance_outcome_path(run_dir: Path, agent_run_id: str) -> Path:
@@ -207,7 +237,7 @@ def _run_acceptance_command(
             digest = ws_sandbox.measurement_verifier_digest(argv, resolved_ws, stage=verifier, request=request)
             if not digest or digest != spec["verifier_sha256"]:
                 raise ValueError("Measurement verifier differs from frozen admission")
-            argv = [sys.executable, "-I", str(verifier), *argv[3:]]
+            argv[ws_sandbox.verifier_script_index(argv)] = str(verifier)
         launch = ws_sandbox.AcceptanceLaunch(
             run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head, verifier,
         )
@@ -254,10 +284,13 @@ def _run_acceptance_command(
         "stdout_truncated": res.out_trunc,
         "stderr_truncated": res.err_trunc,
     }
-    if (passed and verifier is not None and not res.out_trunc
-            and benchmark.measured_workspace_gain(res.out_bytes, end_head, request.round_start_head)):
-        # Seal the verdict and exact output identity even when raw streams are private.
-        receipt["measured_gain"] = True
+    if verifier is not None:
+        # An abort is evidence about the attempt even when the process reports no gain.
+        observations = benchmark.verifier_observations(res.out_bytes, end_head, request.round_start_head)
+        if not passed or res.out_trunc:
+            observations.pop("measured_gain", None)
+            observations["evidence_incomplete"] = True
+        receipt.update(observations)
     if not res.tree_clean or not cleanup_ok:
         receipt["needs_reconciliation"] = True
     if post_dirty:

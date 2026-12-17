@@ -378,7 +378,10 @@ def render_workspace_receipt_lines(
         lines.append(
             f"    Host Acceptance Command: passed={acc.get('passed')} reason={acc.get('reason')} "
             f"exit_code={acc.get('exit_code')} mutated={acc.get('mutated_workspace')}"
-            + (f" paired_gain_verified=true measurement_sha256={acc['stdout_sha256']}" if acc.get("measured_gain") else "")
+            + (f" paired_gain_verified=true measurement_sha256={acc['stdout_sha256']}" if acc.get("measured_gain")
+               else " paired_gain_verified=false" if "verifier_sha256" in acc else "")
+            + (" evidence_incomplete=true" if acc.get("evidence_incomplete") else "")
+            + (f" outcome_reason={acc['outcome_reason']}" if acc.get("outcome_reason") else "")
         )
     if stat_text := receipt.get("round_diff_stat"):
         lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))

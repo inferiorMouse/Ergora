@@ -32,6 +32,7 @@ from ergora.autopilot.state import _projections, _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
@@ -483,8 +484,8 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
             admitted = run["admission"]["acceptance_command"]
             assert admitted["argv"] == ["/bin/sh", "-c", "exit 0"]
             with pytest.raises(ValueError, match="lacks matching sealed acceptance_command receipt"):
-                _completion.producer_acceptance_passed(receipt, admitted, "root/execute")
-            assert _completion.producer_acceptance_passed(receipt, {**admitted, "argv": check["argv"]}, "root/execute")
+                ws_acceptance.producer_acceptance_passed(receipt, admitted, "root/execute")
+            assert ws_acceptance.producer_acceptance_passed(receipt, {**admitted, "argv": check["argv"]}, "root/execute")
         else:
             assert run["status"] == "failed"
             assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
@@ -514,6 +515,136 @@ def _write_verifier(repo, *, prerequisite=""):
         "print(json.dumps(result))\n"
     )
     return [sys.executable, "-I", str(path)]
+
+
+def test_another_venv_is_an_ordinary_check_even_when_python_is_a_symlink(campaign, monkeypatch):
+    import venv
+
+    state, repo, config = campaign
+    use_host_acceptance_abi(monkeypatch)
+    comparator = git(repo, "rev-parse", "HEAD")
+    environment = repo.parent / "other"
+    venv.EnvBuilder(symlinks=True).create(environment)
+    python = environment / "bin/python"
+    assert python.is_symlink() and python.samefile(sys.executable)
+    script = environment / "check.py"
+    script.write_text(f"import sys\nassert sys.prefix == {str(environment)!r}\nassert 'VALUE = 1' in open('model.py').read()\n")
+    config.update(auto_accept=True, acceptance_command={"argv": [str(python), "-I", "-B", str(script)]})
+
+    def runner(req):
+        if req["leaf"]["path"] == "root/execute":
+            commit(repo, 1)
+        if req["leaf"]["path"] == "root/review":
+            candidate = git(repo, "rev-parse", "HEAD")
+            result = trial_review(candidate, comparator, measurement=paired_measurement(candidate, comparator))
+            return {"status": "succeeded", "verdict": "approve", "result": result}
+        return {"status": "succeeded", "summary": "Done"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("stop_reason")
+    check = run["node_states"]["root/execute"]["workspace_receipt"]["acceptance_check"]
+    assert check["passed"] and "verifier_sha256" not in check and "measured_gain" not in check
+    assert run["working_incumbent_head"] == git(repo, "rev-parse", "HEAD") != comparator
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("pinned", [True, False])
+def test_automatic_advance_reopens_original_measurement_after_restart(campaign, monkeypatch, pinned):
+    state, repo, config = campaign
+    use_host_acceptance_abi(monkeypatch)
+    comparator = git(repo, "rev-parse", "HEAD")
+    argv = _write_verifier(repo) if pinned else ["/bin/sh", "-c", "test -f model.py"]
+    config.update(auto_accept=True, acceptance_command={"argv": argv})
+
+    def command(self, request):
+        if request.role == "implementer":
+            candidate = commit(repo, 1)
+            return _metered_workspace_reply(request, {"summary": "Done", "artifacts": {"response": "Committed"}},
+                                            drop_file=("metrics.json", json.dumps(paired_measurement(candidate, comparator))))
+        if request.role == "reviewer":
+            candidate = git(repo, "rev-parse", "HEAD")
+            trial = trial_review(candidate, comparator, measurement=None if pinned else paired_measurement(candidate, comparator))
+            return _metered_workspace_reply(request, {"summary": "Verified", "decision": "approve", **trial})
+        return _metered_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Measure"}})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    completed = engine.start_run(state, raw_config=config)
+    assert completed["status"] == "completed", completed.get("stop_reason")
+    reopened = State(state.root)
+    directory, run = _store.load_run_state(reopened, completed["run_id"])
+    receipts = [_agent_receipts.verify_agent_leaf(reopened, run, leaf).receipt for leaf in run["leaves"]]
+
+    def verify():
+        return _completion.verify_completed_final_decision(directory, run, leaves=run["leaves"], verified_receipts=receipts)
+
+    assert verify().source == "auto_accept"
+    settled = run["settlement"]
+    if pinned:
+        settled["measurement_sha256"] = "0" * 64
+    else:
+        reviewer = run["node_states"]["root/review"]
+        assert reviewer["trial_measurement_sha256"] == settled["measurement_sha256"]
+        reviewer["trial_measurement_sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="original trial review"):
+            _agent_receipts.verify_agent_leaf(reopened, run, run["leaves"][-1])
+        reviewer["trial_measurement_sha256"] = settled["measurement_sha256"]
+        # Even a self-consistent replacement must match the original review.
+        settled["measurement"]["paired_samples"] = [[20, 1]]
+        settled["measurement_sha256"] = workflow_support.sha(settled["measurement"])
+    with pytest.raises(ValueError, match="verified incumbent measurement"):
+        verify()
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_verifier_aborts_cannot_teach_falsifications_or_trigger_stagnation_after_restart(campaign, monkeypatch):
+    state, repo, config = campaign
+    baseline = git(repo, "rev-parse", "HEAD")
+    use_host_acceptance_abi(monkeypatch)
+    verifier = repo.parent / "abort.py"
+    verifier.write_text(
+        'import json\n'
+        'reason = "infra_env_abort" if "VALUE = 1" in open("model.py").read() else "local_preflight_aborted"\n'
+        'print(json.dumps({"outcome_reason": reason, "evidence_incomplete": True}))\n'
+    )
+    config.update(budget={"max_rounds": 2}, acceptance_command={"argv": [sys.executable, "-I", "-B", str(verifier)]})
+    heads = []
+
+    def command(self, request):
+        if request.role == "implementer":
+            heads.append(commit(repo, len(heads) + 1))
+        if request.role != "reviewer":
+            return _metered_workspace_reply(request, {"summary": "Done", "artifacts": {"response": "Probe"}})
+        assert "paired_gain_verified=false" in request.prompt
+        assert "evidence_incomplete=true" in request.prompt
+        claim = {"hypothesis": "Kernel fusion reduces latency", "observation": "Latency rose instead"}
+        review = trial_review(heads[-1], baseline, "discard_to_incumbent", constraints=[claim])
+        return _metered_workspace_reply(request, {"summary": "Discard", "decision": "request-changes", **review})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert not run.get("stagnation_advisory") and len(heads) == 2
+    reasons = ["infra_env_abort", "local_preflight_aborted"]
+    for entry, reason in zip([*run["round_history"], run], reasons, strict=True):
+        check = entry["node_states"]["root/execute"]["workspace_receipt"]["acceptance_check"]
+        assert check["passed"] and not check.get("measured_gain") and not check["expose_output"]
+        for row in (check, entry["settlement"]):
+            assert row["outcome_reason"] == reason and row["evidence_incomplete"] is True
+    assert run["acceptance_report"]["outcome_reason"] == reasons[-1]
+    done = engine.decide_run(State(state.root), run["run_id"], action="approve")
+    assert done["status"] == "completed"
+    state = State(state.root)
+    directory, cold = _store.load_run_state(state, run["run_id"])
+    assert not _rounds.experiment_ledger(cold, 2, {})["falsified_constraints"]
+    projection = observer_input.read_incident_projection(state, run["run_id"])
+    assert projection["completeness"] == "verified"
+    assert [row["outcome_reason"] for row in projection["settlements"]] == reasons
+    snapshot = workflows.inspect_manifest(directory / "manifest")["manifest"]["root"]["digest"]
+    lessons = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
+    assert lessons["verified"] and not lessons["signals"]
+    cold["round_history"][0]["settlement"].pop("outcome_reason")
+    with pytest.raises(ValueError, match="lost an exclusion"):
+        _rounds.experiment_ledger(cold, 2, {})
 
 
 def test_trial_downgrade_event_persists_across_continuing_round(campaign, monkeypatch):
@@ -768,11 +899,14 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
     config["budget"] = {"max_rounds": 1, "wall_seconds": 60}
-    config["acceptance_command"] = measurement_check(monkeypatch)
     now_t = [1000.0]
     exec_calls: list[dict[str, object]] = []
     candidate_head: list[str] = []
     run_id_holder: list[str] = []
+
+    def metrics():
+        return paired_measurement(candidate_head[0], baseline, metric="throughput", unit="samples/s",
+                                  comparison="at_least", paired_samples=[[100, 112]])
 
     def command(self, request):
         scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
@@ -812,13 +946,14 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
                 request,
                 {"summary": "Measured", "artifacts": {"response": "Completed external benchmark"}},
                 require_file=("pre_pause_receipt.txt", "pinned-candidate=C1\n"),
+                drop_file=("metrics.json", json.dumps(metrics())),
             )
         now_t[0] += 3.0
         assert scope["repo_view"]["commit"] == candidate_head[0]
         reply = {
             "summary": "Verified improvement",
             "decision": "approve",
-            **trial_review(candidate_head[0], baseline, "advance_incumbent", delta="+12% throughput"),
+            **trial_review(candidate_head[0], baseline, delta="+12% throughput", measurement=metrics()),
         }
         return _metered_workspace_reply(request, reply)
 
@@ -879,6 +1014,8 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     receipt = settled["node_states"]["root/execute"]["workspace_receipt"]
     assert receipt["round_start_head"] == baseline and receipt["round_end_head"] == c1
     assert "pre_pause_receipt.txt" in (receipt.get("evidence_paths") or ())
+    assert "metrics.json" in receipt["evidence_paths"] and "acceptance_check" not in receipt
+    assert settled["settlement"]["measurement_sha256"] == workflow_support.sha(metrics())
     assert settled["working_incumbent_head"] == c1
 
     # Accepting produces a completed run verifiable by observer_input.read and observer_input.lesson_evidence.
@@ -1384,14 +1521,22 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     assert _views.is_candidate_reviewer(run, aux) is not before_writer
     assert _views.is_pre_writer_workspace_reader(run, aux) is before_writer
     capture = {"workspace_receipt": {"round_start_head": "old", "round_end_head": "new",
+                                     "git_status_ok": True, "git_status_short": [], "git_observations_ok": True,
+                                     "artifact_sha256": "artifact",
                                      "workspace_repo_view": {"commit": "new"}},
                "workspace_artifact": {"sha256": "artifact", "run_id": "a" * 16}}
-    run["admission"]["acceptance_command"] = {"verifier_sha256": "f" * 64}
+    run["admission"]["acceptance_command"] = {
+        "verifier_sha256": "f" * 64, "argv": ["python", "-I", "/verifier.py"], "timeout_seconds": 5,
+        "isolation": "detached-worktree",
+    }
     capture["workspace_receipt"]["acceptance_check"] = {
-        "verifier_sha256": "f" * 64, "head": "new", "passed": True, "measured_gain": True, "stdout_truncated": False, "stdout_sha256": "e" * 64,
+        **run["admission"]["acceptance_command"], "head": "new", "passed": True, "measured_gain": True,
+        "stdout_truncated": False, "stdout_sha256": "e" * 64, "executed": True, "sandboxed": True,
+        "exit_code": 0, "timed_out": False, "mutated_workspace": False, "post_head": "new",
     }
     nodes = {"root/edit": capture, "root/judge": {"output_sha256": "approval"}}
     decision = {"comparator_commit": "old", "measured_candidate": "new", "working_incumbent_head": "new",
+                "working_incumbent_view": capture["workspace_receipt"]["workspace_repo_view"],
                 "candidate_disposition": "advance_incumbent", "artifact_sha256": "artifact", "review_sha256": "approval",
                 "measurement_sha256": "e" * 64}
     run.update(initial_context={"workspace_baseline_head": "old"}, round=2, node_states=nodes,
@@ -1425,20 +1570,36 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
         assert _views._resolve_leaf_repo_view(views, run, target, [fresh], verify=True) == view
 
 
-def test_trial_metric_feedback_conflict_rejected_before_launch(campaign):
-    state, _, config = campaign
-    rule = {"feedback_node": "root/review", "metric": "latency", "comparison": "at_most", "target": 1}
+@pytest.mark.parametrize("path", ["root/review", "root/execute", "root/plan"])
+def test_trial_metric_feedback_conflict_rejected_before_launch(campaign, monkeypatch, path):
+    state, repo, config = campaign
+    rule = {"feedback_node": path, "metric": "latency", "comparison": "at_most", "target": 10}
+    config.update(auto_accept=True, acceptance_command=measurement_check(monkeypatch, paired_samples=[[20, 18]]))
+    baseline = git(repo, "rev-parse", "HEAD")
+    calls = []
+
+    def runner(req):
+        calls.append(req["leaf"]["path"])
+        if calls[-1] == "root/execute":
+            commit(repo, 1)
+            feedback = {"metrics": {"latency": 1}, "experiment_cards": [], "falsified_constraints": []}
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(feedback)}}}
+        if calls[-1] == "root/review":
+            return {"status": "succeeded", "verdict": "approve", "result": trial_review(git(repo, "rev-parse", "HEAD"), baseline)}
+        return {"status": "succeeded", "summary": "Plan"}
+
     with pytest.raises(ValueError, match="feedback_node.*trial"):
-        engine.start_run(state, raw_config={**config, "loop": rule},
-                         options=engine.StartOptions(leaf_runner=lambda _: pytest.fail("incompatible invocation")))
-    assert not engine.list_runs(state)
+        engine.start_run(state, raw_config={**config, "loop": rule}, options=engine.StartOptions(leaf_runner=runner))
+    assert not calls and not engine.list_runs(state) and git(repo, "rev-parse", "HEAD") == baseline
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
-    assert admitted["admission"]["trial_roles"]["reviewer"] == rule["feedback_node"]
+    assert admitted["admission"]["trial_roles"]["reviewer"] == "root/review"
 
 
 @pytest.mark.parametrize("case", [
     "absent", "incomplete", "writer_incomplete", "oversized_tree", "writer_abort", "unmatched", "regression", "candidate_local",
-    "approved", "below_target", "host_verifier", "verifier_drift", "local_script",
+    "approved", "below_target", "host_verifier", "host_no_bytecode", "verifier_drift", "local_script",
+    "reviewed", "shell", "reviewed_below_target", "reviewed_unmatched", "reviewed_regression", "reviewed_abort",
+    "reviewed_writer_incomplete", "reviewed_incomplete",
 ])
 def test_advancement_requires_original_matched_measurement(campaign, monkeypatch, case):
     from ergora.autopilot.settlement import _settlement
@@ -1448,9 +1609,11 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
     comparator = git(repo, "rev-parse", "HEAD")
     changes = {"unmatched": {"comparator_commit": "f" * 40}, "regression": {"paired_samples": [[18, 20]]},
                "candidate_local": {"verifier": "./paired-verifier"}}
-    if case in {"host_verifier", "verifier_drift", "local_script"}:
+    if case in {"host_verifier", "host_no_bytecode", "verifier_drift", "local_script", "shell"}:
         use_host_acceptance_abi(monkeypatch)
-        if case == "local_script":
+        if case == "shell":
+            check = ["/bin/sh", "-c", "test -f model.py"]
+        elif case == "local_script":
             # Precompute the exact trial pair. A matching result from candidate code is still untrusted.
             branch = git(repo, "branch", "--show-current")
             git(repo, "switch", "-c", "candidate")
@@ -1461,8 +1624,11 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
             check = [sys.executable, "-I", "verify.py", json.dumps(paired_measurement(candidate_head, comparator))]
         else:
             check = _write_verifier(repo)
+            if case == "host_no_bytecode":
+                check[2:2] = ["-B"]
+                check.append("argument")
         config["acceptance_command"] = {"argv": check}
-    elif case != "absent":
+    elif case != "absent" and not case.startswith("reviewed"):
         config["acceptance_command"] = measurement_check(monkeypatch, **changes.get(case, {}))
 
     def runner(req):
@@ -1477,7 +1643,7 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
             # A writer-controlled copy of an otherwise convincing metric cannot certify itself.
             path = req["round_evidence_dir"] / "result.json"
             path.write_text(json.dumps(paired_measurement(head, comparator)))
-            if case == "writer_incomplete":
+            if case in {"writer_incomplete", "reviewed_writer_incomplete"}:
                 response = json.dumps({"observations": "partial " * 5000, "evidence_incomplete": True})
                 return {"status": "succeeded", "result": {"artifacts": {"response": response}}}
             if case == "oversized_tree":
@@ -1490,9 +1656,14 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
         candidate = git(repo, "rev-parse", "HEAD")
         result = trial_review(candidate, comparator, delta="Paired measurements confirm a 10% improvement.")
         review = json.loads(result["artifacts"]["response"])
-        review.update(evidence_incomplete=case == "incomplete", measurement=paired_measurement(candidate, comparator))
+        review.update(evidence_incomplete=case in {"incomplete", "reviewed_incomplete"})
+        if case not in {"absent", "candidate_local", "local_script"}:
+            overrides = changes.get(case.removeprefix("reviewed_"), {}) if case.startswith("reviewed_") else {}
+            review.update(measurement=paired_measurement(candidate, comparator, **overrides))
+        if case == "reviewed_abort":
+            review["outcome_reason"] = "infra_env_abort"
         result["artifacts"]["response"] = json.dumps(review)
-        verdict = "request-changes" if case == "below_target" else "approve"
+        verdict = "request-changes" if case.endswith("below_target") else "approve"
         return {"status": "succeeded", "verdict": verdict, "result": result}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
@@ -1504,7 +1675,7 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
         assert check["stdout_sha256"] == hashlib.sha256((json.dumps(paired_measurement(candidate, comparator)) + "\n").encode()).hexdigest()
     if case == "verifier_drift":
         assert "verifier differs" in run["stop_reason"]
-    if case not in {"approved", "below_target", "host_verifier"}:
+    if case not in {"approved", "below_target", "host_verifier", "host_no_bytecode", "reviewed", "reviewed_below_target", "shell"}:
         assert run["status"] == "needs_reconciliation" and not run.get("settlement"), run.get("stop_reason")
         assert run["working_incumbent_head"] == comparator
         return
@@ -1512,9 +1683,14 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
     settlement = run["settlement"]
     receipt = run["node_states"]["root/execute"]["workspace_receipt"]
     assert run["working_incumbent_head"] == candidate and settlement["candidate_disposition"] == "advance_incumbent"
-    assert settlement["measurement_sha256"] == receipt["acceptance_check"]["stdout_sha256"]
-    assert run["status"] == ("awaiting_acceptance" if case == "below_target" else "completed")
-    if case == "host_verifier":
+    assert run["status"] == ("awaiting_acceptance" if case.endswith("below_target") else "completed")
+    if case in {"reviewed", "reviewed_below_target", "shell"}:
+        assert settlement["measurement_sha256"] == workflow_support.sha(paired_measurement(candidate, comparator))
+        assert "verifier_sha256" not in receipt.get("acceptance_check", {})
+        assert not (receipt.get("acceptance_check") or {}).get("measured_gain")
+    else:
+        assert settlement["measurement_sha256"] == receipt["acceptance_check"]["stdout_sha256"]
+    if case in {"host_verifier", "host_no_bytecode"}:
         assert receipt["acceptance_check"]["sandboxed"] and not receipt["acceptance_check"]["expose_output"]
         pin = hashlib.sha256((repo.parent / "verifier.py").read_bytes()).hexdigest()
         assert receipt["acceptance_check"]["verifier_sha256"] == run["admission"]["acceptance_command"]["verifier_sha256"] == pin
@@ -1523,17 +1699,51 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
         raw = (json.dumps(paired_measurement(candidate, comparator)) + "\n").encode()
         assert settlement["measurement_sha256"] == hashlib.sha256(raw).hexdigest()
         assert "paired_samples" not in json.dumps(report["acceptance_command"]["checks"])
-    if case == "approved":
+    if case in {"approved", "reviewed", "shell"}:
         def eligible():
             return _settlement._can_auto_accept(run, run["leaves"], report, None)
 
         assert eligible()
         review = next(row["trial"] for row in report["leaf_results"] if row.get("trial"))
         writer = next(row for row in report["leaf_results"] if row["node"] == "root/execute")
-        for record in (settlement, review, report, writer, receipt, receipt["acceptance_check"]):
+        for record, field, changed in (
+            (receipt, "git_observations_ok", False),
+            (receipt, "git_status_short", [" M model.py"]),
+            (receipt, "workspace_repo_view", {**receipt["workspace_repo_view"], "commit": comparator}),
+            (settlement, "working_incumbent_view", {**receipt["workspace_repo_view"], "sha256": "0" * 64}),
+            (settlement, "artifact_sha256", "0" * 64),
+            (settlement, "review_sha256", "0" * 64),
+            (run, "working_incumbent_head", comparator),
+            (report, "working_incumbent_head", comparator),
+        ):
+            saved, record[field] = record[field], changed
+            assert not eligible(), field
+            record[field] = saved
+        assert eligible()
+        for record in (settlement, review, report, writer, receipt, *([receipt["acceptance_check"]] if case != "reviewed" else [])):
             record["evidence_incomplete"] = True
             assert not eligible()
             record.pop("evidence_incomplete")
+            record["outcome_reason"] = "local_preflight_aborted"
+            assert not eligible()
+            record.pop("outcome_reason")
+        if case != "approved":
+            assert eligible()
+            reviewer = run["node_states"]["root/review"]
+            digest = reviewer.pop("trial_measurement_sha256")
+            assert not eligible()
+            reviewer["trial_measurement_sha256"] = digest
+            if case == "shell":
+                command = report.pop("acceptance_command")
+                assert not eligible()
+                report["acceptance_command"] = command
+            original = review.pop("measurement")
+            assert not eligible()
+            review["measurement"] = original
+            assert eligible()
+            settlement.pop("measurement_sha256")
+            assert not eligible()
+            return
         checks = report["acceptance_command"]["checks"]
         for row in (checks[0], receipt["acceptance_check"], run["admission"]["acceptance_command"]):
             original = row.pop("verifier_sha256")
@@ -1548,7 +1758,7 @@ def test_advancement_requires_original_matched_measurement(campaign, monkeypatch
         settlement["measurement_sha256"] = "a" * 64
         assert not eligible()
         with pytest.raises(ValueError, match="measurement"):
-            _settlement.verify_settled_incumbent(run, report)
+            _completion.verify_settled_incumbent(run, report)
         settlement.pop("measurement_sha256")
         assert not eligible()
 
@@ -1563,6 +1773,8 @@ def test_ambiguous_writer_evidence_never_silences_an_exclusion():
         return not observed.get("evidence_incomplete")
 
     assert eligible("Trial complete") and eligible("[OK] complete") and eligible('{"evidence_incomplete":false}')
+    assert not eligible('{"measurement":{"evidence_incomplete":true}}')
+    assert not eligible('{"measurement":{"outcome_reason":"infra_env_abort"}}')
     assert not eligible('{"evidence_incomplete":true, "evidence_incomplete":false}')
     assert not eligible('{"evidence_incomplete":true,"nested":' + "[" * 80 + "]" * 80 + "}")
     assert not eligible('{"evidence_incomplete":true,')
@@ -1575,7 +1787,7 @@ def test_host_measurement_rejects_confounded_or_non_numeric_trials():
 
     def valid(**changes):
         raw = json.dumps(paired_measurement(end, start, **changes)).encode()
-        return benchmark.measured_workspace_gain(raw, end, start)
+        return benchmark.verifier_observations(raw, end, start).get("measured_gain")
 
     assert valid() and valid(comparison="at_least", paired_samples=[[1, 2]])
     for change in ({"profiled": True}, {"confounded": True}, {"quality_passed": False}, {"window_sha256": ""},
@@ -1583,7 +1795,7 @@ def test_host_measurement_rejects_confounded_or_non_numeric_trials():
                    {"measured_candidate": start}, {"paired_samples": [[1, True]]}, {"paired_samples": [[2, 2]]},
                    {"paired_samples": [[1, float("nan")]]}, {"paired_samples": []}, {"comparison": "at_least"}):
         assert not valid(**change)
-    assert not benchmark.measured_workspace_gain(b"verified gain", end, start)
+    assert not benchmark.verifier_observations(b"verified gain", end, start).get("measured_gain")
     raw = json.dumps(paired_measurement(end, start)).encode()
-    assert not benchmark.measured_workspace_gain(raw[:-1] + b', "quality_passed": true}', end, start)
-    assert not benchmark.measured_workspace_gain(raw, end, end)
+    assert not benchmark.verifier_observations(raw[:-1] + b', "quality_passed": true}', end, start).get("measured_gain")
+    assert not benchmark.verifier_observations(raw, end, end).get("measured_gain")

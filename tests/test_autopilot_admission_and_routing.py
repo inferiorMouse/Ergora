@@ -793,7 +793,11 @@ def test_mixed_workflow_refuses_ignored_codex_provider_before_dispatch(tmp_path,
     assert "private-" not in str(caught.value)
 
 
-def test_start_refuses_ignored_codex_provider_with_sanitized_guidance(codex_profile, ambient_provider, capsys):
+@pytest.mark.parametrize("profile", [False, True])
+def test_start_refuses_ignored_codex_provider_with_sanitized_guidance(codex_profile, ambient_provider, capsys, profile):
+    if profile:
+        ambient_provider.write_text('model_provider = "openai"\nprofile = "custom"\n[profiles.custom]\n'
+                                    'model_provider = "private-provider"\n')
     args = ["--home", str(codex_profile.root), "workflow", "autopilot", "start", "--profile", "trace", "--no-advance"]
     assert cli.main(args) == 2
     output = capsys.readouterr()
@@ -834,9 +838,10 @@ def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, mon
     assert "private-provider" not in str(command) and "sandbox_mode" not in str(command)
 
 
-def test_missing_explicit_provider_rejected_before_dispatch(codex_profile, tmp_path):
+@pytest.mark.parametrize("prefix", ["", 'model_provider = "openai"\nprofile = "custom"\n[profiles.custom]\n'])
+def test_missing_explicit_provider_rejected_before_dispatch(codex_profile, tmp_path, prefix):
     path = tmp_path / "provider.toml"
-    path.write_text('model_provider = "custom"')
+    path.write_text(prefix + 'model_provider = "custom"')
     with pytest.raises(ValueError, match="model_providers"):
         engine.start_run(codex_profile, raw_config=profiles.load_profile(codex_profile, "trace")["config"],
                          options=engine.StartOptions(codex_config=str(path), leaf_runner=lambda *_: pytest.fail("dispatched")))

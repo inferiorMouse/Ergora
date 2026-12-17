@@ -140,10 +140,10 @@ def _settlements(run, receipts):
                 or any(record[key] != trial[key] for key in keys)):
             raise ValueError("Settlement differs from the original trial")
         if record["candidate_disposition"] == "advance_incumbent" and not _rounds.verified_advance(
-            run, record, writer["workspace_receipt"], trial,
+            run, record, writer["workspace_receipt"], reviewer, trial,
         ):
             raise ValueError("Trial advancement lacks a verified measurement")
-        exclusion = _rounds.trial_exclusion(receipts[writer["last_run_id"]], review)
+        exclusion = _rounds.trial_exclusion(receipts[writer["last_run_id"]], review, writer["workspace_receipt"])
         if (record.get("outcome_reason") != exclusion.get("outcome_reason")
                 or (exclusion and not record.get("evidence_incomplete"))):
             raise ValueError("Trial evidence was incomplete")

@@ -73,14 +73,43 @@ def _non_empty_str(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _selected_codex_config(raw: dict) -> dict:
+    """Resolve the active profile once, without forwarding another layer of CLI overrides."""
+    config = dict(raw)
+    profiles = config.pop("profiles", {})
+    if "profile" in config:
+        name = config.pop("profile")
+        selected = profiles.get(name) if isinstance(profiles, dict) and isinstance(name, str) else None
+        if not isinstance(selected, dict) or not name.strip():
+            raise ValueError("Selected Codex profile requires a matching configuration table")
+        if "profile" in selected or "profiles" in selected:
+            raise ValueError("Nested Codex profile selection is unsupported")
+        config.update(selected)
+        # Only the active provider belongs in validation, commands and saved sessions.
+        if isinstance(providers := config.get("model_providers"), dict):
+            provider = config.get("model_provider", "openai")
+            config["model_providers"] = {key: entry for key, entry in providers.items() if key == provider}
+    return config
+
+
+def _read_codex_config(source: Path | None) -> tuple[Path, bytes]:
+    """Allow linked home mounts while pinning the ambient directory and file on every read."""
+    if source is not None:
+        if not source.is_file():
+            raise FileNotFoundError("Cannot read Codex configuration file")
+        return source, source.read_bytes()
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    base = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
+    path = base.parent.resolve() / base.name / "config.toml"
+    return path, read_regular_bytes(
+        path, max_bytes=_AMBIENT_CODEX_CONFIG_MAX_BYTES, reject_symlink_ancestors=True,
+    )
+
+
 def _ambient_codex_config(*, native: bool = False) -> dict | None:
     """Restricted modes ignore user config. Native mode must be able to resolve inherited effort."""
-    codex_home = os.environ.get("CODEX_HOME", "").strip()
     try:
-        base = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
-        raw = read_regular_bytes(
-            base / "config.toml", max_bytes=_AMBIENT_CODEX_CONFIG_MAX_BYTES, reject_symlink_ancestors=True,
-        )
+        _, raw = _read_codex_config(None)
         return tomllib.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return None
@@ -88,15 +117,6 @@ def _ambient_codex_config(*, native: bool = False) -> dict | None:
         if native:
             raise ValueError("Cannot verify native Codex configuration. Select an explicit reasoning effort.") from error
         return None
-
-
-def _ambient_effort() -> str | None:
-    config = _ambient_codex_config(native=True) or {}
-    profiles = config.get("profiles")
-    profile = _non_empty_str(config.get("profile"))
-    if profile and isinstance(profiles, dict) and isinstance(profiles.get(profile), dict):
-        config = {**config, **profiles[profile]}
-    return _non_empty_str(config.get("model_reasoning_effort"))
 
 
 def _sanitize_provider_url(raw: object) -> str | None:
@@ -203,6 +223,21 @@ def _filter_codex_restricted_config(raw: dict) -> dict:
                 for name, provider in value.items()
             }
     return config
+
+
+def _codex_inference_settings(config: dict) -> dict:
+    """Limit frozen or profiled native arguments to providers with credential references."""
+    settings = _filter_codex_restricted_config(config)
+    provider = settings.get("model_provider")
+    if provider and provider not in _CODEX_BUILTIN_PROVIDERS and provider not in settings.get("model_providers", {}):
+        raise ValueError("Selected Codex provider requires a model_providers table")
+    for entry in config.get("model_providers", {}).values():
+        if set(entry) - set(_CODEX_RESTRICTED_PROVIDER_KEYS):
+            raise ValueError("Codex provider settings support credential environment references only")
+        url = urlsplit(entry.get("base_url", ""))
+        if url.username or url.password or url.query or url.fragment:
+            raise ValueError("Codex provider URL cannot contain credentials, query or fragment")
+    return settings
 
 
 def _append_codex_config_args(options: list[str], table: dict, prefix: str = "") -> None:
@@ -322,13 +357,29 @@ class CodexBackend(AgentBackend):
         if config_path is None:
             return {}
         if "parsed_config" in self.options:
-            return json.loads(json.dumps(self.options["parsed_config"]))
+            return self.options["parsed_config"]
         try:
-            return tomllib.loads(config_path.read_text(encoding="utf-8"))
+            _, raw = _read_codex_config(config_path)
+            return tomllib.loads(raw.decode("utf-8"))
         except OSError:
             raise ValueError("Cannot read Codex configuration file") from None
         except (UnicodeDecodeError, tomllib.TOMLDecodeError):
             raise ValueError("Invalid Codex configuration, expected UTF-8 TOML") from None
+
+    def _mode_config(self, mode: str) -> tuple[dict, bool]:
+        """Return the inference settings and whether Codex must ignore the user file."""
+        if mode != "native":
+            return _selected_codex_config(self._parsed_config()), True
+        explicit = self._config_path() is not None
+        raw = self._parsed_config() if explicit else _ambient_codex_config(native="reasoning_effort" not in self.binding) or {}
+        config = _selected_codex_config(raw)
+        if "profile" in raw:
+            # Current Codex exec rejects an inline profile selector. Pass only the
+            # selected inference settings, never unrelated providers or tools.
+            return _codex_inference_settings(config), True
+        if explicit:
+            return config, True
+        return {key: config[key] for key in ("model", "model_reasoning_effort") if key in config}, False
 
     def _inference_routing_summary(self, restricted_config: dict) -> dict:
         config_path = self._config_path()
@@ -350,7 +401,7 @@ class CodexBackend(AgentBackend):
         )
         ambient = None if explicit else _ambient_codex_config()
         ambient_detected = ambient is not None
-        ambient_provider = _non_empty_str((ambient or {}).get("model_provider"))
+        ambient_provider = _non_empty_str(_selected_codex_config(ambient or {}).get("model_provider"))
         warning, remediation = _codex_routing_guidance(
             explicit=explicit,
             provider_name=provider_name,
@@ -391,7 +442,11 @@ class CodexBackend(AgentBackend):
         effective = dict(self.binding)
         for key, field in (("model", "model"), ("model_reasoning_effort", "reasoning_effort")):
             if field not in effective and key in config:
-                effective[field] = config[key]
+                effective[field] = _validate_codex_string_field(key, config[key]).strip()
+                if not effective[field]:
+                    raise ValueError(f"Codex configuration field must be non-empty: {key}")
+        if "reasoning_effort" in effective and effective["reasoning_effort"] not in catalog.TOOL_EFFORT_SPECS["codex"][1]:
+            raise ValueError("Unsupported Codex reasoning effort")
         if effective.get("reasoning_effort") == "persistent":
             if "reasoning_effort" not in self.binding:
                 raise ValueError("Select persistent reasoning on the Codex leaf instead of inheriting it from shared configuration")
@@ -401,18 +456,12 @@ class CodexBackend(AgentBackend):
     def inference_routing(self, mode: str) -> dict | None:
         super().check_mode(mode)
         if mode == "native":
-            if self._config_path() is None:
-                if "reasoning_effort" in self.binding:
-                    return None
-                effort = _ambient_effort()
-                if effort not in catalog.TOOL_EFFORT_SPECS["codex"][1]:
-                    return None
-                config = {"model_reasoning_effort": effort}
-            else:
-                config = self._parsed_config()
+            config, _ = self._mode_config(mode)
+            if not config and self._config_path() is None:
+                return None
             binding = self._configured_binding(config)
             return {"effective_model": binding.get("model"), "effective_reasoning_effort": binding.get("reasoning_effort")}
-        _, restricted_config = self._build_options(mode, self._parsed_config())
+        _, restricted_config = self._build_options(mode)
         return self._inference_routing_summary(restricted_config)
 
     def composition_policy(self, mode: str) -> dict:
@@ -443,19 +492,15 @@ class CodexBackend(AgentBackend):
     def check_invocation(self) -> None:
         if sys.platform != "linux" and self.binding.get("sandbox") == "current-container":
             raise ValueError("current-container requires the trusted Linux container configuration; use the native Codex sandbox on Windows")
-        self._options("native")
 
     def check_mode(self, mode: str) -> None:
         super().check_mode(mode)
-        if mode != 'native':
-            self._options(mode)
+        self._options(mode)
 
-    def _build_options(self, mode: str, raw_config: dict, task_mcp: dict | None = None) -> tuple[list[str], dict]:
+    def _build_options(self, mode: str, task_mcp: dict | None = None) -> tuple[list[str], dict]:
         """Build inference options and return the filtered config without re-reading disk."""
         options = list(self.options.get("arguments") or [])
-        config = dict(raw_config)
-        if self.options.get("config") is not None:
-            options += ["--ignore-user-config", "--ignore-rules", "--disable", "plugins", "--disable", "apps"]
+        config, ignore_user_config = self._mode_config(mode)
         if mode != "native":
             if self.options.get("arguments"):
                 raise ValueError("Restricted composition calls do not accept additional native arguments")
@@ -467,11 +512,15 @@ class CodexBackend(AgentBackend):
                     "enabled_tools": launch_tools(task_mcp), "required": True,
                     "startup_timeout_sec": 15, "tool_timeout_sec": 15}}
         else:
-            if self._config_path() is None and "reasoning_effort" not in self.binding and (effort := _ambient_effort()):
-                config["model_reasoning_effort"] = effort
+            if self.options.get("config") is not None:
+                options += ["--ignore-user-config", "--ignore-rules", "--disable", "plugins", "--disable", "apps"]
+            elif ignore_user_config:
+                options.append("--ignore-user-config")
             restricted = config
 
         effective = self._configured_binding(config)
+        if "model" in config:
+            config["model"] = effective["model"]
         if "reasoning_effort" in effective:
             config["model_reasoning_effort"] = effective["reasoning_effort"]
 
@@ -480,7 +529,7 @@ class CodexBackend(AgentBackend):
 
     def _options(self, mode: str, task_mcp: dict | None = None) -> list[str]:
         """Parse the same inference options for model-free admission and command construction."""
-        options, _ = self._build_options(mode, self._parsed_config(), task_mcp)
+        options, _ = self._build_options(mode, task_mcp)
         return options
 
     @staticmethod
@@ -602,11 +651,12 @@ class CodexBackend(AgentBackend):
     def session_configuration(self, cwd: Path) -> dict:
         if sys.platform != 'linux':
             raise ValueError('Saved native sessions require Linux/WSL2 process ownership')
-        source = Path(self.options.get('config') or Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'config.toml')
-        if not source.is_file():
-            raise ValueError('Saved Codex sessions require an explicit or existing trusted Codex configuration')
-        raw = source.read_bytes()
-        config = tomllib.loads(raw.decode('utf-8'))
+        configured = self._config_path()
+        try:
+            source, raw = _read_codex_config(configured)
+        except FileNotFoundError:
+            raise ValueError('Saved Codex sessions require an explicit or existing trusted Codex configuration') from None
+        config = _selected_codex_config(tomllib.loads(raw.decode('utf-8')))
         # The existing native option owner accepts inference settings. Persistent
         # sessions cannot retain literal credentials or ambient tool/profile state.
         allowed = {'model', 'model_provider', 'model_reasoning_effort', 'model_context_window',
@@ -614,25 +664,13 @@ class CodexBackend(AgentBackend):
         unsupported = set(config) - allowed
         if unsupported:
             raise ValueError('Persistent Codex configuration has unsupported settings: ' + ', '.join(sorted(unsupported)))
-        for provider in config.get('model_providers', {}).values():
-            if not isinstance(provider, dict) or set(provider) - {
-                    'name', 'base_url', 'env_key', 'wire_api', 'requires_openai_auth',
-                    'supports_websockets', 'env_http_headers'}:
-                raise ValueError('Persistent Codex provider settings support credential environment references only')
-            from urllib.parse import urlsplit
-            url = urlsplit(provider.get('base_url', ''))
-            if url.username or url.password or url.query or url.fragment:
-                raise ValueError('Persistent Codex provider URL cannot contain credentials, query or fragment')
-            for name in [provider.get('env_key'), *provider.get('env_http_headers', {}).values()]:
-                if name is not None and (not isinstance(name, str) or not name.isidentifier()):
-                    raise ValueError('Codex credentials require environment variable names')
-        _filter_codex_restricted_config(config)
+        config = _codex_inference_settings(config)
         effective = self._configured_binding(config)
         if not effective.get('model') or not effective.get('reasoning_effort'):
             raise ValueError('Saved Codex sessions require an explicit model and reasoning effort')
         adapter = CodexBackend(effective, {**self.options, 'config': str(source), 'parsed_config': config})
         arguments = adapter._options('native')
-        if source.read_bytes() != raw:
+        if _read_codex_config(configured) != (source, raw):
             raise ValueError('Codex configuration changed while freezing options')
         executable = str(Path(processes.resolve_program(self.executable(), cwd)).resolve())
         selected_files = [Path(executable)]

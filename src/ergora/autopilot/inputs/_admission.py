@@ -339,8 +339,8 @@ def validate_loop_controls(run: dict, leaves: list[dict]) -> None:
         path = rule["feedback_node"]
         if not any(leaf["path"] == path and "capability" not in leaf for leaf in leaves):
             raise ValueError("Loop feedback_node must select an admitted Agent leaf")
-        if (trial := _rounds.trial_slots({**run, "leaves": leaves})) and path == trial.reviewer:
-            raise ValueError("Loop feedback_node cannot use a trial review response for generic metric feedback")
+        if _rounds.trial_slots({**run, "leaves": leaves}):
+            raise ValueError("Loop feedback_node cannot certify a generic metric on a trial workflow")
         if findings.engineering_leaf({**run, "leaves": leaves}, path):
             raise ValueError("Loop feedback_node cannot use an engineering-review response for metric feedback")
     if findings.triaged(run["workflow"]):
@@ -532,6 +532,7 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate["response_excerpt"] = None
     nstate["verdict"] = None
     nstate["output_sha256"] = None
+    nstate.pop("trial_measurement_sha256", None)
     nstate["timeout_reason"] = None
     nstate["elapsed_seconds"] = None
     nstate["completed_round"] = 0
