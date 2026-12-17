@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review-triaged",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Screen large drafts before four parallel engineering reviews.",
   "resources": [
     {
       "id": "ergora-orthogonal-review-triaged-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "6c331bf568764f04d872b2ab3a2761e549cfd74e175ec974b9f695b83b1949ad"
+      "sha256": "bef4557750eddd50f40368fcb902ddc4a32503266adc297bd81ddaf4599453a7"
     }
   ],
   "permissions": {
@@ -43,8 +43,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-review-triage-reviewer",
-        "version": "1.0.0",
-        "digest": "5552847213914bab647cd449c9168b1b7de7028cbe815db787dab5e9fad18462"
+        "version": "1.0.1",
+        "digest": "8cd6c1386e2ebf1aef50007cd392df81e5439af90aae19019074f7b5275f8280"
       },
       "role": "reviewer",
       "depends_on": [],
@@ -69,8 +69,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-architecture-reviewer",
-        "version": "1.0.12",
-        "digest": "c26e2550a3a5485de492011476d6cd11048070e2867344a50f708822bc9ee3f7"
+        "version": "1.0.13",
+        "digest": "288ee62d85c69d1a45b55481c78a51a090754de870426dd9cc403cf286a7b7c0"
       },
       "role": "reviewer",
       "depends_on": [
@@ -97,8 +97,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-correctness-quality-reviewer",
-        "version": "1.0.12",
-        "digest": "213dfe65f531b3c700417712d8c495a57c4a309ebab7c9b95a69ce1960dd3fe5"
+        "version": "1.0.13",
+        "digest": "0a7ecf90b5d4995c3f222d6f0a9959da6c9a599c408c17c6c392ca8b0768673b"
       },
       "role": "reviewer",
       "depends_on": [
@@ -125,8 +125,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-code-quality-reviewer",
-        "version": "1.0.9",
-        "digest": "d66aec167c55015e0b65e149857a3e844bb9440ce97a141a3158f6457bb1286a"
+        "version": "1.0.10",
+        "digest": "c23bb8c21bd8b818458ad395925de1365e5b41630999a7f860e7759be22bb04e"
       },
       "role": "reviewer",
       "depends_on": [
@@ -153,8 +153,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-test-quality-reviewer",
-        "version": "1.0.9",
-        "digest": "737b96699487c321db399c9711b41723fbfc846ba7377bfc4c76d928375f10ab"
+        "version": "1.0.10",
+        "digest": "437d9210be1af03db73622716e3911c468f29ddf525b36c7c30971f98c968341"
       },
       "role": "reviewer",
       "depends_on": [

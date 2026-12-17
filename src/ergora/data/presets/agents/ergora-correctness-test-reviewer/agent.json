@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-correctness-test-reviewer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Trace behavioral changes and verify their regression tests in one read-only pass.",
   "roles": [
     "reviewer"
@@ -26,7 +26,7 @@
       "id": "ergora-correctness-test-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-correctness-test-reviewer",
-      "digest": "911ad7aa1564784f72a25198e396978301b0331f01f0f63cfb3d322240636318"
+      "digest": "d49e983a98756154513144d882144a5f46e06146118bbc9f281379ec8b771b28"
     }
   ],
   "invocation_minimum": {

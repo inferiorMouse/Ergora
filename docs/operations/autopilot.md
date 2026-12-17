@@ -344,8 +344,10 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 
 For `engineering-review`, set `inputs.extra.review_scope` independently of the file list in `inputs.extra.scope`. Admission freezes the mode and each reviewer sees it in the task.
 
-- `static-only` is the default for reviewer-only workflows. Reviewers record missing runtime, GPU, or CI logs—and upstream PR-description or requirements prose mentioning external tests or CI without attached logs—in `limitations` rather than blocking approval. An unsubstantiated green claim or fabricated verification receipt introduced by the candidate diff or an in-run handoff still blocks approval.
+- `static-only` is the default for reviewer-only workflows. Missing logs, unverified historical benchmarks and pre-merge plans go in `limitations` or a non-blocking P2 note. For verification claims, block only fabricated receipts or a demonstrably false assertion in the change or handoff that this exact commit already passed CI or integration review.
 - `verified-ci` requires reviewers to request changes if any required verification or CI receipt is missing or unverified, or any test/CI pass claim lacks exact-candidate check output.
+
+In either mode, a P0/P1 needs proof from the frozen repository, pinned dependencies, language semantics or check receipts. Local patterns alone cannot establish how an external platform, CI service or unavailable runtime behaves. Record such uncertainty in `limitations` with a one-line verification command.
 
 Read-only parallel reviews use the workflow concurrency limit by default, up to eight. Engineering review can run all four axes at once. Write-capable workflows default to two. Explicit limits take priority. Admission diagnostics show `isolation_degraded` when observed isolation falls below the request. Check run status for downgrades detected by the worker.
 

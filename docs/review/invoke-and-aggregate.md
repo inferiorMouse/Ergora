@@ -32,7 +32,9 @@ Autopilot selects a workflow inside the `engineering-review` preset. Use `--no-a
 
 All three options default to `auto`. Profiles use `routing.review_tier`, `routing.triage_prepass` and `routing.re_review_mode`. HTTP start requests accept the same field names at the top level. Setting `workflow_version` pins the requested workflow ID and version. For a preset this pins its root. Admission rejects a tier or triage selection that would change either value.
 
-Triage can pause specialist dispatch for a change request only when a P0/P1 cites an existing line in the frozen packet or authorized repository view and the response includes nonblank evidence. Other objections stay visible while all four specialists proceed. A malformed response pauses for contract recovery. An `after` or `both` checkpoint on `root/triage` still requires approval before final acceptance, including after recovery.
+Triage should request changes only for deterministic defects provable from the repository alone. Specialists assess receipt gaps under the [verification scope](../operations/autopilot.md#route-and-recover-review-leaves). They may report an incidental blocker found in files already under review using an assigned axis.
+
+The host pauses specialist dispatch for a change request only when a P0/P1 cites an existing line in the frozen packet or authorized repository view and the response includes nonblank evidence. Other objections stay visible while all four specialists proceed. A malformed response pauses for contract recovery. An `after` or `both` checkpoint on `root/triage` still requires approval before final acceptance, including after recovery.
 
 For a `triage_short_circuit` decision card, inspect the original findings and `skipped_leaves`. Use `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` to release those specialists once in the same round. The HTTP decision endpoint accepts the same action and ID. The original dissent and remaining budget stay in force. After remediation use a new packet with `--prior-review`.
 

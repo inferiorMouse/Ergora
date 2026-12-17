@@ -84,6 +84,27 @@ def test_catalog_closes_over_shipped_definitions_and_installs_idempotently(tmp_p
         assert set(root.rglob(f'{kind}.json')) == {root / name / f'{kind}.json' for name in published}
 
 
+def test_bundled_manifests_isolate_read_only_leaves(tmp_path):
+    state = State(tmp_path / 'state')
+    for name in workflows.presets_by_id():
+        recipe = workflows.install_preset(state, name)
+        for ref in recipe['workflows']:
+            frozen = _manifest(state, ref, tmp_path / name / ref['id'])
+            checked = workflows.inspect_manifest(frozen, material=True)
+            assert checked['digest'] == digest_tree(frozen)[0]
+            assert checked['manifest']['root'] == ref
+            for leaf in checked['composition']['instances']:
+                if leaf['kind'] != 'agent':
+                    continue
+                assert leaf['ref'] in recipe['agents']
+                permissions = leaf['permissions']
+                if leaf['role'] in {'reviewer', 'inspector'}:
+                    assert permissions['write'] == [] and permissions['shell'] is False and permissions['network'] == []
+                if not permissions['shell']:
+                    skill_names = {r['skill']['name'] for r in leaf['resources'] if r['kind'] == 'skill'}
+                    assert 'ergora-workspace-navigation' not in skill_names
+
+
 def _sync_presets(mode, *args, expected=0):
     script = Path(__file__).resolve().parents[1] / 'scripts' / 'dev' / 'sync_presets.py'
     result = subprocess.run([sys.executable, script, mode, *args], capture_output=True, text=True, check=False)
@@ -254,6 +275,7 @@ def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, le
 @pytest.mark.parametrize('preset, leaf, skill', [
     ('training-optimization-loop', 'root/execute', 'ergora-training-flow-map'),
     ('evidence-report', 'root/author', 'ergora-optimization-report'),
+    ('engineering-review', 'root/correctness', 'ergora-security-review'),
     ('dev-loop', 'root/develop', 'ergora-mr-compaction'),
     ('dev-loop', 'root/review', 'ergora-mr-compaction'),
 ])
@@ -267,8 +289,14 @@ def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, sk
     workflows.prepare_manifest(state.root, root['id'], root['version'], grant, manifest, leaf_skill_root=stage)
     shutil.rmtree(stage)
     graph = workflows.inspect_manifest(manifest, material=True)['composition']
-    body = (_PRESETS_ROOT / 'skills' / skill / 'SKILL.md').read_text()
-    assert [node['path'] for node in graph['instances'] if body in node.get('prompt', '')] == [leaf]
+    source = _PRESETS_ROOT / 'skills' / skill
+    body = (source / 'SKILL.md').read_text(encoding='utf-8')
+    selected, = (node for node in graph['instances'] if body in node.get('prompt', ''))
+    assert selected['path'] == leaf
+    attached, = (r for r in selected['resources'] if r['kind'] == 'skill' and r['skill']['name'] == skill)
+    assert attached['digest'] == digest_tree(source)[0]
+    declared = {f"root/{node['id']}": node['permissions'] for node in definition['nodes'] if 'ref' in node}
+    assert {node['path']: node['permissions'] for node in graph['instances'] if node['kind'] == 'agent'} == declared
     if skill == 'ergora-optimization-report':
         template = 'optimization-report-template.md'
         frozen, = manifest.rglob(template)

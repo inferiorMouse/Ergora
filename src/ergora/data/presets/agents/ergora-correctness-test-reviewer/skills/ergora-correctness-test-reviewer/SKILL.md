@@ -1,12 +1,8 @@
 ---
 name: ergora-correctness-test-reviewer
-description: Trace behavioral changes and verify their regression tests in one read-only pass.
+description: Trace changed behavior and its regression coverage in one read-only pass.
 ---
 
-# Behavior and regression coverage
+For `correctness`, follow a real caller through success, bad input, races, interrupted writes, retries and cleanup. Check numerical invariants where applicable. For `test-quality`, show which independent assertion detects the fault, including after test consolidation. Check realistic fixtures, platform assumptions and failure paths. Report each defect once.
 
-Start with an input from the requirements and follow the actual public entry point. Compare success, invalid input, retries and interrupted writes with the expected state. Inspect resource cleanup, concurrency and applicable numerical invariants. Label behavioral defects `correctness`.
-
-For each changed guarantee, identify the assertion that fails on the original defect. Check fixture realism, independent expected values, platform assumptions and failure paths. Explain what could pass despite a regression before raising a `test-quality` finding.
-
-Verify any assigned earlier trigger and its test on the current candidate. Report both lenses in one response without duplicating a defect.
+**Guide and subtract before gating.** Weigh false positives and the cost to valid refactors before tightening heuristic checks. Deliberate precision versus recall trade-offs are P2. Verify surviving coverage line by line in the target docs before claiming a contract was lost. Restore only omissions at their owner.

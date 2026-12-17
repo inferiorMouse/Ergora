@@ -111,7 +111,7 @@ The four core Skills lead with invariants and retain concrete examples. Architec
 
 Engineering review can freeze offline preflight evidence and recommend an optional security Skill.
 
-The importer accepts existing SARIF 2.1.0 and check JSON. Only explicit Skill selection changes a leaf grant. Linux source checks exercised the combined byte ceiling, stale and edited reports, and all four dispatched prompts. The finding contract passed 854 selected tests including corrected fixture reruns. No external scanner ran.
+The importer accepts existing SARIF 2.1.0 and check JSON. Attaching a Skill supplies material within the existing leaf permissions. Linux source checks exercised the combined byte ceiling, stale and edited reports, and all four dispatched prompts. The finding contract passed 854 selected tests including corrected fixture reruns. No external scanner ran.
 
 Engineering review requires a concrete trigger for each P0/P1. A malformed response or contradictory approval prevents acceptance.
 
@@ -123,7 +123,7 @@ The CLI groups nearby positive lines for display within two lines of the first f
 
 Reordering the definition alone left the second dispatch unchanged because compilation sorted peers by ID. The preset now requests declaration order. With two slots, the dispatch log showed architecture and correctness first. The control workflow retained ID order. All 24 focused review tests and 145 workflow definition tests passed on Linux. Live provider cache hits and model behavior remain unmeasured.
 
-The `ergora-orthogonal-review@1.0.14` refinement (`ergora-test-quality-reviewer@1.0.6`, aligned pretraining/posttraining review Skills, and `autopilot_cli` finding-path validation) compacts `instructions.md` to 3,698 bytes, records unverified upstream PR-description or requirements test/CI prose under `limitations` in `static-only` while keeping `verified-ci` and candidate-diff/in-run-handoff green claims blocking, specifies canonical repository-relative `findings[].file` paths (reserving attachment basenames or `""` at line `0` for non-repo packet items and flagging opaque `operator-evidence/...` URIs), and passed preset sync, Ruff, Pyright, 151 preset/governance/projection tests, 32 targeted autopilot review tests, and isolated adversarial defect-vs-clean checks on Linux. Live model rerun behavior on external PRs remains unmeasured.
+The earlier `ergora-orthogonal-review@1.0.14` revision included `ergora-test-quality-reviewer@1.0.6` and canonical finding paths. It passed preset sync, Ruff, Pyright, 151 preset, governance and projection tests, 32 targeted Autopilot review tests and isolated defect and clean controls on Linux. Those results cover that revision only.
 
 ## Project Skills and optimization presets
 
