@@ -243,7 +243,9 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
-def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None, list_workspace=False):
+def workspace_reply(
+    request, reply, *, read=True, omit_last_byte=False, usage=None, list_workspace=False, prelude: str = "",
+):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
     init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
@@ -274,7 +276,7 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=No
             "req_uris.extend({'path': e['uri']} for e in files if e['uri'].startswith('workspace/')); "
         )
     program = (
-        "import json, subprocess, sys; "
+        f"{prelude}import json, subprocess, sys; "
         "mcp_argv, req_uris, cid, init_ev, reply = "
         "json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5]); "
         "sys.stdin.read(); "
@@ -310,13 +312,15 @@ def trial_review(candidate, comparator, disposition="advance_incumbent", *, cons
     })}}
 
 
-def record_native_failure(state: State, run: dict[str, Any], path: str, status: str) -> None:
+def record_native_failure(
+    state: State, run: dict[str, Any], path: str, status: str, *, digest: str | None = None,
+) -> None:
     node = run["node_states"][path]
     record = {
         "kind": "composition-agent-run",
         "project": run["project"],
         "id": node["last_run_id"],
-        "input_digest": node["last_input_digest"],
+        "input_digest": digest or node["last_input_digest"],
         "status": status,
     }
     with state.connect() as db:

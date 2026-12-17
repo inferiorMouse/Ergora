@@ -31,6 +31,7 @@ from fixtures.autopilot_support import (
     install_reader,
     install_training_dag,
     prepare_review_inputs,
+    record_native_failure,
     write_stub_cli,
 )
 from fixtures.autopilot_support import make_project as _make_project
@@ -2871,15 +2872,6 @@ def test_backfill_rejection_preserves_in_flight_needs_reconciliation(
     assert _live_scheduler_threads() == []
 
 
-def _save_native_attempt(state, run, path, status, *, digest=None):
-    node = run["node_states"][path]
-    record = {"kind": "composition-agent-run", "project": run["project"], "id": node["last_run_id"],
-              "input_digest": digest or node["last_input_digest"], "status": status}
-    with state.connect() as db:
-        db.execute("INSERT OR REPLACE INTO agent_runs VALUES (?, ?, ?)",
-                   (record["id"], record["project"], json.dumps(record)))
-
-
 def test_retry_requires_verified_native_failure_before_dispatch(tmp_path, monkeypatch, capsys):
     state, _ = _make_project(tmp_path)
     failed = engine.start_run(
@@ -2894,7 +2886,7 @@ def test_retry_requires_verified_native_failure_before_dispatch(tmp_path, monkey
     monkeypatch.setattr(agent_runs, "run_input", lambda *a, **kw: pytest.fail("Unexpected dispatch"))
     for status, digest in ((None, None), ("unknown", None), ("running", None), ("timed_out", "0" * 64)):
         if status is not None:
-            _save_native_attempt(state, failed, path, status, digest=digest)
+            record_native_failure(state, failed, path, status, digest=digest)
         assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", run_id, "--retry-failed"]) == 2
         assert "native attempt" in capsys.readouterr().err
         assert engine.inspect_run(state, run_id)["node_states"] == failed["node_states"]
@@ -2987,7 +2979,7 @@ def test_advance_retry_failed_preserves_completed_leaves_and_blocks_unsafe_retri
     member.write_bytes(original)
     member.chmod(0o400)
 
-    _save_native_attempt(state, failed_run, "root/correctness", "timed_out")
+    record_native_failure(state, failed_run, "root/correctness", "timed_out")
     resumed = engine.retry_failed_run(state, failed_run["run_id"], clock=clock, leaf_runner=fail_correctness_once)
     assert resumed["status"] == "awaiting_acceptance", resumed["stop_reason"]
     assert not resumed["acceptance_report"]["all_reviews_approved"]
@@ -3584,7 +3576,7 @@ def test_retry_failed_forwards_failure_diagnostic_to_factual_reviewer_and_verifi
 
     failed = engine.advance_run(state, rid, leaf_runner=fail_once)
     assert failed["status"] == "failed"
-    _save_native_attempt(state, failed, CORRECTNESS, "failed")
+    record_native_failure(state, failed, CORRECTNESS, "failed")
     resumed = engine.retry_failed_run(state, rid, leaf_runner=fail_once)
     assert resumed["status"] in {"completed", "awaiting_acceptance"} and len(seen_tasks) == 2
     assert "Retry Failure Diagnostic:" not in seen_tasks[0]
@@ -3650,7 +3642,7 @@ def test_retry_failed_forwards_failure_diagnostic_to_factual_reviewer_and_verifi
         return {"status": "succeeded", "summary": "Blind ok", "verdict": "approve"}
 
     blind_failed = engine.advance_run(state, blind_run["run_id"], leaf_runner=fail_blind_once)
-    _save_native_attempt(state, blind_failed, CORRECTNESS, "failed")
+    record_native_failure(state, blind_failed, CORRECTNESS, "failed")
     blind_done = engine.retry_failed_run(state, blind_run["run_id"], leaf_runner=fail_blind_once)
     assert blind_done["status"] in {"completed", "awaiting_acceptance"} and len(blind_tasks) == 2
     assert blind_tasks[0] == blind_tasks[1] and "SECRET_BLIND_DIAGNOSTIC_MARKER" not in blind_tasks[1]

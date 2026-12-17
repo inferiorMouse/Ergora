@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from fixtures.git_support import init_git_repo
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import handoff
-from ergora.autopilot.attempts import _agent_receipts, _outcomes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.prompts import _task_context, _tasks, _tickets
 from ergora.autopilot.state import _projections, _rounds, _store, external_ops
@@ -94,11 +95,18 @@ def install_trial_workflow(state, directory):
 
 
 @pytest.mark.usefixtures("source_task_mcp")
-def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, monkeypatch):
-    paths = ("root/plan", "root/execute", "root/review")
+@pytest.mark.parametrize("paths", [
+    ("root/plan", "root/execute", "root/review"),
+    ("root/design", "root/run-trial", "root/audit"),
+], ids=["catalog", "custom"])
+def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, monkeypatch, tmp_path, paths):
+    state, _, config = campaign
+    if paths[0] == "root/design":
+        config["workflow"] = install_trial_workflow(state, tmp_path / "workflow")
     done = _exercise_trial_restart(campaign, monkeypatch, paths)
-    state, _, _ = campaign
-    _check_training_handoff(state, done, done["working_incumbent_head"])
+    packet = _check_training_handoff(state, done, done["working_incumbent_head"])
+    if paths[0] == "root/design":
+        assert packet["payload"]["predecessor_stages"]["expected"] == ["design", "run-trial", "audit"]
     review = done["leaves"][-1]
     original = _agent_receipts.verify_agent_leaf(state, done, review)
     assert original.dispatch_round == 4
@@ -110,52 +118,6 @@ def test_incumbent_and_rejected_trial_are_independent_across_restart(campaign, m
     _agent_receipts.verify_agent_leaf(state, done, review)
 
 
-def test_custom_trial_paths_across_restart(campaign, monkeypatch, tmp_path):
-    state, _, config = campaign
-    config["workflow"] = install_trial_workflow(state, tmp_path / "workflow")
-    paths = ("root/design", "root/run-trial", "root/audit")
-    done = _exercise_trial_restart(campaign, monkeypatch, paths, custom=True)
-
-    # A live runner can settle a round but cannot authorize a handoff without original Agent receipts.
-    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="root/design original result receipt is missing"):
-        handoff.export_execution_handoff(state, done["run_id"], kind="training-experiment")
-
-
-@pytest.mark.usefixtures("source_task_mcp")
-def test_custom_trial_handoff_uses_verified_workflow_paths(campaign, monkeypatch, tmp_path):
-    state, repo, config = campaign
-    config.update(workflow=install_trial_workflow(state, tmp_path / "workflow"), budget={"max_rounds": 1})
-    baseline = git(repo, "rev-parse", "HEAD")
-
-    def command(self, request):
-        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
-        reply = {"summary": "Trial", "artifacts": {"response": "ok"}}
-        if request.role == "experiment-planner":
-            assert scope["repo_view"]["commit"] == baseline
-        elif request.role == "implementer":
-            assert not scope.get("repo_view")
-            commit(repo, 1)
-        else:
-            candidate = git(repo, "rev-parse", "HEAD")
-            assert scope["repo_view"]["commit"] == candidate
-            reply = {"summary": "Rejected", "decision": "request-changes",
-                     **trial_review(candidate, baseline, "discard_to_incumbent", delta="2 ms")}
-        return workspace_reply(request, reply)
-
-    monkeypatch.setattr(AntigravityBackend, "command", command)
-    run = engine.start_run(state, raw_config=config)
-    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
-    assert run["initial_context"]["repo_view"]["commit"] == baseline
-    done = engine.decide_run(state, run["run_id"], "approve",
-                             engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
-    packet = _check_training_handoff(state, done, baseline)
-    assert packet["payload"]["predecessor_stages"]["expected"] == ["design", "run-trial", "audit"]
-    verify = run_delivery.verify_task_mcp_receipt
-    monkeypatch.setattr(run_delivery, "verify_task_mcp_receipt", lambda *a, **kw: {**verify(*a, **kw), "external_reads": {}})
-    with pytest.raises(ValueError, match="read receipt"):
-        _agent_receipts.verify_agent_leaf(state, done, done["leaves"][-1])
-
-
 def _check_training_handoff(state, done, incumbent):
     packet = handoff.export_execution_handoff(state, done["run_id"], kind="training-experiment")
     assert packet["working_incumbent_head"] == incumbent
@@ -164,14 +126,14 @@ def _check_training_handoff(state, done, incumbent):
     return packet
 
 
-def _exercise_trial_restart(campaign, monkeypatch, paths, *, custom=False):
-    from ergora.autopilot.inputs import _views
-
+def _exercise_trial_restart(campaign, monkeypatch, paths):
     state, repo, config = campaign
     plans, heads, starts, writers = [], [], [], []
     baseline = git(repo, "rev-parse", "HEAD")
 
-    def respond(role, scope):
+    def command(self, request):
+        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
+        role = request.role
         if role == "experiment-planner":
             plans.append(scope)
             reply = {"summary": "Plan", "artifacts": {"response": "Measure"}}
@@ -190,29 +152,10 @@ def _exercise_trial_restart(campaign, monkeypatch, paths, *, custom=False):
                 "decision": "request-changes",
                 **trial_review(heads[-1], starts[-1], disposition, delta="2 ms" if len(heads) == 1 else ""),
             }
-        return reply
+        return workspace_reply(request, reply)
 
-    def command(self, request):
-        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
-        return workspace_reply(request, respond(request.role, scope))
-
-    planner_inputs = []
-
-    def runner(req):
-        directory, current = _store.load_run_state(state, req["run_id"])
-        leaf = req["leaf"]
-        writer = current["node_states"][paths[1]]
-        artifacts = [writer["workspace_artifact"]] if leaf["path"] == paths[2] else []
-        external, view = _views.leaf_read_grants(directory, current, leaf, extra_grants=(None, artifacts))
-        if leaf["path"] == paths[0]:
-            planner_inputs.append(req)
-        reply = respond(leaf["role"], {"repo_view": view, "external_artifacts": external})
-        return {"status": "succeeded", "verdict": reply.get("decision"), "result": reply}
-
-    leaf_runner = runner if custom else None
-    if not custom:
-        monkeypatch.setattr(AntigravityBackend, "command", command)
-    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, leaf_runner=leaf_runner))
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     directory = _store.run_dir(state, run["run_id"])
     rollback = ws_rollback.rollback_workspace_to_commit
 
@@ -223,43 +166,25 @@ def _exercise_trial_restart(campaign, monkeypatch, paths, *, custom=False):
     with monkeypatch.context() as patch:
         patch.setattr(ws_rollback, "rollback_workspace_to_commit", crash_after_reset)
         with pytest.raises(RuntimeError, match="Interrupted after reset"):
-            engine.advance_run(state, run["run_id"], leaf_runner=leaf_runner)
+            engine.advance_run(state, run["run_id"])
     assert git(repo, "rev-parse", "HEAD") == heads[0]
-    if custom:
-        # Settle the interrupted round with its live runner before reopening the durable state.
-        clear = ws_rollback.clear_rollback_intent
-
-        def interrupt_after_clear(*args, **kwargs):
-            clear(*args, **kwargs)
-            raise RuntimeError("Interrupted after settlement")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(ws_rollback, "clear_rollback_intent", interrupt_after_clear)
-            with pytest.raises(RuntimeError, match="Interrupted after settlement"):
-                engine.advance_run(state, run["run_id"], leaf_runner=runner)
+    assert len(heads) == 2
     state = State(state.root)
-    run = engine.advance_run(state, run["run_id"], leaf_runner=leaf_runner)
+    run = engine.advance_run(state, run["run_id"])
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     assert starts == [baseline, heads[0], heads[0], heads[0]]
     assert [p["repo_view"]["commit"] for p in plans[1:]] == starts[1:]
     assert all(not w.get("repo_view") for w in writers)
     assert run["initial_context"]["workspace_baseline_head"] == baseline
-    if not custom:
-        assert plans[0]["repo_view"]["commit"] == run["initial_context"]["repo_view"]["commit"] == baseline
+    assert plans[0]["repo_view"]["commit"] == run["initial_context"]["repo_view"]["commit"] == baseline
     assert tuple(leaf["path"] for leaf in run["leaves"]) == paths
     second = run["round_history"][1]["node_states"][paths[1]]
     assert list(plans[2]["external_artifacts"]) == [second["workspace_artifact"]["uri"]]
     for number in (2, 4):
         assert git(repo, "rev-parse", f"refs/ergora/abandoned/{run['run_id']}/r{number}") == heads[number - 1]
     assert run["round_history"][2]["settlement"]["candidate_disposition"] == "diagnostic_only"
-    if custom:
-        req = planner_inputs[2]
-        supplied = workflows.inspect_input(req["input_dir"], material=True, expected_digest=req["input_digest"])
-        _, task = _agent_receipts.read_bound_leaf_task(supplied, run, run["leaves"][0], 3, directory)
-        assert task == req["task_text"].encode()
-    else:
-        plan = _agent_receipts.verify_agent_leaf(state, {**run, **run["round_history"][2]}, run["leaves"][0])
-        supplied, task = plan.supplied_input, plan.task
+    plan = _agent_receipts.verify_agent_leaf(state, {**run, **run["round_history"][2]}, run["leaves"][0])
+    supplied, task = plan.supplied_input, plan.task
     ledger = json.loads(task.split(b"Experiment Ledger (host-settled):\n")[1].splitlines()[0])
     assert [row["measured_candidate"] for row in ledger["trajectory"]] == heads[:2]
     assert ledger["working_incumbent_head"] == heads[0]
@@ -272,39 +197,15 @@ def _exercise_trial_restart(campaign, monkeypatch, paths, *, custom=False):
         state,
         run["run_id"],
         "approve",
-        engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], leaf_runner=leaf_runner),
+        engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
     )
     assert done["acceptance_report"]["working_incumbent_head"] == heads[0]
     return done
 
 
-@pytest.mark.parametrize("claim", ["delta", "constraint"])
-def test_actionable_discard_needs_workspace_read(claim):
-    from ergora.agents.mcp.audit import IncompleteResourceCoverageError
-
-    head = "a" * 40
-    reply = trial_review(head, head, "discard_to_incumbent", constraints=["No gain"] if claim == "constraint" else [],
-                         delta="2 ms" if claim == "delta" else "")
-    verdict = "request-changes"
-    trial = _agent_receipts.validate_trial_review_document(
-        {"decision": verdict, **reply}, expected_candidate=head, expected_comparator=head,
-    )
-    artifact = {"uri": "workspace/ws-trial.md", "size": 10, "sha256": "b" * 64}
-
-    def verify(reads):
-        _agent_receipts.verify_workspace_artifact_reads(
-            {"external_reads": reads}, [artifact], role="reviewer", verdict=verdict, trial=trial,
-            require_repo_view=True, repo_view_granted=True,
-        )
-
-    with pytest.raises(IncompleteResourceCoverageError, match="read receipt for workspace artifact") as rejected:
-        verify({})
-    assert rejected.value.missing == [{"uri": artifact["uri"], "size": 10, "covered_bytes": 0, "missing_bytes": 10}]
-    verify({artifact["uri"]: {**artifact, "intervals": [(0, 10)]}})
-
-
 @pytest.mark.usefixtures("source_task_mcp")
-def test_live_actionable_rejection_needs_read(campaign, monkeypatch):
+@pytest.mark.parametrize("claim", ["delta", "constraint", "advance"])
+def test_live_actionable_rejection_needs_read(campaign, monkeypatch, claim):
     state, repo, config = campaign
     head = git(repo, "rev-parse", "HEAD")
 
@@ -314,7 +215,13 @@ def test_live_actionable_rejection_needs_read(campaign, monkeypatch):
             reply = {
                 "summary": "Rejected",
                 "decision": "request-changes",
-                **trial_review(head, head, "advance_incumbent"),
+                **trial_review(
+                    head,
+                    head,
+                    "advance_incumbent" if claim == "advance" else "discard_to_incumbent",
+                    constraints=["No gain"] if claim == "constraint" else [],
+                    delta="2 ms" if claim == "delta" else "",
+                ),
             }
         return workspace_reply(request, reply, read=False)
 
@@ -528,19 +435,19 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
         use_host_acceptance_abi(monkeypatch)
         config["acceptance_command"] = {"argv": ["/bin/sh", "-c", "exit 1" if case == "failed_check" else "exit 0"]}
 
+    if case == "unverified_check":
+        capture = ws_capture.capture_round_evidence
+
+        def capture_other_command(run_dir, workspace, request):
+            assert request.acceptance_command["argv"] == ["/bin/sh", "-c", "exit 0"]
+            command = {**request.acceptance_command, "argv": ["/bin/sh", "-c", "true"]}
+            return capture(run_dir, workspace, replace(request, acceptance_command=command))
+
+        monkeypatch.setattr(ws_capture, "capture_round_evidence", capture_other_command)
+
     def runner(req):
         if req["leaf"]["path"] == "root/execute":
             commit(repo, 1)
-        if case == "unverified_check" and req["leaf"]["path"] == "root/review":
-            directory = _store.run_dir(state, req["run_id"])
-            sidecar, = (directory / "artifacts/workspace").glob("ws-*.receipt.json")
-            document = json.loads(sidecar.read_bytes())
-            check = document["receipt"]["acceptance_check"]
-            assert check["passed"] and check["sandboxed"]
-            check["argv"] = ["other"]
-            sidecar.chmod(0o600)
-            sidecar.write_text(json.dumps(document), encoding="utf-8")
-            sidecar.chmod(0o400)
         candidate = git(repo, "rev-parse", "HEAD")
         result = trial_review(
             baseline if case == "wrong_candidate" else candidate,
@@ -555,6 +462,19 @@ def test_invalid_advance_requires_verified_trial_before_rollback(campaign, monke
         assert not run.get("settlement")
         if case == "unverified_check":
             assert run["status"] == "needs_reconciliation"
+            writer = run["node_states"]["root/execute"]
+            receipt, _ = ws_seal.load_verified_round_capture(
+                _store.run_dir(state, run["run_id"]), instance="root/execute", agent_run_id=writer["last_run_id"],
+                expected_round=1, expected_start_head=baseline, expected_artifact_sha256=writer["workspace_artifact"]["sha256"],
+            )
+            check = receipt["acceptance_check"]
+            assert check["passed"] and check["sandboxed"] and check["executed"]
+            assert check["argv"] == ["/bin/sh", "-c", "true"]
+            admitted = run["admission"]["acceptance_command"]
+            assert admitted["argv"] == ["/bin/sh", "-c", "exit 0"]
+            with pytest.raises(ValueError, match="lacks matching sealed acceptance_command receipt"):
+                _completion.producer_acceptance_passed(receipt, admitted, "root/execute")
+            assert _completion.producer_acceptance_passed(receipt, {**admitted, "argv": check["argv"]}, "root/execute")
         else:
             assert run["status"] == "failed"
             assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
@@ -659,7 +579,9 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
         _tickets._frozen_timeout_policy(run, path, run_dir=run_dir)
 
 
-@pytest.mark.parametrize("sequence", [("discard", "discard"), ("discard", "discard", "advance")])
+@pytest.mark.parametrize("sequence", [
+    ("discard", "discard"), ("discard", "discard", "advance"), ("discard", "discard", "invalid"),
+])
 def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys):
     from ergora.autopilot import supervisor
     from ergora.interfaces.cli import main
@@ -680,11 +602,11 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
             return {"status": "succeeded", "summary": "Done"}
         disposition = "advance_incumbent" if kind == "advance" else "discard_to_incumbent"
         response = trial_review(git(repo, "rev-parse", "HEAD"), baseline, disposition, delta="Regression of 3 ms")
-        return {"status": "succeeded", "verdict": "request-changes", "result": response}
+        return {"status": "succeeded", "verdict": "request-changes", "result": {} if kind == "invalid" else response}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert calls == ["root/plan", "root/execute", "root/review"] * len(sequence)
-    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert run["status"] == ("failed" if sequence[-1] == "invalid" else "awaiting_acceptance"), run.get("stop_reason")
     events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
     notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
     assert len(notices) == 1 and notices[0]["round"] == 2
@@ -702,7 +624,10 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         assert json.loads(capsys.readouterr().out)["stagnation_advisory"] == advisory
     else:
         assert "stagnation_advisory" not in run
-        assert run["working_incumbent_head"] != baseline
+        if sequence[-1] == "advance":
+            assert run["working_incumbent_head"] != baseline
+        else:
+            assert run["node_states"]["root/review"]["failure_kind"] == "invalid_trial_feedback"
 
 
 def _advisory_round(number, kind, baseline):
@@ -747,13 +672,12 @@ def _advisory_round(number, kind, baseline):
     (("discard", "confounded"), False),
     (("incomplete", "discard"), False),
     (("discard", "evidence_incomplete"), False),
-    (("discard", "discard", "invalid"), False),
     (("prose", "prose"), True),
     (("falsified_diagnostic", "falsified_diagnostic"), True),
     (("falsified_diagnostic", "discard"), True),
     (("pure_diagnostic", "pure_diagnostic"), False),
 ], ids=["diagnostic_then_discard", "invalid", "confounded", "missing_delta", "evidence_incomplete",
-        "invalid_after_trigger", "prose_keywords", "two_falsified_diagnostics", "falsified_then_discard",
+        "prose_keywords", "two_falsified_diagnostics", "falsified_then_discard",
         "two_pure_profiling_diagnostics"])
 def test_stagnation_advisory_requires_consecutive_measured_trials(sequence, triggered):
     baseline = "a" * 40
@@ -769,7 +693,7 @@ def test_stagnation_advisory_requires_consecutive_measured_trials(sequence, trig
     for number, kind in enumerate(sequence, 1):
         entry = _advisory_round(number, kind, baseline)
         advisory = _rounds.stagnation_advisory({**run, **entry, "round_history": history})
-        if number == 2 and (triggered or sequence[:2] == ("discard", "discard")):
+        if number == 2 and triggered:
             assert advisory and advisory["triggered"] is True and advisory["consecutive_non_advancing"] == 2
         else:
             assert advisory is None
@@ -778,7 +702,6 @@ def test_stagnation_advisory_requires_consecutive_measured_trials(sequence, trig
 
 def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | None = None, require_file: tuple[str, str] | None = None):
     usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
-    argv, stdin_text = workspace_reply(request, reply, usage=usage)
     prefix = ""
     if drop_file is not None:
         name, text = drop_file
@@ -792,8 +715,7 @@ def _metered_workspace_reply(request, reply, *, drop_file: tuple[str, str] | Non
             f"actual = (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / {name!r}).read_text(encoding='utf-8'); "
             f"assert actual == {expected!r}, actual; "
         )
-    argv[2] = prefix + argv[2]
-    return argv, stdin_text
+    return workspace_reply(request, reply, usage=usage, prelude=prefix)
 
 
 @pytest.mark.usefixtures("source_task_mcp")

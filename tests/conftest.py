@@ -107,6 +107,9 @@ def review_manifest(tmp_path: Path):
 
 @pytest.fixture(scope="session")
 def _staged_task_mcp_interpreter(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    if sys.platform != "linux":
+        pytest.skip("Task MCP isolated interpreter staging requires Linux")
+
     import compileall
     import shutil
     import site

@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import importlib.util
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -99,77 +98,6 @@ async def stdio_session(config, stderr, *, limit=None, list_tools=True):
         await session.initialize()
         tools = (await session.list_tools()).tools if list_tools else []
         yield StdioClient(session, tools, limit)
-
-
-def direct_workspace_server(config):
-    """Keep each audit in its own process, but handle the workspace calls without SDK startup."""
-    from ergora._paths import IMPORT_ROOT
-
-    path, digest, audit = mcp_cleanup.launch_scope(config)
-    bootstrap = (
-        "import sys; sys.path[:0] = sys.argv[1:3]; "
-        "from fixtures.task_mcp_support import _serve_workspace; _serve_workspace(*sys.argv[3:])"
-    )
-    return {"command": sys.executable, "args": [
-        "-I", "-B", "-c", bootstrap, str(IMPORT_ROOT), str(Path(__file__).resolve().parents[1]),
-        str(path), digest, str(audit),
-    ]}
-
-
-def _serve_workspace(path, digest, audit):
-    from ergora.agents.mcp import server, view
-    from ergora.runtime.process import process_identity
-
-    with view.ResourceView.load(Path(path), digest) as resources, Path(audit).open("xb") as stream:
-        writer = server._AuditWriter(stream, digest)
-        writer.record(event="started", identity=process_identity.identity(os.getpid()))
-        for line in sys.stdin:
-            request = json.loads(line)
-            if "id" not in request:
-                continue
-            method = request["method"]
-            result = {}
-            if method == "tools/call":
-                name = request["params"]["name"]
-                arguments = request["params"]["arguments"]
-                page = {"list": resources.list, "read": resources.read}[name](**arguments)
-                result = {"content": [{"type": "text", "text": json.dumps(page)}]}
-                fields = server._audit_call(resources, name, True, result, arguments)
-            elif method == "tools/list":
-                fields = {"tools": resources.document["tools"]}
-                result = {"tools": [{"name": name} for name in fields["tools"]]}
-            else:
-                assert method == "initialize"
-                fields = {"protocol_version": request["params"]["protocolVersion"]}
-                result = {"protocolVersion": fields["protocol_version"]}
-            writer.record(method=method, success=True, **fields)
-            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
-        stream.write(writer.closed)
-
-
-async def workspace_probe(config, stderr, **kwargs):
-    from ergora.agents.mcp import audit as mcp_audit
-
-    scope, digest, audit = mcp_cleanup.launch_scope(config)
-    tools = mcp_cleanup.read_scope(scope, digest)["tools"]
-    child = direct_workspace_server(config)
-    calls = [
-        {"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
-        {"id": 1, "method": "tools/list"},
-        {"id": 2, "method": "tools/call", "params": {"name": "list", "arguments": {}}},
-    ]
-    with stderr.open("wb") as log:
-        result = subprocess.run([child["command"], *child["args"]], input=json_lines(calls),
-                                stdout=subprocess.PIPE, stderr=log, timeout=30, check=True)
-    initialized, inventory, listing = map(json.loads, result.stdout.splitlines())
-    assert initialized["result"] == calls[0]["params"]
-    assert [row["name"] for row in inventory["result"]["tools"]] == tools
-    assert "files" in json.loads(listing["result"]["content"][0]["text"])
-    return {
-        "initialized": True, "tools": tools, "read_only_probe": "succeeded",
-        "receipt": mcp_audit.verify_native(audit, digest, expected_tools=tools),
-        "cleanup": mcp_cleanup.verify_cleanup(audit.read_bytes(), digest),
-    }
 
 
 def run_client(action, stderr_path, *args):

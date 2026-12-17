@@ -1005,16 +1005,16 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
             exec_calls[0] += 1
             commit_val = {1: 11, 2: 999, 3: 22}[exec_calls[0]]
             reply = {"summary": f"Committed value {commit_val}", "artifacts": {"response": f"value={commit_val}"}}
-        argv, stdin = workspace_reply(request, reply, read=False, list_workspace=commit_val is None)
+        prelude = ""
         if commit_val is not None:
             # Keep real Git writes in the restricted writer process, under the launcher's workspace grant.
-            argv[2] = (
+            prelude = (
                 "import pathlib, subprocess; "
                 f"pathlib.Path('model.py').write_text('VALUE = {commit_val}\\n', encoding='utf-8'); "
                 "subprocess.run(['git', 'add', 'model.py'], check=True); "
                 f"subprocess.run(['git', 'commit', '-qm', 'val {commit_val}'], check=True); "
-            ) + argv[2]
-        return argv, stdin
+            )
+        return workspace_reply(request, reply, read=False, list_workspace=commit_val is None, prelude=prelude)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
     run = engine.start_run(

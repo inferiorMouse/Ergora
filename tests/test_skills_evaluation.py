@@ -1439,7 +1439,7 @@ def _ratchet_inference(run, digest, change, seen):
     return send
 
 
-def _check_interrupted_append(monkeypatch, state, verify, seen):
+def _interrupt_ledger_append(monkeypatch):
     # Interrupt the real append after publication and a prefix of the terminal record.
     original_open = Path.open
     def interrupt_append(path, mode="r", *args, **kwargs):
@@ -1451,8 +1451,12 @@ def _check_interrupted_append(monkeypatch, state, verify, seen):
                 raise OSError("Lost acknowledgement during ledger append")
             stream.write = partial
         return stream
+    monkeypatch.setattr(Path, "open", interrupt_append)
+
+
+def _check_interrupted_append(monkeypatch, state, verify, seen):
     with monkeypatch.context() as fault:
-        fault.setattr(Path, "open", interrupt_append)
+        _interrupt_ledger_append(fault)
         with pytest.raises(OSError, match="Lost acknowledgement"):
             verify()
     assert seen.count("root/review") == 6
@@ -1598,6 +1602,54 @@ def test_observer_workflow_ratchet(observer_run, change, verdict, monkeypatch):
     assert [json.loads(line) for line in ledger.read_bytes().splitlines()] == [decided]
     if change == "delete" and verdict == "promote":
         _check_selected_workflow_history(state, suite, ledger, decided)
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["stale", "interrupted-append"])
+def test_observer_cli_verify_retries_and_conflicts(observer_run, interrupted, monkeypatch, capsys):
+    state, run, digest, suite, cli = observer_run
+    seen = []
+    send = _ratchet_inference(run, digest, "delete", seen)
+    _patch_inference_connection(monkeypatch, cli, lambda url, data: send(data))
+    args = ["--home", str(state.root), "run", "retrospective"]
+    assert cli.main([*args, "observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
+                     "--endpoint", "https://observer.invalid/model", "--wall-share", "1", "--cost-share", "0.5"]) == 0
+    proposal = json.loads(capsys.readouterr().out)["proposal"]
+    stale = "f" * 64
+    expected, conflict = (digest, stale) if interrupted else (stale, digest)
+
+    def verify(best):
+        return cli.main([*args, "verify", "demo", "--proposal", proposal, "--suite", str(suite), "--expected-best", best])
+
+    def reject_conflict(ledger, before):
+        assert verify(conflict) != 0
+        assert "conflict" in capsys.readouterr().err.lower()
+        assert ledger.read_bytes() == before
+
+    if interrupted:
+        with monkeypatch.context() as fault:
+            _interrupt_ledger_append(fault)
+            assert verify(expected) != 0
+            assert "Lost acknowledgement" in capsys.readouterr().err
+        assert seen.count("root/review") == 6
+        ledger, = state.root.rglob("observer-results.jsonl")
+        partial = ledger.read_bytes()
+        assert len(partial) == 15
+        reject_conflict(ledger, partial)
+
+    assert verify(expected) == 0
+    decided = json.loads(capsys.readouterr().out)
+    assert decided["verdict"] == ("promote" if interrupted else "no-change")
+    if not interrupted:
+        assert "Stale expected incumbent" in decided["reason"]
+        assert decided["selected_digest"] == digest
+    ledger, = state.root.rglob("observer-results.jsonl")
+    settled = ledger.read_bytes()
+    assert [json.loads(line) for line in settled.splitlines()] == [decided]
+    assert verify(expected) == 0
+    assert json.loads(capsys.readouterr().out) == decided
+    assert ledger.read_bytes() == settled
+    reject_conflict(ledger, settled)
+    assert seen.count("root/review") == (6 if interrupted else 0)
 
 
 @pytest.mark.parametrize("observer_run", ["single-leaf"], indirect=True)

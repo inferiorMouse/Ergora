@@ -20,7 +20,6 @@ from typing import Any
 import pytest
 from fixtures.autopilot_support import record_native_failure, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
-from fixtures.task_mcp_support import direct_workspace_server, workspace_probe
 
 import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
@@ -3665,11 +3664,12 @@ def _assert_invalid_trial_attempt(state, rev_attempt_id):
 
 
 @pytest.mark.skipif(sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Requires Linux Task MCP")
+@pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize("crash", [
     "before_event", "after_event", "after_commit",
 ])
 def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_and_retries_review_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: str, request: pytest.FixtureRequest,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: str,
 ) -> None:
     """Oversized review feedback fails pre-persistence without silent rollback, survives crash recovery, and retries review only."""
     from ergora.autopilot.coordination import observer_input
@@ -3681,14 +3681,6 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     projects.create(state, "opt-demo", repo)
     call_counts = {"plan": 0, "execute": 0, "review": 0}
     candidate_box: dict[str, str] = {}
-
-    # A custom leaf_runner loses its in-flight result on restart. Keep durable agent attempts
-    # for all three boundaries and substitute only the SDK transport in the two fast rows.
-    in_process = crash != "after_event"
-    if in_process:
-        monkeypatch.setattr(mcp, "probe", workspace_probe)
-    else:
-        request.getfixturevalue("source_task_mcp")
 
     def stub_agy_cmd(self, request):
         read_ws = False
@@ -3709,8 +3701,6 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
                 "summary": "Reviewed", "decision": "approve" if read_ws else "request-changes",
                 **trial_review(cand, incumbent_head, delta="测" * (2048 if read_ws else 2049)),
             }
-        if in_process and request.task_mcp:
-            request = replace(request, task_mcp=direct_workspace_server(request.task_mcp))
         return workspace_reply(request, reply, read=False, list_workspace=read_ws, usage=_OPT_USAGE)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)

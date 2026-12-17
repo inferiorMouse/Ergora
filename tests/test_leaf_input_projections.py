@@ -21,7 +21,6 @@ from fixtures.git_support import commit_files, init_git_repo
 import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.view as mcp_view
-import ergora.agents.runs as agent_runs
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.repository import repo_views
 from ergora.autopilot import handoff
@@ -3268,11 +3267,23 @@ def notes_commit(projection_repo):
 
 def _casefold_entries(monkeypatch, *directories):
     """Resolve swapped spellings to the same inode only inside the selected directories."""
-    aliases = {entry.with_name(entry.name.swapcase()): entry for folder in directories for entry in folder.iterdir()}
+    aliases = {
+        (resolved, entry.name.swapcase()): entry
+        for folder in directories
+        for resolved in (Path(folder).resolve(),)
+        for entry in resolved.iterdir()
+    }
+    # resolve() itself calls lstat on parent components.
+    spellings = {name for _, name in aliases}
     real_lstat = os.lstat
 
     def lstat(path, *args, **kwargs):
-        return real_lstat(aliases.get(path, path), *args, **kwargs)
+        if not args and kwargs.get("dir_fd") is None and isinstance(path, str | os.PathLike):
+            candidate = Path(path)
+            if candidate.name in spellings:
+                key = (candidate.parent.resolve(), candidate.name)
+                path = aliases.get(key, path)
+        return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "lstat", lstat)
 
@@ -3956,55 +3967,31 @@ def test_training_optimization_fork_rejects_weakened_projections_and_grants(proj
 _NATIVE_WORKSPACE = pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
 
 
-@pytest.mark.parametrize(("workflow", "first", "action", "note", "source", "native"), [
-    ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend", False),
-    ("troubleshoot-loop", "root/diagnose", "extend", "Check all ranks", "operator-extend", False),
-    pytest.param("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer", True,
-                 marks=_NATIVE_WORKSPACE),
-    ("troubleshoot-loop", "root/diagnose", "revise", "Check all ranks", "operator-acceptance", False),
+@_NATIVE_WORKSPACE
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize(("workflow", "first", "action", "note", "source"), [
+    ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend"),
+    ("troubleshoot-loop", "root/diagnose", "extend", "Check all ranks", "operator-extend"),
+    ("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer"),
+    ("troubleshoot-loop", "root/diagnose", "revise", "Check all ranks", "operator-acceptance"),
 ])
 def test_final_acceptance_revision_scope_and_note_origin(
-    projection_repo, request, monkeypatch, workflow, first, action, note, source, native,
+    projection_repo, monkeypatch, workflow, first, action, note, source,
 ):
     state, repo, _ = projection_repo
     reviews = []
 
-    def respond(role, prompt):
+    def command(self, request):
         reply = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
-        if role == "reviewer":
-            reviews.append(prompt)
+        if request.role == "reviewer":
+            reviews.append(request.prompt)
             if len(reviews) == 1 and note is None:
                 reply.update(summary="Missing rank evidence", decision="request-changes")
             else:
                 reply["decision"] = "approve"
-        return reply
-
-    def command(self, req):
-        return workspace_reply(req, respond(req.role, req.prompt))
-
-    def runner(req):
-        if req["leaf"]["path"] == "root/diagnose":
-            # The diagnostic stop policy independently reopens this result before allowing any downstream leaf.
-            assert req["mode"] == "text-only"
-            route = req["routing"]
-            original = agent_runs.run_input(
-                state, req["project"], req["input_dir"], mode=req["mode"], run_id=req["agent_run_id"],
-                input_digest=req["input_digest"], expected_revision=req["expected_revision"],
-                binding_override=route["binding_override"], reason=route["backend_reason"],
-                allow_provider_switch=route["allow_provider_switch"], timeout=req["timeout"],
-            )
-            assert original["status"] == "succeeded", original.get("error")
-            return {"status": "succeeded", "result_sha256": original["result_sha256"],
-                    "result": json.loads((state.root / "runs" / req["agent_run_id"] / "result.json").read_bytes())}
-        prompt = workflow_definitions.inspect_input(req["input_dir"], material=True)["prompt"]
-        return {"status": "succeeded", "result": respond(req["leaf"]["role"], prompt)}
+        return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
-    if native:
-        request.getfixturevalue("source_task_mcp")
-    else:
-        patch_supported_task_mcp_preflight(monkeypatch)
-    leaf_runner = None if native else runner
     run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": workflow, "goal": "Check rank coverage",
         "workspace_dir": str(repo), "auto_accept": False,
@@ -4014,14 +4001,14 @@ def test_final_acceptance_revision_scope_and_note_origin(
             "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
             "allow_provider_switch": True, "backend_reason": "Local native CLI fixture",
         },
-    }, options=engine.StartOptions(leaf_runner=leaf_runner))
+    })
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     pending = run["pending_decision"]
     assert pending["kind"] == "final_acceptance" and action in pending["options"]
     revised = engine.decide_run(
-        State(state.root) if native else state, run["run_id"], action,
+        State(state.root), run["run_id"], action,
         engine.DecisionOptions(
-            expected_decision_id=pending["decision_id"], note=note, leaf_runner=leaf_runner,
+            expected_decision_id=pending["decision_id"], note=note,
             max_rounds=2 if action == "extend" else None,
         ),
     )
@@ -4033,8 +4020,8 @@ def test_final_acceptance_revision_scope_and_note_origin(
                 if node["last_run_id"] == run["node_states"][path]["last_run_id"]}
     assert retained == ({first} if action == "extend" else set())
     done = engine.decide_run(
-        State(state.root) if native else state, run["run_id"], "approve",
-        engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"], leaf_runner=leaf_runner),
+        State(state.root), run["run_id"], "approve",
+        engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"]),
     )
     assert done["status"] == "completed", done.get("stop_reason")
     directory, stored = _store.load_run_state(State(state.root), run["run_id"])
@@ -4043,11 +4030,6 @@ def test_final_acceptance_revision_scope_and_note_origin(
     attempts = {n["last_run_id"] for view in (stored["round_history"][0], stored) for n in view["node_states"].values()}
     assert len(attempts) == 6 - len(retained)
     assert attempts == {ev["details"]["agent_run_id"] for ev in persistence.events(directory) if ev["event"] == "leaf_completed"}
-    if not native:
-        # Observer and handoff both authenticate original Agent receipts, which custom runners cannot issue.
-        with pytest.raises(_agent_receipts.ReceiptVerificationError, match="original result receipt is missing"):
-            handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
-        return
     observed = observer_input.read(State(state.root), "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
     assert len(observed["attempts"]) == 6 - len(retained)
     exported = handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
@@ -4055,40 +4037,22 @@ def test_final_acceptance_revision_scope_and_note_origin(
     assert handoff.inspect_handoff(State(state.root), run["run_id"], exported["handoff_id"]) == exported
 
 
-def _replay_explicit_workspace_grants(state, admitted, req):
-    """Check explicit grants against the runner's verified captures without rewriting either run."""
-    leaf = req["leaf"]
-    planner = leaf["path"] == "root/plan"
-    if planner and req["round"] == 1:
-        directory, live = _store.load_run_state(state, admitted["run_id"])
-    else:
-        directory, live = _store.load_run_state(state, req["run_id"])
-        # Both reviewers and the second planner must prefer captures over the explicit baseline.
-        live = {**live, "admission": admitted["admission"], "config": admitted["config"],
-                "initial_context": admitted["initial_context"]}
-    artifacts = None
-    if planner:
-        prompt = _tasks.build_leaf_task(live, leaf).content.decode()
-    else:
-        prompt = workflow_definitions.inspect_input(req["input_dir"], material=True)["prompt"]
-        if leaf["path"] == "root/review":
-            artifacts = [live["node_states"]["root/execute"]["workspace_artifact"]]
-    external, view = _views.leaf_read_grants(directory, live, leaf, extra_grants=(None, artifacts), verify=True)
-    return leaf["path"], prompt, {"repo_view": view, "external_artifacts": external}
-
-
-@pytest.mark.parametrize("explicit", [pytest.param(False, marks=_NATIVE_WORKSPACE), True])
-def test_optimization_replans_from_verified_workspace_and_executor_leads(projection_repo, tmp_path, request, monkeypatch, explicit):
+@_NATIVE_WORKSPACE
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_optimization_replans_from_verified_workspace_and_executor_leads(projection_repo, tmp_path, monkeypatch, explicit):
     state, repo, baseline = projection_repo
     calls = []
     heads = []
     lead = "Advisory profile lead: inspect collective overlap"
     gap = "Measured delta 2 ms, gap 8 ms, launch overhead falsified"
 
-    def respond(role):
-        if role == "experiment-planner":
+    def command(self, request):
+        scope = json.loads(Path(request.task_mcp["args"][-3]).read_bytes())
+        calls.append((scope["instance"], request.prompt, scope))
+        if request.role == "experiment-planner":
             reply = {"summary": "Strategy", "artifacts": {"response": f"EXPERIMENT_{len(heads) + 1}"}}
-        elif role == "implementer":
+        elif request.role == "implementer":
             (repo / "model.py").write_text(f"VALUE = {len(heads) + 2}\n", encoding="utf-8")
             subprocess.run(["git", "commit", "-qam", "Experiment"], cwd=repo, check=True)
             heads.append(worktree.git_head(repo))
@@ -4099,46 +4063,22 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(project
                 "decision": "request-changes" if len(heads) == 1 else "approve",
                 **trial_review(heads[-1], heads[-2] if len(heads) > 1 else baseline, delta=gap),
             }
-        return reply
+        return workspace_reply(request, reply)
 
-    config = {
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": "training-optimization-loop", "goal": "Reduce step time",
         "workspace_dir": str(repo), "auto_accept": True, "budget": {"max_rounds": 2},
+        "inputs": {"repo_view": {"commit": baseline}} if explicit else {},
         "routing": {
             "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
             "allow_provider_switch": True, "backend_reason": "Local native CLI fixture",
         },
-    }
-    if explicit:
-        patch_supported_task_mcp_preflight(monkeypatch)
-        # Explicit repo views require native admission. Exercise that boundary independently of execution.
-        pinned = {**config, "inputs": {"repo_view": {"commit": baseline}}}
-        admitted = engine.start_run(state, raw_config=pinned, options=engine.StartOptions(auto_advance=False))
-        assert admitted["initial_context"]["repo_view"]["commit"] == baseline
-        assert admitted["admission"]["revise_from"] == "root/plan"
-
-        def runner(req):
-            calls.append(_replay_explicit_workspace_grants(state, admitted, req))
-            if req["leaf"]["path"] == "root/plan" and req["round"] == 2:
-                assert lead in req["task_text"] and gap in req["task_text"]
-            return {"status": "succeeded", "result": respond(req["leaf"]["role"])}
-
-        with pytest.raises(ValueError, match="inputs.repo_view requires an admitted native task-mcp leaf"):
-            engine.start_run(state, raw_config=pinned, options=engine.StartOptions(leaf_runner=runner))
-        run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
-    else:
-        request.getfixturevalue("source_task_mcp")
-
-        def command(self, req):
-            scope = json.loads(Path(req.task_mcp["args"][-3]).read_bytes())
-            calls.append((scope["instance"], req.prompt, scope))
-            return workspace_reply(req, respond(req.role))
-
-        monkeypatch.setattr(AntigravityBackend, "command", command)
-        run = engine.start_run(state, raw_config=config)
+    })
     assert run["status"] == "completed", run.get("stop_reason")
     assert [path for path, _, _ in calls] == ["root/plan", "root/execute", "root/review"] * 2
     assert run["admission"]["revise_from"] == "root/plan"
+    assert run["initial_context"]["repo_view"]["commit"] == baseline
     assert calls[0][2]["repo_view"]["commit"] == run["initial_context"]["workspace_baseline_head"] == baseline
     assert f"Frozen repository: repo/ at {baseline}" in calls[0][1]
     previous = run["round_history"][0]["node_states"]["root/execute"]
@@ -4155,14 +4095,41 @@ def test_optimization_replans_from_verified_workspace_and_executor_leads(project
         _, review, review_scope = calls[3 * i + 2]
         assert lead not in review and "EXPERIMENT_" not in review
         assert review_scope["repo_view"]["commit"] == heads[i]
-    if explicit:
-        with pytest.raises(_agent_receipts.ReceiptVerificationError, match="original result receipt is missing"):
-            handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
-        return
     packet = handoff.export_execution_handoff(
         State(state.root), run["run_id"], kind="development-work", output_dir=tmp_path / "handoff",
     )
     assert packet["handoff_sha256"]
+
+
+def test_explicit_repo_view_rejects_custom_runner(projection_repo, monkeypatch):
+    state, repo, baseline = projection_repo
+    patch_supported_task_mcp_preflight(monkeypatch)
+    config = {
+        "project": "demo", "workflow": "training-optimization-loop", "goal": "Reduce step time",
+        "workspace_dir": str(repo), "inputs": {"repo_view": {"commit": baseline}},
+    }
+    with pytest.raises(ValueError, match="inputs.repo_view requires an admitted native task-mcp leaf"):
+        engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=lambda req: pytest.fail("Dispatched")))
+
+
+def test_custom_runner_handoff_requires_original_receipt(projection_repo, monkeypatch):
+    state, repo, _ = projection_repo
+    patch_supported_task_mcp_preflight(monkeypatch)
+
+    def runner(req):
+        result = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
+        if req["leaf"]["role"] == "reviewer":
+            result["decision"] = "approve"
+        return {"status": "succeeded", "result": result}
+
+    done = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "training-optimization-fork", "goal": "Check rank coverage",
+        "workspace_dir": str(repo), "auto_accept": True,
+        "inputs": {"extra": {"problem_brief": {"hard_constraints": ["retain parity"], "measured_target": "85 ms"}}},
+    }, options=engine.StartOptions(leaf_runner=runner))
+    assert done["status"] == "completed", done.get("stop_reason")
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="original result receipt is missing"):
+        handoff.export_execution_handoff(State(state.root), done["run_id"], kind="development-work")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop native task-mcp requires Linux")

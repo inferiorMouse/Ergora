@@ -3138,7 +3138,9 @@ def review_ledger_candidates(tmp_path, monkeypatch, ledger_source):
 
     disputed = {**row, "trigger": "Entry receives negative size", "summary": "Reject negative size", "fix": "Check sign"}
 
-    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer=None, owner=False, native=False):
+    default_reviewer = object()
+
+    def start(index, prior, state_name, *, dispute=False, advance=True, followup_findings=(), reviewer=default_reviewer, owner=False):
         directory = tmp_path / f"packet-{index}"
         if index > 1:
             (repo / "src/train.py").write_text(f"VALUE = {index + 1}\n")
@@ -3173,17 +3175,9 @@ def review_ledger_candidates(tmp_path, monkeypatch, ledger_source):
             decision = 'request-changes' if is_owner and state_name != 'verified' else 'approve'
             return dict(decision=decision, summary="Reviewed candidate", artifacts=dict(response=json.dumps(response)))
 
-        if native:
-            import inspect
-
-            _install_stub_backends(tmp_path, monkeypatch)
-            write_stub_cli(tmp_path / "stub-bin", "claude", f"""import json, sys
-{inspect.getsource(_large_followup_reply)}
-result = _large_followup_reply(sys.stdin.read(), 'owner-boundary-1', {str(tmp_path / 'reviewers')!r})
-print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
-""")
-        else:
-            _install_inprocess_backends(tmp_path, monkeypatch, review=reviewer or default_review)
+        if reviewer is not None:
+            review = default_review if reviewer is default_reviewer else reviewer
+            _install_inprocess_backends(tmp_path, monkeypatch, review=review)
         return engine.start_run(state, raw_config=config,
             options=engine.StartOptions(review_packet=directory, prior_review=prior, auto_advance=advance, owner_receipts=owner))
 
@@ -3354,13 +3348,9 @@ def _large_followup_reply(prompt, case, calls):
         brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
         assert len(brief['required_dispositions']) == 200
 
-        def citations(i):
-            if case == 'owner-boundary-1':
-                return 118 if i < 125 else 117
-            return 128 if case == 'max-refs' else 1
-
-        response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'] * citations(i))
-                                    for i, fid in enumerate(brief['required_dispositions'])]
+        citations = 128 if case == 'max-refs' else 1
+        response['dispositions'] = [dict(finding_id=fid, state='verified', evidence_refs=['x'] * citations)
+                                    for fid in brief['required_dispositions']]
         if case == 'dissent' and axis == 'correctness':
             decision = 'request-changes'
             response['dispositions'][0]['state'] = 'open'
@@ -3374,16 +3364,44 @@ def _large_followup_reply(prompt, case, calls):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
 @pytest.mark.parametrize("case", ["approve", "abort", "human", "measured-adoption", "dissent", "owner-1", "owner-4", "max-refs", "owner-boundary-1"])
-def test_engineering_review_ledger_large_followup(review_ledger_candidates, case, tmp_path, capsys):
+def test_engineering_review_ledger_large_followup(review_ledger_candidates, case, tmp_path, capsys, monkeypatch):
     state, config, _, start = review_ledger_candidates
     config["budget"].update(max_prompt_bytes=196_608, max_rounds=1)
     calls = tmp_path / "reviewers"
 
-    def reviewer(prompt):
-        return _large_followup_reply(prompt, case, calls)
+    if case == "owner-boundary-1":
+        reviewer = None
+        _install_stub_backends(tmp_path, monkeypatch)
+        write_stub_cli(tmp_path / "stub-bin", "claude", f"""import json, sys
+prompt = sys.stdin.read()
+axis = prompt.split("Target Leaf: root/")[1].split()[0]
+with open({str(calls)!r}, "a") as stream:
+    print(axis, file=stream)
+response = dict(findings=[], evidence=[], limitations=[])
+if '"re_review":' in prompt:
+    decision = "approve"
+    brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+    required = brief["required_dispositions"]
+    assert len(required) == 200
+    response["dispositions"] = [
+        dict(finding_id=fid, state="verified", evidence_refs=["x"] * (118 if i < 125 else 117))
+        for i, fid in enumerate(required)
+    ]
+else:
+    decision = "request-changes"
+    response["findings"] = [
+        dict(axis=axis, file="src/train.py", line=i, summary="Check size", fix="Check sign",
+             severity="P1", trigger="Negative size", evidence_refs=["a"] * 25)
+        for i in range(1, 201)
+    ]
+result = dict(decision=decision, summary="Reviewed", artifacts=dict(response=json.dumps(response)))
+print(json.dumps(dict(type="result", structured_output=result, is_error=False)))
+""")
+    else:
+        def reviewer(prompt):
+            return _large_followup_reply(prompt, case, calls)
 
-    native = case == "owner-boundary-1"
-    first = start(1, None, "open", reviewer=reviewer, native=native)
+    first = start(1, None, "open", reviewer=reviewer)
     history = first["acceptance_report"]["review_ledger"]
     assert len(history["states"]) == 800 and set(history["states"].values()) == {"open"}
     config["auto_accept"] = case in ("dissent", "measured-adoption")
@@ -3394,7 +3412,7 @@ def test_engineering_review_ledger_large_followup(review_ledger_candidates, case
     owner = case.startswith("owner-")
     if owner:
         config["budget"].update(max_concurrency=int(case[-1]), leaf_timeout_seconds=360)
-    run = start(2, first["run_id"], "verified", reviewer=reviewer, native=native, owner=owner)
+    run = start(2, first["run_id"], "verified", reviewer=reviewer, owner=owner)
     run_id = run["run_id"]
     assert ("owner_clock" in run) == owner
     if case == "human":
