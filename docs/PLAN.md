@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Step 8B R2](delivery/bundled-presets.md#step-8b) binds host checks to each reviewer's upstream writer. Partial reruns must refresh completed host reviews. Focused regressions passed. Live models and transfer remain untested.
+[Step 8B R3](delivery/bundled-presets.md#step-8b) checks saved dependencies against the frozen graph and scopes host receipts by writer and attempt. Partial reruns refresh required host reviews. Live model quality and transfer remain open.
 
 [Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
 

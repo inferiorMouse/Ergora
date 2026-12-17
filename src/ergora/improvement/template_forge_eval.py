@@ -245,14 +245,16 @@ def verify_counterfactual_archive(
     candidate. Select before by the witnessed incumbent digest and always use after for control.
     """
     body = _authenticate(archive, expected, **trust)
-    return _evaluate(body, staged.digests(), expected.defect_id, expected_role)
+    return _evaluate(body, staged.digests(), body["binding"]["defect_id"], expected_role)
 
 
 def host_check_receipt(archive: bytes, after: StagedWorkflow, expected: Binding, *, key: bytes) -> dict[str, Any]:
     """Payload for record_host_check_receipt(state, expected.run_id, receipt)."""
     body = _authenticate(archive, expected, key=key)
-    passed = _evaluate(body, after.digests(), expected.defect_id, "after")
-    return {"check_id": "template-forge.counterfactual", "round": expected.round, "subject_digest": expected.head,
+    binding = body["binding"]
+    passed = _evaluate(body, after.digests(), binding["defect_id"], "after")
+    return {"check_id": "template-forge.counterfactual", "round": binding["round"], "subject_digest": binding["head"],
+            "writer_leaf": binding["leaf"], "writer_attempt": binding["attempt"],
             "status": "passed" if passed else "failed", "exit_code": int(not passed),
             "product_inventory_sha256": body["bundles"]["after"]["inventory"],
             "diagnostic": f"archive={sha256_bytes(archive)}"}

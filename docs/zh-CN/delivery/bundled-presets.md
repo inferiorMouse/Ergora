@@ -9,11 +9,11 @@
 ### 宿主对照实验
 
 1. 启动时设置 `checkpoints: {root/author-and-pack: {mode: human, when: after}}`，并配置 `acceptance_command`，指定 `isolation: detached-worktree`，检查物化工作流、授权预览、锁文件和同步可用性。审查者核对封存工作区回执的 `acceptance_check`，在 `workspace/ws-*.md` 的 **Host Acceptance Command Summary** 中确认命令、候选 HEAD、验收结果和工作区完整性。也可在暂停期间由宿主在独立工作树执行这些检查，再用 `record_host_check_receipt` 单独登记打包验收回执。此时审查者在 Reviewer Factual Manifest 中核对同轮、同一 HEAD 下该检查最新的 `host_verified` 条目，确认检查范围及 `certifies_candidate=true`。对照实验回执仅覆盖行为。宿主在代理权限之外准备只读的前后两份工作流及各自的 `deps/<kind>/<digest>` 依赖闭包。
-2. 宿主通过 [评估模块](../../../src/ergora/improvement/template_forge_eval.py) 构造 `Binding`，独立提供运行、节点、尝试、轮次、提交、已安装产品摘要清单（变更后闭包中的每个 `kind/id/version` 映射到对应摘要）以及工作负载、模型、路由、评分器和缺陷标识。用 `HostRunner.run` 调用可信评分命令四次。标准输入是包含路径、绑定、摘要和用例的 JSON。评分器隔离答案和下游执行，标准输出只返回 `decision`、`defects`、`violations` 和非负整数 `cost_micros`。宿主保存签封字节和私有日志。
-3. 在派发审查前，用仅宿主持有的密钥调用 `host_check_receipt`，将结果交给 `record_host_check_receipt(state, binding.run_id, receipt)`。记录回执后再恢复运行。仅当缺陷侧指出目标缺陷且要求修改、干净侧无缺陷且批准时，才可通过。宿主投影按当前轮次和提交判定 `certifies_candidate`。
+2. 宿主使用[评估模块](../../../src/ergora/improvement/template_forge_eval.py) 构造 `Binding`，独立提供运行、节点、尝试、轮次、提交、已安装产品摘要清单（变更后闭包中的每个 `kind/id/version` 映射到对应摘要）以及工作负载、模型、路由、评分器和缺陷标识。用 `HostRunner.run` 调用可信评分命令四次。标准输入是包含路径、绑定、摘要和用例的 JSON。评分器隔离答案和下游执行，标准输出只返回 `decision`、`defects`、`violations` 和非负整数 `cost_micros`。宿主保存签封字节和私有日志。
+3. 在派发审查前，用仅宿主持有的密钥调用 `host_check_receipt`，将结果交给 `record_host_check_receipt(state, binding.run_id, receipt)`。记录回执后再恢复运行。评分要求缺陷侧指出目标缺陷并要求修改，干净侧无缺陷且批准。宿主投影按当前轮次和提交判定 `certifies_candidate`。
 4. 在可信的离线 `verify.py` 中固定已认证归档的 SHA-256、预期绑定和已见证的基线摘要，密钥留在宿主。调用 `verify_counterfactual_archive` 时，仅在回放模式下核验基线时指定 `expected_role="before"`。核验候选和执行对照阶段时均指定 `"after"`。行为未达标返回假，证据无效则抛错。复用相同目录树时，两组观察都须达标。
 
-审查者对照已安装产品清单核验 `template-forge.counterfactual`。结算及完成状态复核会比较派发快照与同一检查、轮次及干净 HEAD 下的最新回执。两者须认证同一个产品清单摘要 `product_inventory_sha256`。后续失败会阻止完成，派发快照保持原样。
+审查者对照已安装产品清单核验 `template-forge.counterfactual`。结算及完成状态复核会比较派发快照与同一写入节点、尝试、检查、轮次及干净 HEAD 下的最新回执。两者须认证同一个产品清单摘要 `product_inventory_sha256`。后续失败会阻止完成，派发快照保持原样。
 
 运行 `python -m pytest -q tests/test_template_forge_mutants.py tests/test_template_forge_eval.py` 检查本地评分器、回放和交接。隔离回放用例需要 Linux Landlock。[工作区循环测试](../../../tests/test_stage2_workspace_loop.py)覆盖审查期间追加回执的场景。真实模型效果、隐藏集迁移和人工采纳尚未验证。
 
@@ -21,13 +21,19 @@
 
 ### R2 评审修复
 
-模板演进的 RSI 启动参数通过 `--human-gate root/adversarial-stress-auditor` 在派发审查前暂停。恢复前须登记本轮宿主回执。清单摘要取自已核验的变更后资源包。代码修复沿用原有参数。
+模板演进的 RSI 启动参数使用 `--human-gate root/adversarial-stress-auditor` 在派发审查前暂停。恢复前须登记本轮宿主回执。清单摘要取自已核验的变更后资源包。代码修复沿用原有参数。
 
 组合图中，每个要求宿主检查的审查者只能有一个传递上游工作区写入节点，且两者的代理引用必须不同。顶层工作区循环仍只允许一个写入节点。`revise_from` 和 `revise_routes` 的每个目标都须覆盖所有要求宿主检查的审查者。节点完成后请求重跑时，若会保留这类已完成的审查，系统将拒绝请求。历史快照保持不变。
 
-本地回归测试复现了双分支编译失败、不安全的局部重跑、启动参数缺少暂停点及可变清单影响摘要的问题。修复后针对性检查通过，覆盖不同提交的写入节点结算、冻结节点篡改、审查者配置错误和非法摘要。
+回归用例覆盖双分支编译、局部重跑、启动暂停点、清单变更、不同提交的写入节点结算、冻结节点篡改、审查者配置错误和非法摘要。
 
 **同类排查** 使用 `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` 和 `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`。七项预设中仅模板工坊声明此检查。结算和完成复核共用写入节点解析逻辑。选择性重跑和节点重跑都核对保留的审查，回滚则重置所有节点。对照两种 RSI 构建入口和回执生成、投影、完成复核路径，未发现其他受影响的同类问题。
+
+### R3 评审修复
+
+派发和验收使用冻结清单展开后的依赖列表，逐项核对每个已保存节点的 `depends_on`，再解析审查者的上游写入节点。宿主从认证归档提取 `writer_leaf` 和 `writer_attempt`，对照工作区回执的 `instance` 和 `agent_run_id`。运行包含多个写入节点时，必需检查须明确绑定写入节点和尝试。只有同一范围内的后续回执才能取代先前记录。
+
+运行 `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge'` 检查人工批准前的依赖篡改，以及两个模板工坊分支共用 HEAD 时的延迟失败和独立清单。
 
 ## 测试治理第一阶段
 
@@ -119,7 +125,7 @@ Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付�
 
 运行 `ergora workflow install-preset training-optimization-fork` 安装可选分叉预设。无工具的 `root/propose` 仅接收问题摘要。后续有界校准轮次从 `root/calibrate` 开始，保留盲提案。校准前声明最少预热后样本数与总用时上限，用不可变本地 Git 引用保留提交。止损时将同等负载的实测回退成本与关键路径可回收成本及可信补偿收益之和比较。`root/review` 直接核验 `workspace/ws-*.md`。若达到时限且保留原版本，`inconclusive` 仅表示流程审计通过，不能证明性能提升。
 
-通过 `ergora workflow install-preset template-forge` 安装，指定干净的 `--workspace-dir`，按[第 8B 步](#第-8b-步)准备宿主检查。修订从 `root/author-and-pack` 开始。
+运行 `ergora workflow install-preset template-forge` 安装，指定干净的 `--workspace-dir`，按[第 8B 步](#第-8b-步)准备宿主检查。修订从 `root/author-and-pack` 开始。
 
 当前根定义 `ergora-template-forge` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 

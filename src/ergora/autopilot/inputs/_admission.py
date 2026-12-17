@@ -16,6 +16,7 @@ from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
+from ergora.graph import kernel
 from ergora.review import preflight
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -443,6 +444,12 @@ def verify_admitted_agent_membership(
         )
 
 
+def verify_leaf_dependencies(leaves: list[dict], dependencies: dict[str, list[str]]) -> None:
+    for leaf in leaves:
+        if "leaf_depends_on" in leaf or leaf.get("depends_on") != dependencies[leaf["path"]]:
+            raise ValueError(f"Autopilot leaf {leaf['path']} dependencies differ from its frozen graph")
+
+
 def bind_frozen_review_requirements(
     run_dir: Path, run: dict[str, Any], *, complete: bool = False, checked: dict | None = None,
 ) -> list[dict[str, Any]]:
@@ -456,9 +463,6 @@ def bind_frozen_review_requirements(
     leaves = run["leaves"]
     require_unique_leaf_paths(instances, "Frozen Autopilot manifest")
     require_unique_leaf_paths(leaves, "Stored Autopilot run")
-    for leaf in leaves:
-        if "leaf_depends_on" in leaf:
-            raise ValueError(f"Autopilot leaf {leaf['path']} dependencies differ from its frozen graph")
     agents = {instance["path"]: instance for instance in instances}
     bound_leaves = [_bind_manifest_leaf(leaf, agents, run["run_id"]) for leaf in leaves]
     manifest_reviewers = {path for path, instance in agents.items() if instance.get("role") == "reviewer"}
@@ -469,6 +473,7 @@ def bind_frozen_review_requirements(
         if agents.keys() != {leaf["path"] for leaf in leaves}:
             raise ValueError(f"Autopilot run {run['run_id']} completed leaves do not match the frozen manifest selection")
         verify_admitted_agent_membership(run_dir, run, bound_leaves, complete=True)
+    verify_leaf_dependencies(leaves, kernel.RoundPlan(checked["composition"]["instances"]).leaf_dependencies())
     verify_manifest_roles(checked["composition"], run, bound_leaves)
     _projections.validate_manifest_projections(
         {**run, "leaves": bound_leaves}, checked["composition"], checked["manifest"].get("root"),

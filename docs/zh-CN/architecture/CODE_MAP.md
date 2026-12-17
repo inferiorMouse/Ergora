@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`290` 个文件（`108,671` 行）
+- **追踪 Python 模块**：`290` 个文件（`108,684` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -160,11 +160,11 @@
 - **`src/ergora/autopilot/supervisor.py`**（763 行）
   - 公开符号：`class OpenSessionOptions` (L64), `class TurnContext` (L75), `validate_session_id()` (L83), `load_session()` (L143), `list_sessions()` (L152), `open_session()` (L186)，…（另 4 项）
 
-## `autopilot/attempts`（7 个文件，2,380 行）
+## `autopilot/attempts`（7 个文件，2,388 行）
 
 - **`src/ergora/autopilot/attempts/_agent_receipts.py`**（662 行）
   - 公开符号：`class VerifiedLeafReceipt` (L59), `classify_verdict_token()` (L67), `extract_dict_fields()` (L78), `extract_structured_fields()` (L101), `matches_policy()` (L115), `class InvalidTrialFeedbackError` (L144)，…（另 14 项）
-- **`src/ergora/autopilot/attempts/_completion.py`**（429 行）
+- **`src/ergora/autopilot/attempts/_completion.py`**（437 行）
   - 公开符号：`verify_completed_workspace_leaf()` (L21), `load_admitted_acceptance_command()` (L109), `acceptance_report_matches()` (L132), `producer_acceptance_passed()` (L137), `requires_workspace_verification()` (L166), `required_host_check_failure()` (L172)，…（另 10 项）
 - **`src/ergora/autopilot/attempts/_outcomes.py`**（385 行）
   - 公开符号：`class LeafVerificationTarget` (L26), `apply_external_wait()` (L89), `outcome_from_custom_runner()` (L107), `transport_drop()` (L245), `native_transport_drop()` (L249), `inspect_verified_leaf_outcome()` (L357)
@@ -176,12 +176,12 @@
 - **`src/ergora/autopilot/attempts/tool_nodes.py`**（575 行）
   - 公开符号：`class ToolEnded` (L38), `grant_clock()` (L53), `remaining_budget()` (L59), `submit_exploratory_probe()` (L72), `selection()` (L118), `request()` (L125)，…（另 11 项）
 
-## `autopilot/coordination`（4 个文件，5,385 行）
+## `autopilot/coordination`（4 个文件，5,383 行）
 
 - **`src/ergora/autopilot/coordination/_incident_projection.py`**（622 行）
   - 公开符号：`class IncidentProjection` (L27), `verify_cancelled()` (L148), `failure_observation()` (L161), `raw_events()` (L206), `interrupted_reads()` (L233), `project_indexed_skills()` (L272)，…（另 10 项）
-- **`src/ergora/autopilot/coordination/_scheduler.py`**（2121 行）
-  - 公开符号：`extract_leaves()` (L55), `verify_dispatch_leaves()` (L124), `observe_in_flight_for_stop()` (L241), `finalize_stopping_if_idle()` (L268), `refresh_tool_attempts()` (L635), `refresh_workspace_attempts()` (L643)，…（另 7 项）
+- **`src/ergora/autopilot/coordination/_scheduler.py`**（2119 行）
+  - 公开符号：`extract_leaves()` (L55), `verify_dispatch_leaves()` (L122), `observe_in_flight_for_stop()` (L239), `finalize_stopping_if_idle()` (L266), `refresh_tool_attempts()` (L633), `refresh_workspace_attempts()` (L641)，…（另 7 项）
 - **`src/ergora/autopilot/coordination/engine.py`**（1791 行）
   - 公开符号：`bind_start_options()` (L108), `verified_review_history()` (L791), `start_run()` (L1076), `class DistillSynthesisOptions` (L1273), `distill_terminal_lessons()` (L1296), `advance_run()` (L1362)，…（另 14 项）
 - **`src/ergora/autopilot/coordination/observer_input.py`**（851 行）
@@ -205,10 +205,10 @@
 - **`src/ergora/autopilot/exports/_handoff_payloads.py`**（236 行）
 - **`src/ergora/autopilot/exports/_handoff_receipts.py`**（294 行）
 
-## `autopilot/inputs`（9 个文件，3,849 行）
+## `autopilot/inputs`（9 个文件，3,854 行）
 
-- **`src/ergora/autopilot/inputs/_admission.py`**（643 行）
-  - 公开符号：`build_advisory_blocker_item()` (L30), `evaluate_evidence_trust()` (L143), `evaluate_run_evidence_trust()` (L178), `admission_report()` (L206), `frozen_review_requirement()` (L272), `require_unique_leaf_paths()` (L281)，…（另 14 项）
+- **`src/ergora/autopilot/inputs/_admission.py`**（648 行）
+  - 公开符号：`build_advisory_blocker_item()` (L31), `evaluate_evidence_trust()` (L144), `evaluate_run_evidence_trust()` (L179), `admission_report()` (L207), `frozen_review_requirement()` (L273), `require_unique_leaf_paths()` (L282)，…（另 15 项）
 - **`src/ergora/autopilot/inputs/_grants.py`**（221 行）
   - 公开符号：`spilled_context()` (L25), `spilled_evidence()` (L34), `external_context()` (L76), `register_spilled_upstream()` (L95), `verify_spilled_upstream_grants()` (L166), `verify_workspace_artifact_grants()` (L190)
 - **`src/ergora/autopilot/inputs/_patches.py`**（275 行）
@@ -450,7 +450,7 @@
 - **`src/ergora/graph/wake_evidence.py`**（371 行）
   - 公开符号：`validate_recipient()` (L35), `require_recipient_binding()` (L44), `wake_intent()` (L55), `require_assignment_bindings()` (L61), `require_training_assignment_wait()` (L70), `assignment_intent()` (L84)，…（另 17 项）
 
-## `improvement`（17 个文件，7,913 行）
+## `improvement`（17 个文件，7,915 行）
 
 - **`src/ergora/improvement/case_markdown.py`**（45 行）
   - 公开符号：`validate_id()` (L14), `split_front_matter()` (L21), `decode_markdown()` (L29)
@@ -484,7 +484,7 @@
   - 公开符号：`search()` (L263), `lesson_draft()` (L282), `applicable_lesson_cards()` (L299), `show()` (L312), `publication_lock()` (L345), `publish()` (L362)
 - **`src/ergora/improvement/skill_adoption.py`**（19 行）
   - 公开符号：`adopt()` (L8)
-- **`src/ergora/improvement/template_forge_eval.py`**（258 行）
+- **`src/ergora/improvement/template_forge_eval.py`**（260 行）
   - 公开符号：`class Binding` (L21), `class StagedWorkflow` (L62), `class HostRunner` (L124), `verify_counterfactual_archive()` (L238), `host_check_receipt()` (L251)
 
 ## `interfaces`（1 个文件，1,791 行）

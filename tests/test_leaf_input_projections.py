@@ -2694,6 +2694,8 @@ def test_explicit_dirty_flag_overrides_empty_git_status():
 @pytest.mark.parametrize(("field", "value", "reason"), [
     ("exit_code", None, "exit_code must be an integer"),
     ("round", None, "round must be a positive integer"),
+    ("writer_leaf", "root/author", "requires both writer_leaf and writer_attempt"),
+    ("writer_attempt", "attempt", "requires both writer_leaf and writer_attempt"),
     ("product_inventory_sha256", None, "Invalid host check product inventory SHA-256"),
     ("product_inventory_sha256", "g" * 64, "Invalid host check product inventory SHA-256"),
 ])
@@ -2701,6 +2703,21 @@ def test_host_check_ingestion_rejects_explicit_null(committed_subject, field, va
     check = {"check_id": "unit", "status": "passed", "subject_digest": committed_subject, "round": 1, "exit_code": 0}
     with pytest.raises(ValueError, match=reason):
         _projections.normalize_host_check_receipt({**check, field: value})
+
+
+def test_host_check_supersession_is_local_to_the_captured_writer_attempt(committed_subject):
+    capture = {"instance": "root/a", "agent_run_id": "current", "round_end_head": committed_subject,
+               "working_tree_dirty": False}
+    check = {"check_id": "pair", "status": "passed", "subject_digest": committed_subject, "round": 1,
+             "writer_leaf": "root/a", "writer_attempt": "current"}
+    manifest = _projections.project_reviewer_factual_manifest(
+        {}, {"path": "root/review"}, workspace_receipts=[capture], dispatch_round=1,
+        host_check_receipts=[check, {**check, "status": "failed"}, {**check, "writer_attempt": "previous"},
+                             {**check, "writer_leaf": "root/b"}],
+    )
+    original, latest = manifest["checks"]
+    assert original["superseded"] and not original["certifies_candidate"]
+    assert latest["status"] == "failed" and not latest.get("superseded")
 
 
 def test_manifest_replay_rejects_bad_checks_and_normalizes_subjects(scoped_evidence_review, committed_subject):

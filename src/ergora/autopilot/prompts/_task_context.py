@@ -143,7 +143,7 @@ def _workspace_receipt_entry(dep: str, nstate: dict[str, Any]) -> dict[str, Any]
         "artifact_uri": art_uri,
         "artifact_sha256": art_sha,
     }
-    entry.update({k: v for k, v in ws_rec.items() if k in ("round_end_head", "round_start_head")})
+    entry.update({k: v for k, v in ws_rec.items() if k in ("round_end_head", "round_start_head", "agent_run_id")})
     if isinstance(ws_rec.get("workspace_repo_view"), dict):
         entry["workspace_repo_view"] = dict(ws_rec["workspace_repo_view"])
     entry["working_tree_dirty"] = not ws_identity.verified_clean(ws_rec)

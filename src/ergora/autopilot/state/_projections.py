@@ -1297,6 +1297,16 @@ def _normalize_host_check_evidence_ref(raw: Any) -> str:
     return canonical
 
 
+def _writer_scope(receipt: dict) -> tuple[str, str] | None:
+    if "writer_leaf" not in receipt and "writer_attempt" not in receipt:
+        return None
+    leaf, attempt = receipt.get("writer_leaf"), receipt.get("writer_attempt")
+    if (not isinstance(leaf, str) or not isinstance(attempt, str)
+            or not leaf or not attempt or any(c.isspace() for c in leaf + attempt)):
+        raise ValueError("Host check requires both writer_leaf and writer_attempt")
+    return leaf, attempt
+
+
 def _normalize_optional_host_check_fields(receipt: dict[str, Any], normalized: dict[str, Any]) -> None:
     if "round" in receipt:
         rec_round = receipt["round"]
@@ -1330,11 +1340,9 @@ def normalize_host_check_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     observed_digest, invalid_digest = _sanitize_subject_digest(receipt.get("subject_digest"))
     if observed_digest is None or invalid_digest:
         raise ValueError(f"Host check receipt requires a valid subject_digest, got {receipt.get('subject_digest')!r}")
-    normalized: dict[str, Any] = {
-        "check_id": check_id,
-        "status": status,
-        "subject_digest": observed_digest,
-    }
+    normalized: dict[str, Any] = {"check_id": check_id, "status": status, "subject_digest": observed_digest}
+    if scope := _writer_scope(receipt):
+        normalized["writer_leaf"], normalized["writer_attempt"] = scope
     if "product_inventory_sha256" in receipt:
         inventory = receipt["product_inventory_sha256"]
         if not isinstance(inventory, str) or not _SHA256_RE.fullmatch(inventory):
@@ -1354,14 +1362,11 @@ def _safe_evidence_ref(
     projection: LeafProjection,
     raw: Any,
 ) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned or len(cleaned) > _MAX_EVIDENCE_REF_LEN or any(ch.isspace() for ch in cleaned):
+    if raw is None:
         return None
     try:
-        canonical = canonical_attachment_path(cleaned, reject_parent=True)
-        if not canonical or not attachment_visible_for_leaf(run, leaf, canonical, projection=projection):
+        canonical = _normalize_host_check_evidence_ref(raw)
+        if not attachment_visible_for_leaf(run, leaf, canonical, projection=projection):
             return None
     except ValueError:
         return None
@@ -1420,17 +1425,11 @@ def _stale_check_reason(
         host_reason := _host_check_invalid_reason(invalid_check_id, status, raw_exit, rec_round, dispatch_round)
     ) is not None:
         return host_reason
-    if candidate_digest is None or observed_digest is None or observed_digest != candidate_digest:
-        return (
-            "missing_candidate_digest"
-            if candidate_digest is None
-            else "invalid_subject_digest"
-            if invalid_digest
-            else "missing_subject_digest"
-            if observed_digest is None
-            else "subject_digest_mismatch"
-        )
-    return None
+    if candidate_digest is None:
+        return "missing_candidate_digest"
+    if observed_digest is None:
+        return "invalid_subject_digest" if invalid_digest else "missing_subject_digest"
+    return "subject_digest_mismatch" if observed_digest != candidate_digest else None
 
 
 def _project_check_receipt(
@@ -1477,51 +1476,48 @@ def _project_check_receipt(
         projected["exit_code"] = raw_exit
     if (ev_ref := _safe_evidence_ref(run, leaf, projection, receipt.get("evidence_ref"))) is not None:
         projected["evidence_ref"] = ev_ref
-    if host_verified and "product_inventory_sha256" in receipt:
-        projected["product_inventory_sha256"] = receipt["product_inventory_sha256"]
+    if host_verified:
+        projected.update({k: receipt[k] for k in ("writer_leaf", "writer_attempt", "product_inventory_sha256") if k in receipt})
     if host_verified and isinstance(receipt.get("diagnostic"), str) and receipt["diagnostic"].strip():
         projected["diagnostic"] = receipt["diagnostic"]
     return projected
 
 
-def _project_checks(
+def _project_host_checks(
     visibility: tuple[dict[str, Any], dict[str, Any], LeafProjection],
-    extra: dict[str, Any],
     candidate: tuple[str | None, bool],
     *,
     host_check_receipts: list[dict[str, Any]],
     dispatch_round: int,
+    workspace: dict,
 ) -> list[dict[str, Any]]:
     projected: list[dict[str, Any]] = []
+    run, leaf, _ = visibility
+    writer = (workspace.get("instance"), workspace.get("agent_run_id"))
+    required = leaf.get("required_host_check")
+    multiple_writers = required and sum(map(ws_identity.is_workspace_leaf, run.get("leaves", ()))) > 1
     if isinstance(host_check_receipts, list):
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, str, tuple[str, str] | None]] = set()
         for item in reversed(host_check_receipts):
             if not isinstance(item, dict):
                 continue
             cid, invalid_id = _sanitize_check_id_checked(item, host_verified=True)
+            scope = _writer_scope(item)
+            if scope is not None and scope != writer:
+                continue
+            if scope is None and multiple_writers and cid == required:
+                continue
             obs_digest, invalid_digest = _sanitize_subject_digest(item.get("subject_digest"))
             superseded = False
             if (type(item.get("round")) is int and item["round"] == dispatch_round
                     and not invalid_id and obs_digest is not None and not invalid_digest):
-                key = (cid, obs_digest)
+                key = (cid, obs_digest, scope)
                 superseded = key in seen
                 seen.add(key)
             projected.append(_project_check_receipt(
                 item, candidate, flags=(True, superseded, dispatch_round), visibility=visibility,
             ))
         projected.reverse()
-    raw_extra = extra.get("check_receipts") if isinstance(extra.get("check_receipts"), list) else extra.get("checks")
-    if isinstance(raw_extra, list):
-        projected.extend(
-            _project_check_receipt(
-                item,
-                candidate,
-                flags=(False, False, dispatch_round),
-                visibility=visibility,
-            )
-            for item in raw_extra
-            if isinstance(item, dict)
-        )
     return projected
 
 
@@ -1676,13 +1672,17 @@ def project_reviewer_factual_manifest(
         subject["test_hygiene"] = hints
     if bundle := reviewer_preflight(run, leaf, ws_list):
         subject["preflight"] = bundle
-    checks = _project_checks(
-        (run, leaf, projection),
-        extra,
-        candidate,
-        host_check_receipts=host_check_receipts,
-        dispatch_round=dispatch_round,
+    visibility = (run, leaf, projection)
+    checks = _project_host_checks(
+        visibility, candidate, workspace=ws_list[-1] if ws_list else {},
+        host_check_receipts=host_check_receipts, dispatch_round=dispatch_round,
     )
+    raw_extra = extra.get("check_receipts") if isinstance(extra.get("check_receipts"), list) else extra.get("checks")
+    if isinstance(raw_extra, list):
+        checks.extend(
+            _project_check_receipt(item, candidate, flags=(False, False, dispatch_round), visibility=visibility)
+            for item in raw_extra if isinstance(item, dict)
+        )
     measurement = extra.get("measurement") if extra.get("measurement") is not None else extra.get("measurement_claims")
     return {
         "contract": contract,

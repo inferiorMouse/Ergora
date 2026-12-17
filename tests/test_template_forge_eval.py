@@ -61,7 +61,8 @@ def _project(receipt):
     assert normalized == receipt
     manifest = _projections.project_reviewer_factual_manifest(
         {}, {"path": "root/adversarial-stress-auditor"}, dispatch_round=2, host_check_receipts=[normalized],
-        workspace_receipts=[{"round_end_head": "a" * 40, "working_tree_dirty": False}],
+        workspace_receipts=[{"instance": "root/author-and-pack", "agent_run_id": "attempt",
+                             "round_end_head": "a" * 40, "working_tree_dirty": False}],
     )
     return manifest["checks"][0]
 
@@ -70,7 +71,9 @@ def test_paired_host_receipt_and_offline_predicate(paired):
     before, after, binding, key, archive = paired
     assert not verify_counterfactual_archive(archive, before, binding, expected_role="before", key=key)
     receipt = host_check_receipt(archive, after, binding, key=key)
-    assert _project(receipt)["certifies_candidate"] is True
+    projected = _project(receipt)
+    assert projected["certifies_candidate"] is True
+    assert projected["writer_leaf"] == binding.leaf and projected["writer_attempt"] == binding.attempt
     assert _project(receipt)["product_inventory_sha256"] == sha256_bytes(canonical_json_bytes(binding.product_inventory))
     assert sha256_bytes(archive) in receipt["diagnostic"]
     with pytest.raises(ValueError, match="after bundle"):
@@ -86,16 +89,19 @@ def test_paired_host_receipt_and_offline_predicate(paired):
         verify_counterfactual_archive(noncanonical, after, binding, expected_role="after", trusted_sha256=sha256_bytes(noncanonical))
 
 
-def test_receipt_uses_verified_inventory_despite_mutation_during_verification(paired):
+def test_receipt_uses_authenticated_binding_despite_mutation_during_verification(paired):
     _, after, binding, key, archive = paired
     verified = sha256_bytes(canonical_json_bytes(binding.product_inventory))
 
     class MutatingStage(StagedWorkflow):
         def digests(self):
             binding.product_inventory["workflow/review/1.0.0"] = "b" * 64
+            object.__setattr__(binding, "leaf", "root/sibling")
+            object.__setattr__(binding, "attempt", "other")
             return super().digests()
 
     receipt = host_check_receipt(archive, MutatingStage(after.candidate, after.deps), binding, key=key)
+    assert receipt["writer_leaf"] == "root/author-and-pack" and receipt["writer_attempt"] == "attempt"
     assert verified != sha256_bytes(canonical_json_bytes(binding.product_inventory))
     assert receipt["status"] == "passed" and receipt["product_inventory_sha256"] == verified
 
@@ -222,7 +228,8 @@ def test_stale_installed_pin_and_unrelated_incumbent_block_launch(paired, tmp_pa
 
 def test_bundle_dependency_and_identity_drift(paired):
     _, after, binding, key, archive = paired
-    for changed in (replace(binding, head="b" * 40), replace(binding, round=3), replace(binding, grader_id="other"),
+    for changed in (replace(binding, leaf="root/sibling"), replace(binding, attempt="other"),
+                    replace(binding, head="b" * 40), replace(binding, round=3), replace(binding, grader_id="other"),
                     replace(binding, product_inventory={"review": "b" * 64})):
         with pytest.raises(ValueError, match="binding mismatch"):
             host_check_receipt(archive, after, changed, key=key)

@@ -110,12 +110,10 @@ def _verify_frozen_leaf_dependencies(
     active = {leaf["path"] for leaf in run["leaves"]}
     if "benchmark" in run["config"].get("loop", {}) and run["leaves"] != resolved:
         raise ValueError("Benchmark leaf permissions or bindings differ from the frozen manifest")
-    resolved_by_path = {leaf["path"]: leaf for leaf in resolved}
-    if active != resolved_by_path.keys():
+    dependencies = {leaf["path"]: leaf["depends_on"] for leaf in resolved}
+    if active != dependencies.keys():
         raise ValueError(f"Autopilot run {run['run_id']} leaves differ from its frozen graph")
-    for saved in run["leaves"]:
-        if "leaf_depends_on" in saved or saved.get("depends_on") != resolved_by_path[saved["path"]]["depends_on"]:
-            raise ValueError(f"Autopilot leaf {saved['path']} dependencies differ from its frozen graph")
+    _admission.verify_leaf_dependencies(run["leaves"], dependencies)
     if complete and isinstance(manifest.get("path"), str):
         _admission.verify_admitted_agent_membership(Path(manifest["path"]).parent, run, resolved, complete=True)
     return resolved

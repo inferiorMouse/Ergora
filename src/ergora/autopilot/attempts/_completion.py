@@ -179,14 +179,19 @@ def required_host_check_failure(run: dict, leaves: Sequence[dict]) -> str | None
         writer = writers[reviewer["path"]]
         if not ws_identity.workspace_authorized(run["config"], writer):
             return f"Required host check {check_id} lacks an authorized workspace writer"
-        receipt = run["node_states"][writer["path"]].get("workspace_receipt") or {}
+        node = run["node_states"][writer["path"]]
+        receipt = node.get("workspace_receipt") or {}
+        if (receipt.get("instance") != writer["path"] or not node.get("last_run_id")
+                or receipt.get("agent_run_id") != node["last_run_id"]):
+            return f"Required host check {check_id} lacks a matching capture for writer {writer['path']}"
         attempt = run["node_states"][reviewer["path"]]["last_run_id"]
         snapshot = _records.frozen_host_checks(run, attempt)
         reviewed = _certifying_check(run, reviewer, receipt, snapshot or [])
         current = _certifying_check(run, reviewer, receipt, run.get("host_check_receipts", []))
         if (reviewed is None or current is None or not reviewed.get("product_inventory_sha256")
+                or reviewed.get("writer_attempt") != current.get("writer_attempt")
                 or reviewed["product_inventory_sha256"] != current.get("product_inventory_sha256")):
-            return f"Required host check {check_id} does not certify the reviewed product for this round and HEAD"
+            return f"Required host check {check_id} does not certify the reviewed product from {writer['path']} at this round and HEAD"
     return None
 
 
@@ -196,8 +201,11 @@ def _certifying_check(run: dict, reviewer: dict, receipt: dict, checks: list[dic
     manifest = _projections.project_reviewer_factual_manifest(
         run, reviewer, workspace_receipts=[receipt], dispatch_round=run["round"], host_check_receipts=checks,
     )
-    return next((row for row in manifest["checks"] if row["check_id"] == reviewer["required_host_check"]
-                 and row["certifies_candidate"] and row["subject_digest"] == receipt["round_end_head"]), None)
+    # A run-wide check and a writer-bound check cannot stand in for each other.
+    active = [row for row in manifest["checks"] if row["check_id"] == reviewer["required_host_check"]
+              and row.get("provenance") == "host_verified" and not row.get("superseded")
+              and row["subject_digest"] == receipt["round_end_head"]]
+    return active[0] if len(active) == 1 and active[0]["certifies_candidate"] else None
 
 
 def verify_completed_acceptance_command(
