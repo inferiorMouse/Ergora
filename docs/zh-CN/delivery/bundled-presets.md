@@ -29,11 +29,11 @@
 
 **同类排查** 使用 `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` 和 `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`。七项预设中仅模板工坊声明此检查。结算和完成复核共用写入节点解析逻辑。选择性重跑和节点重跑都核对保留的审查，回滚则重置所有节点。对照两种 RSI 构建入口和回执生成、投影、完成复核路径，未发现其他受影响的同类问题。
 
-### R3 评审修复
+### R3 和 R4 评审修复
 
-派发和验收使用冻结清单展开后的依赖列表，逐项核对每个已保存节点的 `depends_on`，再解析审查者的上游写入节点。宿主从认证归档提取 `writer_leaf` 和 `writer_attempt`，对照工作区回执的 `instance` 和 `agent_run_id`。运行包含多个写入节点时，必需检查须明确绑定写入节点和尝试。只有同一范围内的后续回执才能取代先前记录。
+派发、验收、交接导出和检查均对照冻结清单展开后的依赖列表，逐项核对已保存节点的 `depends_on`。若已保存节点含有 `leaf_depends_on`，系统会在解析上游写入节点前拒绝该记录。宿主从认证归档提取 `writer_leaf` 和 `writer_attempt`，对照工作区回执的 `instance` 和 `agent_run_id`。每项必需检查都须绑定这两个字段，即使唯一的写入节点在同轮、同一 HEAD 上重试。普通检查仍可适用于整个运行。只有同一范围内的后续回执才能取代先前记录。
 
-运行 `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge'` 检查人工批准前的依赖篡改，以及两个模板工坊分支共用 HEAD 时的延迟失败和独立清单。
+运行 `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge or single_forge'` 检查批准和交接期间的依赖篡改、共用 HEAD 的分支出现延迟失败、回执缺少绑定以及写入节点重试。
 
 ## 测试治理第一阶段
 

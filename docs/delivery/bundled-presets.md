@@ -29,11 +29,11 @@ Regression fixtures cover two-branch compilation, partial revisions, the launch 
 
 **Sibling Sweep** used `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` and `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`. Of seven presets, only Forge declares this check. Settlement and completion share the writer resolver. Selective and node revisions check retained reviews, while rollback resets every leaf. Both RSI builder paths and the receipt producer, projection and completion checks were compared. No additional affected siblings were found.
 
-### R3 review fixes
+### R3 and R4 review fixes
 
-Dispatch and acceptance compare each saved `depends_on` list with the flattened frozen manifest before resolving the upstream writer. The host extracts `writer_leaf` and `writer_attempt` from the authenticated archive and checks them against the workspace receipt’s `instance` and `agent_run_id`. Required checks in multi-writer runs need both fields. Only a later receipt in the same scope can supersede an earlier one.
+Dispatch, acceptance, handoff export and inspection compare each saved `depends_on` list with the flattened frozen manifest. They reject any `leaf_depends_on` key on a saved leaf before resolving the upstream writer. The host extracts `writer_leaf` and `writer_attempt` from the authenticated archive and checks them against the workspace receipt’s `instance` and `agent_run_id`. Every required check needs both fields, even for a single writer retrying in the same round at the same HEAD. Ordinary checks can still apply to the entire run. Only a later receipt in the same scope can supersede an earlier one.
 
-Run `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge'` to exercise dependency tampering before manual approval and two Forge branches sharing a HEAD with a late failure or independent inventories.
+Run `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge or single_forge'` to exercise dependency tampering during approval and handoff, late failures across branches sharing a HEAD, unscoped checks and writer retries.
 
 ## Test governance Phase 1
 

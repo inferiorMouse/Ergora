@@ -1492,10 +1492,9 @@ def _project_host_checks(
     workspace: dict,
 ) -> list[dict[str, Any]]:
     projected: list[dict[str, Any]] = []
-    run, leaf, _ = visibility
     writer = (workspace.get("instance"), workspace.get("agent_run_id"))
+    _, leaf, _ = visibility
     required = leaf.get("required_host_check")
-    multiple_writers = required and sum(map(ws_identity.is_workspace_leaf, run.get("leaves", ()))) > 1
     if isinstance(host_check_receipts, list):
         seen: set[tuple[str, str, tuple[str, str] | None]] = set()
         for item in reversed(host_check_receipts):
@@ -1505,12 +1504,14 @@ def _project_host_checks(
             scope = _writer_scope(item)
             if scope is not None and scope != writer:
                 continue
-            if scope is None and multiple_writers and cid == required:
-                continue
             obs_digest, invalid_digest = _sanitize_subject_digest(item.get("subject_digest"))
+            raw_round = item.get("round")
+            rec_round = raw_round if type(raw_round) is int else None
+            if scope is None and cid == required:
+                projected.append(_stale_check_entry(cid, "missing_writer_scope", candidate[0], obs_digest, rec_round))
+                continue
             superseded = False
-            if (type(item.get("round")) is int and item["round"] == dispatch_round
-                    and not invalid_id and obs_digest is not None and not invalid_digest):
+            if rec_round == dispatch_round and not invalid_id and obs_digest is not None and not invalid_digest:
                 key = (cid, obs_digest, scope)
                 superseded = key in seen
                 seen.add(key)

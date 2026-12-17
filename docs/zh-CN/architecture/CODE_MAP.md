@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`290` 个文件（`108,684` 行）
+- **追踪 Python 模块**：`290` 个文件（`108,685` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（4 个文件，33 行）
@@ -196,19 +196,19 @@
 - **`src/ergora/autopilot/dispatch/_invocation.py`**（546 行）
   - 公开符号：`execute_dispatch_unlocked()` (L498)
 
-## `autopilot/exports`（5 个文件，1,311 行）
+## `autopilot/exports`（5 个文件，1,309 行）
 
 - **`src/ergora/autopilot/exports/_handoff_acceptance.py`**（214 行）
   - 公开符号：`handoff_approval()` (L125)
 - **`src/ergora/autopilot/exports/_handoff_evidence.py`**（339 行）
 - **`src/ergora/autopilot/exports/_handoff_files.py`**（228 行）
 - **`src/ergora/autopilot/exports/_handoff_payloads.py`**（236 行）
-- **`src/ergora/autopilot/exports/_handoff_receipts.py`**（294 行）
+- **`src/ergora/autopilot/exports/_handoff_receipts.py`**（292 行）
 
-## `autopilot/inputs`（9 个文件，3,854 行）
+## `autopilot/inputs`（9 个文件，3,856 行）
 
-- **`src/ergora/autopilot/inputs/_admission.py`**（648 行）
-  - 公开符号：`build_advisory_blocker_item()` (L31), `evaluate_evidence_trust()` (L144), `evaluate_run_evidence_trust()` (L179), `admission_report()` (L207), `frozen_review_requirement()` (L273), `require_unique_leaf_paths()` (L282)，…（另 15 项）
+- **`src/ergora/autopilot/inputs/_admission.py`**（650 行）
+  - 公开符号：`build_advisory_blocker_item()` (L32), `evaluate_evidence_trust()` (L145), `evaluate_run_evidence_trust()` (L180), `admission_report()` (L208), `frozen_review_requirement()` (L274), `require_unique_leaf_paths()` (L283)，…（另 15 项）
 - **`src/ergora/autopilot/inputs/_grants.py`**（221 行）
   - 公开符号：`spilled_context()` (L25), `spilled_evidence()` (L34), `external_context()` (L76), `register_spilled_upstream()` (L95), `verify_spilled_upstream_grants()` (L166), `verify_workspace_artifact_grants()` (L190)
 - **`src/ergora/autopilot/inputs/_patches.py`**（275 行）
@@ -279,7 +279,7 @@
 - **`src/ergora/autopilot/settlement/_settlement.py`**（307 行）
   - 公开符号：`record_reconciliation()` (L23), `verify_settled_incumbent()` (L144), `finish_round_or_loop()` (L215), `diagnostic_pending()` (L283), `diagnostic_exit()` (L294)
 
-## `autopilot/state`（9 个文件，4,500 行）
+## `autopilot/state`（9 个文件，4,501 行）
 
 - **`src/ergora/autopilot/state/_checkpoints.py`**（311 行）
   - 公开符号：`resolve_checkpoint_target()` (L21), `resolve_checkpoint_map()` (L41), `gate_for_leaf()` (L59), `external_action()` (L66), `action_digest()` (L74), `require_action_approval()` (L78)，…（另 11 项）
@@ -289,7 +289,7 @@
   - 公开符号：`split_attachment()` (L18), `task_mcp_parts()` (L35), `publish()` (L52), `compact()` (L61), `expand()` (L70)
 - **`src/ergora/autopilot/state/_owner_receipts.py`**（414 行）
   - 公开符号：`clock_domain()` (L32), `admission_clock()` (L76), `require_manual_final()` (L92), `admit()` (L97), `require_clock()` (L115), `history()` (L120)，…（另 6 项）
-- **`src/ergora/autopilot/state/_projections.py`**（1773 行）
+- **`src/ergora/autopilot/state/_projections.py`**（1774 行）
   - 公开符号：`feedback_note_visible_for_reviewer()` (L147), `render_advisory_blocker_lines()` (L159), `dispatch_notes()` (L173), `reviewer_feedback_guard()` (L182), `render_factual_tail_lines()` (L193), `render_factual_tail_bytes()` (L212)，…（另 32 项）
 - **`src/ergora/autopilot/state/_records.py`**（134 行）
   - 公开符号：`class StaleEpochError` (L21), `retry_stale_epoch()` (L26), `check_stop()` (L38), `database()` (L53), `admission()` (L59), `projection()` (L67)，…（另 4 项）

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -444,9 +445,10 @@ def verify_admitted_agent_membership(
         )
 
 
-def verify_leaf_dependencies(leaves: list[dict], dependencies: dict[str, list[str]]) -> None:
+def verify_leaf_dependencies(leaves: list[dict], dependencies: Mapping[str, list[str] | None]) -> None:
     for leaf in leaves:
-        if "leaf_depends_on" in leaf or leaf.get("depends_on") != dependencies[leaf["path"]]:
+        expected = dependencies[leaf["path"]]
+        if "leaf_depends_on" in leaf or expected is None or leaf.get("depends_on") != expected:
             raise ValueError(f"Autopilot leaf {leaf['path']} dependencies differ from its frozen graph")
 
 

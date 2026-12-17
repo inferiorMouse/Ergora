@@ -3117,7 +3117,8 @@ def joined_leaves():
         "read": ["workspace"], "write": ["workspace"], "shell": True, "network": False,
     })
     analyst = _leaf("analyst", "analyst", "root/writer", permissions={"read": ["workspace"], "write": []})
-    reviewer = _leaf("review", "reviewer", "root/analyst", permissions={"read": ["workspace"], "write": []})
+    reviewer = _leaf("review", "reviewer", "root/analyst", review_requirement="required",
+                     permissions={"read": ["workspace"], "write": []})
     manifest = {
         "root/writer": dict(writer),
         "root/analyst": {**analyst, "depends_on": ["root/writer_join"], "leaf_depends_on": ["root/writer"]},
@@ -3219,7 +3220,9 @@ def test_join_handoff_checks_factual_task_and_transitive_writer_before_acceptanc
         ):
             original = _original_leaf(leaf, attempt, source, result, content, opening.shared_size)
             attempts[leaf["path"]], reports[leaf["path"]] = _native_attempt(run, original)
-        return _handoff_receipts._verified_leaf_results(verification, run["leaves"], manifest, reports)
+        run["acceptance_report"] = {"leaf_results": list(reports.values())}
+        _, receipts = _handoff_receipts._verify_all_leaf_receipts(verification, manifest)
+        return receipts
 
     with pytest.raises(ValueError, match="differs from its generated parameters or upstream evidence"):
         replay(bad_task)
@@ -3230,7 +3233,7 @@ def test_join_handoff_checks_factual_task_and_transitive_writer_before_acceptanc
         with pytest.raises(ValueError, match="differs from verified capture sidecar"):
             replay(clean_task)
     analyst["depends_on"] = []
-    with pytest.raises(ValueError, match="dependencies differ from frozen manifest"):
+    with pytest.raises(ValueError, match="root/analyst dependencies differ from its frozen graph"):
         replay(clean_task)
 
 

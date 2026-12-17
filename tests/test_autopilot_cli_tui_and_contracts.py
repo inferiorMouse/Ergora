@@ -2930,7 +2930,7 @@ def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(t
         mixed_calls.append((attempt["round"], attempt["leaf"]["path"]))
         if attempt["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "result": {"summary": "blocked", "verdict": "request-changes"}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_check(head))
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         return {"status": "succeeded", "result": {"summary": "authored"}}
 
     mixed_run = engine.start_run(
@@ -2964,7 +2964,7 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
         if attempt["leaf"]["role"] == "reviewer":
             verdict = "request-changes" if attempt["round"] == 1 else "approve"
             return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} verdict", "verdict": verdict}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_check(head, attempt["round"]))
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} proposal"}}
 
     run = engine.start_run(
@@ -3116,7 +3116,7 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
                     },
                 }
             return {"status": "succeeded", "result": {"summary": "Fix verified", "decision": "approve", "artifacts": {"response": "OK"}}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_check(head, attempt["round"]))
+        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         return {"status": "succeeded", "result": {"summary": f"proposal r{attempt['round']}"}}
 
     run = engine.start_run(

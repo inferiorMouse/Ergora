@@ -189,7 +189,6 @@ def required_host_check_failure(run: dict, leaves: Sequence[dict]) -> str | None
         reviewed = _certifying_check(run, reviewer, receipt, snapshot or [])
         current = _certifying_check(run, reviewer, receipt, run.get("host_check_receipts", []))
         if (reviewed is None or current is None or not reviewed.get("product_inventory_sha256")
-                or reviewed.get("writer_attempt") != current.get("writer_attempt")
                 or reviewed["product_inventory_sha256"] != current.get("product_inventory_sha256")):
             return f"Required host check {check_id} does not certify the reviewed product from {writer['path']} at this round and HEAD"
     return None
@@ -201,9 +200,10 @@ def _certifying_check(run: dict, reviewer: dict, receipt: dict, checks: list[dic
     manifest = _projections.project_reviewer_factual_manifest(
         run, reviewer, workspace_receipts=[receipt], dispatch_round=run["round"], host_check_receipts=checks,
     )
-    # A run-wide check and a writer-bound check cannot stand in for each other.
     active = [row for row in manifest["checks"] if row["check_id"] == reviewer["required_host_check"]
               and row.get("provenance") == "host_verified" and not row.get("superseded")
+              and row.get("writer_leaf") == receipt["instance"]
+              and row.get("writer_attempt") == receipt["agent_run_id"]
               and row["subject_digest"] == receipt["round_end_head"]]
     return active[0] if len(active) == 1 and active[0]["certifies_candidate"] else None
 

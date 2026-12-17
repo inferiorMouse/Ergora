@@ -43,6 +43,11 @@ def forge_check(head, number=1, **changes):
             "status": "passed", "exit_code": 0, "product_inventory_sha256": DEMO_SOURCE_SHA, **changes}
 
 
+def forge_writer_check(req, head, **changes):
+    return forge_check(head, req["round"], writer_leaf=req["leaf"]["path"],
+                       writer_attempt=req["agent_run_id"], **changes)
+
+
 def report_document(**updates):
     return {"artifacts": {"response": json.dumps({**json.loads(REPORT_RESPONSE), **updates})}}
 

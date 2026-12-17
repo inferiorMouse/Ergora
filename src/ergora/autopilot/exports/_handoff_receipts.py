@@ -161,7 +161,7 @@ def _verify_manifest_leaf_binding(
 def _verify_all_leaf_receipts(
     verify_ctx: _LeafVerificationContext,
     manifest_agents: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     run = verify_ctx.run
     report = run["acceptance_report"]
     leaves = run.get("leaves")
@@ -171,6 +171,9 @@ def _verify_all_leaf_receipts(
     expected_nodes = _verify_manifest_leaf_binding(
         leaves, manifest_agents, str(run["run_id"])
     )
+    _admission.verify_leaf_dependencies(leaves, {
+        path: inst.get("leaf_depends_on", inst.get("depends_on")) for path, inst in manifest_agents.items()
+    })
     row_by_node: dict[str, dict[str, Any]] = {}
     for row in report_rows:
         if not isinstance(row, dict) or not isinstance(row.get("node"), str) or row["node"] in row_by_node:
@@ -179,7 +182,7 @@ def _verify_all_leaf_receipts(
     if set(row_by_node) != set(expected_nodes):
         raise ValueError(f"Autopilot run {run['run_id']} acceptance_report leaf set does not match workflow leaves")
 
-    return _verified_leaf_results(verify_ctx, leaves, manifest_agents, row_by_node)
+    return leaves, _verified_leaf_results(verify_ctx, leaves, manifest_agents, row_by_node)
 
 
 def _verified_leaf_results(
@@ -191,13 +194,7 @@ def _verified_leaf_results(
         for leaf in leaves
     }
     for leaf in leaves:
-        inst = manifest_agents[leaf["path"]]
-        paths = inst.get("leaf_depends_on", inst.get("depends_on"))
-        if leaf.get("depends_on") != paths:
-            raise ValueError(
-                f"Autopilot run {verify_ctx.run['run_id']} leaf {leaf['path']} dependencies differ from frozen manifest"
-            )
-        _verify_dependencies(verify_ctx, leaf, inst, originals)
+        _verify_dependencies(verify_ctx, leaf, manifest_agents[leaf["path"]], originals)
     return [item.receipt for item in originals.values()]
 
 
@@ -277,10 +274,11 @@ def _verify_live_run_for_handoff(
     context = _LeafVerificationContext(state, run, trust, owner_backed=owner_head is not None)
     manifest_agents, _ = _handoff_acceptance._verify_manifest_on_disk(run_dir, run)
     _progression.verify_benchmark_history(state, run_dir, run)
-    verified_receipts = _verify_all_leaf_receipts(context, manifest_agents)
+    leaves, verified_receipts = _verify_all_leaf_receipts(context, manifest_agents)
     _admission.verify_admitted_agent_membership(run_dir, run, list(manifest_agents.values()), complete=True)
     decision = _completion.verify_completed_final_decision(
-        run_dir, run, leaves=run["leaves"], verified_receipts=verified_receipts, policy=_completion.ApprovalPolicy(manifest_agents, approval=approval),
+        run_dir, run, leaves=leaves, verified_receipts=verified_receipts,
+        policy=_completion.ApprovalPolicy(manifest_agents, approval=approval),
     )
     if owner_head is not None and decision.source != "human_final_accept":
         raise ValueError("An owner-backed handoff requires human final acceptance")

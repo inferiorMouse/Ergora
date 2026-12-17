@@ -1341,10 +1341,15 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
         options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if variant == "template-forge":
         config["workspace_dir"] = str(repo)
-        options = engine.StartOptions(auto_advance=False, clock=options.clock)
-        admitted = engine.start_run(state, raw_config=config, options=options)
-        engine.record_host_check_receipt(state, admitted["run_id"], persistence.forge_check(head))
-        run = engine.advance_run(state, admitted["run_id"], clock=options.clock)
+        writer = "root/author-and-pack"
+        config["checkpoints"] = {writer: {"mode": "human", "when": "after"}}
+        paused = engine.start_run(state, raw_config=config, options=options)
+        capture = paused["node_states"][writer]["workspace_receipt"]
+        check = persistence.forge_check(head, writer_leaf=writer, writer_attempt=capture["agent_run_id"])
+        engine.record_host_check_receipt(state, paused["run_id"], check)
+        run = engine.decide_run(state, paused["run_id"], "approve", engine.DecisionOptions(
+            expected_decision_id=paused["pending_decision"]["decision_id"], clock=options.clock,
+        ))
     else:
         config["mode"] = "text-only"
         run = engine.start_run(state, raw_config=config, options=options)
