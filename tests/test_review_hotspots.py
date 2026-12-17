@@ -14,6 +14,7 @@ import time
 import warnings
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -350,6 +351,30 @@ def test_real_review_packet_integration_preserves_packet_and_sha256(tmp_path: Pa
     assert (state.root / "review-hotspots" / identity["operation_id"] / "intent.json").is_file()
     assert packet_json_path.read_bytes() == before_bytes
     assert subprocess.check_output(["git", "status", "--porcelain"], cwd=repo) == b""
+
+
+@pytest.mark.parametrize("width", [2, 0, None])
+def test_hotspot_worker_completes_utf8_frame_or_reports_stalled_pipe(tmp_path, monkeypatch, width):
+    from ergora.review import hotspot_tool
+
+    output = bytearray()
+
+    def write(data):
+        if width is None:
+            return None
+        output.extend(data[:width])
+        return min(width, len(data))
+
+    (tmp_path / "packet.json").write_bytes(b"{}")
+    monkeypatch.setattr(sys, "argv", ["hotspots", str(tmp_path), "a" * 64])
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=SimpleNamespace(write=write)))
+    monkeypatch.setattr(hotspot_tool, "render", lambda directory, sha256: '{"name":"函数"}')
+    if width:
+        hotspot_tool.main()
+        assert output == '{"name":"函数"}\n'.encode()
+    else:
+        with pytest.raises(OSError, match="No progress"):
+            hotspot_tool.main()
 
 
 def test_adversarial_dos_malformed_sources_status_invariants_and_surrogates():

@@ -9,6 +9,7 @@ from pathlib import Path
 from ergora._paths import IMPORT_ROOT
 from ergora.review import hotspots, packets
 from ergora.runtime.process import processes
+from ergora.stdio import emit_utf8
 from ergora.storage.assets import (
     canonical_json_bytes,
     check_input_path,
@@ -47,7 +48,7 @@ def main() -> None:
     selection = _selection({"directory": sys.argv[1], "packet_sha256": sys.argv[2]})
     directory = Path(selection["directory"])
     check_input_path(directory / "packet.json", directory)
-    sys.stdout.buffer.write((render(directory, sha256=selection["packet_sha256"]) + "\n").encode("utf-8"))
+    emit_utf8(render(directory, sha256=selection["packet_sha256"]) + "\n")
 
 
 def _selection(request):

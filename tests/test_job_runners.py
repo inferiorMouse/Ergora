@@ -688,7 +688,7 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     from ergora.runtime.jobs import isolation
 
     digest = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
-    spec = JobSpec("run", "job", (sys.executable, "-I", "-c", "pass"), 10, kind="blackbox_node/v1",
+    spec = JobSpec("run", "job", (sys.executable, "-I", "-B", "-c", "pass"), 10, kind="blackbox_node/v1",
                    executable_sha256=digest)
     monkeypatch.setattr(isolation.landlock, "probe_landlock",
                         lambda: SimpleNamespace(supported=True, abi_version=4, handled_access_fs=0x7FFF))
@@ -709,7 +709,9 @@ def test_blackbox_pinned_executable_probes_memfd_exec_and_falls_back_to_landlock
     controls = json.loads((folder / "isolation.json").read_bytes())
     assert controls["effective_isolation"] == "landlock" and controls["confinement_enforced"] is True
     assert len(probes) == 2 and probes[0][0] == "/usr/bin/bwrap" and probes[1][0] == sys.executable
-    assert all(argv[3] == local_worker._PINNED_LINUX and argv[4] == digest for _, argv in probes)
+    launcher = (sys.executable, "-I", "-B", "-c", local_worker._PINNED_LINUX, digest)
+    assert all(argv == (*launcher, sys.executable, "-I", "-B", "-c", "pass") for _, argv in probes)
+    assert command[command.index("--") + 1:][:len(launcher)] == launcher
     assert command[:4] == (sys.executable, "-I", "-B", isolation.landlock.__file__)
 
 

@@ -1322,14 +1322,17 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     assert graph_contracts.compiled_semantic_summary(composition)["trial_slots"] == roles
     historical = {key: value for key, value in composition.items() if key != "trial_roles"}
     replay = engine._admission_stub_run({}, leaves, admission={"coverage": {"kind": "custom-unclassified"}})
+    replay["workflow"] = composition["root"]
     _admission.verify_manifest_roles(historical, replay, leaves)
     assert _rounds.trial_slots(replay) is None
     assert not _views.is_round_planner(replay, leaves[0])
     inferred = engine._admission_stub_run({}, leaves, admission={})
+    inferred["workflow"] = composition["root"]
     engine._admit_topology(inferred, historical, {})
     assert inferred["admission"]["trial_roles"] == roles
     _admission.verify_manifest_roles(historical, inferred, leaves)
     run = engine._admission_stub_run({}, leaves, admission={})
+    run["workflow"] = composition["root"]
     slots, kind = engine._admit_topology(run, composition, {})
     assert slots == _rounds.trial_slots(run) and kind == "optimization-loop"
     assert run["admission"]["trial_roles"] == roles

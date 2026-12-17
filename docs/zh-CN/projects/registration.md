@@ -61,7 +61,7 @@ ergora project registration my-project
 
 每项检查声明 `format: "fixed-text-observations"`、`coverage` 义务、`entrypoint`、精确 `candidate_paths`、包含唯一 `id`/`input`/`expected` 的 `cases` 以及 1–60 秒的 `wall_seconds`。其 `source` 含 `files`（将普通相对路径映射到完整 UTF-8 `text`、原始 `sha256` 与 `executable_bits`）及既有文件清单 `digest`；`runtime` 将 `executable` 固定为所选安装的 `.venv/bin/python`、规范 `resolved` 目标及完整二进制 `sha256`。登记会校验这些身份并冻结完整声明，候选代码不能替换脚本或预期值。
 
-支持范围为使用 Python 标准库的受信任本地 CPU 文本观察。执行器从候选 Git 对象直接读取每个精确选中文件，保留完整 UTF-8/CRLF、blob 身份与文件模式，并以 `-I -S INPUT_PATH RESULT_PATH` 调用冻结入口；输入包含原主题、候选材料与用例输入，结果必须仅含 `observations: [{"case_id": "CASE", "value": VALUE}]`。预期值保留在可信比对所有者处。每项检查与每个用例均为强制项；常规候选自定义测试、范围/基线门禁与独立审查照常执行。
+支持范围为使用 Python 标准库的受信任本地 CPU 文本观察。执行器从候选 Git 对象直接读取每个精确选中文件，保留完整 UTF-8/CRLF、blob 身份与文件模式，并以 `-I -B -S ENTRYPOINT INPUT_PATH RESULT_PATH` 调用冻结入口。输入包含原主题、候选材料与用例输入，结果必须仅含 `observations: [{"case_id": "CASE", "value": VALUE}]`。预期值保留在可信比对所有者处。每项检查与每个用例均为强制项；常规候选自定义测试、范围/基线门禁与独立审查照常执行。
 
 结构化输入、预期值与观察值支持 null、布尔、Unicode 字符串、数组、字符串键对象以及 `-(2**53-1)` 至 `2**53-1` 范围内的精确整数。布尔与整数区分；对象键序无关，数组有序，整数 `-0` 等于 `0`。浮点数、小数/指数记法、非有限数与未配对代理项均显式失败。源码与候选文件正文保持原文本，不作此数值解释。
 

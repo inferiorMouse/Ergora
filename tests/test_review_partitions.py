@@ -13,6 +13,7 @@ from fixtures.review_support import packet_git as git
 from jsonschema import Draft202012Validator
 
 from ergora._paths import DATA_ROOT
+from ergora.autopilot.policy import slice_metrics
 from ergora.interfaces import cli
 from ergora.review import packets, partitions, topology
 
@@ -94,6 +95,37 @@ def test_plan_reproduces_candidate_tree_and_binds_sorted_inventory(tmp_path, fmt
         assert len(payload) == group["totals"]["diff_bytes"]
         git(repo, "apply", "--cached", input=payload)
     assert git(repo, "write-tree") == git(repo, "rev-parse", head + "^{tree}")
+
+
+@pytest.mark.parametrize("pattern", ["*.json", "*"])
+def test_plan_and_slice_metrics_classify_committed_text_tests_and_links(tmp_path, pattern):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {".gitattributes": f"{pattern} -diff\n", "ruff.schema.json": "old\nunchanged\n",
+                            "gone.json": "a\nb", "was-binary.json": b"\0", "before.json": "same"})
+    (repo / "before.json").rename(repo / "renamed.json")
+    _snapshot(repo, {"src/tests.rs": "test1\n", "src/api_tests.rs": "test2\n",
+                     "ruff.schema.json": "新\nunchanged\n", "gone.json": None, "was-binary.json": "text",
+                     "new.json": "α\nβ", "nul.json": b"x\0y", "invalid.json": b"\xff"})
+    target = git(repo, "hash-object", "-w", "--stdin", input=b"../skills").decode().strip()
+    git(repo, "update-index", "--add", "--cacheinfo", f"120000,{target},.agents/skills")
+    head = commit(repo, "link")
+    (repo / "ruff.schema.json").write_bytes(b"\0")
+    (repo / "nul.json").write_text("worktree")
+    data = _plan(repo, base, head, tmp_path / "plan")
+    changes = {item["new_path"] or item["old_path"]: item for item in data["changes"]}
+    assert {name: item["category"] for name, item in changes.items()} == {
+        "src/tests.rs": "test", "src/api_tests.rs": "test", ".agents/skills": "docs_config",
+        "ruff.schema.json": "docs_config", "new.json": "docs_config", "gone.json": "docs_config",
+        "renamed.json": "rename_only",
+        "nul.json": "binary", "invalid.json": "binary", "was-binary.json": "binary",
+    }
+    assert "ruff.schema.json: binary" not in data["limitations"]
+    assert ".agents/skills: symlink" in data["limitations"]
+    metrics = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), start=base, baseline=base, head=head)
+    row = metrics["round"]
+    assert row["test_added"] == 2 and row["prod_changed"] == 0
+    assert row["docs_config"] == 7 and row["binary_files"] == 3
+    assert row["patch_bytes"] == len(git(repo, "diff", "--binary", "--full-index", base, head))
 
 
 @pytest.mark.parametrize("count,size", [(505, 10), (2, 2_600_000)])
@@ -183,7 +215,7 @@ def test_cycles_config_and_import_order_with_static_signatures(tmp_path, limits,
     assert all(any(name in note for note in index["limitations"]) for name in ("broken.py", "large.py"))
 
 
-@pytest.mark.parametrize("name", ["test_alpha.go", "alpha_test.rs"])
+@pytest.mark.parametrize("name", ["test_alpha.go", "alpha_test.rs", "alpha_tests.rs"])
 def test_soft_pairing_and_deterministic_byte_ceilings(tmp_path, name):
     repo = _repository(tmp_path)
     base = _snapshot(repo, {"README": "start"})

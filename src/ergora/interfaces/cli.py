@@ -45,6 +45,7 @@ from ergora.agents.checks import check_operations
 from ergora.agents.sessions import continuations, session_dispatch, session_records
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
+from ergora.stdio import emit_utf8, write_utf8
 from ergora.storage.state import State, resolve_home
 from ergora.storage.urls import direct_https, parse_http_url
 
@@ -883,7 +884,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _emit(output, code: int = 0) -> int:
-    print(json.dumps(output, ensure_ascii=False, indent=2))
+    emit_utf8(json.dumps(output, ensure_ascii=False, indent=2) + "\n")
     return code
 
 
@@ -894,7 +895,7 @@ def _read_utf8_json(path: Path):
 def _handle_review(args) -> int:
     output = review_cli.handle_review(args)
     if isinstance(output, str):
-        print(output, end="")
+        emit_utf8(output)
         return 0
     return _emit(output)
 
@@ -1658,15 +1659,13 @@ class _GuardedStdout:
             return len(data)
 
     def write_utf8(self, data: bytes) -> None:
-        """Keep experiment output independent of the process text encoding."""
+        """Keep command output independent of the process text encoding."""
         if self._broken:
             return
-        buffer = getattr(self._stream, "buffer", None)
-        if buffer is None:
-            self.write(data.decode("utf-8"))
-            return
         try:
-            exp_cli.write_all(buffer, data)
+            write_utf8(self._stream, data)
+            if self.interactive:
+                self._stream.flush()
         except OSError as error:
             self._handle_error(error)
 

@@ -35,6 +35,7 @@ from ergora.execution.registered import (
     write,
 )
 from ergora.runtime.process import processes
+from ergora.stdio import emit_utf8
 from ergora.storage.assets import canonical_sha256 as canonical_sha
 from ergora.storage.file_exchange import MAX_RECEIPT_BYTES, FileAdapter, publish, read_raw
 
@@ -463,7 +464,7 @@ def main() -> None:
     payload = json.load(sys.stdin)
     job = load_job(Path(payload['request']), Path(payload['home']))
     require(all(payload[key] == value for key, value in job.identity.items()), 'Budget owner received a different original job')
-    print(json.dumps(job.own(), ensure_ascii=False, allow_nan=False))
+    emit_utf8(json.dumps(job.own(), ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def process(path: Path, home: Path) -> dict:
@@ -522,4 +523,4 @@ def serve(home: Path, request: Path | None = None) -> dict | None:
 def worker_main() -> None:
     options = json.load(sys.stdin)
     result = serve(Path(options['home']), Path(options['request']) if options['request'] else None)
-    print(json.dumps(result, allow_nan=False))
+    emit_utf8(json.dumps(result, allow_nan=False) + "\n")

@@ -6,6 +6,8 @@ Before editing, check the [rules](../AGENTS.md), plan and active delivery agains
 
 ## Active delivery
 
+[Part B](delivery/foundation-hardening.md#part-b) fixes Git grep resumption, UTF-8 output, isolated Python bytecode and change classification. All 819 selected tests passed.
+
 [Step 8B R4](delivery/bundled-presets.md#step-8b) verifies handoff dependencies against the frozen graph. Every required host check binds to the captured writer attempt. Partial reruns refresh required host reviews. Live model quality and transfer remain open.
 
 [Tiered engineering review](delivery/graph-execution.md#tiered-engineering-review) passed all 1,282 tests across nine suites after R3 fixes for standalone reports, loop admission, checkpoint recovery and CLI output. Live measurements remain open.

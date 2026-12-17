@@ -14,6 +14,16 @@ from ergora._paths import IMPORT_ROOT
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Candidate process supervision requires Linux')
 
 
+def test_fixed_check_runs_without_bytecode_or_site(tmp_path):
+    from ergora.execution import verification
+
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'check.py').write_text('import sys; print(sys.flags.isolated, sys.dont_write_bytecode, sys.flags.no_site)')
+    check = {'runtime': {'executable': sys.executable}, 'entrypoint': 'check.py'}
+    assert subprocess.check_output(verification.process_command(check, tmp_path)) == b'1 True 1\n'
+
+
 def _monitor_frame(tmp_path, *, cutoff_seconds=1.25, timeout=1.25):
     runtime = tmp_path / 'runtime'
     folder = runtime / 'processes' / ('af-oracle-' + '8' * 64 + '-' + '9' * 64)

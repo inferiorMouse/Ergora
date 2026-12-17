@@ -12,6 +12,7 @@ from ergora.execution import fixed_checks, verification
 from ergora.execution.fixed_check_jobs import CandidateCheckJob
 from ergora.execution.registered import STATE, Blocked, candidate_check_gate, require
 from ergora.runtime import budget_clock
+from ergora.stdio import emit_utf8
 from ergora.storage.assets import canonical_sha256 as canonical_sha
 from ergora.storage.file_exchange import FileAdapter, publish
 from ergora.storage.git import GitMaterials
@@ -252,6 +253,6 @@ def main() -> None:
     try:
         payload = json.load(sys.stdin)
         result = asyncio.run(_operate(payload))
-        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        emit_utf8(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")
     except (Blocked, OSError, ValueError, KeyError, TypeError) as error:
         raise SystemExit('BLOCKED: ' + str(error)) from error

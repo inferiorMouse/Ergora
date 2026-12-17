@@ -10,6 +10,7 @@ import yaml
 
 from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
 from ergora.operations import experience
+from ergora.stdio import emit_utf8
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, read_regular_bytes
@@ -236,24 +237,6 @@ def _write_receipt(path, encoded):
                     raise ValueError("Receipt output already exists with different content") from None
 
 
-def write_all(buffer, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        written = buffer.write(view)
-        if not written:
-            raise OSError("No progress writing to stdout")
-        view = view[written:]
-
-
-def _emit_utf8(encoded):
-    if write_utf8 := getattr(sys.stdout, "write_utf8", None):
-        write_utf8(encoded)
-    elif buffer := getattr(sys.stdout, "buffer", None):
-        write_all(buffer, encoded)
-    else:
-        print(encoded.decode("utf-8"), end="")
-
-
 def handle_exp(args):
     state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage", "feedback"}, existing_only=True)
     try:
@@ -268,7 +251,7 @@ def handle_exp(args):
         if args.operation in _RECEIPTS and args.out is not None:
             _write_receipt(args.out, encoded)
         output = encoded + b"\n"
-    _emit_utf8(output)
+    emit_utf8(output)
     if args.operation == "show" and not args.json:
         maybe_emit_advisory(state, result)
     return int(args.operation == "adopt" and args.strict and result["status"] in {"rejected", "inconclusive"})

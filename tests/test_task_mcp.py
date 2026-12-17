@@ -21,6 +21,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from json import dumps, loads
 from pathlib import Path
 
@@ -6066,6 +6067,26 @@ def test_grep_classifies_binary_shorter_than_literal(scoped, tmp_path, git):
             hits=[],
             next_cursor=None,
         )
+
+
+def test_git_grep_defers_cold_timeout_after_short_text(scoped, tmp_path, monkeypatch):
+    with grep_view(scoped, tmp_path, "short-timeout", {"a": b"ab", "b": b"needle"}, True) as view:
+        store = view._git_store
+        assert store is not None
+        read = store.read_blob_with_budget
+
+        def expire_second(oid, size, budget):
+            return read(oid, size, replace(budget, deadline=0) if size == 6 else budget)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "read_blob_with_budget", expire_second)
+            first = view.grep("needle")
+            assert first["next_cursor"] == 2 and first["hits"] == []
+            with raises(ValueError, match="Git material read timed out"):
+                view.grep("needle", cursor=first["next_cursor"])
+        last = view.grep("needle", cursor=first["next_cursor"])
+        assert last["next_cursor"] is None
+        assert [(hit["uri"], hit["offset"]) for hit in last["hits"]] == [("repo/b", 0)]
 
 
 def test_symbol_pages_are_absolute_and_bounded(tmp_path):

@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -287,6 +288,28 @@ def test_run_tui_non_tty_scripted_loop_and_ci_banner(tmp_path: Path):
     assert "GOAL LOCKED" in rendered
     assert "Obsidian Minimal" in rendered
     assert "Local Goal Lock is active" in rendered
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_cli_json_retries_partial_stdout_writes(tmp_path, monkeypatch, binary):
+    class ShortStream:
+        def __init__(self):
+            if binary:
+                self.buffer = self
+            self.output = bytearray()
+
+        def write(self, data):
+            chunk = data[:3]
+            self.output.extend(chunk if binary else chunk.encode())
+            return len(chunk)
+
+        def flush(self):
+            pass
+
+    stream = ShortStream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert cli.main(["--home", str(tmp_path), "ui", "theme", "show", "--json"]) == 0
+    assert stream.output == (json.dumps(brand.brand_payload(), ensure_ascii=False, indent=2) + "\n").encode()
 
 
 def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsys: pytest.CaptureFixture[str]):

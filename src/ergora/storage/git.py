@@ -303,6 +303,7 @@ def classify_change_path(path: str) -> str:
             or name in {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json", "code_map.md"}):
         return "generated_or_lock"
     if ({"tests", "test", "__tests__"}.intersection(parts) or name == "conftest.py" or name.startswith("test_")
+            or name == "tests.rs" or name.endswith("_tests.rs")
             or name.rsplit(".", 1)[0].endswith("_test") or ".test." in name or ".spec." in name):
         return "test"
     if name.endswith(_CODE_SUFFIXES):
@@ -339,7 +340,49 @@ class GitChange(NamedTuple):
     def category(self) -> str:
         if self.status == "R" and self.old == self.new and self.before == self.after and self.added == self.deleted == 0:
             return "rename_only"
-        return "binary" if self.added is None else classify_change_path(self.last.decode(errors="surrogateescape"))
+        if self.added is None:
+            return "binary"
+        mode = self.before if self.status == "D" else self.after
+        if mode == "120000":
+            return "docs_config"
+        return classify_change_path(self.last.decode(errors="surrogateescape"))
+
+
+def resolve_numstat(changes: list[GitChange], read: Callable[..., bytes]) -> list[GitChange]:
+    """Recover line counts suppressed by -diff without rewriting the original patch."""
+    lines: dict[str, int | None] = {}
+
+    def text_lines(oid: str) -> int | None:
+        if oid not in lines:
+            raw = read("cat-file", "blob", oid)
+            lines[oid] = None
+            if b"\0" not in raw:
+                with suppress(UnicodeDecodeError):
+                    raw.decode("utf-8")
+                    lines[oid] = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
+        return lines[oid]
+
+    def resolve(change: GitChange) -> GitChange:
+        if change.added is not None or "160000" in (change.before, change.after):
+            return change
+        before = 0 if change.status == "A" else text_lines(change.old)
+        if before is None:
+            return change
+        after = 0 if change.status == "D" else text_lines(change.new)
+        if after is None:
+            return change
+        if change.old == change.new:
+            return change._replace(added=0, deleted=0)
+        if not before or not after:
+            return change._replace(added=after, deleted=before)
+        # A wildcard -diff can suppress even blob-to-blob --numstat with --text.
+        # Git still emits text hunks. Count only their lines, excluding the file headers.
+        patch = read("diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", "--diff-algorithm=myers",
+                     "--unified=0", change.old, change.new, "--")
+        start = patch.index(b"\n@@ ")
+        return change._replace(added=patch.count(b"\n+", start), deleted=patch.count(b"\n-", start))
+
+    return [resolve(change) for change in changes]
 
 
 def parse_diff(raw: bytes) -> tuple[list[GitChange], bytes, bytes]:

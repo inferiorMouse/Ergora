@@ -1208,7 +1208,7 @@ def test_parity_reads_independently_selected_job_output(base, fault):
     driver = hashlib.sha256(verifier.read_bytes()).hexdigest()
     executable = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
     oracle = driver if fault == "driver_only" else canonical_sha256({
-        "executable_sha256": executable, "driver_arg": 2, "driver_sha256": driver})
+        "executable_sha256": executable, "driver_arg": 3, "driver_sha256": driver})
     cases, op = "9"*64, "7"*32
     candidate = old["next_candidate"]
     receipt = {"passed": fault != "failed", "candidate": "0"*64 if fault == "foreign" else candidate,
@@ -1216,7 +1216,7 @@ def test_parity_reads_independently_selected_job_output(base, fault):
                "tolerances": {"max_abs": .01}, "observed_errors": {"max_abs": .1 if fault == "error" else .001}}
     raw = json.dumps(receipt)
     digest = hashlib.sha256(raw.encode()).hexdigest()
-    req = {"command": [sys.executable, "-I", str(verifier), raw], "driver_sha256": driver, "driver_arg": 2, "timeout_seconds": 10,
+    req = {"command": [sys.executable, "-I", "-B", str(verifier), raw], "driver_sha256": driver, "driver_arg": 3, "timeout_seconds": 10,
            "executable_sha256": executable, "isolation": "isolated_env", "trusted_host_command": True,
            "declared_outputs": [{"name": "parity", "rel_path": "receipt", "media_type": "application/json", "max_bytes": 2048}],
            "authority": "exploratory" if fault == "exploratory" else "official"}
@@ -1506,6 +1506,7 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
     with pytest.raises(ValueError, match="Benchmark"):
         benchmark.slots(leaves, rule)
     run = engine._admission_stub_run({"loop": rule}, leaves, admission={})
+    run["workflow"] = compiled["root"]
     engine._admit_topology(run, compiled, {})
     assert benchmark.run_slots(run) == (job, plan, review)
     assert run["admission"]["benchmark_roles"] == roles

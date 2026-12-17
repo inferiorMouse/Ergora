@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.stdio import emit_utf8
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import parse_json
 
@@ -278,4 +279,4 @@ def _worker() -> None:
     frame = canonical_json_bytes(response)
     if len(frame) > MAX_OUTPUT_BYTES:
         frame = canonical_json_bytes({"error": "Artifact query response exceeds transport limit"})
-    sys.stdout.buffer.write(frame)
+    emit_utf8(frame)

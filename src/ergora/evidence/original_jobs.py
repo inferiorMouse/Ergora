@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from ergora.execution import verification
+from ergora.stdio import emit_utf8
 from ergora.storage.assets import canonical_sha256 as sha
 from ergora.storage.assets import decode_record, read_raw
 from ergora.storage.candidate_exports import CandidateRecords
@@ -110,7 +111,7 @@ def main() -> None:
     request = json.load(sys.stdin)
     result = asyncio.run(asyncio.wait_for(_read(request["project"], Path(request["control_home"]), request["source"]),
                                           timeout=request["timeout"]))
-    print(json.dumps(result, allow_nan=False))
+    emit_utf8(json.dumps(result, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

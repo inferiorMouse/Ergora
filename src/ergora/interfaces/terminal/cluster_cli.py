@@ -13,10 +13,11 @@ from ergora.issues.remote_readonly import (
     build_readonly_binding,
 )
 from ergora.runtime.gpu import cluster_allocators
+from ergora.stdio import emit_utf8
 
 
 def _emit_json(payload: Any, code: int = 0) -> int:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    emit_utf8(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return code
 
 

@@ -16,6 +16,11 @@ from ergora.definitions import agents as agent_definitions
 from ergora.runtime.process import processes
 
 
+def test_deepseek_probe_disables_bytecode(tmp_path):
+    (_, command), = agent_backends.for_binding(binding()).probe_commands(tmp_path)
+    assert command[1:3] == ["-I", "-B"] and command[-1] == "--check"
+
+
 def binding():
     return {"tool": "deepseek-harness", "python": sys.executable, "model": "fixture-model",
             "base_url": "http://127.0.0.1:1/v1", "api_key_env": "FIXTURE_MODEL_KEY"}
@@ -46,8 +51,8 @@ def test_native_completion_and_result_are_independent_acceptance_checks(tmp_path
         assistant["data"]["usage"] = {**sdk_tokens, "totalTokens": True}
 
     def run(argv, cwd, output, timeout, stdin, env, **kwargs):
-        assert argv[:2] == [sys.executable, "-I"]
-        request_path = Path(argv[3])
+        assert argv[:3] == [sys.executable, "-I", "-B"]
+        request_path = Path(argv[4])
         request = json.loads(request_path.read_text(encoding="utf-8"))
         assert request["binding"] == binding() and request["mode"] == "text-only" and request["task_mcp"] is None
         assert request["prompt"] == "Review supplied material" and request["schema"] == agent_definitions.result_schema(["response"], True)

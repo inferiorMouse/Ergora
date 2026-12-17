@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from typing import Any, TypedDict, Unpack
 
 from ergora.review import hygiene
-from ergora.storage.git import GitChange, check_diff_stderr, classify_change_path, parse_diff
+from ergora.storage.git import GitChange, check_diff_stderr, classify_change_path, parse_diff, resolve_numstat
 
 _SCOPES = ("round", "cumulative", "mr")
 _DEFAULTS = {
@@ -108,6 +108,12 @@ def _measure(git: GitRead, base: str | None, head: str | None) -> tuple[dict[str
         result["limitations"].append("missing_commit_endpoint")
         return result, []
 
+    def read(*args: str) -> bytes:
+        ok, output, detail = git(list(args))
+        if not ok or detail:
+            raise ValueError("Git blob or text numstat unavailable")
+        return output
+
     changes = []
     ok, output, detail = git([
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers", "-M",
@@ -118,6 +124,7 @@ def _measure(git: GitRead, base: str | None, head: str | None) -> tuple[dict[str
             raise ValueError("Git diff unavailable")
         check_diff_stderr(detail, result["limitations"])
         changes, inventory, patch = parse_diff(output)
+        changes = resolve_numstat(changes, read)
         result.update(_inventory(changes, inventory, patch), status="ok")
     except ValueError:
         result["limitations"].append("inventory_unavailable")

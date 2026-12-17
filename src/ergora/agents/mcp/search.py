@@ -292,10 +292,10 @@ class RepositorySearch:
         self,
         resource: mcp_resources._GitBlobResource,
         query: _GrepQuery,
-        state: tuple[Any, Any, Any],
+        counters: list[Any],
+        *,
+        has_progress: bool,
     ) -> tuple[str, bytes | None]:
-        hits, skipped_files, counters = state
-        has_progress = bool(hits or skipped_files or counters[0])
         budget = git_blobs._ColdBlobBudget(
             remaining_bytes=query.max_scan_bytes - counters[1],
             remaining_reads=_GIT_GREP_MAX_COLD_READS - counters[2],
@@ -329,7 +329,8 @@ class RepositorySearch:
         block_cache: dict[int, bytes] = {}
         # Sniff the original first block even on resume. Keep Git cold reads separately metered.
         if isinstance(resource, mcp_resources._GitBlobResource):
-            status, full_blob = self._load_git_search_blob(resource, query, state)
+            # Passing a short text file advances the cursor without scanning a match window.
+            status, full_blob = self._load_git_search_blob(resource, query, counters, has_progress=base > query.cursor)
             if status == "defer":
                 return base + pos
             prefix = full_blob[:git_blobs._PAGE_BYTES] if full_blob is not None else None

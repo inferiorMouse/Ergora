@@ -25,6 +25,7 @@ from typing import Any
 
 from ergora.runtime import budget_clock
 from ergora.runtime.process import process_identity, processes
+from ergora.stdio import emit_utf8
 
 FRAME_LIMIT = 65_536
 JOURNAL_LIMIT = 8 * 1_048_576
@@ -1749,11 +1750,10 @@ def main(argv=None):
             result = session(configuration, args.recover)
         else:
             result = LocalGpuPool.connect(configuration).close()
-        print(_encode(result).decode())
-        return 0 if result['status'] not in {'unavailable', 'rejected', 'unknown'} else 1
     except (ValueError, OSError, UnicodeError, EOFError) as error:
-        print(_encode({'status': 'unavailable', 'reason': str(error)}).decode())
-        return 1
+        result = {'status': 'unavailable', 'reason': str(error)}
+    emit_utf8(_encode(result) + b'\n')
+    return 0 if result['status'] not in {'unavailable', 'rejected', 'unknown'} else 1
 
 
 if __name__ == '__main__':

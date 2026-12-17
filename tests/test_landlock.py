@@ -390,7 +390,7 @@ def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restrictio
         isolated_python=True,
         start_gate_stdin=True,
     )
-    assert wrapped[1:4] == ["-I", "-S", str(Path(landlock.__file__).resolve())]
+    assert wrapped[1:5] == ["-I", "-B", "-S", str(Path(landlock.__file__).resolve())]
     assert "--chdir" in wrapped and "--start-gate-stdin" in wrapped
 
     if sys.platform != "linux":

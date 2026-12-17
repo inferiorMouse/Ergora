@@ -197,6 +197,11 @@ def process_binding(input_value: dict) -> dict:
     return {'kind': 'fixed-text-verification-process', 'subject': input_value['subject'], 'input_sha256': sha(input_value)}
 
 
+def process_command(check: dict, output: Path) -> list[str]:
+    return [check['runtime']['executable'], '-I', '-B', '-S', str(output / 'source' / check['entrypoint']),
+            str(output / 'input.json'), str(output / 'observations.json')]
+
+
 def process_name(binding: dict) -> str:
     job_sha256 = binding['subject']['job_sha256']
     require_digest(job_sha256)
@@ -325,8 +330,7 @@ def _validate_fixed_results(fixed, verification, expected_subject, process_root,
         if (request['deadline'] != owner['verification_deadline']
                 or any(owner[key] != expected_subject[key] for key in ('job_id', 'job_sha256', 'admission_sha256'))):
             raise ValueError('Fixed process cutoff differs from its original Job owner')
-        command = [check['runtime']['executable'], '-I', '-S', str(output / 'source' / check['entrypoint']),
-                   str(output / 'input.json'), str(output / 'observations.json')]
+        command = process_command(check, output)
         if request['command'] != command or started['command'] != command:
             raise ValueError('Fixed process command differs from the frozen isolated entrypoint')
         if (sha(decode_record(read_raw(output / 'input.json'))) != item['input_sha256']

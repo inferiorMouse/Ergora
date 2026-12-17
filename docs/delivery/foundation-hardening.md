@@ -4,6 +4,18 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Part B
+
+Task MCP can resume at the next file when a Git read times out after a text file shorter than the search literal. A timeout before the cursor advances still fails. The CLI and subprocess workers retry partial UTF-8 writes while preserving each response’s framing. Isolated Python commands use `-I -B`. The pinned Python verifier now binds the script at argument index 3. Fixed checks share one command across preparation, execution and replay.
+
+Review plans and workspace budgets count Rust `tests.rs` and `*_tests.rs` as tests and symlinks as configuration. When Git suppresses line counts, both consumers check the committed blobs for NUL-free UTF-8 text and recover text counts while retaining the original patch bytes.
+
+A clean baseline reproduced four failures in three replay fixtures that omitted workflow or configuration fields. The fixtures now supply the compiled workflow identity and the missing configuration. The role, stage and workspace checks retain their original assertions.
+
+The ten selected Linux source suites passed all 819 cases with five pytest workers. Ruff, Pyright, preset synchronization, both generated code maps and whitespace checks passed.
+
+On Linux, 160 additional cases passed across the Job, Landlock, CLI, artifact, slice, property and replay tests. SHA-1 and SHA-256 fixtures with wildcard `-diff` reproduced the exact candidate trees by applying the published patches. One-byte writes preserved complete cluster and tool listings and the exact artifact frame.
+
 ## Step 8A
 
 R5 checks both serialized HTML and decoded text and attribute values. It rejects credentials for every audience and private paths in public reports. Nine SVG presentation attributes now follow the offline CSS policy, which permits same-document fragments. The native replay test reproduced acceptance of an encoded private path before the fix. All five rejection and retry cases passed after the fix.

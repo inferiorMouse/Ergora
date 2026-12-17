@@ -17,7 +17,7 @@ from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.review import hygiene, topology
 from ergora.review.packets import resolve_commits
 from ergora.storage.assets import publish_directory
-from ergora.storage.git import GitChange, GitMaterials, classify_change_path, parse_diff
+from ergora.storage.git import GitChange, GitMaterials, classify_change_path, parse_diff, resolve_numstat
 
 DEFAULT_LIMITS = {"target_loc": 1500, "max_loc": 2500, "max_diff_bytes": 150000, "max_files": 20}
 _SHARED = {"pyproject.toml", "setup.cfg", "package.json", "tsconfig.json", "Cargo.toml", "go.mod",
@@ -46,6 +46,8 @@ def _identity(reader: GitMaterials, selection: ReviewRange) -> dict:
 
 def _test_stem(path: PurePosixPath) -> str:
     stem = path.stem
+    if path.suffix == ".rs":
+        stem = stem.removesuffix("_tests")
     return stem.removeprefix("test_").removesuffix("_test")
 
 
@@ -60,7 +62,7 @@ def _inventory(reader: GitMaterials, identity: dict, limitations: list[str]) -> 
     records, _, patch = parse_diff(raw)
     if len(records) > 20000:
         raise ValueError("Review plan exceeds 20000 changes")
-    return _patches(records, patch, limitations)
+    return _patches(resolve_numstat(records, reader.read), patch, limitations)
 
 
 def _patches(records: list[GitChange], patch: bytes, limitations: list[str]) -> tuple[dict, dict[str, bytes]]:
@@ -357,5 +359,6 @@ def plan_with_test_patches(repository: Path, selection: ReviewRange, *, destinat
         _write_plan(stage, binding, result, deps, emit_slices)
         publish_directory(stage, destination)
     tests = {p: patches[p] for p, change in changes.items() if p.endswith(".py") and change["new_path"]
-             and change["category"] != "binary" and classify_change_path(p) == "test"}
+             and change["category"] != "binary" and classify_change_path(p) == "test"
+             and b"\nGIT binary patch\n" not in patches[p]}
     return dict(**binding, changes=len(records), slices=len(slices)), tests

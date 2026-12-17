@@ -144,12 +144,12 @@ def _pin_command(
         # A data argument can be pinned too. Only the direct, isolated Python
         # script form establishes that the selected driver is the entry point.
         verifier = None
-        if (executable_digest and spec.driver_arg == 2 and argv[1] == "-I"
-                and host_python and not argv[2].startswith("-")):
+        if (executable_digest and spec.driver_arg == 3 and argv[1:3] == ["-I", "-B"]
+                and host_python and not argv[spec.driver_arg].startswith("-")):
             _verify_pin(sys.executable, executable_digest, launch.check)
             verifier = hashlib.sha256(
                 json.dumps(
-                    {"executable_sha256": executable_digest, "driver_arg": 2, "driver_sha256": spec.driver_sha256},
+                    {"executable_sha256": executable_digest, "driver_arg": spec.driver_arg, "driver_sha256": spec.driver_sha256},
                     sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
                 ).encode("utf-8")
             ).hexdigest()
@@ -161,7 +161,7 @@ def _pin_command(
         _verify_pin(argv[0], executable_digest, launch.check, executable=True)
         probe = _launcher_probe(spec.isolation, executable_digest, host_python)
         launcher = _PINNED_WINDOWS if os.name == "nt" else _PINNED_LINUX
-        argv[:0] = [sys.executable, "-I", "-c", launcher, executable_digest]
+        argv[:0] = [sys.executable, "-I", "-B", "-c", launcher, executable_digest]
     return verifier, probe
 
 
@@ -170,7 +170,7 @@ def _launcher_probe(isolation: str | None, digest: str, host_python: bool) -> tu
         return ("/bin/true",)
     # Probe sealed-memfd execution under each backend before selecting confinement.
     probe_digest = digest if host_python else hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
-    return (sys.executable, "-I", "-c", _PINNED_LINUX, probe_digest, sys.executable, "-I", "-c", "pass")
+    return (sys.executable, "-I", "-B", "-c", _PINNED_LINUX, probe_digest, sys.executable, "-I", "-B", "-c", "pass")
 
 
 def blackbox_command(

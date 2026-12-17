@@ -775,14 +775,13 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
 
 @lru_cache(maxsize=4)
 def _probe_acceptance_child(min_abi: int) -> tuple[bool, str | None]:
-    """Verify in a disposable -I -S isolated child that Landlock ABI >= min_abi and seccomp-BPF install."""
+    """Verify in a disposable -I -B -S isolated child that Landlock ABI >= min_abi and seccomp-BPF install."""
     try:
         with tempfile.TemporaryDirectory(prefix="ergora-ll-probe-") as tmp:
             proc = subprocess.run(
                 [
                     _TRUSTED_LAUNCHER_PYTHON,
-                    "-I",
-                    "-S",
+                    "-I", "-B", "-S",
                     str(_TRUSTED_LANDLOCK_FILE),
                     "--probe-acceptance",
                     "--min-abi",
@@ -1163,7 +1162,7 @@ def wrap_command(
         return command
     python_executable = options.get("python_executable")
     if options.get("isolated_python", False):
-        launcher = [python_executable or _TRUSTED_LAUNCHER_PYTHON, "-I", "-S", str(_TRUSTED_LANDLOCK_FILE)]
+        launcher = [python_executable or _TRUSTED_LAUNCHER_PYTHON, "-I", "-B", "-S", str(_TRUSTED_LANDLOCK_FILE)]
     else:
         launcher = [python_executable or sys.executable, "-m", "ergora.runtime.landlock"]
     _append_policy_flags(launcher, policy, options.get("policy_file"))

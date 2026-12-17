@@ -203,8 +203,7 @@ def run_fixed_checks(fixed, subject, ordinary, runtime: FixedCheckRuntime):
         binding = verification.process_binding(inputs[ident])
         name = verification.process_name(binding)
         output = safe_file(scratch, name)
-        command = [check['runtime']['executable'], '-I', '-S', str(output / 'source' / check['entrypoint']),
-                   str(output / 'input.json'), str(output / 'observations.json')]
+        command = verification.process_command(check, output)
         requests[ident] = sandbox.request(name, checkout, output, command,
             writable=False, fence=fence, timeout=check['wall_seconds'], binding=binding, deadline=deadline)
         for name, item in repository['candidate']['files'].items():
@@ -247,8 +246,7 @@ def run_fixed_checks(fixed, subject, ordinary, runtime: FixedCheckRuntime):
             saved = read(process_folder / 'request.json')
             timeout, original_deadline = saved['timeout'], saved['deadline']
             require(original_deadline == deadline, 'Original fixed process cutoff differs from its Job owner')
-        command = [check['runtime']['executable'], '-I', '-S', str(source / check['entrypoint']),
-                   str(output / 'input.json'), str(output / 'observations.json')]
+        command = verification.process_command(check, output)
         code = sandbox.run(name, checkout, output, command, writable=False, fence=fence,
             timeout=timeout, binding=binding, deadline=original_deadline)
         process = {'name': name, **{key: json.loads(read_fixed_raw(process_folder / (key + '.json')))

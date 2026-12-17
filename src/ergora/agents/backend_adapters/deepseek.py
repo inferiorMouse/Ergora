@@ -236,7 +236,7 @@ class DeepSeekHarnessBackend(AgentBackend):
             raise ValueError("This DeepSeek Harness adapter currently requires Linux; use WSL2")
 
     def probe_commands(self, cwd: Path) -> list[tuple[str, list[str]]]:
-        return [("version", [processes.resolve_program(self.executable(), cwd), "-I",
+        return [("version", [processes.resolve_program(self.executable(), cwd), "-I", "-B",
                              str(DATA_ROOT / "drivers/deepseek.py"), "--check"])]
 
     def available(self, cwd: Path) -> bool:
@@ -264,7 +264,7 @@ class DeepSeekHarnessBackend(AgentBackend):
             document["task_tools"] = request.task_tools
         path = request.protocol / "request.json"
         path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8", newline="\n")
-        return [self.executable(), "-I", str(DATA_ROOT / "drivers/deepseek.py"), str(path)], ""
+        return [self.executable(), "-I", "-B", str(DATA_ROOT / "drivers/deepseek.py"), str(path)], ""
 
     def read_result(self, output: Path, request: Invocation) -> dict:
         native = json.loads((request.protocol / "native-result.json").read_text(encoding="utf-8"))
