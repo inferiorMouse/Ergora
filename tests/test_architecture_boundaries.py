@@ -368,6 +368,8 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
 
 @pytest.mark.parametrize("module,allowed", [
     ("ergora._paths", set()),
+    ("ergora.identity", set()),
+    ("ergora.stdio", set()),
     ("ergora.graph.kernel", set()),
     ("ergora.configuration.catalog", {"ergora._paths"}),
     ("ergora.configuration.validation", {"ergora._paths"}),
@@ -404,7 +406,7 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
 def test_foundations_do_not_depend_on_application_modules(local_dependencies, module_imports, module, allowed):
     assert local_dependencies[module] <= allowed, (module, local_dependencies[module] - allowed)
     if module in {
-        "ergora.graph.signed_notice",
+        "ergora.graph.signed_notice", "ergora.identity", "ergora.stdio",
         "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.review.dags",
         "ergora.issues.identity",
         "ergora.agents.checks.action_observations", "ergora.runtime.budget_clock",

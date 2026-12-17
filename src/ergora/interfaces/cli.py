@@ -45,7 +45,7 @@ from ergora.agents.checks import check_operations
 from ergora.agents.sessions import continuations, session_dispatch, session_records
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
-from ergora.stdio import emit_utf8, write_utf8
+from ergora.stdio import emit_json, emit_utf8, write_all, write_utf8
 from ergora.storage.state import State, resolve_home
 from ergora.storage.urls import direct_https, parse_http_url
 
@@ -884,7 +884,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _emit(output, code: int = 0) -> int:
-    emit_utf8(json.dumps(output, ensure_ascii=False, indent=2) + "\n")
+    emit_json(output)
     return code
 
 
@@ -1649,14 +1649,13 @@ class _GuardedStdout:
         if self._broken:
             return len(data)
         try:
-            written = self._stream.write(data)
+            write_all(self._stream, data)
             # A piped chat greeting can otherwise stay buffered across readline().
             if self.interactive:
                 self._stream.flush()
-            return written
         except OSError as error:
             self._handle_error(error)
-            return len(data)
+        return len(data)
 
     def write_utf8(self, data: bytes) -> None:
         """Keep command output independent of the process text encoding."""
@@ -1670,14 +1669,10 @@ class _GuardedStdout:
             self._handle_error(error)
 
     def writelines(self, lines: Any) -> None:
-        if self._broken:
-            return
-        try:
-            self._stream.writelines(lines)
-            if self.interactive:
-                self._stream.flush()
-        except OSError as error:
-            self._handle_error(error)
+        for line in lines:
+            if self._broken:
+                break
+            self.write(line)
 
     def flush(self) -> None:
         if self._broken:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,7 +21,7 @@ from ergora.interfaces.presentation.keybindings import (
     save_keybindings,
 )
 from ergora.interfaces.tui.tui import MODE_ORDER, TuiLaunchConfig, run_tui
-from ergora.stdio import emit_utf8
+from ergora.stdio import emit_json
 from ergora.storage.state import State
 
 _OPTIONAL_EXTRAS: tuple[tuple[str, str], ...] = (
@@ -36,7 +35,7 @@ _OPTIONAL_EXTRAS: tuple[tuple[str, str], ...] = (
 
 
 def _emit_json(payload: Any, code: int = 0) -> int:
-    emit_utf8(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    emit_json(payload)
     return code
 
 

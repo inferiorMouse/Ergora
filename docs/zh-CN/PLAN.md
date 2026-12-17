@@ -6,7 +6,7 @@
 
 ## 当前交付
 
-[B 部分](delivery/foundation-hardening.md#b-部分)修复 Git 搜索续查、UTF-8 输出、隔离 Python 进程的字节码写入和变更分类。所选的 819 项测试全部通过。
+[B 部分第一轮复核](delivery/foundation-hardening.md#b-部分)修复 Git 行数统计、符号链接预算和命令行短写问题。所选 1,040 项测试和 116 项补充检查全部通过。
 
 [第 8B 步 R4](delivery/bundled-presets.md#第-8b-步)在交接时按冻结图核对节点依赖。每项必需宿主检查都须绑定工作区回执中的写入节点和尝试。局部重跑须重新执行要求宿主检查的审查。真实模型和迁移效果尚未评估。
 

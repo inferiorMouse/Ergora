@@ -13,6 +13,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.stdio import emit_utf8
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -372,10 +373,7 @@ def _freeze_repo_view_cli() -> None:
     check_only = mode == "--check-only"
     worker = _freeze_repo_view_posix if os.name == "posix" else _freeze_repo_view_nonposix
     sha = worker(run_dir, workspace_dir, commit, check_only=check_only)
-    if sha is None:
-        sys.stdout.write("MISS")
-    else:
-        sys.stdout.write(f"HIT:{sha}")
+    emit_utf8("MISS" if sha is None else f"HIT:{sha}")
 
 
 def _cleanup_repo_entry_cli() -> None:

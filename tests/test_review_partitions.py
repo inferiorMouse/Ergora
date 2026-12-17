@@ -14,8 +14,10 @@ from jsonschema import Draft202012Validator
 
 from ergora._paths import DATA_ROOT
 from ergora.autopilot.policy import slice_metrics
+from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.interfaces import cli
 from ergora.review import packets, partitions, topology
+from ergora.storage.git import GitChange, GitMaterials, resolve_numstat
 
 
 def _repository(tmp_path, fmt="sha1"):
@@ -126,6 +128,80 @@ def test_plan_and_slice_metrics_classify_committed_text_tests_and_links(tmp_path
     assert row["test_added"] == 2 and row["prod_changed"] == 0
     assert row["docs_config"] == 7 and row["binary_files"] == 3
     assert row["patch_bytes"] == len(git(repo, "diff", "--binary", "--full-index", base, head))
+
+
+def test_relative_diff_recovers_test_counts_without_publishing_fake_text_hunks(tmp_path):
+    repo = _repository(tmp_path)
+    path = "tests/test_app.py"
+    base = _snapshot(repo, {".gitattributes": "* -diff\n", path: "def test_app():\n    assert '旧'\n"})
+    head = _snapshot(repo, {path: "def test_app():\n    assert '新'\n    assert True\n"})
+    git(repo, "config", "diff.relative", "true")
+    subdir = repo / "tests"
+    dest = tmp_path / "plan"
+    _, patches = partitions.plan_with_test_patches(
+        subdir, partitions.ReviewRange("project", base, head), destination=dest, emit_slices=True)
+    change, = json.loads((dest / "plan.json").read_bytes())["changes"]
+    assert (change["new_path"], change["category"], change["added"], change["deleted"]) == (path, "test", 2, 1)
+    assert patches == {}
+    patch = (dest / "slices/s0001.patch").read_bytes()
+    assert b"\nGIT binary patch\n" in patch
+    git(repo, "read-tree", base)
+    git(repo, "apply", "--cached", input=patch)
+    assert git(repo, "write-tree") == git(repo, "rev-parse", head + "^{tree}")
+    row = slice_metrics.change_metrics(lambda args: (True, git(subdir, *args), ""), start=base, baseline=base, head=head)["round"]
+    assert (row["test_added"], row["test_deleted"]) == (2, 1)
+
+
+def test_numstat_skips_equal_blobs_and_caches_missing_hunks():
+    calls = []
+
+    def read(*args):
+        calls.append(args)
+        if args[0] == "diff":
+            return b"diff --git a/b b/b\n"
+        return b"old\n" if args[-1] == "old" else b"new\n"
+
+    change = GitChange("100644", "100644", "old", "new", "M", b"a", b"a", None, None)
+    same = change._replace(old="same", new="same", after="100755")
+    other = change._replace(first=b"b", last=b"b")
+    resolved = resolve_numstat([same, change, other], read)
+    assert resolved == [same._replace(added=0, deleted=0), change, other]
+    assert all("same" not in args for args in calls)
+    assert sum(args[0] == "diff" for args in calls) == 1
+
+
+def test_oversized_binary_probe_preserves_plan_and_peer_metrics(tmp_path, monkeypatch):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"main.py": "pass\n"})
+    head = _snapshot(repo, {"main.py": "pass\npass\n", "large.bin": bytes(65537)})
+    # Exercise both real overflow paths at a smaller limit than the production 128 MiB.
+    read = GitMaterials.read
+
+    def bounded(self, *args, limit=65536, **kwargs):
+        return read(self, *args, limit=limit, **kwargs)
+
+    monkeypatch.setattr(GitMaterials, "read", bounded)
+    data = _plan(repo, base, head, tmp_path / "plan")
+    assert {c["new_path"]: c["category"] for c in data["changes"]} == {"large.bin": "binary", "main.py": "prod_code"}
+    row = slice_metrics.change_metrics(lambda args: ws_identity._run_git_bytes(repo, args, max_bytes=65536),
+                                       start=base, baseline=base, head=head)["round"]
+    assert (row["status"], row["files"], row["binary_files"], row["prod_changed"]) == ("ok", 2, 1, 1)
+    assert row["limitations"] == ["binary_line_counts_unavailable"]
+
+
+def test_production_replaced_by_symlink_exceeds_hard_slice_budget(tmp_path):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"model.py": "pass\n" * 25})
+    target = git(repo, "hash-object", "-w", "--stdin", input=b"other.py").decode().strip()
+    git(repo, "update-index", "--cacheinfo", f"120000,{target},model.py")
+    head = commit(repo, "replace production with symlink")
+    change, = _plan(repo, base, head, tmp_path / "plan")["changes"]
+    assert (change["status"], change["category"], change["deleted"]) == ("T", "prod_code", 25)
+    policy = slice_metrics.development_policy({"hard_constraints": {"slice": {"round": {"prod_changed": 2}}}})
+    row = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""), policy=policy,
+                                       start=base, baseline=base, head=head)["round"]
+    assert (row["prod_deleted"], row["prod_changed"], row["docs_config"], row["total_changed"]) == (25, 25, 1, 26)
+    assert row["budget_status"] == "exceeded" and row["exceeded_limits"] == ["prod_changed"]
 
 
 @pytest.mark.parametrize("count,size", [(505, 10), (2, 2_600_000)])

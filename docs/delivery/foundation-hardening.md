@@ -6,6 +6,14 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Part B
 
+R1 reproduced eight failures on the original code. Review plans and slice budgets now recover suppressed UTF-8 line counts from subdirectories even with `diff.relative=true`. Equal blobs need no probe. Repeated pairs share a diff result. Oversized probes and missing hunks leave the individual counts unknown. The original patch remains intact, including binary patches for Python tests.
+
+Replacing a 25-line Python module with a symlink charges 25 production deletions and one configuration addition. The regression exceeded a hard production limit of two lines. A separate check with a 134,217,729-byte binary blob preserved the other file’s production count in both consumers.
+
+Guarded text and UTF-8 output resume after partial writes, including reported progress on `BlockingIOError`. Stalled writes fail. CLI JSON escapes lone surrogates. With one byte per write, the repository helper preserved the exact miss and hit frames. The local worker withholds verifier identity from Python commands missing `-B`.
+
+After extracting hunk counting to meet the existing complexity limit, all 1,040 tests in the 13 selected Linux source suites passed with five workers. Another 116 tests passed for slice recovery, compaction, CLI behavior and experiment output. Ruff, Pyright, preset synchronization, both code maps and whitespace checks passed. The six Track R1 files matched `9e639ad6`.
+
 Task MCP can resume at the next file when a Git read times out after a text file shorter than the search literal. A timeout before the cursor advances still fails. The CLI and subprocess workers retry partial UTF-8 writes while preserving each response’s framing. Isolated Python commands use `-I -B`. The pinned Python verifier now binds the script at argument index 3. Fixed checks share one command across preparation, execution and replay.
 
 Review plans and workspace budgets count Rust `tests.rs` and `*_tests.rs` as tests and symlinks as configuration. When Git suppresses line counts, both consumers check the committed blobs for NUL-free UTF-8 text and recover text counts while retaining the original patch bytes.

@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from typing import IO, NamedTuple
 
@@ -342,45 +342,55 @@ class GitChange(NamedTuple):
             return "rename_only"
         if self.added is None:
             return "binary"
-        mode = self.before if self.status == "D" else self.after
-        if mode == "120000":
+        if "120000" in (self.before, self.after) and not {self.before, self.after} & {"100644", "100755"}:
             return "docs_config"
         return classify_change_path(self.last.decode(errors="surrogateescape"))
 
 
+def _hunk_counts(patch: bytes) -> tuple[int, int] | None:
+    """Exclude file headers and leave distinct blobs without text hunks uncounted."""
+    start = patch.find(b"\n@@ ")
+    if start < 0:
+        return None
+    return patch.count(b"\n+", start), patch.count(b"\n-", start)
+
+
 def resolve_numstat(changes: list[GitChange], read: Callable[..., bytes]) -> list[GitChange]:
     """Recover line counts suppressed by -diff without rewriting the original patch."""
-    lines: dict[str, int | None] = {}
 
+    @cache
     def text_lines(oid: str) -> int | None:
-        if oid not in lines:
+        with suppress(GitMaterialSizeError, UnicodeDecodeError):
             raw = read("cat-file", "blob", oid)
-            lines[oid] = None
             if b"\0" not in raw:
-                with suppress(UnicodeDecodeError):
-                    raw.decode("utf-8")
-                    lines[oid] = raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
-        return lines[oid]
+                raw.decode("utf-8")
+                return raw.count(b"\n") + int(bool(raw) and not raw.endswith(b"\n"))
+        return None
+
+    @cache
+    def text_diff(old: str, new: str) -> tuple[int, int] | None:
+        # A wildcard -diff can suppress even blob-to-blob --numstat with --text.
+        with suppress(GitMaterialSizeError):
+            patch = read("diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", "--no-relative",
+                         "--diff-algorithm=myers", "--unified=0", old, new, "--")
+            return _hunk_counts(patch)
+        return None
 
     def resolve(change: GitChange) -> GitChange:
         if change.added is not None or "160000" in (change.before, change.after):
             return change
+        if change.old == change.new:
+            return change._replace(added=0, deleted=0)
         before = 0 if change.status == "A" else text_lines(change.old)
         if before is None:
             return change
         after = 0 if change.status == "D" else text_lines(change.new)
         if after is None:
             return change
-        if change.old == change.new:
-            return change._replace(added=0, deleted=0)
-        if not before or not after:
+        if not before or not after or change.status == "T":
             return change._replace(added=after, deleted=before)
-        # A wildcard -diff can suppress even blob-to-blob --numstat with --text.
-        # Git still emits text hunks. Count only their lines, excluding the file headers.
-        patch = read("diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", "--diff-algorithm=myers",
-                     "--unified=0", change.old, change.new, "--")
-        start = patch.index(b"\n@@ ")
-        return change._replace(added=patch.count(b"\n+", start), deleted=patch.count(b"\n-", start))
+        counts = text_diff(change.old, change.new)
+        return change if counts is None else change._replace(added=counts[0], deleted=counts[1])
 
     return [resolve(change) for change in changes]
 

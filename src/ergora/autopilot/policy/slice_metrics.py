@@ -10,7 +10,14 @@ from pathlib import PurePosixPath
 from typing import Any, TypedDict, Unpack
 
 from ergora.review import hygiene
-from ergora.storage.git import GitChange, check_diff_stderr, classify_change_path, parse_diff, resolve_numstat
+from ergora.storage.git import (
+    GitChange,
+    GitMaterialSizeError,
+    check_diff_stderr,
+    classify_change_path,
+    parse_diff,
+    resolve_numstat,
+)
 
 _SCOPES = ("round", "cumulative", "mr")
 _DEFAULTS = {
@@ -79,6 +86,13 @@ def _inventory(changes: list[GitChange], inventory: bytes, patch: bytes) -> dict
             continue
         counts["total_added"] += a
         counts["total_deleted"] += d
+        # A type change has one path but the link and regular file have different budgets.
+        if change.status == "T" and change.after == "120000":
+            counts["docs_config"] += a
+            a = 0
+        if change.status == "T" and change.before == "120000":
+            counts["docs_config"] += d
+            d = 0
         category = change.category
         if category == "prod_code":
             category = "prod"
@@ -110,13 +124,15 @@ def _measure(git: GitRead, base: str | None, head: str | None) -> tuple[dict[str
 
     def read(*args: str) -> bytes:
         ok, output, detail = git(list(args))
+        if not ok and detail == f"git {args[0]} output exceeded byte limit":
+            raise GitMaterialSizeError(detail)
         if not ok or detail:
             raise ValueError("Git blob or text numstat unavailable")
         return output
 
     changes = []
     ok, output, detail = git([
-        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-algorithm=myers", "-M",
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--diff-algorithm=myers", "-M",
         "--raw", "--no-abbrev", "--numstat", "-z", "--patch", "--binary", "--full-index", "-U3", base, head, "--",
     ])
     try:

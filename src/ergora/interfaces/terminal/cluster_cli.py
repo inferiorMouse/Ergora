@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -13,11 +12,11 @@ from ergora.issues.remote_readonly import (
     build_readonly_binding,
 )
 from ergora.runtime.gpu import cluster_allocators
-from ergora.stdio import emit_utf8
+from ergora.stdio import emit_json
 
 
 def _emit_json(payload: Any, code: int = 0) -> int:
-    emit_utf8(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    emit_json(payload)
     return code
 
 

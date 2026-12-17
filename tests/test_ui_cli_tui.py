@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -24,6 +26,7 @@ from ergora.evidence import agent_sources
 from ergora.interfaces import cli
 from ergora.interfaces.presentation import brand, keybindings
 from ergora.interfaces.tui import _tui_input, _tui_progress, tui, ui_cli
+from ergora.stdio import write_utf8
 from ergora.storage.state import State
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -301,6 +304,8 @@ def test_cli_json_retries_partial_stdout_writes(tmp_path, monkeypatch, binary):
         def write(self, data):
             chunk = data[:3]
             self.output.extend(chunk if binary else chunk.encode())
+            if len(self.output) == 3:
+                raise BlockingIOError(errno.EAGAIN, "partial write", len(chunk))
             return len(chunk)
 
         def flush(self):
@@ -310,6 +315,42 @@ def test_cli_json_retries_partial_stdout_writes(tmp_path, monkeypatch, binary):
     monkeypatch.setattr(sys, "stdout", stream)
     assert cli.main(["--home", str(tmp_path), "ui", "theme", "show", "--json"]) == 0
     assert stream.output == (json.dumps(brand.brand_payload(), ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def test_guarded_print_retries_short_character_writes_and_rejects_stalls(tmp_path, monkeypatch, capsys):
+    class ShortStream(io.StringIO):
+        limit = 2
+
+        def write(self, data):
+            return super().write(data[:self.limit])
+
+    stream = ShortStream()
+    args = ["--home", str(tmp_path), "ui", "theme", "banner"]
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert cli.main(args) == 0
+    assert stream.getvalue() == brand.GLYPH_COMPACT_ASCII + "\n"
+    stream.limit = 0
+    assert cli.main(args) == 2
+    assert "No progress" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("progress", [0, -1, 4])
+def test_blocking_write_rejects_invalid_progress(progress):
+    class Blocked:
+        def write(self, data):
+            raise BlockingIOError(errno.EAGAIN, "blocked", progress)
+
+    with pytest.raises(OSError, match="blocked|No progress"):
+        write_utf8(Blocked(), b"abc")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX surrogateescape filenames")
+def test_ui_resume_json_escapes_surrogates_and_preserves_unicode(tmp_path, capsys):
+    session = "会话" + os.fsdecode(b"abc\xff")
+    assert cli.main(["--home", str(tmp_path), "ui", "resume", session, "--json"]) == 0
+    raw = capsys.readouterr().out
+    assert "会话" in raw and r"\udcff" in raw
+    assert json.loads(raw)["selected_session"] == session
 
 
 def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsys: pytest.CaptureFixture[str]):

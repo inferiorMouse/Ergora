@@ -1188,7 +1188,7 @@ def test_legacy_paired_verdict_serialization_identity():
     assert canonical_sha256(benchmark.verdict(rule, 1, None, observed, review)) == "ded0e98f5423addf3116a49588218fe1bcc4bdef1f61de52e29225e0d4aa7a16"
 
 
-@pytest.mark.parametrize("fault", [None, "failed", "foreign", "error", "exploratory", "argument", "missing_origin", "driver_only"])
+@pytest.mark.parametrize("fault", [None, "failed", "foreign", "error", "exploratory", "argument", "missing_bytecode_flag", "missing_origin", "driver_only"])
 def test_parity_reads_independently_selected_job_output(base, fault):
     import time
 
@@ -1207,8 +1207,9 @@ def test_parity_reads_independently_selected_job_output(base, fault):
     verifier.write_text("from pathlib import Path\nimport sys\nPath('receipt').write_text(sys.argv[1])\n")
     driver = hashlib.sha256(verifier.read_bytes()).hexdigest()
     executable = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+    driver_arg = 2 if fault == "missing_bytecode_flag" else 3
     oracle = driver if fault == "driver_only" else canonical_sha256({
-        "executable_sha256": executable, "driver_arg": 3, "driver_sha256": driver})
+        "executable_sha256": executable, "driver_arg": driver_arg, "driver_sha256": driver})
     cases, op = "9"*64, "7"*32
     candidate = old["next_candidate"]
     receipt = {"passed": fault != "failed", "candidate": "0"*64 if fault == "foreign" else candidate,
@@ -1223,11 +1224,15 @@ def test_parity_reads_independently_selected_job_output(base, fault):
     if fault == "argument":
         req.update(command=[sys.executable, "-c", "from pathlib import Path;import sys;Path('receipt').write_text(sys.argv[2])",
                             str(verifier), raw], driver_arg=3)
+    elif fault == "missing_bytecode_flag":
+        req.update(command=[sys.executable, "-I", str(verifier), raw], driver_arg=2)
     identity = {"project": config["project"], "project_revision": revision, "operation_id": op,
                 "intent": job_tool.prepare("local", state, config["project"], revision, req)}
     if fault != "missing_origin":
         identity.update(run_id="6" * 32, round=1, instance="root/verifier")
-    job_tool.run(state, identity, 10, lambda: False, deadline=time.monotonic() + 10)
+    terminal = job_tool.run(state, identity, 10, lambda: False, deadline=time.monotonic() + 10)
+    if fault == "missing_bytecode_flag":
+        assert job_tool.result(state, terminal)["verifier_sha256"] is None
     grant.update(parity_oracle_sha256=oracle, parity_verifier={"outputs": {candidate: {"operation_id": op, "name": "parity", "sha256": digest}},
                  "cases_sha256": cases, "tolerances": {"max_abs": .01}})
     params = benchmark.data_argument(rule, old)
