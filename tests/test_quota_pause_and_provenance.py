@@ -2742,11 +2742,19 @@ class TestEventLogAuthorityAndAuthSuppression:
             doc["pending_decision"] = None
             doc["node_states"]["root/review"]["status"] = "pending"
 
+        # A retained approval triggers whole-journal verification before dispatch.
         persistence.mutate_run(state, completed["run_id"], erase_and_reopen)
         reopened = persistence.document(run_dir)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Committed decision history contradicts the event log"):
             engine.advance_run(state, completed["run_id"])
         assert persistence.document(run_dir) == reopened
+
+        # Erasing the approval as well still leaves the fallback event binding the pending leaf.
+        persistence.mutate_run(state, completed["run_id"], lambda doc: doc["decision_history"].clear())
+        reopened_cleared = persistence.document(run_dir)
+        with pytest.raises(ValueError, match="absent from Autopilot run state"):
+            engine.advance_run(state, completed["run_id"])
+        assert persistence.document(run_dir) == reopened_cleared
 
     def test_canonical_bool_trap_missing_plan_details_and_all_run_dir_callers(
         self,

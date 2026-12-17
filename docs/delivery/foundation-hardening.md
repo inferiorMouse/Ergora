@@ -14,6 +14,26 @@ Trial settlement uses [paired evidence from a pinned verifier or independent rev
 
 ## Part B
 
+Track R2 starts from `9b51dfe6`. Antigravity scans grants before protected stores, checking directory identities and mount routes before pruning a trusted local tree on a different device. It uses one worker locally and 16 for NFS grants. Every visited directory entry gets a non-following stat, untrusted filesystems contribute every regular file to the comparison, and the walk fails closed if it exceeds 500,000 entries or reaches the cooperative 30-second deadline (a blocked kernel call can delay the deadline check).
+
+The [compaction index](../review/materials.md#plan-a-large-review) scans base and changed head modules in the parent and dispatches untouched modules to at most eight workers in batches of up to 128 files and 8 MiB. The parent owns Git reads, byte and near-clone limits, and deterministic reduction in Git order.
+
+Definition matching reserves exact copies before pairing remaining overloads and property accessors by role. Test deletions use base spans including decorators, bare CR on either endpoint selects physical-line comparison, and local assertion helpers and fixture callbacks require evidence of an actual check. The scan also handles class-private aliases, exception bindings, qualified framework hooks, explicit re-exports and class-specific option settings.
+
+Packet summaries, hotspot ranking and workspace capture validate blob sizes before spending up to 64 test-hygiene slots while keeping missing objects fatal to workspace materialization. Compact hotspot reports reserve space for coverage counts. Review plans, topology, compaction and test hygiene share five coverage states (`ok`, `not-applicable`, `partial`, `unavailable`, `error`) and bounded omission examples, and the review-plan schema requires the coverage fields.
+
+Process-cleanup and Antigravity STOP test fixtures now use dedicated supervisor processes so test suites do not reap the runner's shared `forkserver`, and timeout/rollback regression fixtures exercise explicit version pinning and journal/dispatch rejection boundaries.
+
+Local regression checks use stacked and incomplete mount tables and real hard links with simulated single-link NFS and FUSE metadata. The index charges changed files first and uses raw Git path bytes within each group. Fresh `spawn` and `forkserver` runs with different hash seeds check work submissions against the Git inventory and canonical JSON against serial output.
+
+The checks also cover re-exported modules, nested parent classes, constructor rebinding, callbacks supplied to ordinary helpers, coverage after deleting the last Python source and Rust test attributes after a UTF-8 BOM.
+
+Local checks reproduced three errors from the rotated review. A recipe activated the wrong class, a mixed-newline test triggered a second Git read and a directly supplied callback hid a missing assertion. The parent now resolves constructor targets after collecting re-exports from changed and untouched modules. A later import leaves earlier calls to a local class intact. All four combinations of changed and untouched recipes and re-exports activated only `FastOptions.enable`.
+
+The bare-CR comparison checks both raw blob lengths before rereading the base. A 524,289-byte head required only the initial base read even when newline normalization removed one byte. Test hygiene now applies class-level pytest marks to methods and keeps indirect fixture arguments eligible for assertion checks.
+
+All 712 tests in the nine selected Linux source suites passed with five workers. Ruff, Pyright, preset synchronization, both code maps and whitespace checks passed. The six Track R1 files matched `9b51dfe6`. Formal acceptance and post-merge verification remain pending.
+
 R1 reproduced eight failures on the original code. Review plans and slice budgets now recover suppressed UTF-8 line counts from subdirectories even with `diff.relative=true`. Equal blobs need no probe. Repeated pairs share a diff result. Oversized probes and missing hunks leave the individual counts unknown. The original patch remains intact, including binary patches for Python tests.
 
 Replacing a 25-line Python module with a symlink charges 25 production deletions and one configuration addition. The regression exceeded a hard production limit of two lines. A separate check with a 134,217,729-byte binary blob preserved the other file’s production count in both consumers.

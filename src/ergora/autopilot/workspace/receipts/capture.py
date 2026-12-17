@@ -194,7 +194,7 @@ def _endpoints(changes: list[hygiene.Change]) -> list[str]:
 
 
 def _read_tests(repo: Path, controls: ws_objects.Controls, changes: list[hygiene.Change], summary: hygiene.Summary) -> None:
-    ok, sizes, _ = ws_objects._blob_sizes(repo, _endpoints(changes), controls)
+    ok, sizes, _ = ws_objects._blob_sizes(repo, _endpoints(changes), controls, allow_missing=True)
     selected = hygiene.select_blobs(changes, sizes if ok else {}, summary)
     if not selected:
         return
@@ -203,15 +203,23 @@ def _read_tests(repo: Path, controls: ws_objects.Controls, changes: list[hygiene
         repo, oids, "blob", max_bytes=sum(sizes[oid] for oid in oids) + len(oids) * 96, controls=controls,
     )
     if not ok:
-        summary.skip("blob-unavailable", len(selected))
+        for change in selected:
+            if change.path.endswith(".py"):
+                summary.skip("blob-unavailable", change.path)
         return
     texts = {}
-    for oid, blob in blobs.items():
+    # A Rust probe and a Python source may share an OID. Keep Python decoding strict.
+    for oid in _endpoints([c for c in selected if c.path.endswith(".py")]):
         with suppress(UnicodeDecodeError):
-            texts[oid] = blob.decode("utf-8")
+            texts[oid] = blobs[oid].decode("utf-8")
     for change in selected:
         ws_identity._check_capture_controls(*controls)
-        summary.analyze(change, texts)
+        if change.path.endswith(".rs"):
+            summary.note_rust(change.path, blobs[change.after].decode("utf-8-sig", errors="replace"))
+        elif change.after not in texts or (change.before and change.before not in texts):
+            summary.skip("invalid-source", change.path)
+        else:
+            summary.analyze(change, texts)
 
 
 def capture_round_evidence(

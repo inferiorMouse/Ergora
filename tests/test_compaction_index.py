@@ -3,7 +3,10 @@
 import ast
 import hashlib
 import json
+import multiprocessing as mp
+import os
 import subprocess
+import sys
 import warnings
 from pathlib import Path
 from textwrap import indent
@@ -11,8 +14,9 @@ from textwrap import indent
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
+from ergora._paths import IMPORT_ROOT
 from ergora.interfaces import cli
-from ergora.review import compaction_index, compaction_signals, hygiene, topology
+from ergora.review import compaction_scan, compaction_signals, hygiene, topology
 from ergora.review.compaction_index import build_compaction_index
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.git import GitMaterials
@@ -216,6 +220,25 @@ def test_incomplete_python_coverage_is_bounded_and_preserves_valid_peers(tmp_pat
     assert result["test_hygiene"]["omitted_paths"] == 1
 
 
+@pytest.mark.parametrize(("failure", "status"), [
+    ("syntax", "error"), ("oversized", "unavailable"), ("mixed", "partial"),
+])
+def test_deleted_last_python_sources_propagate_base_coverage(tmp_path, failure, status):
+    repo = tmp_path / "repo"
+    files = {"bad.py": "#" * (1024**2 + 1) if failure == "oversized" else "def broken(:"}
+    if failure == "mixed":
+        files["valid.py"] = "pass\n"
+    base = init_git_repo(repo, files)
+    subprocess.run(["git", "rm", "-q", "--", *files], cwd=repo, check=True)
+    head = commit_files(repo, "remove Python", {"readme.md": "docs only"})
+    coverage = build_compaction_index(repo, base, head)["coverage"]
+    assert coverage["analyzed_paths"] == coverage["eligible_paths"] == 0
+    assert coverage["base"]["analyzed_paths"] == len(files) - 1
+    assert coverage["base"]["omitted_paths"] == 1
+    assert coverage["status"] == coverage["base"]["status"] == status
+    assert coverage["limitations"] == ["base-omissions"]
+
+
 def test_deep_elif_is_indexed_once_and_retains_structural_clone(tmp_path):
     repo = tmp_path / "repo"
     text = "def test_deep(x):\n    if x == 0: pass\n" + "".join(
@@ -328,7 +351,7 @@ def test_clone_preserves_nested_definition_and_literal_values():
     before = ast.dump(module, include_attributes=True)
     outer = module.body[0]
     assert isinstance(outer, ast.FunctionDef)
-    assert compaction_index._clone(outer)
+    assert compaction_scan.clone(outer)
     assert ast.dump(module, include_attributes=True) == before
 
 
@@ -507,11 +530,11 @@ def test_hygiene_uses_exact_test_hunks_beyond_packet_edit_and_path_limits(tmp_pa
         "tests/test_a.py": after,
         "tests/test_b.py": "class TestData: pass\nclass Buffer:\n    pass\n"
                            "def first():\n    class Fake: pass\ndef second():\n    class Fake: pass\n",
-        **{f"tests/test_{n}.py": "class TestData: pass\n" for n in range(20)},
+        **{f"tests/test_{n}.py": "class TestData: pass\n" for n in range(hygiene.MAX_TEST_PATHS)},
     })
     result = build_compaction_index(repo, base, head, limits={"max_files": 1})
     hints = result["test_hygiene"]
-    assert hints["analyzed_paths"] == 22 and hints["omitted_paths"] == 0
+    assert hints["analyzed_paths"] == hygiene.MAX_TEST_PATHS + 2 and hints["omitted_paths"] == 0
     for key in ("mega_test_defs", "nested_helpers", "literal_private_patches", "not_hasattr",
                 "bare_raises", "multi_statement_raises"):
         assert hints[key] == 1
@@ -624,3 +647,489 @@ def test_tokenizer_keeps_source_warnings_out_of_audit_stderr():
         assert next(stream)[1:] == (1, 1)
         assert warnings.filters == filters
     assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
+
+
+_PARALLEL_PROBE = """
+import json, multiprocessing as mp, os, sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from ergora.review import compaction_scan, topology
+from ergora.review.compaction_index import build_compaction_index
+from ergora.storage.assets import canonical_json_bytes
+
+repo, base, head, method, workers = sys.argv[1:]
+submitted = []
+
+class ObservedPool(ProcessPoolExecutor):
+    def __init__(self, **kwargs):
+        assert kwargs["mp_context"].get_start_method() == method
+        assert kwargs["max_workers"] == int(workers)
+        super().__init__(**kwargs)
+
+    def submit(self, fn, item):
+        submitted.append(item[0])
+        return super().submit(fn, item)
+
+os.cpu_count = lambda: int(workers)
+topology.worker_context = lambda: mp.get_context(method)
+compaction_scan.ProcessPoolExecutor = ObservedPool
+report = build_compaction_index(Path(repo), base, head)
+sys.stdout.buffer.write(json.dumps([hash("seed probe"), submitted]).encode() + b"\\n")
+sys.stdout.buffer.write(canonical_json_bytes(report))
+"""
+
+
+def test_parallel_compaction_reduces_untouched_modules_in_git_order(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    files = {f"pkg/lib{i:03}.py": _FUNCTION.replace("accumulate", f"dispatch{i}") + "api.live()\n" * (i % 21)
+             for i in range(260)}
+    base = init_git_repo(repo, files | {
+        "pkg/__init__.py": "from .changed import Config as Options\n",
+        "recipes/default.py": 'from pkg import Options\nsettings = {"fea" "ture": True}\nOptions(fast=True)\n',
+        "consumer.py": "ｇetattr(api, 'late')()\n",
+        "pkg/alias.py": "from typing import TYPE_CHECKING as alias\nif alias: api.guarded()\n",
+        "broken.py": "def invalid(\n",
+        "large.py": "#" * (1024 * 1024 + 1),
+    })
+    head = commit_files(repo, "add targets", {
+        "pkg/changed.py": _FUNCTION + '__all__ = ["exposed"]\nclass Config:\n    feature = False\n    fast = False\n'
+                          "def live(): pass\ndef guarded(): pass\ndef late(): pass\ndef exposed(): pass\n",
+        "other.py": "class Config:\n    fast = False\n",
+        "tests/test_changed.py": "def test_changed(): api.live()\n",
+    })
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    report = build_compaction_index(repo, base, head)
+    reference = canonical_json_bytes(report)
+    inventory = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", base], cwd=repo, text=True)
+    for method in sorted({"spawn", "forkserver"}.intersection(mp.get_all_start_methods())):
+        hashes = set()
+        for seed, workers in (("17", "2"), ("113", "8")):
+            output = subprocess.check_output(
+                [sys.executable, "-c", _PARALLEL_PROBE, str(repo), base, head, method, workers],
+                env={**os.environ, "PYTHONPATH": str(IMPORT_ROOT), "PYTHONHASHSEED": seed}, timeout=60,
+            )
+            metadata, payload = output.split(b"\n", 1)
+            fingerprint, submitted = json.loads(metadata)
+            hashes.add(fingerprint)
+            assert submitted == inventory.splitlines()
+            assert payload == reference
+        assert len(hashes) == 2
+    symbols = {s["name"]: s for s in report["symbols"]}
+    assert symbols["live"]["caller_count"] == sum(bool(i % 21) for i in range(260)) + 1
+    assert symbols["exposed"]["dynamic_reasons"] == ["__all__"]
+    assert symbols["late"]["dynamic_reasons"] == ["getattr"]
+    assert symbols["guarded"]["classification"] == "dead_candidate"
+    assert report["stats"]["skipped_python_files"] == 2
+    assert {(f["path"], f["field_name"]): f["zero_config_activation"] for f in report["new_config_flags"]} == {
+        ("pkg/changed.py", "feature"): False, ("pkg/changed.py", "fast"): False, ("other.py", "fast"): True,
+    }
+    cluster, = report["clone_clusters"]
+    assert [item["path"] for item in cluster["occurrences"]] == ["pkg/changed.py", *sorted(files)]
+
+
+def test_git_path_bytes_cannot_collide_with_literal_escapes(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"readme.md": "base"})
+
+    def stage(path, text):
+        oid = subprocess.check_output(["git", "hash-object", "-w", "--stdin"], input=text, cwd=repo).strip()
+        subprocess.run(["git", "update-index", "--add", "-z", "--index-info"],
+                       cwd=repo, input=b"100644 " + oid + b"\t" + path + b"\0", check=True)
+
+    peer = _FUNCTION.encode() + b"api.live()\n"
+    for name in (b"\xff.py", b"\\xff.py", b"z.py"):
+        stage(name, peer)
+    base = commit_files(repo, "add peers", {"readme.md": "peers"})
+    owned = _FUNCTION.encode() + b"def live(): pass\n"
+    stage(b"new-\xfe.py", owned)
+    stage(b"new-z.py", _FUNCTION.encode())
+    head = commit_files(repo, "add target", {"readme.md": "changed"})
+    inventory = subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", head], cwd=repo).split(b"\0")
+    assert [p for p in inventory if p.endswith(b".py")] == [
+        b"\\xff.py", b"new-z.py", b"new-\xfe.py", b"z.py", b"\xff.py",
+    ]
+    ordered = ["new-z.py", r"new-\xfe.py", r"\\xff.py", "z.py", r"\xff.py"]
+    report = build_compaction_index(repo, base, head)
+    cluster, = report["clone_clusters"]
+    assert [entry["path"] for entry in cluster["occurrences"]] == ordered
+    item, = [s for s in report["symbols"] if s["name"] == "live"]
+    assert item["path"] == r"new-\xfe.py"
+    assert item["callers"] == ordered[2:]
+
+    # Both owned files and exactly two untouched peers fit, charging duplicate OIDs per path.
+    monkeypatch.setattr(topology, "MAX_PYTHON_BYTES", len(owned) + len(_FUNCTION.encode()) + 2 * len(peer))
+    limited = build_compaction_index(repo, base, head)
+    assert limited["coverage"]["omitted_examples"] == {"unavailable-source": [r"\xff.py"]}
+    assert [entry["path"] for entry in limited["clone_clusters"][0]["occurrences"]] == ordered[:-1]
+    live, = [s for s in limited["symbols"] if s["name"] == "live"]
+    assert live["callers"] == ordered[2:-1]
+    assert list(topology.repo_health(repo, head)["coverage"]["omitted_examples"].values()) == [[r"\xff.py"]]
+
+
+def test_git_batches_preserve_omission_ordinals_and_both_limits():
+    class Reader(_BatchReader):
+        def read(self, *args, input_data=None, **kwargs):
+            assert input_data is not None
+            return b"".join(str(int(oid)).encode() + b"\n" for oid in input_data.splitlines())
+
+        def read_blobs(self, expected):
+            return {oid: b"#" * size for oid, size in expected.items()}
+
+    sizes = [890_000] * 9 + [1_048_577, 800_000, *([0] * 250)]
+    files = {f"{i:04}.py": str(size) for i, size in enumerate(sizes)}
+    batches = list(topology.source_batches(Reader(), files, {}))
+    assert [path for batch in batches for path, _ in batch] == list(files)
+    assert batches[0][9][1] == "1 MiB file limit"
+    assert all(len(batch) <= 128 and sum(len(b) for _, b in batch if isinstance(b, bytes)) <= 8 * 1024**2
+               for batch in batches)
+
+
+def test_provenance_matches_exact_multisets_before_roles_and_residual_source_order(tmp_path):
+    repo = tmp_path / "repo"
+    getter = "    @property\n    def size(self): return 1\n"
+    setter = "    @size.setter\n    def size(self, value): self.value = value\n"
+    delete = "    @size.deleter\n    def size(self): del self.value\n"
+    overload = "@typing.overload\ndef fetch(x: int): ...\n"
+    shared = "def shared(): return 7\n"
+    base = init_git_repo(repo, {"api.py": "class Book:\n" + getter + setter + overload +
+                                 "def fetch(x): return x\n" + shared * 2 + "def other(): return 1\ndef other(): return 2\n",
+                                 "options.py": "class Config:\n    fast = True\nclass Config:\n    slow = True\n"})
+    head = commit_files(repo, "edit repeated definitions", {
+        "api.py": "class Book:\n" + getter + delete + setter.replace("= value", "= int(value)") +
+                  overload.replace("int", "str") + overload + "def fetch(x): return x[0]\n" +
+                  shared * 3 + "def other(): return 3\ndef other(): return 1\n",
+        "options.py": "class Config:\n    fast = True\n    slow = False\nclass Config:\n    slow = True\n",
+    })
+    report = build_compaction_index(repo, base, head)
+    expected = {
+        "Book.size": ["preexisting_base", "added_in_diff", "modified_in_diff"],
+        "fetch": ["added_in_diff", "preexisting_base", "modified_in_diff"],
+        "shared": ["preexisting_base", "preexisting_base", "added_in_diff"],
+        "other": ["modified_in_diff", "preexisting_base"],
+        "Config": ["modified_in_diff", "preexisting_base"],
+    }
+    for name, order in expected.items():
+        assert [s["diff_provenance"] for s in report["symbols"] if s["qualname"] == name] == order
+    assert [(f["field_name"], f["line"]) for f in report["new_config_flags"]] == [("slow", 3)]
+
+
+@pytest.mark.parametrize("separators", [("\r", "\n"), ("\n", "\r"), ("\r", "\r"), ("\r\n", "\r\n"), ("\n", "\n")])
+def test_test_deletions_use_base_decorators_and_physical_line_spans(tmp_path, separators):
+    repo = tmp_path / "repo"
+    old = ("def test_untouched(): pass\n@mark\ndef test_marked(): pass\ndef test_sibling(): pass\n"
+           "def test_removed(): pass\ndef test_same(): pass\ndef test_same():\n    run()\n    assert done\n")
+    new = old.replace("@mark\n", "").replace("def test_removed(): pass\n", "").replace("    assert done\n", "")
+    before = old.replace("\n", separators[0])
+    after = new.replace("\n", separators[1])
+    base = init_git_repo(repo, {"test_case.py": before})
+    head = commit_files(repo, "delete mark, sibling and assertion", {"test_case.py": after})
+    hints = build_compaction_index(repo, base, head)["test_hygiene"]
+    packet = {"changes": [{"path": "test_case.py", "status": "M",
+                           "before": {"git_object": "a"}, "after": {"git_object": "b"}}],
+              "source": {"blobs": {"a": {"text": before}, "b": {"text": after}}}}
+    for report in (hints, hygiene.analyze_packet(packet)):
+        assert report["status"] == "ok" and report["new_defs"] == 0
+        assert report["missing_visible_assert"] == 2
+        assert report["pointers"]["missing_visible_assert"][0] == "test_case.py:2"
+
+
+@pytest.mark.parametrize("mixed_newlines", [False, True], ids=["multibyte", "crlf-at-limit"])
+def test_oversized_bare_cr_head_does_not_reread_base_for_line_diff(tmp_path, monkeypatch, mixed_newlines):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"test_case.py": "def test_case(): pass\r"})
+    prior = subprocess.check_output(["git", "rev-parse", f"{base}:test_case.py"], cwd=repo, text=True).strip()
+    if mixed_newlines:
+        prefix = "def test_x(): pass\r#"
+        source = prefix + "x" * (hygiene.MAX_FILE_BYTES - len(prefix) - 1) + "\r\n"
+        assert len(source.encode()) == hygiene.MAX_FILE_BYTES + 1
+        assert len(hygiene.normalize_newlines(source).encode()) == hygiene.MAX_FILE_BYTES
+    else:
+        source = "def test_case(): run()\r#" + "é" * (hygiene.MAX_FILE_BYTES // 2)
+    head = commit_files(repo, "grow test above hygiene limit", {"test_case.py": source})
+    reads = []
+    read_blobs = GitMaterials.read_blobs
+
+    def observe(reader, expected):
+        reads.extend(expected)
+        return read_blobs(reader, expected)
+
+    monkeypatch.setattr(GitMaterials, "read_blobs", observe)
+    report = build_compaction_index(repo, base, head)
+    assert report["coverage"]["status"] == "ok"
+    assert reads.count(prior) == 1  # Only the initial base definition scan.
+    assert report["test_hygiene"]["skip_counts"] == {"file-too-large": 1}
+
+
+def test_renamed_non_python_base_is_an_explicit_omission(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"sample.txt": "def test_case(): pass\n"})
+    subprocess.run(["git", "mv", "sample.txt", "test_case.py"], cwd=repo, check=True)
+    head = commit_files(repo, "rename", {"other.py": "pass\n"})
+    result = build_compaction_index(repo, base, head)
+    hints = result["test_hygiene"]
+    assert (hints["analyzed_paths"], hints["omitted_paths"]) == (0, 1)
+    assert hints["limitations"] == ["non-python-base"]
+
+
+@pytest.mark.parametrize("insert", [False, True])
+def test_identical_test_spans_prefer_the_surviving_occurrence(tmp_path, insert):
+    repo = tmp_path / "repo"
+    duplicate = "def test_repeat(): pass\n"
+    single = "value = 1\n" + duplicate
+    double = duplicate + single
+    before, after = (single, double) if insert else (double, single)
+    base = init_git_repo(repo, {"test_repeat.py": before})
+    head = commit_files(repo, "change duplicate count", {"test_repeat.py": after})
+    hints = build_compaction_index(repo, base, head)["test_hygiene"]
+    analysis, error = hygiene.analyze_file(before, after, path="test_repeat.py", is_test=True)
+    assert analysis and not error
+    for result in (hints, analysis[2].counts):
+        assert result["missing_visible_assert"] == result["new_defs"] == int(insert)
+
+
+def test_framework_hooks_require_matching_direct_or_inherited_ancestry(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {
+        "parents.py": "from torch.nn import Module as Layer\nclass Middle(Layer): pass\n",
+        **{f"peers/{i}.py": "pass\n" for i in range(102)},
+    })
+    methods = "".join(f"    def {name}(self): pass\n"
+                      for name in ("get_extra_state", "set_extra_state", "extra_repr", "setup_context", "reset_parameters"))
+    file = "from torch import autograd as grad\nfrom unrelated import Module\n"
+    classes = {"Block": "Middle", "Direct": "torch.nn.Module", "Op": "grad.Function",
+               "Plain": "Other", "Foreign": "Module", "Bare": "object"}
+    head = commit_files(repo, "add classes", {
+        "impl.py": file + "".join(f"class {name}({parent}):\n{methods}" for name, parent in classes.items()),
+    })
+    entries = build_compaction_index(repo, base, head)["symbols"]
+    hooks = {s["qualname"] for s in entries if s["override_candidate"]}
+    assert hooks == {"Op.setup_context"} | {f"{cls}.{method}" for cls in ("Block", "Direct")
+                                           for method in ("get_extra_state", "set_extra_state", "extra_repr")}
+
+
+def test_explicit_config_constructor_settings_are_class_specific(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"recipes/run.py": "from cfg import FastOptions as Opt\nOpt(enable=True)\n"})
+    head = commit_files(repo, "add flags", {
+        "cfg.py": "class FastOptions:\n    enable = False\nclass SafeOptions:\n    enable = False\n",
+        "proxy.py": "async def relay(x, **kw): return await remote(x, **kw)\n"
+                    "async def transform(x): return await remote(x + 1)\n",
+    })
+    result = build_compaction_index(repo, base, head)
+    assert {f["class_name"]: f["zero_config_activation"] for f in result["new_config_flags"]} == {
+        "FastOptions": False, "SafeOptions": True,
+    }
+    wrapper, = result["shallow_wrappers"]
+    assert (wrapper["wrapper"], wrapper["target"]) == ("relay", "remote")
+
+
+_OPTIONS_CLASS = "from dataclasses import dataclass\n@dataclass\nclass {name}:\n    enable: bool = False\n"
+
+
+@pytest.mark.parametrize("owned_export", [False, True])
+@pytest.mark.parametrize("owned_recipe", [False, True])
+def test_reexported_constructor_activates_only_the_defining_class(tmp_path, owned_export, owned_recipe):
+    repo = tmp_path / "repo"
+    before, after = {"README.md": "base\n"}, {}
+    (after if owned_export else before)["pkg/__init__.py"] = "from .fast import FastOptions as Options\n"
+    (after if owned_recipe else before)["recipes/run.py"] = "from pkg import Options as Opt\nOpt(enable=True)\n"
+    base = init_git_repo(repo, before)
+    head = commit_files(repo, "add options", {
+        **after,
+        "pkg/fast.py": _OPTIONS_CLASS.format(name="FastOptions"),
+        "other.py": _OPTIONS_CLASS.format(name="Options"),
+    })
+    flags = build_compaction_index(repo, base, head)["new_config_flags"]
+    assert {(f["class_name"], f["field_name"]): f["zero_config_activation"] for f in flags} == {
+        ("FastOptions", "enable"): False, ("Options", "enable"): True,
+    }
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_local_constructor_keeps_its_identity_across_a_later_reexport(tmp_path, owned):
+    repo = tmp_path / "repo"
+    options = _OPTIONS_CLASS.format(name="Options")
+    recipe = {"recipes/run.py": f"from other import Options\n{options}Options(enable=True)\nfrom other import Options\n"}
+    base = init_git_repo(repo, None if owned else recipe)
+    head = commit_files(repo, "add options", {"other.py": options, **(recipe if owned else {})})
+    flags = build_compaction_index(repo, base, head)["new_config_flags"]
+    expected = {"other.py": True}
+    if owned:
+        expected["recipes/run.py"] = False
+    assert {f["path"]: f["zero_config_activation"] for f in flags} == expected
+
+
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize(("recipe", "active"), [
+    ("from cfg import FastOptions as Opt\nOpt(enable=True)\nfrom cfg import SafeOptions as Opt\nOpt(enable=False)\n", True),
+    ("def fast():\n    from cfg import FastOptions as Opt\n    return Opt(enable=True)\n"
+     "def safe():\n    from cfg import SafeOptions as Opt\n    return Opt(enable=False)\n", True),
+    ("from cfg import SafeOptions as Opt\nconfig.Opt(enable=True)\n", False),
+    ("from cfg import FastOptions\nOpt = FastOptions\nOpt(enable=True)\n", True),
+    ("from cfg import FastOptions as Fast\nAlias = Fast\nOpt: type = Alias\nOpt(enable=True)\n", True),
+    ("from cfg import FastOptions as Opt\nOpt = Opt(enable=True)\n", True),
+    ("from cfg import FastOptions as Opt\nOpt = other\nOpt(enable=True)\n", False),
+    ("from cfg import FastOptions\nOpt = FastOptions\nOpt = factory()\nOpt(enable=True)\n", False),
+    ("from cfg import FastOptions as Opt\nclass Opt: pass\nOpt(enable=True)\n", False),
+    ("from cfg import FastOptions as Opt\ndef Opt(**kwargs): pass\nOpt(enable=True)\n", False),
+    ("from cfg import FastOptions as Opt\nimport other as Opt\nOpt(enable=True)\n", False),
+    ("from cfg import FastOptions as Opt\ndef inner(Opt): Opt(enable=True)\n", False),
+    ("from cfg import FastOptions as Opt\ndef inner():\n    Opt = SafeOptions\nOpt(enable=True)\n", True),
+    ("from cfg import FastOptions as Opt\ndef make(Opt=Opt(enable=True)): return Opt\n", True),
+    ("from cfg import FastOptions as Opt\n@Opt(enable=True)\ndef make():\n    Opt = SafeOptions\n", True),
+    ("from cfg import FastOptions as Opt\nclass Bound:\n    Opt = SafeOptions\n"
+     "    def make(self): return Opt(enable=True)\n", True),
+    ("from cfg import FastOptions as Opt\nitems = [Opt(enable=True) for Opt in factories]\n", False),
+    ("from cfg import FastOptions as Opt\nitems = [Opt() for Opt in factories]\nOpt(enable=True)\n", True),
+    ("from cfg import FastOptions as Opt\nif Opt(enable=True) and TYPE_CHECKING:\n    SafeOptions(enable=True)\n", True),
+])
+def test_config_constructor_aliases_follow_scope_and_order(tmp_path, owned, recipe, active):
+    repo = tmp_path / "repo"
+    recipes = {"recipes/run.py": recipe}
+    base = init_git_repo(repo, None if owned else recipes)
+    head = commit_files(repo, "add options", {
+        "cfg.py": "class FastOptions:\n    enable = False\nclass SafeOptions:\n    enable = False\n",
+        **(recipes if owned else {}),
+    })
+    flags = build_compaction_index(repo, base, head)["new_config_flags"]
+    assert {f["class_name"]: f["zero_config_activation"] for f in flags} == {
+        "FastOptions": not active, "SafeOptions": True,
+    }
+
+
+def test_shared_name_keeps_self_recursion_and_external_samples_definition_specific(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"tests/test_use.py": "api.dispatch()\n", "outside.py": "api.dispatch()\n"})
+    head = commit_files(repo, "add same-name definitions", {
+        "a.py": "def dispatch(): return dispatch()\n",
+        "b.py": "def dispatch(): pass\ndispatch()\n",
+        "c.py": "def dispatch(): pass\n",
+    })
+    report = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    callers = {s["path"]: s for s in report["symbols"]}
+    assert callers["a.py"]["callers"] == ["b.py", "outside.py"]
+    assert callers["b.py"]["callers"] == callers["c.py"]["callers"] == ["a.py", "b.py"]
+    assert {p: row["caller_count"] for p, row in callers.items()} == {"a.py": 3, "b.py": 4, "c.py": 4}
+    assert {p: row["external_caller_count"] for p, row in callers.items()} == {"a.py": 3, "b.py": 3, "c.py": 4}
+    for cross in report["cross_slice_callers"]:
+        item = report["symbols"][cross["symbol_index"]]
+        assert item["test_callers"] == ["tests/test_use.py"]
+        assert item["path"] not in cross["caller_files"]
+        assert cross["callers_truncated"] == (item["path"] == "c.py")
+
+
+def test_framework_hook_bindings_follow_header_order_and_distinguish_relative_imports(tmp_path):
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo, {"pkg/parent.py": "import torch.nn.modules as nn\nclass Middle(nn.Module): pass\n"})
+    head = commit_files(repo, "add subclasses", {"pkg/block.py": """from torch.nn.modules import Module as Layer
+from .parent import Middle as Parent
+class First(Layer):
+    def get_extra_state(self): pass
+class Inherited(Parent):
+    def set_extra_state(self, state): pass
+Alias = Layer
+from unrelated import Module as Layer
+class Later(Layer):
+    def extra_repr(self): pass
+class Reused(Alias):
+    def extra_repr(self): pass
+from .torch.autograd import Function
+class Relative(Function):
+    def setup_context(ctx, inputs, output): pass
+"""})
+    entries = build_compaction_index(repo, base, head)["symbols"]
+    assert {s["qualname"] for s in entries if s["override_candidate"]} == {
+        "First.get_extra_state", "Inherited.set_extra_state", "Reused.extra_repr",
+    }
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_imported_parent_with_same_class_name_does_not_inherit_child_methods(tmp_path, owned):
+    repo = tmp_path / "repo"
+    parents = {
+        "src/pkg/parent.py": "class Layer(torch.nn.Module):\n    def update(self): pass\n",
+        "src/pkg/unrelated.py": "class Layer:\n    def fresh(self): pass\n",
+        "src/pkg/__init__.py": "from .parent import Layer as BaseLayer\n",
+        "src/pkg/public.py": "from . import BaseLayer\n",
+    }
+    base = init_git_repo(repo, None if owned else parents)
+    methods = ("    def update(self): pass\n    def fresh(self): pass\n"
+               "    def extra_repr(self): pass\n    def only_here(self): pass\n")
+    head = commit_files(repo, "subclass a namesake via its alias", {
+        **(parents if owned else {}),
+        "src/pkg/layer.py": "from pkg.parent import Layer as Parent\nclass Layer(Parent):\n" + methods,
+        "src/pkg/other.py": "from .unrelated import Layer as Base\nclass Layer(Base):\n" + methods,
+        "src/pkg/public_child.py": "from pkg.public import BaseLayer\nclass Special(BaseLayer):\n" + methods,
+    })
+    symbols = build_compaction_index(repo, base, head)["symbols"]
+    assert {(s["path"], s["name"]) for s in symbols if s["override_candidate"]} == {
+        ("src/pkg/layer.py", "update"), ("src/pkg/layer.py", "extra_repr"), ("src/pkg/other.py", "fresh"),
+        ("src/pkg/public_child.py", "update"), ("src/pkg/public_child.py", "extra_repr"),
+    }
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_reexported_module_prefix_preserves_suffix_and_ancestry(tmp_path, owned):
+    repo = tmp_path / "repo"
+    parents = {
+        "base.py": "class Base:\n    def external(self): pass\n",
+        "pkg/base.py": "class Base(torch.nn.Module):\n    def render(self): pass\n",
+        "pkg/__init__.py": "from . import base as api\nfrom .loop import more as loop\n",
+        "pkg/public.py": ("from . import api as exported\nimport base as parent\nimport torch as framework\n"
+                          "import base\nbase = object()\n"),
+    }
+    base = init_git_repo(repo, None if owned else parents)
+    head = commit_files(repo, "use re-exported modules", {
+        **(parents if owned else {}),
+        "child.py": """from pkg import api, loop
+from pkg.public import exported, parent, framework, base as hidden
+class Direct(api.Base):
+    def extra_repr(self): pass
+class Indirect(exported.Base):
+    def render(self): pass
+    def extra_repr(self): pass
+class Absolute(parent.Base):
+    def external(self): pass
+    def render(self): pass
+class Framework(framework.nn.Module):
+    def extra_repr(self): pass
+class Shadowed(hidden.Base):
+    def external(self): pass
+class Unrelated(api.Missing):
+    def render(self): pass
+class Cycle(loop.Missing):
+    def extra_repr(self): pass
+""",
+    })
+    symbols = build_compaction_index(repo, base, head)["symbols"]
+    assert {s["qualname"] for s in symbols if s["override_candidate"]} == {
+        "Direct.extra_repr", "Indirect.render", "Indirect.extra_repr", "Absolute.external", "Framework.extra_repr",
+    }
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_nested_parent_qualnames_distinguish_namesakes(tmp_path, owned):
+    repo = tmp_path / "repo"
+    parents = {"Outer.py": "class Base: pass\n", "pkg/base.py": """class Outer:
+    class Base:
+        def render(self): pass
+    class Derived(Base): pass
+class Other:
+    class Base:
+        def unrelated(self): pass
+"""}
+    base = init_git_repo(repo, None if owned else parents)
+    child = """class Child(Outer.Base):
+    def render(self): pass
+    def unrelated(self): pass
+"""
+    files = {"other.py": "from Outer import Base\nclass Standalone(Base):\n    def render(self): pass\n"}
+    child += "class Indirect(Outer.Derived):\n    def render(self): pass\n"
+    if owned:
+        files.update(parents)
+        files["pkg/base.py"] += child
+    else:
+        files["child.py"] = "from pkg.base import Outer\n" + child
+    head = commit_files(repo, "use nested bases", files)
+    symbols = build_compaction_index(repo, base, head)["symbols"]
+    assert {s["qualname"] for s in symbols if s["override_candidate"]} == {"Child.render", "Indirect.render"}

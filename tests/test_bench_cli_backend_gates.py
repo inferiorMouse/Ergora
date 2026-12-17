@@ -1142,27 +1142,27 @@ def test_antigravity_task_mcp_host_cleanup_covers_failed_timeout_and_stop(tmp_pa
     assert external_target.read_text(encoding="utf-8") == "must-stay-intact\n"
     assert (external_target.stat().st_mode & 0o7777) == 0o600
 
-    # 4. In-flight STOP cancels idle child and cleans up scratch after reap.
+    # 4. Give in-flight STOP a dedicated supervisor so it cannot reap pytest's other children.
     out_stop = tmp_path / "run-stop"
-    started = {"flag": False}
+    controller = """
+import json, sys
+from pathlib import Path
+from ergora.agents.attempts import invocation
 
-    def _on_start(_info):
-        started["flag"] = True
-
-    doc_stop = agents.invoke(
-        binding,
-        "reviewer",
-        "STOP",
-        cwd,
-        out_stop,
-        15,
-        mode="task-mcp",
-        task_mcp=_minimal_task_mcp_server(scope_dir, "lc-stop"),
-        supervised=True,
-        on_start=_on_start,
-        stop_requested=lambda: started["flag"],
+binding, server = json.load(sys.stdin)
+started = []
+result = invocation.invoke(binding, "reviewer", "STOP", Path(sys.argv[1]), Path(sys.argv[2]), 15,
+                           mode="task-mcp", task_mcp=server, supervised=True,
+                           on_start=started.append, stop_requested=lambda: bool(started))
+print(json.dumps([result["status"], len(started)]))
+"""
+    stopped = subprocess.run(
+        [sys.executable, "-c", controller, str(cwd), str(out_stop)],
+        input=json.dumps([binding, _minimal_task_mcp_server(scope_dir, "lc-stop")]),
+        capture_output=True, text=True, timeout=30,
     )
-    assert doc_stop["status"] == "cancelled"
+    assert stopped.returncode == 0, stopped.stderr
+    assert json.loads(stopped.stdout) == ["cancelled", 1]
     saved_stop = json.loads((out_stop.with_name(out_stop.name + ".protocol") / "landlock-readonly.json").read_text(encoding="utf-8"))
     assert not Path(saved_stop["workspace"]).parent.exists()
 

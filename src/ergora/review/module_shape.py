@@ -35,8 +35,12 @@ def _forwards(args: ast.arguments, call: ast.Call) -> bool:
 
 def wrapper(node: _Function) -> str | None:
     body = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
-    if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call):
-        call = body[0].value
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    call = body[0].value
+    if isinstance(node, ast.AsyncFunctionDef) and isinstance(call, ast.Await):
+        call = call.value
+    if isinstance(call, ast.Call):
         target = hygiene.dotted_name(call.func)
         if target and target not in {node.name, f"self.{node.name}", f"cls.{node.name}"} and _forwards(node.args, call):
             return target
@@ -86,30 +90,39 @@ def _fixed_length(annotation: ast.expr | None) -> int:
     return 0
 
 
-def _unpacks(fn: _Function) -> dict[str, int]:
+def mangle_prefix(name: str) -> str:
+    return f"_{stripped}" if (stripped := name.lstrip("_")) else ""
+
+
+def _mangle(name: str, prefix: str) -> str:
+    return prefix + name if name.startswith("__") and not name.endswith("__") else name
+
+
+def _unpacks(fn: _Function, prefix: str) -> dict[str, int]:
     body = fn.body[1:] if ast.get_docstring(fn, clean=False) is not None else fn.body
     result = {}
     for stmt in body[:5]:
         match stmt:
             case ast.Assign(targets=[ast.Tuple(elts=items) | ast.List(elts=items)], value=ast.Name(id=name)):
                 if len(items) >= 3 and all(isinstance(item, ast.Name) for item in items):
-                    result.setdefault(name, stmt.lineno)
+                    result.setdefault(_mangle(name, prefix), stmt.lineno)
     return result
 
 
-def _bundles(fn: _Function, qualname: str, named: set[str]) -> list[dict]:
-    unpacks = _unpacks(fn)
+def _bundles(fn: _Function, qualname: str, named: set[str], prefix: str) -> list[dict]:
+    unpacks = _unpacks(fn, prefix)
     args = fn.args
     positional = [*args.posonlyargs, *args.args]
     rows = []
     for i, param in enumerate([*positional, *args.kwonlyargs]):
         length = _fixed_length(param.annotation)
-        if length < 3 and param.arg not in unpacks:
+        name = _mangle(param.arg, prefix)
+        if length < 3 and name not in unpacks:
             continue
         annotation = hygiene.dotted_name(param.annotation) if param.annotation else ""
-        rows.append(dict(qualified_symbol=qualname, param=param.arg, line=param.lineno,
+        rows.append(dict(qualified_symbol=qualname, param=name, line=param.lineno,
                          position=i if i < len(positional) else None, tuple_length=length or None,
-                         unpack_line=unpacks.get(param.arg), named_tuple=annotation if annotation in named else None))
+                         unpack_line=unpacks.get(name), named_tuple=annotation if annotation in named else None))
     return rows
 
 
@@ -128,10 +141,11 @@ class Shape:
     packs: list[tuple[str, str | int, int]] = field(default_factory=list)
     sites: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
 
-    def observe(self, node: ast.expr, aliases: Mapping[str, str], enclosing_class: str) -> None:
+    def observe(self, node: ast.expr, aliases: Mapping[str, str], enclosing_class: str, prefix: str) -> None:
         call = ""
         if isinstance(node, ast.Call):
-            root, dot, rest = hygiene.dotted_name(node.func).partition(".")
+            parts = hygiene.dotted_name(node.func).split(".")
+            root, dot, rest = ".".join(_mangle(part, prefix) for part in parts).partition(".")
             bound = bool(enclosing_class and root in {"self", "cls"} and dot and "." not in rest)
             target = enclosing_class if bound else aliases.get(root, root)
             if not target:
@@ -160,41 +174,7 @@ def _sloc(text: str) -> int:
 _Comprehension = ast.ListComp | ast.DictComp | ast.SetComp | ast.GeneratorExp
 
 
-def bound_names(node: ast.AST) -> tuple[str, ...]:
-    """Names invalidating an import binding in the current namespace."""
-    match node:
-        case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
-            return (name,)
-        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
-            return (name,)
-        case (ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name))
-              | ast.MatchStar(name=str(name)) | ast.MatchMapping(rest=str(name))):
-            return (name,)
-        case ast.Global(names=names) | ast.Nonlocal(names=names):
-            return tuple(names)
-        case ast.Import() | ast.ImportFrom():
-            return tuple(a.asname or a.name.partition(".")[0] for a in node.names)
-    return ()
-
-
 _Definition = _Function | ast.ClassDef | ast.Lambda
-
-
-def _header(node: _Definition) -> Iterator[ast.AST]:
-    """Expressions evaluated by the defining scope, excluding parameter bindings."""
-    if not isinstance(node, ast.Lambda):
-        yield from node.decorator_list
-    if isinstance(node, ast.ClassDef):
-        yield from node.bases
-        yield from node.keywords
-        return
-    yield from node.args.defaults
-    yield from (value for value in node.args.kw_defaults if value is not None)
-    for arg in ast.iter_child_nodes(node.args):
-        if isinstance(arg, ast.arg) and arg.annotation:
-            yield arg.annotation
-    if isinstance(node, _Function) and node.returns:
-        yield node.returns
 
 
 def _escaping_targets(expr: _Comprehension) -> Iterator[ast.expr]:
@@ -204,7 +184,7 @@ def _escaping_targets(expr: _Comprehension) -> Iterator[ast.expr]:
         node = stack.pop()
         if isinstance(node, ast.NamedExpr):
             yield node.target
-        stack.extend(_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
+        stack.extend(hygiene.definition_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
 
 
 def _scope_bindings(owner: _Function | ast.Lambda) -> set[str]:
@@ -213,26 +193,12 @@ def _scope_bindings(owner: _Function | ast.Lambda) -> set[str]:
     stack: list[ast.AST] = [owner.body] if isinstance(owner, ast.Lambda) else list(owner.body)
     while stack:
         node = stack.pop()
-        names.update(bound_names(node))
+        names.update(hygiene.bound_names(node))
         if isinstance(node, _Comprehension):
             stack.extend(_escaping_targets(node))
         else:
-            stack.extend(_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
+            stack.extend(hygiene.definition_header(node) if isinstance(node, _Definition) else ast.iter_child_nodes(node))
     return names
-
-
-def _ordered_children(node: ast.AST) -> list[ast.AST]:
-    # A store takes effect after the value is evaluated.
-    if isinstance(node, ast.Assign):
-        return [node.value, *node.targets]
-    if isinstance(node, ast.AnnAssign) and node.value:
-        return [node.value, node.target, node.annotation]
-    if isinstance(node, ast.NamedExpr):
-        return [node.value, node.target]
-    children = list(ast.iter_child_nodes(node))
-    if isinstance(node, ast.comprehension):
-        children[:2] = [node.iter, node.target]
-    return children
 
 
 _Aliases = ChainMap[str, str]
@@ -241,6 +207,20 @@ _Observation = tuple[ast.AST, _Aliases]
 
 _Loop = ast.For | ast.AsyncFor | ast.While
 _Branch = ast.If | _Loop | ast.Try | ast.TryStar | ast.Match
+
+
+class _TryWrites(dict[str, str]):
+    """A handler can see any intermediate binding, even if the suite restores it."""
+
+    def __init__(self, prior: _Aliases) -> None:
+        super().__init__()
+        self.prior = prior
+        self.conflicts: dict[str, str] = {}
+
+    def __setitem__(self, name: str, value: str) -> None:
+        if self.prior.get(name, name) != value:
+            self.conflicts[name] = ""
+        super().__setitem__(name, value)
 
 
 @dataclass
@@ -254,21 +234,23 @@ class Bindings:
         entry = aliases
         sequential = isinstance(arms, ast.TryStar)
         if isinstance(arms, ast.Try | ast.TryStar):
-            success = aliases.new_child()
+            writes = _TryWrites(aliases)
+            success = aliases.new_child(writes)
             yield from self.scope_nodes(arms.body, success, closure)
-            # Any body store could precede the exception. The else suite cannot.
-            entry = aliases.new_child(dict.fromkeys(success.maps[0], ""))
+            # Take the snapshot before the else suite, which cannot enter a handler.
+            entry = aliases.new_child(writes.conflicts.copy())
             yield from self.scope_nodes(arms.orelse, success, closure)
             exits.append(success)
             arms = [[handler] for handler in arms.handlers]
         # Only later except* handlers see earlier writes. Keep the original entry for the exit join.
         start = entry.new_child() if sequential else entry
         for arm in arms:
-            branch = start.new_child()
+            writes = _TryWrites(start) if sequential else None
+            branch = start.new_child(writes)
             yield from self.scope_nodes(arm, branch, closure)
             exits.append(branch)
-            if sequential:
-                start.update(dict.fromkeys(branch.maps[0], ""))
+            if writes is not None:
+                start.update(writes.conflicts)
         if sequential:
             start.clear()
         for name in {key for branch in exits for key in branch.maps[0]}:
@@ -321,14 +303,22 @@ class Bindings:
             node = stack.pop()
             if isinstance(node, _Branch):
                 yield from self._branches(node, aliases, class_closure)
+            elif isinstance(node, ast.ExceptHandler):
+                if node.type is not None:
+                    yield from self.scope_nodes([node.type], aliases, class_closure)
+                # Python binds the name only after matching the type, then deletes
+                # it on exit even when the handler rebound it to an imported alias.
+                yield node, aliases
+                yield from self.scope_nodes(node.body, aliases, class_closure)
+                yield node, aliases
             elif isinstance(node, _Definition):
-                yield from self.scope_nodes(_header(node), aliases, class_closure)
+                yield from self.scope_nodes(hygiene.definition_header(node), aliases, class_closure)
                 yield node, class_closure if isinstance(node, ast.Lambda) and class_closure is not None else aliases
             elif isinstance(node, _Comprehension):
                 yield from self._comprehension(node, aliases, class_closure)
             else:
                 yield node, aliases
-                stack.extend(reversed(_ordered_children(node)))
+                stack.extend(reversed(hygiene.ordered_children(node)))
 
 
 @dataclass
@@ -338,35 +328,37 @@ class _Scope:
     parent: ChainMap[str, str]
     snapshot: dict[str, str] | None = None
     enclosing_class: str = ""
+    prefix: str = ""
 
     def observe(self, shape: Shape, bindings: Bindings, module: str) -> Iterator["_Scope"]:
         # Classes execute immediately. Their methods close over the live, non-class namespace.
         base = ChainMap(self.snapshot) if self.snapshot is not None else self.parent
         aliases = base.new_child()
         if isinstance(self.owner, _Function | ast.Lambda):
-            aliases.update(dict.fromkeys(_scope_bindings(self.owner), ""))
+            aliases.update({_mangle(n, self.prefix): "" for n in _scope_bindings(self.owner)})
         closure = self.parent if self.snapshot is not None else aliases
         cls = ".".join((module, *self.path)) if self.snapshot is not None else ""
         body = [self.owner.body] if isinstance(self.owner, ast.Lambda) else self.owner.body
         for node, current in bindings.scope_nodes(body, aliases, closure if cls else None):
             if isinstance(node, ast.Lambda):
-                yield _Scope(node, self.path, current, enclosing_class=self.enclosing_class)
+                yield _Scope(node, self.path, current, enclosing_class=self.enclosing_class, prefix=self.prefix)
             elif isinstance(node, _Function | ast.ClassDef):
-                path = (*self.path, node.name)
+                name = _mangle(node.name, self.prefix)
+                path = (*self.path, name)
                 if isinstance(node, ast.ClassDef):
                     snapshot = dict(base if cls else current)
-                    nested = _Scope(node, path, closure, snapshot)
+                    nested = _Scope(node, path, closure, snapshot, prefix=mangle_prefix(node.name))
                     yield from nested.observe(shape, bindings, module)
                 else:
-                    yield _Scope(node, path, closure, enclosing_class=cls)
-                current[node.name] = ".".join((module, *path))
+                    yield _Scope(node, path, closure, enclosing_class=cls, prefix=self.prefix)
+                current[name] = ".".join((module, *path))
             elif isinstance(node, ast.Import | ast.ImportFrom):
-                current.update(bindings.imports.get(node, {}))
+                current.update({_mangle(n, self.prefix): v for n, v in bindings.imports.get(node, {}).items()})
             elif isinstance(node, ast.Call | ast.Constant | ast.List | ast.Tuple):
-                shape.observe(node, current, self.enclosing_class)
+                shape.observe(node, current, self.enclosing_class, self.prefix)
             else:
-                for name in bound_names(node):
-                    current[name] = ""
+                for name in hygiene.bound_names(node):
+                    current[_mangle(name, self.prefix)] = ""
 
 
 def measure(tree: ast.Module, text: str, bindings: Bindings, *, module: str, churn: bool) -> Shape:
@@ -379,7 +371,7 @@ def measure(tree: ast.Module, text: str, bindings: Bindings, *, module: str, chu
         scope = pending.pop()
         owner = scope.owner
         if isinstance(owner, _Function):
-            shape.bundles.extend(_bundles(owner, ".".join(scope.path), named))
+            shape.bundles.extend(_bundles(owner, ".".join(scope.path), named, scope.prefix))
             if churn or sloc > 600:
                 branches = hotspots.score_function_iterative(owner, set()).branch_count
                 shape.max_branch_count = max(shape.max_branch_count, branches)

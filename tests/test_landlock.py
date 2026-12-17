@@ -7,12 +7,15 @@ import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
+from ergora.agents.backend_adapters import antigravity, grant_walk
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import supervision as ws_supervision
 from ergora.runtime import landlock
@@ -847,3 +850,224 @@ def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_p
     finally:
         with contextlib.suppress(ProcessLookupError, OSError):
             os.kill(orphan_pid, signal.SIGKILL)
+
+
+def _root_mount(path: Path, fstype: str = "xfs") -> str:
+    dev = path.stat().st_dev
+    return f"1 0 {os.major(dev)}:{os.minor(dev)} / / rw - {fstype} disk rw\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mount namespace and dir_fd semantics")
+@pytest.mark.parametrize("workers", [1, 4, 8, 16])
+def test_grant_walk_counts_once_and_never_cancels_user_hardlinks(tmp_path, workers):
+    """Measure syscall work, including the explicit-file + enclosing-directory case."""
+    store = tmp_path / "checkout"
+    store.mkdir()
+    grant = tmp_path / "environment"
+    packages = grant / ".venv" / "site-packages"
+    packages.mkdir(parents=True)
+    for number in range(12):
+        package = packages / f"package{number}"
+        package.mkdir()
+        for index in range(24):
+            (package / f"module{index}.py").touch()
+    package = packages / "package11"
+    (package / "cycle").symlink_to(grant, target_is_directory=True)
+    limits = grant_walk.Limits(workers=workers)
+    mounts = antigravity._parse_mountinfo_entries(_root_mount(grant))
+    targets = {(store.stat().st_dev, store.stat().st_ino)}
+    report = grant_walk.Scan(mounts, targets, limits).check([packages, package], [store])
+    assert report["entries"] == 12 * 25 + 1
+    assert not report["store_walk_activated"] and report["lstats"] == report["entries"] + 2
+    assert report["elapsed_ms"] >= 0
+    clean = antigravity._check_landlock_excludes_git_store((store,), [grant, grant], limits=limits)
+    assert clean["entries"] == 303
+    file = package / "module0.py"
+    # Linking *from* the already visited tree leaves the grant parent timestamps unchanged.
+    os.link(file, store / "secret")
+    for grants in ([grant, file], [file, grant], [grant], [file]):
+        with pytest.raises(ValueError, match="exposes a hard link"):
+            antigravity._check_landlock_excludes_git_store((store,), grants, limits=limits)
+    alias = tmp_path / "alias"
+    alias.symlink_to(store, target_is_directory=True)
+    with pytest.raises(ValueError, match="overlaps raw Git"):
+        antigravity._check_landlock_excludes_git_store((store,), [alias], limits=limits)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
+@pytest.mark.parametrize("fstype", ["binfmt_misc", "nfs4", "xfs"])
+def test_stacked_mounts_keep_visible_type_and_unrelated_local_deduplication(tmp_path, fstype):
+    local, stacked = tmp_path / "local", tmp_path / "mounts" / "stacked"
+    child = local / "child"
+    child.mkdir(parents=True)
+    stacked.mkdir(parents=True)
+    (child / "file").touch()
+    (stacked / "file").touch()
+    dev = local.stat().st_dev
+    visible = "0:10002" if fstype == "binfmt_misc" else f"{os.major(dev)}:{os.minor(dev)}"
+    table = (_root_mount(local) + f"2 1 0:10001 / {stacked} rw - autofs systemd rw\n"
+             f"3 2 {visible} / {stacked} rw - {fstype} visible rw\n")
+    mounts = antigravity._parse_mountinfo_entries(table)
+    scan = grant_walk.Scan(mounts, {(dev, 0)}, grant_walk.Limits())
+    assert scan.mounts.filesystem(stacked / "file") == mounts[-1]
+    assert str(stacked.parent) in scan.mounts.ancestors
+    report = scan.check([local, child], [])
+    assert report["entries"] == 2
+    assert not report["store_walk_activated"]
+    remote = grant_walk.Scan(mounts, {(dev, 0)}, grant_walk.Limits())
+    assert remote.check([stacked], [])["store_walk_activated"]
+    assert remote.workers == (16 if fstype == "nfs4" else 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
+@pytest.mark.parametrize("fstype", ["nfs4", "fuse.sshfs", "incomplete"])
+def test_grant_walk_compares_single_link_inodes_on_untrusted_mounts(tmp_path, monkeypatch, fstype):
+    store, grant = tmp_path / "checkout", tmp_path / "environment"
+    store.mkdir()
+    packages = grant / ".venv" / "site-packages"
+    packages.mkdir(parents=True)
+    (packages / "clean").touch()
+    secret = store / "secret"
+    secret.touch()
+    inode = secret.stat().st_dev, secret.stat().st_ino
+    targets = {(store.stat().st_dev, store.stat().st_ino)}
+    table = _root_mount(store) + "torn-record\n" if fstype == "incomplete" else _root_mount(store, fstype)
+    mounts = antigravity._parse_mountinfo_entries(table)
+
+    def single_link(read_stat):
+        def read(*args, **kwargs):
+            info = read_stat(*args, **kwargs)
+            if (info.st_dev, info.st_ino) != inode:
+                return info
+            fields = list(info)
+            fields[stat.ST_NLINK] = 1
+            return os.stat_result(fields)
+        return read
+
+    monkeypatch.setattr(os.DirEntry, "stat", single_link(os.DirEntry.stat))
+    monkeypatch.setattr(Path, "lstat", single_link(Path.lstat))
+    limits = grant_walk.Limits()
+    clean = grant_walk.Scan(mounts, targets, limits).check([grant, packages], [store])
+    assert clean["store_walk_activated"] and clean["entries"] >= 4
+    linked = packages / "linked"
+    os.link(secret, linked)
+    assert linked.lstat().st_nlink == 1
+    for path in (grant, linked):
+        with pytest.raises(ValueError, match="exposes a hard link"):
+            grant_walk.Scan(mounts, targets, limits).check([path], [store])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
+@pytest.mark.parametrize("fstype", ["xfs", "overlay", "btrfs", "fuse.sshfs", "nfs4", "unknown", "incomplete", "mixed"])
+def test_device_pruning_requires_valid_local_mount_and_no_return_route(tmp_path, fstype):
+    grant = tmp_path / "grant"
+    grant.mkdir()
+    (grant / "child").mkdir()
+    (grant / "child" / "leaf").touch()
+    device = grant.stat().st_dev
+    other = os.makedev(0, 10001)
+    target = {(other, 42)}
+    header = _root_mount(grant, fstype)
+    records = header + f"2 1 0:10001 / {tmp_path}/protected rw - ext4 disk rw\n"
+    if fstype == "incomplete":
+        records = records.replace(fstype, "xfs") + "torn-record\n"
+    if fstype == "mixed":
+        records = records.replace(fstype, "xfs") + (
+            f"4 1 {os.major(device)}:{os.minor(device)} / /other rw - fuse.sshfs disk rw\n")
+    mounts = antigravity._parse_mountinfo_entries(records)
+    result = grant_walk.Scan(mounts, target, grant_walk.Limits()).check([grant], [])
+    assert result["entries"] == (0 if fstype == "xfs" else 2)
+    if fstype != "xfs":
+        assert result["store_walk_activated"]
+    # A mount returning to a target device below a different device keeps all its ancestors.
+    records += f"3 1 0:10001 /other {grant}/child rw - ext4 disk rw\n"
+    mounts = antigravity._parse_mountinfo_entries(records)
+    result = grant_walk.Scan(mounts, target, grant_walk.Limits()).check([grant], [])
+    assert result["entries"] == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory descriptors")
+def test_grant_walk_fails_closed_on_bounds_and_worker_errors(tmp_path, monkeypatch):
+    grant, store = tmp_path / "environment", tmp_path / "checkout"
+    store.mkdir()
+    grant.mkdir()
+    for index in range(8):
+        (grant / str(index)).touch()
+    for limits, reason in [(grant_walk.Limits(4, 30, 4), "entry limit.*5 entries"),
+                           (grant_walk.Limits(timeout_seconds=0), "deadline.*0 entries")]:
+        with pytest.raises(ValueError, match=reason + ".*largest root.*environment.*Reduce"):
+            antigravity._check_landlock_excludes_git_store((store,), [grant], limits=limits)
+
+    original = os.scandir
+
+    def denied(fd):
+        if isinstance(fd, int) and os.fstat(fd).st_ino == grant.stat().st_ino:
+            raise PermissionError("denied")
+        return original(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", denied)
+        with pytest.raises(ValueError, match="Unable to verify hard-link isolation") as exc:
+            antigravity._check_landlock_excludes_git_store((store,), [grant], limits=grant_walk.Limits(workers=4))
+        assert isinstance(exc.value.__cause__, PermissionError)
+    assert not any(thread.name.startswith("landlock_") for thread in threading.enumerate())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux O_NOFOLLOW and directory descriptors")
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_grant_walk_rejects_replacement_between_entry_stat_and_open(tmp_path, monkeypatch, replacement):
+    root = tmp_path / "env"
+    child = root / "nested"
+    child.mkdir(parents=True)
+    protected = tmp_path / "source"
+    protected.mkdir()
+    original = os.open
+    opened = []
+
+    def swap(path, flags, *args, **kwargs):
+        if path == str(child):
+            assert flags & os.O_NOFOLLOW and flags & os.O_DIRECTORY
+            opened.append(path)
+            child.rename(root / "previous")
+            if replacement == "symlink":
+                child.symlink_to(protected, target_is_directory=True)
+            else:
+                child.mkdir()
+        return original(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", swap)
+        with pytest.raises(ValueError, match="Unable to verify hard-link isolation"):
+            antigravity._check_landlock_excludes_git_store((protected,), [root], limits=grant_walk.Limits(workers=4))
+    assert opened == [str(child)]
+    assert not any(t.name.startswith("landlock_") for t in threading.enumerate())
+
+
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() == 0, reason="Unprivileged Linux directory search")
+def test_grant_walk_does_not_use_d_type_in_place_of_entry_stat(tmp_path):
+    root, protected = tmp_path / "env", tmp_path / "source"
+    root.mkdir()
+    protected.mkdir()
+    (root / "unsearchable").touch()
+    root.chmod(0o400)
+    try:
+        assert os.listdir(root) == ["unsearchable"]
+        with pytest.raises(ValueError, match="Unable to verify hard-link isolation") as denied:
+            antigravity._check_landlock_excludes_git_store((protected,), [root])
+        assert isinstance(denied.value.__cause__, PermissionError)
+    finally:
+        root.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mount namespace")
+def test_grant_walk_still_checks_a_nested_alias_before_pruning(tmp_path):
+    root = tmp_path / "grant"
+    child = root / "alias"
+    child.mkdir(parents=True)
+    info = child.stat()
+    dev = info.st_dev
+    table = f"1 0 {os.major(dev)}:{os.minor(dev)} / / rw - xfs device rw\n"
+    scan = grant_walk.Scan(antigravity._parse_mountinfo_entries(table), {(dev, info.st_ino)}, grant_walk.Limits())
+    with pytest.raises(ValueError, match="overlaps raw Git"):
+        scan.check([root], [])
+    assert scan.entries == 1

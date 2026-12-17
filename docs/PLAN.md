@@ -8,7 +8,7 @@ English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
 [Slice 1](delivery/foundation-hardening.md#slice-1) keeps inference effort local to each leaf and requires independent measurement for trial advancement. [Autopilot](operations/autopilot.md#optimization-trials) describes the verifier and reconciliation. The executor still defaults to `high`.
 
-[Part B R1](delivery/foundation-hardening.md#part-b) fixes Git line counts, symlink budgets and partial CLI writes. All 1,040 selected tests and 116 additional checks passed.
+[Part B](delivery/foundation-hardening.md#part-b) R2 adds mount-aware Landlock grant scanning, deterministic multi-worker Python compaction indexing, static-analysis accuracy fixes, 64-path test hygiene backfilling and shared five-state coverage reporting. R1 fixes Git line counts, symlink budgets and partial CLI writes.
 
 [Step 8B R4](delivery/bundled-presets.md#step-8b) verifies handoff dependencies against the frozen graph. Every required host check binds to the captured writer attempt. Partial reruns refresh required host reviews. Live model quality and transfer remain open.
 
@@ -60,7 +60,7 @@ Reviewers can [audit a pinned revision](review/materials.md#audit-one-revision) 
 
 Reviewers can [plan large local diffs](review/materials.md#plan-a-large-review) and inspect runtime cycles, candidate provenance, test hygiene, near clones and configuration use. Mixed-language diffs disclose Python coverage limits and retain caller counts alongside bounded samples. [Source checks](delivery/foundation-hardening.md#offline-review-plans)
 
-The compaction index handles large integers and mixed newlines, compares full configuration values and discloses skipped non-regular tests. Hotspot reports prioritize ranked results. Reviewers omit stale packet hints when the workspace candidate changes. Re-prepare in-flight packets after the scope cutover. [Local verification](delivery/foundation-hardening.md#automatic-test-hygiene)
+[Test advisories](delivery/foundation-hardening.md#automatic-test-hygiene) omit stale packet hints. Re-prepare packets created before the scope cutover.
 
 [Architecture checks](delivery/foundation-hardening.md#architecture-boundaries) at that revision enforced package privacy, core dispatch isolation, module size limits, sunset dates and SQLite version ownership.
 

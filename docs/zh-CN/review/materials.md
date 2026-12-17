@@ -89,9 +89,15 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 `prepare`、`verify` 和 `collect` 在摘要中自动返回提示。附件策略允许时，Autopilot 会将提示提供给非盲审的审查者，并把当轮已提交变更的提示记入 `change_metrics.round.test_hygiene`。提示标有 `"authority_effect": "none"`，不会改变材料包字节、绑定来源的审查任务、预算判定或验收条件。
 
-材料包摘要和 `hotspots` 共用测试选择规则，按路径顺序选取最多 20 个变更的 Python 测试文件，前后版本合计上限为 2 MiB。单文件上限为 512 KiB，测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。解读计数前应检查 `status`、`omitted_paths`、`limitations` 和 `truncated`。分析不可用时不能推断为零发现。摘要最多占 2,048 字节，上限更小时可能省略细节。热点排名优先使用输出空间，剩余空间不足时会省略提示。工作区捕获的候选与材料包不一致时，审查者不会收到原材料包的测试提示。
+材料包摘要、`hotspots` 和工作区捕获最多选择 64 个变更的 Python 测试路径。缺失对象和超过 512 KiB 的文件不占名额，后续路径可以补位。前后版本合计上限为 2 MiB，即使多个路径共用对象也逐一计费。先处理内容变更，最后处理仅模式变更的文件。按目录名称排序后轮流选取，目录内先看增删行数，行数相同时优先新增文件，再按候选文件大小降序和路径升序排列。测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。
 
-测试提示的 `language_scope` 为 `python-only`。`ok` 表示存在适用输入且分析完成。`not-applicable` 表示没有匹配的测试路径，可查看 `non_python_code_paths` 判断是否可能包含内联测试。按路径识别的非 Python 测试计入 `skipped_non_python_test_paths` 和 `omitted_paths`。部分路径完成而其余遗漏时标记为 `partial`。没有成功分析的路径时，能力或预算限制标记为 `unavailable`，无效材料标记为 `error`。展示截断独立记录。同一文件中带断言的辅助函数，以及由 fixture 返回的内部检查函数，都需要在测试中调用才能算作可见检查。
+解读计数前应检查 `status`、`skip_counts`、`omitted_examples` 和 `truncated`。每种原因最多列出五个经过清理的路径样例。`hotspots` 在 2,048 字节内先为测试覆盖情况预留空间，再按排名保留热点条目，最后补充测试样例。即使调低上限，仍能看到覆盖状态。超过 200 个 Python 文件上限的路径计入跳过数量。工作区捕获的候选与材料包不一致时，审查者不会收到原材料包的测试提示。
+
+在 `plan.json`、压缩索引和仓库审查报告中查看 `coverage`，在 `test_hygiene` 中查看相同字段。各报告分析的 Python 范围不同。审查计划覆盖候选提交中的变更模块，仓库审查覆盖整个修订。压缩索引将候选提交的整体覆盖情况与 `coverage.base` 中变更的基线源码分开统计。候选提交已完成分析而基线有遗漏时，整体状态为 `partial`。
+
+`ok` 表示存在适用输入且分析完成，`not-applicable` 表示没有匹配的路径，`partial` 表示已完成部分分析但存在遗漏。没有成功分析的路径时，预算或能力限制标为 `unavailable`，无效源码标为 `error`。展示截断独立记录。识别出的非 Python 测试在测试提示的 `unsupported_paths` 和 `omitted_paths` 中各计一次。在预算范围内扫描变更的 Rust 文件，识别 `#[cfg(test)]`、`#[test]` 和 `#[tokio::test]` 等属性。内联测试不改变生产代码的行数统计。可查看 `non_python_code_paths` 判断其他文件是否可能包含内联测试。
+
+测试调用同一文件中的辅助函数或 fixture 返回的回调时，只有调用能到达断言才计为可见检查。名为 `assert_valid` 的空函数和没有断言的递归环都不提供检查。
 
 `ergora run review compaction-index` 按 `changed_python_files` 和 `non_python_changed_files` 分列变更数。重命名任一端为 Python 文件时计入前者。没有 Python 变更时跳过仓库扫描。否则按 `language_scope: python-only` 分析候选提交，分别限制基线和候选源码总量为 128 MiB，单文件上限为 1 MiB。查看 `limitations` 中按原因汇总的跳过数量和路径样例，以及 `stats.skipped_python_files` 中的总数。基线无法分析时标为 `unknown_base`。遗漏的文件可能含有调用者，删除候选符号前需单独核对。
 

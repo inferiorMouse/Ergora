@@ -16,7 +16,8 @@ from ergora._paths import DATA_ROOT
 from ergora.autopilot.policy import slice_metrics
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.interfaces import cli
-from ergora.review import packets, partitions, topology
+from ergora.review import hygiene, packets, partitions, topology
+from ergora.review.compaction_index import build_compaction_index
 from ergora.storage.git import GitChange, GitMaterials, resolve_numstat
 
 
@@ -47,6 +48,7 @@ def _plan(repo, base, head, destination, **kwargs):
     receipt = partitions.plan(repo, selection, destination=destination, **kwargs)
     data = json.loads((destination / "plan.json").read_bytes())
     assert receipt["inventory_sha256"] == data["inventory_sha256"]
+    assert receipt["coverage"] == data["coverage"]
     assert data["unassigned_changes"] == data["duplicate_primary_changes"] == []
     primary = [cid for group in data["slices"] for cid in group["primary_change_ids"]]
     assert len(set(primary)) == len(primary) == len(data["changes"])
@@ -477,3 +479,50 @@ def test_only_interactive_planning_resolves_local_refs_and_rejects_ambiguity(tmp
         args[4] = ref
         assert cli.main(["run", "review", "plan", *args, str(tmp_path / "bad")]) == 2
         assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize(("expected", "files"), [
+    ("not-applicable", {"notes.md": "docs only"}),
+    ("ok", {"test_valid.py": "def test_valid(): assert True\n"}),
+    ("partial", {"test_valid.py": "", "test_error.py": "def (:"}),
+    ("error", {"test_error.py": "def (:"}),
+    ("unavailable", {"test_big.py": "#" * (1024 * 1024 + 1)}),
+], ids=["docs", "ok", "partial", "error", "oversize"])
+def test_shared_coverage_contract_and_plan_schema(tmp_path, expected, files):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"base.md": "base"})
+    head = _snapshot(repo, files)
+    out = tmp_path / "index"
+    index = build_compaction_index(repo, base, head, out_dir=out)
+    data = json.loads((out / "plan.json").read_bytes())
+    schema = json.loads((DATA_ROOT / "schemas/review-plan.json").read_bytes())
+    assert tuple(schema["properties"]["coverage"]["properties"]["status"]["enum"]) == hygiene.COVERAGE_STATES
+    validator = Draft202012Validator(schema)
+    validator.validate(data)
+    assert not validator.is_valid({k: v for k, v in data.items() if k != "coverage"})
+    assert not validator.is_valid(data | {"coverage": data["coverage"] | {"status": "ambiguous"}})
+    packet = dict(changes=[dict(path=p, status="A", after=dict(git_object=p)) for p in files],
+                  source=dict(blobs={p: dict(text=text) for p, text in files.items()}))
+    for row in (data["coverage"], topology.repo_health(repo, head)["coverage"], index["coverage"],
+                index["test_hygiene"], hygiene.analyze_packet(packet)):
+        assert row["status"] == expected and row["language_scope"] == "python-only"
+        assert row["eligible_paths"] == row["analyzed_paths"] + row["omitted_paths"]
+        assert row["omitted_paths"] == sum(row["skip_counts"].values())
+        assert row["omitted_examples"].keys() == row["skip_counts"].keys()
+        assert row["unsupported_paths"] >= 0
+
+
+@pytest.mark.parametrize("broken_head", [False, True])
+def test_base_omissions_are_separate_from_whole_head_and_charge_one_test(tmp_path, broken_head):
+    repo = _repository(tmp_path)
+    base = _snapshot(repo, {"test_case.py": "bad (", "lib.py": "ok = True\n"})
+    head = _snapshot(repo, {"test_case.py": "bad [" if broken_head else "def test_run(): pass\n"})
+    report = build_compaction_index(repo, base, head)
+    head_coverage = report["coverage"]
+    assert head_coverage["status"] == "partial"
+    assert (head_coverage["analyzed_paths"], head_coverage["omitted_paths"]) == (2 - broken_head, int(broken_head))
+    assert head_coverage["base"]["status"] == "error"
+    assert head_coverage["base"]["omitted_examples"] == {"syntax-error": ["test_case.py"]}
+    hints = report["test_hygiene"]
+    assert hints["status"] == "error" and hints["skip_counts"] == {"syntax-error": 1}
+    assert hints["eligible_paths"] == hints["omitted_paths"] == 1 and not hints["analyzed_paths"]

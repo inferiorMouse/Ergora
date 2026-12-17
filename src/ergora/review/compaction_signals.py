@@ -7,9 +7,10 @@ import re
 import tokenize
 import warnings
 from array import array
-from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections import ChainMap, Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from ergora.review import hygiene
 
@@ -121,22 +122,29 @@ def scope(paths: Iterator[str], tests: set[str]) -> str:
 
 
 def edits(patch: bytes) -> tuple[set[int], set[int]]:
-    """Use the planner's exact Git hunks, including deletion boundaries in head coordinates."""
+    """Return one-based added head lines and deleted base lines from exact Git hunks."""
     changed: set[int] = set()
     removed: set[int] = set()
     line = None
+    old = 0
     for raw in patch.split(b"\n"):
         if raw.startswith(b"diff --git "):
             line = None
         elif raw.startswith(b"@@ "):
-            line = int(raw.split(b" ", 3)[2].split(b",")[0])
+            _, before, after, _ = raw.split(b" ", 3)
+            old = int(before[1:].split(b",")[0])
+            line = int(after[1:].split(b",")[0])
         elif line is not None:
             if raw.startswith(b"-"):
-                removed.add(line - 1)
-            elif not raw or raw.startswith((b"+", b" ")):
-                if raw.startswith(b"+") and raw[1:].strip() and not raw[1:].lstrip().startswith(b"#"):
+                removed.add(old)
+                old += 1
+            elif raw.startswith(b"+"):
+                if raw[1:].strip() and not raw[1:].lstrip().startswith(b"#"):
                     changed.add(line)
                 line += 1
+            elif not raw or raw.startswith(b" "):
+                line += 1
+                old += 1
     return changed, removed
 
 
@@ -213,23 +221,114 @@ def _assignments(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
                 yield _name(target), node.value
 
 
+_Scope = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda
+_Comprehension = ast.ListComp | ast.DictComp | ast.SetComp | ast.GeneratorExp
+_Aliases = ChainMap[str, str]
+
+
+def _constructor_nodes(nodes: list[ast.AST]) -> Iterator[tuple[ast.AST, _Aliases]]:
+    """Visit runtime nodes in evaluation order, including RHS calls before their stores."""
+    runtime = set(nodes)
+    root: _Aliases = ChainMap()
+    stack: list[tuple[ast.AST, _Aliases, _Aliases | None]] = [(nodes[0], root, root)]
+    while stack:
+        node, aliases, closure = stack.pop()
+        # runtime_nodes can keep only the evaluated prefix of an "and TYPE_CHECKING" guard.
+        if node not in runtime and not isinstance(node, ast.BoolOp):
+            continue
+        if closure is None:
+            # Bind the definition after evaluating its header and before entering its body.
+            yield node, aliases
+        elif isinstance(node, _Scope):
+            local = closure.new_child()
+            if not isinstance(node, ast.ClassDef):
+                local.update({arg.arg: arg.arg for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg)})
+            body = [node.body] if isinstance(node, ast.Lambda) else node.body
+            # Method bodies close over the surrounding function or module, skipping the class.
+            outer = closure if isinstance(node, ast.ClassDef) else local
+            stack.extend((child, local, outer) for child in reversed(body))
+            stack.append((node, aliases, None))
+            stack.extend((child, aliases, closure) for child in reversed(list(hygiene.definition_header(node))))
+        elif isinstance(node, _Comprehension):
+            first, *rest = node.generators
+            result = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            local = closure.new_child()
+            stack.extend((child, local, local) for child in reversed([first.target, *first.ifs, *rest, *result]))
+            stack.append((first.iter, aliases, closure))
+        else:
+            yield node, aliases
+            stack.extend((child, aliases, closure) for child in reversed(hygiene.ordered_children(node)))
+
+
+def import_bindings(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str, str]]:
+    """Keep relative imports relative to the source module until its path is known."""
+    if isinstance(node, ast.ImportFrom):
+        prefix = "." * node.level + (node.module + "." if node.module else "")
+        for item in node.names:
+            yield item.asname or item.name, prefix + item.name
+    else:
+        for item in node.names:
+            root = item.name.partition(".")[0]
+            yield item.asname or root, item.name if item.asname else root
+
+
+def _constructor_name(expr: ast.expr, aliases: _Aliases) -> str:
+    if isinstance(expr, ast.Subscript):
+        expr = expr.value
+    name = hygiene.dotted_name(expr)
+    if not name:
+        return expr.attr if isinstance(expr, ast.Attribute) else ""
+    root, dot, rest = name.partition(".")
+    return aliases.get(root, root) + dot + rest
+
+
+def _constructors(nodes: list[ast.AST], definitions: dict[ast.AST, str]) -> dict[ast.AST, str]:
+    """Attribute constructor keywords to the class visible at each call site."""
+    writes: dict[ast.expr, str] = {}
+    result = {}
+    for node, aliases in _constructor_nodes(nodes):
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr) and node.value:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            writes.update(dict.fromkeys(targets, _constructor_name(node.value, aliases)))
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            aliases.update(import_bindings(node))
+        elif isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            aliases[node.name] = definitions[node]
+        elif isinstance(node, ast.Call):
+            cls = _constructor_name(node.func, aliases)
+            if cls.rpartition(".")[2][:1].isupper() or _name(node.func)[:1].isupper():
+                result.update(dict.fromkeys(node.keywords, cls))
+        else:
+            for name in hygiene.bound_names(node):
+                aliases[name] = (writes.get(node) if isinstance(node, ast.Name) else None) or name
+    return result
+
+
+class Setting(NamedTuple):
+    target: str
+    field: str
+    follow_exports: bool
+
+
 class ConfigFlags:
     """Count bare-name references separately from evidence of non-default settings."""
 
-    def __init__(self) -> None:
-        self.flags: list[dict] = []
+    def __init__(self, resolve_import: Callable[[str, str], str]) -> None:
+        self.resolve_import = resolve_import
+        self.flags: list[tuple[str, dict]] = []
         self.refs: dict[str, Counter[str]] = defaultdict(Counter)
-        self.settings: dict[str, set[str | None]] = defaultdict(set)
+        self.settings: dict[Setting, set[str | None]] = defaultdict(set)
 
-    def register(self, path: str, cls: ast.ClassDef, old: set[str]) -> None:
+    def register(self, path: str, identity: str, cls: ast.ClassDef, old: set[str]) -> None:
         if ("Config" in cls.name or "Options" in cls.name or any(_name(b) == "TypedDict" for b in cls.bases)
                 or any(_name(d) == "dataclass" for d in cls.decorator_list)):
             for name, node, value in fields(cls):
                 if name not in old and not name.startswith("__"):
-                    self.flags.append(dict(path=path, line=node.lineno, class_name=cls.name, field_name=name,
-                                           default=_default(value)))
+                    flag = dict(path=path, line=node.lineno, class_name=cls.name, field_name=name, default=_default(value))
+                    self.flags.append((identity, flag))
 
-    def observe(self, path: str, test: bool, nodes: list[ast.AST]) -> None:
+    def observe(self, path: str, test: bool, nodes: list[ast.AST], definitions: Iterable[tuple[ast.AST, str]],
+                names: frozenset[str] | None = None) -> None:
         config = not test and any(word in path.lower() for word in ("config", "recipe"))
         refs = self.refs["test" if test else "config" if config else "src"]
         declarations = {stmt for cls in nodes if isinstance(cls, ast.ClassDef) for _, stmt, _ in fields(cls)}
@@ -237,30 +336,51 @@ class ConfigFlags:
                    if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store)}
         for node in nodes:
             if isinstance(node, ast.Name | ast.Attribute) and node not in targets:
-                refs[_name(node)] += 1
+                name = _name(node)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.isidentifier():
-                refs[node.value] += 1
+                name = node.value
             elif isinstance(node, ast.keyword) and node.arg:
-                refs[node.arg] += 1
+                name = node.arg
+            else:
+                continue
+            if names is None or name in names:
+                refs[name] += 1
         if config:
-            self._settings(nodes, declarations)
+            self._settings(path, nodes, declarations, names, dict(definitions))
 
-    def _settings(self, nodes: list[ast.AST], declarations: set[ast.stmt]) -> None:
+    def _settings(self, path: str, nodes: list[ast.AST], declarations: set[ast.stmt], names: frozenset[str] | None,
+                  definitions: dict[ast.AST, str]) -> None:
+        constructors = _constructors(nodes, definitions)
+        local = set(definitions.values())
         for node in nodes:
             if node in declarations:
                 continue
             for name, value in _assignments(node):
+                if names is not None and name not in names:
+                    continue
                 if isinstance(value, ast.Name | ast.Attribute) and _name(value) == name:
                     continue
                 if isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Constant) and value.slice.value == name:
                     continue
-                self.settings[name].add(_default(value))
+                # A later re-export cannot redirect a call already bound to a local definition.
+                target = constructors.get(node, "")
+                follow = "." in target and target not in local
+                if follow:
+                    target = self.resolve_import(target, path)
+                self.settings[Setting(target, name, follow)].add(_default(value))
 
-    def report(self) -> list[dict]:
+    def report(self, resolve: Callable[[str], str]) -> list[dict]:
+        if not self.flags:
+            return []
+        # An untouched module scanned after a recipe may supply its final re-export.
+        resolved: dict[tuple[str, str], set[str | None]] = defaultdict(set)
+        for setting, values in self.settings.items():
+            target = resolve(setting.target) if setting.follow_exports else setting.target
+            resolved[target, setting.field].update(values)
         results = []
-        for flag in self.flags:
+        for identity, flag in self.flags:
             name = flag["field_name"]
-            settings = self.settings[name]
+            settings = resolved["", name] | resolved[flag["class_name"], name] | resolved[identity, name]
             default = flag["default"]
             inactive = not settings or (default != "<expression>" and settings == {default})
             results.append(flag | dict(default=default[:120] if default is not None else None,

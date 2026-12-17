@@ -7,7 +7,7 @@
   "required": [
     "schema_version", "repository_id", "object_format", "base", "head", "comparison", "diff_base",
     "classification_policy", "inventory_sha256", "limits", "changes", "slices", "totals_by_category",
-    "interface_edges", "unresolved_edges", "unassigned_changes", "duplicate_primary_changes", "limitations"
+    "coverage", "interface_edges", "unresolved_edges", "unassigned_changes", "duplicate_primary_changes", "limitations"
   ],
   "properties": {
     "schema_version": {"const": 1},
@@ -24,6 +24,26 @@
       "required": ["target_loc", "max_loc", "max_diff_bytes", "max_files"],
       "maxProperties": 4,
       "additionalProperties": {"type": "integer", "minimum": 1}
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "language_scope", "eligible_paths", "analyzed_paths", "omitted_paths",
+                   "unsupported_paths", "skip_counts", "omitted_examples", "limitations"],
+      "properties": {
+        "status": {"enum": ["ok", "not-applicable", "partial", "unavailable", "error"]},
+        "language_scope": {"const": "python-only"},
+        "eligible_paths": {"type": "integer", "minimum": 0},
+        "analyzed_paths": {"type": "integer", "minimum": 0},
+        "omitted_paths": {"type": "integer", "minimum": 0},
+        "unsupported_paths": {"type": "integer", "minimum": 0},
+        "skip_counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "omitted_examples": {
+          "type": "object",
+          "additionalProperties": {"type": "array", "items": {"type": "string"}, "maxItems": 5}
+        },
+        "limitations": {"$ref": "#/$defs/strings"}
+      }
     },
     "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}},
     "slices": {"type": "array", "items": {"$ref": "#/$defs/slice"}},

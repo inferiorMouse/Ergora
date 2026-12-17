@@ -208,21 +208,24 @@ def _test_changes(changes: list[GitChange], summary: hygiene.Summary) -> list[hy
         path = change.last.decode(errors="surrogateescape")
         if change.after not in ordinary:
             if path.endswith(".py") and classify_change_path(path) == "test":
-                summary.skip("non-regular-test-file")
+                summary.skip("non-regular-test-file", path)
             continue
         has_base = change.status != "A" and change.before in ordinary and change.first.endswith(b".py")
-        candidates.append(hygiene.Change(path, change.old if has_base else None, change.new))
+        churn = (change.added or 0) + (change.deleted or 0)
+        candidates.append(hygiene.Change(path, change.old if has_base else None, change.new, churn))
     return hygiene.select_paths(candidates, summary)
 
 
 def _round_hygiene(row: dict, changes: list[GitChange], read_tests: TestReader | None) -> dict:
     summary = hygiene.Summary()
     if row["status"] != "ok":
-        summary.skip("inventory-unavailable", 0)
+        summary.skip("inventory-unavailable")
     else:
         selected = _test_changes(changes, summary)
         if selected and read_tests is None:
-            summary.skip("blob-unavailable", len(selected))
+            for change in selected:
+                if change.path.endswith(".py"):
+                    summary.skip("blob-unavailable", change.path)
         elif selected and read_tests is not None:
             read_tests(selected, summary)
     return summary.report()

@@ -20,10 +20,13 @@ from ergora.autopilot.dispatch import _dispatch
 from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.autopilot.state import _store
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.git import objects as ws_objects
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.interfaces.terminal import autopilot_cli
+from ergora.review import hygiene
+from ergora.review.compaction_index import build_compaction_index
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State, owner_epoch
 
@@ -631,3 +634,51 @@ def test_native_approval_requires_spilled_log_and_retries_only_reviewer(tmp_path
     review = next(leaf for leaf in accepted["leaves"] if leaf["role"] == "reviewer")
     receipt = _agent_receipts.verify_agent_leaf(state, accepted, review)
     assert all(uri.encode() in receipt.task for uri in required)
+
+
+def test_round_hygiene_backfills_missing_oversized_objects_without_weakening_materialization(repo):
+    files = {f"test_valid_{i:02}.py": b"def test_step(): assert done\n" for i in range(64)}
+    head = commit(repo, **files, **{"test_large.py": b"#" * (hygiene.MAX_FILE_BYTES + 1)})
+    large = git(repo, "rev-parse", f"{head}:test_large.py").decode().strip()
+    oid = git(repo, "rev-parse", f"{head}:test_valid_00.py").decode().strip()
+    missing = "0" * len(oid)
+    changes = [hygiene.Change("test_00.py", missing, oid), hygiene.Change("test_01.py", large, oid)]
+    changes.extend(hygiene.Change(name, None, oid) for name in files)
+    summary = hygiene.Summary()
+    ws_capture._read_tests(repo, (None, None), changes, summary)
+    report = summary.report()
+    assert report["status"] == "partial" and report["new_defs"] == report["analyzed_paths"] == 64
+    assert report["skip_counts"] == {"file-too-large": 1, "blob-unavailable": 1}
+    ok, _, reason = ws_objects._blob_sizes(repo, [oid, missing], (None, None))
+    assert not ok and missing in reason
+
+
+def test_round_inline_rust_does_not_move_production_lines_to_test_budget(repo):
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    head = commit(repo, **{"lib.rs": b"#[cfg(test)]\nmod tests {}\n", "api.rs": b"// #[test]\n",
+                          "tests.rs": b"#[test]\nfn check() {}\n", "test_ok.py": b"def test_ok(): assert True\n"})
+    metrics = slice_metrics.change_metrics(
+        lambda args: (True, git(repo, *args), ""), start=base, baseline=base, head=head,
+        read_tests=lambda changes, summary: ws_capture._read_tests(repo, (None, None), changes, summary),
+    )
+    row = metrics["round"]
+    assert row["prod_changed"] == 3
+    hints = row["test_hygiene"]
+    assert hints["status"] == "partial" and hints["analyzed_paths"] == 1
+    assert hints["omitted_examples"] == {"non-python-test-files": ["lib.rs", "tests.rs"]}
+
+
+def test_rust_probes_accept_bom_and_invalid_bytes_without_relaxing_python_decoding(repo):
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    shared = b"#[test]\n#\xff\n"
+    head = commit(repo, **{"bom.rs": b"\xef\xbb\xbf#[cfg(test)]\nmod checks {}\n",
+                           "other.rs": shared, "test_shared.py": shared})
+    metrics = slice_metrics.change_metrics(
+        lambda args: (True, git(repo, *args), ""), start=base, baseline=base, head=head,
+        read_tests=lambda changes, summary: ws_capture._read_tests(repo, (None, None), changes, summary),
+    )
+    index = build_compaction_index(repo, base, head)
+    for hints in (metrics["round"]["test_hygiene"], index["test_hygiene"]):
+        assert hints["status"] == "error" and hints["analyzed_paths"] == 0
+        assert hints["omitted_examples"] == {"non-python-test-files": ["bom.rs", "other.rs"],
+                                             "invalid-source": ["test_shared.py"]}

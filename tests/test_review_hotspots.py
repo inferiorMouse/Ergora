@@ -20,7 +20,8 @@ from typing import Any
 import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
-from ergora.review import compaction_signals, hotspots, hygiene, packets
+from ergora.review import compaction_signals, hotspots, hygiene, hygiene_signals, packets
+from ergora.review.compaction_index import build_compaction_index
 
 
 def _make_blob(text: str) -> tuple[str, dict[str, Any]]:
@@ -876,7 +877,7 @@ def test_trystar_with_asyncwith_and_asyncfor_branch_and_nesting_metrics():
     assert hit["delta_loc"] == 10
 
 
-@pytest.mark.parametrize("module", [hotspots, hygiene, compaction_signals])
+@pytest.mark.parametrize("module", [hotspots, hygiene, hygiene_signals, compaction_signals])
 def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(module):
     source_path = Path(inspect.getsourcefile(module) or "")
     assert source_path.is_file()
@@ -911,6 +912,8 @@ def test_module_purity_only_shared_classifier_and_no_recursive_ast_visitor(modul
             if node.module == "ergora.storage.git":
                 classifiers = ["classify_change_path", "is_non_python_test"] if module is hygiene else ["classify_change_path"]
                 assert [alias.name for alias in node.names] == classifiers
+            elif module is hygiene and node.module == "ergora.review.hygiene_signals":
+                assert [alias.name for alias in node.names] == ["Previous", "Signals", "dotted_name", "test_signals"]
             elif module in (hotspots, compaction_signals) and node.module == "ergora.review":
                 assert [alias.name for alias in node.names] == ["hygiene"]
             elif node.module:
@@ -1131,9 +1134,9 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     assert tiny["truncated"] and tiny["status"] == "partial" and tiny["omitted_paths"] == 1
     assert len(hotspots.format_hotspots_json(tiny).encode()) <= 256
     cases = [(f"tests/{'界' * 200}{i:02}.py", "A", None, "def test_new():\n    with pytest.raises(Exception): run()")
-             for i in reversed(range(21))]
+             for i in reversed(range(65))]
     many = hygiene.analyze_packet(_make_packet(cases))
-    assert (many["analyzed_paths"], many["omitted_paths"], many["bare_raises"]) == (20, 1, 20)
+    assert (many["analyzed_paths"], many["omitted_paths"], many["bare_raises"]) == (64, 1, 64)
     assert "test-path-limit" in many["limitations"] and len(json.dumps(many, ensure_ascii=False).encode()) <= 2048
     wide = [(f"tests/{'界' * 50}/{'界' * 57}{i}.py", "A", None, cases[0][3]) for i in range(3)]
     projected = hygiene.analyze_packet(_make_packet(wide))
@@ -1324,6 +1327,86 @@ def test_check(check): check()
     assert hints["pointers"]["missing_visible_assert"] == ["test_api.py:12", "test_api.py:13"]
 
 
+def test_fixture_injection_does_not_verify_ordinary_helper_arguments(tmp_path):
+    source = """import pytest
+def verify(): assert ready()
+@pytest.fixture
+def gate(): return verify
+@pytest.fixture
+def another(gate): return gate
+def relay(gate): gate()
+def forward(callback): relay(gate=callback)
+def test_empty(): relay(lambda: None)
+def test_injected(gate): gate()
+def test_supplied(): relay(verify)
+def test_indirect(another): forward(another)
+class TestCallbacks:
+    def test_injected(self, gate): gate()
+"""
+    path = "tests/test_callbacks.py"
+    packet = _make_packet([(path, "A", None, source)])
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    head = commit_files(repo, "call helpers", {path: source})
+    for hints in (hygiene.analyze_packet(packet), hotspots.analyze_review_packet(packet)["test_hygiene"],
+                  build_compaction_index(repo, base, head)["test_hygiene"]):
+        assert hints["missing_visible_assert"] == 1
+        assert hints["pointers"]["missing_visible_assert"] == [f"{path}:9"]
+
+
+def test_callback_evidence_is_local_to_each_invocation():
+    source = """def verify(): assert ready()
+def noop(): pass
+def relay(assert_gate): assert_gate()
+def indirect(gate): relay(gate)
+def ignore(gate): pass
+def test_real(): indirect(verify)
+def test_empty(): indirect(noop)
+def test_ignored(): ignore(verify)
+def test_lambda(): relay(lambda: verify())
+def test_shadow():
+    def test_nested(assert_gate): assert_gate()
+    test_nested(lambda: None)
+"""
+    hints = hygiene.analyze_packet(_make_packet([("test_api.py", "A", None, source)]))
+    assert hints["missing_visible_assert"] == 3
+    assert hints["pointers"]["missing_visible_assert"] == [f"test_api.py:{i}" for i in (7, 8, 10)]
+
+
+def test_defaults_and_direct_parameters_do_not_request_a_fixture():
+    source = """@pytest.fixture
+def gate(): return lambda: pytest.fail("failed")
+def test_default(gate=lambda: None): gate()
+@pytest.mark.parametrize("gate", [lambda: None])
+def test_parameter(gate): gate()
+@pytest.mark.parametrize("gate", [1], indirect=True)
+def test_indirect(gate): gate()
+class TestCases:
+    def relay(self, gate): gate()
+    def test_callback(self, *, gate): self.relay(gate)
+    def test_empty(self): self.relay(lambda: None)
+"""
+    hints = hygiene.analyze_packet(_make_packet([("test_api.py", "A", None, source)]))
+    assert hints["missing_visible_assert"] == 3
+    assert hints["pointers"]["missing_visible_assert"] == [f"test_api.py:{i}" for i in (3, 5, 11)]
+
+
+def test_class_parametrization_distinguishes_direct_arguments_from_indirect_fixtures():
+    source = """import pytest
+@pytest.fixture
+def gate(): return lambda: pytest.fail("failed")
+@pytest.mark.parametrize("gate", [lambda: None])
+class TestDirect:
+    def test_empty(self, gate): gate()
+@pytest.mark.parametrize("gate, value", [(1, 2)], indirect=["gate"])
+class TestIndirect:
+    def test_callback(self, gate, value): gate()
+"""
+    hints = hygiene.analyze_packet(_make_packet([("test_api.py", "A", None, source)]))
+    assert hints["missing_visible_assert"] == 1
+    assert hints["pointers"]["missing_visible_assert"] == ["test_api.py:6"]
+
+
 def test_test_named_docs_and_metadata_do_not_reduce_python_coverage():
     paths = ["docs/tests.md", "config/tests.json", "generated/api_tests.lock", "tests/test_case.txt",
              "tests/api_tests.rst", "config/test_api.yml", "tests/test_data.yaml", "tests/fixtures.toml"]
@@ -1346,8 +1429,255 @@ def test_non_python_tests_are_disclosed_in_both_reports():
 
 def test_hygiene_selection_precedes_hotspot_ranking_across_path_limits():
     files = [(f"pkg/a{i}.py", "A", None, "x = 1") for i in range(hotspots.MAX_PYTHON_FILES)]
-    files.extend((f"tests/{i}.py", "A", None, "def test_new(): pass") for i in range(21))
+    files.extend((f"tests/{i}.py", "A", None, "def test_new(): pass") for i in range(65))
     packet = _make_packet(files)
     hints = hygiene.analyze_packet(packet)
-    assert hints["limitations"] == ["test-path-limit"] and hints["analyzed_paths"] == 20
+    assert hints["limitations"] == ["test-path-limit"] and hints["analyzed_paths"] == 64
     assert hotspots.analyze_review_packet(packet)["test_hygiene"] == hints
+
+
+def test_assertion_calls_require_a_seed_in_their_own_scope():
+    source = """from torch.testing import assert_close as compare
+def assert_empty(value): pass
+def raises(): pass
+def fail(): pass
+def assert_cycle_a(): assert_cycle_b()
+def assert_cycle_b(): assert_cycle_a()
+def through_helper(value): check(value)
+def check(value): compare(value, 1)
+@pytest.fixture(name='assert_callback')
+def factory():
+    assert setup()
+    def assert_inner(): pass
+    return assert_inner
+@pytest.fixture
+def valid():
+    def callback(): through_helper(1)
+    return callback
+def test_empty(): assert_empty(False)
+def test_fixture(assert_callback): assert_callback()
+def test_nested():
+    def assert_empty(): pass
+    assert_empty()
+def test_cycle(): assert_cycle_a()
+def test_shadow_raises(): raises()
+def test_shadow_fail(): fail()
+def test_real(): through_helper(1)
+def test_fixture_real(valid): valid()
+def test_external(): obj.assert_called_once()
+def test_unused():
+    unused = lambda: pytest.fail()
+class TestFirst:
+    def assert_valid(self): pass
+    def test_empty(self): self.assert_valid()
+class TestSecond:
+    def assert_valid(self): self.assertTrue(True)
+    def test_real(self): self.assert_valid()
+    def test_inner(self):
+        def nested(): self.assert_valid()
+        nested()
+"""
+    packet = _make_packet([("tests/test_helpers.py", "A", None, source)])
+    hints = hygiene.analyze_packet(packet)
+    assert hints["missing_visible_assert"] == 8
+    assert hints["pointers"]["missing_visible_assert"] == [f"tests/test_helpers.py:{n}" for n in (18, 19, 20)]
+    assert hints == hotspots.analyze_review_packet(packet)["test_hygiene"]
+
+
+def test_packet_backfills_64_after_blob_validation_and_reports_bounded_skips():
+    files: list[tuple[str, str, str | None, str | None]] = [
+        (f"tests/a/test_\u202e{i}.py", "A", None, None) for i in range(8)
+    ]
+    huge = "#" * (hygiene.MAX_FILE_BYTES + 1)
+    files.extend((f"tests/a/test_huge{i}.py", "M", huge, "pass") for i in range(9))
+    files.extend((f"tests/a/test_real{i:02}.py", "A", None, "def test_run(): assert True") for i in range(64))
+    files.append(("tests/b/test_moved.py", "M", "pass", "pass"))
+    packet = _make_packet(files)
+    for change in packet["changes"][:8]:
+        change["after"] = {"git_object": "no-such-blob"}
+    hints = hygiene.analyze_packet(packet)
+    assert hints["analyzed_paths"] == hints["new_defs"] == 64
+    assert hints["status"] == "partial" and hints["omitted_paths"] == 18
+    assert hints["skip_counts"] == {"blob-unavailable": 8, "file-too-large": 9, "test-path-limit": 1}
+    examples = hints["omitted_examples"]
+    assert examples["blob-unavailable"] == [f"tests/a/test_?{i}.py" for i in range(5)]
+    assert len(examples["file-too-large"]) == 5
+    assert examples["test-path-limit"] == ["tests/b/test_moved.py"]
+    packet["changes"].reverse()
+    assert hygiene.analyze_packet(packet) == hints
+    report = hotspots.analyze_review_packet(packet, max_output_bytes=8192)
+    assert report["test_hygiene"] == hints
+    assert report["analyzed_python_files"] == 64 and report["skipped_python_count"] == 18
+
+
+def test_packet_round_robin_uses_git_churn_then_new_size_path_then_mode_only():
+    packet = _make_packet([
+        ("tests/a/test_a.py", "M", "x=1\n", "x=2\n"),
+        ("tests/a/test_x.py", "A", None, "x=1\ny=1\n"),
+        ("tests/a/test_big.py", "A", None, "long_name=1\ny=1\n"),
+        ("tests/a/test_y.py", "A", None, "x=1\ny=1\n"),
+        ("tests/a/test_é.py", "M", "a\nb\nc\nd\n", "c\nd\na\nb\n"),
+        ("tests/b/test_one.py", "A", None, "pass"),
+        ("tests/0/test_mode.py", "M", "a\nb\nc\nd\n", "a\nb\nc\nd\n"),
+    ])
+    packet["source"]["diff"] = (
+        'diff --git "a/tests/a/test_\\303\\251.py" "b/tests/a/test_\\303\\251.py"\n'
+        '--- "a/tests/a/test_\\303\\251.py"\n+++ "b/tests/a/test_\\303\\251.py"\n'
+        '@@ -1,4 +1,4 @@\n-a\n-b\n c\n d\n+a\n+b\n'
+    )
+    expected = ["é", "one", "big", "x", "y", "a", "mode"]
+    for _ in range(2):
+        selected, _ = hygiene.select_packet(packet, hygiene.Summary())
+        assert [c.path.split("test_")[-1][:-3] for c in selected] == expected
+        assert [c.churn for c in selected] == [4, 1, 2, 2, 2, 2, 0]
+        packet["changes"].reverse()
+
+
+def test_production_limit_discloses_skips_and_reserves_test_coverage():
+    source = "def decide(x):\n    if x:\n        if x > 1:\n            return x\n    return 0\n"
+    files = [(f"pkg/f{i:03}.py", "A", None, source) for i in range(201)]
+    report = hotspots.analyze_review_packet(_make_packet(files), max_output_bytes=8192)
+    assert report["analyzed_python_files"] == 200 and report["skipped_python_count"] == 1
+    assert report["skipped_python_files"] == [{"path": "pkg/f200.py", "reason": "python-file-limit"}]
+    packet = _make_packet([*files, ("test_broken.py", "A", None, "def (:"), ("test_ok.py", "A", None, "pass")])
+    for limit in (256, 320, 400, 511, 1024, 2048):
+        report = hotspots.analyze_review_packet(packet, max_output_bytes=limit)
+        assert len(hotspots.format_hotspots_json(report).encode()) <= limit
+        assert report["truncated"] and report["skipped_python_count"] == 4
+        hints = report["test_hygiene"]
+        assert hints["status"] == "partial" and hints["authority_effect"] == "none"
+        if limit >= 1024:
+            assert (hints["analyzed_paths"], hints["omitted_paths"]) == (1, 1)
+            assert report["hotspots"]
+
+
+def test_coverage_reservation_survives_compact_separator_boundary():
+    source = "def decide(x):\n    if x:\n        if x > 1:\n            return x\n    return 0\n"
+    files = [(f"pkg/{'x' * 13}{i}.py", "A", None, source) for i in range(20)]
+    packet = _make_packet([*files, ("test_ok.py", "A", None, "def test_ok(): pass"),
+                           ("test_bad.py", "A", None, "def (")])
+    report = hotspots.analyze_review_packet(packet)
+    hints = report["test_hygiene"]
+    assert hints["status"] == "partial" and (hints["analyzed_paths"], hints["omitted_paths"]) == (1, 1)
+    assert report["hotspots"] and len(hotspots.format_hotspots_json(report).encode()) <= 2048
+
+
+def test_tiny_hygiene_budgets_do_not_request_a_hotspot_reservation():
+    report = hygiene.analyze_packet(_make_packet([("test_ok.py", "A", None, "pass"),
+                                                   ("test_bad.py", "A", None, "def (")]))
+    minimum = {"authority_effect": "none", "status": "partial", "truncated": True}
+    assert hygiene.compact(report, 0) == hygiene.compact(report, 1) == minimum
+    reserved = hygiene.coverage_reservation(report)
+    assert reserved == {**minimum, "analyzed_paths": 1, "omitted_paths": 1}
+    assert hygiene.compact(report, len(json.dumps(reserved).encode())) == reserved
+
+
+def test_packet_rust_inline_attributes_are_bounded_and_count_each_path_once():
+    files = [
+        ("pkg/lib.rs", "A", None, "  # [ cfg ( test ) ]\nmod checks { #[test] fn check() {} }"),
+        ("pkg/api.rs", "A", None, "\t#[tokio :: test(flavor = \"current_thread\")]\n#[test]\n"),
+        ("pkg/bom.rs", "A", None, "\ufeff#[cfg(test)]\nmod checks {}\n"),
+        ("pkg/tests.rs", "A", None, "#[cfg(test)]\n#[test]\n"),
+        ("pkg/main.rs", "A", None, "// #[test]\nlet s = \"#[cfg(test)]\";\n#[cfg(not(test))]\n#[testing]\n"),
+        ("pkg/long.rs", "A", None, "#[test]\n" + " " * hygiene.MAX_FILE_BYTES),
+    ]
+    packet = _make_packet(files)
+    hints = hygiene.analyze_packet(packet)
+    assert hints == hotspots.analyze_review_packet(packet)["test_hygiene"]
+    assert hints["status"] == "unavailable" and hints["non_python_code_paths"] == 6
+    assert hints["unsupported_paths"] == hints["omitted_paths"] == 4
+    assert hints["omitted_examples"] == {"non-python-test-files": ["pkg/api.rs", "pkg/bom.rs", "pkg/lib.rs", "pkg/tests.rs"]}
+
+
+def test_local_class_methods_are_verified_for_static_and_constructed_receivers():
+    source = """class Helpers:
+    def check(self): assert ready()
+    def assert_empty(self): pass
+    @staticmethod
+    def assert_invalid(): pass
+def test_real(): Helpers().check()
+def test_empty(): Helpers().assert_empty()
+def test_static(): Helpers.assert_invalid()
+def test_nested():
+    class Helpers:
+        def check(self): pass
+    Helpers().check()
+def test_external(): Mock().assert_called_once()
+"""
+    hints = hygiene.analyze_packet(_make_packet([("test_api.py", "A", None, source)]))
+    assert hints["missing_visible_assert"] == 3
+    assert hints["pointers"]["missing_visible_assert"] == ["test_api.py:7", "test_api.py:8", "test_api.py:9"]
+
+
+def test_missing_rust_text_only_counts_path_classified_tests():
+    packet = _make_packet([("lib.rs", "A", None, None), ("src/tests.rs", "A", None, None),
+                           ("docs.md", "M", None, None), ("main.py", "M", None, None)])
+    hints = hygiene.analyze_packet(packet)
+    assert hints["unsupported_paths"] == hints["omitted_paths"] == 1
+    assert hints["omitted_examples"] == {"non-python-test-files": ["src/tests.rs"]}
+    assert hints["non_python_code_paths"] == 2
+
+
+def test_local_instances_and_bound_receiver_names_reuse_the_assertion_graph():
+    source = """class Checks:
+    def assert_empty(this): pass
+    def verify(this): assert ready()
+@pytest.fixture
+def assert_callback():
+    obj = Checks()
+    return obj.assert_empty
+def test_callback(assert_callback): assert_callback()
+def test_direct():
+    receiver = Checks()
+    receiver.assert_empty()
+def test_real():
+    obj: Checks = Checks()
+    obj.verify()
+class TestLocal:
+    def assert_empty(this): pass
+    def test_empty(this): this.assert_empty()
+    @staticmethod
+    def test_external(mock): mock.assert_called_once()
+"""
+    packet = _make_packet([("test_calls.py", "A", None, source)])
+    hints = hygiene.analyze_packet(packet)
+    assert hints["missing_visible_assert"] == 3
+    assert hints["pointers"]["missing_visible_assert"] == [f"test_calls.py:{n}" for n in (8, 9, 17)]
+    assert hints == hotspots.analyze_review_packet(packet)["test_hygiene"]
+
+
+def test_direct_assertion_aliases_keep_their_local_or_external_target():
+    source = """def assert_empty(): pass
+def verify(): assert ready()
+def test_real():
+    assert_eq = torch.testing.assert_close
+    assert_eq(1, 1)
+def test_call():
+    check = verify
+    check()
+def test_empty():
+    assert_eq = assert_empty
+    assert_eq()
+def test_recursive():
+    assert_a = assert_b
+    assert_b = assert_a
+    assert_a()
+def test_lambda():
+    assert_eq = lambda: None
+    assert_eq()
+"""
+    packet = _make_packet([("test_alias.py", "A", None, source)])
+    hints = hygiene.analyze_packet(packet)
+    assert hints["missing_visible_assert"] == 3
+    assert hints["pointers"]["missing_visible_assert"] == [f"test_alias.py:{n}" for n in (9, 12, 16)]
+
+
+def test_long_assertion_alias_chains_are_iterative_and_local_to_each_scope():
+    chain = "".join(f"    a{i + 1} = a{i}\n" for i in range(1100))
+    calls = "".join(f"    a{i}(1, 1)\n" for i in range(1, 1101))
+    source = ("def assert_empty(*args): pass\n"
+              "def test_valid():\n    a0 = torch.testing.assert_close\n" + chain + calls +
+              "def test_empty():\n    a0 = assert_empty\n" + chain + calls)
+    hints = hygiene.analyze_packet(_make_packet([("test_chain.py", "A", None, source)]))
+    assert hints["missing_visible_assert"] == 1
+    assert hints["pointers"]["missing_visible_assert"] == [f"test_chain.py:{source.splitlines().index('def test_empty():') + 1}"]

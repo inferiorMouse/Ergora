@@ -527,7 +527,8 @@ class GitMaterials:
     def repository_sources(self, commits: dict[str, str], paths: list[str], *,
                            authorize: Callable[[str], bool] | None = None) -> dict:
         """Read each full blob once after a batched size check; preserve CRLF."""
-        repository, objects = {}, set()
+        repository = {}
+        objects: dict[str, str] = {}
         for label, commit in commits.items():
             files = {}
             tree = self.read("ls-tree", "-r", "-z", commit, "--", *paths)
@@ -542,10 +543,16 @@ class GitMaterials:
                 if authorize is not None and not authorize(path):
                     raise ValueError("Review source exceeds the leaf read scope: " + path)
                 files[path] = {"git_object": oid, "mode": mode}
-                objects.add(oid)
+                objects.setdefault(oid, path)
             repository[label] = {"commit": commit, "files": files}
-        expected = self._checked_blob_sizes(objects)
-        repository["blobs"] = {oid: text_blob(content) for oid, content in self.read_blobs(expected).items()}
+        expected = self._checked_blob_sizes(set(objects))
+        blobs = {}
+        for oid, content in self.read_blobs(expected).items():
+            try:
+                blobs[oid] = text_blob(content)
+            except ValueError as error:
+                raise ValueError(f"{error}: {objects[oid]}") from error
+        repository["blobs"] = blobs
         repository["scope"] = paths
         return repository
 

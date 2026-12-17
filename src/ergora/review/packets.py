@@ -29,9 +29,15 @@ def _document(path: Path, remaining_bytes: int) -> tuple[dict, int]:
         raise ValueError("Review document requires an ordinary file: " + str(path))
     with path.open("rb") as stream:
         raw = stream.read(remaining_bytes + 1)
-    if len(raw) > remaining_bytes or b"\0" in raw:
-        raise ValueError("Review document exceeds remaining packet byte budget or contains binary content: " + str(path))
-    return {"name": path.name, "sha256": hashlib.sha256(raw).hexdigest(), "text": raw.decode("utf-8")}, len(raw)
+    if b"\0" in raw:
+        raise ValueError(f"Review document contains binary content: {path}")
+    if len(raw) > remaining_bytes:
+        raise ValueError(f"Review document exceeds remaining packet byte budget: {path}. {_SPLIT_HINT}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Review document is not valid UTF-8: {path}") from error
+    return {"name": path.name, "sha256": hashlib.sha256(raw).hexdigest(), "text": text}, len(raw)
 
 
 def _instructions(paths: set[str]) -> set[str]:
@@ -195,12 +201,15 @@ _SPLIT_HINT = ("Split the diff with 'ergora run review plan' or index compaction
 
 
 def _material_error(error: ValueError | OSError) -> str:
-    if not isinstance(error, GitMaterialSizeError) or error.measured_bytes is None:
+    if not isinstance(error, GitMaterialSizeError):
         return str(error)
+    if error.measured_bytes is None:
+        return f"{error} {_SPLIT_HINT}" if error.is_lower_bound else str(error)
     if error.measured_bytes > MAX_PACKET_BYTES:
         return f"{error} Complete material exceeds the {MAX_PACKET_BYTES:,}-byte packet ceiling. {_SPLIT_HINT}"
     suggested = max(DEFAULT_REVIEW_MAX_SOURCE_BYTES, error.measured_bytes)
-    return f"{error} Retry with --max-source-bytes {suggested}."
+    hint = f" {_SPLIT_HINT}" if error.is_lower_bound else ""
+    return f"{error} Retry with --max-source-bytes {suggested}.{hint}"
 
 
 def resolve_commits(reader: GitMaterials, base: str, head: str) -> tuple[str, str]:

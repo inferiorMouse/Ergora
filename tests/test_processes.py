@@ -452,37 +452,44 @@ def test_reaped_leader_with_recycled_pid_is_not_signalled(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux supervised cleanup isolation')
-def test_supervised_reap_runs_even_if_stdio_close_raises(tmp_path, monkeypatch):
-    reaped = []
-
-    class BrokenStream:
-        def close(self):
-            raise BrokenPipeError('pipe closed')
-
-    class Process:
-        pid = 5151
-        returncode = 0
-        stdin = BrokenStream()
-        stdout = BrokenStream()
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def poll(self):
-            return 0
-
-        def wait(self, timeout=None):
-            return 0
-
-    monkeypatch.setattr(process_tree, 'prepare_supervised', lambda: None)
-    monkeypatch.setattr(processes.subprocess, 'Popen', Process)
-    monkeypatch.setattr(process_tree, 'reap_children', lambda: reaped.append('reaped') or [])
-    result = processes.run(
-        ['fixture'], tmp_path, tmp_path / 'output', 10,
-        supervised=True, stdio_exchange=lambda proc, out: None,
+def test_supervised_reap_runs_even_if_stdio_close_raises(tmp_path):
+    # Both cleanup phases own every child of the supervisor. Keep pytest's forkserver outside it.
+    model = (
+        'import signal,subprocess,sys;signal.signal(signal.SIGTERM, signal.SIG_IGN);'
+        'print(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"]).pid)'
     )
-    assert result['status'] == 'succeeded'
-    assert reaped == ['reaped']
+    controller = """
+import json, sys
+from pathlib import Path
+from ergora.runtime.process import processes
+
+closed = []
+class BrokenStream:
+    def __init__(self, stream):
+        self.stream = stream
+    def close(self):
+        self.stream.close()
+        closed.append(self.stream.closed)
+        raise BrokenPipeError('pipe closed')
+
+def exchange(proc, output):
+    output.write(proc.stdout.readline())
+    proc.stdin, proc.stdout = BrokenStream(proc.stdin), BrokenStream(proc.stdout)
+
+root = Path(sys.argv[1])
+result = processes.run([sys.executable, '-c', sys.argv[2]], root, root / 'output', 5,
+                       supervised=True, record_lifecycle=True, stdio_exchange=exchange)
+print(json.dumps([result['status'], closed]))
+"""
+    done = subprocess.run([sys.executable, '-c', controller, str(tmp_path), model],
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == ['succeeded', [True, True]]
+    cleanup = json.loads((tmp_path / 'output/process-cleanup.json').read_bytes())
+    descendant, = cleanup['descendants']
+    assert descendant['wait_pid'] == int((tmp_path / 'output/stdout.txt').read_text())
+    assert os.waitstatus_to_exitcode(descendant['wait_status']) == -signal.SIGKILL
+    assert cleanup['remaining_children'] == []
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX O_NOFOLLOW lock check')

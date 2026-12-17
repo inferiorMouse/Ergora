@@ -373,13 +373,17 @@ def _enforce_byte_budget(report: dict[str, Any], max_output_bytes: int) -> dict[
     # Reserve the original flag width so changing false to true alone cannot claim a truncation.
     limit = max_output_bytes - int(not report["truncated"])
     report["truncated"] = True
-    hints = report.pop("test_hygiene", None)
+    hints = report["test_hygiene"]
+    reserved = report["test_hygiene"] = hygiene.coverage_reservation(hints)
     skipped = report["skipped_python_files"]
     report["skipped_python_files"] = []
     _binary_trim_list(report, "hotspots", limit)
     if hints:
         room = limit - _encoded_size({**report, "test_hygiene": {}}) + 2
         advisory = hygiene.compact(hints, room)
+        # The standalone advisory budgets spaces that compact JSON omits.
+        if not {"analyzed_paths", "omitted_paths"} <= advisory.keys() and _encoded_size(reserved) <= room:
+            advisory = reserved
         if _encoded_size(advisory) <= room:
             report["test_hygiene"] = advisory
         elif not report["hotspots"]:
@@ -432,6 +436,8 @@ def _select_candidates(candidates: list[Mapping[str, Any]], tests: set[str],
         elif remaining:
             selected.append(item)
             remaining -= 1
+        else:
+            skipped.append({"path": hygiene.sanitize_path(path), "reason": "python-file-limit"})
     return selected
 
 
@@ -485,6 +491,8 @@ def analyze_review_packet(
     selected_tests, _ = hygiene.select_packet(packet, summary)
     test_paths = {change.path for change in selected_tests}
     selected = _select_candidates(candidates, test_paths, skipped_python)
+    order = {c.path: i for i, c in enumerate(selected_tests)}
+    selected.sort(key=lambda item: order.get(item["path"], len(order)))
     limit = min(max_hotspots, max(1, max_output_bytes // _MIN_HOTSPOT_JSON_BYTES))
     ranked, errors, trimmed = _rank_candidates(selected, blobs, test_paths, summary, limit)
     skipped_python.extend(errors)

@@ -132,10 +132,12 @@ def test_defaults_bind_to_actual_installed_workflow(state, tmp_path):
     doc = workflow_support.definition(ROOT_ID, [leaf])
     doc["version"] = "2.0.0"
     workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "custom", doc))
-    # An unversioned engineering root selects the bundled review tier. Select the installed custom version explicitly.
-    run = engine.start_run(state, raw_config=_config(ROOT_ID, workflow_version=doc["version"]),
-                           options=engine.StartOptions(auto_advance=False))
+    options = engine.StartOptions(auto_advance=False)
+    bundled = engine.start_run(state, raw_config=_config(ROOT_ID), options=options)
+    assert bundled["workflow"]["preset"] == REVIEW
+    run = engine.start_run(state, raw_config=_config(ROOT_ID, workflow_version=doc["version"]), options=options)
     assert run["workflow"]["version"] == "2.0.0"
+    assert run["workflow"]["preset"] is None
     assert run["config"]["budget"]["wall_seconds"] == 1800
     assert run["admission"]["resolved_timeouts"]["root/custom"] == _pair(None, "global_defaults", 1200, "global_defaults")
 

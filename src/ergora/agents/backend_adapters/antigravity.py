@@ -14,7 +14,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
-from ergora.agents.backend_adapters import headless
+from ergora.agents.backend_adapters import grant_walk, headless
 from ergora.agents.backend_adapters.base import (
     Invocation,
     ProviderMetrics,
@@ -746,28 +746,33 @@ def _unescape_mountinfo_bytes(raw: bytes) -> str:
     return os.fsdecode(unescaped)
 
 
-def _parse_mountinfo_entries(raw: str | bytes) -> list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]]:
+def _parse_mountinfo_entries(raw: str | bytes) -> list[grant_walk.Mount]:
     raw_bytes = os.fsencode(raw) if isinstance(raw, str) else raw
-    entries: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]] = []
-    for line in raw_bytes.split(b"\n"):
-        left, sep, _right = line.partition(b" - ")
-        if not sep:
-            continue
+    entries: list[grant_walk.Mount] = []
+    complete = True
+    for line in raw_bytes.rstrip(b"\n").split(b"\n"):
+        left, sep, details = line.partition(b" - ")
         fields = left.split(b" ")
         if len(fields) < 5 or b":" not in fields[2]:
+            complete = False
             continue
         maj_s, min_s = fields[2].split(b":", 1)
         try:
             dev = (int(maj_s), int(min_s))
-        except ValueError:
+            os.makedev(*dev)
+        except (ValueError, OverflowError):
+            complete = False
             continue
         sb_root = PurePosixPath(_unescape_mountinfo_bytes(fields[3]))
         mount_point = PurePosixPath(_unescape_mountinfo_bytes(fields[4]))
-        entries.append((dev, sb_root, mount_point))
-    return entries
+        right = details.split(b" ")
+        if not sep or len(fields) < 6 or len(right) < 3 or not (sb_root.is_absolute() and mount_point.is_absolute()):
+            complete = False
+        entries.append(grant_walk.Mount(dev, sb_root, mount_point, os.fsdecode(right[0])))
+    return entries if complete else [entry._replace(fstype="") for entry in entries]
 
 
-def _read_mountinfo() -> list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]]:
+def _read_mountinfo() -> list[grant_walk.Mount]:
     if sys.platform != "linux":
         return []
     try:
@@ -779,11 +784,11 @@ def _read_mountinfo() -> list[tuple[tuple[int, int], PurePosixPath, PurePosixPat
 
 def _superblock_location(
     resolved: Path,
-    mounts: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]],
+    mounts: list[grant_walk.Mount],
 ) -> tuple[tuple[int, int], PurePosixPath] | None:
     target = PurePosixPath(resolved.as_posix())
     best: tuple[int, tuple[int, int], PurePosixPath, PurePosixPath] | None = None
-    for dev, sb_root, mount_point in mounts:
+    for dev, sb_root, mount_point, _ in mounts:
         if target == mount_point or target.is_relative_to(mount_point):
             depth = len(mount_point.parts)
             if best is None or depth >= best[0]:
@@ -814,7 +819,7 @@ def _check_mountinfo_overlap(
     resolved: Path,
     *,
     is_dir: bool,
-    mounts: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]],
+    mounts: list[grant_walk.Mount],
     store_sbs: list[tuple[tuple[int, int], PurePosixPath]],
 ) -> None:
     if not mounts or not store_sbs:
@@ -825,110 +830,36 @@ def _check_mountinfo_overlap(
         raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
     if is_dir:
         grant_posix = PurePosixPath(resolved.as_posix())
-        for m_dev, m_root, m_point in mounts:
+        for m_dev, m_root, m_point, _ in mounts:
             if m_point.is_relative_to(grant_posix) and _sb_paths_overlap(m_dev, m_root, store_sbs, is_dir=True):
                 raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
 
 
 def _collect_store_isolation_sets(
     store_dirs: tuple[Path, ...],
-    mounts: list[tuple[tuple[int, int], PurePosixPath, PurePosixPath]],
-) -> tuple[list[tuple[tuple[int, int], PurePosixPath]], set[tuple[int, int]], set[tuple[int, int]], set[int]]:
+    mounts: list[grant_walk.Mount],
+) -> tuple[list[tuple[tuple[int, int], PurePosixPath]], set[tuple[int, int]], set[tuple[int, int]]]:
     store_sbs: list[tuple[tuple[int, int], PurePosixPath]] = []
     store_inodes: set[tuple[int, int]] = set()
     store_ancestor_inodes: set[tuple[int, int]] = set()
-    store_devs: set[int] = set()
     for store in store_dirs:
         if (loc := _superblock_location(store, mounts)) is not None:
             store_sbs.append(loc)
         store_posix = PurePosixPath(store.as_posix())
-        for m_dev, m_root, m_point in mounts:
+        for m_dev, m_root, m_point, _ in mounts:
             if m_point != store_posix and m_point.is_relative_to(store_posix):
                 store_sbs.append((m_dev, m_root))
-                with suppress(OSError):
-                    mst = Path(m_point.as_posix()).stat()
-                    store_inodes.add((mst.st_dev, mst.st_ino))
-                    store_devs.add(mst.st_dev)
-        with suppress(OSError):
-            st = store.stat()
-            store_inodes.add((st.st_dev, st.st_ino))
-            store_devs.add(st.st_dev)
-            for anc in (store, *store.parents):
-                with suppress(OSError):
-                    ast = anc.stat()
-                    store_ancestor_inodes.add((ast.st_dev, ast.st_ino))
-    return store_sbs, store_inodes, store_ancestor_inodes, store_devs
-
-
-def _scan_hardlink_entry(
-    entry: os.DirEntry[str],
-    sets: tuple[set[int], set[tuple[int, int]] | None, set[tuple[int, int]] | None],
-    walk: tuple[set[tuple[int, int]], list[Path], set[tuple[int, int]]],
-) -> None:
-    target_devs, match_inodes, store_dir_inodes = sets
-    visited, stack, found = walk
-    try:
-        st = entry.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        raise ValueError("Unable to verify hard-link isolation for Landlock grants") from error
-    key = (st.st_dev, st.st_ino)
-    if stat.S_ISDIR(st.st_mode):
-        if store_dir_inodes is not None and key in store_dir_inodes:
-            raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
-        if key not in visited:
-            visited.add(key)
-            stack.append(Path(entry.path))
-        return
-    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 and st.st_dev in target_devs:
-        if match_inodes is not None and key in match_inodes:
-            raise ValueError(
-                "Landlock grant exposes a hard link to raw Git metadata or source repository directory"
-            )
-        found.add(key)
-
-
-def _walk_hardlink_inodes(
-    root: Path,
-    *,
-    target_devs: set[int],
-    match_inodes: set[tuple[int, int]] | None = None,
-    store_dir_inodes: set[tuple[int, int]] | None = None,
-    visited: set[tuple[int, int]] | None = None,
-) -> set[tuple[int, int]]:
-    found: set[tuple[int, int]] = set()
-    try:
-        root_st = root.lstat()
-    except OSError:
-        return found
-    if not stat.S_ISDIR(root_st.st_mode):
-        if stat.S_ISREG(root_st.st_mode) and root_st.st_nlink > 1 and root_st.st_dev in target_devs:
-            key = (root_st.st_dev, root_st.st_ino)
-            if match_inodes is not None and key in match_inodes:
-                raise ValueError("Landlock grant exposes a hard link to raw Git metadata or source repository directory")
-            found.add(key)
-        return found
-    root_key = (root_st.st_dev, root_st.st_ino)
-    seen = visited if visited is not None else set()
-    if root_key in seen:
-        return found
-    seen.add(root_key)
-    stack: list[Path] = [root]
-    sets = (target_devs, match_inodes, store_dir_inodes)
-    walk = (seen, stack, found)
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                entries = list(it)
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            raise ValueError("Unable to verify hard-link isolation for Landlock grants") from error
-        for entry in entries:
-            _scan_hardlink_entry(entry, sets, walk)
-    return found
+                mst = Path(m_point).lstat()
+                store_inodes.add((mst.st_dev, mst.st_ino))
+        st = store.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError("Protected Landlock root is not a directory")
+        store_inodes.add((st.st_dev, st.st_ino))
+        store_ancestor_inodes.add((st.st_dev, st.st_ino))
+        for anc in store.parents:
+            ast = anc.stat()
+            store_ancestor_inodes.add((ast.st_dev, ast.st_ino))
+    return store_sbs, store_inodes, store_ancestor_inodes
 
 
 def _minimal_non_overlapping_roots(dirs: tuple[Path, ...]) -> list[Path]:
@@ -941,35 +872,6 @@ def _minimal_non_overlapping_roots(dirs: tuple[Path, ...]) -> list[Path]:
     return minimal
 
 
-def _check_hardlink_overlap(
-    store_dirs: tuple[Path, ...],
-    resolved_grants: list[tuple[Path, bool]],
-    *,
-    store_devs: set[int],
-    store_inodes: set[tuple[int, int]],
-    skip_hardlink_walk: frozenset[Path],
-) -> None:
-    if not store_devs:
-        return
-    grant_hardlinks: set[tuple[int, int]] = set()
-    grant_visited: set[tuple[int, int]] = set()
-    for resolved, is_dir in resolved_grants:
-        if is_dir and resolved in skip_hardlink_walk:
-            continue
-        grant_hardlinks.update(
-            _walk_hardlink_inodes(
-                resolved, target_devs=store_devs, store_dir_inodes=store_inodes, visited=grant_visited,
-            ),
-        )
-    if not grant_hardlinks:
-        return
-    store_visited: set[tuple[int, int]] = set()
-    for store in _minimal_non_overlapping_roots(store_dirs):
-        _walk_hardlink_inodes(
-            store, target_devs=store_devs, match_inodes=grant_hardlinks, visited=store_visited,
-        )
-
-
 def _check_grant_inode_overlap(
     resolved: Path,
     *,
@@ -977,15 +879,14 @@ def _check_grant_inode_overlap(
     store_inodes: set[tuple[int, int]],
     store_ancestor_inodes: set[tuple[int, int]],
 ) -> None:
-    with suppress(OSError):
-        gst = resolved.stat()
-        if is_dir and (gst.st_dev, gst.st_ino) in store_ancestor_inodes:
-            raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
-    for anc in (resolved, *resolved.parents):
-        with suppress(OSError):
-            ast = anc.stat()
-            if (ast.st_dev, ast.st_ino) in store_inodes:
+    try:
+        for anc in (resolved, *resolved.parents):
+            info = anc.stat()
+            key = (info.st_dev, info.st_ino)
+            if key in store_inodes or (anc == resolved and is_dir and key in store_ancestor_inodes):
                 raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
+    except OSError as error:
+        raise ValueError("Unable to verify Landlock grant ancestors") from error
 
 
 def _check_landlock_excludes_git_store(
@@ -993,16 +894,23 @@ def _check_landlock_excludes_git_store(
     grants: list[Path | str],
     *,
     skip_hardlink_walk: frozenset[Path] = frozenset(),
-) -> None:
+    limits: grant_walk.Limits | None = None,
+) -> dict[str, int | float | bool]:
     mounts = _read_mountinfo()
-    store_sbs, store_inodes, store_ancestor_inodes, store_devs = _collect_store_isolation_sets(store_dirs, mounts)
-    resolved_grants: list[tuple[Path, bool]] = []
+    try:
+        store_sbs, store_inodes, store_ancestor_inodes = _collect_store_isolation_sets(store_dirs, mounts)
+    except OSError as error:
+        raise ValueError("Unable to verify protected directories for Landlock grants") from error
+    resolved_grants: list[Path] = []
     for raw_grant in grants:
         grant = Path(raw_grant)
-        if not grant.exists():
+        try:
+            resolved = grant.resolve(strict=True)
+            is_dir = stat.S_ISDIR(resolved.lstat().st_mode)
+        except FileNotFoundError:
             continue
-        resolved = grant.resolve()
-        is_dir = resolved.is_dir()
+        except OSError as error:
+            raise ValueError("Unable to verify Landlock grant") from error
         if any(
             resolved == store or resolved.is_relative_to(store) or (is_dir and store.is_relative_to(resolved))
             for store in store_dirs
@@ -1012,14 +920,10 @@ def _check_landlock_excludes_git_store(
         _check_grant_inode_overlap(
             resolved, is_dir=is_dir, store_inodes=store_inodes, store_ancestor_inodes=store_ancestor_inodes,
         )
-        resolved_grants.append((resolved, is_dir))
-    _check_hardlink_overlap(
-        store_dirs,
-        resolved_grants,
-        store_devs=store_devs,
-        store_inodes=store_inodes,
-        skip_hardlink_walk=skip_hardlink_walk,
-    )
+        if not is_dir or resolved not in skip_hardlink_walk:
+            resolved_grants.append(resolved)
+    scan = grant_walk.Scan(mounts, store_inodes, limits or grant_walk.Limits())
+    return scan.check(list(dict.fromkeys(resolved_grants)), _minimal_non_overlapping_roots(store_dirs))
 
 
 _IMMUTABLE_OS_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev")

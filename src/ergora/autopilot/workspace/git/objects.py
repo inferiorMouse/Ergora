@@ -191,7 +191,8 @@ def _tree_entries(repo: Path, root_tree_oid: str, controls: Controls) -> list[tu
     return sorted(entries, key=lambda row: row[2])
 
 
-def _blob_sizes(repo: Path, unique_oids: list[str], controls: Controls) -> tuple[bool, dict[str, int], str]:
+def _blob_sizes(repo: Path, unique_oids: list[str], controls: Controls, *,
+                allow_missing: bool = False) -> tuple[bool, dict[str, int], str]:
     requests = ("\n".join(unique_oids) + "\n").encode("ascii")
     ok, sizes_raw, err = ws_identity._run_git_bytes(
         repo, ["cat-file", "--batch-check"],
@@ -207,6 +208,8 @@ def _blob_sizes(repo: Path, unique_oids: list[str], controls: Controls) -> tuple
     size_by_oid: dict[str, int] = {}
     for expected_oid, line in zip(unique_oids, size_lines, strict=True):
         fields = line.decode("ascii", errors="replace").split(" ")
+        if allow_missing and fields == [expected_oid, "missing"]:
+            continue
         if len(fields) != 3 or fields[0] != expected_oid or fields[1] != "blob" or not fields[2].isdigit():
             return False, {}, f"Unexpected git object for {expected_oid}"
         size_by_oid[expected_oid] = int(fields[2])

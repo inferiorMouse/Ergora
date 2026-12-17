@@ -8,7 +8,7 @@
 
 [第一阶段](delivery/foundation-hardening.md#第一阶段)按叶节点独立设置推理强度，推进试验版本须有独立测量。[自动驾驶指南](operations/autopilot.md#优化试验)说明核验程序和对账方式。执行节点默认仍使用 `high`。
 
-[B 部分第一轮复核](delivery/foundation-hardening.md#b-部分)修复 Git 行数统计、符号链接预算和命令行短写问题。所选 1,040 项测试和 116 项补充检查全部通过。
+[B 部分](delivery/foundation-hardening.md#b-部分) R2 新增挂载感知的 Landlock 授权扫描、确定性多进程 Python 压缩索引、静态分析准确度修复、64 路径测试质量回填及统一五态覆盖报告。R1 修复 Git 行数统计、符号链接预算和命令行短写问题。
 
 [第 8B 步 R4](delivery/bundled-presets.md#第-8b-步)在交接时按冻结图核对节点依赖。每项必需宿主检查都须绑定工作区回执中的写入节点和尝试。局部重跑须重新执行要求宿主检查的审查。真实模型和迁移效果尚未评估。
 
@@ -60,7 +60,7 @@
 
 审查者可[拆分大型本地差异](review/materials.md#拆分大型审查)，并检查运行时循环、候选符号来源、测试质量、近似克隆和配置使用情况。混合语言差异会披露 Python 覆盖限制，调用者样例保留完整计数。参见[源码检查](delivery/foundation-hardening.md#离线审查计划)。
 
-压缩索引能处理超大整数与混合换行符，比较完整配置值，并披露非常规测试文件的遗漏。热点报告优先保留排名结果，工作区候选变更后会省略过期的材料包提示。切换前的在审材料包必须重新准备。[本地验证记录](delivery/foundation-hardening.md#自动测试质量提示)
+[测试提示](delivery/foundation-hardening.md#自动测试质量提示)省略过期的材料包提示。切换前的在审材料包必须重新准备。
 
 当时的[架构检查](delivery/foundation-hardening.md#架构边界)覆盖跨包私有导入、核心调度与预设隔离、模块行数上限、过期标记及 SQLite 版本写入归属。
 

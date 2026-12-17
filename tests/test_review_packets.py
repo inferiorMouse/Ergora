@@ -1172,6 +1172,9 @@ def test_unsupported_source_rejects_the_whole_packet_with_known_uncovered_paths(
         oid = git(repository, "hash-object", "-w", "--stdin", input=content[kind]).decode().strip()
         mode = "120000" if kind == "symlink" else "100644"
     git(repository, "update-index", "--add", "--cacheinfo", mode, oid, "unsupported")
+    for index in range(12):
+        (repository / f"other{index}").touch()
+    git(repository, "add", "--", *(f"other{i}" for i in range(12)))
     options["head"] = commit(repository, "unsupported material")
     destination = tmp_path / "unsupported-packet"
     with pytest.raises(ValueError, match="no coverage claimed.*unsupported"):
@@ -1315,7 +1318,7 @@ def test_document_budget_stops_aggregate_reads_before_building_an_oversized_pack
         return ObservedReader(stream) if path in documents and args == ("rb",) else stream
 
     monkeypatch.setattr(Path, "open", opening)
-    with pytest.raises(ValueError, match="packet.*byte|10 MB"):
+    with pytest.raises(ValueError, match="packet byte budget.*large-candidate.*plan.*compaction-index"):
         review_packets.prepare(repository, destination=tmp_path / "over-budget", **options)
     assert sum(observed) <= review_packets.MAX_PACKET_BYTES + 1
     assert not (tmp_path / "over-budget").exists()
@@ -1467,6 +1470,7 @@ def test_review_prepare_5mb_default_measured_overflow_hint_and_cli_help(tmp_path
     reader = GitMaterials(repo_over, max_bytes=4_096)
     with pytest.raises(GitMaterialSizeError) as exc_stream:
         reader.read("diff", "--no-ext-diff", "--no-textconv", b2, h2, "--")
+    assert "compaction-index" in review_packets._material_error(exc_stream.value)
     assert exc_stream.value.is_lower_bound is True
     assert exc_stream.value.limit_bytes == 4_096
     assert (exc_stream.value.measured_bytes or 0) > 4_096
@@ -2028,3 +2032,29 @@ def test_packet_scope_counts_only_committed_ancestor_instructions(source, tmp_pa
     with pytest.raises(ValueError, match="500.*plan.*compaction-index") as exc:
         review_packets.prepare(repo, destination=tmp_path / "over", **dict[str, Any](options, context_paths=["caller.py"]))
     assert len(str(exc.value)) < 400 and "unit2/AGENTS.md" not in str(exc.value)
+
+
+@pytest.mark.parametrize(("content", "reason"), [(b"bad\0data", "binary content"), (b"abc\xff", "UTF-8")])
+def test_invalid_review_document_identifies_path_without_capacity_advice(source, tmp_path, content, reason):
+    repo, _, options = source
+    options["requirements"].write_bytes(content)
+    with pytest.raises(ValueError, match=reason) as exc:
+        review_packets.prepare(repo, destination=tmp_path / "out", **options)
+    assert str(options["requirements"]) in str(exc.value)
+    assert "compaction-index" not in str(exc.value)
+
+
+def test_scope_superset_with_consistent_extra_blob_is_rejected(source, tmp_path):
+    repo, _, options = source
+    destination = tmp_path / "packet"
+    review_packets.prepare(repo, destination=destination, **options)
+    packet_path = destination / "packet.json"
+    packet = json.loads(packet_path.read_bytes())
+    data = packet["source"]
+    data["scope"] = sorted([*data["scope"], "other/AGENTS.md"])
+    reference = next(iter(data["head"]["files"].values()))
+    for label in ("base", "diff_base", "head"):
+        data[label]["files"]["other/AGENTS.md"] = reference
+    packet_path.write_bytes(review_packets.encode(packet))
+    with pytest.raises(ValueError, match="scope differs from changes"):
+        review_packets.verify(destination)

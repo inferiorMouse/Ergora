@@ -77,14 +77,14 @@ def _patches(records: list[GitChange], patch: bytes, limitations: list[str]) -> 
             raise ValueError("Missing Git patch section")
         part = patch[starts[cursor]:starts[end]]
         cursor = end
-        path = record.last.decode("utf-8")
+        path = topology.git_path(record.last)
         if path in changes:
             raise ValueError("Duplicate Git change")
         for condition, reason in ((record.added is None, "binary"), ("160000" in (before, after), "submodule"),
                                   ("120000" in (before, after), "symlink"), (record.old == record.new and before != after, "mode-only")):
             if condition:
                 limitations.append(f"{path}: {reason}")
-        changes[path] = dict(old_path=None if status == "A" else record.first.decode("utf-8"),
+        changes[path] = dict(old_path=None if status == "A" else topology.git_path(record.first),
                              new_path=None if status == "D" else path, status=status,
                              category=record.category,
                              before_oid=None if status == "A" else record.old, after_oid=None if status == "D" else record.new,
@@ -98,9 +98,18 @@ def _patches(records: list[GitChange], patch: bytes, limitations: list[str]) -> 
     return changes, patches
 
 
-def _python_blobs(reader: GitMaterials, changes: dict, limitations: list[str]) -> Iterator[tuple[str, bytes]]:
-    selected = {p: c["after_oid"] for p, c in sorted(changes.items())
-                if p.endswith(".py") and c["after_mode"] in {"100644", "100755"} and c["category"] != "binary"}
+def _python_blobs(reader: GitMaterials, changes: dict, skipped: dict[str, str]) -> Iterator[tuple[str, bytes]]:
+    selected = {}
+    for path in sorted(changes, key=topology.git_path_bytes):
+        change = changes[path]
+        if not path.endswith(".py") or not change["new_path"]:
+            continue
+        if change["after_mode"] not in {"100644", "100755"}:
+            skipped[path] = "non-regular"
+        elif change["category"] == "binary":
+            skipped[path] = "binary"
+        else:
+            selected[path] = change["after_oid"]
     if not selected:
         return
     query = "".join(oid + "\n" for oid in selected.values()).encode("ascii")
@@ -109,8 +118,10 @@ def _python_blobs(reader: GitMaterials, changes: dict, limitations: list[str]) -
     paths = {}
     remaining = 32 * 1024 * 1024
     for path, size in zip(selected, sizes, strict=True):
-        if int(size) > min(_AST_BYTES, remaining):
-            limitations.append(f"{path}: AST byte limit")
+        if size == selected[path].encode("ascii") + b" missing":
+            skipped[path] = "missing-blob"
+        elif int(size) > min(_AST_BYTES, remaining):
+            skipped[path] = "AST byte limit"
         else:
             paths[path] = selected[path]
             eligible[selected[path]] = int(size)
@@ -163,6 +174,7 @@ class _Dependencies:
     unresolved: list[dict]
     modules: list[dict]
     declarations: list[dict]
+    coverage: dict
 
 
 def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], head: str) -> _Dependencies:
@@ -177,12 +189,13 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], h
         for target in _shared_config(path, changes):
             deps[path].add(target)
             edges.append(dict(source=path, target=target, kind="shared_config"))
-    for path, blob in _python_blobs(reader, changes, limitations):
+    skipped: dict[str, str] = {}
+    for path, blob in _python_blobs(reader, changes, skipped):
         try:
             tree = hygiene.parse_python(blob.decode("utf-8-sig"), path)
             declared = list(_declarations(tree, path))
-        except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError):
-            limitations.append(f"{path}: unsupported Python syntax or encoding")
+        except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError) as error:
+            skipped[path] = hygiene.parse_error(error)
             continue
         declarations.extend(declared)
         imports: set[tuple[str, str]] = set()
@@ -199,7 +212,10 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], h
         for target, scope in sorted(imports):
             deps[path].add(target)
             edges.append(dict(source=path, target=target, kind="import", scope=scope))
-    return _Dependencies(deps, edges, list(unresolved.values()), modules, declarations)
+    unsupported = sum(bool(c["new_path"]) and not p.endswith(".py") for p, c in changes.items())
+    coverage = hygiene.build_coverage(len(modules) - len(skipped), skipped, unsupported)
+    limitations.extend(f"{hygiene.sanitize_path(path)}: {reason}" for path, reason in sorted(skipped.items()))
+    return _Dependencies(deps, edges, list(unresolved.values()), modules, declarations, coverage)
 
 
 def _totals(items: Iterable[dict]) -> Counter[str]:
@@ -354,6 +370,7 @@ def plan_with_test_patches(repository: Path, selection: ReviewRange, *, destinat
                            for group in slices if not group["evidence_attachable"])
         categories = {key: dict(_totals(c for c in records if c["category"] == key)) for key in _CATEGORIES}
         result = dict(**binding, limits=limits, changes=records, slices=slices, totals_by_category=categories,
+                      coverage=deps.coverage,
                       interface_edges=deps.edges, unresolved_edges=deps.unresolved, unassigned_changes=[],
                       duplicate_primary_changes=[], limitations=limitations)
         _write_plan(stage, binding, result, deps, emit_slices)
@@ -361,4 +378,4 @@ def plan_with_test_patches(repository: Path, selection: ReviewRange, *, destinat
     tests = {p: patches[p] for p, change in changes.items() if p.endswith(".py") and change["new_path"]
              and change["category"] != "binary" and classify_change_path(p) == "test"
              and b"\nGIT binary patch\n" not in patches[p]}
-    return dict(**binding, changes=len(records), slices=len(slices)), tests
+    return dict(**binding, changes=len(records), slices=len(slices), coverage=deps.coverage), tests

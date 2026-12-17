@@ -704,7 +704,7 @@ def test_churn_distinguishes_resource_limits_from_invalid_history(tmp_path, monk
     assert coverage["status"] == "ok" and coverage["churn"]["status"] == status
 
 
-def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path, capsys):
+def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path, capsys, monkeypatch):
     repo, out = tmp_path / "repo", tmp_path / "out"
     # Exact membership of this cycle alone exceeds the summary budget.
     names = [f"module_{i}_" + "a" * 100 for i in range(650)]
@@ -729,6 +729,12 @@ def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path
     full = json.loads(detail)
     assert len(full["micro_modules"]) == 650
     assert full["dependency_components"]["module"][0]["members"] == sorted(files)
+    with monkeypatch.context() as serial:
+        serial.setattr(os, "cpu_count", lambda: 1)
+        serial_out = tmp_path / "serial"
+        assert topology.repo_health(repo, out_dir=serial_out) == data
+        assert (serial_out / "repo-health.json").read_bytes() == raw
+        assert (serial_out / "details.json").read_bytes() == detail
     assert cli.main(args) == 2 and (out / "repo-health.json").read_bytes() == raw
     with pytest.raises(ValueError, match="already exists"):
         topology.repo_health(repo, "missing-ref", out_dir=out)
@@ -754,7 +760,7 @@ def test_python_coverage_of_revision(tmp_path, files, status):
 
 @pytest.mark.parametrize(("files", "status", "code", "unsupported"), [
     ({"guide.md": "docs"}, "not-applicable", 0, 0),
-    ({"src/lib.rs": "#[cfg(test)] mod tests {}", "src/core.cpp": ""}, "not-applicable", 2, 0),
+    ({"src/lib.rs": "#[cfg(test)] mod tests {}", "src/core.cpp": ""}, "unavailable", 2, 1),
     ({"src/lib_test.rs": ""}, "unavailable", 1, 1),
     ({"tests/test_core.py": "def test_x(): pass", "src/tests.rs": ""}, "partial", 1, 1),
     ({"tests/test_core.py": "def test_x(): pass"}, "ok", 0, 0),
@@ -863,3 +869,95 @@ def test_tokenizer_keeps_source_warnings_out_of_audit_stderr():
         warnings.simplefilter("always", SyntaxWarning)
         assert module_shape._sloc(source) == 1
     assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
+
+
+@pytest.mark.parametrize("path", ["typing.py", "typing/__init__.py", "src/typing.py", "src/typing/__init__.py"])
+@pytest.mark.parametrize("added", [True, False], ids=["introduced", "removed"])
+def test_first_party_typing_on_one_endpoint_only(tmp_path, path, added):
+    repo = tmp_path / "repo"
+    typing = {path: "TYPE_CHECKING = True\n"}
+    use = "from typing import TYPE_CHECKING as tc\nif tc: from q.b import {name}\n"
+    base = init_git_repo(repo, {"p/a.py": use.format(name="old"), "q/b.py": "def old(): pass\n",
+                                **({} if added else typing)})
+    if not added:
+        subprocess.run(["git", "rm", "-q", "--", path], cwd=repo, check=True)
+    head = commit_files(repo, "change guard resolution", {
+        "p/a.py": use.format(name="new"), "q/b.py": "import p.a\ndef old(): pass\ndef new(): pass\n",
+        **(typing if added else {}),
+    })
+    index = build_compaction_index(repo, base, head, limits={"max_files": 1})
+    symbols = {s["name"]: s for s in index["symbols"]}
+    assert symbols["old"]["diff_provenance"] == ("preexisting_base" if added else "orphaned_by_diff")
+    assert symbols["new"]["callers"] == (["p/a.py"] if added else [])
+    assert any(s["cycle_edges"] for s in index["slices"]) == added
+    assert bool(topology.repo_health(repo)["dependency_components"]["module"]) == added
+
+
+@pytest.mark.parametrize("handler", ["except", "except*"])
+def test_agreeing_try_aliases_survive_and_handler_target_is_deleted(tmp_path, handler):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": f"""from ast import parse as read, parse as caught
+try:
+    from ast import parse as read
+{handler} type(caught("1")) as caught:
+    from ast import parse as caught
+    read("2")
+{handler} ValueError:
+    from ast import parse as read
+finally:
+    read("3")
+    caught("4")
+"""})
+    scatter = topology.repo_health(repo)["primitive_scatter"]["ast_parse"]
+    assert scatter["sites"] == ["use.py:4"] and scatter["occurrences"] == 3
+
+
+@pytest.mark.parametrize("handler", ["except", "except*"])
+def test_handler_considers_alias_conflicts_before_a_later_reimport(tmp_path, handler):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": f"""from ast import parse as read, parse as peer
+try:
+    read = dict
+    risky()
+    from ast import parse as read
+{handler} ValueError:
+    read("not-ast")
+    peer("1")
+else:
+    read("2")
+"""})
+    scatter = topology.repo_health(repo)["primitive_scatter"]["ast_parse"]
+    assert scatter["sites"] == ["use.py:8"] and scatter["occurrences"] == 2
+
+
+def test_mangled_aliases_match_lexical_class_and_parameters_across_nested_scopes(tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"use.py": """from ast import parse as _C__parse, parse as __other
+class __C:
+    from ast import parse as __read
+    _C__read("1")
+    def run(self):
+        __parse("2")
+        __other("ignored")
+        def nested():
+            __parse("3")
+        return lambda: __parse("4")
+    def mask(self, __parse):
+        _C__parse("ignored")
+    def local(self):
+        from ast import parse as __parse
+        _C__parse("5")
+        _C__parse = int
+        __parse("ignored")
+    class Inner:
+        __parse("ignored")
+    def __use(self, __row):
+        a, b, c = _C__row
+    def pack(self):
+        self.__use((1, 2, 3))
+"""})
+    report = topology.repo_health(repo)
+    scatter = report["primitive_scatter"]["ast_parse"]
+    assert scatter["sites"] == ["use.py:4"] and scatter["occurrences"] == 5
+    row, = report["parameter_bundles"]
+    assert (row["param"], row["unpack_line"], row["caller_pack"]) == ("_C__row", 21, "use.py:23")

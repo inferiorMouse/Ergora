@@ -1,6 +1,7 @@
 """Immutable whole-revision inventory, Python dependency projections and advisory health metrics."""
 
 import ast
+import codecs
 import gc
 import multiprocessing as mp
 import os
@@ -8,13 +9,13 @@ import re
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
-from itertools import islice, repeat
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar
 
 from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.review import hygiene, module_shape
@@ -22,34 +23,67 @@ from ergora.storage.assets import publish_directory
 from ergora.storage.git import GitMaterials, GitMaterialSizeError, classify_change_path
 
 _MIB = 1024 * 1024
+MAX_PYTHON_BYTES = 128 * _MIB
 _AST_NODES = 250_000
+Source = tuple[str, bytes | str]
+_Result = TypeVar("_Result")
 
 
-def sources(reader: GitMaterials, files: dict[str, str], owners: dict) -> Iterator[tuple[str, bytes | str]]:
-    """Yield source bytes or a budget reason for each path, charging even duplicate blobs."""
-    if not files:
-        return
-    paths = sorted(files, key=lambda path: (path not in owners, path))
-    query = "".join(files[p] + "\n" for p in paths).encode("ascii")
-    sizes = reader.read("cat-file", "--batch-check=%(objectsize)", input_data=query).splitlines()
-    remaining = 128 * _MIB
-    batch: dict[str, int] = {}
-    pending: list[str] = []
+def git_path(raw: bytes) -> str:
+    # Escape literal backslashes before rendering invalid UTF-8 bytes as backslash escapes.
+    return raw.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace")
+
+
+def git_path_bytes(path: str) -> bytes:
+    """Restore the Git sort key for a git_path label, including paths from a serialized plan."""
+    raw = path.encode("utf-8")
+    return codecs.escape_decode(raw)[0] if b"\\" in raw else raw
+
+
+def _sizes(reader: GitMaterials, files: dict[str, str], owners: dict) -> Iterator[tuple[str, int | str]]:
+    paths = sorted(files, key=lambda path: (path not in owners, git_path_bytes(path)))
+    remaining = MAX_PYTHON_BYTES
+    for start in range(0, len(paths), 4096):
+        page = paths[start:start + 4096]
+        query = "".join(files[p] + "\n" for p in page).encode("ascii")
+        sizes = reader.read("cat-file", "--batch-check=%(objectsize)", input_data=query).splitlines()
+        for path, raw in zip(page, sizes, strict=True):
+            if raw == files[path].encode("ascii") + b" missing":
+                yield path, "missing-blob"
+                continue
+            size = int(raw)
+            if size > min(_MIB, remaining):
+                yield path, "1 MiB file limit" if size > _MIB else "128 MiB total limit"
+            else:
+                remaining -= size
+                yield path, size
+
+
+def source_batches(reader: GitMaterials, files: dict[str, str], owners: dict) -> Iterator[list[Source]]:
+    """Bound both the Git read and the dispatch unit. Charge even duplicate blobs per path."""
+    pending: list[tuple[str, int | str]] = []
     total = 0
-    for path, raw in zip(paths, sizes, strict=True):
-        size = int(raw)
-        if size > min(_MIB, remaining):
-            yield path, "1 MiB file limit" if size > _MIB else "128 MiB total limit"
-        else:
-            batch[files[path]] = size
-            pending.append(path)
-            total += size
-            remaining -= size
-        if pending and (total >= 8 * _MIB or path == paths[-1]):
-            blobs = reader.read_blobs(batch)
-            for item in pending:
-                yield item, blobs[files[item]]
-            batch, pending, total = {}, [], 0
+
+    def read_batch() -> list[Source]:
+        blobs = reader.read_blobs({files[p]: n for p, n in pending if isinstance(n, int)})
+        return [(p, n if isinstance(n, str) else blobs[files[p]]) for p, n in pending]
+
+    for path, size in _sizes(reader, files, owners):
+        cost = size if isinstance(size, int) else 0
+        if len(pending) == 128 or total + cost > 8 * _MIB:
+            yield read_batch()
+            pending.clear()
+            total = 0
+        pending.append((path, size))
+        total += cost
+    if pending:
+        yield read_batch()
+
+
+def sources(reader: GitMaterials, files: dict[str, str], owners: dict) -> Iterator[Source]:
+    """Yield all owned paths first, including omissions, in exact path order."""
+    for batch in source_batches(reader, files, owners):
+        yield from batch
 
 
 def _finish_order(deps: dict[str, set[str]]) -> Iterator[str]:
@@ -109,7 +143,7 @@ def _class_private(name: str) -> bool:
 
 
 def _conflicting_bindings(node: ast.AST, guards: dict[str, str]) -> Iterator[str]:
-    names = module_shape.bound_names(node)
+    names = hygiene.bound_names(node)
     if isinstance(node, ast.Import):
         expected = "typing"
     elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "typing":
@@ -147,7 +181,7 @@ def _safe_guards(tree: ast.AST, local_typing: bool) -> dict[str, str]:
         params = getattr(node, "type_params", ())
         if isinstance(node, ast.ClassDef):
             stack.extend((child, prefix) for child in (*node.decorator_list, *node.bases, *node.keywords))
-            prefix = f"_{stripped}" if (stripped := node.name.lstrip("_")) else ""
+            prefix = module_shape.mangle_prefix(node.name)
             stack.extend((child, prefix) for child in (*params, *node.body))
         else:
             stack.extend((child, prefix) for child in ast.iter_child_nodes(node))
@@ -175,7 +209,7 @@ def _scoped_nodes(tree: ast.AST, *, local_typing: bool, type_only: _TypeOnly | N
         yield node, scope
         # Siblings share the growing map. Only direct module/function imports can add to it.
         if direct and isinstance(node, ast.Import | ast.ImportFrom):
-            active.update((name, safe[name]) for name in module_shape.bound_names(node) if name in safe)
+            active.update((name, safe[name]) for name in hygiene.bound_names(node) if name in safe)
         if isinstance(node, ast.If) and (prefix := _runtime_prefix(node.test, active)) is not None:
             stack.extend((child, scope, active, False) for child in reversed([*prefix, *node.orelse]))
             if type_only is not None:
@@ -202,8 +236,14 @@ class Import(NamedTuple):
     alias: str | None
 
 
+def resolve_module(source: str, path: str) -> str:
+    if not source.startswith("."):
+        return source
+    module = module_name(path)
+    return resolve_name(source, module if path.endswith("/__init__.py") else module.rpartition(".")[0])
+
+
 def _import_nodes(tree: ast.Module, path: str, type_only: _TypeOnly, local_typing: bool) -> Iterator[tuple[ast.AST, Import]]:
-    package = module_name(path) if path.endswith("/__init__.py") else module_name(path).rpartition(".")[0]
     for node, scope in _scoped_nodes(tree, local_typing=local_typing, type_only=type_only):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -211,7 +251,7 @@ def _import_nodes(tree: ast.Module, path: str, type_only: _TypeOnly, local_typin
         elif isinstance(node, ast.ImportFrom):
             source = "." * node.level + (node.module or "")
             try:
-                module = resolve_name(source, package)
+                module = resolve_module(source, path)
             except ImportError:
                 yield node, Import(source, "", scope, node.lineno, None)
                 continue
@@ -363,11 +403,6 @@ class _File(NamedTuple):
     size: int | None
 
 
-def _git_path(raw: bytes) -> str:
-    # Escape literal backslashes before rendering invalid UTF-8 bytes as backslash escapes.
-    return raw.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace")
-
-
 def _inventory(reader: GitMaterials, revision: str) -> tuple[dict[str, _File], str]:
     raw = reader.read("ls-tree", "-rlz", "--full-tree", revision, limit=32 * _MIB, reject_stderr=True)
     files = {}
@@ -375,11 +410,11 @@ def _inventory(reader: GitMaterials, revision: str) -> tuple[dict[str, _File], s
         if entry:
             header, name = entry.split(b"\t", 1)
             mode, _, oid, size = header.decode("ascii").split()
-            files[_git_path(name)] = _File(oid, mode, None if size == "-" else int(size))
+            files[git_path(name)] = _File(oid, mode, None if size == "-" else int(size))
     return files, sha256_bytes(raw)
 
 
-def _measure(item: tuple[str, bytes | str], churn: bool, local_typing: bool) -> tuple[str, list[Import], module_shape.Shape | str]:
+def _measure(item: Source, churn: bool, local_typing: bool) -> tuple[str, list[Import], module_shape.Shape | str]:
     path, blob = item
     if isinstance(blob, str):
         return path, [], blob
@@ -402,42 +437,49 @@ def _scan(reader: GitMaterials, files: dict[str, _File], churn: bool, local_typi
     selected = {p: f.oid for p, f in eligible.items() if f.mode in ("100644", "100755")}
     skipped = {p: "non-regular" for p in eligible if p not in selected}
     shapes, imports = {}, {}
-    for path, items, shape in _measure_all(sources(reader, selected, {}), len(selected), churn, local_typing):
+    batches = source_batches(reader, selected, {})
+    for path, items, shape in _measure_all(batches, len(selected), churn, local_typing):
         if isinstance(shape, str):
             skipped[path] = shape
         else:
             shapes[path] = shape
             imports[path] = items
-    invalid = not hygiene.INVALID_SOURCE_REASONS.isdisjoint(skipped.values())
-    reasons = Counter(skipped.values())
-    limitations = []
-    for reason, n in sorted(reasons.items()):
-        examples = (hygiene.sanitize_path(p) for p in sorted(skipped) if skipped[p] == reason)
-        limitations.append(f"{reason}: {n} ({', '.join(islice(examples, 3))})")
-    coverage = dict(status=hygiene.coverage_status(len(shapes), bool(skipped), invalid),
-                    language_scope="python-only", eligible_paths=len(eligible), analyzed_paths=len(shapes),
-                    omitted_paths=len(skipped), unsupported_paths=len(files) - len(eligible),
-                    skip_counts=dict(reasons), limitations=limitations)
-    return coverage, dict(sorted(shapes.items())), imports
+    coverage = hygiene.build_coverage(len(shapes), skipped, len(files) - len(eligible))
+    return coverage, shapes, imports
 
 
-def _prepare_worker() -> None:
+def prepare_worker() -> None:
     # ASTs are short-lived. Avoid repeatedly scanning the parent heap and partial syntax trees.
     gc.freeze()
     gc.set_threshold(100_000)
 
 
-def _measure_all(items: Iterator[tuple[str, bytes | str]], count: int, churn: bool, local_typing: bool):
-    if count < 100:
-        for item in items:
-            yield _measure(item, churn, local_typing)
+def worker_count(count: int) -> int:
+    return 1 if count < 100 else min(8, os.cpu_count() or 1)
+
+
+def worker_context():
+    return mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
+
+
+def ordered_results(pool: ProcessPoolExecutor, batches: Iterator[list[Source]],
+                    worker: Callable[[Source], _Result]) -> Iterator[_Result]:
+    """Submit and reduce each bounded batch in Git order regardless of completion order."""
+    for batch in batches:
+        pending = [pool.submit(worker, item) for item in batch]
+        for future in pending:
+            yield future.result()
+
+
+def _measure_all(batches: Iterator[list[Source]], count: int, churn: bool, local_typing: bool):
+    workers = worker_count(count)
+    measure = partial(_measure, churn=churn, local_typing=local_typing)
+    if workers == 1:
+        for batch in batches:
+            yield from map(measure, batch)
         return
-    # Schedule large parses first within each bounded batch.
-    context = mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
-    with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1), initializer=_prepare_worker, mp_context=context) as pool:
-        while batch := list(islice(items, 512)):
-            batch.sort(key=lambda item: -len(item[1]))
-            yield from pool.map(_measure, batch, repeat(churn), repeat(local_typing))
+    with ProcessPoolExecutor(max_workers=workers, initializer=prepare_worker, mp_context=worker_context()) as pool:
+        yield from ordered_results(pool, batches, measure)
 
 
 _COMMITS = 4096
@@ -477,7 +519,7 @@ def _history(reader: GitMaterials, revision: str, days: int, coverage: dict) -> 
         if anchor - days * 86400 <= int(match[2]) <= anchor:
             end = commits[i + 1].start() if i + 1 < len(commits) else len(raw)
             names = raw[match.end():end].removeprefix(b"\n").split(b"\0")
-            touches.update({_git_path(p) for p in names if p})
+            touches.update({git_path(p) for p in names if p})
             history["commits"] += 1
     return touches
 
@@ -591,7 +633,7 @@ def repo_health(repo: Path, rev: str = "HEAD", *, churn_days: int | None = None,
     tables = _tables(files, imports, shapes, index)
     tables["language_breakdown"] = _breakdown(files)
     limits = dict(summary_bytes=_SUMMARY, details_bytes=_DETAILS, inventory_bytes=32 * _MIB,
-                  python_file_bytes=_MIB, python_total_bytes=128 * _MIB,
+                  python_file_bytes=_MIB, python_total_bytes=MAX_PYTHON_BYTES,
                   ast_nodes=_AST_NODES, ast_depth=hygiene.MAX_AST_DEPTH)
     if churn_days is not None:
         limits.update(history_commits=_COMMITS, history_bytes=_LOG_BYTES, history_timeout_seconds=60)
