@@ -214,8 +214,7 @@ def test_compact_review_and_packet_prefix(review, monkeypatch):
     assert shared[0] == shared[1]
     assert b"- diff_scope: +" in shared[0] and b"diff --git" in shared[0] and b'"re_review"' not in shared[0]
     assert all(b'"re_review"' in prompt for prompt in prompts.values())
-    assert prompts["root/structure-and-quality"].index(advice.encode()) > len(shared[0])
-    assert advice.encode() not in prompts["root/correctness-and-tests"]
+    assert all(advice.encode() not in prompt for prompt in prompts.values())
     assert len(engine.verified_review_history(state, second)[0]) == 2
 
 

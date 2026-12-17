@@ -100,7 +100,14 @@ def _accept(run_dir: Path, resolved_ws: Path, changes: _Changes, base_receipt: d
             "round_start_head", "change_metrics",
         )}
         capture_context["acceptance_spec"] = dict(request.acceptance_command)
-        acceptance_output = ws_acceptance._run_acceptance_command(run_dir, request, resolved_ws, base_receipt["round_end_head"], capture_context)
+        if previous := request.acceptance_command.get("reused_check"):
+            if previous["head"] != base_receipt["round_end_head"] or previous["post_head"] != previous["head"]:
+                raise ValueError("Reused measurement differs from captured candidate")
+            acceptance_output = previous, "", ""
+        else:
+            acceptance_output = ws_acceptance._run_acceptance_command(
+                run_dir, request, resolved_ws, base_receipt["round_end_head"], capture_context,
+            )
         base_receipt["acceptance_check"] = acceptance_output[0]
         # Refresh post-command status with bounded grace; record failure so reviewers never see stale clean text.
         post_grace = time.monotonic() + ws_manifest._ACCEPTANCE_POST_GRACE_SECONDS
@@ -163,28 +170,26 @@ def _assemble(run_dir: Path, changes: _Changes, base_receipt: dict, collection: 
         changes.summary,
         dropped=collection.files,
     )
-    body_sections, inventory, diff_truncated, inlined = ws_report._build_body_sections(
+    body_sections, diff_truncated = ws_report._build_body_sections(
         body_budget=ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve - len(index.encode()) - 256,
         diffs=changes.diffs,
-        dropped=records,
-        inventory_paths=inventory_paths,
         acceptance_output=acceptance_output,
     )
     if index:
         receipt["evidence_manifest_sha256"] = ws_evidence._publish_evidence_view(
             run_dir, replace(request, deadline=None) if receipt.get("acceptance_check") else request,
-            records, pages, inlined,
+            records, pages,
         )
         body_sections.append(f"\n## Evidence directory · workspace/evidence-{request.agent_run_id}/INDEX.md\n```text\n{index.rstrip()}\n```")
-    omitted = sum(not item["included"] for item in inventory)
-    if omitted:
-        receipt["evidence_omitted_during_fitting"] = omitted
-        receipt["evidence_collection_limit_reached"] = True
-        if receipt["evidence_omitted_files"] is not None:
-            receipt["evidence_omitted_files"] += omitted
-    receipt["captured_evidence_files"] = inventory
+    # Keep original names only in the private sidecar. Each collected file
+    # has already been sealed independently of the Markdown byte budget.
+    receipt["captured_evidence_files"] = [
+        {"path": path, "bytes": item.size, "included": True, "truncated": item.clipped,
+         "clipped": item.clipped, "provenance": item.provenance}
+        for path, item in zip(inventory_paths, records, strict=True)
+    ]
     receipt["diff_truncated"] = diff_truncated
-    receipt["truncated_evidence_files"] = sum(item["truncated"] for item in inventory)
+    receipt["truncated_evidence_files"] = sum(item.clipped for item in records)
     markdown = ws_report._indexed_capture(request, receipt, body_sections)
     return receipt, markdown
 
@@ -304,7 +309,6 @@ def capture_round_evidence(
         ),
         "evidence_omitted_by_count": collection.omitted_by_count,
         "evidence_omitted_by_budget": collection.omitted_by_budget,
-        "evidence_omitted_during_fitting": 0,
         "evidence_collection_limit_reached": collection.limit_reached,
         "evidence_read_failures": collection.read_failures,
     }
@@ -340,81 +344,3 @@ def _parse_commit_id_lines(log_text: str, *, truncated: bool = False) -> list[st
             raise ValueError(f"Workspace git log returned invalid commit hash: {cleaned!r}")
         result.append(cleaned)
     return result
-
-
-def _strip_commit_subject_lines(entries: list[str]) -> list[str]:
-    result: list[str] = []
-    for entry in entries:
-        parts = str(entry).split(None, 1)
-        if parts and ws_identity._COMMIT_ID_TOKEN_RE.fullmatch(parts[0]):
-            result.append(parts[0])
-    return result
-
-
-def render_workspace_receipt_lines(
-    receipt: dict[str, Any],
-    *,
-    strip_commit_subjects: bool = False,
-) -> list[str]:
-    """Render concise host-verified workspace summary lines for downstream reviewer prompts."""
-    status_lines = receipt.get("git_status_short") or []
-    commits = receipt.get("round_commits") or []
-    files = receipt.get("captured_evidence_files") or []
-    if ws_identity.verified_clean(receipt):
-        dirty_summary = "(clean)"
-    elif status_lines and receipt.get("git_status_ok") is True and receipt.get("post_acceptance_status_ok") is not False:
-        dirty_summary = ", ".join(status_lines[:10])
-    else:
-        errors = "; ".join(str(item) for item in (receipt.get("git_errors") or ())[:3]) or "git status failed"
-        dirty_summary = f"(UNVERIFIED — {errors})"
-    rendered_commits = (
-        _strip_commit_subject_lines(commits[:8])
-        if strip_commit_subjects
-        else [str(entry) for entry in commits[:8]]
-    )
-    lines = [
-        f"  Host-Verified Workspace Receipt (round {receipt.get('round')}):",
-        f"    HEAD: {receipt.get('round_start_head') or 'none'} -> {receipt.get('round_end_head') or 'none'} "
-        f"(baseline={receipt.get('baseline_head') or 'none'})",
-        f"    Round Commits ({len(commits)}): {'; '.join(rendered_commits) if rendered_commits else '(none)'}",
-        f"    Dirty Tree ({len(status_lines)}): {dirty_summary}",
-    ]
-    if receipt.get("change_metrics"):
-        lines.append("    Read the complete workspace Markdown for committed change_metrics before approval, compaction or trial claims.")
-    if isinstance(receipt.get("acceptance_check"), dict):
-        acc = receipt["acceptance_check"]
-        lines.append(
-            f"    Host Acceptance Command: passed={acc.get('passed')} reason={acc.get('reason')} "
-            f"exit_code={acc.get('exit_code')} mutated={acc.get('mutated_workspace')}"
-            + (f" paired_gain_verified=true measurement_sha256={acc['stdout_sha256']}" if acc.get("measured_gain")
-               else " paired_gain_verified=false" if "verifier_sha256" in acc else "")
-            + (" evidence_incomplete=true" if acc.get("evidence_incomplete") else "")
-            + (f" outcome_reason={acc['outcome_reason']}" if acc.get("outcome_reason") else "")
-        )
-    if stat_text := receipt.get("round_diff_stat"):
-        lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))
-    if receipt.get("evidence_manifest_sha256"):
-        lines.append(
-            f"    List workspace/evidence-{receipt['agent_run_id']}/ (see INDEX.md). Before approval, compaction or "
-            "trial claims, read each required_read=true file from offset 0 to EOF along with the workspace Markdown."
-        )
-    if files:
-        file_summary = ", ".join(
-            f"{item['path']} ({item['bytes']}B{', omitted' if item.get('included') is False else ''})"
-            for item in files[:8]
-        )
-        lines.append(f"    Captured Raw Logs ({len(files)}): {file_summary}")
-    lines.extend(f"    {notice}" for notice in ws_report._capture_notice(receipt))
-    lines.append(
-        f"    {ws_report._CAPTURE_TITLE} (read contiguously from offset 0 to EOF via task-mcp): "
-        f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}"
-    )
-    if isinstance(receipt.get("workspace_repo_view"), dict):
-        rv = receipt["workspace_repo_view"]
-        lines.append(
-            f"    Frozen Candidate Repo View (read/grep via task-mcp repo/): "
-            f"commit={rv.get('commit')} sha256={rv.get('sha256')}"
-        )
-    elif receipt.get("workspace_repo_view_skipped"):
-        lines.append(f"    Frozen Candidate Repo View: UNAVAILABLE ({receipt['workspace_repo_view_skipped']})")
-    return lines

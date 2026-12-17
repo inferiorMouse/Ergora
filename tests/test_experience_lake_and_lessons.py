@@ -228,7 +228,7 @@ def _workspace():
     artifact = {"uri": "workspace/probe.md", "sha256": canonical_sha256("probe")}
     capture = {"git_observations_ok": True, "artifact_uri": artifact["uri"], "artifact_sha256": artifact["sha256"],
                "round_end_head": "b"*40, "round_start_head": "a"*40, "git_status_ok": True, "git_status_short": []}
-    claim = {"hypothesis": "Reads fail before opening the file", "observed_contradiction": "The trace records a successful open",
+    claim = {"hypothesis": "Reads fail before opening the file", "observation": "The trace records a successful open",
              "evidence_sha256": artifact["sha256"]}
     payload = {"falsified_constraints": [claim]}
     result = {"artifacts": {"response": json.dumps(payload)}}
@@ -307,15 +307,37 @@ def test_unverified_diagnostic_produces_no_lesson(tmp_path, defect):
     assert lessons.select_lesson_signal(_evidence(signals)) == {"status": "no-new-lesson", "reason": "no-eligible-signal"}
 
 
+def test_diagnostic_rows_validate_individually_and_receive_host_scope():
+    run, verified = _workspace()
+    node = run["node_states"][_NODE]
+    digest = verified["attempts"]["r"]["output_sha256"]
+    matched = [{"hypothesis": f"Condition {i}", "observation": f"Observed {i}"} for i in range(20)]
+    producer = {"falsified_constraints": [*matched, {}, "bad", None]}
+    reviewer = {"falsified_constraints": [
+        {"assumption": "Unmatched", "observation": "Claimed"}, *matched, matched[0],
+        {"hypothesis": "Unmatched", "observation": "Claimed"},
+        {**matched[1], "commit": "a"*40}, {**matched[2], "evidence_sha256": "f"*64},
+    ]}
+    signals = lessons.workspace_diagnostic_signals(node, producer, reviewer, digest, None)
+    assert [s["observation"] for s in signals] == [row["observation"] for row in matched]
+    for signal in signals:
+        assert signal["commit"] == "b"*40 and signal["applicability_class"] == "revision_bound"
+        assert signal["source"]["revision"] == node["workspace_artifact"]["sha256"]
+        assert signal["review_sha256"] == digest
+
+
 def _trial():
     run, completed = _workspace()
-    run["leaves"].append({"path": "plan", "role": "planner", "readonly_safe": True,
-                          "permissions": {"read": ["workspace"]}})
-    run["leaves"][0]["depends_on"] = ["plan"]
+    run["admission"] = {"trial_roles": {"writer": _NODE, "reviewer": "root/review"}}
+    run["leaves"][1]["path"] = completed["attempts"]["r"]["node"] = "root/review"
+    run["node_states"]["root/review"] = run["node_states"].pop("review")
+    capture = run["node_states"][_NODE]["workspace_receipt"]
+    capture["round_start_head"] = capture["round_end_head"]
+    completed["attempts"]["w"]["ws_receipt_sha"] = canonical_sha256(capture)
     review = completed["attempts"]["r"]
     reviewed = json.loads(review["result"]["artifacts"]["response"])
-    trial = {**reviewed, "measured_candidate": "b"*40, "comparator_commit": "a"*40,
-             "candidate_disposition": "discard_to_incumbent", "measured_delta_summary": "Latency increased"}
+    trial = {**reviewed, "measured_candidate": "b"*40, "comparator_commit": "b"*40, "measurement_ref": None,
+             "candidate_disposition": "diagnostic_only", "measured_delta_summary": "Inspected file access"}
     review["receipt"]["trial"] = trial
     record = {**trial, "round": 1, "review_sha256": review["output_sha256"], "verdict": "approve",
               "artifact_sha256": canonical_sha256("probe")}

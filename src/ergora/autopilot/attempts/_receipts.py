@@ -147,7 +147,8 @@ def has_review_retry(run: dict, *, number: int | None = None) -> bool:
 
 def requires_review_journal(run: dict) -> bool:
     """Include nested review contracts even when the root workflow has no contract."""
-    return (findings.engineering(run.get("workflow")) or any(findings.is_engineering_review_leaf(leaf) for leaf in run["leaves"])
+    return (any(d.get("decision_card", {}).get("kind") == "assumption_challenge" for d in run.get("decision_history", ()))
+            or findings.engineering(run.get("workflow")) or any(findings.is_engineering_review_leaf(leaf) for leaf in run["leaves"])
             or has_review_retry(run))
 
 

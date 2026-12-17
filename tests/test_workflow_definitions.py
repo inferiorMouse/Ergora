@@ -1663,7 +1663,9 @@ def test_role_invariants_reject_invalid_compilation_and_admission(base):
     from ergora.definitions import graph_contracts as graph
 
     state, _, _ = base
-    planner, writer, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    from fixtures.workflow_support import trial_control_agents
+
+    planner, writer, reviewer = trial_control_agents(state)
     writable = {**READ, "write": ["workspace"], "shell": True}
     proposal = {**leaf("draft", planner), "role": "experiment-planner"}
     change = {**leaf("change", writer), "role": "implementer", "permissions": writable, "depends_on": ["draft"]}
@@ -1685,10 +1687,13 @@ def test_role_invariants_reject_invalid_compilation_and_admission(base):
     plan, edit, judge = leaves
     ambiguous = [*leaves, {**judge, "path": "root/second"}]
     assert graph.resolve_trial_roles(ambiguous) is None
-    assert graph.resolve_trial_roles(ambiguous, declared=roles) == tuple(roles.values())
-    for invalid in (ambiguous, [plan, edit, {**judge, "ref": writer}], [*leaves, {**edit, "path": "root/other"}]):
+    assert graph.resolve_trial_roles(ambiguous, declared=roles) == graph.TrialRoles(**roles)
+    assert graph.resolve_trial_roles(leaves) is None
+    pair = {k: v for k, v in roles.items() if k != "planner"}
+    assert graph.resolve_trial_roles(leaves, declared=pair) == graph.TrialRoles(**pair)
+    for invalid in ([plan, edit, {**judge, "ref": writer}], [*leaves, {**edit, "path": "root/other"}]):
         with pytest.raises(ValueError):
-            graph.admit_workflow_topology(invalid, runtime_kind="optimization-loop")
+            graph.admit_workflow_topology(invalid, runtime_kind="optimization-loop", bindings=compiled)
     with pytest.raises(ValueError, match="blind"):
         graph.admit_workflow_topology(leaves, bindings=compiled, blind_paths=frozenset({plan["path"]}))
     with pytest.raises(ValueError, match="independent"):

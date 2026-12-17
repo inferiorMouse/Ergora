@@ -13,8 +13,8 @@ from ergora.autopilot.inputs import _admission, _grants, _patches
 from ergora.autopilot.policy import benchmark
 from ergora.autopilot.prompts import _task_context, _tasks
 from ergora.autopilot.settlement import _progression
-from ergora.autopilot.state import _owner_receipts, _projections, _store
-from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.state import _owner_receipts, _projections, _rounds, _store
+from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
 from ergora.storage.state import State
 
@@ -233,7 +233,7 @@ def _verify_factual_evidence(
             if receipt["agent_run_id"] != ref["run_id"] or receipt["round"] != producer.dispatch_round:
                 raise ValueError(f"Workspace capture for {path} differs from the original producer")
             _patches.check_workspace_capture_exclusions_for_receipt(run, leaf, receipt, projection)
-            allowed.extend(ws_capture.render_workspace_receipt_lines(receipt, strip_commit_subjects=True))
+            allowed.extend(ws_report.workspace_summary(receipt))
     _tasks.verify_leaf_task_prefix(
         original.task, run, leaf, _tasks.OpeningAttempt(original.dispatch_round, original.receipt["agent_run_id"],
                                                        original.request["shared_task_bytes"]), allowed,
@@ -254,6 +254,26 @@ def _verify_owner_parameters(verify_ctx: _LeafVerificationContext, leaf_path: st
         raise ValueError(f"Leaf {leaf_path} declares measured adoption without verified eligible evidence trust")
 
 
+def _verify_trial_history(state: State, directory: Path, run: dict, leaves: list[dict], current: list[dict]) -> None:
+    """Reopen prior trial attempts without adding superseded results or skips to the final approval."""
+    slots = _rounds.trial_slots(run)
+    if not slots:
+        return
+    receipts = {row["agent_run_id"]: row for row in current}
+    for view, leaf, path, node, attempt in _rounds.iter_completed_round_leaves(state, run, leaves):
+        if node.get("status") != "completed" or path not in (slots.writer, slots.reviewer):
+            continue
+        if attempt not in receipts:
+            receipts[attempt] = _receipts.verify_leaf(state, view, leaf).receipt
+        if path == slots.writer:
+            verified = _completion.verify_completed_workspace_leaf(directory, view, leaf)
+            if verified and (check := verified[0].get("acceptance_check") or {}).get("measurement_ref"):
+                shot = _rounds.verified_shot(run, verified[0], check)
+                if shot["attempt_id"] == attempt and shot["artifact_sha256"] != verified[1]["sha256"]:
+                    raise ValueError("Measurement differs from its original capture")
+    _rounds.verified_trial_settlements(run, receipts)
+
+
 def _verify_live_run_for_handoff(
     state: State,
     run: dict[str, Any],
@@ -271,6 +291,7 @@ def _verify_live_run_for_handoff(
     manifest_agents, _ = _handoff_acceptance._verify_manifest_on_disk(run_dir, run)
     _progression.verify_benchmark_history(state, run_dir, run)
     leaves, verified_receipts = _verify_all_leaf_receipts(context, manifest_agents)
+    _verify_trial_history(state, run_dir, run, leaves, verified_receipts)
     _admission.verify_admitted_agent_membership(run_dir, run, list(manifest_agents.values()), complete=True)
     decision = _completion.verify_completed_final_decision(
         run_dir, run, leaves=leaves, verified_receipts=verified_receipts,

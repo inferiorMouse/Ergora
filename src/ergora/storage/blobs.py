@@ -69,10 +69,12 @@ def put_blob(state: State, payload: bytes, media_type: str = "application/octet-
     return digest
 
 
-def get_blob(state: State, digest: str) -> bytes:
-    row = state.read_query(
-        lambda db: db.execute("SELECT * FROM artifact_blobs WHERE sha256=?", (digest,)).fetchone()
-    )
+def get_blob(state: State, digest: str, *, db: sqlite3.Connection | None = None) -> bytes:
+    """Authenticate content, optionally reusing a caller's journal read connection."""
+    def lookup(connection):
+        return connection.execute("SELECT * FROM artifact_blobs WHERE sha256=?", (digest,)).fetchone()
+
+    row = lookup(db) if db is not None else state.read_query(lookup)
     if row is None:
         raise ValueError("Unknown artifact digest")
     return _read(state.root, row)

@@ -20,3 +20,15 @@ def canonical_sha256(value: object) -> str:
 def sha256_bytes(raw: bytes) -> str:
     """Hash the complete, already encoded bytes."""
     return hashlib.sha256(raw).hexdigest()
+
+
+def sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def nonblank_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and '\0' not in value
+
+
+def git_oid(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', value) is not None

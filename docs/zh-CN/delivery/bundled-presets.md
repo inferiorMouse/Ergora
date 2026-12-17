@@ -59,7 +59,7 @@ Task MCP 首轮有两项失败，分别涉及套接字路径过长和捕获流�
 
 七项预设为 `dev-loop`、`troubleshoot-loop`、`engineering-review`、`training-optimization-loop`、`training-optimization-fork`、`evidence-report` 和 `template-forge`。仅当图拓扑、权限边界、宿主投影或状态机契约（例如盲隔离、`revise_from`）有差异时才新增顶层预设。仅领域指令或模板不同，就在原图按需挂载共享技能。
 
-迁移见[已停用的预设](retired-presets.md)。在 `evidence-report` 上使用 `--leaf-skill root/author=ergora-optimization-report`，在 `training-optimization-loop` 上使用 `--leaf-skill root/plan=ergora-training-flow-map`。
+迁移见[已停用的预设](retired-presets.md)。在 `evidence-report` 上使用 `--leaf-skill root/author=ergora-optimization-report`，在 `training-optimization-loop` 上使用 `--leaf-skill root/execute=ergora-training-flow-map`。
 
 源码检查覆盖七项预设的安装、按叶挂载、盲隔离、作业计分、回执恢复和交接。共享临时目录清理遇到文件系统忙，改用分组独立目录。检查覆盖迁移后的调用方与模拟读取。延长默认时限必须有原始冻结策略。已安装的分叉若无法绑定盲提案策略，会在派发前被拒绝。
 
@@ -115,21 +115,23 @@ Linux 源码测试覆盖命令行、配置档、切换当前版本并移走原�
 
 自动驾驶和独立叶调用在所选后端和主机支持时优先使用任务 MCP。准入报告会说明回退到纯文本的原因。必需的冻结证据仍要求原生任务 MCP 路由。独立图和历史回放保持纯文本执行。
 
-报告作者默认给出 Markdown，HTML 字段留空，明确要求时才生成 HTML。排障技能默认仅发给诊断节点。
+报告作者默认给出 Markdown，HTML 字段留空，明确要求时才生成 HTML。排障工作流的两个节点共享根因诊断技能。
 
 Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付、工作区访问、图回放和已安装的预设资源。模式与预设专项测试通过 92 项，任务 MCP、投影和工作区专项测试通过 26 项。预设同步、Ruff 与生产源码 Pyright 检查通过。尚未测量真实模型质量和令牌节省量。
 
 ## 当前源码
 
-使用 `--workspace-dir` 授权工作区。运行 `training-optimization-loop` 时，每轮都从 `root/plan` 开始。规划节点读取冻结的仓库、上轮执行证据和审查反馈，选择可证伪的实验。只有 `root/execute` 可以写工作区。只读的 `root/review` 独立核验候选和测量结果。
+使用 `--workspace-dir` 授权工作区。`training-optimization-loop` 从 `root/execute` 开始。执行节点根据当前保留版本和实验记录选择并执行试验。只有它能写工作区。里程碑与最终交付交给只读的 `root/review` 独立审查。参见[测量和保留版本](../operations/autopilot.md)。
 
-运行 `ergora workflow install-preset training-optimization-fork` 安装可选分叉预设。无工具的 `root/propose` 仅接收问题摘要。后续有界校准轮次从 `root/calibrate` 开始，保留盲提案。校准前声明最少预热后样本数与总用时上限，用不可变本地 Git 引用保留提交。止损时将同等负载的实测回退成本与关键路径可回收成本及可信补偿收益之和比较。`root/review` 直接核验 `workspace/ws-*.md`。若达到时限且保留原版本，`inconclusive` 仅表示流程审计通过，不能证明性能提升。
+运行 `ergora workflow install-preset training-optimization-fork` 安装可选分叉预设。无工具的 `root/propose` 仅接收问题摘要。校准从 `root/calibrate` 重启，保留盲提案。在授权预算内对照当前版本，记录匹配的测量和测试提交。外部操作必须在发送前登记。`root/review` 独立审查过程。到时仍无定论时恢复原版本，流程通过也不能证明收益。
 
 运行 `ergora workflow install-preset template-forge` 安装，指定干净的 `--workspace-dir`，按[第 8B 步](#第-8b-步)准备宿主检查。修订从 `root/author-and-pack` 开始。
 
 当前根定义 `ergora-template-forge` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 
-运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。需要前置只读诊断与假设规划的根因排障任务，优先使用三叶预设 `troubleshoot-loop`（`ergora-troubleshoot-loop`，`revise_from: root/develop`）：`root/diagnose`（`ergora-root-cause-diagnostician`，`gemini-4-neon-xhigh`，`task-mcp` 并自动冻结基线 `repo/` 视图）先做只读排查、列出竞争假设与最小判别探针/RED 复现计划，再由 `root/develop`（`ergora-dev-implementer`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`）执行复现与修复，最后由 `root/review`（`ergora-dev-reviewer`，`gemini-4-neon-xhigh`，`task-mcp`）独立核验。只有 `root/diagnose` 挂载共享技能 `ergora-root-cause-diagnosis`。也可继续在 `dev-loop` 中通过 `--leaf-skill` 按需挂载 `ergora-root-cause-diagnosis`。
+运行 `ergora workflow install-preset dev-loop` 安装规划与开发预设。授予干净的 Git 工作区（`--workspace-dir`）并提供任务，即可启动闭环（`ergora-dev-loop`，`revise_from: root/develop`，采用 `workspace-loop` 运行时默认预算与 262,144 字节材料上限）。工作区开发节点（`ergora-dev-implementer`，`codex` `gpt-6.3-astra` `high`，`workspace-task-mcp`，挂载共享技能 `ergora-dev-refactor` 及内置技能 `ergora-dev-implementer`）从真实调用链动态规划，完成单源最小切片与真实调用方 RED->GREEN 测试（或按要求执行只诊断模式），干净提交并将提交后带 HEAD 戳的验证回执写入 `$ERGORA_ROUND_EVIDENCE_DIR`；必需的只读审查节点（`ergora-dev-reviewer`，`gemini-4-neon-xhigh`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 与 `round_end_head` 自动冻结的 `repo/` 视图（含未改动文件跨仓查重、HEAD 戳一致、失败路径与回滚安全以及干净工作区）后返回 `result.decision`（`approve` 或 `request-changes`）。
+
+安装 `troubleshoot-loop` 后，`root/develop` 在工作区排查原因、复现并修复故障。`root/review` 独立检查根因证据和修复结果。两者都继承 `ergora-root-cause-diagnosis`，修订从 `root/develop` 开始。
 
 此前基线验证记录（`template-forge@1.0.4`）：预设、模型切换、架构边界与仓库治理四组源码测试共 144 项全部通过；从本地构建的 wheel 连续安装两次预设，所得依赖闭包摘要均与源码一致。
 

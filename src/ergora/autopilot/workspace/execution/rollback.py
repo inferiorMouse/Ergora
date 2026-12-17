@@ -310,7 +310,7 @@ def verify_trial_workspace(workspace: Path, context: dict, expected_head: str) -
         raise ValueError("Workspace branch changed since admission")
     if _verified_real_git_head(workspace, dirs, label="Workspace HEAD") != expected_head:
         raise ValueError("Workspace HEAD differs from the expected trial commit")
-    _check_workspace_clean(workspace, dirs)
+    _check_workspace_clean(workspace, dirs, purpose="trial verification")
     return identity
 
 
@@ -368,7 +368,7 @@ def _inspect_existing_ref(
     return True, None
 
 
-def _verify_abandoned_ref_commit(
+def _verify_direct_commit_ref(
     workspace: Path,
     git_dirs: tuple[Path, Path, Path],
     abandoned_ref: str,
@@ -387,7 +387,7 @@ def _verify_abandoned_ref_commit(
         raise ValueError(f"Abandoned ref {abandoned_ref} failed verification: {ver_err or ver_out.strip()!r}")
 
 
-def _verify_abandoned_ref_no_links(git_dirs: tuple[Path, Path, Path], abandoned_ref: str) -> None:
+def _verify_ref_no_links(git_dirs: tuple[Path, Path, Path], abandoned_ref: str) -> None:
     _, real_git_dir, common_git_dir = git_dirs
     verify_ref_namespace_no_links(common_git_dir, abandoned_ref)
     if real_git_dir != common_git_dir:
@@ -452,11 +452,11 @@ def _recover_from_rollback_intent(
 ) -> RollbackGitResult | None:
     ref = str(intent["abandoned_ref"])
     abandoned_head = str(intent["abandoned_head"])
-    _verify_abandoned_ref_no_links(git_dirs, ref)
+    _verify_ref_no_links(git_dirs, ref)
     occupied, existing_oid = _inspect_existing_ref(workspace, git_dirs, ref)
     if tip_sha == target_head:
         if occupied and existing_oid == abandoned_head:
-            _verify_abandoned_ref_commit(workspace, git_dirs, ref, abandoned_head)
+            _verify_direct_commit_ref(workspace, git_dirs, ref, abandoned_head)
             return RollbackGitResult(target_head=target_head, abandoned_ref=ref, abandoned_head=abandoned_head)
         if not occupied and tip_sha == abandoned_head:
             return None
@@ -477,7 +477,7 @@ def _select_abandoned_ref(
     if preferred_ref is not None:
         occupied, existing_oid = _inspect_existing_ref(workspace, git_dirs, preferred_ref)
         if occupied and existing_oid == tip_sha:
-            _verify_abandoned_ref_commit(workspace, git_dirs, preferred_ref, tip_sha)
+            _verify_direct_commit_ref(workspace, git_dirs, preferred_ref, tip_sha)
             return preferred_ref, False
         if occupied:
             raise ValueError(f"Immutable abandoned ref already exists with different commit: {preferred_ref}")
@@ -485,7 +485,7 @@ def _select_abandoned_ref(
     primary = f"refs/ergora/abandoned/{request.run_id}/r{request.from_round}"
     occupied, existing_oid = _inspect_existing_ref(workspace, git_dirs, primary)
     if occupied and existing_oid == tip_sha:
-        _verify_abandoned_ref_commit(workspace, git_dirs, primary, tip_sha)
+        _verify_direct_commit_ref(workspace, git_dirs, primary, tip_sha)
         return primary, False
     if not occupied:
         return primary, True
@@ -497,20 +497,20 @@ def _select_abandoned_ref(
     candidate = f"{primary}-{request.decision_id[:8]}"
     cand_occupied, cand_oid = _inspect_existing_ref(workspace, git_dirs, candidate)
     if cand_occupied and cand_oid == tip_sha:
-        _verify_abandoned_ref_commit(workspace, git_dirs, candidate, tip_sha)
+        _verify_direct_commit_ref(workspace, git_dirs, candidate, tip_sha)
         return candidate, False
     if cand_occupied:
         raise ValueError(f"Immutable abandoned ref already exists: {candidate}")
     return candidate, True
 
 
-def _create_abandoned_ref_atomic(
+def _create_commit_ref_atomic(
     workspace: Path,
     git_dirs: tuple[Path, Path, Path],
     abandoned_ref: str,
     tip_sha: str,
 ) -> None:
-    _verify_abandoned_ref_no_links(git_dirs, abandoned_ref)
+    _verify_ref_no_links(git_dirs, abandoned_ref)
     zero_oid = "0" * len(tip_sha)
     ok, _, _, err = _run_real_git(
         workspace,
@@ -520,7 +520,23 @@ def _create_abandoned_ref_atomic(
     )
     if not ok:
         raise ValueError(f"Could not create immutable abandoned ref {abandoned_ref}: {err or 'update-ref failed'}")
-    _verify_abandoned_ref_commit(workspace, git_dirs, abandoned_ref, tip_sha)
+    _verify_direct_commit_ref(workspace, git_dirs, abandoned_ref, tip_sha)
+
+
+def trial_pin(workspace: Path, ref: str, commit: str, *, create: bool = False) -> None:
+    """An orphan pin may be reused only at its original direct commit. Never overwrite refs."""
+    if (not ref.startswith("refs/ergora/trials/") or not ws_identity._HEX_HASH_RE.fullmatch(commit)
+            or any(part in ("", ".", "..") for part in ref.split("/"))):
+        raise ValueError("Invalid trial pin identity")
+    dirs = verify_worktree_git_dirs(workspace)
+    _verify_ref_no_links(dirs, ref)
+    occupied, oid = _inspect_existing_ref(workspace, dirs, ref)
+    if not occupied and create:
+        _create_commit_ref_atomic(workspace, dirs, ref, commit)
+    elif oid != commit:
+        raise ValueError(f"Missing or conflicting trial pin {ref}")
+    else:
+        _verify_direct_commit_ref(workspace, dirs, ref, commit)
 
 
 def _ensure_abandoned_ref_with_intent(
@@ -544,12 +560,12 @@ def _ensure_abandoned_ref_with_intent(
     abandoned_ref, needs_create = _select_abandoned_ref(
         workspace, git_dirs, request, heads, preferred_ref=preferred_ref,
     )
-    _verify_abandoned_ref_no_links(git_dirs, abandoned_ref)
+    _verify_ref_no_links(git_dirs, abandoned_ref)
     if intent is None:
         _write_rollback_intent(request, abandoned_ref, tip_sha)
     if needs_create:
         try:
-            _create_abandoned_ref_atomic(workspace, git_dirs, abandoned_ref, tip_sha)
+            _create_commit_ref_atomic(workspace, git_dirs, abandoned_ref, tip_sha)
         except Exception:
             if intent is None and request.intent_dir is not None:
                 clear_rollback_intent(request.intent_dir, request.decision_id)
@@ -589,6 +605,6 @@ def rollback_workspace_to_commit(
         post_head = _verified_real_git_head(workspace, git_dirs, label="Post-rollback workspace HEAD")
         if post_head != target_head:
             raise ValueError(f"Post-rollback workspace HEAD {post_head!r} differs from target {target_head!r}")
-        _verify_abandoned_ref_commit(workspace, git_dirs, abandoned_ref, tip_sha)
+        _verify_direct_commit_ref(workspace, git_dirs, abandoned_ref, tip_sha)
         _check_workspace_clean(workspace, git_dirs, check_untracked=request.expected_abandoned_head is not None)
         return RollbackGitResult(target_head=target_head, abandoned_ref=abandoned_ref, abandoned_head=tip_sha)

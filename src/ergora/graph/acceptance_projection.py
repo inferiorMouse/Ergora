@@ -14,7 +14,6 @@ from ergora.graph.decision_receipts import (
 from ergora.graph.receipt_fields import (
     ACCEPTANCE_TERMINAL_OUTCOMES,
     CLAIM_UPDATE_PREFIX,
-    _nonblank_text,
     _update_intent,
     acceptance_contracts_by_id,
     safe_id,
@@ -23,6 +22,7 @@ from ergora.graph.receipt_fields import (
     update_attempt,
     update_receipt,
 )
+from ergora.identity import nonblank_text
 from ergora.storage.assets import canonical_sha256 as identity
 
 
@@ -76,10 +76,10 @@ def validate_claim_command(
     declared = set(contract['declared_obligations'])
     if declared and key['obligation_id'] not in declared:
         raise ValueError(f"Undeclared claim successor obligation: {key['obligation_id']}")
-    if not _nonblank_text(claim['executor_id']) or not _nonblank_text(claim['attempt_id']):
+    if not nonblank_text(claim['executor_id']) or not nonblank_text(claim['attempt_id']):
         raise ValueError('Campaign claim requires nonblank executor_id and attempt_id')
     if authenticated_actor is not None and (
-        not _nonblank_text(authenticated_actor) or claim['executor_id'] != authenticated_actor
+        not nonblank_text(authenticated_actor) or claim['executor_id'] != authenticated_actor
     ):
         raise ValueError('Authenticated caller identity does not match claim executor_id')
     if identity(intent) != identity(claim_intent(opening, start_attempt_sha256, run_id, claim)):
@@ -140,7 +140,7 @@ def require_claim_receipt(intent: dict[str, Any], attempt: dict[str, Any], recei
         winner_att = receipt.get('winner_attempt_id')
         winner_sha = receipt.get('winner_claim_receipt_sha256')
         if (not isinstance(winner_uid, str) or not winner_uid.startswith(CLAIM_UPDATE_PREFIX)
-                or not _nonblank_text(winner_exec) or not _nonblank_text(winner_att) or not sha256(winner_sha)):
+                or not nonblank_text(winner_exec) or not nonblank_text(winner_att) or not sha256(winner_sha)):
             raise ValueError('Campaign already_claimed receipt lacks verified winner metadata')
         expected = {
             **claim_receipt({'intent': intent, 'attempt': attempt}, 'claimed'),

@@ -32,7 +32,7 @@ def library(tmp_path, monkeypatch):
     return root
 
 
-def _publish(library, name, *, project="VE-AE", revision=1, environment="H100", **updates):
+def _publish(library, name, *, project="Encoder", revision=1, environment="H100", **updates):
     meta = {"id": name, "revision": revision, "title": "Convolution fallback", "aliases": ["conv1d"],
             "error_signatures": [_WARNING], "status": "verified",
             "sources": [{"uri": "runs/private-trajectory", "revision": "e" * 64}],
@@ -48,6 +48,8 @@ def _publish(library, name, *, project="VE-AE", revision=1, environment="H100", 
 
 @pytest.mark.parametrize(("message", "stable"), [
     (_OBSERVED, _WARNING),
+    ("[rank6] `causal_conv1d_fn` is falling back", _WARNING),
+    ("'causal_conv1d_fn' is falling back", _WARNING),
     ("[rank_17 07:57:11] OutOfMemoryError", "OutOfMemoryError"),
     ("[rank: 2][PID=935] 2026-12-17T06:22:01.001Z FusedQKRMSNorm 0x1234abcd /tmp/test/file.py:101 cu_seq_lens_q",
      "FusedQKRMSNorm cu_seq_lens_q"),
@@ -60,25 +62,33 @@ def test_signature_removes_runtime_noise_but_keeps_case_and_operative_digits(mes
     assert shared_cases.normalize_diagnostic_signature(message) == stable
 
 
-def test_vla_exact_warning_recalls_ve_ae_before_hardware_keyword_hits_without_claims(library):
+def test_exact_warning_recalls_encoder_before_hardware_keyword_hits_without_claims(library):
     _publish(library, "a-nearby", aliases=["causal_conv1d_fn"], error_signatures=["causal_conv1d_fn is falling back slowly"])
-    original = _publish(library, "ve-ae", environment="A100")
-    _publish(library, "same-track", project="VLA")
+    original = _publish(library, "encoder-case", environment="A100")
+    _publish(library, "same-track", project="Policy")
     pointers = shared_cases.sibling_pointers(library, query_text="Convolution fallback", error_signatures=[_OBSERVED],
-                                             hardware="H100", exclude_project="vla")
-    assert [row["case_id"] for row in pointers] == ["ve-ae", "a-nearby"]
+                                             hardware="H100", exclude_project="policy", exclude_case_id="same-track")
+    assert [row["case_id"] for row in pointers] == ["encoder-case", "a-nearby"]
     first = pointers[0]
     assert first["match"] == "error_signature" and first["sha256"] == original["sha256"]
-    assert first["revision"] == 1 and first["uri"] == "shared-case://ve-ae/1"
+    assert first["revision"] == 1 and first["uri"] == "shared-case://encoder-case/1"
     rendered = shared_cases.render_sibling_pointers(pointers)
-    assert f"[ADVISORY ONLY] shared-case://ve-ae/1 sha256={original['sha256']}" in rendered
+    assert f"[ADVISORY ONLY] shared-case://encoder-case/1 sha256={original['sha256']}" in rendered
     assert "causal_conv1d_fn" in rendered
-    assert all("different project/revision" in line and "verify locally" in line for line in rendered.splitlines())
     for forbidden in ("trajectory", "Certified", "3.81", "runs/", "verified", "rank17"):
         assert forbidden not in rendered and forbidden not in json.dumps(pointers)
-    assert shared_cases.show(library, "ve-ae", revision=1, sha256=first["sha256"])["record"] == {
+    assert shared_cases.show(library, "encoder-case", revision=1, sha256=first["sha256"])["record"] == {
         **original, "applicability_match": {"status": "unknown", "missing": ["project", "technology", "environment", "version"],
                                             "mismatched": []}}
+
+
+def test_same_project_warning_with_explanation_prefers_exact_sibling_signature(library):
+    _publish(library, "causal-conv1d-hf-wrapper-fallback", project="training")
+    _publish(library, "partial", project="training", error_signatures=["conv1d_fn is falling back"])
+    warning = "[rank0] Warning: `causal_conv1d_fn` is falling back to a slow implementation"
+    first, second = shared_cases.sibling_pointers(library, error_signatures=[warning], exclude_project="training")
+    assert first["case_id"] == "causal-conv1d-hf-wrapper-fallback" and first["match"] == "error_signature"
+    assert second["match"] == "mechanism"
 
 
 def test_environment_ranking_then_id_and_latest_revision_are_deterministic(library):
@@ -141,7 +151,7 @@ def test_long_ids_fit_only_whole_pointers_within_the_hard_cap(library):
 
 
 def test_tier_one_stays_revision_and_project_bound_for_the_same_published_atomic_lesson(library):
-    scope = {"project": "VE-AE", "repo_identity": "encoder", "commit": "a" * 40,
+    scope = {"project": "Encoder", "repo_identity": "encoder", "commit": "a" * 40,
              "applicability": {"workflow": "training@1", "platform": "H100"}}
     source = {"uri": "runs/timing", "revision": "e" * 64}
     card = {"category": "failure_signature", "repo_scope": scope, "evidence_sha256": source["revision"],
@@ -153,11 +163,11 @@ def test_tier_one_stays_revision_and_project_bound_for_the_same_published_atomic
     draft.write_text(shared_cases.lesson_draft(document), encoding="utf-8")
     shared_cases.publish(library, draft, 0, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
     assert len(list(shared_cases.applicable_lesson_cards(library, scope, _NOW))) == 1
-    for change in ({"project": "VLA"}, {"commit": "b" * 40}, {"repo_identity": "other"}):
+    for change in ({"project": "Policy"}, {"commit": "b" * 40}, {"repo_identity": "other"}):
         target = {**scope, **change}
         assert not memory.lesson_applies(scope, target)
         assert not list(shared_cases.applicable_lesson_cards(library, target, _NOW))
-    advisory, = shared_cases.sibling_pointers(library, query_text=_OBSERVED, exclude_project="VLA")
+    advisory, = shared_cases.sibling_pointers(library, query_text=_OBSERVED, exclude_project="Policy")
     assert advisory["case_id"] == document["id"]
 
 
@@ -169,7 +179,7 @@ def _prompt_run(workspace, *, name="develop", role="implementer", projection=Non
                             "shell": writer, "network": []}}
     extra = {"leaf_projections": {path: projection}} if projection else {}
     return {
-        "project": "VLA", "round": 1, "run_id": "case-prompt",
+        "project": "Policy", "round": 1, "run_id": "case-prompt",
         "projection_policy": _projections.PROJECTION_POLICY_V1,
         "workflow": {"id": workflow}, "leaves": [leaf], "node_states": {path: {}},
         "config": {"workspace_dir": str(workspace), "mode": "task-mcp", "inputs": {"extra": extra},
@@ -201,7 +211,7 @@ def test_writer_freezes_default_library_from_original_warning_and_replays_withou
         root = library
     elif source == "disabled":
         extra["shared_library"] = False
-    _publish(root, "self", project="VLA")
+    _publish(root, "self", project="Policy")
     for case in ("one", "two", "three", "four"):
         _publish(root, case)
     _task_context.freeze_actor_context(run, leaf, tmp_path)
@@ -209,11 +219,12 @@ def test_writer_freezes_default_library_from_original_warning_and_replays_withou
     task = _tasks.build_leaf_task(run, leaf).content.decode()
     assert "PRIVATE TIER ONE" in task
     assert "advisory_observations" not in task and "0..EOF" not in task and "incumbent" not in task
-    assert "ignored" not in task and "shared-case://self" not in task
+    assert "ignored" not in task
     if source == "disabled":
         assert not frozen and "[ADVISORY ONLY]" not in task
         return
     assert len(frozen) == 3 and all(row["match"] == "error_signature" for row in frozen)
+    assert "shared-case://self" in task
     lines = "\n".join(line for line in task.splitlines() if "[ADVISORY ONLY]" in line)
     assert lines == shared_cases.render_sibling_pointers(frozen) and len(lines.encode()) <= 600
     assert "Raw trajectory" not in task and "3.81x" not in task
@@ -242,7 +253,7 @@ def test_invalid_optional_library_does_not_block_writer_or_hide_evidence_corrupt
 
 
 def test_sibling_lookup_uses_only_visible_original_task_file(library, tmp_path):
-    _publish(library, "ve-ae")
+    _publish(library, "encoder-case")
     run, leaf = _prompt_run(tmp_path)
     ctx = run["initial_context"]
     ctx.update(context_files=[], task_file={"source": "trace.txt", "text": _OBSERVED})
@@ -256,7 +267,7 @@ def test_sibling_lookup_uses_only_visible_original_task_file(library, tmp_path):
 
 
 def test_sibling_lookup_uses_sealed_spilled_log_and_respects_attachment_policy(library, tmp_path):
-    _publish(library, "ve-ae")
+    _publish(library, "encoder-case")
     run, leaf = _prompt_run(tmp_path)
     ctx = run["initial_context"]
     ctx["extra"]["shared_library"] = str(library)
@@ -271,7 +282,7 @@ def test_sibling_lookup_uses_sealed_spilled_log_and_respects_attachment_policy(l
     ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": handle, "preview": "INFO unrelated"}]
     _task_context.freeze_actor_context(run, leaf, tmp_path)
     row, = run["node_states"][leaf["path"]]["sibling_pointers"]
-    assert row["match"] == "error_signature" and row["case_id"] == "ve-ae"
+    assert row["match"] == "error_signature" and row["case_id"] == "encoder-case"
     leaf["permissions"]["read"] = ["definitions"]
     _task_context.freeze_actor_context(run, leaf, tmp_path)
     assert not run["node_states"][leaf["path"]]["sibling_pointers"]
@@ -295,7 +306,7 @@ def test_mode_a_openings_never_receive_lessons_pointers_or_workbench(library, tm
         leaf["response_contract"] = evidence_report.EVIDENCE_REPORT_CONTRACT
     extra = run["initial_context"]["extra"]
     extra.update(shared_library=str(library), nested={"recalled_lessons": "LEAK", "sibling_pointers": "LEAK"})
-    _publish(library, "ve-ae")
+    _publish(library, "encoder-case")
     run["node_states"][leaf["path"]]["sibling_pointers"] = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
     monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("unexpected recall for blind leaf"))
     _task_context.freeze_actor_context(run, leaf, tmp_path)

@@ -19,7 +19,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.git import manifest as ws_manifest
 from ergora.autopilot.workspace.git import objects as ws_objects
 from ergora.autopilot.workspace.receipts import evidence as ws_evidence
-from ergora.graph.acceptance_contracts import sha256
+from ergora.identity import sha256
 from ergora.storage.assets import (
     MAX_TREE_BYTES,
     canonical_json_bytes,
@@ -175,6 +175,7 @@ def _persist_acceptance_outcome(
         "wall_timed_out": res.wall_timed_out,
         "elapsed": res.elapsed,
         "sandboxed": res.sandboxed,
+        "effective_isolation": res.effective_isolation,
         "executed": res.executed,
         "tree_clean": res.tree_clean,
         "spawn_err": res.spawn_err,
@@ -209,6 +210,9 @@ def _acceptance_base_receipt(spec: dict[str, Any], end_head: str | None) -> dict
         "executed": False,
         "passed": False,
         "sandboxed": False,
+        "requested_isolation": ("pinned_offline_verifier" if spec.get("verifier_inputs")
+                                and ws_sandbox.pinned_offline_verifier(spec) else "strict_acceptance"),
+        "effective_isolation": None,
         "reason": "",
         "exit_code": None,
         "timed_out": False,
@@ -298,7 +302,9 @@ def _run_acceptance_command(
     timeout_seconds = int(spec["timeout_seconds"])
     base = _acceptance_base_receipt(spec, end_head)
     # Gate unsupported hosts BEFORE inspecting candidate HEAD, status, tree paths, or materializing files.
-    host_sandbox_ok, host_sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved_ws)
+    host_sandbox_ok, host_sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(
+        resolved_ws, offline=base["requested_isolation"] == "pinned_offline_verifier",
+    )
     if not host_sandbox_ok:
         return {**base, "reason": host_sandbox_err or "sandbox_unavailable"}, "", ""
     if end_head is None:
@@ -373,10 +379,13 @@ def _run_acceptance_command(
         "reason": reason,
         "exit_code": res.exit_code,
         "timed_out": res.timed_out,
+        "wall_timed_out": res.wall_timed_out,
+        "tree_clean": res.tree_clean and cleanup_ok,
         "mutated_workspace": mutated,
         "post_head": post_head,
         "elapsed_seconds": res.elapsed,
         "sandboxed": res.sandboxed,
+        "effective_isolation": res.effective_isolation,
         "stdout_sha256": hashlib.sha256(res.out_bytes).hexdigest(),
         "stderr_sha256": hashlib.sha256(res.err_bytes).hexdigest(),
         "stdout_bytes": len(res.out_bytes),

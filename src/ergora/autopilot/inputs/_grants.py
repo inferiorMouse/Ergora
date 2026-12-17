@@ -203,13 +203,8 @@ def verify_spilled_upstream_grants(
 
 def verify_workspace_artifact_grants(
     directory: Path, entries: list[dict[str, Any]] | None, *, receipts: dict,
-    audience: str = experiments.INITIAL, supplemental: dict[str, list[str]] | None = None,
+    audience: str = experiments.REVIEWER,
 ) -> dict[str, dict[str, Any]]:
-    # A supplemental request is scoped by the verified report digest, which
-    # also commits to producer, attempt, round, HEAD and private manifest.
-    if supplemental and (audience != experiments.SUPPLEMENTAL
-                         or supplemental.keys() - {item["sha256"] for item in entries or ()}):
-        raise ValueError("Supplemental request differs from the frozen workspace capture")
     if not entries:
         return {}
     if not isinstance(entries, list) or len(entries) > MAX_EXTERNAL_ARTIFACTS:
@@ -228,7 +223,7 @@ def verify_workspace_artifact_grants(
         members = {}
         receipt, artifact = ws_seal.load_verified_round_capture(
             directory, instance=item["instance"], agent_run_id=item["run_id"], expected_round=item["round"], members=members,
-            audience=audience, requested_opaque_ids=tuple((supplemental or {}).get(item["sha256"], ())),
+            audience=audience,
         )
         if artifact != item:
             raise ValueError(f"Workspace artifact {uri} differs from sealed host capture")

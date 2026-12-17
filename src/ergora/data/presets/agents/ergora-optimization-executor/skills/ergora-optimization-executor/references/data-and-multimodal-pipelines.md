@@ -13,10 +13,10 @@
 1. **Video/VLA GOP random-access decode**: Sliding-window reads over compressed video (e.g., software AV1) starve GPUs. Prefer NVDEC decoding with GIL release, sequential shard streaming, or cached features for frozen encoders.
 2. **Multi-tensor `/dev/shm` FD thrashing**: Returning dozens of independently stored small tensors (not sharing batched storage from default collation) can exhaust `/dev/shm` FDs and choke `pin_memory`—measure actual IPC FD counts and pack into contiguous flat buffers in `collate_fn` when confirmed.
 3. **Linux `fork()` CoW RSS explosion**: Forking workers after loading frozen encoders or large Python tables duplicates host RAM on refcount touches. Use `spawn`/`forkserver`, NumPy/Arrow/mmap indices, and load models post-spawn.
-4. **Equal tokens != equal vision FLOPs**: Packing purely by total sequence length leaves 5–10× vision-encoder compute skew across DP ranks when image/text ratios vary—use multi-constraint packing balancing both visual and text budgets.
+4. Equal token counts can hide vision-encoder skew. Measure modality cost across ranks and test packing against both visual and text budgets.
 5. **Vision DP over CP (`vision_dp_over_cp`)**: When the LLM uses CP while the vision tower attends per-image (`cu_seqlens`), borrow the CP group to shard whole images across CP ranks instead of replicating vision encoding on every rank.
 6. **Frozen encoder hooks**: Never enable DDP `find_unused_parameters=True` solely for a frozen vision tower; exclude frozen subtrees cleanly or pre-cache features.
 
 ## Falsification Check
 
-Confirm `data_wait_time < 2%` of step time across all DP ranks (p99, not rank-0 mean) over sustained multi-epoch runs with flat host RSS and exact sample-ID resume parity.
+Compare tail data wait as a fraction of step time across ranks against the workload budget. Track host RSS across epochs and verify sample-ID parity after resume.

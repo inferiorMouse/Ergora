@@ -140,9 +140,11 @@ _SECCOMP_ALLOW_AARCH64: tuple[int, ...] = (
 )
 _SECCOMP_SPECIAL_X86_64: dict[str, int] = {
     "clone": 56, "clone3": 435, "prlimit64": 302, "prctl": 157, "ioctl": 16, "fcntl": 72,
+    "truncate": 76, "ftruncate": 77, "creat": 85, "open": 2, "openat": 257,
 }
 _SECCOMP_SPECIAL_AARCH64: dict[str, int] = {
     "clone": 220, "clone3": 435, "prlimit64": 261, "prctl": 167, "ioctl": 29, "fcntl": 25,
+    "truncate": 45, "ftruncate": 46, "openat": 56,
 }
 _SECCOMP_ARCH_SPEC: dict[str, tuple[int, tuple[int, ...], dict[str, int], bool]] = {
     "x86_64": (_AUDIT_ARCH_X86_64, _SECCOMP_ALLOW_X86_64, _SECCOMP_SPECIAL_X86_64, True),
@@ -674,8 +676,9 @@ def build_acceptance_policy(
     excluded_roots: Sequence[str | Path] = (),
     min_abi: int = 4,
     restrict_tcp_network: bool = True,
+    read_only: bool = False,
 ) -> LandlockPolicy:
-    """Build a strict acceptance-command Landlock policy (minimal runtime RO, writable scratch, TCP blocked)."""
+    """Grant a minimal runtime and explicit inputs. Offline verifiers have no writable paths."""
     resolved_scratch = _validate_path(scratch_dir, label="scratch_dir")
     extra_ro = _dedupe_paths(extra_readonly_paths, label="extra_readonly_paths")
     excluded = _dedupe_paths(excluded_roots, label="excluded_roots")
@@ -694,6 +697,9 @@ def build_acceptance_policy(
     if exe_root not in unsafe and exe_root.exists():
         readonly_items.append(exe_root)
     readonly_items.extend(extra_ro)
+    if read_only:
+        writable_items.clear()
+        readonly_items.append(resolved_scratch)
     writable = _dedupe_paths(writable_items, label="writable_paths")
     writable_set = set(writable)
     readonly = tuple(path for path in _dedupe_paths(readonly_items, label="readonly_paths") if path not in writable_set)
@@ -703,8 +709,8 @@ def build_acceptance_policy(
                 raise ValueError(f"Landlock acceptance grant {grant} overlaps excluded root {ex}")
     required = tuple(dict.fromkeys([resolved_scratch, *extra_ro]))
     return LandlockPolicy(
-        mode="landlock-workspace",
-        workspace=resolved_scratch,
+        mode="landlock-relaxed" if read_only else "landlock-workspace",
+        workspace=None if read_only else resolved_scratch,
         writable_paths=writable,
         readonly_paths=readonly,
         required_paths=required,
@@ -910,7 +916,7 @@ def _append_fcntl_rule(
     ))
 
 
-def _build_acceptance_seccomp_bpf(machine: str) -> tuple[int, bytes]:
+def _build_acceptance_seccomp_bpf(machine: str, *, read_only: bool = False) -> tuple[int, bytes]:
     spec = _SECCOMP_ARCH_SPEC.get(machine)
     if spec is None:
         raise RuntimeError(f"Unsupported architecture for acceptance seccomp-BPF: {machine!r}")
@@ -968,6 +974,21 @@ def _build_acceptance_seccomp_bpf(machine: str) -> tuple[int, bytes]:
         deny_ret=enotty,
     )
     _append_fcntl_rule(insns, syscall_nr=specials["fcntl"], deny_ret=eperm)
+    if read_only:
+        # Before ABI 3 Landlock cannot mediate truncate(2). Also reject
+        # O_RDONLY|O_TRUNC and openat2's indirect flags. All socket families
+        # are already excluded by the common default-deny allowlist.
+        blocked = {specials["truncate"], specials["ftruncate"], specials.get("creat"), 437}
+        allow_nrs = tuple(nr for nr in allow_nrs if nr not in blocked)
+        for name, offset in (("open", 24), ("openat", 32)):
+            if name in specials:
+                insns.extend((
+                    _bpf_jump(_BPF_JMP_JEQ_K, specials[name], 0, 4),
+                    _bpf_stmt(_BPF_LD_W_ABS, offset),
+                    _bpf_jump(_BPF_JMP_JSET_K, os.O_TRUNC | os.O_WRONLY | os.O_RDWR | os.O_CREAT, 0, 1),
+                    _bpf_stmt(_BPF_RET_K, eperm),
+                    _bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW),
+                ))
     for nr in allow_nrs:
         insns.append(_bpf_jump(_BPF_JMP_JEQ_K, nr, 0, 1))
         insns.append(_bpf_stmt(_BPF_RET_K, _SECCOMP_RET_ALLOW))
@@ -1037,12 +1058,12 @@ def apply_acceptance_rlimits(*, timeout_seconds: int | None = None, max_pids: in
         _apply_rlimit_cap("RLIMIT_CPU", max(10, int(timeout_seconds) + 5))
 
 
-def apply_acceptance_seccomp() -> dict[str, Any]:
+def apply_acceptance_seccomp(*, read_only: bool = False) -> dict[str, Any]:
     """Install irreversible Linux seccomp-BPF acceptance restrictions blocking same-UID host interference."""
     if sys.platform != "linux":
         raise RuntimeError("Linux seccomp-BPF is only available on Linux")
     machine = platform.machine().lower()
-    count, prog_bytes = _build_acceptance_seccomp_bpf(machine)
+    count, prog_bytes = _build_acceptance_seccomp_bpf(machine, read_only=read_only)
     libc = _load_libc()
     ctypes.set_errno(0)
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
@@ -1466,7 +1487,7 @@ def _exec_confined_payload(
     if config.seccomp_profile == "acceptance":
         max_pids = config.limits.max_pids if config.limits is not None else None
         apply_acceptance_rlimits(timeout_seconds=config.timeout_seconds, max_pids=max_pids)
-        apply_acceptance_seccomp()
+        apply_acceptance_seccomp(read_only=not policy.writable_paths)
     if config.ack_fd is not None:
         os.write(config.ack_fd, b"E")
     try:
@@ -1693,10 +1714,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             scratch,
             min_abi=args.min_abi,
             restrict_tcp_network=args.min_abi >= 4,
+            read_only=args.min_abi < 4,
         )
         apply_landlock(policy)
         apply_acceptance_rlimits(timeout_seconds=10)
-        apply_acceptance_seccomp()
+        apply_acceptance_seccomp(read_only=not policy.writable_paths)
         return 0
     command = list(args.command)
     if command and command[0] == "--":

@@ -18,7 +18,7 @@ from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, _
 from ergora.autopilot.coordination import _scheduler, engine, observer_input
 from ergora.autopilot.inputs import _admission, _sources, _views
 from ergora.autopilot.prompts import _tasks, _tickets
-from ergora.autopilot.state import _events, _projections, _rounds, _store
+from ergora.autopilot.state import _events, _projections, _store
 from ergora.autopilot.workspace.execution import sandbox
 from ergora.autopilot.workspace.git import identity
 from ergora.autopilot.workspace.receipts import acceptance, seal
@@ -269,20 +269,7 @@ def test_cbug4_forward_event_pagination_retains_early_events(tmp_path):
             engine.read_run_events_range(state, rid, **bounds)
 
 
-def _discard(number, head):
-    candidate = str(number) * 40
-    return {"round": number, "working_incumbent_head": head, "settlement": {
-        "round": number, "candidate_disposition": "discard_to_incumbent", "working_incumbent_head": head,
-        "comparator_commit": head, "measured_candidate": candidate, "measured_delta_summary": "slower by 5 ms",
-        "artifact_sha256": "d" * 64, "review_sha256": "e" * 64,
-    }, "node_states": {
-        "execute": {"workspace_receipt": {"round_start_head": head, "round_end_head": candidate},
-                    "workspace_artifact": {"sha256": "d" * 64}},
-        "review": {"output_sha256": "e" * 64},
-    }}
-
-
-def test_field_defect_controls_evidence_stagnation_and_trial_boundaries(tmp_path):
+def test_field_defect_controls_evidence_and_trial_boundaries(tmp_path):
     archive, output = tmp_path / "raw", tmp_path / "summary"
     archive.mkdir()
     (archive / "device.csv").write_text("2026-01-01, 0, 127800, 100\n2026-01-01, 0, 127000, 98\n")
@@ -292,22 +279,11 @@ def test_field_defect_controls_evidence_stagnation_and_trial_boundaries(tmp_path
     metrics = json.loads((output / "telemetry_summary.json").read_bytes())
     assert metrics["metrics"]["col_2"]["max"] == 127800 and metrics["first_failing_rank"] == 2
     head = "b" * 40
-    run = {**_discard(2, head), "round_history": [_discard(1, head)], "leaves": [
-        {"path": "plan", "role": "planner", "depends_on": [], "readonly_safe": True, "permissions": {"read": ["workspace"]}},
-        {"path": "execute", "ref": "writer", "depends_on": ["plan"], "permissions": {"write": ["workspace"], "shell": True}},
-        {"path": "review", "ref": "reader", "depends_on": ["execute"], "role": "reviewer",
-         "readonly_safe": True, "review_requirement": "required"},
-    ]}
-    advisory = _rounds.stagnation_advisory(run)
-    assert advisory and advisory["consecutive_non_advancing"] == 2
-    run["settlement"]["measured_delta_summary"] = "diagnostic only, insufficient evidence, unverified"
-    assert _rounds.stagnation_advisory(run) == advisory
-    run["settlement"]["evidence_incomplete"] = True
-    assert _rounds.stagnation_advisory(run) is None
-    diagnostic = {"decision": "approve", **support.trial_review(head, head, "diagnostic_only")}
-    assert _agent_receipts.validate_trial_review_document(diagnostic)["candidate_disposition"] == "diagnostic_only"
+    diagnostic = {"decision": "approve", **support.trial_review("diagnostic_only")}
+    verified = _agent_receipts.validate_trial_review_document(diagnostic, expected_candidate=head, expected_comparator=head)
+    assert verified["candidate_disposition"] == "diagnostic_only"
     with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="requires measured_candidate"):
-        _agent_receipts.validate_trial_review_document({**diagnostic, **support.trial_review("a" * 40, head, "diagnostic_only")})
+        _agent_receipts.validate_trial_review_document(diagnostic, expected_candidate="a" * 40, expected_comparator=head)
 
 
 def test_guard_worked_blind_proposer_isolation_control(tmp_path):

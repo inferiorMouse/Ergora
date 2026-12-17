@@ -7,6 +7,6 @@
 | 原预设 | 当前预设 | 自动驾驶启动选项 |
 |---|---|---|
 | `optimization-report` | `evidence-report` | `--leaf-skill root/author=ergora-optimization-report` |
-| `training-flow-map` | `training-optimization-loop` | `--leaf-skill root/plan=ergora-training-flow-map` |
+| `training-flow-map` | `training-optimization-loop` | `--leaf-skill root/execute=ergora-training-flow-map` |
 
 前者补充报告模板，后者指导规划，均不新增工具权限。优化闭环包含工作区写入节点。旧记录保留原发布版本，当前目录不提供别名或历史策略。作业基准测试使用[显式声明的工作流](../operations/autopilot.md)。

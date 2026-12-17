@@ -17,7 +17,8 @@ from ergora.review import ledger
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
 
-CARD_ACTIONS = {"continue_specialists": "triage_short_circuit"}
+CARD_ACTIONS = {"continue_specialists": "triage_short_circuit",
+                "amend_contract": "assumption_challenge", "reject_challenge": "assumption_challenge"}
 DECISION_ACTIONS = ("approve", "revise", "extend", "rollback", "retry", "abort", *CARD_ACTIONS)
 
 

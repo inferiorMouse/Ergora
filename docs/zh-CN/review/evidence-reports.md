@@ -6,7 +6,7 @@
 
 ## 优化报告
 
-给报告作者挂载[优化报告技能](../../../src/ergora/data/presets/skills/ergora-optimization-report/SKILL.md)，内含[报告模板](../../../src/ergora/data/presets/skills/ergora-optimization-report/assets/optimization-report-template.md)。
+给报告作者挂载[优化报告技能](../../../src/ergora/data/presets/skills/ergora-optimization-report/SKILL.md)，内含[报告模板](../../../src/ergora/data/presets/skills/ergora-optimization-report/references/optimization-report-template.md)。
 
 请提供完整原任务、算法/计算/数据流分析（例如原 `ergora-training-flow-map` 结果）、冗余证据、基线以及每次保留试次的完整配置、实际输出路径、原始测量与质量检查。报告依次涵盖范围/目标、源码流与冗余假设、可比基线/候选表格、诊断、决策与剩余瓶颈，完整保留组合配置、负结果、缺失证据以及实测/估算/未验证区分。不同阶段、硬件或有效工作量分表呈现，MFU 按需选用。该作者既不运行流图前驱，也不执行性能测量。
 

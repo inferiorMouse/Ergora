@@ -273,14 +273,12 @@ def test_large_json_operator_evidence_mixed_modes(project):
     snapshot, = run["initial_context"]["evidence_files"]
     assert snapshot["sha256"] == hashlib.sha256(raw).hexdigest()
     source.unlink()
-    parts = _agent_receipts.scoped_evidence(run, "root/diagnose")
-    assert parts == _agent_receipts.scoped_evidence(run, "root/develop")
+    parts = _agent_receipts.scoped_evidence(run, "root/develop")
     assert parts == _agent_receipts.scoped_evidence(run, "root/review")
-    assert manifest["composition"]["stop_on"] == {**STOP, "producer": "root/diagnose"}
-    assert leaves[-1]["min_start_seconds"] == 600
+    assert "stop_on" not in manifest["composition"] and not leaves[-1].get("min_start_seconds")
     assert [item.name for item in parts] == [f"observations.json-part{n:02d}" for n in range(1, 5)]
     prepared = workflows.prepare_input_from_manifest(
-        owner / "manifest", "root/diagnose", b"Read measurements", owner / "sample", 131072,
+        owner / "manifest", "root/develop", b"Read measurements", owner / "sample", 131072,
         inventory_root=owner, manifest_digest=manifest["digest"], operator_evidence=parts,
     )
     request = prepared["request"]
@@ -296,7 +294,7 @@ def test_preset_role_filter_without_formal_template(project, capsys):
     prefix = ["--home", str(state.root), "project"]
     selector = ["demo", "--preset", "troubleshoot-loop"]
     assert cli.main([*prefix, "role-bindings", *selector]) == 0
-    roles = {"inspector", "implementer", "reviewer"}
+    roles = {"implementer", "reviewer"}
     assert {row["role"] for row in json.loads(capsys.readouterr().out)["roles"]} == roles
     before = state.project("demo")
     command = [*prefix, "bind-roles", *selector, "--revision", "1", "--tool-model", "codex=gpt-5.4"]
@@ -326,9 +324,11 @@ def test_trial_route_cannot_retain_writer():
         {"path": "root/check", "role": "reviewer", "readonly_safe": True, "ref": {"id": "review"},
          "depends_on": ["root/inspect"], "review_requirement": "required"},
     ]
-    assert graph_contracts.admit_workflow_topology(leaves, bindings={"revise_routes": ROUTES})
+    roles = {"planner": "root/prepare", "writer": "root/edit", "reviewer": "root/check"}
+    assert graph_contracts.admit_workflow_topology(leaves, bindings={"trial_roles": roles, "revise_routes": ROUTES})
     with pytest.raises(ValueError, match="revise_routes"):
-        graph_contracts.admit_workflow_topology(leaves, bindings={"revise_routes": {**ROUTES, "default": "root/inspect"}})
+        graph_contracts.admit_workflow_topology(leaves, bindings={"trial_roles": roles,
+                                                               "revise_routes": {**ROUTES, "default": "root/inspect"}})
 
 
 @pytest.mark.parametrize("value", [-1, True, 3601, 1.5])
@@ -561,7 +561,7 @@ def test_preset_http_filters_inspection_preview_and_apply(project):
     client = TestClient(create_app(state.root), base_url="http://127.0.0.1")
     url = "/api/projects/demo/role-bindings"
     selector = {"preset": "troubleshoot-loop"}
-    roles = {"inspector", "implementer", "reviewer"}
+    roles = {"implementer", "reviewer"}
     assert {row["role"] for row in client.get(url, params=selector).json()["roles"]} == roles
     headers = {"x-ergora-request": "1"}
     request = {**selector, "revision": 1, "tool_models": {"codex": "gpt-5.4"}}

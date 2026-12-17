@@ -192,6 +192,11 @@ def sync_catalog(root: Path, refs: dict[Key, dict], baseline: Path, released: di
     originals = {item['root']: item for item in catalog_at(baseline)['presets'].values()}
     for name, entry in document['presets'].items():
         order_selectors(root, name, entry, refs)
+        definition = bundles.read_json(root / 'workflows' / bundles.relative_path(entry['root']) / 'workflow.json')
+        if 'trial_roles' in definition:
+            entry['trial_roles'] = definition['trial_roles']
+        else:
+            entry.pop('trial_roles', None)
         entry['bundle_sha256'] = closure(entry, refs)
         key = 'workflow', entry['root']
         old = originals.get(entry['root'])

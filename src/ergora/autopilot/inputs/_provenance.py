@@ -238,6 +238,10 @@ def _check_review_retry(entry: dict, names: list[str]) -> None:
 def _check_decision_names(entry: dict, names: list[str]) -> None:
     if names.count("decision_recorded") != 1:
         raise ValueError("Committed decision planned_events requires exactly one decision_recorded")
+    if _checkpoints.CARD_ACTIONS.get(entry.get("action", "")) == "assumption_challenge":
+        if names != ["challenge_resolved", "decision_recorded"]:
+            raise ValueError("Invalid assumption challenge decision event plan")
+        return
     if REVIEW_RETRY_EVENT in names or (entry.get("action") == "retry" and entry.get("node") == profiles.FINAL_ACCEPT_GATE):
         _check_review_retry(entry, names)
         return

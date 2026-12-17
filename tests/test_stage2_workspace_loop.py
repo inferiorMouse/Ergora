@@ -22,10 +22,11 @@ from fixtures import workflow_support as wf
 from fixtures.autopilot_support import (
     forge_check,
     forge_writer_check,
+    measure_request,
     measurement_check,
+    measurement_contract,
     mutate_run,
     native_development_config,
-    paired_measurement,
     record_native_failure,
     trial_review,
     workspace_reply,
@@ -289,6 +290,9 @@ def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) 
     doc["id"] = "diagnose-and-develop"
     doc["resources"] = [item for item in doc["resources"] if item["kind"] == "instructions"]
     doc["nodes"].pop()
+    planner, _, _ = wf.trial_control_agents(state)
+    doc["nodes"][0]["depends_on"] = ["diagnose"]
+    doc["nodes"].insert(0, {**wf.leaf("diagnose", planner), "role": "experiment-planner"})
     del doc["outputs"]["result"]
     manifest.write_text(json.dumps(doc), encoding="utf-8")
     workflow_definitions.import_bundle(state, bundle)
@@ -346,7 +350,7 @@ def test_workspace_reader_blocks_before_dispatch_without_workspace_dir(tmp_path:
     assert run["pending_decision"]["options"] == ["abort"]
 
 
-def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tmp_path: Path) -> None:
+def test_workspace_grant_cannot_authorize_write_only_executor(tmp_path: Path) -> None:
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     init_git_repo(repo)
@@ -357,7 +361,11 @@ def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tm
     manifest = bundle / "workflow.json"
     doc = json.loads(manifest.read_bytes())
     doc["id"] = "write-only-executor"
-    doc["nodes"][1]["permissions"]["shell"] = False
+    doc["nodes"][0]["permissions"]["shell"] = False
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="trial_roles require a unique writer"):
+        workflow_definitions.import_bundle(state, bundle)
+    doc.pop("trial_roles")
     manifest.write_text(json.dumps(doc), encoding="utf-8")
     workflow_definitions.import_bundle(state, bundle)
     run = engine.start_run(
@@ -374,7 +382,7 @@ def test_workspace_grant_cannot_authorize_write_only_executor_before_planning(tm
 def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: bool,
 ) -> None:
-    from ergora.autopilot.state import _projections, _rounds
+    from ergora.autopilot.state import _rounds
 
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     state = State(tmp_path / "state")
@@ -389,10 +397,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
         path = req["leaf"]["path"]
         round_num = req["round"]
         seen_tasks.append((round_num, path, req["task_text"]))
-        if path == "root/plan":
-            return {"status": "succeeded", "result": {"summary": "Strategy", "artifacts": {"response": f"PROBE_{round_num}"}}}
         if path == "root/execute":
-            assert f"PROBE_{round_num}" in req["task_text"]
             ws = req["workspace_dir"]
             drop_dir = req["round_evidence_dir"]
             assert ws == repo.resolve()
@@ -410,16 +415,11 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
                 json.dumps({"round": round_num, "mfu": 35.0 if round_num == 1 else 41.2}),
                 encoding="utf-8",
             )
-            return {
-                "status": "succeeded",
-                "result": {"summary": f"committed round {round_num}", "artifacts": {"response": json.dumps({"advisory_observations": [f"round {round_num} done"]})}},
-            }
+            result = measure_request(ws_identity.git_head(repo)) if pinned else {"artifacts": {"response": "Observation"}}
+            return {"status": "succeeded", "result": {"summary": f"committed round {round_num}", **result}}
         assert path == "root/review"
-        candidate = ws_identity.git_head(repo)
-        previous = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=repo, text=True).strip()
-        measurement = paired_measurement(candidate, previous, metric="mfu", unit="percent", comparison="at_least",
-                                         paired_samples=[[30, 35] if round_num == 1 else [35, 41.2]])
-        trial = trial_review(candidate, previous, delta="GPU in P0 power state", measurement=None if pinned else measurement)
+        trial = trial_review(prompt=req["task_text"], delta="GPU in P0 power state",
+                             measurement_ref=None if pinned else "a" * 64)
         # Downstream factual reviewer receives commit IDs without author commit subjects, plus the mid-run note.
         round_short_head = subprocess.run(
             ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True,
@@ -451,7 +451,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Push MFU above 40% with parity",
-            **({"acceptance_command": measurement_check(monkeypatch)} if pinned else {}),
+            **({"acceptance_command": measurement_check(monkeypatch), "measurement_contract": measurement_contract()} if pinned else {}),
             "workspace_dir": str(repo),
             "auto_accept": True,
         },
@@ -467,21 +467,19 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
     assert run["round"] == 2
     assert run["initial_context"]["workspace_baseline_head"] == baseline_head
     assert [(r, p) for r, p, _ in seen_tasks] == [
-        (1, "root/plan"),
         (1, "root/execute"),
         (1, "root/review"),
-        (2, "root/plan"),
         (2, "root/execute"),
         (2, "root/review"),
     ]
     # Round 2 execute received BOTH the round-1 reviewer feedback and the mid-run operator note.
-    assert "bench_r1.json" not in seen_tasks[3][2] and "round 1 done" not in seen_tasks[3][2]
-    assert "advisory_observations" not in seen_tasks[3][2]
-    r2_exec_task = seen_tasks[4][2]
+    assert "bench_r1.json" not in seen_tasks[2][2] and "round 1 done" not in seen_tasks[2][2]
+    assert "advisory_observations" not in seen_tasks[2][2]
+    r2_exec_task = seen_tasks[2][2]
     assert injected_note in r2_exec_task
     assert "Optimize model_cost next" in r2_exec_task
     assert "P0 power state" in r2_exec_task
-    assert all(note["source"] != "independent-reviewer" for note in _projections.dispatch_notes(run, run["leaves"][0]))
+    assert "Untrusted approval narrative" not in seen_tasks[-1][2]
     _, cold = _store.load_run_state(State(state.root), run["run_id"])
     first = cold["round_history"][0]["settlement"]
     slots = _rounds.trial_slots(cold)
@@ -745,7 +743,7 @@ def test_bounded_capture_reports_only_actual_losses(
         os.link(drop / "00.log", tmp_path / "hardlink")
     elif case == "clipped":
         (repo / "model.py").write_bytes(b"x" * (ws_identity.MAX_DIFF_BYTES + 1))
-        (drop / "00.log").write_bytes(b"y" * (ws_drops.MAX_SINGLE_EVIDENCE_BYTES + 1))
+        (drop / "00.log").write_bytes(b"y" * (ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES + 1))
     receipt, artifact = ws_capture.capture_round_evidence(
         directory, repo, ws_identity.CaptureRequest(
             round_num=1, instance="root/develop", agent_run_id=run_id, baseline_head=head,
@@ -761,7 +759,7 @@ def test_bounded_capture_reports_only_actual_losses(
     assert receipt["diff_truncated"] is (case == "clipped")
     assert receipt["truncated_evidence_files"] == int(case == "clipped")
     markdown = (directory / "artifacts" / artifact["uri"]).read_text(encoding="utf-8")
-    summary = "\n".join(ws_capture.render_workspace_receipt_lines(receipt))
+    summary = "\n".join(ws_report.workspace_summary(receipt))
     for header in (markdown.split("## Workspace Receipt")[0], summary):
         assert "Bounded Workspace Diff and Evidence" in header
         assert ("Bounded capture" in header) == (case != "exact")
@@ -878,7 +876,7 @@ def test_workspace_lock_blocks_cross_run_overlap_and_capture_hardening(tmp_path:
             run_dir, instance="root/execute", agent_run_id="a" * 32, expected_round=1,
         )
 
-    bad_lines = "\n".join(ws_capture.render_workspace_receipt_lines({**receipt, "git_status_ok": False, "git_errors": ["boom"]}))
+    bad_lines = "\n".join(ws_report.workspace_summary({**receipt, "git_status_ok": False, "git_errors": ["boom"]}))
     assert "(clean)" not in bad_lines
     assert "UNVERIFIED" in bad_lines
 
@@ -912,7 +910,7 @@ def test_reviewer_requires_authenticated_scope_without_compulsory_workspace_read
         engine.start_run(
             state,
             raw_config={
-                "project": "demo", "workflow": "training-optimization-loop", "goal": "Replan",
+                "project": "demo", "workflow": wf.install_trial_control(state, tmp_path)["id"], "goal": "Replan",
                 "workspace_dir": str(repo), "routing": {"node_overrides": {"root/plan": {"mode": "text-only"}}},
             },
             options=engine.StartOptions(auto_advance=False),
@@ -2462,12 +2460,12 @@ def test_r14_default_optimization_loop_native_dispatch(
     # 1. Codex R14 P1 #1: Default training-optimization-loop (wall=28800, leaf=7200 defaulted) dispatches natively.
     state_opt = State(tmp_path / "home-opt")
     repo_opt = tmp_path / "repo-opt"
-    opt_head = init_git_repo(repo_opt)
+    init_git_repo(repo_opt)
     projects.create(state_opt, "opt-demo", repo_opt)
 
     def stub_agy_cmd(self, request):
         reply = (
-            {"summary": "Reviewed", "decision": "request-changes", **trial_review(opt_head, opt_head, "diagnostic_only")}
+            {"summary": "Reviewed", "decision": "request-changes", **trial_review("diagnostic_only")}
             if request.role == "reviewer"
             else {"summary": "Optimized", "artifacts": {"response": "ok"}}
         )
@@ -2496,7 +2494,7 @@ def test_r14_default_optimization_loop_native_dispatch(
     assert admitted["config"]["budget"]["leaf_timeout_seconds"] == 7200
     assert "wall_seconds" in admitted["config"]["budget"]["defaulted_fields"]
     assert "leaf_timeout_seconds" in admitted["config"]["budget"]["defaulted_fields"]
-    assert _agent_receipts.extended_wall_grant(admitted, admitted["leaves"][0]) == 4200
+    assert _agent_receipts.extended_wall_grant(admitted, admitted["leaves"][0]) == 7200
     completed = engine.advance_run(State(state_opt.root), admitted["run_id"])
     assert completed["node_states"]["root/execute"]["status"] == "completed", completed.get("stop_reason")
     assert completed["node_states"]["root/review"]["status"] == "completed", completed.get("stop_reason")
@@ -2517,7 +2515,7 @@ def test_r14_default_optimization_loop_native_dispatch(
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    _, exec_leaf, rev_leaf = admitted_split["leaves"]
+    exec_leaf, rev_leaf = admitted_split["leaves"]
     assert _agent_receipts.extended_wall_grant(admitted_split, exec_leaf) is None
     # The frozen workspace baseline still requires an MCP grant, independently of the timeout.
     assert _agent_receipts.requires_mcp_receipt(admitted_split, exec_leaf)
@@ -2846,7 +2844,10 @@ def test_capture_round_evidence_8mib_multibyte_utf8_two_sided_boundary(
     assert receipt["workspace_repo_view_skipped"] == skip_msg
     assert artifact["size"] < 256 * 1024
     grants = _grants.verify_workspace_artifact_grants(run_dir, [artifact], receipts={})
-    assert set(grants) == {artifact["uri"], f"workspace/evidence-{run_id}/INDEX.md"}
+    fixed = {artifact["uri"], f"workspace/evidence-{run_id}/INDEX.md"}
+    assert fixed <= grants.keys()
+    assert len(grants) == len(fixed) + len(receipt["captured_evidence_files"])
+    assert all(len(uri.rsplit("/", 1)[-1]) == 64 for uri in grants.keys() - fixed)
     ws_root = run_dir / "artifacts" / "workspace"
     private = json.loads((ws_root / f"evidence-{run_id}.json").read_bytes())
     retained = 0
@@ -3413,7 +3414,7 @@ def test_reviewer_retry_checks_admission_before_changing_failed_state(workspace_
 @_LINUX_WORKSPACE
 @pytest.mark.parametrize(("workflow", "omitted", "leaf_count", "options", "decision_key", "reason"), [
     ("dev-loop", "root/develop", 2, {}, "decision", "frozen manifest selection"),
-    ("training-optimization-loop", "root/plan", 3,
+    ("training-optimization-loop", "root/execute", 2,
      {"with_workspace": False, "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1}},
      "verdict", "admitted leaf bindings|frozen (manifest|graph)"),
 ])
@@ -3715,7 +3716,7 @@ def test_evidence_capture_balances_equal_tier_subdirectories(tmp_path):
     index = (run_dir2 / "artifacts" / index_path).read_text()
     assert len(index.splitlines()) == 3 + ws_drops.MAX_EVIDENCE_FILES and "step_" not in index
     assert "required_read" not in grants[index_path]["handle"]["provenance"]
-    assert len(grants) == 2 and mcp_resources.remaining_external_slots(grants) == 31
+    assert len(grants) == 2 + ws_drops.MAX_EVIDENCE_FILES and mcp_resources.remaining_external_slots(grants) == 31
     paths2 = {item["path"] for item in receipt2["captured_evidence_files"]}
     assert len(paths2) == ws_drops.MAX_EVIDENCE_FILES == 64
     assert sum(p.startswith("A/") for p in paths2) == 10
@@ -3946,102 +3947,51 @@ def test_trial_review_validation_limits_and_malformed_feedback_errors() -> None:
     def _doc(payload_text: str, decision: str = "request-changes") -> dict[str, Any]:
         return {"summary": "Reviewed", "decision": decision, "artifacts": {"response": payload_text}}
 
-    for summary_len in (521, 2048):
-        payload = json.dumps({
-            "candidate_disposition": "advance_incumbent",
-            "measured_candidate": cand_sha,
-            "comparator_commit": base_sha,
-            "measured_delta_summary": "测" * summary_len,
-            "falsified_constraints": [],
-        })
-        validated = _agent_receipts.validate_trial_review_document(
-            _doc(payload), expected_candidate=cand_sha, expected_comparator=base_sha,
+    def validate(text):
+        return _agent_receipts.validate_trial_review_document(
+            _doc(text), expected_candidate=cand_sha, expected_comparator=base_sha,
         )
-        assert len(validated["measured_delta_summary"]) == summary_len
 
-    trial = {**validated, "measured_delta_summary": ""}
-    for key in ("measured_delta_summary", "falsified_constraints"):
-        missing = {k: v for k, v in trial.items() if k != key}
-        with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as exc:
-            _agent_receipts.validate_trial_review_document(_doc(json.dumps(missing)))
-        assert exc.value.field == key
+    trial = {"candidate_disposition": "advance_incumbent", "measurement_ref": "a" * 64,
+             "measured_delta_summary": "", "falsified_constraints": []}
+    for size in (521, 2048):
+        validated = validate(json.dumps({**trial, "measured_delta_summary": "测" * size}))
+        assert len(validated["measured_delta_summary"]) == size
+        assert validated["measured_candidate"] == cand_sha and validated["comparator_commit"] == base_sha
+    error = _agent_receipts.InvalidTrialFeedbackError
+    for key in trial:
+        with pytest.raises(error):
+            validate(json.dumps({k: v for k, v in trial.items() if k != key}))
+    for key in ("measured_candidate", "comparator_commit", "measurement", "evidence_incomplete"):
+        with pytest.raises(error) as exc:
+            validate(json.dumps({**trial, key: "c" * 40}))
+        assert exc.value.reason == "invalid_fields"
+    for ref in [None, "", 17, "bad", "e"*63]:
+        with pytest.raises(error, match="measurement_ref"):
+            validate(json.dumps({**trial, "measurement_ref": ref}))
     for size in (2048, 2049):
         item = "é" * 1023 + "x" * (size - 2048)
         text = json.dumps({**trial, "falsified_constraints": [item]}, ensure_ascii=False)
         if size == 2048:
-            assert _agent_receipts.validate_trial_review_document(_doc(text))["falsified_constraints"] == [item]
+            assert validate(text)["falsified_constraints"] == [item]
         else:
-            with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="entry exceeds"):
-                _agent_receipts.validate_trial_review_document(_doc(text))
+            with pytest.raises(error, match="entry exceeds"):
+                validate(text)
     full = json.dumps(trial).ljust(32768)
-    assert _agent_receipts.validate_trial_review_document(_doc(full)) == trial
-    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError, match="32768"):
-        _agent_receipts.validate_trial_review_document(_doc(full + " "))
-
-    # 2,049 chars fails with typed diagnostic.
-    over_payload = json.dumps({
-        "candidate_disposition": "advance_incumbent",
-        "measured_candidate": cand_sha,
-        "comparator_commit": base_sha,
-        "measured_delta_summary": "测" * 2049,
-        "falsified_constraints": [],
-    })
-    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as over_exc:
-        _agent_receipts.validate_trial_review_document(
-            _doc(over_payload), expected_candidate=cand_sha, expected_comparator=base_sha,
-        )
-    assert over_exc.value.diagnostic() == {
-        "field": "measured_delta_summary",
-        "reason": "exceeds_max_chars",
-        "limit": 2048,
-        "actual": 2049,
+    assert validate(full) == {**trial, "measured_candidate": cand_sha, "comparator_commit": base_sha}
+    with pytest.raises(error, match="32768"):
+        validate(full + " ")
+    with pytest.raises(error) as over:
+        validate(json.dumps({**trial, "measured_delta_summary": "测" * 2049}))
+    assert over.value.diagnostic() == {
+        "field": "measured_delta_summary", "reason": "exceeds_max_chars", "limit": 2048, "actual": 2049,
     }
-
-    # Malformed JSON, wrong candidate, wrong comparator, and diagnostic_only with changed commit all fail cleanly.
-    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as bad_json:
-        _agent_receipts.validate_trial_review_document(
-            _doc("```json\n{}\n```"), expected_candidate=cand_sha, expected_comparator=base_sha,
-        )
+    with pytest.raises(error) as bad_json:
+        validate("Malformed JSON")
     assert bad_json.value.reason == "invalid_json"
-
-    wrong_cand = json.dumps({
-        "candidate_disposition": "advance_incumbent",
-        "measured_candidate": "c" * 40,
-        "comparator_commit": base_sha,
-        "measured_delta_summary": "ok",
-        "falsified_constraints": [],
-    })
-    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as cand_exc:
-        _agent_receipts.validate_trial_review_document(
-            _doc(wrong_cand), expected_candidate=cand_sha, expected_comparator=base_sha,
-        )
-    assert (cand_exc.value.field, cand_exc.value.reason) == ("measured_candidate", "commit_mismatch")
-
-    wrong_comp = json.dumps({
-        "candidate_disposition": "advance_incumbent",
-        "measured_candidate": cand_sha,
-        "comparator_commit": "d" * 40,
-        "measured_delta_summary": "ok",
-        "falsified_constraints": [],
-    })
-    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as comp_exc:
-        _agent_receipts.validate_trial_review_document(
-            _doc(wrong_comp), expected_candidate=cand_sha, expected_comparator=base_sha,
-        )
-    assert (comp_exc.value.field, comp_exc.value.reason) == ("comparator_commit", "commit_mismatch")
-
-    bad_diag = json.dumps({
-        "candidate_disposition": "diagnostic_only",
-        "measured_candidate": cand_sha,
-        "comparator_commit": base_sha,
-        "measured_delta_summary": "ok",
-        "falsified_constraints": [],
-    })
-    with pytest.raises(_agent_receipts.InvalidTrialFeedbackError) as diag_exc:
-        _agent_receipts.validate_trial_review_document(
-            _doc(bad_diag), expected_candidate=cand_sha, expected_comparator=base_sha,
-        )
-    assert diag_exc.value.reason == "diagnostic_only_requires_unchanged_commit"
+    with pytest.raises(error) as diag:
+        validate(json.dumps({**trial, "candidate_disposition": "diagnostic_only"}))
+    assert diag.value.reason == "diagnostic_only_requires_unchanged_commit"
 
 
 def _assert_invalid_trial_attempt(state, rev_attempt_id):
@@ -4070,18 +4020,15 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
     repo = tmp_path / "repo"
     incumbent_head = init_git_repo(repo)
     projects.create(state, "opt-demo", repo)
-    call_counts = {"plan": 0, "execute": 0, "review": 0}
+    call_counts = {"execute": 0, "review": 0}
     candidate_box: dict[str, str] = {}
 
     def stub_agy_cmd(self, request):
         read_ws = False
-        if request.role == "experiment-planner":
-            call_counts["plan"] += 1
-            reply = {"summary": "Plan", "artifacts": {"response": "Try kernel fusion"}}
-        elif request.role == "implementer":
+        if request.role == "implementer":
             call_counts["execute"] += 1
-            reply = {"summary": "Executed", "artifacts": {"response": "Committed candidate"}}
-            commit_files(repo, "candidate change", {"model.py": "VALUE = 2\n"})
+            head = commit_files(repo, "candidate change", {"model.py": "VALUE = 2\n"})
+            reply = {"summary": "Executed", **measure_request(head)}
         else:
             call_counts["review"] += 1
             cand = candidate_box.get("head") or ws_identity.git_head(repo)
@@ -4090,7 +4037,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             read_ws = call_counts["review"] > 1
             reply = {
                 "summary": "Reviewed", "decision": "approve" if read_ws else "request-changes",
-                **trial_review(cand, incumbent_head, delta="测" * (2048 if read_ws else 2049)),
+                **trial_review(prompt=request.prompt, delta="测" * (2048 if read_ws else 2049)),
             }
         return workspace_reply(request, reply, read=False, list_workspace=read_ws, usage=_OPT_USAGE)
 
@@ -4103,6 +4050,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             "workspace_dir": str(repo),
             "goal": "Verify typed invalid_trial_feedback and review-only retry",
             "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "auto_accept": True,
             "budget": {"max_rounds": 1},
             "routing": {
@@ -4180,11 +4128,11 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
         assert rev_state["elapsed_seconds"] == 4.375
         assert failed["execution_elapsed_seconds"] >= charge_before[0] + 4.375 - 0.0001
 
-    # Review-only retry retains completed plan/execute/capture/candidate HEAD and advances incumbent on valid 2,048-char summary.
+    # Review-only retry retains completed execute/capture/candidate HEAD and advances incumbent on valid 2,048-char summary.
     completed = engine.retry_failed_run(State(state.root), admitted["run_id"])
     assert completed["status"] == "completed", completed.get("stop_reason")
     assert completed["execution_elapsed_seconds"] > failed["execution_elapsed_seconds"]
-    assert call_counts == {"plan": 1, "execute": 1, "review": 2}
+    assert call_counts == {"execute": 1, "review": 2}
     assert completed["working_incumbent_head"] == candidate_head
     assert completed["settlement"]["candidate_disposition"] == "advance_incumbent"
     assert len(completed["settlement"]["measured_delta_summary"]) == 2048
@@ -4224,8 +4172,7 @@ def test_trial_missing_view_preserves_candidate_for_reconciliation(
                 "artifacts": {
                     "response": json.dumps({
                         "candidate_disposition": requested,
-                        "measured_candidate": cand_box["head"],
-                        "comparator_commit": incumbent,
+                        "measurement_ref": "e" * 64 if requested == "advance_incumbent" else None,
                         "measured_delta_summary": "Measured +15% gain.",
                         "falsified_constraints": [],
                     })
@@ -4394,12 +4341,8 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     markdown = (directory / "artifacts" / artifact["uri"]).read_bytes()
     assert len(markdown) < 32768 and b"small receipt" not in markdown and b"trial/steps.tsv" not in markdown
     assert b"2\t999" not in markdown and b"INDEX.md" in markdown
-    initial = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
-    assert set(initial) == {artifact["uri"], prefix + "INDEX.md"}
-    grants = _grants.verify_workspace_artifact_grants(
-        directory, [artifact], receipts={}, audience="supplemental_reviewer", supplemental={artifact["sha256"]: [opaque]},
-    )
-    assert set(grants) == {artifact["uri"], uri}
+    grants = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
+    assert {artifact["uri"], prefix + "INDEX.md", uri} <= grants.keys()
     assert grants[uri]["handle"]["provenance"]["untrusted_writer_submission"]
     assert all("required_read" not in entry["handle"]["provenance"] for entry in grants.values())
     assert (directory / "artifacts/workspace" / manifest["partial.bin"]["locator"]).read_bytes() == b"\xff\0"

@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from ergora.graph import acceptance_contracts
+from ergora.identity import sha256 as sha256
 from ergora.runtime.fixed_checks import FIXED_CHECK_TERMINAL as FIXED_CHECK_TERMINAL
 from ergora.runtime.fixed_checks import PENDING_JOB_STATES as PENDING_JOB_STATES
 from ergora.storage.assets import canonical_sha256 as identity
@@ -13,10 +14,6 @@ ACCEPTANCE_NON_ACCEPTING_DISPOSITIONS = acceptance_contracts.ACCEPTANCE_NON_ACCE
 ACCEPTANCE_PRODUCER_ROLES = acceptance_contracts.ACCEPTANCE_PRODUCER_ROLES
 ACCEPTANCE_TERMINAL_OUTCOMES = acceptance_contracts.ACCEPTANCE_TERMINAL_OUTCOMES
 safe_id = acceptance_contracts.safe_id
-sha256 = acceptance_contracts.sha256
-
-_git_oid = acceptance_contracts.git_oid
-_nonblank_text = acceptance_contracts.nonblank_text
 
 
 WORKFLOW_TYPE = 'ErgoraCampaign'

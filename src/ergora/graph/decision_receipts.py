@@ -10,8 +10,6 @@ from ergora.graph.receipt_fields import (
     ACCEPTANCE_UPDATE_PREFIX,
     ACCEPTANCE_WORK_UNIT_DISPOSITIONS,
     MAX_ACCEPTANCE_CONTRACTS,
-    _git_oid,
-    _nonblank_text,
     _update_intent,
     acceptance_contracts_by_id,
     assignment_task,
@@ -21,6 +19,7 @@ from ergora.graph.receipt_fields import (
     update_attempt,
     update_receipt,
 )
+from ergora.identity import git_oid, nonblank_text
 from ergora.storage.assets import canonical_sha256 as identity
 
 evidence_ref_id = acceptance_contracts.evidence_ref_id
@@ -66,7 +65,7 @@ def validate_acceptance_contracts(contracts: Any, tasks: Any = ()) -> None:
             raise ValueError('Campaign acceptance authority_version must be a positive integer')
         deciders = contract['authorized_deciders']
         if (not isinstance(deciders, list) or not deciders
-                or not all(_nonblank_text(item) for item in deciders) or len(set(deciders)) != len(deciders)):
+                or not all(nonblank_text(item) for item in deciders) or len(set(deciders)) != len(deciders)):
             raise ValueError('Campaign acceptance authorized_deciders must be unique nonblank identifiers')
         if any(item.startswith('publisher:') for item in deciders):
             raise ValueError('Fixed-check publishers use their dedicated authority, outside authorized_deciders')
@@ -77,7 +76,7 @@ def validate_acceptance_contracts(contracts: Any, tasks: Any = ()) -> None:
         if (type(contract['allow_negative_work_unit_closure']) is not bool
                 or type(contract['allow_legitimate_negative_closure']) is not bool):
             raise ValueError('Campaign acceptance negative-closure permissions must be Booleans')
-        if 'owner' in contract and not _nonblank_text(contract['owner']):
+        if 'owner' in contract and not nonblank_text(contract['owner']):
             raise ValueError('Campaign acceptance owner must be nonblank text')
         if 'paused' in contract and type(contract['paused']) is not bool:
             raise ValueError('Campaign acceptance paused flag must be a Boolean')
@@ -91,7 +90,7 @@ def validate_acceptance_contracts(contracts: Any, tasks: Any = ()) -> None:
             units = contract['required_work_units']
             if not isinstance(units, list) or not all(safe_id(item) for item in units) or len(set(units)) != len(units):
                 raise ValueError('Campaign acceptance required_work_units must be distinct safe IDs')
-        if 'target_head_sha' in contract and not _git_oid(contract['target_head_sha']):
+        if 'target_head_sha' in contract and not git_oid(contract['target_head_sha']):
             raise ValueError('Campaign acceptance target_head_sha requires a full lowercase Git object ID')
         if 'required_human_approval' in contract:
             _validate_human_approval_requirement(contract['required_human_approval'])
@@ -183,7 +182,7 @@ def _matches_human_approval(ref: dict[str, Any], required: dict[str, Any]) -> bo
         and ref['producer'] == required['approver']
         and ref.get('plan_sha256') == required['plan_sha256']
         and ref.get('candidate_sha') == required['candidate_sha']
-        and _nonblank_text(ref.get('decision_id'))
+        and nonblank_text(ref.get('decision_id'))
     )
 
 
@@ -224,7 +223,7 @@ def _validate_acceptance_decision(
     is_publisher = publisher is not None and decision['decided_by'] == fixed_check_publisher_actor(publisher)
     authorized = is_publisher or decision['decided_by'] in contract['authorized_deciders']
     if authenticated_actor is not None and (
-        not _nonblank_text(authenticated_actor)
+        not nonblank_text(authenticated_actor)
         or decision['decided_by'] != authenticated_actor
         or not authorized
     ):

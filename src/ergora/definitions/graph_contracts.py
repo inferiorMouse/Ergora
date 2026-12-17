@@ -77,9 +77,16 @@ PLANNER_ROLES = frozenset({"experiment-planner", "planner", "proposer"})
 
 
 class TrialRoles(NamedTuple):
-    planner: str
     writer: str
     reviewer: str
+    planner: str | None = None
+
+    def bindings(self) -> dict[str, str]:
+        return {name: path for name, path in self._asdict().items() if path is not None}
+
+    @property
+    def revision_target(self) -> str:
+        return self.planner or self.writer
 
 
 class BenchmarkRoles(NamedTuple):
@@ -233,22 +240,22 @@ def _trial_candidates(leaves, writer, blind_paths, ancestry):
 
 
 def resolve_trial_roles(leaves, *, declared=None, blind_paths=frozenset(), require_trial=False, ancestry=None) -> TrialRoles | None:
-    """Only a unique, ordered trial admits incumbent and ledger privileges."""
+    """Only the root declaration confers trial authority, never the shape of a graph."""
+    if declared is None:
+        if require_trial:
+            raise ValueError("Optimization workflow requires root trial_roles")
+        return None
+    fields = TrialRoles._fields if isinstance(declared, dict) and "planner" in declared else ("writer", "reviewer")
+    slots = TrialRoles(**_bindings(declared, fields, "trial_roles"))
     writers = [item for item in leaves if is_workspace_writer_leaf(item)]
-    if declared is not None:
-        declared = _bindings(declared, TrialRoles._fields, "trial_roles")
-    if len(writers) == 1:
-        writer, = writers
-        planners, reviewers = _trial_candidates(leaves, writer, blind_paths, ancestry if ancestry is not None else ancestors_map(leaves))
-        if declared is not None:
-            planners = [p for p in planners if p["path"] == declared["planner"]]
-            reviewers = [r for r in reviewers if r["path"] == declared["reviewer"]]
-        if (len(planners) == len(reviewers) == 1 and writer["path"] not in blind_paths
-                and (declared is None or declared["writer"] == writer["path"])):
-            return TrialRoles(planners[0]["path"], writer["path"], reviewers[0]["path"])
-    if require_trial or declared is not None:
-        raise ValueError("trial_roles require one non-blind workspace planner, unique writer and independent required downstream reviewer")
-    return None
+    if len(writers) == 1 and writers[0]["path"] == slots.writer and slots.writer not in blind_paths:
+        planners, reviewers = _trial_candidates(leaves, writers[0], blind_paths,
+                                                ancestry if ancestry is not None else ancestors_map(leaves))
+        if (any(r["path"] == slots.reviewer for r in reviewers)
+                and (slots.planner is None or any(p["path"] == slots.planner for p in planners))):
+            return slots
+    raise ValueError("trial_roles require a unique writer, independent required downstream reviewer "
+                     "and a non-blind read-only workspace planner when declared")
 
 
 def _benchmark_candidates(leaves, capability, declared):
@@ -435,7 +442,7 @@ def _admit_trial(leaves, runtime_kind, bindings, blind_paths, ancestry):
         raise ValueError("Blind projections and trial_roles are incompatible with workspace-loop")
     if blind_paths and runtime_kind == "optimization-loop":
         proposals = [item for item in leaves if item["path"] in blind_paths and item["role"] in PLANNER_ROLES]
-        if len(proposals) != 1 or "trial_roles" in bindings or resolve_trial_roles(leaves, blind_paths=blind_paths, ancestry=ancestry):
+        if len(proposals) != 1 or "trial_roles" in bindings:
             raise ValueError("Blind optimization forks require a single blind proposal and no trial_roles")
         return None
     if "trial_roles" in bindings and not isinstance(bindings["trial_roles"], dict):
@@ -468,8 +475,8 @@ def compiled_semantic_summary(composition: dict, *, runtime_kind=None, protected
         "required_reviewers": sorted(item["path"] for item in reviews),
         "reviewer_independence": {r["path"]: all(is_independent_reviewer(w, r) for w in writers)
                                   for r in sorted(reviews, key=lambda item: item["path"])},
-        "trial_slots": slots._asdict() if slots else None,
-        "revise_from": revise_from if revise_from is not None else slots.planner if slots else None,
+        "trial_slots": slots.bindings() if slots else None,
+        "revise_from": revise_from if revise_from is not None else slots.revision_target if slots else None,
         "protected_projections": protected,
         "external_capabilities": sorted({item["capability"] for item in leaves if "capability" in item}),
         "output_ports": sorted(root["outputs"]),

@@ -840,6 +840,12 @@ def _collect_store_isolation_sets(
     store_dirs: tuple[Path, ...],
     mounts: list[grant_walk.Mount],
 ) -> tuple[list[tuple[tuple[int, int], PurePosixPath]], set[tuple[int, int]], set[tuple[int, int]]]:
+    def inspect(path: Path) -> os.stat_result:
+        try:
+            return path.lstat()
+        except OSError as error:
+            raise ValueError(f"Unable to verify protected directories for Landlock grants at {path}: {error}") from error
+
     store_sbs: list[tuple[tuple[int, int], PurePosixPath]] = []
     store_inodes: set[tuple[int, int]] = set()
     store_ancestor_inodes: set[tuple[int, int]] = set()
@@ -850,11 +856,11 @@ def _collect_store_isolation_sets(
         for m_dev, m_root, m_point, _ in mounts:
             if m_point != store_posix and m_point.is_relative_to(store_posix):
                 store_sbs.append((m_dev, m_root))
-                mst = Path(m_point).lstat()
+                mst = inspect(Path(m_point))
                 store_inodes.add((mst.st_dev, mst.st_ino))
-        st = store.lstat()
+        st = inspect(store)
         if not stat.S_ISDIR(st.st_mode):
-            raise ValueError("Protected Landlock root is not a directory")
+            raise ValueError(f"Protected Landlock root is not a directory: {store}")
         store_inodes.add((st.st_dev, st.st_ino))
         store_ancestor_inodes.add((st.st_dev, st.st_ino))
         for anc in store.parents:
@@ -887,7 +893,7 @@ def _check_grant_inode_overlap(
             if key in store_inodes or (anc == resolved and is_dir and key in store_ancestor_inodes):
                 raise ValueError("Landlock grant overlaps raw Git metadata or source repository directory")
     except OSError as error:
-        raise ValueError("Unable to verify Landlock grant ancestors") from error
+        raise ValueError(f"Unable to verify Landlock grant ancestors for {resolved}: {error}") from error
 
 
 def _check_landlock_excludes_git_store(
@@ -901,7 +907,7 @@ def _check_landlock_excludes_git_store(
     try:
         store_sbs, store_inodes, store_ancestor_inodes = _collect_store_isolation_sets(store_dirs, mounts)
     except OSError as error:
-        raise ValueError("Unable to verify protected directories for Landlock grants") from error
+        raise ValueError(f"Unable to verify protected directories for Landlock grants: {error}") from error
     resolved_grants: list[Path] = []
     for raw_grant in grants:
         grant = Path(raw_grant)
@@ -911,7 +917,7 @@ def _check_landlock_excludes_git_store(
         except FileNotFoundError:
             continue
         except OSError as error:
-            raise ValueError("Unable to verify Landlock grant") from error
+            raise ValueError(f"Unable to verify Landlock grant at {grant}: {error}") from error
         if any(
             resolved == store or resolved.is_relative_to(store) or (is_dir and store.is_relative_to(resolved))
             for store in store_dirs

@@ -1,10 +1,9 @@
-Each round runs `plan`, `execute`, then `review`. Preserve the operator's objective, hard constraints, and guidance. Treat prior findings as workload-specific evidence and advisory observations as hypotheses.
-- `plan` examines the Experiment Ledger, incumbent `repo/`, and prior `workspace/ws-*.md` via Task MCP, reconsiders strategy, and returns one falsifiable experiment.
-- `execute` is the sole workspace writer. Run one bounded intervention from the live incumbent, leave raw receipts and a clean Git state, and allow time for capture and teardown.
-- `review` reads `repo/`, `workspace/ws-*.md`, and required indexed evidence in `workspace/evidence-*/INDEX.md` via Task MCP. Approve only when target, parity, clean tree, tests, and applicable measurement gates are verified; otherwise return `request-changes` (including for verified below-target gains).
+Execute owns the investigation from the current incumbent. Keep local work together.
+Yield a trial for another iteration or a milestone for independent review.
+A clean return to the incumbent may close exploration without a verdict.
+Promotion, held regrade and delivery go to review.
 
-For `review`, emit one unfenced compact JSON object in `artifacts.response` (<= 32,768 bytes) using full Git object IDs (40 or 64 hex) for `measured_candidate` (captured `round_end_head`) and `comparator_commit` (starting incumbent). Keep `measured_delta_summary` <= 2,048 characters (inclusive), citing evidence and remaining gap. Always include `falsified_constraints` (array of strings or objects, each <= 2,048 bytes after JSON reserialization, leaving headroom).
-For advancement without a host-verified paired gain, independently verify the full workload and quality from captured evidence. Include `measurement` with the matching commit IDs, metric, unit, comparison (`at_most` or `at_least`), SHA-256 of the measurement window and positive [comparator, candidate] samples. A passing ordinary check alone cannot certify a gain. A pinned verifier must independently confirm the gain. Flag incomplete evidence with `evidence_incomplete` and identify preflight or infrastructure aborts with `outcome_reason` set to `local_preflight_aborted` or `infra_env_abort`.
-{"candidate_disposition":"advance_incumbent","measured_candidate":"<end ID>","comparator_commit":"<start ID>","measured_delta_summary":"<verified delta, <=2048 chars>","falsified_constraints":[],"measurement":{"measured_candidate":"<end ID>","comparator_commit":"<start ID>","metric":"latency","unit":"ms","comparison":"at_most","window_sha256":"<64 lowercase hex>","paired_samples":[[20,18]],"quality_passed":true,"profiled":false}}
-
-Use `advance_incumbent` only when a verified gain is materialized and committed at `round_end_head` (even with `request-changes` below target; unmaterialized remote patches stay external evidence); `discard_to_incumbent` for tested regressions, failed parity, missing evidence, or reverted defeated attempts; and `diagnostic_only` strictly for non-candidate diagnostic probes with unchanged commit. Leave unverified deltas empty and record only matched falsifications with workload scope and evidence citations. Advancing the working commit grants no adoption authority.
+Review may recommend an intermediate gain while requesting further work.
+Approve delivery only when the objective and constraints hold. The host settles
+the candidate or preserves it for adjudication.
+Revisions return to execute. Advancement conveys no adoption authority.

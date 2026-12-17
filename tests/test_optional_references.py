@@ -181,31 +181,31 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     stage = tmp_path / "staged"
     manifest = tmp_path / "manifest"
     workflows.stage_leaf_skills(
-        stage, {"root/plan": [selector]}, indexed_leaves={"root/plan"},
+        stage, {"root/execute": [selector]}, indexed_leaves={"root/execute"},
         project_sources={selector: Path(imported["path"])},
     )
     workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest, leaf_skill_root=stage)
     checked = workflows.inspect_manifest(manifest, material=True)
-    plan_leaf = next(inst for inst in checked["composition"]["instances"] if inst["path"] == "root/plan")
-    assert "Line two detail." not in plan_leaf["prompt"]
-    assert "Mandatory checklist line." not in plan_leaf["prompt"]
+    writer_leaf = next(inst for inst in checked["composition"]["instances"] if inst["path"] == "root/execute")
+    assert "Line two detail." not in writer_leaf["prompt"]
+    assert "Mandatory checklist line." not in writer_leaf["prompt"]
 
     # When a leaf is NOT indexed (inline=True), mandatory attachments inline while optional_references stay uninlined and optional.
     inline_stage = tmp_path / "staged-inline"
     inline_manifest = tmp_path / "manifest-inline"
     workflows.stage_leaf_skills(
-        inline_stage, {"root/plan": [selector]}, indexed_leaves=set(),
+        inline_stage, {"root/execute": [selector]}, indexed_leaves=set(),
         project_sources={selector: Path(imported["path"])},
     )
     workflows.prepare_manifest(state.root, root["id"], root["version"], grant, inline_manifest, leaf_skill_root=inline_stage)
     inline_checked = workflows.inspect_manifest(inline_manifest, material=True)
-    inline_plan = next(inst for inst in inline_checked["composition"]["instances"] if inst["path"] == "root/plan")
-    assert "Mandatory checklist line." in inline_plan["prompt"]
-    assert "Line two detail." not in inline_plan["prompt"]
+    inline_writer = next(inst for inst in inline_checked["composition"]["instances"] if inst["path"] == "root/execute")
+    assert "Mandatory checklist line." in inline_writer["prompt"]
+    assert "Line two detail." not in inline_writer["prompt"]
     inline_input = tmp_path / "inline.input"
-    workflows.prepare_input_from_manifest(inline_manifest, "root/plan", b'{"goal":"Inline check"}', inline_input, 65_536)
+    workflows.prepare_input_from_manifest(inline_manifest, "root/execute", b'{"goal":"Inline check"}', inline_input, 65_536)
     inline_prepared = workflows.inspect_input(inline_input, material=True)
-    inline_projected = workflows.projected_resources(workflows.input_assets(inline_prepared), inline_plan, {})
+    inline_projected = workflows.projected_resources(workflows.input_assets(inline_prepared), inline_writer, {})
     prefix = f"definitions/shared-skills/custom-pkb/{imported['digest']}"
     card_a_uri = f"{prefix}/references/card-a.md"
     card_empty_uri = f"{prefix}/references/card-empty.md"
@@ -217,15 +217,15 @@ def test_project_skill_optional_references_end_to_end_scope_audit_and_text_only(
     run_id = "7" * 32
     prepared_path = tmp_path / f"{run_id}.input"
     workflows.prepare_input_from_manifest(
-        manifest, "root/plan", b'{"goal":"Test optional references"}', prepared_path, 65_536,
+        manifest, "root/execute", b'{"goal":"Test optional references"}', prepared_path, 65_536,
         inventory_root=tmp_path, manifest_digest=checked["digest"],
     )
     prepared = workflows.inspect_input(prepared_path, material=True)
-    uninlined = mcp_scope.uninlined_skill_attachments(workflows.input_assets(prepared), plan_leaf)
+    uninlined = mcp_scope.uninlined_skill_attachments(workflows.input_assets(prepared), writer_leaf)
     assert any("mandatory.md" in item for item in uninlined)
     assert not any("card-a.md" in item or "card-empty.md" in item for item in uninlined)
     with pytest.raises(ValueError, match="Text-only receipt lacks complete attachment delivery"):
-        observer_input._resources(state, {"input": prepared}, plan_leaf, 1, "text-only")
+        observer_input._resources(state, {"input": prepared}, writer_leaf, 1, "text-only")
 
     scope_path = tmp_path / f"{run_id}.scope.json"
     frozen = mcp_scope.freeze(prepared, run_id, scope_path, max_response_bytes=9_216,
@@ -361,15 +361,15 @@ def test_optional_only_workspace_writer_retains_mcp_receipt_and_text_only_permit
     manifest = tmp_path / "manifest"
     workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest)
     checked = workflows.inspect_manifest(manifest, material=True)
-    plan_leaf = next(inst for inst in checked["composition"]["instances"] if inst["path"] == "root/plan")
+    writer_leaf = next(inst for inst in checked["composition"]["instances"] if inst["path"] == "root/execute")
     prepared_path = tmp_path / "plan.input"
     workflows.prepare_input_from_manifest(
-        manifest, "root/plan", b'{"goal":"Text-only check"}', prepared_path, 65_536,
+        manifest, "root/execute", b'{"goal":"Text-only check"}', prepared_path, 65_536,
         inventory_root=tmp_path, manifest_digest=checked["digest"],
     )
     prepared = workflows.inspect_input(prepared_path, material=True)
-    assert mcp_scope.uninlined_skill_attachments(workflows.input_assets(prepared), plan_leaf) == []
-    observer_input._resources(state, {"input": prepared}, plan_leaf, 1, "text-only")
+    assert mcp_scope.uninlined_skill_attachments(workflows.input_assets(prepared), writer_leaf) == []
+    observer_input._resources(state, {"input": prepared}, writer_leaf, 1, "text-only")
 
 
 def test_operator_evidence_and_non_reference_cannot_spoof_optional_reference():
@@ -690,7 +690,13 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
 @pytest.mark.parametrize("action", ["complete", "stop", "abandon"])
 def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkeypatch, action):
-    from fixtures.autopilot_support import measurement_check, trial_review, workspace_reply
+    from fixtures.autopilot_support import (
+        measure_request,
+        measurement_check,
+        measurement_contract,
+        trial_review,
+        workspace_reply,
+    )
 
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
     from ergora.autopilot.state import external_ops
@@ -704,7 +710,6 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
               "goal": "Reduce latency", "budget": {"max_rounds": 1},
               "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
                           "allow_provider_switch": True, "backend_reason": "Local CLI fixture"}}
-    baseline = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     writers = []
 
     def command(self, request):
@@ -719,17 +724,17 @@ def test_workspace_index_reads_survive_external_wait_and_resume(tmp_path, monkey
                 reply = {"summary": "Wait", "artifacts": {"response": json.dumps({"external_wait": wait})}}
             else:
                 assert check()["completeness"] == "incomplete"
-                reply = {"summary": "Measured", "artifacts": {"response": "Benchmark complete"}}
+                candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+                reply = {"summary": "Measured", **measure_request(candidate)}
         elif request.role != "experiment-planner":
-            candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-            reply = {"summary": "Approved", "decision": "approve", **trial_review(candidate, baseline, delta="+12%")}
+            reply = {"summary": "Approved", "decision": "approve", **trial_review(prompt=request.prompt, delta="+12%")}
         argv, stdin = workspace_reply(request, reply, usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120})
         if request.role == "implementer" and len(writers) == 1:
             argv[4] = json.dumps([{"path": f"definitions/shared-skills/seen/{versions['seen']}/SKILL.md"}])
         return argv, stdin
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
-    config["acceptance_command"] = measurement_check(monkeypatch)
+    config.update(acceptance_command=measurement_check(monkeypatch), measurement_contract=measurement_contract())
     paused = engine.start_run(state, raw_config=config)
     assert paused["status"] == "waiting_external", paused["node_states"]
     run_id = paused["run_id"]

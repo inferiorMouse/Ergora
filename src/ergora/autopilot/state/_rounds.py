@@ -13,13 +13,13 @@ from typing import Any, NamedTuple
 
 from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.policy._types import MAX_RUN_STATE_BYTES
-from ergora.autopilot.state import _records
+from ergora.autopilot.state import _measurement_history, _records
+from ergora.autopilot.workspace.execution import rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete, evidence_exclusion
-from ergora.graph.acceptance_contracts import sha256
-from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.identity import canonical_json_bytes, canonical_sha256, sha256
 from ergora.review import findings, tiering
 from ergora.storage.assets import (
     check_document_tree,
@@ -118,9 +118,7 @@ def blind_paths(run: dict) -> frozenset[str]:
 def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     leaves = run.get("leaves", ())
     admission = run.get("admission") or {}
-    kind = admission_coverage(run).get("kind", admission.get("runtime_kind"))
-    # Older admissions inferred only three-leaf trials. Never grant new ledger access on replay.
-    if admission and "trial_roles" not in admission and kind != "optimization-loop" and (kind or len(leaves) != 3):
+    if "trial_roles" not in admission:
         return None
     return graph_contracts.resolve_trial_roles(
         leaves, declared=admission.get("trial_roles"), blind_paths=blind_paths(run),
@@ -141,6 +139,71 @@ def trial_exclusion(writer: dict, review: dict, receipt: dict) -> dict:
             **evidence_exclusion(review.get("trial") or {}), **_capture_exclusion(receipt)}
 
 
+def verified_shot(run: dict, receipt: dict, check: dict) -> dict:
+    """Bind a score to the same journal entry and immutable Git ref, including cold decisions."""
+    shot = next((row for row in _measurement_history.shots(run) if row["op_id"] == check.get("op_id")), None)
+    if (not shot or shot["candidate_commit"] != receipt["round_end_head"]
+            or shot["comparator_commit"] != receipt["round_start_head"]
+            or any(shot.get(k) != check.get(k) for k in ("measurement_ref", "request_sha256", "package_sha256", "contract_sha256"))
+            or shot["status"] != check.get("measurement_status") or shot["round"] != receipt["round"]
+            or shot["attempt_id"] != check.get("reused_attempt", receipt.get("agent_run_id"))):
+        raise ValueError("Trial measurement differs from its original journal entry")
+    if workspace := run.get("config", {}).get("workspace_dir"):
+        rollback.trial_pin(Path(workspace), shot["candidate_ref"], shot["candidate_commit"])
+    return shot
+
+
+def require_conclusive_check(run: dict, receipt: dict, trial: dict, report: dict | None = None) -> None:
+    """Guard both explicit discards and downgrades before acting on a changed tree."""
+    check = receipt.get("acceptance_check") or {}
+    verdict = (report or {}).get("acceptance_command") or {}
+    for row in (check, verdict, *verdict.get("checks", ())):
+        reason = row.get("reason")
+        if (row.get("timed_out") or row.get("wall_timed_out") or row.get("wall_timeout")
+                or reason in ("timed_out", "wall_timeout")):
+            raise ValueError(f"Acceptance timeout ({reason}): preserve candidate and original observations")
+        if (row.get("needs_reconciliation") or row.get("mutated_workspace") or row.get("tree_clean") is False
+                or row.get("measurement_status") in ("infra_failed", "timed_out", "incomplete")
+                or evidence_exclusion(row)):
+            raise ValueError(f"Inconclusive acceptance ({reason}): preserve candidate and original observations")
+    if check.get("measurement_ref"):
+        verified_shot(run, receipt, check)
+    if receipt.get("round_end_head") == receipt.get("round_start_head"):
+        if check.get("measurement_ref"):
+            if trial.get("measurement_ref") != check["measurement_ref"]:
+                raise ValueError("Unchanged milestone differs from its host measurement")
+            return
+        if trial.get("measurement_ref") is not None:
+            source = next((entry["settlement"] for entry in reversed(run.get("round_history", ()))
+                           if entry.get("settlement", {}).get("candidate_disposition") == "advance_incumbent"
+                           and entry["settlement"]["measured_candidate"] == receipt["round_start_head"]), {})
+            if trial["measurement_ref"] != source.get("measurement_ref"):
+                raise ValueError("Unchanged incumbent audit differs from the original verified comparison")
+        return
+    if (not capture_complete(receipt) or evidence_exclusion(receipt) or evidence_exclusion(trial)
+            or (receipt.get("workspace_repo_view") or {}).get("commit") != receipt.get("round_end_head")):
+        raise ValueError("Incomplete workspace evidence: preserve candidate for reconciliation")
+    command = run.get("admission", {}).get("acceptance_command")
+    if not command or not check or check.get("producer_kind") == "unverified_observation":
+        raise ValueError("unverified_observation: preserve candidate without a verified paired measurement")
+    passed = ws_acceptance.producer_acceptance_passed(receipt, command, "Trial writer")
+    if report is not None and (verdict.get("passed") is not passed or not verdict.get("checks") or verdict.get("integrity_errors")):
+        raise ValueError("Missing or inconsistent acceptance receipt: preserve candidate for reconciliation")
+    if not passed:
+        # An admitted, completed product check can conclusively reject a candidate.
+        # A verifier crash or incomplete check cannot establish a scientific loss.
+        code = check.get("exit_code")
+        if (command.get("verifier_sha256") or check.get("executed") is not True or check.get("sandboxed") is not True
+                or check.get("tree_clean") is not True or check.get("post_head") != receipt["round_end_head"]
+                or type(code) is not int or code <= 0 or check.get("reason") != f"nonzero_exit:{code}"):
+            raise ValueError("Inconclusive acceptance failure: preserve candidate for reconciliation")
+    elif (not sha256(check.get("measurement_ref")) or not command.get("verifier_sha256")
+          or check.get("measurement_status") not in ("measured", "oom", "numerical_rejected")):
+        raise ValueError("unverified_observation: preserve candidate without a verified paired measurement")
+    if trial.get("measurement_ref") != check.get("measurement_ref"):
+        raise ValueError("Trial measurement_ref differs from the host's verified paired measurement")
+
+
 def advancement_measurement(run: dict, receipt: dict, trial: dict, reviewer: dict) -> str | None:
     """An independent reviewer can veto a gain. Only authenticated host measurements can prove one."""
     candidate, comparator = receipt.get("round_end_head"), receipt.get("round_start_head")
@@ -159,16 +222,33 @@ def advancement_measurement(run: dict, receipt: dict, trial: dict, reviewer: dic
             return None
     except (KeyError, ValueError):
         return None
-    digest = trial_custody.promotion_reference(
-        receipt["acceptance_check"], run_id=run.get("run_id", ""), round=receipt.get("round", 0),
-    )
-    return digest if trial.get("measurement_ref", digest) == digest else None
+    check = receipt["acceptance_check"]
+    # A recomputed immutable grade can change only the admitted finite comparison.
+    grade = next((item for item in run.get("contract_revisions", ()) if item["measurement_ref"] == check.get("measurement_ref")
+                  and item["round"] == receipt["round"] and item["grade"].get("verified_gain") is True), None)
+    if grade:
+        decision = next((d for d in run["decision_history"] if d["decision_id"] == grade["decision_id"]), None)
+        if (not decision or decision["action"] != "amend_contract" or not reviewer.get("last_run_id")
+                or decision["decision_card"]["original_attempt"] == reviewer["last_run_id"]
+                or decision["decision_card"]["candidate_commit"] != candidate):
+            return None
+    digest = trial_custody.promotion_reference(check, run_id=run.get("run_id", ""), round=receipt.get("round", 0), revision=grade)
+    if not digest or trial.get("measurement_ref") != digest:
+        return None
+    try:
+        shot = verified_shot(run, receipt, check)
+    except (KeyError, OSError, ValueError):
+        return None
+    return digest if shot["verified_gain"] is True or grade is not None else None
 
 
 def verified_advance(run: dict, settlement: dict, receipt: dict, reviewer: dict, trial: dict | None = None) -> bool:
     """Recheck the original host measurement identity, including archived rounds."""
     measurement = advancement_measurement(run, receipt, settlement if trial is None else trial, reviewer)
+    revision = next((r["revision_sha256"] for r in run.get("contract_revisions", ())
+                     if r["measurement_ref"] == measurement and r["grade"].get("verified_gain") is True), None)
     return (measurement is not None and not evidence_exclusion(settlement)
+            and settlement.get("revision_sha256") == revision
             and settlement.get("candidate_disposition") == "advance_incumbent"
             and settlement.get("working_incumbent_head") == receipt["round_end_head"]
             and settlement.get("working_incumbent_view") == receipt["workspace_repo_view"]
@@ -176,6 +256,64 @@ def verified_advance(run: dict, settlement: dict, receipt: dict, reviewer: dict,
             and settlement.get("measurement_sha256") == measurement
             and settlement.get("measured_candidate") == receipt["round_end_head"]
             and settlement.get("comparator_commit") == receipt["round_start_head"])
+
+
+def verified_trial_settlements(run: dict, receipts: dict) -> list[dict]:
+    """Replay every settlement against original Agent responses, including archived trials."""
+    _measurement_history.verify_attempt_bindings(run, receipts)
+    settlements = []
+    slots = trial_slots(run)
+    for entry in (*run.get("round_history", []), run):
+        if not (record := entry.get("settlement")):
+            continue
+        if not slots:
+            raise ValueError("Settlement without frozen trial roles")
+        nodes = entry["node_states"]
+        writer, reviewer = nodes[slots.writer], nodes[slots.reviewer]
+        review = receipts[reviewer["last_run_id"]]
+        trial = review["trial"]
+        keys = ("measured_candidate", "comparator_commit", "measurement_ref", "falsified_constraints", "measured_delta_summary")
+        if (record["round"] != entry["round"] or record["artifact_sha256"] != writer["workspace_artifact"]["sha256"]
+                or record["review_sha256"] != review["result_sha256"] or record["verdict"] != review["verdict"]
+                or record["measured_candidate"] != writer["workspace_receipt"]["round_end_head"]
+                or record["comparator_commit"] != writer["workspace_receipt"]["round_start_head"]
+                or record.get("requested_disposition", record["candidate_disposition"]) != trial["candidate_disposition"]
+                or ("requested_disposition" in record and record["candidate_disposition"] != "discard_to_incumbent")
+                or any(record[key] != trial[key] for key in keys)):
+            raise ValueError("Settlement differs from the original trial")
+        require_conclusive_check(run, writer["workspace_receipt"], trial)
+        if record["candidate_disposition"] == "advance_incumbent" and not verified_advance(
+            run, record, writer["workspace_receipt"], reviewer, trial,
+        ):
+            raise ValueError("Trial advancement lacks a verified measurement")
+        exclusion = trial_exclusion(receipts[writer["last_run_id"]], review, writer["workspace_receipt"])
+        if (record.get("outcome_reason") != exclusion.get("outcome_reason")
+                or (exclusion and not record.get("evidence_incomplete"))):
+            raise ValueError("Trial evidence was incomplete")
+        fields = (*keys, "round", "candidate_disposition", "artifact_sha256", "review_sha256", "verdict",
+                  "evidence_incomplete", "outcome_reason", "measurement_sha256")
+        settlements.append({key: record[key] for key in fields if key in record})
+    return settlements
+
+
+def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head: str | None) -> None:
+    writer = entry["node_states"][slots.writer]
+    reviewer = entry["node_states"][slots.reviewer]
+    receipt = writer.get("workspace_receipt") or {}
+    shots = entry.get("trial_measurements") or []
+    if (not shots or (receipt.get("acceptance_check") or {}).get("reused_attempt") or not entry.get("partial") or "settlement" in entry or reviewer["status"] != "pending"
+            or reviewer.get("last_run_id") or writer["status"] != "completed"
+            or receipt.get("round_start_head") != head or writer["last_run_id"] == shots[-1]["attempt_id"]
+            or entry["review_skip"] != {"reason": "clean_unchanged_exploration", "round": entry["round"],
+                                        "working_incumbent_head": head, "artifact_sha256": receipt.get("artifact_sha256")}
+            or not trial_custody.should_skip_milestone_review(
+                purpose=shots[-1]["purpose"], admitted_optimization_sprint=True, round_end_head=receipt.get("round_end_head"),
+                incumbent_commit=head, has_held_challenge=bool(entry.get("sprint_challenge")),
+                is_final_delivery=entry["round"] >= run["config"]["budget"]["max_rounds"],
+                needs_reconciliation=bool(entry.get("pending_measurement") or entry.get("reconciliation")),
+                workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
+            )):
+        raise ValueError("Invalid unchanged exploration archive")
 
 
 def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> tuple[str | None, int | None]:
@@ -186,6 +324,8 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
     for entry in run.get("round_history", ()):
         if entry["round"] >= number:
             break
+        if "review_skip" in entry:
+            _verify_skip(run, entry, slots, head)
         if settlement := entry.get("settlement"):
             writer = entry["node_states"][slots.writer]
             receipt = writer["workspace_receipt"]
@@ -196,6 +336,7 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
                 raise ValueError("Experiment history differs from the verified trial")
             if any(settlement.get(k) != v for k, v in _capture_exclusion(receipt).items()):
                 raise ValueError("Experiment history lost an exclusion from the sealed workspace")
+            require_conclusive_check(run, receipt, settlement)
             if settlement["candidate_disposition"] == "advance_incumbent":
                 if not verified_advance(run, settlement, receipt, entry["node_states"][slots.reviewer]):
                     raise ValueError("Experiment history lacks a verified measurement for advancement")
@@ -207,47 +348,16 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
     return head, source
 
 
-def _non_advancing_trial(entry: dict, head: str, number: int, slots: graph_contracts.TrialRoles) -> bool:
-    trial = entry.get("settlement") or {}
-    disposition = trial.get("candidate_disposition")
-    non_advancing = (
-        disposition == "discard_to_incumbent"
-        or (disposition == "diagnostic_only" and bool(trial.get("falsified_constraints")))
-    )
-    if (entry.get("partial") or trial.get("round") != number or not non_advancing
-            or trial.get("working_incumbent_head") != head or trial.get("comparator_commit") != head
-            or trial.get("downgrade_reason") or evidence_exclusion(trial)):
-        return False
-    nodes = entry.get("node_states") or {}
-    writer = nodes.get(slots.writer) or {}
-    receipt = writer.get("workspace_receipt") or {}
-    return bool(receipt and receipt.get("round_end_head") == trial.get("measured_candidate")
-                and receipt.get("round_start_head") == head and trial.get("review_sha256")
-                and trial["review_sha256"] == (nodes.get(slots.reviewer) or {}).get("output_sha256")
-                and trial.get("artifact_sha256") and trial["artifact_sha256"] == (writer.get("workspace_artifact") or {}).get("sha256")
-                and capture_complete(receipt) and not _capture_exclusion(receipt))
+def trial_opening(run: dict) -> dict:
+    grant = run.get("revised_contract") or run["admission"]["measurement_contract"]
+    used = run.get("shots_spent", 0)
+    return {"count": used, "shots_remaining": grant["shot_limit"] - used,
+            "contract_sha256": canonical_sha256(grant), "configurations": grant["configurations"],
+            "amendable_rules": grant["amendable_rules"], "stagnation_advisory": run.get("stagnation_advisory"),
+            **({"remeasurement_due": run["remeasurement_due"]} if run.get("remeasurement_due") else {})}
 
 
-def stagnation_advisory(run: dict) -> dict | None:
-    """Count settled non-advancing trials. This advisory never certifies a measured gain."""
-    head = run.get("working_incumbent_head")
-    if not head or not (slots := trial_slots(run)):
-        return None
-    count = 0
-    restart = max((item["new_round"] for item in run.get("rollback_history", ())), default=1)
-    for entry in (run, *reversed(run.get("round_history", ()))):
-        number = run["round"] - count
-        if number < restart or not _non_advancing_trial(entry, head, number, slots):
-            break
-        count += 1
-    if count < 2:
-        return None
-    return {"triggered": True, "consecutive_non_advancing": count,
-            "reasons": ["consecutive_non_advancing_trials", "working_incumbent_unchanged"],
-            "working_incumbent_head": head, "recommended_action": "consider_training_optimization_fork"}
-
-
-def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
+def experiment_ledger(run: dict, number: int, contract: dict, *, attempt_id: str | None = None) -> dict:
     if not (slots := trial_slots(run)):
         raise ValueError("Experiment ledger requires a planning chain")
     head, _ = incumbent_at(run, number, slots)
@@ -278,6 +388,9 @@ def experiment_ledger(run: dict, number: int, contract: dict) -> dict:
             "verdict": trial["verdict"], "review_summary": trial["review_summary"],
             "candidate_disposition": trial["candidate_disposition"],
         }
+    if run["admission"].get("measurement_contract"):
+        opening = run["trial_openings"][attempt_id] if attempt_id else trial_opening(run)
+        ledger.update(_measurement_history.inventory(run, number, opening, head))
     window = (run.get("admission") or {}).get("ledger_window")
     if window and len(ledger["trajectory"]) > window:
         for key in ("trajectory", "falsified_constraints"):
@@ -541,8 +654,11 @@ def compact_round_history(directory: Path, run: dict) -> dict:
     return run
 
 
-def iter_completed_round_leaves(run: dict[str, Any], leaves: list[dict[str, Any]]):
+def iter_completed_round_leaves(state, run: dict[str, Any], leaves: list[dict[str, Any]]):
+    by_path = {leaf["path"]: leaf for leaf in leaves}
     for history in (*run.get("round_history", []), run):
+        for view, path, node in _measurement_history.retained_views(state, run, history):
+            yield view, by_path[path], path, node, node["last_run_id"]
         view = {**run, **history}
         selected = report_leaves(run, leaves) if history is run else leaves
         for leaf in selected:

@@ -11,7 +11,16 @@ from ergora.autopilot.coordination import _scheduler
 from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.settlement import _pauses, _resolution_signals
-from ergora.autopilot.state import _checkpoints, _events, _owner_receipts, _records, _rounds, _store, external_ops
+from ergora.autopilot.state import (
+    _checkpoints,
+    _events,
+    _measurement_history,
+    _owner_receipts,
+    _records,
+    _rounds,
+    _store,
+    external_ops,
+)
 from ergora.autopilot.workspace.git import identity
 from ergora.autopilot.workspace.receipts import seal
 from ergora.definitions import graph_contracts, workflows
@@ -85,7 +94,8 @@ def _inventory(directory, run, projection):
     seen, absent = set(), set()
     leaves = {leaf["path"]: leaf for leaf in run.get("leaves", [])}
     for entry in (*run.get("round_history", []), run):
-        for path, node in entry.get("node_states", {}).items():
+        retained = ((path, node) for _, path, node in _measurement_history.retained_views(_records.database(directory), run, entry))
+        for path, node in (*retained, *entry.get("node_states", {}).items()):
             if not (attempt := node.get("last_run_id")) or attempt in seen:
                 continue
             seen.add(attempt)
@@ -118,39 +128,6 @@ def _verify_writer_captures(directory, run, result, failures, absent):
     omitted = absent & no_capture
     result["captures"] = [item for item in result["captures"] if item["attempt"] not in omitted]
     return all(item["status"] == "verified" and item["attempt"] not in no_capture for item in result["captures"])
-
-
-def _settlements(run, receipts):
-    slots = _rounds.trial_slots(run)
-    for entry in (*run.get("round_history", []), run):
-        if not (record := entry.get("settlement")):
-            continue
-        if not slots:
-            raise ValueError("Settlement without frozen trial roles")
-        nodes = entry["node_states"]
-        writer, reviewer = nodes[slots.writer], nodes[slots.reviewer]
-        review = receipts[reviewer["last_run_id"]]
-        trial = review["trial"]
-        keys = ("measured_candidate", "comparator_commit", "falsified_constraints", "measured_delta_summary")
-        if (record["round"] != entry["round"] or record["artifact_sha256"] != writer["workspace_artifact"]["sha256"]
-                or record["review_sha256"] != review["result_sha256"] or record["verdict"] != review["verdict"]
-                or record["measured_candidate"] != writer["workspace_receipt"]["round_end_head"]
-                or record["comparator_commit"] != writer["workspace_receipt"]["round_start_head"]
-                or record.get("requested_disposition", record["candidate_disposition"]) != trial["candidate_disposition"]
-                or ("requested_disposition" in record and record["candidate_disposition"] != "discard_to_incumbent")
-                or any(record[key] != trial[key] for key in keys)):
-            raise ValueError("Settlement differs from the original trial")
-        if record["candidate_disposition"] == "advance_incumbent" and not _rounds.verified_advance(
-            run, record, writer["workspace_receipt"], reviewer, trial,
-        ):
-            raise ValueError("Trial advancement lacks a verified measurement")
-        exclusion = _rounds.trial_exclusion(receipts[writer["last_run_id"]], review, writer["workspace_receipt"])
-        if (record.get("outcome_reason") != exclusion.get("outcome_reason")
-                or (exclusion and not record.get("evidence_incomplete"))):
-            raise ValueError("Trial evidence was incomplete")
-        yield {key: record[key] for key in (*keys, "round", "candidate_disposition", "artifact_sha256",
-                                            "review_sha256", "verdict", "evidence_incomplete", "outcome_reason",
-                                            "measurement_sha256") if key in record}
 
 
 def verify_cancelled(ctx, observed, dispatch, budget):
@@ -269,10 +246,10 @@ def _optional_reads(state, run, receipts, path):
             continue
         attempt = receipt["agent_run_id"]
         view = next(v for v in (*run.get("round_history", []), run)
-                    if v["node_states"][path]["last_run_id"] == attempt)
+                    if v["node_states"][path]["last_run_id"] == attempt or attempt in v.get("sprint_attempts", {}))
         delivery = run_delivery.verify_task_mcp_receipt(
             state, run["project"], attempt, input_digest=receipt["input_digest"], instance=path,
-            parent_run_id=run["run_id"], dispatch_round=view["node_states"][path].get("completed_round") or view["round"],
+            parent_run_id=run["run_id"], dispatch_round=view["round"],
             grant_sha256=receipt["grant_sha256"])
         if delivery["scope_sha256"] != receipt["scope_sha256"]:
             raise ValueError("Indexed skill scope changed")
@@ -365,7 +342,7 @@ def _verify_attempts(state, directory, run, result, readers):
         failures = completed.get("failed_attempts", {})
     else:
         verified = {attempt: _receipts.verify_leaf(state, view, leaf)
-                    for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(run, leaves)
+                    for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(state, run, leaves)
                     if node["status"] == "completed"}
         receipts = {attempt: original.receipt for attempt, original in verified.items()}
     if run["admission"].get("project_skill_index"):
@@ -382,7 +359,7 @@ def _verify_attempts(state, directory, run, result, readers):
             failures = readers[1](state, directory, run, leaves, verified)
     if not _verify_writer_captures(directory, run, result, failures, absent):
         return
-    result["settlements"] = list(_settlements(run, receipts))
+    result["settlements"] = _rounds.verified_trial_settlements(run, receipts)
     _attempts(result, receipts, failures)
     for row in result["skill_digests"].values():
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
@@ -475,7 +452,7 @@ def extract_workspace_diagnostic_signals(directory, run, completed):
         return []
     attempts = completed["attempts"]
     receipts = {aid: item["receipt"] for aid, item in attempts.items()}
-    settlements = {row["round"]: row for row in _settlements(run, receipts)}
+    settlements = {row["round"]: row for row in _rounds.verified_trial_settlements(run, receipts)}
     pairs = list(_review_pairs(run["leaves"]))
     for entry in (run, *reversed(run["round_history"])):
         if entry.get("partial") or (entry.get("settlement") or {}).get("evidence_incomplete"):

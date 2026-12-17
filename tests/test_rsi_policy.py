@@ -1229,7 +1229,10 @@ def _workspace_provider(monkeypatch, respond):
             if review:
                 assert view.external
                 for uri in view.external:
-                    call("read", {"path": uri}, view.read(uri))
+                    if uri == "experiments":
+                        call("list", {"path": uri}, view.list(uri))
+                    else:
+                        call("read", {"path": uri}, view.read(uri))
         events.append({"event": "closed"})
         raw = b"".join(json.dumps({"pid": process["pid"], "scope_sha256": digest, **e}).encode() + b"\n" for e in events)
         audit.write_bytes(raw)
@@ -1295,8 +1298,6 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
 
     def respond(request):
         nonlocal candidate
-        if "Target Leaf: root/plan" in request.prompt or "Target Leaf: root/diagnose" in request.prompt:
-            return {"summary": "Diagnosed collective barrier deadlock", "artifacts": {"response": replies.get("diagnose", "root cause")}}
         if "Target Leaf: root/execute" in request.prompt or "Target Leaf: root/develop" in request.prompt:
             assert request.cwd == repo
             if change == "empty":
@@ -1315,12 +1316,13 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
                 drop, = (state.root / "autopilot" / "runs").glob("*/workspace-evidence/r*-*")
                 for index in range(files):
                     (drop / f"{index:02d}.log").write_text(log)
+            if trial:
+                return {"summary": "Observed numerical rejection", **persistence.measure_request(candidate)}
             return {"summary": "Patched epoch abort path", "artifacts": {"response": replies.get("writer", "fixed")}}
         assert "Target Leaf: root/review" in request.prompt and candidate
         response = json.dumps({"evidence_incomplete": True}) if incomplete and "Target Leaf: root/review-peer " not in request.prompt else "ok"
         if trial:
-            payload = persistence.trial_review(candidate, base_head, "discard_to_incumbent")["artifacts"]["response"]
-            response = json.dumps({**json.loads(payload), "evidence_incomplete": True})
+            response = persistence.trial_review("discard_to_incumbent", prompt=request.prompt)["artifacts"]["response"]
         return {"summary": "Verified non-collective abort on real callers", "decision": "approve" if approve else "request-changes",
                 "artifacts": {"response": replies.get("reviewer", response)}}
 
@@ -1351,11 +1353,14 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
         if change == "binary":
             script = "from pathlib import Path; assert Path('data.bin').read_bytes() == b'\\0payload'"
         config["acceptance_command"] = {"argv": [sys.executable, "-c", script if host else "raise SystemExit(1)"]}
+    if trial:
+        config.update(measurement_contract=persistence.measurement_contract(),
+                      acceptance_command=persistence.measurement_check(monkeypatch, status="numerical_rejected", quality_passed=False))
     run = engine.start_run(state, raw_config=config)
     if host is False or not approve or trial:
         assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
         if trial:
-            assert run["working_incumbent_head"] == base_head and run["settlement"]["evidence_incomplete"]
+            assert run["working_incumbent_head"] == base_head and run["settlement"]["candidate_disposition"] == "discard_to_incumbent"
         options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], note="Human override")
         run = engine.decide_run(state, run["run_id"], "approve", options)
     assert run["status"] == "completed", run.get("stop_reason")
@@ -1364,7 +1369,7 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
 @pytest.mark.parametrize(("workflow", "diagnosis"), [
-    ("troubleshoot-loop", "Diagnosed collective barrier deadlock"),
+    ("troubleshoot-loop", "Patched epoch abort path"),
     ("dev-loop", "Patched epoch abort path"),
     ("dev-loop", None),
     ("training-optimization-loop", None),
@@ -1389,7 +1394,7 @@ def test_distill_workspace_resolution_from_original_review(base, monkeypatch, wo
     if diagnosis is None:
         assert not evidence["signals"] and not memory.records(state, "demo")
         if "settlement" in stored:
-            assert stored["settlement"].pop("evidence_incomplete") is True
+            stored["settlement"]["measurement_ref"] = "a" * 64
             persistence.replace_document(directory, stored)
             assert not read()["verified"]
         return
@@ -1497,8 +1502,8 @@ def test_verified_resolution_excludes_incomplete_structured_results(base, monkey
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
-def test_verified_resolution_skips_incomplete_diagnosis(base, monkeypatch):
-    responses = {"diagnose": json.dumps({"evidence_incomplete": True}), "writer": json.dumps({"padding": "x" * 33_000})}
+def test_verified_resolution_uses_shared_troubleshooting_writer(base, monkeypatch):
+    responses = {"writer": json.dumps({"padding": "x" * 33_000})}
     state, run, _, _ = _workspace_run(base, monkeypatch, "troubleshoot-loop", responses=responses)
     signal, = _resolution_evidence(state, run)
     assert signal["diagnosis"] == "Patched epoch abort path"

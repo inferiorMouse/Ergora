@@ -1,0 +1,326 @@
+"""Reserve a shot under workspace custody and bind its independently observed result."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import asdict
+from pathlib import Path
+
+from ergora.autopilot.policy import profiles, trial_custody
+from ergora.autopilot.policy._types import DispatchTicket, ExecContext, measure_tick
+from ergora.autopilot.state import _measurement_history, _store, external_ops
+from ergora.autopilot.workspace.execution import rollback
+from ergora.autopilot.workspace.git import identity
+from ergora.autopilot.workspace.receipts import acceptance, evidence, seal
+from ergora.identity import canonical_json_bytes, canonical_sha256, sha256
+from ergora.runtime.jobs import JobHandle
+from ergora.storage import blobs
+from ergora.storage.assets import decode_record
+from ergora.storage.state import owner_epoch
+
+
+def _provider(ctx: ExecContext, provider: str):
+    client = ctx.measurement_provider
+    if client is None or client.provider != provider:
+        raise ValueError(f"No authorized host collector for {provider}")
+    return client
+
+
+def _check_pin(run: dict, contract: dict, *, create: bool = False) -> None:
+    workspace = Path(run["config"]["workspace_dir"])
+    rollback.verify_trial_workspace(workspace, run["initial_context"], contract["candidate_commit"])
+    rollback.trial_pin(workspace, contract["candidate_ref"], contract["candidate_commit"], create=create)
+
+
+def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) -> tuple[dict, dict]:
+    path = ticket.leaf["path"]
+    attempt = ticket.agent_run_id
+    node = run["node_states"][path]
+    if (run["status"] != "running" or ticket.round_num != run["round"] or "pending_measurement" in run
+            or run["admission"]["trial_roles"]["writer"] != path or node["status"] != "dispatched"
+            or node["last_run_id"] != attempt or node["last_input_digest"] != ticket.input_digest
+            or not ticket.round_start_head or run["working_incumbent_head"] != ticket.round_start_head
+            or not any(entry["node"] == path and entry["agent_run_id"] == attempt
+                       and entry["input_digest"] == ticket.input_digest for entry in _store.active_in_flight_list(run))):
+        raise ValueError("Measurement requires the original active writer and opening comparator")
+    if not isinstance(request, dict) or not isinstance(request.get("configuration_ref"), str):
+        raise ValueError("Invalid measure_request")
+    if run.get("remeasurement_due") and request != {**run["remeasurement_due"], "purpose": "milestone"}:
+        raise ValueError("A matched remeasurement must use the held candidate and configuration")
+    configuration = grant["configurations"].get(request["configuration_ref"])
+    if not sha256(configuration):
+        raise ValueError("Unfrozen measurement configuration_ref")
+    ordinal = len(run.get("trial_measurements", ())) + 1
+    intent = trial_custody.validate_measure_request(
+        request, run_id=run["run_id"], round=run["round"], ordinal=ordinal, configuration_sha256=configuration,
+    )
+    if (run.get("shots_spent", 0) >= grant["shot_limit"]
+            or profiles.remaining_sprint_seconds(run["sprint_budget"]) <= 0):
+        raise ValueError("Measurement budget exhausted")
+    key = intent["operation_key"]
+    provider = grant["provider"]
+    contract = trial_custody.reserved_contract(grant, intent, ticket.round_start_head)
+    pending = {"op_id": key, "provider": provider, "request_sha256": intent["request_sha256"],
+               "attempt_id": attempt, "contract_ref": canonical_sha256(contract)}
+    return pending, contract
+
+
+def reserve(ctx: ExecContext, ticket: DispatchTicket, request: dict) -> tuple[dict, dict, dict]:
+    """Create or verify the Git pin, then debit and insert in one fenced transaction."""
+    with _store.state_lock(ctx.run_dir):
+        _, run = _store.load_run_state(ctx.state, ticket.run_id)
+        grant = active_contract(run)
+        if not grant or not ticket.measurement_enabled:
+            raise ValueError("measure_request lacks an admitted measurement_contract")
+        if grant["provider"] != "pinned_local_verifier":
+            _provider(ctx, grant["provider"])
+        # Persist the active writer debit even if this driver dies immediately after inserting the intent.
+        now = measure_tick(ctx.clock)
+        if ticket.window_deadline is None or now >= ticket.window_deadline:
+            raise ValueError("Measurement deadline exhausted before reservation")
+        elapsed = max(run.get("pending_window_seconds", 0.0), now - run["sprint_window"]["started"])
+        run["pending_window_seconds"] = elapsed
+        profiles.charge_writer_window(run, elapsed, close=False)
+        pending, contract = _reservation(run, ticket, request, grant)
+        if (ticket.acceptance_command != run["admission"]["acceptance_command"]
+                or blobs.get_blob(ctx.state, contract["contract_sha256"]) != canonical_json_bytes(grant)):
+            raise ValueError("Measurement contract differs from frozen admission")
+        blobs.get_blob(ctx.state, contract["configuration_sha256"])
+        _check_pin(run, contract, create=True)
+        run["shots_spent"] = run.get("shots_spent", 0) + 1
+        run["pending_measurement"] = pending
+        operation: dict = {}
+        identity: external_ops.ExternalRequest = {
+            "run_id": ticket.run_id, "leaf_path": ticket.leaf["path"], "attempt_id": ticket.agent_run_id,
+            "operation_key": pending["op_id"], "request_digest": pending["request_sha256"], "provider": pending["provider"],
+        }
+
+        def insert(db):
+            original, inserted = external_ops.begin_external_operation_tx(
+                db, identity, owner_epoch(), run["fencing_epoch"] + 1, op_id=pending["op_id"],
+            )
+            if not inserted:
+                raise ValueError("Reserved measurement cannot be submitted again")
+            blobs.put_blob(ctx.state, canonical_json_bytes(contract), "application/json", db=db)
+            operation.update(original)
+
+        _store.save_run_state_with_tx(ctx.run_dir, run, insert, changes=[("measurement_reserved", pending)], on_event=ctx.on_event)
+    return run, operation, contract
+
+
+def active_contract(run: dict) -> dict:
+    return run.get("revised_contract") or run["admission"].get("measurement_contract") or {}
+
+
+def _verify_send(ctx: ExecContext, run: dict, op: dict, contract: dict) -> None:
+    _check_pin(run, contract)
+    _, latest = _store.load_run_projection(ctx.state, run["run_id"])
+    if (latest.get("pending_measurement") != run["pending_measurement"]
+            or latest["fencing_epoch"] != op["fencing_epoch"] or latest["status"] != "running"
+            or tuple(owner_epoch()) != op["owner_epoch"] or _store.read_stop_reason(ctx.run_dir, latest)):
+        raise ValueError("Measurement send blocked by STOP or a stale owner")
+
+
+def _readback(ctx: ExecContext, op: dict, contract: dict, stop_requested: Callable[[], bool]) -> dict:
+    if op["state"] != external_ops.RUNNING:
+        raise ValueError("Measurement handle is unresolved")
+    handle = external_ops.job_handle(op)
+    if not isinstance(handle, JobHandle) or handle.runner != op["provider"]:
+        raise ValueError("Measurement requires its original Job handle")
+    if witness := op.get("result_document"):
+        if witness.get("kind") != "measurement_observed":
+            raise ValueError("Missing original measurement readback")
+        receipt, bound = _measurement_history.authenticate(ctx.state, contract, witness["measurement_ref"])
+        return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=bound, host_receipt=receipt)
+    result = _provider(ctx, op["provider"]).collect(handle, stop_requested=stop_requested)
+    if result is None:
+        raise MeasurementPending("Waiting for host measurement readback")
+    if (not isinstance(result, dict) or not isinstance(result.get("receipt"), dict)
+            or result.get("handle") != asdict(handle) or result.get("operation_key") != op["operation_key"]):
+        raise ValueError("Host readback differs from the original measurement operation or UID")
+    receipt = trial_custody.validate_measurement_receipt(result["receipt"])
+    bound = {**contract, "authenticated_receipts": {op["op_id"]: canonical_sha256(receipt)}}
+    if not trial_custody.authenticated_measurement(receipt, admitted_contract=bound):
+        raise ValueError("Host measurement differs from frozen operation")
+    external_ops.record_measurement_readback(ctx.state, op, receipt)
+    return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=bound, host_receipt=receipt)
+
+
+class MeasurementPending(ValueError):
+    """A known original operation is awaiting independent terminal readback."""
+
+
+def submit(ctx: ExecContext, ticket: DispatchTicket, request: dict, stop_requested: Callable[[], bool]) -> dict:
+    """Only this inserting call may submit. An exception after commit leaves the reservation intact."""
+    run, op, contract = reserve(ctx, ticket, request)
+    config = blobs.get_blob(ctx.state, contract["configuration_sha256"])
+    _verify_send(ctx, run, op, contract)
+    if stop_requested() or ticket.window_deadline is None or measure_tick(ctx.clock) >= ticket.window_deadline:
+        raise ValueError("Measurement blocked by STOP or exhausted active grant")
+    if op["provider"] == "pinned_local_verifier":
+        # The independently supervised sandboxed attempt is the local operation.
+        handle = JobHandle(op["provider"], ticket.run_id, "measurement", ticket.agent_run_id)
+    else:
+        handle = _provider(ctx, op["provider"]).submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
+    op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
+    if op["provider"] == "pinned_local_verifier":
+        return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=contract)
+    return _readback(ctx, op, contract, stop_requested)
+
+
+def _original_operation(ctx: ExecContext, run: dict) -> dict:
+    pending = run["pending_measurement"]
+    op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
+    if (not op or op["op_id"] != pending["op_id"] or op["operation_key"] != pending["op_id"]
+            or op["provider"] != pending["provider"] or op["request_digest"] != pending["request_sha256"]):
+        raise ValueError("Measurement differs from original operation")
+    if op["state"] == external_ops.WAITING and op["provider"] != "pinned_local_verifier":
+        handle = _provider(ctx, op["provider"]).lookup(op["operation_key"])
+        if handle is None:
+            raise ValueError("Uncertain send, no original measurement handle found")
+        op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
+    return op
+
+
+def _stop_remote(ctx: ExecContext, run: dict, op: dict) -> str:
+    handle = external_ops.job_handle(op)
+    if not isinstance(handle, JobHandle) or handle.runner != op["provider"]:
+        raise ValueError("Measurement requires its original Job handle")
+    if result := op.get("result_document"):
+        # Damaged scientific evidence cannot attest cleanup or prevent STOP
+        # against the independently journaled original handle.
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            contract = decode_record(blobs.get_blob(ctx.state, run["pending_measurement"]["contract_ref"]))
+            observed, _ = _measurement_history.authenticate(ctx.state, contract, result["measurement_ref"])
+            if observed.get("cleanup_confirmed") is True:
+                return "succeeded"
+    # A fatal observation may precede release. Obtain teardown proof separately
+    # from the original provider without replacing that immutable observation.
+    reply = _provider(ctx, op["provider"]).cancel(handle)
+    if (not isinstance(reply, dict) or reply.get("handle") != asdict(handle)
+            or reply.get("operation_key") != op["operation_key"] or reply.get("state") not in external_ops.SETTLED
+            or reply.get("cleanup_confirmed") is not True):
+        raise ValueError("Original measurement UID or cleanup is unconfirmed")
+    return reply["state"]
+
+
+def stop(ctx: ExecContext, run: dict, *, local_cleanup: bool) -> None:
+    """Do not treat the writer's exit as evidence of a remote Job's teardown."""
+    if not _store.stop_flag_present(ctx.run_dir):
+        raise ValueError("Missing durable measurement STOP")
+    op = _original_operation(ctx, run)
+    if op["state"] == "cancelled":
+        return
+    terminal = "cancelled"
+    if op["provider"] == "pinned_local_verifier":
+        if not local_cleanup:
+            raise ValueError("Local verifier cleanup is unconfirmed")
+    else:
+        terminal = _stop_remote(ctx, run, op)
+    external_ops.record_measurement_stop(ctx.state, op, terminal)
+
+
+def charge_recovery(ctx: ExecContext, entry: dict, started: float, *, resumed: bool) -> None:
+    """Checkpoint collection and verification time separately from idle provider wait time."""
+    now = measure_tick(ctx.clock)
+    if now <= started:
+        return
+    with _store.state_lock(ctx.run_dir):
+        _, run = _store.load_run_state(ctx.state, ctx.run_dir.name)
+        if (run.get("pending_measurement") or {}).get("attempt_id") != entry["agent_run_id"]:
+            return
+        prior = run.get("pending_window_seconds", 0.0)
+        # A first reservation made during recovery already debited the live window through reserve().
+        seconds = prior + (now - started) if resumed else max(prior, now - run["sprint_window"]["started"])
+        run["pending_window_seconds"] = seconds
+        profiles.charge_writer_window(run, seconds, close=False)
+        _store.save_run_state(ctx.run_dir, run)
+
+
+def recover_inputs(ctx: ExecContext, run: dict, ticket: DispatchTicket, request: dict,
+                   stop_requested: Callable[[], bool]) -> dict:
+    """Recover a remote handle by the original operation key. Never issue a second submit."""
+    pending = run["pending_measurement"]
+    if pending["attempt_id"] != ticket.agent_run_id or pending["provider"] == "pinned_local_verifier":
+        raise ValueError("Uncertain measurement requires reconciliation of its original attempt")
+    contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
+    if (contract["contract_sha256"] != canonical_sha256(active_contract(run))
+            or contract["comparator_commit"] != ticket.round_start_head or request != {
+                key: contract[key] for key in ("candidate_commit", "configuration_ref", "purpose")
+            }):
+        raise ValueError("Recovered measurement differs from the original writer request")
+    _check_pin(run, contract)
+    return _readback(ctx, _original_operation(ctx, run), contract, stop_requested)
+
+
+def close(ctx: ExecContext, run: dict, receipt: dict, changes: list[tuple[str, dict]]) -> None:
+    """Close one original shot together with its leaf result and the new ledger projection."""
+    pending = run["pending_measurement"]
+    check = receipt.get("acceptance_check") or {}
+    command = run["admission"]["acceptance_command"]
+    if (receipt["agent_run_id"] != pending["attempt_id"] or check.get("op_id") != pending["op_id"]
+            or not acceptance.producer_acceptance_passed(receipt, command, "Trial measurement")
+            or not sha256(check.get("measurement_ref"))):
+        raise ValueError(f"Unverified measurement: {check.get('reason', 'missing receipt')}")
+    contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
+    if (contract["contract_sha256"] != canonical_sha256(active_contract(run))
+            or contract["candidate_commit"] != receipt["round_end_head"]
+            or contract["comparator_commit"] != receipt["round_start_head"]):
+        raise ValueError("Measurement differs from the original contract or capture")
+    _check_pin(run, contract)
+    observed, bound = _measurement_history.authenticate(ctx.state, contract, check["measurement_ref"])
+    if observed.get("cleanup_confirmed") is not True:
+        raise ValueError("Unconfirmed measurement teardown")
+    if check["verifier_inputs"]["contract"] != canonical_sha256(
+        bound if observed["producer_kind"] == "host_collector_verified" else contract
+    ):
+        raise ValueError("Verifier did not receive the reserved contract")
+    manifest = evidence.measurement_manifest(ctx.run_dir, receipt, contract, check["measurement_ref"])
+    digest = blobs.put_blob(ctx.state, canonical_json_bytes(manifest), "application/json")
+    shot = _measurement_history.index_entry(contract, pending, observed, bound, receipt["artifact_sha256"], digest)
+    for witness in trial_custody.contradictory_controls(observed, bound).values():
+        blobs.put_blob(ctx.state, canonical_json_bytes(witness), "application/json")
+    run.setdefault("trial_measurements", []).append(shot)
+    run.pop("pending_measurement")
+    run.pop("remeasurement_due", None)
+    changes.append(("measurement_settled", shot))
+    _measurement_history.update_cohort(ctx.state, run, contract, changes)
+    _store.save_run_state_with_tx(
+        ctx.run_dir, run, lambda db: external_ops.settle_measurement_tx(db, pending, shot["measurement_ref"], shot),
+        changes=changes, on_event=ctx.on_event,
+    )
+
+def referenced_check(ctx: ExecContext, ticket: DispatchTicket, fields: dict) -> dict | None:
+    """A later milestone or challenge may cite a matching terminal trial without another submission."""
+    request = fields.get("measure_request")
+    salvage = fields.get("salvageable_candidate")
+    if request is None:
+        if not isinstance(salvage, dict) or not isinstance(fields.get("assumption_challenge"), dict):
+            return None
+    elif not isinstance(request, dict) or request.get("purpose") != "milestone":
+        return None
+    _, run = _store.load_run_state(ctx.state, ticket.run_id)
+    for shot in reversed(run.get("trial_measurements", ())):
+        if shot["contract_sha256"] != canonical_sha256(active_contract(run)):
+            continue
+        if request is not None:
+            if request != {"candidate_commit": shot["candidate_commit"], "configuration_ref": shot["configuration_ref"],
+                           "purpose": "milestone"}:
+                continue
+        elif (salvage != {"measurement_ref": shot["measurement_ref"]} or not shot.get("control_refs")
+              or shot["candidate_commit"] != identity.git_head(Path(run["config"]["workspace_dir"]))):
+            continue
+        if shot["status"] not in ("measured", "numerical_rejected", "oom"):
+            continue
+        _check_pin(run, shot)
+        receipt, _ = seal.load_verified_round_capture(
+            ctx.run_dir, instance=ticket.leaf["path"], agent_run_id=shot["attempt_id"],
+            expected_round=run["round"], expected_start_head=ticket.round_start_head,
+            expected_artifact_sha256=shot["artifact_sha256"],
+        )
+        check = receipt["acceptance_check"]
+        if check.get("measurement_ref") != shot["measurement_ref"]:
+            raise ValueError("Cited trial differs from its original capture")
+        return {**check, "reused_attempt": shot["attempt_id"]}
+    return None

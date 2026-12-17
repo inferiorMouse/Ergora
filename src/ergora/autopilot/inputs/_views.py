@@ -229,7 +229,12 @@ def is_pre_writer_workspace_reader(run: dict, leaf: dict) -> bool:
 
 
 def is_round_planner(run: dict, leaf: dict) -> bool:
-    return bool((slots := _rounds.trial_slots(run)) and leaf.get("path") == slots.planner)
+    return bool((slots := _rounds.trial_slots(run)) and slots.planner and leaf.get("path") == slots.planner)
+
+
+def receives_trial_ledger(run: dict, leaf: dict) -> bool:
+    slots = _rounds.trial_slots(run)
+    return bool(slots and leaf["path"] in (slots.writer, slots.planner))
 
 
 @dataclass(frozen=True)
@@ -378,12 +383,11 @@ def leaf_read_grants(
     prior = views.prior.execution
     prior_artifacts = [prior["workspace_artifact"]] if prior else []
     audience = _continuations.disclosure_audience(run, leaf, projection)
-    supplemental = (run.get("node_states", {}).get(leaf["path"]) or {}).get("supplemental_evidence")
     for extra in (
         _continuations.read_grants(directory, run, leaf, projection),
         _grants.verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
         _grants.verify_workspace_artifact_grants(directory, workspace_artifacts, receipts=views.receipts,
-                                                 audience=audience, supplemental=supplemental),
+                                                 audience=audience),
         _grants.verify_workspace_artifact_grants(directory, prior_artifacts, receipts=views.receipts),
     ):
         if extra:

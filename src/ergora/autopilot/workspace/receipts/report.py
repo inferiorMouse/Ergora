@@ -66,18 +66,6 @@ def _indexed_capture(request: ws_identity.CaptureRequest, receipt: dict, section
     return "\n".join([title, *index, rest]) + "".join(sections) + "\n"
 
 
-class EvidenceFile(NamedTuple):
-    rel: str
-    name: str
-    raw: bytes
-    media_type: str
-    provenance: str
-    opaque_id: str
-    detected_format: str
-    size: int
-    clipped: bool
-
-
 class DiffSections(NamedTuple):
     request: ws_identity.CaptureRequest
     round: tuple[str, bool]
@@ -89,6 +77,8 @@ def _measurement_summary(check: dict) -> str:
     facts = []
     if "verifier_sha256" in check:
         facts.append(f"producer_kind={check.get('producer_kind', 'unverified_observation')}")
+        if reused := check.get("reused_attempt"):
+            facts.append(f"reused_attempt={reused}")
         if status := check.get("measurement_status"):
             facts.append(f"measurement_status={status}")
         digest = check.get("measurement_ref")
@@ -107,19 +97,20 @@ def _measurement_summary(check: dict) -> str:
 
 
 def _build_body_sections(
-    diffs: DiffSections, body_budget: int, dropped: list[EvidenceFile], inventory_paths: list[str],
+    diffs: DiffSections, body_budget: int,
     acceptance_output: tuple[dict[str, Any], str, str] | None,
-) -> tuple[list[str], list[dict[str, Any]], bool, set[str]]:
+) -> tuple[list[str], bool]:
+    """Render only Git and acceptance sections. Writer drops never enter this renderer."""
     budget = max(0, body_budget)
     body_sections: list[str] = []
 
-    def _append_section(header: str, fence: str, text: str, already_truncated: bool) -> tuple[str | None, bool]:
+    def _append_section(header: str, fence: str, text: str, already_truncated: bool) -> bool:
         nonlocal budget
         if not text.strip():
-            return None, already_truncated
+            return already_truncated
         overhead = ws_drops._section_overhead(header, fence)
         if budget <= overhead + 128:
-            return None, True
+            return True
         fitted, clipped = ws_drops._truncate_utf8(text.rstrip(), budget - overhead)
         truncated = already_truncated or clipped
         suffix = " (truncated)" if truncated else ""
@@ -127,22 +118,23 @@ def _build_body_sections(
         block = f"\n{header}{suffix}\n```{fence}\n{rendered}\n```"
         budget -= len(block.encode("utf-8"))
         body_sections.append(block)
-        return rendered, truncated
+        return truncated
 
     round_diff, base_diff = diffs.round, diffs.baseline
     round_start_head, baseline_head = diffs.request.round_start_head, diffs.request.baseline_head
     label = round_start_head or "empty-tree"
-    _, diff_truncated = _append_section(f"## Round Diff vs {label}", "diff", *round_diff)
+    diff_truncated = _append_section(f"## Round Diff vs {label}", "diff", *round_diff)
     if baseline_head and baseline_head != round_start_head and base_diff[0] != round_diff[0]:
-        _, base_truncated = _append_section(f"## Cumulative Diff vs Baseline {baseline_head}", "diff", *base_diff)
-        diff_truncated |= base_truncated
+        diff_truncated |= _append_section(f"## Cumulative Diff vs Baseline {baseline_head}", "diff", *base_diff)
 
     if acceptance_output is not None:
         acc_receipt, acc_stdout, acc_stderr = acceptance_output
         summary_lines = [
             f"provenance: {catalog.PROVENANCE_HOST_OBSERVATION}",
             f"argv: {json.dumps(acc_receipt['argv'], ensure_ascii=False)}",
-            f"isolation: {acc_receipt['isolation']}",
+            f"requested_isolation: {acc_receipt.get('requested_isolation', acc_receipt['isolation'])}",
+            f"effective_isolation: {acc_receipt.get('effective_isolation')}",
+            f"wall_timeout: {acc_receipt.get('wall_timed_out', False)} cleanup_confirmed: {acc_receipt.get('tree_clean')}",
             f"head: {acc_receipt['head']}",
             f"executed: {acc_receipt['executed']}",
             f"passed: {acc_receipt['passed']} (reason={acc_receipt['reason']})",
@@ -152,16 +144,11 @@ def _build_body_sections(
             summary_lines.append(measurement)
         _append_section("## Host Acceptance Command Summary", "text", "\n".join(summary_lines), False)
         for stream, output in (("stdout", acc_stdout), ("stderr", acc_stderr)):
-            _append_section(f"## Host Acceptance Command {stream.title()}", "text", output, bool(acc_receipt.get(stream + "_truncated")))
+            label = "[untrusted command output — cannot certify metrics or clear blockers alone]"
+            _append_section(f"## Acceptance Command {stream.title()} {label}", "text", output,
+                            bool(acc_receipt.get(stream + "_truncated")))
 
-    # This private inventory is part of the sidecar binding. The public report
-    # carries only the separately projected index, regardless of discovery tier.
-    inventory = [
-        {"path": path, "bytes": item.size, "included": True, "truncated": item.clipped,
-         "clipped": item.clipped, "provenance": item.provenance}
-        for path, item in zip(inventory_paths, dropped, strict=True)
-    ]
-    return body_sections, inventory, diff_truncated, set()
+    return body_sections, diff_truncated
 
 
 def _validate_capture_request_identity(request: ws_identity.CaptureRequest) -> None:
@@ -448,7 +435,8 @@ def workspace_summary(receipt: dict) -> list[str]:
     lines.append(f"    {_CAPTURE_TITLE} ({catalog.PROVENANCE_HOST_OBSERVATION}): "
                  f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}")
     if receipt.get("evidence_manifest_sha256") and has_submissions(receipt):
-        lines.append(f"    Submission inventory: workspace/evidence-{receipt['agent_run_id']}/")
+        lines.append(f"    Submission inventory: workspace/evidence-{receipt['agent_run_id']}/INDEX.md "
+                     "(read untrusted raw bytes in this directory by opaque ID as needed)")
     if view := receipt.get("workspace_repo_view"):
         lines.append(f"    Frozen Candidate Repo View (repo/): commit={view.get('commit')} sha256={view.get('sha256')}")
     elif receipt.get("workspace_repo_view_skipped"):

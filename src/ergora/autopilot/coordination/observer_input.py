@@ -215,6 +215,7 @@ def _completed(state, directory, run, frozen, *, verified_excerpts=False):
     has_jobs, metered_agents, tokens = _collect_completed(state, directory, run, leaves, attempts)
     tokens += sum(count for count in retried.values() if type(count) is int)
     metered_agents &= retried_metered
+    _rounds.verified_trial_settlements(run, {aid: item["receipt"] for aid, item in attempts.items()})
     final_receipts = [attempts[run["node_states"][leaf["path"]]["last_run_id"]]["receipt"] for leaf in final_leaves]
     _completion.verify_completed_final_decision(directory, run, leaves=leaves, verified_receipts=final_receipts, policy=_completion.ApprovalPolicy(observer=True))
     _incident_projection.verify_completion_events(events, attempts, retried)
@@ -248,7 +249,7 @@ def _has_workspace(view, leaf, node):
 def _collect_completed(state, directory, run, leaves, attempts):
     has_jobs = any(leaf.get("capability") in {"job.local", "job.k8s"} for leaf in leaves)
     metered_agents, tokens = True, 0
-    for view, leaf, path, node, attempt in _rounds.iter_completed_round_leaves(run, leaves):
+    for view, leaf, path, node, attempt in _rounds.iter_completed_round_leaves(state, run, leaves):
         has_ws = _has_workspace(view, leaf, node)
         if attempt in attempts:
             _check_retained(attempts[attempt], path, node)
@@ -673,7 +674,14 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     failed_attempts: dict[str, dict] = {}
     costs: dict[str, int | None] = {}
     metered = True
-    history = _incident_projection.collect_retry_history(events)
+    # Earlier successful sprint attempts are metered as completed leaves, never as failed retries.
+    retained = {attempt: (entry["round"], ref["node"]) for entry in (*run.get("round_history", ()), run)
+                for attempt, ref in entry.get("sprint_attempts", {}).items()}
+    history = _incident_projection.collect_retry_history([
+        event for event in events
+        if (event["event"] not in ("leaf_dispatched", "leaf_completed")
+            or retained.get(event["details"]["agent_run_id"]) != (event["details"]["round"], event["details"]["node"]))
+    ])
     for path, node in run["node_states"].items():
         if _incident_projection.pre_dispatch_failure(node) and (run["round"], path) not in history:
             raise ValueError("Missing pre-dispatch failure event")
@@ -760,7 +768,7 @@ def _failed_lesson(state, directory, run, leaves, incident=None):
             raise ValueError("Duplicate or unresolved retried attempt")
     tokens = sum(count for count in retried.values() if type(count) is int) if metered_retried else None
     failures.update(failed_attempts)
-    for view, leaf, node, attempt in _unique_attempts(directory, run, leaves):
+    for view, leaf, node, attempt in _unique_attempts(state, directory, run, leaves):
         ctx = _Attempt(state, directory, view, leaf, failures)
         count, signal = _failed_attempt(ctx, node, events.pop(attempt), verified)
         if incident is None and count is None and (not signal or not lessons.allows_zero_token_failure("failed", [signal])):
@@ -776,25 +784,19 @@ def _failed_lesson(state, directory, run, leaves, incident=None):
     return tokens, signals
 
 
-def _unique_attempts(directory, run, leaves):
+def _unique_attempts(state, directory, run, leaves):
     seen = {}
-    for history in (*run["round_history"], run):
-        view = {**run, **history}
-        for leaf in leaves:
-            node = view["node_states"][leaf["path"]]
-            attempt = node["last_run_id"]
-            if (not attempt and node["status"] == "pending") or (history is run and _incident_projection.pre_dispatch_failure(node)):
-                continue
-            identity = (leaf["path"], node["last_input_digest"], node["status"], node["output_sha256"],
-                        canonical_sha256(node.get("workspace_receipt")), canonical_sha256(node.get("workspace_artifact")))
-            if attempt in seen and identity == seen[attempt]:
-                if node["status"] == "completed" and _has_workspace(view, leaf, node):
-                    _completion.verify_completed_workspace_leaf(directory, view, leaf)
-                continue
-            seen[attempt] = identity
-            yield view, leaf, node, attempt
-
-
+    for view, leaf, path, node, attempt in _rounds.iter_completed_round_leaves(state, run, leaves):
+        if (not attempt and node["status"] == "pending") or (view["round"] == run["round"] and _incident_projection.pre_dispatch_failure(node)):
+            continue
+        identity = (path, node["last_input_digest"], node["status"], node["output_sha256"],
+                    canonical_sha256(node.get("workspace_receipt")), canonical_sha256(node.get("workspace_artifact")))
+        if attempt in seen and identity == seen[attempt]:
+            if node["status"] == "completed" and _has_workspace(view, leaf, node):
+                _completion.verify_completed_workspace_leaf(directory, view, leaf)
+            continue
+        seen[attempt] = identity
+        yield view, leaf, node, attempt
 @assets.without_publication_recovery()
 def lesson_evidence(state: State, project: str, run_id: str, snapshot: str) -> dict:
     """Read a stable terminal snapshot. Unverified returns contain no source text or diagnostics."""

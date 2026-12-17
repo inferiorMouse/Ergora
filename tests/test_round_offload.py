@@ -221,8 +221,8 @@ def test_stop_fences_the_current_attempt_with_damaged_history(tmp_path, monkeypa
     _write_state(directory, doc)
     cancellations = []
 
-    def cancel_attempt(_state, snapshot, *, cancel):
-        assert cancel and _store.stop_flag_present(directory)
+    def cancel_attempt(_state, snapshot, *, cancel, measurement_provider=None):
+        assert cancel and _store.stop_flag_present(directory) and measurement_provider is None
         cancellations.extend(snapshot["in_flight_leaves"])
         return {}
 

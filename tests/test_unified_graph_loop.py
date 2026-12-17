@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from fixtures.autopilot_support import install_benchmark, install_job_workflow, tool_node
-from fixtures.workflow_support import definition, imported, sha
+from fixtures.workflow_support import definition, imported, sha, trial_control_agents
 
 from ergora.agents.workflows import graph_execution, graph_inspection, graphs
 from ergora.autopilot.coordination import engine
@@ -1489,7 +1489,7 @@ def test_four_leaf_benchmark_binds_transitive_receipts_and_only_selected_contrac
     from ergora.definitions import graph_contracts
 
     state, extra, _ = base
-    planner, _, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    planner, _, reviewer = trial_control_agents(state)
     roles = {"job": "root/measure", "planner": "root/design", "reviewer": "root/judge"}
     document = definition("paired", [
         {"id": "measure", "operation": "tool", "capability": "job.local",
@@ -1593,7 +1593,7 @@ def _transitive_measurement_config(base):
                "created": now(), "bindings": DEFAULT_BINDINGS}
     with state.transaction() as db:
         db.execute("INSERT INTO projects VALUES (?, ?)", ("paired", json.dumps(project)))
-    planner, _, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    planner, _, reviewer = trial_control_agents(state)
     document = definition("transitive", [
         tool_node("local", []),
         {**leaf("design", planner), "role": "experiment-planner", "depends_on": ["measure"]},

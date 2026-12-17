@@ -12,8 +12,7 @@ caller seals the whole catalog for the leaf. Resolving a URI opens no
 artifact and reading a slice authenticates only the requested blocks.
 """
 
-import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from pathlib import Path
 
@@ -26,7 +25,7 @@ from ergora.evidence.experiments import (
     list_catalog_path,
     resolve_catalog_uri,
 )
-from ergora.identity import RUN_ID_RE, canonical_sha256
+from ergora.identity import RUN_ID_RE, canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.storage.assets import relative_path
 
 __all__ = [
@@ -63,7 +62,7 @@ def submission_inventory_item(opaque_id: str, detected: str | None, media_type: 
     return {"opaque_id": opaque_id, "detected_format": detected, "size_bytes": size_bytes}
 
 
-def _supplemental_handle(handle: dict, detected_format: str) -> dict:
+def _opaque_handle(handle: dict, detected_format: str) -> dict:
     # Keep the exact immutable locator, content and block layout. Descriptive
     # fields can contain arbitrary writer prose, even on sealed artifacts.
     run_id = handle["provenance"].get("run_id")
@@ -72,22 +71,8 @@ def _supplemental_handle(handle: dict, detected_format: str) -> dict:
     return {**handle, "media_type": media, "format_hint": detected_format, "provenance": provenance}
 
 
-def requested_ids(audience: str, requested_opaque_ids: Iterable[str]) -> set[str]:
-    if audience not in (*experiments.FULL, experiments.INITIAL, experiments.SUPPLEMENTAL):
-        raise ValueError("Unknown experiment audience")
-    if isinstance(requested_opaque_ids, str):
-        raise ValueError("Expected a collection of requested opaque IDs")
-    ids = set()
-    for item in requested_opaque_ids:
-        if not isinstance(item, str) or not re.fullmatch("[a-f0-9]{64}", item):
-            raise ValueError("Invalid requested opaque ID")
-        ids.add(item)
-    if ids and audience != experiments.SUPPLEMENTAL:
-        raise ValueError("Only supplemental reviewers may request frozen submissions")
-    return ids
-
-
-def _project(manifest: dict, audience: str, requests: set[str], origins: dict[Path, str], *, previews: bool) -> dict:
+def _project(manifest: dict, audience: str, origins: dict[Path, str], *, previews: bool) -> dict:
+    experiments.check_audience(audience)
     experiments.experiment_location(manifest)
     root, _ = experiments.roots(manifest)
     source = manifest.get("members")
@@ -115,11 +100,8 @@ def _project(manifest: dict, audience: str, requests: set[str], origins: dict[Pa
             opaque_id = canonical_sha256([frozen, name])
             item = submission_inventory_item(opaque_id, entry.get("detected_format", handle.get("format_hint")),
                                              handle["media_type"], handle["size_bytes"])
-            if audience == experiments.INITIAL or opaque_id in requests:
-                inventory.append(item)
-            if opaque_id not in requests:
-                continue
-            handle = _supplemental_handle(handle, item["detected_format"])
+            inventory.append(item)
+            handle = _opaque_handle(handle, item["detected_format"])
             visible_name = opaque_id
             projected.update(opaque_id=opaque_id, untrusted_writer_submission=True)
         if visible_name in members:
@@ -132,34 +114,34 @@ def _project(manifest: dict, audience: str, requests: set[str], origins: dict[Pa
             "opaque_inventory": sorted(inventory, key=lambda row: row["opaque_id"])}
 
 
-def _check_requests(requests: set[str], projections: Iterable[dict]) -> None:
-    available = {item["opaque_id"] for projected in projections for item in projected["opaque_inventory"]}
-    if requests - available:
-        raise ValueError("Requested opaque ID is absent from the frozen submission inventory")
+def project_experiment_manifest(manifest: dict, *, audience: str) -> dict:
+    """Project host facts and the same-turn opaque inventory before rendering any review material."""
+    return _project(manifest, audience, {}, previews=True)
 
 
-def project_experiment_manifest(manifest: dict, *, audience: str, requested_opaque_ids: Iterable[str] = ()) -> dict:
-    """Expose only the selected audience's members. Supplemental IDs come from the initial verdict."""
-    requests = requested_ids(audience, requested_opaque_ids)
-    projected = _project(manifest, audience, requests, {}, previews=True)
-    _check_requests(requests, [projected])
-    return projected
-
-
-def build_experiment_catalog(manifests: Iterable[dict], *, audience: str, requested_opaque_ids: Iterable[str] = ()) -> dict:
-    """Pack one leaf's projected manifests, rejecting mixed runs and ambiguous slots."""
-    requests = requested_ids(audience, requested_opaque_ids)
+def build_experiment_catalog(
+    manifests: Iterable[dict], *, audience: str, publish: Callable[[str, bytes], None] | None = None,
+) -> dict:
+    """Index canonical projected sidecars by digest. The index itself contains no grant paths."""
+    experiments.check_audience(audience)
     packed = {}
+    seen = set()
     origins = {}
     run_id = None
     for manifest in manifests:
         location = experiments.experiment_location(manifest)
-        if location in packed or (run_id is not None and run_id != manifest["run_id"]):
+        if location in seen or (run_id is not None and run_id != manifest["run_id"]):
             raise ValueError("Duplicate experiment or mixed runs in catalog")
+        seen.add(location)
         run_id = manifest["run_id"]
-        projected = _project(manifest, audience, requests, origins, previews=False)
-        packed[location] = {"manifest_sha256": canonical_sha256(projected), "manifest": projected}
-    _check_requests(requests, (item["manifest"] for item in packed.values()))
+        projected = _project(manifest, audience, origins, previews=False)
+        if not projected["members"]:
+            continue
+        raw = canonical_json_bytes(projected)
+        digest = sha256_bytes(raw)
+        if publish is not None:
+            publish(digest, raw)
+        packed[location] = {"manifest_sha256": digest}
     return {"kind": experiments.KIND, "audience": audience, "run_id": run_id, "experiments": dict(sorted(packed.items()))}
 
 

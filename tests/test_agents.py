@@ -3561,9 +3561,13 @@ def test_optimization_report_template_and_sibling_attachment_visibility(tmp_path
     workflow_definitions.prepare_manifest(state.root, root["id"], root["version"], grant, manifest, leaf_skill_root=stage)
     prepared = workflow_definitions.prepare_input_from_manifest(
         manifest, "root/author", b"Report.\n", tmp_path / "report-input", 131_072,
+        inventory_root=tmp_path, manifest_digest=workflow_definitions.inspect_manifest(manifest)["digest"],
     )
     inspected = workflow_definitions.inspect_input(Path(prepared["path"]), material=True)
-    assert "assets/optimization-report-template.md" in inspected["prompt"]
+    attachment = "references/optimization-report-template.md"
+    resources = inspected["request"]["attachment_inventory"]["files"]
+    assert any(uri.endswith(attachment) for uri in resources)
+    assert "# Optimization decision" not in inspected["prompt"]
     checked = run_admission.check_input(
         state, "demo", Path(prepared["path"]), mode="text-only",
         backend="codex", model="gpt-6.2-astra", effort="xhigh",

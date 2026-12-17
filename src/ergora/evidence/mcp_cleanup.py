@@ -820,7 +820,7 @@ def _resolve_checkout_toplevel(checkout: Path) -> Path:
 
 
 def _git_recorded_worktrees(
-    git_dir: Path, common_dir: Path, *, checkout: Path | None = None,
+    git_dir: Path, common_dir: Path, *, checkout: Path | None = None, live_only: bool = False,
 ) -> list[Path]:
     """Collect worktree roots referenced by core.worktree, verified main .git parent, or linked-worktree pointers."""
     roots: list[Path] = []
@@ -844,6 +844,15 @@ def _git_recorded_worktrees(
         roots.append(_resolve_configured_worktree(git_dir, linked_wt))
     for pointer in _worktree_gitdir_pointers(git_dir, common_dir):
         if (root := _read_linked_worktree_root(pointer)) is not None:
+            # Validate recorded metadata even for a prunable path. Only the
+            # physical grant scan can omit a missing sibling checkout.
+            if live_only and pointer != git_dir / "gitdir":
+                try:
+                    root.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    raise ValueError(f"Cannot inspect linked worktree {root}: {error}") from error
             roots.append(root)
     if not main_located and _git_config_get(common_dir, "core.bare", bool_type=True) != "true":
         raise ValueError("Cannot locate main checkout for non-bare separate Git directory")
@@ -969,7 +978,7 @@ def resolve_repo_isolation_dirs(repo_view: dict) -> tuple[Path, ...]:
     protected = list(resolve_git_physical_store_dirs(git_dir, common_dir))
     seen = set(protected)
     checkout = resolved_repo if resolved_repo != git_dir else None
-    worktrees = _git_recorded_worktrees(git_dir, common_dir or git_dir, checkout=checkout)
+    worktrees = _git_recorded_worktrees(git_dir, common_dir or git_dir, checkout=checkout, live_only=True)
     if checkout is not None:
         worktrees.append(checkout)
     for wt in worktrees:

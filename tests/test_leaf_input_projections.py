@@ -17,7 +17,9 @@ from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
     install_reader,
+    measure_request,
     measurement_check,
+    measurement_contract,
     patch_supported_task_mcp_preflight,
     trial_review,
     workspace_reply,
@@ -41,6 +43,7 @@ from ergora.autopilot.settlement import _decisions, _progression
 from ergora.autopilot.state import _checkpoints, _projections, _records, _rounds, _store
 from ergora.autopilot.workspace.git import identity as worktree
 from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
@@ -2197,7 +2200,7 @@ def test_projection_source_identity_and_commit_stripping(projection_repo, tmp_pa
     _patches.check_workspace_capture_exclusions_for_receipt(run_dot, rev_leaf, receipt, projection)
 
     # 3. Commit subject prose and implementer advisory prose are stripped for reviewer_factual prompts.
-    ws_lines = ws_capture.render_workspace_receipt_lines(
+    ws_lines = ws_report.workspace_summary(
         {
             "round": 1,
             "round_start_head": "a" * 40,
@@ -2210,9 +2213,8 @@ def test_projection_source_identity_and_commit_stripping(projection_repo, tmp_pa
             "artifact_size": 100,
             "artifact_sha256": "c" * 64,
         },
-        strip_commit_subjects=True,
     )
-    assert "abcdef12" in "\n".join(ws_lines)
+    assert "b" * 40 in "\n".join(ws_lines)
     assert "AUTHOR_COMMIT_PROSE_CLAIM" not in "\n".join(ws_lines)
 
     run_dot["advisory_blocker_handoffs"] = [
@@ -2528,8 +2530,8 @@ def test_workspace_receipt_and_artifact_strip_multiline_commit_subject(projectio
     assert "AUTHOR_SECRET_SUBJECT" not in sealed
     assert "SECOND_LINE_PROSE_CLAIM" not in sealed
     assert committed_subject in sealed
-    short = committed_subject[:7]
-    assert ws_capture._strip_commit_subject_lines([f"{short} subject", "SECOND_LINE_PROSE"]) == [short]
+    summary = "\n".join(ws_report.workspace_summary(receipt))
+    assert committed_subject in summary and "AUTHOR_SECRET_SUBJECT" not in summary
 
 
 def _exclude_factual(*paths):
@@ -3999,11 +4001,11 @@ def test_training_optimization_fork_rejects_weakened_projections_and_grants(proj
     # Injecting admission.preset_leaf_projections onto a non-preset-locked root fails closed.
     injected_loop = {
         **loop_run,
-        "admission": {**loop_run["admission"], "preset_leaf_projections": {"root/review": "reviewer_factual_manifest"}},
+        "admission": {**loop_run["admission"], "preset_leaf_projections": {"root/review": "default"}},
     }
-    with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
         _projections.verify_preset_projection_binding(injected_loop, loop_root)
-    with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
         _projections.validate_manifest_projections(injected_loop, loop_manifest["composition"], loop_root)
 
 
@@ -4014,9 +4016,9 @@ _NATIVE_WORKSPACE = pytest.mark.skipif(sys.platform != "linux", reason="Native w
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize(("workflow", "first", "action", "note", "source"), [
     ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend"),
-    ("troubleshoot-loop", "root/diagnose", "extend", "Check all ranks", "operator-extend"),
+    ("troubleshoot-loop", "root/develop", "extend", "Check all ranks", "operator-extend"),
     ("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer"),
-    ("troubleshoot-loop", "root/diagnose", "revise", "Check all ranks", "operator-acceptance"),
+    ("troubleshoot-loop", "root/develop", "revise", "Check all ranks", "operator-acceptance"),
 ])
 def test_final_acceptance_revision_scope_and_note_origin(
     projection_repo, monkeypatch, workflow, first, action, note, source,
@@ -4062,7 +4064,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
     assert (note or "Missing rank evidence") in reviews[1]
     retained = {path for path, node in revised["node_states"].items()
                 if node["last_run_id"] == run["node_states"][path]["last_run_id"]}
-    assert retained == ({first} if action == "extend" else set())
+    assert retained == ({first} if action == "extend" and workflow == "training-optimization-fork" else set())
     done = engine.decide_run(
         State(state.root), run["run_id"], "approve",
         engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"]),
@@ -4072,10 +4074,10 @@ def test_final_acceptance_revision_scope_and_note_origin(
     assert stored["round"] == 2 and stored["status"] == "completed"
     assert stored["feedback_notes"] == revised["feedback_notes"]
     attempts = {n["last_run_id"] for view in (stored["round_history"][0], stored) for n in view["node_states"].values()}
-    assert len(attempts) == 6 - len(retained)
+    assert len(attempts) == 2 * len(run["leaves"]) - len(retained)
     assert attempts == {ev["details"]["agent_run_id"] for ev in persistence.events(directory) if ev["event"] == "leaf_completed"}
     observed = observer_input.read(State(state.root), "demo", run["run_id"], run["admission"]["coverage"]["root_digest"])
-    assert len(observed["attempts"]) == 6 - len(retained)
+    assert len(observed["attempts"]) == 2 * len(run["leaves"]) - len(retained)
     exported = handoff.export_execution_handoff(State(state.root), run["run_id"], kind="development-work")
     assert exported["round"] == 2
     assert handoff.inspect_handoff(State(state.root), run["run_id"], exported["handoff_id"]) == exported
@@ -4100,20 +4102,21 @@ def test_optimization_replans_from_verified_workspace_without_executor_leads(pro
             (repo / "model.py").write_text(f"VALUE = {len(heads) + 2}\n", encoding="utf-8")
             subprocess.run(["git", "commit", "-qam", "Experiment"], cwd=repo, check=True)
             heads.append(worktree.git_head(repo))
-            reply = {"summary": "Measured batch latency", "artifacts": {"response": json.dumps({"advisory_observations": [lead]})}}
+            reply = {"summary": lead, **measure_request(heads[-1])}
         else:
             reply = {
                 "summary": gap if len(heads) == 1 else "Verified",
                 "decision": "request-changes" if len(heads) == 1 else "approve",
-                **trial_review(heads[-1], heads[-2] if len(heads) > 1 else baseline, delta=gap),
+                **trial_review(prompt=request.prompt, delta=gap),
             }
         return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config={
-        "project": "demo", "workflow": "training-optimization-loop", "goal": "Reduce step time",
+        "project": "demo", "workflow": workflow_support.install_trial_control(state, tmp_path)["id"], "goal": "Reduce step time",
         "workspace_dir": str(repo), "auto_accept": True, "budget": {"max_rounds": 2},
         "acceptance_command": measurement_check(monkeypatch),
+        "measurement_contract": measurement_contract(),
         "inputs": {"repo_view": {"commit": baseline}} if explicit else {},
         "routing": {
             "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
@@ -4132,7 +4135,7 @@ def test_optimization_replans_from_verified_workspace_without_executor_leads(pro
     expected = heads[0]
     assert scope["repo_view"]["commit"] == expected
     assert f"Frozen repository: repo/ at {expected}" in task
-    assert set(scope["external_artifacts"]) == {previous["workspace_artifact"]["uri"]}
+    assert previous["workspace_artifact"]["uri"] in scope["external_artifacts"]
     assert "Experiment Ledger" in task and lead not in task and "advisory_observations" not in task
     assert gap in task and "advance_incumbent" in task
     for i in range(2):
@@ -4444,8 +4447,7 @@ def test_decide_rejects_injected_preset_projections_on_unlocked_workflow(project
                         "response": (
                             json.dumps({
                                 "candidate_disposition": "diagnostic_only",
-                                "measured_candidate": loop_head,
-                                "comparator_commit": loop_head,
+                                "measurement_ref": None,
                                 "measured_delta_summary": "Verified diagnostic baseline.",
                                 "falsified_constraints": [],
                             })
@@ -4460,9 +4462,9 @@ def test_decide_rejects_injected_preset_projections_on_unlocked_workflow(project
     assert loop_waiting["status"] == "awaiting_acceptance"
     loop_dir = state.root / "autopilot" / "runs" / loop_waiting["run_id"]
     loop_doc = persistence.document(loop_dir)
-    loop_doc["admission"]["preset_leaf_projections"] = {"root/review": "reviewer_factual_manifest"}
+    loop_doc["admission"]["preset_leaf_projections"] = {"root/review": "default"}
     _store.save_run_state(loop_dir, loop_doc)
-    with pytest.raises(ValueError, match="not permitted for a non-preset-locked workflow root"):
+    with pytest.raises(ValueError, match="admission.preset_leaf_projections differs"):
         engine.decide_run(State(state.root), loop_waiting["run_id"], "approve")
 
 

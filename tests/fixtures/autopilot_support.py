@@ -138,7 +138,8 @@ def install_reader(state: State, stage: Path, node: str) -> str:
         preset = "evidence-report" if node == "author" else "training-optimization-loop"
         role = {"plan": "experiment-planner", "review": "reviewer", "author": "inspector"}[node]
         agents = workflows.install_preset(state, preset)["agents"]
-        leaf = {**workflow_support.leaf(node, agents[-1 if node == "review" else 0]), "role": role}
+        reader = analysis_agent(state, stage, role) if node == "plan" else agents[-1]
+        leaf = {**workflow_support.leaf(node, reader), "role": role}
         doc = workflow_support.definition(identity, [leaf])
         workflows.import_bundle(state, workflow_support.write_bundle(stage / identity, doc))
     return identity
@@ -169,7 +170,7 @@ def install_benchmark(state: State, stage: Path, capability: str = "job.local", 
                       names=("benchmark", "plan", "review", "benchmark-request")) -> dict:
     measure, design, audit, port = names
     loop = workflows.install_preset(state, "training-optimization-loop")
-    planner, _, reviewer = loop["agents"]
+    planner, reviewer = analysis_agent(state, stage, "experiment-planner"), loop["agents"][-1]
     job = {"id": measure, "operation": "tool", "capability": capability,
            "depends_on": [], "inputs": {"request": {"input": port}}}
     plan = {**workflow_support.leaf(design, planner), "role": "experiment-planner", "depends_on": [measure]}
@@ -223,7 +224,7 @@ def install_training_dag(state: State, stage: Path, *, require_flow_map: bool = 
     )
     flow_root = publish(flow_doc)
 
-    design = workflow_support.leaf("design", readers["ergora-experiment-designer"])
+    design = workflow_support.leaf("design", analysis_agent(state, stage, "experiment-planner"))
     design["role"] = "experiment-planner"
     profile = workflow_support.leaf("profile", flow_agent)
     profile["role"] = "performance-analyst"
@@ -278,7 +279,7 @@ def require_operator_ingestion(monkeypatch):
 
 def workspace_reply(
     request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None,
-    list_workspace=False, prelude: str = "", repo_path: str = "model.py",
+    list_workspace=False, prelude: str = "", repo_path: str = "model.py", selected_submission: bytes | None = None,
 ):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
@@ -309,6 +310,19 @@ def workspace_reply(
             "files = (listed.get('structuredContent') or json.loads(listed['content'][0]['text']))['files']; "
             "req_uris.extend({'path': e['uri']} for e in files if e['uri'].startswith('workspace/')); "
         )
+    select = verify = ""
+    if selected_submission is not None:
+        # The last read is chosen inside the provider using only the public index.
+        assert list_workspace and not read
+        select = (
+            "req_uris.extend({'path': u['path'].rsplit('/',1)[0] + '/' + row.split(' | ')[0]} "
+            "for row in json.loads(out)['content'].splitlines()[3:] "
+            f"if row.split(' | ')[-1] == '{len(selected_submission)}') if u['path'].endswith('/INDEX.md') else None, "
+        )
+        verify = (
+            "import hashlib; raw = json.loads(out); assert raw['untrusted_writer_submission'] is True; "
+            f"assert hashlib.sha256(raw['content'].encode()).hexdigest() == '{hashlib.sha256(selected_submission).hexdigest()}'; "
+        )
     program = (
         f"{prelude}import json, subprocess, sys; "
         "mcp_argv, req_uris, cid, init_ev, reply = "
@@ -328,8 +342,10 @@ def workspace_reply(
         "p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i + 3, 'method': 'tools/call', 'params': {'name': 'read', 'arguments': u}}) + '\\n'), "
         "p.stdin.flush(), "
         "out := json.loads(p.stdout.readline())['result']['content'][0]['text'], "
+        f"{select}"
         "print(json.dumps({'event': 'step_update', 'conversation_id': cid, 'step_update': {'conversation_id': cid, 'step_type': 'tool', 'state': 'DONE', 'tool_name': 'mcp_ergora_task_read', 'tool_info': {'name': 'mcp_ergora_task_read', 'output': out}}}), flush=True)"
         ") for i, u in enumerate(req_uris)] if p else None; "
+        f"{verify}"
         "(p.stdin.close(), p.wait()) if p else None; "
         "print(json.dumps({'event': 'result', 'conversation_id': cid, 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'num_turns': 1, 'structured_output': reply, **json.loads(sys.argv[6])}}), flush=True)"
     )
@@ -346,73 +362,56 @@ def paired_measurement(candidate, comparator, **overrides):
             "paired_samples": [[20, 18], [21, 19]], **overrides}
 
 
-def reserve_local_measurement(monkeypatch):
-    """Model a host reservation once the captured candidate is known, before the sandbox starts."""
-    from ergora.autopilot.policy import trial_custody
-    from ergora.autopilot.workspace.receipts import acceptance
-    from ergora.identity import canonical_sha256
+def measurement_contract(*, shots=12, **overrides):
+    return {"shot_limit": shots, "configurations": {"matched": {"batch_size": 8}},
+            "workload_digest": hashlib.sha256(b"fixture-workload").hexdigest(),
+            "hardware_class": "fixture-cpu", "scoring_window_digest": hashlib.sha256(b"matched-workload").hexdigest(),
+            "comparison_policy_digest": hashlib.sha256(b"comparison").hexdigest(),
+            "metric": "latency", "unit": "ms", "direction": "at_most", **overrides}
 
-    execute = acceptance._run_acceptance_command
 
-    def reserve(run_dir, request, resolved_ws, end_head, capture_context):
-        spec = capture_context["acceptance_spec"]
-        if spec.get("verifier_sha256") and "verifier_inputs" not in spec:
-            intent = trial_custody.validate_measure_request(
-                {"candidate_commit": end_head, "configuration_ref": "workloads/fixture.yaml", "purpose": "trial"},
-                run_id=run_dir.name, round=request.round_num, ordinal=1,
-            )
-            contract = {
-                "run_id": run_dir.name, "round": request.round_num, "ordinal": 1, "op_id": intent["operation_key"],
-                "candidate_ref": intent["candidate_ref"], "request_sha256": intent["request_sha256"],
-                "candidate_commit": end_head, "comparator_commit": request.round_start_head,
-                "verifier_sha256": spec["verifier_sha256"], "producer_kind": "pinned_local_verifier",
-                "package_sha256": canonical_sha256({"fixture": end_head}), "contract_sha256": canonical_sha256("latency"),
-                "workload_digest": canonical_sha256("workloads/fixture.yaml"), "evaluator_digest": spec["verifier_sha256"],
-                "hardware_class": "fixture-cpu", "scoring_window_digest": hashlib.sha256(b"matched-workload").hexdigest(),
-                "metric": "latency", "unit": "ms", "direction": "at_most",
-            }
-            spec["verifier_inputs"] = acceptance.seal_verifier_inputs(run_dir, admitted_contract=contract)
-        return execute(run_dir, request, resolved_ws, end_head, capture_context)
-
-    monkeypatch.setattr(acceptance, "_run_acceptance_command", reserve)
+def measure_request(candidate, purpose="milestone", *, configuration="matched"):
+    return {"artifacts": {"response": json.dumps({"measure_request": {
+        "candidate_commit": candidate, "configuration_ref": configuration, "purpose": purpose,
+    }})}}
 
 
 def measurement_check(monkeypatch, *, verifier=None, **overrides):
-    """Supply controlled verifier output while exercising capture, admission, sealing and replay."""
+    """Replace only the verifier process. Reservation, sealing and replay use the real host."""
     from ergora.autopilot.workspace.execution import sandbox
 
     source = Path(__file__).resolve()
-    command = [verifier] if verifier else [sys.executable, "-I", str(source)]
-    if not verifier:
-        reserve_local_measurement(monkeypatch)
+    command = [verifier] if verifier else [sys.executable, "-I", "-B", str(source)]
 
     def measure(launch, argv):
         if verifier:
             assert argv == command and launch.verifier is None
-        else:
-            assert argv == [sys.executable, "-I", str(launch.verifier)]
-            assert launch.verifier.parent == launch.policy_dir and launch.verifier.read_bytes() == source.read_bytes()
-        if verifier:
             document = paired_measurement(launch.candidate, launch.request.round_start_head, **overrides)
         else:
+            assert argv == [sys.executable, "-I", "-B", str(launch.verifier)]
+            assert launch.verifier.parent == launch.policy_dir and launch.verifier.read_bytes() == source.read_bytes()
             document = json.loads(launch.measurement_contract.read_bytes())
-            document.pop("verifier_sha256")
+            for key in ("verifier_sha256", "operation_key", "configuration_ref", "configuration_sha256", "purpose", "amendable_rules", "comparison_rules"):
+                document.pop(key, None)
             document.update(status="measured", cleanup_confirmed=True, quality_passed=True,
                             profiled=False, paired_samples=[[20, 18], [21, 19]])
             document.update(overrides)
         raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
         return sandbox._AcceptanceExecResult(0, False, False, 0.1, raw, False, b"", False, None, True, True, True)
 
-    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda _: (True, None))
+    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda _, **kw: (True, None))
     monkeypatch.setattr(sandbox, "_execute_acceptance_subprocess", measure)
     return {"argv": command, "timeout_seconds": 5, "expose_output": True}
 
 
-def trial_review(candidate, comparator, disposition="advance_incumbent", *, constraints=(), delta="", measurement=None):
+def trial_review(disposition="advance_incumbent", *, prompt="", constraints=(), delta="", measurement_ref=None, **extensions):
+    """Cite the authenticated digest exposed in the review task, without supplying scientific claims."""
+    import re
+
+    match = re.search(r"measurement_sha256=([a-f0-9]{64})", prompt)
     return {"artifacts": {"response": json.dumps({
-        "candidate_disposition": disposition, "measured_candidate": candidate, "comparator_commit": comparator,
-        "measured_delta_summary": delta, "falsified_constraints": list(constraints),
-        **({"measurement": measurement} if measurement is not None else {}),
+        "candidate_disposition": disposition, "measurement_ref": measurement_ref or (match[1] if match else None),
+        "measured_delta_summary": delta, "falsified_constraints": list(constraints), **extensions,
     })}}
 
 

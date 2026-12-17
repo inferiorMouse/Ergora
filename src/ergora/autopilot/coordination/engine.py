@@ -41,6 +41,7 @@ from ergora.autopilot.policy._types import (
     EventCallback,
     ExecContext,
     LeafRunner,
+    MeasurementProvider,
     StartOptions,
 )
 from ergora.autopilot.prompts import _capacity, _feedback, _project_skills
@@ -463,7 +464,11 @@ def _initial_admission_meta(
 
 def _admit_topology(stub_run, previewed, bundled):
     leaves, meta, config = stub_run["leaves"], stub_run["admission"], stub_run["config"]
-    for key in ("trial_roles", "benchmark_roles", "stop_on", "revise_routes"):
+    if "trial_roles" in bundled and bundled["trial_roles"] != previewed.get("trial_roles"):
+        raise ValueError("Preset trial_roles differ from the compiled root declaration")
+    if "trial_roles" in previewed:
+        meta["trial_roles"] = previewed["trial_roles"]
+    for key in ("benchmark_roles", "stop_on", "revise_routes"):
         if key in previewed or key in bundled:
             if key in bundled and bundled[key] != previewed.get(key, bundled[key]):
                 raise ValueError(f"Preset {key} differs from the compiled workflow")
@@ -474,8 +479,6 @@ def _admit_topology(stub_run, previewed, bundled):
     )
     if "revise_routes" in config.get("loop", {}):
         meta["revise_routes"] = config["loop"]["revise_routes"]
-    if slots:
-        meta["trial_roles"] = slots._asdict()
     if "benchmark" in config.get("loop", {}):
         meta["benchmark_roles"] = graph_contracts.benchmark_paths(benchmark.run_slots(stub_run))._asdict()
     kind = bundled.get("runtime", "optimization-loop" if slots else "custom-unclassified")
@@ -869,7 +872,7 @@ def _prepare_start_admission(
         initial_context.update(frozen.context)
     effective_leaves = review.active_leaves(stub_run)
     stub_run["leaves"] = effective_leaves
-    _bind_revision_target(admission_meta, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
+    _bind_revision_target(admission_meta, config, bundled.get("revise_from", slots.revision_target if slots else None), effective_leaves)
     _admission.validate_loop_controls(stub_run, effective_leaves)
     profiles.bind_workflow_budget(config, kind, default_concurrency=_review_concurrency(stub_run, previewed))
     benchmark_grant = config.get("loop", {}).get("benchmark")
@@ -1047,6 +1050,8 @@ def _write_admitted_acceptance_record(
         "manifest_digest": manifest_digest,
         "workspace_dir": admission.get("workspace_dir"),
         "acceptance_command": admission.get("acceptance_command"),
+        "measurement_contract_sha256": (canonical_sha256(admission["measurement_contract"])
+                                        if "measurement_contract" in admission else None),
         "slice_policy": admission.get("slice_policy"),
     }
     if len(canonical_json_bytes(acc_record)) > 65_536:
@@ -1147,7 +1152,8 @@ def start_run(
         staging.close()
         if not opts.auto_advance:
             return _after_transition(state, persisted)
-        ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
+        ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,
+                          measurement_provider=opts.measurement_provider)
         return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
         if run_dir is not None and not state_persisted:
@@ -1327,6 +1333,7 @@ def _prepare_advance_context(
     run_id: str,
     *,
     leaf_runner: LeafRunner | None = None,
+    measurement_provider: MeasurementProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> ExecContext:
@@ -1337,7 +1344,7 @@ def _prepare_advance_context(
     _grants.external_context(run_dir, run["initial_context"], verify=True)
     _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
     _progression.verify_benchmark_history(state, run_dir, run)
-    return ExecContext(state, run_dir, leaf_runner, clock, on_event)
+    return ExecContext(state, run_dir, leaf_runner, clock, on_event, measurement_provider=measurement_provider)
 
 
 def advance_run(
@@ -1345,11 +1352,13 @@ def advance_run(
     run_id: str,
     *,
     leaf_runner: LeafRunner | None = None,
+    measurement_provider: MeasurementProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
     """Continue a runnable Autopilot run until completion, checkpoint, or reconciliation."""
-    ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event)
+    ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event,
+                                   measurement_provider=measurement_provider)
     return _after_transition(state, _scheduler.drive_run(ctx, run_id))
 
 
@@ -1358,11 +1367,13 @@ def retry_failed_run(
     run_id: str,
     *,
     leaf_runner: LeafRunner | None = None,
+    measurement_provider: MeasurementProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
     """Retry failed read-only or authorized workspace Agent leaves in a failed Autopilot run while preserving verified siblings."""
-    ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event)
+    ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event,
+                                   measurement_provider=measurement_provider)
     return _after_transition(state, _scheduler.drive_run(ctx, run_id, retry_failed=True))
 
 
@@ -1456,6 +1467,7 @@ def set_checkpoint(
 
 def stop_run(
     state: State, run_id: str, *, reason: str | None = None, clock: ClockFn | None = None,
+    measurement_provider: MeasurementProvider | None = None,
 ) -> dict[str, Any]:
     """Explicitly register human STOP without blocking on an in-flight leaf."""
     run_dir = _store.run_dir(state, run_id)
@@ -1490,7 +1502,7 @@ def stop_run(
             return completed
     # STOP is durable before a provider or workspace writer is contacted. Recovery addresses saved IDs only.
     observed = _scheduler.refresh_tool_attempts(state, run, cancel=True)
-    observed.update(_scheduler.refresh_workspace_attempts(state, run, cancel=True))
+    observed.update(_scheduler.refresh_workspace_attempts(state, run, cancel=True, measurement_provider=measurement_provider))
     if archive_error is not None:
         raise archive_error
     return _finish_stop(state, run_dir, cleaned, observed)
@@ -1525,7 +1537,7 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
         for leaf in (run.get("leaves") or ())
     )
     active_tools = in_flight and (run.get("admission") or {}).get("tool_bindings")
-    if not (ws_recovery.has_pending_acceptance_artifacts(run_dir) or active_tools or has_active_workspace):
+    if not (run.get("pending_measurement") or ws_recovery.has_pending_acceptance_artifacts(run_dir) or active_tools or has_active_workspace):
         extra_event = _scheduler.observe_in_flight_for_stop(state, run)
         return _progression.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
     run.update(status="stopping", stop_reason=reason)
@@ -1709,7 +1721,8 @@ def decide_run(
     ctx: ExecContext | None = None
     for _attempt in range(3):
         directory, snapshot = _store.load_run_state(state, run_id)
-        ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
+        ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,
+                          measurement_provider=opts.measurement_provider)
         preverified_captures: dict[str, Any] | None = None
         final = (snapshot.get("pending_decision") or {}).get("kind") == "final_acceptance"
         if final and action in ("approve", "extend", "retry", *CARD_ACTIONS):

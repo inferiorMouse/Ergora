@@ -287,6 +287,7 @@ _SIBLING_BYTES = 600
 def normalize_diagnostic_signature(text: str) -> str:
     """Remove per-process context without splitting or lowercasing operative symbols."""
     stable = _DIAGNOSTIC_NOISE.sub(" ", unicodedata.normalize("NFKC", text))
+    stable = re.sub(r"""[`'"‘’“”]""", "", stable)
     stable = re.sub(r"\[[\s,:-]*\]|\([\s,:-]*\)", " ", stable)
     return " ".join(stable.split()).strip(" .,:|-")
 
@@ -295,13 +296,19 @@ def _keywords(text: str) -> dict[str, str]:
     return {word.casefold(): word for word in re.findall(r"\w+", text) if not word.isdecimal()}
 
 
-def _sibling_candidates(library: Path, signatures: set[str], words: set[str], hardware: set[str], excluded: str):
+def _sibling_candidates(library: Path, signatures: set[str], words: set[str], hardware: set[str],
+                        project: str, case_id: str | None):
     for _, record in _active_cases(_case_root(library), datetime.fromisoformat(now())):
         facts = record["applicability"]
-        if record["status"] != "verified" or (excluded and _normalize(facts.get("project", "")) == excluded):
+        if record["status"] != "verified":
+            continue
+        if record["id"] == case_id and (not project or _normalize(facts.get("project", "")) == project):
             continue
         diagnostics = [normalize_diagnostic_signature(item) for item in record["error_signatures"]]
-        exact = [item for item in diagnostics if item.casefold() in signatures]
+        # Case authors record the stable diagnostic, while a worker often adds
+        # a level, explanation or recovery advice on the same line.
+        exact = [item for item in diagnostics if item and any(
+            re.search(r"(?<!\w)" + re.escape(item.casefold()) + r"(?!\w)", line) for line in signatures)]
         terms = _keywords(" ".join([record["title"], *record["aliases"], facts.get("technology", ""), *diagnostics]))
         common = words.intersection(terms)
         if not common:
@@ -330,7 +337,7 @@ def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):
                 or not memory.valid_digest(item["sha256"]) or not re.fullmatch(r"\w+", item["keyword"])):
             raise ValueError("Invalid pinned sibling pointer")
         line = (f"[ADVISORY ONLY] {uri} sha256={item['sha256']} "
-                f"{item['keyword']} (different project/revision, verify locally)")
+                f"{item['keyword']} (check applicability and verify locally)")
         size = len(line.encode("utf-8"))
         if size <= remaining:
             yield item, line
@@ -342,8 +349,9 @@ def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):
 
 def sibling_pointers(library: Path, *, query_text: str = "", error_signatures: Iterable[str] = (),
                      hardware: str | None = None, exclude_project: str | None = None,
+                     exclude_case_id: str | None = None,
                      limit: int = _SIBLING_LIMIT, max_bytes: int = _SIBLING_BYTES) -> list[dict]:
-    """Select advisory references to freeze for a Mode-B actor, outside strict lesson applicability."""
+    """Exclude only an identified case. A project by itself can contain many sibling investigations."""
     if isinstance(error_signatures, str):
         error_signatures = (error_signatures,)
     signatures = {normalize_diagnostic_signature(line).casefold() for line in (*query_text.splitlines(), *error_signatures)}
@@ -351,7 +359,8 @@ def sibling_pointers(library: Path, *, query_text: str = "", error_signatures: I
     words = set(_keywords(" ".join(signatures)))
     if not words:
         return []
-    ranked = _sibling_candidates(library, signatures, words, set(_keywords(hardware or "")), _normalize(exclude_project or ""))
+    ranked = _sibling_candidates(library, signatures, words, set(_keywords(hardware or "")),
+                                 _normalize(exclude_project or ""), exclude_case_id)
     selected = (item for _, item in sorted(ranked, key=lambda pair: pair[0]))
     return [item for item, _ in _bounded_siblings(selected, limit, max_bytes)]
 

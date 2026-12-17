@@ -9,9 +9,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from ergora.identity import RUN_ID_RE as RUN_ID_RE
+from ergora.runtime.jobs import JobHandle
 from ergora.storage.state import State
 
 MAX_RUN_STATE_BYTES = 2_097_152
@@ -52,6 +53,24 @@ APPROVE_TOKENS = frozenset({"approve", "approved", "pass", "passed", "accept", "
 LeafRunner = Callable[[dict[str, Any]], dict[str, Any]]
 ClockFn = Callable[[], float]
 EventCallback = Callable[[dict[str, Any]], None]
+
+
+class MeasurementProvider(Protocol):
+    """Host-supplied collector. The writer never supplies a client, handle or receipt."""
+
+    provider: str
+
+    def submit(self, operation_key: str, contract: dict, configuration: bytes) -> JobHandle: ...
+
+    def lookup(self, operation_key: str) -> JobHandle | None: ...
+
+    def cancel(self, handle: JobHandle) -> dict | None:
+        """Confirm terminal state and cleanup by original operation key and UID, or return None."""
+        ...
+
+    def collect(self, handle: JobHandle, *, stop_requested: Callable[[], bool]) -> dict | None:
+        """Read back a terminal receipt and original UID, or return None while still pending."""
+        ...
 
 
 class AutopilotConflictError(ValueError):
@@ -97,6 +116,7 @@ class StartOptions:
     workspace_dir: Path | None = None
     acceptance_command: dict[str, Any] | None = None
     codex_config: str | None = None
+    measurement_provider: MeasurementProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +138,7 @@ class DecisionOptions:
     fallback_model: str | None = None
     slice_budget_waiver: str | None = None
     finding_adjudications: Sequence[dict[str, Any]] | None = None
+    measurement_provider: MeasurementProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +164,7 @@ class ExecContext:
     workspace_snapshot: tuple[dict[str, Any], str | None] | None = None
     preverified_captures: dict[str, Any] | None = None
     advance_fd: int | None = None
+    measurement_provider: MeasurementProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -183,7 +205,6 @@ class DispatchTicket:
     slice_policy: dict | None = None
     round_start_head: str | None = None
     require_repo_view: bool = False
-    required_coverage: bool = False
     result_schema: dict | None = None
     trial_review: bool = False
     evidence_report: bool = False
@@ -193,6 +214,7 @@ class DispatchTicket:
     acceptance_command: dict[str, Any] | None = None
     strip_commit_subjects: bool = False
     capture_reserve_seconds: float = 0.0
+    measurement_enabled: bool = False
     campaign_time: dict[str, float] | None = None
 
     @property
@@ -212,7 +234,6 @@ class RunVerificationPolicy:
     has_leaf_timeout_cap: bool = False
     mcp_identity: dict | None = None
     require_repo_view: bool = False
-    required_coverage: bool = False
     trial_review: bool = False
     evidence_report: bool = False
     public_audience: bool = False

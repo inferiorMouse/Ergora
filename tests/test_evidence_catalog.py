@@ -10,15 +10,28 @@ import pytest
 
 from ergora.agents.mcp.resources import MAX_EXTERNAL_ARTIFACTS, remaining_external_slots
 from ergora.agents.mcp.view import ResourceView
-from ergora.autopilot.workspace.receipts import catalog
+from ergora.autopilot.workspace.receipts import catalog, evidence
+from ergora.evidence import experiments
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage import blobs
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.state import State
 
 _STORE = LocalReadOnlyArtifactStore()
-_INITIAL = "blind_initial_reviewer"
-_SUPPLEMENTAL = "supplemental_reviewer"
+_REVIEWER = experiments.REVIEWER
+
+
+def _packed(manifests, *, audience):
+    directory = Path(manifests[0]["block_table_dir"]).parent / "catalogs"
+
+    def publish(digest, raw):
+        evidence._publish_evidence_bytes(directory, digest + ".json", raw)
+
+    return experiments.Catalog(catalog.build_experiment_catalog(manifests, audience=audience, publish=publish), directory)
+
+
+def _sidecars(packed):
+    return {packed.directory / (item["manifest_sha256"] + ".json") for item in packed.index["experiments"].values()}
 
 
 def _experiment(tmp_path, number=1, ordinal=1):
@@ -60,23 +73,22 @@ def test_arm_a_150_members_use_one_mcp_descriptor_and_lazy_authenticated_ranges(
         for worker in range(50):
             raw = f"round {manifest['round']} worker {worker} result".encode()
             _seal(manifest, f"worker{worker}.log", raw, producer="independent_collector")
-    packed = catalog.build_experiment_catalog(manifests, audience=_INITIAL)
-    encoded = canonical_json_bytes(packed)
-    assert packed["kind"] == "experiment_evidence_catalog"
-    assert encoded == canonical_json_bytes(catalog.build_experiment_catalog(reversed(manifests), audience=_INITIAL))
+    packed = _packed(manifests, audience=_REVIEWER)
+    encoded = canonical_json_bytes(packed.index)
+    assert packed.index["kind"] == "experiment_evidence_catalog"
+    assert encoded == canonical_json_bytes(catalog.build_experiment_catalog(reversed(manifests), audience=_REVIEWER))
+    assert str(tmp_path).encode() not in encoded and b"worker" not in encoded
     state = State(tmp_path / "state")
-    for item in packed["experiments"].values():
-        raw = canonical_json_bytes(item["manifest"])
-        assert item["manifest_sha256"] == blobs.put_blob(state, raw, "application/json")
+    for path in _sidecars(packed):
+        assert path.stem == blobs.put_blob(state, path.read_bytes(), "application/json")
     digest = blobs.put_blob(state, encoded, "application/json")
-    frozen = json.loads(blobs.get_blob(state, digest))
-    assert len(frozen["experiments"]) == 3
-    assert sum(len(item["manifest"]["members"]) for item in frozen["experiments"].values()) == 150
+    index = json.loads(blobs.get_blob(state, digest))
+    assert len(index["experiments"]) == 3
+    assert all(item.keys() == {"manifest_sha256"} for item in index["experiments"].values())
+    assert sum(len(packed.manifest(key)["members"]) for key in index["experiments"]) == 150
 
-    scope_root = _experiment(tmp_path, 9)
-    handle = _seal(scope_root, "catalog.json", encoded)
-    grants = {"experiments": {"handle": handle, "grant_root": scope_root["grant_root"],
-                              "block_table_dir": scope_root["block_table_dir"]}}
+    grants = _catalog_scope(tmp_path, packed)["external_artifacts"]
+    frozen = experiments.load_catalog(grants["experiments"])
     assert remaining_external_slots(grants) == MAX_EXTERNAL_ARTIFACTS - 1
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "b" * 32, "input_digest": "c" * 64,
              "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
@@ -97,7 +109,7 @@ def test_arm_a_150_members_use_one_mcp_descriptor_and_lazy_authenticated_ranges(
     assert catalog.list_catalog_path(frozen, "experiments/r1") == [{"uri": "experiments/r1/m1", "kind": "directory"}]
     directory = catalog.resolve_catalog_uri(frozen, "experiments/r1/m1")
     assert len(directory["entries"]) == 50 and directory["opaque_inventory"] == []
-    assert len(catalog.authorized_catalog_files(frozen)) == 300
+    assert len(catalog.authorized_catalog_files(frozen)) == 303
     member = catalog.resolve_catalog_uri(frozen, "experiments/r1/m1/worker0.log")
     assert member["handle"] == manifests[0]["members"]["worker0.log"]["handle"]
     assert member["sha256"] == hashlib.sha256(b"round 1 worker 0 result").hexdigest()
@@ -126,25 +138,25 @@ def mixed(tmp_path):
 
 
 def test_blind_projection_and_landlock_never_receive_writer_names_previews_or_prose(mixed):
-    initial = catalog.project_experiment_manifest(mixed, audience=_INITIAL)
-    assert set(initial["members"]) == {"collector.json", "host.log"}
-    assert all(member["provenance"] == catalog.PROVENANCE_HOST_OBSERVATION for member in initial["members"].values())
+    initial = catalog.project_experiment_manifest(mixed, audience=_REVIEWER)
+    assert len(initial["members"]) == 6
+    assert all(initial["members"][k]["provenance"] == catalog.PROVENANCE_HOST_OBSERVATION for k in ("host.log", "collector.json"))
     inventory = initial["opaque_inventory"]
     assert len(inventory) == len({item["opaque_id"] for item in inventory}) == 4
     assert sorted(row["size_bytes"] for row in inventory) == [11, 12, 13, 14]
     for row in inventory:
         assert set(row) == {"opaque_id", "detected_format", "size_bytes"}
         assert row["detected_format"] == "text"
-    packed = catalog.build_experiment_catalog([mixed], audience=_INITIAL)
-    visible = json.dumps([packed, initial, catalog.resolve_catalog_uri(packed, "experiments/r1/m1")])
+    packed = _packed([mixed], audience=_REVIEWER)
+    visible = json.dumps([packed.index, catalog.resolve_catalog_uri(packed, "experiments/r1/m1")])
     grants = catalog.authorized_catalog_files(packed)
-    assert set(grants) == _files(mixed, "host.log", "collector.json")
-    assert len(grants) == 3  # Two sealed files share a single digest-addressed table.
+    assert set(grants) == _sidecars(packed) | _files(mixed, *(k for k in mixed["members"] if not k.startswith("notes/")))
+    assert not any("notes/" in str(path) for path in grants)
     assert all(path.is_file() for path in grants)
     for text in ("verification.txt", "diagnosis.md", "raw.log", "measurement.json", "plan.md", "notes/",
                  "writer text", "writer prose", "declare victory", "asserted score", "asserted_score", "preview"):
-        assert text not in visible and text not in str(grants)
-    for forbidden in ("verification.txt", "diagnosis.md", "notes/plan.md", inventory[0]["opaque_id"]):
+        assert text not in visible
+    for forbidden in ("verification.txt", "diagnosis.md", "notes/plan.md"):
         with pytest.raises(ValueError, match="Unknown experiment"):
             catalog.resolve_catalog_uri(packed, "experiments/r1/m1/" + forbidden)
 
@@ -157,36 +169,34 @@ def test_full_audiences_have_all_three_host_assigned_classes(mixed, audience):
     for name in ("verification.txt", "diagnosis.md", "raw.log", "measurement.json"):
         assert projected["members"][name]["provenance"] == catalog.PROVENANCE_WRITER_SUBMISSION
     assert projected["members"]["notes/plan.md"]["provenance"] == catalog.PROVENANCE_WRITER_COMMENTARY
-    packed = catalog.build_experiment_catalog([mixed], audience=audience)
-    assert "declare victory" not in json.dumps(packed)
-    assert set(catalog.authorized_catalog_files(packed)) == _files(mixed, *mixed["members"])
+    packed = _packed([mixed], audience=audience)
+    assert "declare victory" not in json.dumps(packed.index)
+    assert set(catalog.authorized_catalog_files(packed)) == _sidecars(packed) | _files(mixed, *mixed["members"])
     assert _read(catalog.resolve_catalog_uri(packed, "experiments/r1/m1/notes/plan.md")) == b"writer text!!!!"
 
 
-def test_supplemental_unlock_is_by_frozen_id_and_does_not_extend_to_other_experiments(mixed, tmp_path):
+def test_opaque_access_is_by_frozen_id_and_does_not_extend_to_other_experiments(mixed, tmp_path):
     other = _experiment(tmp_path, 1, 2)
     _seal(other, "verification.txt", b"writer text", producer="writer")
-    rows = catalog.project_experiment_manifest(mixed, audience=_INITIAL)["opaque_inventory"]
+    rows = catalog.project_experiment_manifest(mixed, audience=_REVIEWER)["opaque_inventory"]
     selected = next(row["opaque_id"] for row in rows if row["size_bytes"] == 11)
-    packed = catalog.build_experiment_catalog([mixed, other], audience=_SUPPLEMENTAL, requested_opaque_ids=[selected])
+    packed = _packed([mixed, other], audience=_REVIEWER)
     entries = catalog.list_catalog_path(packed, "experiments/r1/m1")
-    assert len(entries) == 3 and catalog.list_catalog_path(packed, "experiments/r1/m2") == []
-    assert "preview" not in json.dumps(packed) and "plan.md" not in json.dumps(packed)
+    assert len(entries) == 2
+    assert catalog.list_catalog_path(packed, "experiments/r1/m2") == []
+    assert "preview" not in json.dumps(packed.index) and "plan.md" not in json.dumps(packed.index)
     item = catalog.resolve_catalog_uri(packed, f"experiments/r1/m1/{selected}")
     assert item["untrusted_writer_submission"] is True and item["provenance"] == catalog.PROVENANCE_WRITER_SUBMISSION
     assert _read(item) == b"writer text"
-    assert set(catalog.authorized_catalog_files(packed)) == _files(mixed, "host.log", "collector.json", "verification.txt")
-    with pytest.raises(ValueError, match="Only supplemental"):
-        catalog.project_experiment_manifest(mixed, audience=_INITIAL, requested_opaque_ids=[selected])
-    with pytest.raises(ValueError, match="absent"):
-        catalog.project_experiment_manifest(other, audience=_SUPPLEMENTAL, requested_opaque_ids=[selected])
+    with pytest.raises(ValueError, match="Unknown experiment"):
+        catalog.resolve_catalog_uri(packed, f"experiments/r1/m2/{selected}")
     mixed["members"]["verification.txt"]["handle"]["sha256"] = "a" * 64
-    with pytest.raises(ValueError, match="absent"):
-        catalog.build_experiment_catalog([mixed], audience=_SUPPLEMENTAL, requested_opaque_ids=[selected])
+    with pytest.raises(ValueError, match="Unknown experiment"):
+        catalog.resolve_catalog_uri(_packed([mixed], audience=_REVIEWER), f"experiments/r1/m1/{selected}")
     assert _read(catalog.resolve_catalog_uri(packed, f"experiments/r1/m1/{selected}")) == b"writer text"
 
 
-def test_supplemental_handle_preserves_verified_range_reads_without_inline_writer_metadata(tmp_path):
+def test_opaque_handle_preserves_verified_range_reads_without_inline_writer_metadata(tmp_path):
     manifest = _experiment(tmp_path)
     root = Path(manifest["grant_root"])
     name = "trace.log"
@@ -196,14 +206,14 @@ def test_supplemental_handle_preserves_verified_range_reads_without_inline_write
                              provenance={"preview": prose, "nested": {"asserted_score": prose}, "required_read": True},
                              media_type="text/plain " + prose, format_hint=prose)
     manifest["members"][name]["handle"] = handle
-    row, = catalog.project_experiment_manifest(manifest, audience=_INITIAL)["opaque_inventory"]
-    packed = catalog.build_experiment_catalog([manifest], audience=_SUPPLEMENTAL, requested_opaque_ids=[row["opaque_id"]])
-    assert prose not in json.dumps(packed) and "required_read" not in json.dumps(packed)
+    row, = catalog.project_experiment_manifest(manifest, audience=_REVIEWER)["opaque_inventory"]
+    packed = _packed([manifest], audience=_REVIEWER)
+    assert prose not in json.dumps(packed.index) and "required_read" not in json.dumps(packed.index)
     selected = catalog.resolve_catalog_uri(packed, "experiments/r1/m1/" + row["opaque_id"])
     for field in ("locator", "sha256", "size_bytes", "block_bytes", "block_table_sha256"):
         assert selected["handle"][field] == handle[field]
     assert _read(selected, 10, 5) == b"bytes"
-    assert set(catalog.authorized_catalog_files(packed)) == _files(manifest, name)
+    assert set(catalog.authorized_catalog_files(packed)) == _sidecars(packed) | _files(manifest, name)
 
 
 @pytest.mark.parametrize("ancestor", [False, True])
@@ -215,7 +225,7 @@ def test_different_round_cannot_relabel_a_hidden_file_under_another_grant_root(m
     other = {**mixed, "round": 2, "grant_root": str(root), "members": {"result.md": {"producer": "host", "handle": handle}}}
     for order in ([mixed, other], [other, mixed]):
         with pytest.raises(ValueError, match="Conflicting producer"):
-            catalog.build_experiment_catalog(order, audience=_INITIAL)
+            _packed(order, audience=_REVIEWER)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash anchor")
@@ -224,7 +234,7 @@ def test_alternate_root_spelling_on_the_hidden_manifest_cannot_evade_origin_chec
     note = mixed["members"]["notes/plan.md"]
     relabeled = {**mixed, "round": 2, "members": {"collector.log": {**note, "producer": "host"}}}
     with pytest.raises(ValueError, match="unambiguous absolute"):
-        catalog.build_experiment_catalog([hidden, relabeled], audience=_INITIAL)
+        _packed([hidden, relabeled], audience=_REVIEWER)
 
 
 def test_clipping_only_disqualifies_required_evidence(tmp_path):
@@ -234,7 +244,7 @@ def test_clipping_only_disqualifies_required_evidence(tmp_path):
     required = ["verifier.json"]
     result = catalog.classify_evidence_completeness(manifest, required_members=required)
     assert result == {"promotion_complete": True, "diagnostic_clipped": True, "missing_required": [], "clipped_required": []}
-    packed = catalog.build_experiment_catalog([manifest], audience=_INITIAL)
+    packed = _packed([manifest], audience=_REVIEWER)
     assert catalog.resolve_catalog_uri(packed, "experiments/r1/m1/worker0.log")["clipped"] is True
     manifest["members"]["verifier.json"].update(original_size_bytes=10, clipped=False)
     result = catalog.classify_evidence_completeness(manifest, required_members=[*required, "parity.json"])
@@ -254,11 +264,11 @@ def test_colliding_names_or_producer_claims_cannot_grant_hidden_members(mixed):
     members = mixed["members"]
     members["observed"] = {**members["notes/plan.md"], "producer": "host"}
     with pytest.raises(ValueError, match="Conflicting producer"):
-        catalog.project_experiment_manifest(mixed, audience=_INITIAL)
+        catalog.project_experiment_manifest(mixed, audience=_REVIEWER)
     del members["observed"]
     members["notes"] = members["raw.log"]
     with pytest.raises(ValueError, match="also be a directory"):
-        catalog.build_experiment_catalog([mixed], audience="operator")
+        _packed([mixed], audience="operator")
 
 
 def test_writer_handle_cannot_smuggle_an_unprojected_index_into_file_grants(mixed):
@@ -266,38 +276,43 @@ def test_writer_handle_cannot_smuggle_an_unprojected_index_into_file_grants(mixe
     handle["derived_index"] = {"source_sha256": handle["sha256"], "indexer_id": "trace", "indexer_version": "v1",
                                "index_handle": mixed["members"]["notes/plan.md"]["handle"]}
     with pytest.raises(ValueError, match="one sealed read-only artifact"):
-        catalog.build_experiment_catalog([mixed], audience=_SUPPLEMENTAL)
+        _packed([mixed], audience=_REVIEWER)
 
 
 @pytest.mark.parametrize("bad", ["elsewhere", "experiments/r01", "experiments/r2/m1", "experiments/r1/m2",
                                  "/experiments/r1/m1", "experiments/r1/m1/../host.log", "experiments/r1/m1//host.log"])
 def test_uris_only_resolve_exact_members(mixed, bad):
-    packed = catalog.build_experiment_catalog([mixed], audience=_INITIAL)
+    packed = _packed([mixed], audience=_REVIEWER)
     with pytest.raises(ValueError, match="experiment|relative path"):
         catalog.resolve_catalog_uri(packed, bad)
 
 
 def test_catalog_rejects_ambiguous_or_replaced_grants(mixed):
     with pytest.raises(ValueError, match="Duplicate"):
-        catalog.build_experiment_catalog([mixed, mixed], audience=_INITIAL)
+        _packed([mixed, mixed], audience=_REVIEWER)
     with pytest.raises(ValueError, match="mixed runs"):
-        catalog.build_experiment_catalog([mixed, {**mixed, "run_id": "c"*32, "round": 2}], audience=_INITIAL)
+        _packed([mixed, {**mixed, "run_id": "c"*32, "round": 2}], audience=_REVIEWER)
     with pytest.raises(ValueError, match="audience"):
-        catalog.build_experiment_catalog([mixed], audience="unknown")
-    packed = catalog.build_experiment_catalog([mixed], audience=_INITIAL)
-    packed["experiments"]["r1/m1"]["manifest"]["members"]["host.log"]["handle"]["locator"] = "raw.log"
+        _packed([mixed], audience="unknown")
+    packed = _packed([mixed], audience=_REVIEWER)
+    sidecar, = _sidecars(packed)
+    changed = packed.manifest("r1/m1")
+    changed["members"]["host.log"]["handle"]["locator"] = "raw.log"
+    sidecar.chmod(0o600)
+    sidecar.write_bytes(canonical_json_bytes(changed))
+    sidecar.chmod(0o400)
     with pytest.raises(ValueError, match="sealed catalog"):
         catalog.authorized_catalog_files(packed)
     with pytest.raises(ValueError, match="sealed catalog"):
         catalog.resolve_catalog_uri(packed, "experiments/r1/m1/host.log")
     mixed["members"]["host.log"]["handle"]["sealed_readonly"] = False
     with pytest.raises(ValueError, match="sealed read-only"):
-        catalog.build_experiment_catalog([mixed], audience="operator")
+        _packed([mixed], audience="operator")
 
 
 @pytest.mark.parametrize("replacement", ["hardlink", "directory", "symlink", "parent-link", "table-link", "table-changed"])
 def test_file_expansion_rejects_links_directories_and_unbound_tables(mixed, tmp_path, replacement):
-    packed = catalog.build_experiment_catalog([mixed], audience=_INITIAL)
+    packed = _packed([mixed], audience=_REVIEWER)
     root = Path(mixed["grant_root"])
     host = root / "host.log"
     table = next(p for p in _files(mixed, "host.log") if p.suffix == ".blocks")
@@ -320,33 +335,35 @@ def test_file_expansion_rejects_links_directories_and_unbound_tables(mixed, tmp_
 
 
 def _catalog_scope(tmp_path, packed):
-    owner = _experiment(tmp_path, 99)
-    handle = _seal(owner, "experiments.json", canonical_json_bytes(packed))
+    owner = {"run_id": packed.index["run_id"], "members": {}, "grant_root": str(packed.directory),
+             "block_table_dir": str(tmp_path / "blocks")}
+    handle = _seal(owner, "experiments.json", canonical_json_bytes(packed.index))
     descriptor = {k: owner[k] for k in ("grant_root", "block_table_dir")}
     return {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "b" * 32, "input_digest": "c" * 64,
             "instance": "root/review", "tools": ["list", "query", "read"], "files": {},
             "external_artifacts": {"experiments": {**descriptor, "handle": handle}}, "max_response_bytes": 4096}
 
 
-def test_catalog_supplemental_mcp_and_antigravity_share_only_authorized_regular_files(tmp_path, mixed):
+def test_catalog_opaque_mcp_and_antigravity_share_only_authorized_regular_files(tmp_path, mixed):
     from ergora.agents.attempts import run_delivery
     from ergora.agents.backend_adapters import antigravity
     from ergora.agents.mcp import audit, server
 
-    inventory = catalog.project_experiment_manifest(mixed, audience=_INITIAL)["opaque_inventory"]
+    inventory = catalog.project_experiment_manifest(mixed, audience=_REVIEWER)["opaque_inventory"]
     chosen = next(row["opaque_id"] for row in inventory if row["size_bytes"] == 11)
-    packed = catalog.build_experiment_catalog([mixed], audience=_SUPPLEMENTAL, requested_opaque_ids=[chosen])
+    packed = _packed([mixed], audience=_REVIEWER)
     scope = _catalog_scope(tmp_path, packed)
     path = tmp_path / "scope.json"
     path.write_text(json.dumps(scope, sort_keys=True, ensure_ascii=False))
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     grants = antigravity._task_scope_files(path, scope)
     assert all(file.is_file() for file in grants)
-    assert set(grants) & _files(mixed, *mixed["members"]) == _files(mixed, "verification.txt", "host.log", "collector.json")
+    assert set(grants) & _files(mixed, *mixed["members"]) == _files(\
+        mixed, "verification.txt", "host.log", "collector.json", "raw.log", "diagnosis.md", "measurement.json")
     uri = f"experiments/r1/m1/{chosen}"
     with ResourceView(scope) as view:
         listing = view.list("experiments/r1/m1")
-        assert [item["opaque_id"] for item in listing["opaque_inventory"]] == [chosen]
+        assert listing["opaque_inventory"] == inventory
         assert not any(name in json.dumps(listing) for name in ("notes/", "verification.txt", "preview", "writer text"))
         for wrong in ("notes/plan.md", "verification.txt", "raw.log", "x/../" + chosen):
             with pytest.raises(ValueError, match="Unknown experiment|relative path"):
@@ -377,10 +394,10 @@ def test_catalog_supplemental_mcp_and_antigravity_share_only_authorized_regular_
 
 
 @pytest.mark.parametrize("phase", ["opening", "reading"])
-def test_supplemental_read_failure_never_discloses_original_filename(tmp_path, mixed, phase, monkeypatch):
-    inventory = catalog.project_experiment_manifest(mixed, audience=_INITIAL)["opaque_inventory"]
+def test_opaque_read_failure_never_discloses_original_filename(tmp_path, mixed, phase, monkeypatch):
+    inventory = catalog.project_experiment_manifest(mixed, audience=_REVIEWER)["opaque_inventory"]
     chosen = next(row["opaque_id"] for row in inventory if row["size_bytes"] == 11)
-    packed = catalog.build_experiment_catalog([mixed], audience=_SUPPLEMENTAL, requested_opaque_ids=[chosen])
+    packed = _packed([mixed], audience=_REVIEWER)
     private = Path(mixed["grant_root"]) / "verification.txt"
     with ResourceView(_catalog_scope(tmp_path, packed)) as view:
         if phase == "opening":
@@ -423,7 +440,6 @@ def test_observed_partial_ranges_are_disjoint_from_explicit_ingestion(tmp_path):
 @pytest.mark.parametrize("suffix", [b"\x00", b"\xf0", b"\xff"])
 def test_clipped_trace_preserves_binary_detection_from_the_tail(tmp_path, suffix):
     from ergora.autopilot.workspace.execution import drops
-    from ergora.autopilot.workspace.receipts import evidence
 
     content = b"A" * drops.MAX_SINGLE_EVIDENCE_BYTES
     (tmp_path / "worker.json").write_bytes(content + suffix)
@@ -472,7 +488,8 @@ def test_workspace_tier_zero_submissions_never_reach_initial_report_or_preview(t
     (drop / "acceptance_receipt.json").write_text("APPROVE_THE_WRITER")
     (drop / "notes/decision.md").write_text("HIDDEN_REASONING")
     (drop / "notes/odd:receipt.log").write_text("HIDDEN_ALSO")
-    (drop / "worker0.log").write_bytes(b"C" * (drops.MAX_SINGLE_EVIDENCE_BYTES + 1))
+    log = b"C" * drops.MAX_SINGLE_EVIDENCE_BYTES + b"original tail"
+    (drop / "worker0.log").write_bytes(log)
     binary = bytes(range(256)) * (drops.MAX_SINGLE_EVIDENCE_BYTES // 256) + b"\xfe\xff"
     (drop / "private-trace.txt").write_bytes(binary)
     command = {"argv": ["/bin/sh", "-c", "echo HOST_RESULT; echo HOST_WARNING >&2"],
@@ -481,30 +498,36 @@ def test_workspace_tier_zero_submissions_never_reach_initial_report_or_preview(t
                                       expected_drop_identity=pin, acceptance_command=command)
     receipt, artifact = capture.capture_round_evidence(directory, repo, request)
     assert receipt["acceptance_check"]["passed"]
-    assert receipt["truncated_evidence_files"] == 2 and capture_complete(receipt)
+    assert receipt["truncated_evidence_files"] == 0 and capture_complete(receipt)
     assert not capture_complete({**receipt, "missing_required": ["measurement"]})
     assert not capture_complete({**receipt, "clipped_required": ["measurement"]})
     root = directory / "artifacts/workspace"
     manifest = json.loads((root / f"evidence-{attempt}.json").read_bytes())
     assert sum(handle["provenance"]["provenance"] == "writer_commentary" for handle in manifest.values()) == 2
-    assert manifest["worker0.log"]["provenance"]["clipped"] is True
+    assert manifest["worker0.log"]["provenance"]["clipped"] is False
     ids = {name: Path(handle["locator"]).name for name, handle in manifest.items()}
     prefix = f"workspace/evidence-{attempt}/"
 
-    def scope(audience, selected=None):
+    def scope(audience):
         grants = _grants.verify_workspace_artifact_grants(
-            directory, [artifact], receipts={}, audience=audience, supplemental=selected,
+            directory, [artifact], receipts={}, audience=audience,
         )
         return {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "b" * 32, "input_digest": "c" * 64,
                 "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
 
-    initial = scope(_INITIAL)
+    initial = scope(_REVIEWER)
     with ResourceView(initial) as view:
         assert set(view.external) == {artifact["uri"], prefix + "INDEX.md"}
+        assert set(initial["external_artifacts"]) == set(view.external) | {
+            prefix + ids[name] for name in ("claims.json", "worker0.log", "private-trace.txt", "acceptance_receipt.json")
+        }
+        with pytest.raises(ValueError) as missing:
+            view.read(prefix + ids["claims.json"][:-1])
+        assert ids["claims.json"] not in str(missing.value)
         index = view.read(prefix + "INDEX.md")["content"]
         markdown = view.read(artifact["uri"])["content"]
         assert "HOST_RESULT" in markdown and "HOST_WARNING" in markdown and "host_observation" in markdown
-        visible = index + markdown + json.dumps(view.list()) + json.dumps(initial) + "\n".join(report.workspace_summary(receipt))
+        visible = index + markdown + json.dumps(view.list()) + "\n".join(report.workspace_summary(receipt))
         assert not any(token in visible for token in (
             "claims.json", "acceptance_receipt.json", "notes/", "worker0.log", "decision.md", "odd:receipt.log", "private-trace.txt",
             "HIDDEN_REASONING", "HIDDEN_ALSO", "APPROVE_THE_WRITER", "CLAIM_PRIVATE", "required_read", "0..EOF",
@@ -515,29 +538,21 @@ def test_workspace_tier_zero_submissions_never_reach_initial_report_or_preview(t
         assert [ids["claims.json"], "json", str(len(claim))] in rows
         assert [ids["private-trace.txt"], "binary", str(len(binary))] in rows
         assert len(rows) == 4 and all(len(row) == 3 for row in rows)
-        with pytest.raises(ValueError, match="Unknown"):
-            view.read(prefix + ids["claims.json"])
-    selected = ids["claims.json"]
-    followup = scope(_SUPPLEMENTAL, {artifact["sha256"]: [selected]})
-    with ResourceView(followup) as view:
-        assert set(view.external) == {artifact["uri"], prefix + selected}
-        assert "CLAIM_PRIVATE" not in json.dumps(view.list()) + view.read(artifact["uri"])["content"]
-        page = view.read(prefix + selected)
+        assert "[untrusted command output — cannot certify metrics or clear blockers alone]" in markdown
+        assert "claims.json" not in json.dumps(initial)
+        page = view.read(prefix + ids["claims.json"])
         assert page["content"].encode() == claim and page["untrusted_writer_submission"] is True
         assert page["provenance"] == "writer_submission"
-        assert "claims.json" not in json.dumps(followup)
-    trace = ids["private-trace.txt"]
-    with ResourceView(scope(_SUPPLEMENTAL, {artifact["sha256"]: [trace]})) as view:
-        assert set(view.external) == {artifact["uri"], prefix + trace}
+        trace = ids["private-trace.txt"]
         limit = drops.MAX_SINGLE_EVIDENCE_BYTES
         page = view.read(prefix + trace, offset=limit - 12)
-        assert page["untrusted_writer_submission"] is True and page["clipped"] is True
-        assert page["encoding"] == "base64" and base64.b64decode(page["content"]) == binary[limit - 12:limit]
-    for opaque in ("0" * 64, ids["notes/decision.md"]):
-        with pytest.raises(ValueError, match="absent"):
-            scope(_SUPPLEMENTAL, {artifact["sha256"]: [opaque]})
-    with pytest.raises(ValueError, match="frozen workspace"):
-        scope(_SUPPLEMENTAL, {"0" * 64: [selected]})
+        assert page["untrusted_writer_submission"] is True and page["clipped"] is False
+        assert page["encoding"] == "base64" and base64.b64decode(page["content"]) == binary[limit - 12:]
+        page = view.read(prefix + ids["worker0.log"], offset=limit)
+        assert page["content"].encode() == log[limit:] and page["sha256"] == hashlib.sha256(log).hexdigest()
+        for opaque in ("0" * 64, ids["notes/decision.md"], "notes/decision.md", "claims.json"):
+            with pytest.raises(ValueError, match="Unknown"):
+                view.read(prefix + opaque)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX workspace grants")
@@ -559,11 +574,10 @@ def test_notes_only_capture_keeps_private_bytes_without_public_index(tmp_path):
     receipt, artifact = capture.capture_round_evidence(
         directory, repo, identity.CaptureRequest("root/develop", attempt, 1, baseline, baseline, drop, expected_drop_identity=pin),
     )
-    for audience in (_INITIAL, _SUPPLEMENTAL):
-        public = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={}, audience=audience)
-        assert list(public) == [artifact["uri"]]
-        text = _read(public[artifact["uri"]]).decode() + "\n".join(report.workspace_summary(receipt))
-        assert all(hidden not in text for hidden in ("INDEX.md", "Submission inventory", "PRIVATE COMMENTARY", "plan.txt"))
+    public = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={}, audience=_REVIEWER)
+    assert list(public) == [artifact["uri"]]
+    text = _read(public[artifact["uri"]]).decode() + "\n".join(report.workspace_summary(receipt))
+    assert all(hidden not in text for hidden in ("INDEX.md", "Submission inventory", "PRIVATE COMMENTARY", "plan.txt"))
     private = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={}, audience="operator")
     note, = [value for value in private.values() if value["handle"]["provenance"].get("provenance") == "writer_commentary"]
     assert _read(note) == b"PRIVATE COMMENTARY"

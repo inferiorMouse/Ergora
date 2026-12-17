@@ -10,7 +10,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import ergora.agents.mcp.audit as mcp_audit
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
@@ -69,13 +68,9 @@ def _leaf_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | Non
         if ticket.trial_review or ticket.mode == "task-mcp":
             try:
                 _agent_receipts.validate_review_delivery(result, ticket.leaf["role"], ticket, delivery)
-            except (mcp_audit.IncompleteResourceCoverageError, _agent_receipts.InvalidTrialFeedbackError) as error:
-                kind = (
-                    mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY
-                    if isinstance(error, mcp_audit.IncompleteResourceCoverageError)
-                    else _agent_receipts.INVALID_TRIAL_FEEDBACK
-                )
-                return {"failure_kind": kind, "error": str(error), "diagnostic": error.diagnostic()}
+            except _agent_receipts.InvalidTrialFeedbackError as error:
+                return {"failure_kind": _agent_receipts.INVALID_TRIAL_FEEDBACK, "error": str(error),
+                        "diagnostic": error.diagnostic()}
         if ticket.workspace_dir is not None:
             try:
                 external_ops.extract_agent_external_wait(result)
@@ -233,6 +228,7 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
         elapsed_seconds=_extract_observed_elapsed_seconds(observed),
     )
     if target.policy is not None and target.policy.allow_external_wait:
+        outcome = replace(outcome, trial_fields=_agent_receipts.trial_observations(result_document))
         return apply_external_wait(outcome, result_document)
     return outcome
 
@@ -347,7 +343,6 @@ def _verify_succeeded_with_mcp_reads(
                     verdict=outcome.verdict,
                     require_repo_view=require_repo_view,
                     repo_view_granted=repo_granted,
-                    required_coverage=bool(target.policy and target.policy.required_coverage),
                     trial=validated_trial,
                 )
                 if validated_trial is not None:

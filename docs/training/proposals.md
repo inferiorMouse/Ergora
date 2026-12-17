@@ -31,10 +31,10 @@ For each intervention, record its source or measurement evidence, invariants, bu
 ## Source-anchored flow maps
 
 ```bash
-ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE" --leaf-skill root/plan=ergora-training-flow-map
+ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE" --leaf-skill root/execute=ergora-training-flow-map
 ```
 
-Select `training-optimization-loop` in the profile. The planner traces algorithm, dependencies and state lifetimes. A formal map port still requires both original digests.
+Select `training-optimization-loop` in the profile. The executor traces algorithm, dependencies and state lifetimes. A formal map port still requires both original digests.
 
 ## Organize complete proposals around bottlenecks
 

@@ -424,8 +424,8 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path) -> list[dict]:
     facts = scope.get("applicability") or {}
     hardware = extra.get("hardware") or facts.get("hardware") or facts.get("platform")
     try:
-        return shared_cases.sibling_pointers(library, query_text=query, error_signatures=signatures, hardware=str(hardware or ""),
-                                             exclude_project=run["project"], limit=3, max_bytes=600)
+        return shared_cases.sibling_pointers(library, query_text=query, error_signatures=signatures,
+                                             hardware=str(hardware or ""))
     except (OSError, ValueError) as error:
         # A broken optional library must not stop an authorized actor. Original
         # artifact authentication above remains mandatory and is never suppressed.
@@ -508,8 +508,46 @@ def _context_lines(
     ):
         lines.extend(["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
     lines.extend(_context_file_lines(run, path, projection=projection))
-    if _views.is_round_planner(run, leaf):
-        lines.extend(_projections.planner_ledger_lines(run, leaf, dispatch_round or run["round"]))
+    node = _round_node_states(run, dispatch_round).get(path, {})
+    if node.get("experiment_catalog"):
+        lines.append("Task MCP: list experiments/ for sealed evidence by round and measurement. "
+                     "Read the host receipt or selected untrusted raw bytes as needed.")
+    if (resume := node.get("resume_handle")) and _projections.mode_b_actor(run, leaf, projection):
+        lines.append(f"Task MCP: continuation/resume.json contains this sprint's hypotheses, ruled-out paths "
+                     f"and operator resolutions (SHA-256 {resume['sha256']}).")
+    if run["admission"].get("measurement_contract") and (slots := trial_slots(run)) and path in (slots.writer, slots.reviewer):
+        lines.append("Optional assumption_challenge fields are subject (admitted comparison rule ID), contract_sha256, "
+                     "claim, evidence_refs (authenticated contradictory control digests) and requested_change. "
+                     "Cite the held receipt as salvageable_candidate.measurement_ref. Prose alone is advisory.")
+    if (slots := trial_slots(run)) and slots.reviewer == path:
+        lines.extend(["", 'Trial review artifacts.response must encode one JSON object with candidate_disposition '
+                      '(advance_incumbent, discard_to_incumbent or diagnostic_only for unchanged HEAD), '
+                      'measurement_ref (host measurement_sha256, or null without a measurement for non-advancement), '
+                      'measured_delta_summary (up to 2048 characters) and falsified_constraints '
+                      '(array of strings or hypothesis/observation pairs, up to 2048 bytes each). '
+                      'Limit the response to 32768 bytes. Use request-changes for a verified gain below the target.'])
+        writer = _round_node_states(run, dispatch_round).get(slots.writer) or {}
+        receipt = writer.get("workspace_receipt") or {}
+        current = (receipt.get("acceptance_check") or {}).get("measurement_ref")
+        for shot in _round_snapshot(run, dispatch_round).get("trial_measurements", ()):
+            if shot["measurement_ref"] == current and shot.get("control_refs"):
+                lines.append(f"Contract {shot['contract_sha256']} control_refs={json.dumps(shot['control_refs'], sort_keys=True)}")
+        for revision in run.get("contract_revisions", ()):
+            if (revision["measurement_ref"] == current and not revision["grade"]["needs_remeasurement"]
+                    and not any(d["decision_id"] == revision["decision_id"] and d["decision_card"]["original_attempt"] == attempt_run_id
+                                for d in run["decision_history"])):
+                lines.append(f"Host regrade {revision['revision_sha256']} {json.dumps(revision['grade'], sort_keys=True)}")
+        if receipt.get("round_end_head") and receipt.get("round_end_head") == receipt.get("round_start_head"):
+            for item in reversed(run.get("round_history", ())):
+                settled = item.get("settlement") or {}
+                if (item["round"] < (dispatch_round or run["round"]) and settled.get("candidate_disposition") == "advance_incumbent"
+                        and settled["measured_candidate"] == receipt["round_start_head"]):
+                    lines.append(f"Unchanged delivery audit of {settled['measured_candidate']} against original comparator "
+                                 f"{settled['comparator_commit']}, measurement_sha256={settled['measurement_ref']}. "
+                                 "No new gain against self.")
+                    break
+    if _views.receives_trial_ledger(run, leaf):
+        lines.extend(_projections.trial_ledger_lines(run, leaf, dispatch_round or run["round"], attempt_id=attempt_run_id))
     refreshed = _views.planning_inputs(run, leaf, dispatch_round).view_ref
     view = refreshed or (None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view"))
     if not projection.strip_repo_view and view and not ws_identity.workspace_authorized(run["config"], leaf) and any(

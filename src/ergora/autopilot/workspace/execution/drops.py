@@ -159,7 +159,7 @@ def _read_bounded_stream(
     max_bytes: int = MAX_SINGLE_EVIDENCE_BYTES,
 ) -> tuple[bytes, str]:
     """Keep exact bytes for complete drops and binary prefixes. Only text logs get a head/tail preview."""
-    limit = max(0, min(MAX_SINGLE_EVIDENCE_BYTES, max_bytes))
+    limit = max(0, min(ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES, max_bytes))
     prefix = stream.read(min(size, limit))
     if len(prefix) != min(size, limit):
         raise ValueError("Workspace evidence ended before its observed size")
@@ -485,6 +485,9 @@ def _walk_drop_files(
     selected = _discover(root, root_fd, deadline, stop_requested, result)
     # Phase 2: reopen selected files via pinned root, verify identity, and enforce byte budget before materializing.
     remaining_bytes = max(0, byte_budget) if byte_budget is not None else None
+    # Opaque reads can page a whole log even when it exceeds the default
+    # diagnostic sample. Sample only when all selected files cannot fit.
+    fits = remaining_bytes is not None and sum(item.size for item in selected) <= remaining_bytes
     for item in selected:
         ws_identity._check_capture_controls(deadline, stop_requested)
         sanitized = _sanitize_drop_rel(item.rel)
@@ -492,7 +495,9 @@ def _walk_drop_files(
             result.omitted_by_budget += 1
             result.limit_reached = True
             continue
-        read_limit = remaining_bytes if remaining_bytes is not None else MAX_SINGLE_EVIDENCE_BYTES
+        read_limit = item.size if fits else MAX_SINGLE_EVIDENCE_BYTES
+        if remaining_bytes is not None:
+            read_limit = min(read_limit, remaining_bytes)
         try:
             body, detected = _read_discovered_drop_file(root, root_fd, item, max_bytes=read_limit)
         except (OSError, ValueError):

@@ -406,7 +406,7 @@ class TestAcceptanceCommand:
         run_dir = sandboxed.state.root / "autopilot" / "runs" / run["run_id"]
         text = (run_dir / "artifacts" / uri).read_text(encoding="utf-8")
         assert "SECRET_OUT" not in text
-        assert "## Host Acceptance Command Stdout" not in text
+        assert "## Acceptance Command Stdout" not in text
 
     @pytest.mark.parametrize("writable", [False, True], ids=["sandbox-denial", "post-run-check"])
     def test_checkout_mutation_blocks_approval(self, sandboxed, monkeypatch, writable):
@@ -1023,12 +1023,12 @@ def test_acceptance_command_wall_timeout_seals_capture_ignored_files_and_pgid_cl
     assert receipt_pg["acceptance_check"]["passed"] is True
     art_path = run_dir / "artifacts" / receipt_pg["artifact_uri"]
     art_body = art_path.read_text(encoding="utf-8")
-    lines = ws_capture.render_workspace_receipt_lines(receipt_pg)
+    lines = ws_report.workspace_summary(receipt_pg)
     assert any("Host Acceptance Command: passed=True" in line for line in lines)
     assert pid_file.exists() is False  # Child pid was written inside isolated TMPDIR scratch and cleaned up.
-    assert "## Host Acceptance Command Stdout" in art_body
+    assert "## Acceptance Command Stdout [untrusted command output" in art_body
     # Confirm the lingering 60s child process was terminated before capture returned.
-    child_pid = int(art_body.split("## Host Acceptance Command Stdout\n```text\n", 1)[1].split("\n", 1)[0].strip())
+    child_pid = int(art_body.split("## Acceptance Command Stdout", 1)[1].splitlines()[2])
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
 
@@ -1468,7 +1468,7 @@ def test_acceptance_rejects_hidden_changes_reaps_descendants_and_seals_after_dea
     assert receipt_sid["acceptance_check"]["passed"] is True
     assert receipt_sid["acceptance_check"].get("cleanup_confirmed", True) is True
     art_body = (run_dir / "artifacts" / receipt_sid["artifact_uri"]).read_text(encoding="utf-8")
-    sid_pid = int(art_body.split("## Host Acceptance Command Stdout\n```text\n", 1)[1].split("\n", 1)[0].strip())
+    sid_pid = int(art_body.split("## Acceptance Command Stdout", 1)[1].splitlines()[2])
     with pytest.raises(ProcessLookupError):
         os.kill(sid_pid, 0)
 
@@ -1503,7 +1503,7 @@ def test_acceptance_rejects_hidden_changes_reaps_descendants_and_seals_after_dea
         assert receipt_post.get("workspace_repo_view") is None
         assert receipt_post["workspace_repo_view_skipped"] == "wall_timeout"
 
-    unverified_lines = ws_capture.render_workspace_receipt_lines(
+    unverified_lines = ws_report.workspace_summary(
         {
             "round": 1,
             "round_start_head": head,
@@ -1520,7 +1520,8 @@ def test_acceptance_rejects_hidden_changes_reaps_descendants_and_seals_after_dea
             "acceptance_check": {"executed": True, "passed": False, "exit_code": 0, "reason": "post_status_failed"},
         }
     )
-    assert any("(UNVERIFIED" in line for line in unverified_lines)
+    assert any("UNVERIFIED" in line for line in unverified_lines)
+    assert not any("(clean)" in line for line in unverified_lines)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX permissions and Linux workspace recovery")

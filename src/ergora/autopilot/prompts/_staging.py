@@ -31,8 +31,10 @@ def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict,
     node = run["node_states"][leaf["path"]]
     if (grant := node.get("timeout_grant")) and grant["round"] == run["round"]:
         hard = max(0.0, min(hard, grant["deadline"] - measure_tick(ctx.clock), grant["deadline_epoch"] - current_epoch(ctx.clock)))
-    if trial_writer and "sprint_budget" in run:
-        hard = min(hard, profiles.remaining_sprint_seconds(run["sprint_budget"]))
+    owner = profiles.writer_budget_owner(run, leaf["path"])
+    if "sprint_budget" in owner:
+        active = max(0.0, measure_tick(ctx.clock) - window_started) if window_started is not None else 0.0
+        hard = min(hard, max(0.0, profiles.remaining_sprint_seconds(owner["sprint_budget"]) - active))
     downstream = None
     review_cap = None
     ancestors = graph_contracts.ancestors_map(run["leaves"])
@@ -56,6 +58,9 @@ def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict,
     node["campaign_time"] = profiles.writer_reservation(
         remaining, hard, downstream=downstream, trial_review_cap=review_cap, acceptance_seconds=acceptance.get("timeout_seconds", 0),
     )
+    if "sprint_budget" not in owner:
+        reserved = node["campaign_time"]["downstream_verification_reserve_seconds"]
+        owner["sprint_budget"] = profiles.sprint_budget(max(0.0, min(hard, remaining - reserved)))
 
 
 def _cleanup_staged_input_dirs(staged_dirs: list[Path], run: dict[str, Any], initial_input_seq: int) -> None:
@@ -78,7 +83,7 @@ def _refresh_workspace_retry_context(
         ws_ident, curr_head = workspace_snapshot
         ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
         ws_identity.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
-    elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+    elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["admission"].get("acceptance_command")):
         ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
         curr_head = None
     else:

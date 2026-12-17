@@ -3037,7 +3037,7 @@ def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(t
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
-def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
+def test_revision_feedback_and_operator_notes_replay_at_their_original_round(tmp_path):
 
     state, repo, head = _forge_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
@@ -3064,31 +3064,22 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
     author_r2 = seen_tasks[(2, author_path)]
     reviewer_r2 = seen_tasks[(2, reviewer_path)]
 
-    # Round 1 has no revision feedback guard
-    assert _projections.AUTHOR_REVISION_GUARD not in author_r1
-    assert _projections.REVIEWER_REVISION_GUARD not in seen_tasks[(1, reviewer_path)]
-    # Round 2 injects role-specific guards alongside independent-reviewer notes
-    assert _projections.AUTHOR_REVISION_GUARD in author_r2
-    assert _projections.REVIEWER_REVISION_GUARD not in author_r2
-    assert _projections.REVIEWER_REVISION_GUARD in reviewer_r2
-    assert _projections.AUTHOR_REVISION_GUARD not in reviewer_r2
+    assert "round 1 verdict" not in author_r1
+    assert "round 1 verdict" in author_r2
+    assert "round 2 verdict" not in reviewer_r2
 
-    # Prefix verifier still accepts Round-2 guarded tasks; operator-only / loop-feedback notes stay unguarded
     author_leaf = next(item for item in run["leaves"] if item["path"] == author_path)
     reviewer_leaf = next(item for item in run["leaves"] if item["path"] == reviewer_path)
     _tasks.verify_leaf_task_prefix(seen_tasks[(2, author_path)].encode("utf-8"), run, author_leaf, 2, [])
     upstream_sample = ["", _tasks.UPSTREAM_HEADING, f"- {author_path}: round 2 proposal"]
     rev_built = _tasks.build_leaf_task(run, reviewer_leaf, upstream=upstream_sample)
-    assert _projections.REVIEWER_REVISION_GUARD in rev_built.content.decode("utf-8")
     _tasks.verify_leaf_task_prefix(rev_built.content, run, reviewer_leaf, 2, upstream_sample)
 
     for source in ("operator-checkpoint", "loop-feedback"):
         non_rev = {**run, "feedback_notes": [{"round": 2, "source": source, "note": "Keep strict cap"}]}
         rendered = _tasks.build_leaf_task(non_rev, author_leaf).content.decode("utf-8")
-        assert _projections.AUTHOR_REVISION_GUARD not in rendered
         assert f"[round 2 / {source}] Keep strict cap" in rendered
 
-    # Operator-triggered Round 3 lifts reviewer scope freeze while retaining author guard for historical reviewer notes
     op_round3 = {
         **run,
         "round": 3,
@@ -3097,9 +3088,9 @@ def test_independent_reviewer_revision_guards_for_author_and_reviewer(tmp_path):
             {"round": 3, "source": "operator-acceptance", "note": "Add new requirement"},
         ],
     }
-    assert _projections.REVIEWER_REVISION_GUARD not in _tasks.build_leaf_task(op_round3, reviewer_leaf).content.decode("utf-8")
-    assert _projections.AUTHOR_REVISION_GUARD in _tasks.build_leaf_task(op_round3, author_leaf).content.decode("utf-8")
-    assert _projections.reviewer_feedback_guard(author_leaf, run["feedback_notes"], 2, receipt_backed=True) is None
+    for leaf in (author_leaf, reviewer_leaf):
+        content = _tasks.build_leaf_task(op_round3, leaf).content.decode("utf-8")
+        assert "[round 3 / operator-acceptance] Add new requirement" in content
 
 
 def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
@@ -3383,8 +3374,6 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     assert run["config"]["budget"]["max_rounds"] == 6
     assert run["config"]["budget"]["leaf_timeout_seconds"] == 2400
     assert "checkout.py:1 duplicates pricing.py:1 normalize_currency." in seen_tasks[(2, "root/develop")]
-    assert _projections.AUTHOR_REVISION_GUARD in seen_tasks[(2, "root/develop")]
-    assert _projections.REVIEWER_REVISION_GUARD in seen_tasks[(2, "root/review")]
 
     # Downstream reviewer automatically gets both workspace/ws-*.md and frozen repo/ at round_end_head.
     run_dir = _store.run_dir(state, run["run_id"])

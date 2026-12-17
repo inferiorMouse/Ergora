@@ -13,12 +13,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from ergora.autopilot.workspace.execution import supervision as ws_supervision
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.identity import sha256
 from ergora.runtime import landlock
 from ergora.runtime.process import windows_job
 from ergora.storage.assets import fixed_file
@@ -97,6 +98,13 @@ def verifier_script_index(argv: list[str]) -> int:
     return 3 if argv[2:3] == ["-B"] else 2
 
 
+def pinned_offline_verifier(command: dict) -> bool:
+    """The relaxed ABI floor is reserved for the host interpreter and pinned isolated script."""
+    argv = command.get("argv")
+    return (sha256(command.get("verifier_sha256")) and isinstance(argv, list)
+            and len(argv) >= 4 and argv[:3] == [sys.executable, "-I", "-B"])
+
+
 def measurement_verifier_digest(
     argv: list[str], workspace: Path, *, stage: Path | None = None, request: ws_identity.CaptureRequest | None = None,
 ) -> str | None:
@@ -146,20 +154,50 @@ class AcceptanceLaunch:
     measurement_contract: Path | None = None
     measurement_receipt: Path | None = None
 
+    def offline(self, argv: list[str]) -> bool:
+        spec = self.request.acceptance_command or {}
+        if not pinned_offline_verifier(spec) or self.measurement_contract is None:
+            return False
+        script = self.policy_dir / "verifier.py"
+        if self.verifier != script or argv != [*spec["argv"][:3], str(script), *spec["argv"][4:]]:
+            raise ValueError("Offline verifier differs from the admitted launcher")
+        refs = spec.get("verifier_inputs") or {}
+        for name, path, digest in (
+            ("verifier.py", self.verifier, spec["verifier_sha256"]),
+            ("contract.json", self.measurement_contract, refs.get("contract")),
+            ("receipt.json", self.measurement_receipt, refs.get("receipt")),
+        ):
+            if digest is None and path is None:
+                continue
+            if path != self.policy_dir / name or not sha256(digest):
+                raise ValueError("Offline verifier requires frozen host inputs")
+            with fixed_file(self.policy_dir, name, "Offline verifier") as (stream, info):
+                observed = hashlib.sha256()
+                for block in iter(lambda: stream.read(65536), b""):
+                    observed.update(block)
+                if info.st_mode & 0o7777 != 0o400 or observed.hexdigest() != digest:
+                    raise ValueError(f"Offline verifier requires exact mode 0400 and pinned bytes for {name}")
+        return True
+
 
 def _acceptance_launch_argv(
     argv: list[str], launch: AcceptanceLaunch, *, ack_fd: int | None, safe_path: str, reap_receipt: Path,
-) -> tuple[list[str] | None, bool, str | None]:
+) -> tuple[list[str] | None, int | None, str | None]:
     """Build a fail-closed Landlock and seccomp launcher with a trusted subreaper."""
     exec_cwd, scratch_dir, workspace_dir = launch.exec_cwd, launch.scratch_dir, launch.workspace
     excluded = (workspace_dir.resolve(),)
-    supported, sandbox_err = probe_acceptance_host_sandbox(workspace_dir)
+    offline = launch.offline(argv)
+    abi = _acceptance_abi(offline)
+    supported, sandbox_err = probe_acceptance_host_sandbox(workspace_dir, offline=offline)
     if not supported:
-        return None, False, sandbox_err or "sandbox_unavailable"
+        return None, None, sandbox_err or "sandbox_unavailable"
+    if offline:
+        # No candidate code, live checkout or materialized checkout in this profile.
+        exec_cwd = scratch_dir
     try:
         exec_argv, exe_roots = _resolve_acceptance_command_argv(argv, exec_cwd, workspace_dir, safe_path)
     except ValueError as error:
-        return None, False, f"unsafe_acceptance_executable: {error}"
+        return None, None, f"unsafe_acceptance_executable: {error}"
     extra_ro: list[Path] = [exec_cwd, *exe_roots]
     if launch.verifier is not None:
         extra_ro.append(launch.verifier)
@@ -178,11 +216,12 @@ def _acceptance_launch_argv(
             scratch_dir,
             extra_readonly_paths=tuple(extra_ro),
             excluded_roots=excluded,
-            min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI,
-            restrict_tcp_network=True,
+            min_abi=abi,
+            restrict_tcp_network=abi >= 4,
+            read_only=offline,
         )
     except ValueError as error:
-        return None, False, f"sandbox_unavailable: {error}"
+        return None, None, f"sandbox_unavailable: {error}"
     policy_path = launch.policy_dir / f".landlock-policy-{uuid.uuid4().hex[:12]}.json"
     policy_path.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
     with suppress(OSError):
@@ -200,7 +239,7 @@ def _acceptance_launch_argv(
         timeout_seconds=launch.timeout_seconds,
         limits=landlock.SubreaperLimits(reap_receipt=reap_receipt),
     )
-    return wrapped, True, None
+    return wrapped, abi, None
 
 
 def _wait_acceptance_process(
@@ -282,12 +321,19 @@ class _AcceptanceExecResult:
     executed: bool = False
     sandbox_err: str | None = None
     limit_reason: str | None = None
+    effective_isolation: str | None = None
 
 
-def probe_acceptance_host_sandbox(workspace: Path) -> tuple[bool, str | None]:
+def _acceptance_abi(offline: bool) -> int:
+    if offline and (landlock.probe_landlock().abi_version or 0) < _ACCEPTANCE_MIN_LANDLOCK_ABI:
+        return 1
+    return _ACCEPTANCE_MIN_LANDLOCK_ABI
+
+
+def probe_acceptance_host_sandbox(workspace: Path, *, offline: bool = False) -> tuple[bool, str | None]:
     """Exclude candidate paths when selecting tools for the required sandbox ABI."""
     return landlock.probe_acceptance_sandbox(
-        min_abi=_ACCEPTANCE_MIN_LANDLOCK_ABI, excluded_roots=(workspace.resolve(),),
+        min_abi=_acceptance_abi(offline), excluded_roots=(workspace.resolve(),),
     )
 
 
@@ -295,7 +341,7 @@ def should_skip_candidate_git_for_acceptance(workspace: Path, acceptance_command
     """Return True when acceptance_command is configured on a host unable to enforce the acceptance sandbox."""
     if acceptance_command is None:
         return False
-    ok, _ = probe_acceptance_host_sandbox(workspace)
+    ok, _ = probe_acceptance_host_sandbox(workspace, offline=pinned_offline_verifier(acceptance_command))
     return not ok
 
 
@@ -477,12 +523,13 @@ def _execute_acceptance_subprocess(launch: AcceptanceLaunch, argv: list[str]) ->
     if os.name == "posix":
         launcher.ack_r, launcher.ack_w = os.pipe()
     try:
-        args, sandboxed, error = _acceptance_launch_argv(
+        args, abi, error = _acceptance_launch_argv(
             argv, launch, ack_fd=launcher.ack_w, safe_path=env.get("PATH", ""), reap_receipt=receipt,
         )
-        if args is None or not sandboxed:
+        if args is None or not abi:
             return _AcceptanceExecResult(None, False, False, launcher.elapsed(), b"", False, b"", False, None,
                                          True, False, False, sandbox_err=error or "sandbox_unavailable")
-        return launcher.run(args, env)
+        result = launcher.run(args, env)
+        return replace(result, effective_isolation=f"landlock_v{abi}_seccomp") if result.sandboxed else result
     finally:
         launcher.close_pipe()

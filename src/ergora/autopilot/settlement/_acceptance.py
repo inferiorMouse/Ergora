@@ -14,7 +14,6 @@ from ergora.autopilot.settlement import _preverify
 from ergora.autopilot.state import _store
 from ergora.autopilot.state._rounds import specialist_paths, trial_exclusion, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.graph.kernel import RoundPlan
 from ergora.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes
@@ -211,7 +210,7 @@ def _acceptance_leaf_entry(
     if receipt is None or error is not None:
         return {**row, "status": "unverified", "verdict": None,
                 "summary": f"Original receipt verification failed for {path}: {error}"}, None, False
-    fields = ("trial", "advisory_observations", "outcome_reason", "evidence_incomplete",
+    fields = ("trial", "assumption_challenge", "salvageable_candidate", "advisory_observations", "outcome_reason", "evidence_incomplete",
               "review_contract_gap", "review_contract_diagnostic", "review_observation", "triage_grounded")
     row.update({k: receipt[k] for k in fields if k in receipt})
     if "capability" in leaf:
@@ -319,11 +318,10 @@ def _evaluate_acceptance_leaf_check(
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, f"{path}: {detail}"
     receipt = verified[0] if verified is not None else {}
     try:
-        passed = ws_acceptance.producer_acceptance_passed(receipt, expected, path)
+        return _completion.verified_check_row(run, receipt, path, expected), None
     except ValueError as error:
         detail = str(error)
         return {"node": path, "passed": False, "integrity_error": True, "reason": detail}, detail
-    return _completion.acceptance_check_row(receipt, path, passed), None
 
 
 def _verify_acceptance_command_report(

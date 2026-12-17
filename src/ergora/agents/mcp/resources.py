@@ -220,7 +220,7 @@ class ExperimentResources:
     def __init__(self, scope: dict):
         grants = scope.get("external_artifacts", {})
         self.descriptor = grants.get("experiments")
-        self._catalog: dict | None = None
+        self._catalog: experiments.Catalog | None = None
         if (any(name.startswith("experiments/") for name in grants)
                 or any(name == "experiments" or name.startswith("experiments/") for name in scope.get("files", {}))):
             raise ValueError("Experiment namespace overlaps another grant")

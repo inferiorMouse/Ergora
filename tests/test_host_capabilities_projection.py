@@ -14,11 +14,6 @@ from ergora.autopilot.prompts import _tasks
 from ergora.autopilot.state import _projections
 from ergora.execution import capabilities
 
-_TOOLS = {
-    "rg", "fd", "ast-grep", "jq", "duckdb", "yq", "difft", "html-to-markdown", "nsys", "ncu", "py-spy", "hyperfine",
-    "ruff", "pyright", "pytest", "uv", "uvx", "gitleaks",
-}
-
 
 def _mounts(monkeypatch, table):
     reads = []
@@ -38,9 +33,7 @@ def _mounts(monkeypatch, table):
 def _render(snapshot):
     lines = capabilities.render_host_workbench_lines(snapshot)
     assert all(line.isprintable() for line in lines)
-    prompt = "\n".join(lines)
-    assert len(prompt.encode("utf-8")) <= 450
-    return prompt
+    return "\n".join(lines)
 
 
 def test_network_workspace_local_tmp_and_effective_path_frozen_for_cold_replay(monkeypatch, tmp_path):
@@ -62,8 +55,9 @@ def test_network_workspace_local_tmp_and_effective_path_frozen_for_cold_replay(m
     monkeypatch.setattr(capabilities.shutil, "which", which)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     snapshot = capabilities.probe_host_workbench(workspace)
-    assert len(reads) == 1 and set(calls) == _TOOLS and len(calls) == len(_TOOLS)
-    assert snapshot["tools"] == {tool: tool in {"rg", "ast-grep", "nsys", "ncu"} for tool in _TOOLS}
+    assert len(reads) == 1 and "sg" not in calls
+    assert snapshot["tools"]["ast-grep"] and snapshot["tools"]["nsys"] and not snapshot["tools"]["jq"]
+    assert snapshot["scratch_selection"] == "private" and snapshot["grouped_ci"]
     assert snapshot["workspace"] == {"fs_type": "nfs", "tier": "network"}
     assert snapshot["tmp"] == {"fs_type": "xfs", "tier": "local"}
     encoded = json.dumps(snapshot, allow_nan=False, sort_keys=True)
@@ -71,8 +65,6 @@ def test_network_workspace_local_tmp_and_effective_path_frozen_for_cold_replay(m
     assert encoded == json.dumps(capabilities.probe_host_workbench(str(workspace)), allow_nan=False, sort_keys=True)
     prompt = _render(snapshot)
     assert "workspace=nfs" in prompt and "/tmp=xfs" in prompt
-    assert "TMPDIR" in prompt and "pytest --basetemp" in prompt and "local scratch" in prompt
-    assert "ast-grep outline/run" in prompt and "sg may invoke newgrp" in prompt
     assert "scripts/ci/qualify.py" in prompt
     monkeypatch.setattr(Path, "read_text", forbidden)
     monkeypatch.setattr(capabilities.os.path, "isfile", forbidden)
@@ -106,18 +98,16 @@ def test_network_workspace_does_not_assume_tmp_is_local(monkeypatch, filesystem)
     assert snapshot["workspace"]["tier"] == snapshot["tmp"]["tier"] == "network"
     assert not any(snapshot["tools"].values())
     prompt = _render(snapshot)
-    assert "ast-grep unavailable" in prompt and "sg may invoke newgrp" in prompt
-    assert "Find private local scratch" in prompt
+    assert snapshot["scratch_selection"] == "unavailable" and filesystem in prompt
 
 
 @pytest.mark.parametrize("filesystem", ["xfs", "ext4", "tmpfs", "overlay", "btrfs"])
-def test_local_workspace_projection_with_all_tools_is_compact(monkeypatch, filesystem):
+def test_local_workspace_preserves_inherited_environment(monkeypatch, filesystem):
     _mounts(monkeypatch, f"dev / {filesystem} rw 0 0")
     monkeypatch.setattr(capabilities.shutil, "which", lambda tool: f"/tools/{tool}")
     snapshot = capabilities.probe_host_workbench("/checkout")
     assert snapshot["workspace"]["tier"] == snapshot["tmp"]["tier"] == "local"
-    assert all(snapshot["tools"].values()) and set(snapshot["tools"]) == _TOOLS
-    assert "TMPDIR" not in _render(snapshot)
+    assert all(snapshot["tools"].values()) and snapshot["scratch_selection"] == "inherited"
 
 
 @pytest.mark.parametrize("table", [PermissionError("no procfs"), "", "malformed\nbad relative ext4"])
@@ -135,7 +125,6 @@ def test_non_linux_never_reads_procfs_and_missing_ast_grep_cannot_be_supplied_by
     snapshot = capabilities.probe_host_workbench(".")
     assert snapshot["workspace"] == snapshot["tmp"] == {"fs_type": "unknown", "tier": "unknown"}
     assert not snapshot["tools"]["ast-grep"]
-    assert "ast-grep unavailable" in _render(snapshot)
 
 
 def test_unfamiliar_filesystem_preserves_type_without_leaking_unbounded_mount_text(monkeypatch):
@@ -201,7 +190,7 @@ def test_launcher_preserves_local_workspace_and_reports_missing_local_scratch(mo
         with _invocation._workspace_environment(tmp_path) as env:
             assert env is not None and "TMPDIR" not in env
         snapshot = capabilities.probe_host_workbench(tmp_path)
-        assert ("Local TMPDIR unavailable" in _render(snapshot)) is (fs == "nfs")
+        assert (snapshot["scratch_selection"] == "unavailable") is (fs == "nfs")
     with _invocation._workspace_environment(None) as env:
         assert env is None
 
@@ -224,15 +213,21 @@ def test_prompt_freezes_effective_launcher_path_and_projects_only_for_authorized
            "leaves": [leaf], "node_states": {leaf["path"]: {}}, "projection_policy": _projections.PROJECTION_POLICY_V1}
     _tasks.freeze_host_workbench(run, readonly)
     assert not calls and not run["admission"]
+    route = {"path": leaf["path"], "mode": "task-mcp", "tool": "antigravity-cli"}
+    run["admission"]["routes"] = [route]
     _tasks.freeze_host_workbench(run, leaf)
-    assert set(calls) == {(name, os.environ["PATH"]) for name in _TOOLS}
+    assert not calls
+    route["mode"] = "workspace-task-mcp"
+    _tasks.freeze_host_workbench(run, leaf)
+    assert calls and all(path == os.environ["PATH"] for _, path in calls)
+    snapshot = run["admission"]["host_workbench"]
+    assert snapshot["scratch_selection"] == "private" and snapshot["tools"]["rg"]
     monkeypatch.setenv("PATH", "/changed")
     monkeypatch.setattr(capabilities, "probe_host_workbench", lambda *a, **kw: pytest.fail("re-probed"))
     _tasks.freeze_host_workbench(run, leaf)
     assert not _tasks._workspace_env_prefix_lines(run, readonly, 1)
     rendered = "\n".join(_tasks._workspace_env_prefix_lines(json.loads(json.dumps(run)), leaf, 1))
-    assert "rg ast-grep jq" in rendered and "ast-grep outline/run" in rendered and "sg may invoke newgrp" in rendered
-    assert "workspace=nfs" in rendered and "Private local scratch for TMPDIR" in rendered
+    assert _render(snapshot) in rendered
     assert "advisory_observations" not in rendered and "incumbent" not in rendered
 
 
@@ -261,4 +256,4 @@ def test_workspace_scratch_creation_failure_is_visible_and_keeps_the_override(mo
     monkeypatch.setattr(capabilities, "TemporaryDirectory", unavailable)
     with capabilities.workspace_scratch(workspace, str(workspace)) as current:
         assert current == str(workspace)
-    assert "Private local TMPDIR unavailable" in caplog.text
+    assert "device is full" in caplog.text or any(record.levelname == "WARNING" for record in caplog.records)

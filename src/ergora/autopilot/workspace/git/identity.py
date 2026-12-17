@@ -36,7 +36,6 @@ _INSTANCE_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
 _INSTANCE_PATH_RE = re.compile(_INSTANCE_SCHEMA["pattern"])
 _INSTANCE_MAX_LEN = int(_INSTANCE_SCHEMA["maxLength"])
 _HEX_HASH_RE = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
-_COMMIT_ID_TOKEN_RE = re.compile(r"^[a-fA-F0-9]{7,64}$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _TERMINAL_NATIVE_STATUSES = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
 _UNSET: Any = object()

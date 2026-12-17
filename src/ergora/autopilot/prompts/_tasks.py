@@ -18,8 +18,6 @@ from ergora.autopilot.state import _projections, external_ops
 from ergora.autopilot.state._rounds import incumbent_at, trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.autopilot.workspace.receipts import capture as ws_capture
-from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.definitions import evidence_report
 from ergora.execution import capabilities
 
@@ -30,14 +28,22 @@ _RETRY_DIAGNOSTIC_PREFIX = "- Retry Diagnostic: "
 _MAX_RETRY_REASON_CHARS = 200
 
 
+def _uses_workspace_shell(run: dict, leaf: dict) -> bool:
+    # Only workspace launchers inherit the writer's environment. Isolated
+    # Antigravity task-mcp resets PATH and has no authorized shell.
+    route = _routing._selected_route(run, leaf["path"]) or {}
+    return (_projections.mode_b_actor(run, leaf)
+            and route.get("mode", "workspace-task-mcp") == "workspace-task-mcp")
+
+
 def freeze_host_workbench(run: dict, leaf: dict) -> None:
     """Probe only for a shell-authorized actor, before initial sizing and dispatch."""
-    if not _projections.mode_b_actor(run, leaf):
+    if not _uses_workspace_shell(run, leaf):
         return
     admission = run["admission"]
     if "host_workbench" not in admission:
         admission["host_workbench"] = capabilities.probe_host_workbench(
-            run["config"]["workspace_dir"], os.environ.get("TMPDIR"), launcher_path=os.environ.get("PATH", os.defpath),
+            run["config"]["workspace_dir"], os.environ.get("TMPDIR"), launcher_path=os.pathsep.join(os.get_exec_path()),
         )
 
 
@@ -57,7 +63,7 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         parts.append(f"leaf_timeout_seconds={leaf_cap}")
     if idle_cap:
         parts.append(f"inactivity_timeout_seconds={idle_cap}")
-    workbench = run.get("admission", {}).get("host_workbench") if _projections.mode_b_actor(run, leaf) else None
+    workbench = run.get("admission", {}).get("host_workbench") if _uses_workspace_shell(run, leaf) else None
     experiment = []
     if slots := trial_slots(run):
         head, _ = incumbent_at(run, dispatch_round, slots)
@@ -68,6 +74,12 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
              if "verifier_sha256" in command else
              "- No pinned measurement verifier is admitted. Results are unverified and cannot advance the incumbent."),
         ]
+        if run["admission"].get("measurement_contract"):
+            experiment.append(
+                '- To spend a shot, return in artifacts.response {"measure_request":{"candidate_commit":"<full HEAD>",'
+                '"configuration_ref":"<frozen key>","purpose":"trial"}}. A trial returns to you. Use "milestone" for blind review. '
+                'Finish exploration by returning normally on the clean incumbent.'
+            )
     node = _task_context._round_node_states(run, dispatch_round).get(leaf["path"], {})
     if sample := node.get("campaign_time"):
         parts.extend(f"{key}={sample[key]:.3f}" for key in sorted(sample))
@@ -77,6 +89,10 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         f"- Workspace Directory: {ws}",
         f"- Baseline Git HEAD: {base_head or '(not a git repository)'}",
         f"- Execution Budget: {', '.join(parts)}",
+        '- To pause for an existing external job, return artifacts.response JSON '
+        '{"external_wait":{"provider":"<slug>","external_handle":"<job id>","summary":"<status>",'
+        '"resume_hint":"<optional hypothesis and ruled-out paths>"}}. This records a known handle only. '
+        'Obtain authorization and record intent before sending a new operation.',
         *experiment,
         *(capabilities.render_host_workbench_lines(workbench) if workbench else []),
     ]
@@ -114,21 +130,25 @@ def _continuation_line(run, leaf, context, *, compact=False):
     node = run["node_states"][leaf["path"]]
     admission = run.get("admission") or {}
     inputs = node.get("verifier_inputs") or {}
-    contract = inputs.get("contract") or admission.get("measurement_contract") or admission.get("acceptance_command")
+    contract = (inputs.get("contract") or run.get("revised_contract") or admission.get("measurement_contract")
+                or admission.get("acceptance_command"))
     latest = inputs.get("receipt") or next((
-        measurement for row in reversed(run.get("round_history", ()))
-        if (measurement := (row.get("settlement") or {}).get("measurement_sha256"))
+        ref for row in (run, *reversed(run.get("round_history", ())))
+        if (ref := (row["trial_measurements"][-1]["measurement_ref"] if row.get("trial_measurements")
+                    else (row.get("settlement") or {}).get("measurement_sha256")))
     ), None)
     data = {
         "op_id": diag.get("op_id"), "operation": f"{diag.get('provider')}:{diag.get('external_handle')}",
         "previous_attempt": context.get("previous_run_id"), "paused_head": diag.get("paused_head"),
         "active_contract": contract, "latest_measurement": latest, "budget": node.get("campaign_time"),
-        **{key: diag[key] for key in ("resume_hint", "note", "active_hypothesis", "ruled_out") if key in diag},
+        **{key: diag[key] for key in ("resume_hint", "resume_hint_ref", "note", "active_hypothesis", "ruled_out") if key in diag},
     }
     if resume := node.get("resume_handle"):
         if prior := (node.get("wait_evidence") or {}).get("prior_resolutions"):
             data["prior_resolutions"] = prior
         data["resume_ref"] = {"uri": "continuation/resume.json", "sha256": resume["sha256"], "size": resume["size_bytes"]}
+        if diag.get("note_sha256"):
+            data["operator_resolution_sha256"] = diag["note_sha256"]
         if compact:
             # Operator resolutions remain inline. The complete original hint, including
             # structured hypotheses and ruled-out directions, stays addressable by digest.
@@ -356,7 +376,7 @@ def verify_opening_rendering(
         and ("owner_clock" not in run or (isinstance(attempt, OpeningAttempt) and attempt.context_bound))
         and not needs_projection_opening
         and not _projections.admitted_problem_brief(run)
-        and not _views.is_round_planner(run, leaf)
+        and not _views.receives_trial_ledger(run, leaf)
         and not _views.is_pre_writer_workspace_reader(run, leaf)
     ):
         return
@@ -404,25 +424,6 @@ def _strip_retry_diagnostic_prefix(
     return tail[len(compact):] if tail.startswith(compact) else tail
 
 
-def _project_handoff_summaries(run: dict, leaf: dict, dispatch_round: int, upstream: list[str]) -> list[str]:
-    """Normalize complete host-generated receipt blocks supplied by the handoff verifier.
-
-    This operates only on trusted reconstruction inputs, never on the bytes being verified.
-    """
-    states = _task_context._round_node_states(run, dispatch_round)
-    lines = list(upstream)
-    for path in leaf.get("leaf_depends_on", leaf.get("depends_on", ())):
-        receipt = (states.get(path) or {}).get("workspace_receipt")
-        if not receipt:
-            continue
-        block = ws_capture.render_workspace_receipt_lines(receipt, strip_commit_subjects=True)
-        for index, line in enumerate(lines):
-            if line == block[0] and lines[index:index + len(block)] == block:
-                lines[index:index + len(block)] = ws_report.workspace_summary(receipt)
-                break
-    return lines
-
-
 def verify_leaf_task_prefix(
     task: bytes,
     run: dict[str, Any],
@@ -441,8 +442,6 @@ def verify_leaf_task_prefix(
         if upstream or task != expected_opening:
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")
         return
-    if upstream and projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
-        upstream = _project_handoff_summaries(run, leaf, dispatch_round, upstream)
     expected = expected_opening + (_task_context._task_bytes(upstream) if upstream else b"")
     ws_lines = _workspace_env_prefix_lines(run, leaf, dispatch_round)
     if ws_lines:
@@ -558,7 +557,7 @@ def _fit_leaf_task(
         actual_bytes = _routing._compiled_prompt_bytes(composition, path, task)
         sources = ", ".join(f"{dep} (Run {run['node_states'][dep]['last_run_id']})" for dep in leaf["depends_on"])
         detail = f" including upstream evidence from {sources}" if sources else ""
-        if _views.is_round_planner(run, leaf):
+        if _views.receives_trial_ledger(run, leaf):
             detail = " including the protected Experiment Ledger"
         if any(_projections.binding_note(note) for note in _projections.dispatch_notes(candidate_run, leaf)):
             detail += " including binding guidance or unresolved blockers"

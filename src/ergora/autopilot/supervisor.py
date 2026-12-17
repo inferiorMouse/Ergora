@@ -280,8 +280,8 @@ def _decision_summary(run, pending):
 def _format_run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
     text, pending, actions = _run_summary(run)
     if advisory := run.get("stagnation_advisory"):
-        text += (f"\n  Advisory · {advisory['consecutive_non_advancing']} consecutive non-advancing trials at "
-                 f"{advisory['working_incumbent_head']}. Consider training-optimization-fork.")
+        text += (f"\n  Advisory · Comparable measurements stalled in cohort {advisory['cohort_id']}. "
+                 "Continue, consult the design council or try a blind fork.")
     return text, pending, actions
 
 

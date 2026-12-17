@@ -10,6 +10,7 @@ from typing import Any
 
 import ergora.agents.mcp.scope as mcp_scope
 from ergora.autopilot.inputs import _grants, _provenance, _snapshots
+from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.policy._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES
 from ergora.autopilot.state import _projections, _rounds
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -19,7 +20,8 @@ from ergora.definitions import graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
 from ergora.graph import kernel
 from ergora.review import findings, preflight, tiering
-from ergora.storage.assets import canonical_sha256
+from ergora.storage import blobs
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
 
 EVIDENCE_TRUST_LEVEL_OPERATOR_ATTESTATION = "operator_attestation"
@@ -321,12 +323,9 @@ def verify_leaf_skill_bindings(checked: dict, run: dict) -> None:
 def _manifest_binding(composition: dict, run: dict, key: str) -> dict | None:
     if key in composition:
         return composition[key]
-    # Preset and inferred bindings are absent from the workflow bytes. Recompute them
-    # using only the verified graph and the run's projections and grant.
-    leaves = graph_contracts.flatten_composition_leaves(composition)
     if key == "trial_roles":
-        inferred = graph_contracts.resolve_trial_roles(leaves, blind_paths=_rounds.blind_paths(run))
-        return inferred._asdict() if inferred else None
+        return None
+    leaves = graph_contracts.flatten_composition_leaves(composition)
     rule = run["config"].get("loop", {})
     if "benchmark" in rule:
         return graph_contracts.benchmark_paths(graph_contracts.resolve_benchmark_roles(leaves, rule))._asdict()
@@ -532,7 +531,6 @@ def reset_node_outcome(nstate: dict[str, Any], *, retry_round: int | None = None
     nstate["response_excerpt"] = None
     nstate["verdict"] = None
     nstate["output_sha256"] = None
-    nstate.pop("trial_measurement_sha256", None)
     nstate["timeout_reason"] = None
     nstate["elapsed_seconds"] = None
     nstate["completed_round"] = 0
@@ -541,6 +539,7 @@ def reset_node_outcome(nstate: dict[str, Any], *, retry_round: int | None = None
     nstate.pop("grant_sha256", None)
     nstate.pop("flow_map_block", None)
     nstate.pop("workspace_receipt", None)
+    nstate.pop("challenge_requested", None)
     nstate.pop("workspace_artifact", None)
     nstate.pop("last_input_dir", None)
     nstate.pop("last_round_start_head", None)
@@ -650,21 +649,30 @@ def attach_workspace_admission(
     workspace_authorized: bool = True,
 ) -> None:
     has_acc = config.get("acceptance_command") is not None
+    if "measurement_contract" in config and not (has_acc and admission.get("trial_roles") and workspace_authorized):
+        raise ValueError("measurement_contract requires a trial writer and pinned acceptance_command")
     if has_acc:
         resolved = admit_workspace_dir(state, config, check_git_root=False)
         if resolved is None:
             raise ValueError("acceptance_command requires workspace_dir")
-        sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved)
-        if not sandbox_ok:
-            reason = sandbox_err or "sandbox_unavailable"
-            raise ValueError(
-                f"Host cannot enforce acceptance_command sandbox ({reason}). "
-                "Omit acceptance_command / --acceptance-arg or run on Linux with Landlock ABI >= 4."
-            )
-        ws_identity.verify_workspace_identity(resolved, check_git_root=True)
         command = dict(config["acceptance_command"])
         if admission.get("trial_roles") and (verifier := ws_sandbox.measurement_verifier_digest(command["argv"], resolved)):
             command["verifier_sha256"] = verifier
+        if "measurement_contract" in config:
+            if not command.get("verifier_sha256"):
+                raise ValueError("measurement_contract requires a pinned host verifier")
+            grant = config["measurement_contract"]
+            admission["measurement_contract"] = trial_custody.frozen_contract(grant, command["verifier_sha256"])
+            for content in (*grant["configurations"].values(), admission["measurement_contract"]):
+                blobs.put_blob(state, canonical_json_bytes(content), "application/json")
+        offline = "measurement_contract" in admission and ws_sandbox.pinned_offline_verifier(command)
+        sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved, offline=offline)
+        if not sandbox_ok:
+            reason = sandbox_err or "sandbox_unavailable"
+            requirement = ("Pinned offline verification requires Linux with Landlock ABI >= 1 and acceptance seccomp."
+                           if offline else "Strict acceptance requires Linux with Landlock ABI >= 4 and acceptance seccomp.")
+            raise ValueError(f"Host cannot enforce acceptance_command sandbox ({reason}). {requirement}")
+        ws_identity.verify_workspace_identity(resolved, check_git_root=True)
         admission["acceptance_command"] = command
         admission["acceptance_command_sha256"] = canonical_sha256(command)
     else:

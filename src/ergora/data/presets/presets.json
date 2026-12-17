@@ -48,24 +48,25 @@
       "bundle_sha256": "93c021e1bcad32362ea414799400719dcb45cd05e3f5841d0fda59b35299b32f"
     },
     "training-optimization-loop": {
-      "revise_from": "root/plan",
+      "revise_from": "root/execute",
       "trial_roles": {
-        "planner": "root/plan",
         "writer": "root/execute",
         "reviewer": "root/review"
       },
-      "description": "Each bounded training optimization round starts with read-only strategic planning, followed by one workspace executor and an independent measurement reviewer.",
+      "description": "Investigate a training bottleneck in one workspace and independently review measured milestones and delivery.",
       "runtime": "optimization-loop",
       "root": "ergora-training-optimization-loop",
       "agents": [
-        "ergora-experiment-designer",
         "ergora-optimization-executor",
         "ergora-measurement-reviewer"
       ],
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "f6e87f70e8a0ed3869bca27687cce42a3941c129c89ba8adb801a31b00df21a6"
+      "bundle_sha256": "a872f5f9eb597619d8a181ef3d8c9655368e96ef57107dc821dbd0aa8116e3f6",
+      "leaf_projections": {
+        "root/review": "reviewer_factual_manifest"
+      }
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",
@@ -85,7 +86,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "101bb3cb74e1aa7e2045143fd0e0c7ae34d40ea8eabf03c3beee970dacb7c899"
+      "bundle_sha256": "75a1dc1f92088dd0f60730df4647366caba62b0fe73d183c4d46b97b8cfe6fb0"
     },
     "dev-loop": {
       "revise_from": "root/develop",
@@ -103,18 +104,17 @@
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
-      "description": "Read-only root-cause diagnosis followed by workspace development and independent evidence review across bounded revisions.",
+      "description": "Diagnose and repair a failure in one workspace, then independently review the original repro and delivered outcome.",
       "runtime": "workspace-loop",
       "root": "ergora-troubleshoot-loop",
       "agents": [
-        "ergora-root-cause-diagnostician",
         "ergora-dev-implementer",
         "ergora-dev-reviewer"
       ],
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "36da6fb459ad261d7e485f8e936992287aea26fae04497ae182387423f79e95c"
+      "bundle_sha256": "c3364ceec021b660810753e98d9dd6f8074a8bd4686beee8b44e22d1c6540f88"
     }
   }
 }

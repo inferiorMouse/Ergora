@@ -3067,7 +3067,7 @@ def test_external_tool_action_requires_its_displayed_decision(tmp_path):
     assert (repo / "report").read_bytes() == b"done"
 
 
-def test_stall_consumes_one_granted_diagnostic_before_pausing():
+def test_stall_consumes_one_granted_diagnostic_then_remains_advisory():
     rule = {"benchmark": {"diagnostic": {"timeout_seconds": 180}}}
     run = {"config": {"loop": rule}, "admission": {"diagnostic_rounds": 1}}
     first = {"stall": True, "decision": "continue", "next_candidate": "selected"}
@@ -3077,7 +3077,7 @@ def test_stall_consumes_one_granted_diagnostic_before_pausing():
     _progression._schedule_diagnostic(run, diagnostic, 240, first)
     repeated = {"stall": True, "decision": "continue", "next_candidate": "selected"}
     _progression._schedule_diagnostic(run, repeated, 240, diagnostic)
-    assert repeated["decision"] == "recurring_stall" and repeated["next_candidate"] is None
+    assert repeated["decision"] == "continue" and repeated["next_candidate"] == "selected" and repeated["recurring_stall"]
     assert repeated["next_diagnostic"] is False
 
 

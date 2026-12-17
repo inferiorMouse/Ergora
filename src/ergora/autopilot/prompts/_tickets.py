@@ -21,7 +21,7 @@ from ergora.autopilot.policy._types import (
     measure_tick,
 )
 from ergora.autopilot.prompts import _task_context
-from ergora.autopilot.state import _projections, _records, _store
+from ergora.autopilot.state import _projections, _records, _rounds, _store
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as worktree
@@ -349,7 +349,7 @@ def _dispatch_ticket(
                 snap_ident, round_start_head = workspace_snapshot
                 ws_identity = worktree.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
                 worktree.verify_workspace_identity(ws_dir, snap_ident, check_git_root=False)
-            elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+            elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["admission"].get("acceptance_command")):
                 ws_identity = worktree.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
                 round_start_head = None
             else:
@@ -377,12 +377,6 @@ def _dispatch_ticket(
     is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
     report = evidence_report.is_evidence_report_leaf(leaf)
     command = _completion.load_admitted_acceptance_command(run_dir, run)
-    # Host collection is a separate, post-admission operation. Only its sealed
-    # digest references are added to the already admitted verifier.
-    if ws_dir and (refs := run["node_states"][leaf["path"]].get("verifier_inputs")):
-        if not command or not command.get("verifier_sha256"):
-            raise ValueError("Host measurement inputs require an admitted pinned verifier")
-        command = {**command, "verifier_inputs": refs}
     return DispatchTicket(
         result_schema=_control_flow.route_schema(run, leaf),
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
@@ -419,13 +413,13 @@ def _dispatch_ticket(
         slice_policy=run.get("admission", {}).get("slice_policy"),
         round_start_head=round_start_head,
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
-        required_coverage=_agent_receipts.compaction_coverage(run, leaf),
         trial_review=is_trial_review,
         evidence_report=report,
         public_audience=report and evidence_report.public_audience_from_initial_context(run["initial_context"]),
         expected_trial_candidate=expected_trial_candidate,
         expected_trial_comparator=expected_trial_comparator,
         acceptance_command=command,
+        measurement_enabled=bool(ws_dir and run["admission"].get("measurement_contract")),
         strip_commit_subjects=_projections.has_factual_reviewer_downstream(run, leaf),
         capture_reserve_seconds=(sample.get("capture_teardown_reserve_seconds", 0.0)
                                  + sample.get("acceptance_command_reserve_seconds", 0.0)),
@@ -448,6 +442,8 @@ def _mark_reserved_leaf(
     node["status"] = "dispatched"
     node["attempts"] = int(node["attempts"]) + 1
     node["last_run_id"] = entry["agent_run_id"]
+    if run["admission"].get("measurement_contract") and _views.receives_trial_ledger(run, leaf):
+        run.setdefault("trial_openings", {})[entry["agent_run_id"]] = _rounds.trial_opening(run)
     if pointers := node.get("sibling_pointers"):
         run.setdefault("dispatched_siblings_by_attempt", {})[entry["agent_run_id"]] = pointers
     node["last_input_digest"] = entry["input_digest"]
@@ -563,6 +559,14 @@ def _book_prepared_tickets(
             entry["public_audience"] = ticket.public_audience
         if ticket.grant_sha256:
             entry["grant_sha256"] = ticket.grant_sha256
+        if "campaign_time" in entry:
+            # Prompt compilation and staging belong to this same nonrenewable grant.
+            staged = max(0.0, entry["campaign_time"]["remaining_wall_seconds"] - remaining)
+            budget = profiles.writer_budget_owner(run, leaf["path"])["sprint_budget"]
+            cap = max(0.0, profiles.remaining_sprint_seconds(budget) - staged)
+            ticket = replace(ticket, hard_timeout_seconds=min(ticket.hard_timeout_seconds, cap))
+            run["sprint_window"] = {"writer": leaf["path"], "started": booked_at - staged,
+                                    "opening_spent_ms": budget["active_spent_ms"]}
         ticket, grant = _reserve_deadline(ticket, run, booked_at, epoch)
         entry.update(window_deadline=ticket.window_deadline, hard_timeout_seconds=ticket.hard_timeout_seconds,
                      has_leaf_timeout_cap=ticket.leaf_cap_enforced, timeout_sources=ticket.timeout_sources)

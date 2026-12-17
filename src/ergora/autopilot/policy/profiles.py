@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from ergora.autopilot.policy import _control_flow, slice_metrics
+from ergora.autopilot.policy import _control_flow, slice_metrics, trial_custody
 from ergora.autopilot.policy._types import AutopilotConflictError, AutopilotNotFoundError
 from ergora.configuration import catalog
 from ergora.configuration import validation as contracts
@@ -107,6 +107,7 @@ MAX_ACCEPTANCE_ARGV = 64
 
 _TOP_LEVEL_KEYS = frozenset({
     "acceptance_command",
+    "measurement_contract",
     "loop",
     "distill_lessons",
     "mode_defaulted",
@@ -621,6 +622,25 @@ def sprint_budget(active_limit_seconds: float) -> dict[str, int]:
     return {"active_limit_ms": _active_milliseconds(active_limit_seconds, charge=False), "active_spent_ms": 0}
 
 
+def writer_budget_owner(run: dict, path: str) -> dict:
+    """A loop has one writer. Keep distinct grants for writers in custom multi-writer graphs."""
+    if any(leaf["path"] != path and graph_contracts.is_workspace_writer_leaf(leaf) for leaf in run["leaves"]):
+        return run["node_states"][path]
+    return run
+
+
+def extend_writer_wall(run: dict, leaf: dict, extra_seconds: int) -> None:
+    """Apply only the operator's wall increase, retaining every debit and the admitted leaf cap."""
+    if not graph_contracts.is_workspace_writer_leaf(leaf):
+        return
+    path = leaf["path"]
+    owner = writer_budget_owner(run, path)
+    if budget := owner.get("sprint_budget"):
+        cap = run["admission"]["resolved_timeouts"][path]["leaf_timeout_seconds"]["value"] or MAX_WALL_SECONDS
+        limit = min(cap * 1000, budget["active_limit_ms"] + extra_seconds * 1000)
+        owner["sprint_budget"] = {**budget, "active_limit_ms": limit}
+
+
 def remaining_sprint_seconds(budget: dict) -> float:
     limit, spent = budget.get("active_limit_ms"), budget.get("active_spent_ms")
     if (type(limit) is not int or type(spent) is not int or not 0 <= limit <= MAX_WALL_SECONDS * 1000 or spent < 0):
@@ -633,6 +653,19 @@ def charge_sprint_budget(budget: dict, active_seconds: float) -> dict[str, int]:
     remaining_sprint_seconds(budget)
     spent = budget["active_spent_ms"] + _active_milliseconds(active_seconds, charge=True)
     return {"active_limit_ms": budget["active_limit_ms"], "active_spent_ms": spent}
+
+
+def charge_writer_window(run: dict, elapsed: float, *, close: bool = True) -> None:
+    """Debit only the unpaid part of this active window, including pre-send and recovery checkpoints."""
+    if window := run.get("sprint_window"):
+        owner = writer_budget_owner(run, window["writer"])
+        budget = owner["sprint_budget"]
+        opening = {**budget, "active_spent_ms": window["opening_spent_ms"]}
+        charged = charge_sprint_budget(opening, elapsed)
+        if charged["active_spent_ms"] >= budget["active_spent_ms"]:
+            owner["sprint_budget"] = charged
+        if close:
+            run.pop("sprint_window")
 
 
 def writer_reservation(remaining: float, hard: float, *, downstream: str | None,
@@ -1082,6 +1115,8 @@ def _apply_optional_config_fields(
         if not Path(workspace_dir).is_absolute():
             raise ValueError("workspace_dir must be an absolute path")
         result["workspace_dir"] = workspace_dir
+    if raw.get("measurement_contract") is not None:
+        result["measurement_contract"] = trial_custody.validate_measurement_contract(raw["measurement_contract"])
     if raw.get("acceptance_command") is not None:
         result["acceptance_command"] = _normalize_acceptance_command(raw["acceptance_command"])
     if _require_bool(raw.get("distill_lessons", False), "distill_lessons"):
@@ -1325,7 +1360,7 @@ def export_profile_yaml(profile: dict[str, Any]) -> str:
         clean["workflow_version"] = normalized["workflow_version"]
     if normalized.get("leaf_skills"):
         clean["leaf_skills"] = normalized["leaf_skills"]
-    for key in ("name", "description", "goal", "workspace_dir", "acceptance_command", "distill_lessons"):
+    for key in ("name", "description", "goal", "workspace_dir", "acceptance_command", "measurement_contract", "distill_lessons"):
         if normalized.get(key):
             clean[key] = normalized[key]
     if not normalized.get("mode_defaulted"):

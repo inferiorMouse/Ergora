@@ -159,8 +159,6 @@ def _final_acceptance_reason_and_options(
     if evidence_trust is not None and not report["all_reviews_approved"]:
         base = ["abort"] if at_max else ["revise", "abort"]
         return "Measured-adoption acceptance requires independent reviewer approval.", _with_extend_option(base, run, at_max=at_max)
-    if run.get("loop_stop_reason") == "recurring_stall":
-        return "Verified stall. Diagnostic authorization or time is exhausted. Further work needs a fresh grant.", ["approve", "abort"]
     if run.get("loop_stop_reason") == "max_rounds" and not rejected:
         options = _with_extend_option(["approve", "abort"], run, at_max=at_max)
         if "extend" in options:
@@ -402,3 +400,18 @@ def pause_for_headroom(ctx, run, error):
     run["pending_decision"].update(error.details)
     changes[-1][1].update(error.details)
     return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+
+def pause_challenge(ctx: ExecContext, run: dict, path: str, card: dict) -> tuple[str, dict]:
+    """Use the same card-bound decision ID and expiry as every other operator pause."""
+    epoch, expiry = _checkpoints.checkpoint_expiry(run, ctx.clock)
+    decision_id = _checkpoints.new_decision_id(run, path, "after", card=card)
+    rule = card["rule"]
+    pending = {
+        "kind": card["kind"], "phase": "after", "node": path, "short_node": path.removeprefix("root/"),
+        "decision_id": decision_id, "round": run["round"], "role": "operator", "decision_card": card,
+        "options": [*card["allowed_actions"], "abort"], "expires_at": expiry, "expires_at_epoch": epoch,
+        "summary": (f"Hold {card['candidate_commit']} for {card['subject']}. "
+                    f"Amend tolerance from {rule['tolerance']} to {rule['replacement']} or retain the original result."),
+    }
+    run.update(status="awaiting_decision", pending_decision=pending)
+    return "checkpoint_waiting", pending

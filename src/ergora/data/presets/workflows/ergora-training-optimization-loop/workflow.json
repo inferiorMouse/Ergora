@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-loop",
-  "version": "1.0.16",
-  "description": "Each bounded training optimization round starts with read-only strategic planning, followed by one workspace executor and an independent measurement reviewer.",
+  "version": "1.0.17",
+  "description": "Investigate a training bottleneck in one workspace and independently review measured milestones and delivery.",
   "resources": [
     {
       "id": "ergora-training-optimization-loop-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "cdfebe101ba26e42f6aaa9dafc52c5ebfa25da9ebaffcfae108268f98f53cc7d"
+      "sha256": "1e26f267eb023824dfc1783965157a493ebc974865148f75cd09f67b609b6565"
     }
   ],
   "permissions": {
@@ -32,10 +32,6 @@
     "task"
   ],
   "outputs": {
-    "plan": {
-      "node": "plan",
-      "output": "result"
-    },
     "execute": {
       "node": "execute",
       "output": "result"
@@ -47,53 +43,18 @@
   },
   "nodes": [
     {
-      "id": "plan",
-      "ref": {
-        "kind": "agent",
-        "id": "ergora-experiment-designer",
-        "version": "2.1.13",
-        "digest": "b6ed741289a7a69fdd817b297264f2415e6a492c19ce4f822ad756cf1100f301"
-      },
-      "role": "experiment-planner",
-      "depends_on": [],
-      "inputs": {
-        "task": {
-          "input": "task"
-        }
-      },
-      "permissions": {
-        "read": [
-          "workspace",
-          "definitions"
-        ],
-        "write": [],
-        "shell": false,
-        "network": []
-      }
-    },
-    {
       "id": "execute",
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-executor",
-        "version": "1.0.10",
-        "digest": "50a399e8f35337f0ed4b4ed2f27b7bf07fc35454e1cc96cf89190199be3cc621"
+        "version": "1.0.11",
+        "digest": "8449c8c16bd655dfc8ec74a0c6ad60d41aa04776d76bb4c89e9f241216119abf"
       },
       "role": "implementer",
-      "depends_on": [
-        "plan"
-      ],
+      "depends_on": [],
       "inputs": {
         "task": {
-          "fields": {
-            "task": {
-              "input": "task"
-            },
-            "plan": {
-              "node": "plan",
-              "output": "result"
-            }
-          }
+          "input": "task"
         }
       },
       "permissions": {
@@ -113,8 +74,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-measurement-reviewer",
-        "version": "2.0.18",
-        "digest": "f56a1d1830df3807683f433571bf9e827cc6da79642ceafa4b3ab753c1ddf3bf"
+        "version": "2.0.19",
+        "digest": "37600eba128f737f5ce9961c6d4bfc15071d004ccb64ef7bc7937e4f3a8a8742"
       },
       "role": "reviewer",
       "depends_on": [
@@ -144,5 +105,9 @@
       },
       "review_requirement": "required"
     }
-  ]
+  ],
+  "trial_roles": {
+    "writer": "root/execute",
+    "reviewer": "root/review"
+  }
 }

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, TypedDict, Unpack
 
 from ergora.agents.attempts import run_delivery
-from ergora.agents.mcp.audit import INCOMPLETE_EVIDENCE_DELIVERY, IncompleteResourceCoverageError, require_external_read
+from ergora.agents.mcp.audit import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
 from ergora.agents.mcp.view import ResourceView
 from ergora.autopilot.inputs import _provenance, _views
 from ergora.autopilot.inputs._receipt_inputs import (
@@ -52,6 +52,7 @@ from ergora.definitions import evidence_report
 from ergora.definitions.agents import MAX_RESULT_BYTES as MAX_RESULT_BYTES
 from ergora.definitions.agents import SUMMARY_FIELDS, response_text
 from ergora.evidence.workspace import evidence_exclusion
+from ergora.identity import git_oid, sha256
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import decode_record, parse_json
 from ergora.storage.state import State
@@ -138,7 +139,6 @@ HOST_VALIDATION_FAILURE_KINDS = frozenset({
     INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT,
 })
 VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
-_HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _MAX_TRIAL_JSON_BYTES = 32_768
 _MAX_FALSIFIED_CONSTRAINT_BYTES = 2048
 
@@ -233,21 +233,6 @@ def _trial_review_payload(document: dict) -> dict:
     return payload
 
 
-def _reviewed_commit(payload: dict, field: str, expected: str | None, label: str) -> str:
-    commit = payload.get(field)
-    if not isinstance(commit, str) or _HEX_COMMIT.fullmatch(commit) is None:
-        raise InvalidTrialFeedbackError(
-            f"Invalid trial feedback: {field} must be a full lowercase hex commit SHA, got {commit!r}",
-            field=field, reason="invalid_commit_sha",
-        )
-    if expected is not None and commit != expected:
-        raise InvalidTrialFeedbackError(
-            f"Invalid trial feedback: {field} {commit!r} does not match {label} {expected!r}",
-            field=field, reason="commit_mismatch",
-        )
-    return commit
-
-
 def validate_trial_review_document(
     document: dict[str, Any],
     *,
@@ -271,8 +256,25 @@ def validate_trial_review_document(
             field="candidate_disposition",
             reason="invalid_value",
         )
-    measured_candidate = _reviewed_commit(payload, "measured_candidate", expected_candidate, "captured candidate")
-    comparator_commit = _reviewed_commit(payload, "comparator_commit", expected_comparator, "incumbent")
+    required = {"candidate_disposition", "measurement_ref", "measured_delta_summary", "falsified_constraints"}
+    extensions = {"assumption_challenge", "salvageable_candidate"}
+    if not required <= payload.keys() <= required | extensions:
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: supply only the trial response fields and optional challenge",
+            field="artifacts.response", reason="invalid_fields",
+        )
+    ref = payload["measurement_ref"]
+    if not sha256(ref) and (ref is not None or disposition == "advance_incumbent"):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: measurement_ref must reference a host measurement for advancement",
+            field="measurement_ref", reason="invalid_measurement_ref",
+        )
+    measured_candidate, comparator_commit = expected_candidate, expected_comparator
+    if not git_oid(measured_candidate) or not git_oid(comparator_commit):
+        raise InvalidTrialFeedbackError(
+            "Invalid trial feedback: host lacks captured candidate or opening incumbent",
+            field="candidate_disposition", reason="missing_host_identities",
+        )
     if disposition == "diagnostic_only" and measured_candidate != comparator_commit:
         raise InvalidTrialFeedbackError(
             "Invalid trial feedback: candidate_disposition='diagnostic_only' requires measured_candidate == comparator_commit",
@@ -327,8 +329,8 @@ def validate_trial_review_document(
         "measured_delta_summary": delta,
         "falsified_constraints": constraints,
     }
-    if isinstance(measurement := payload.get("measurement"), dict):
-        trial["measurement"] = measurement
+    trial["measurement_ref"] = ref
+    trial.update({key: payload[key] for key in extensions if key in payload})
     return trial
 
 
@@ -349,7 +351,7 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
     return RunVerificationPolicy(
         mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
         mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
-        required_coverage=compaction_coverage(run, leaf), trial_review=reviewing,
+        trial_review=reviewing,
         evidence_report=report, public_audience=report and dispatch["public_audience"],
         expected_trial_candidate=candidate, expected_trial_comparator=comparator,
         allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
@@ -443,15 +445,13 @@ def _response_exclusion(document: dict, payload: dict) -> dict:
 def trial_observations(document: dict) -> dict:
     payload = trial_payload(document, limit=MAX_RESULT_BYTES)
     result = _response_exclusion(document, payload)
+    for key in ("measure_request", "assumption_challenge", "salvageable_candidate"):
+        if key in payload:
+            result[key] = payload[key]
     observations = payload.get("advisory_observations")
     if isinstance(observations, list):
         result["advisory_observations"] = [v[:256] for v in observations[:2] if isinstance(v, str)]
     return result
-
-
-def compaction_coverage(run: dict, leaf: dict) -> bool:
-    selectors = run["config"].get("leaf_skills", {}).get(leaf["path"], ())
-    return any(s.removeprefix("project:").partition("@")[0] == "ergora-mr-compaction" for s in selectors)
 
 
 def validate_review_delivery(result: dict, role: str, policy: DispatchTicket | RunVerificationPolicy, delivery: dict) -> None:
@@ -459,25 +459,13 @@ def validate_review_delivery(result: dict, role: str, policy: DispatchTicket | R
         expected_comparator=policy.expected_trial_comparator) if policy.trial_review else None
     if delivery:
         verify_workspace_artifact_reads(delivery, delivery["workspace_artifacts"], role=role,
-            verdict=extract_dict_fields(result)[1], required_coverage=policy.required_coverage, trial=trial)
+            verdict=extract_dict_fields(result)[1], trial=trial)
 
 
 class _ReadRequirements(TypedDict, total=False):
     require_repo_view: bool
     repo_view_granted: bool | None
     trial: dict | None
-    required_coverage: bool
-
-
-def _required_artifacts(workspace: list[dict], delivery: dict) -> list[dict]:
-    required = {item["uri"]: item for item in workspace}
-    attempts = {uri.removeprefix("workspace/ws-").removesuffix(".md") for uri in required
-                if uri.startswith("workspace/ws-") and uri.endswith(".md")}
-    for item in delivery.get("required_workspace_evidence") or ():
-        uri = item["uri"]
-        if not attempts or uri.removeprefix("workspace/evidence-").partition("/")[0] in attempts:
-            required.setdefault(uri, item)
-    return list(required.values())
 
 
 def verify_workspace_artifact_reads(
@@ -486,36 +474,26 @@ def verify_workspace_artifact_reads(
 ) -> None:
     """Bind approvals and actionable experiment findings to the original workspace reads."""
     trial = requirements.get("trial")
-    required_coverage = requirements.get("required_coverage", False)
     require_repo_view = requirements.get("require_repo_view", False)
     actionable = trial and (
         trial.get("candidate_disposition") == "advance_incumbent"
         or trial.get("falsified_constraints") or trial.get("measured_delta_summary")
     )
-    if not (required_coverage or actionable or (role == "reviewer" and verdict == "approve")):
+    if not (actionable or (role == "reviewer" and verdict == "approve")):
         return
     subject = ("Reviewer reported experiment findings" if actionable else
-               "Compaction leaf responded" if required_coverage else "Reviewer approved")
+               "Reviewer approved")
     if actionable and not workspace_artifacts:
         raise ValueError("Experiment claims require a verified workspace read receipt")
     if (workspace_artifacts or require_repo_view) and verified_mcp is None:
         raise ValueError(f"{subject} without a verified task-mcp receipt")
     if require_repo_view and requirements.get("repo_view_granted") is not True:
         raise ValueError(f"{subject} without an available read-only candidate repo/ snapshot")
-    reads = (verified_mcp or {}).get("external_reads")
-    missing = []
-    for item in _required_artifacts(workspace_artifacts or [], verified_mcp or {}):
-        if not isinstance(reads, dict):
-            raise ValueError("Missing verified external read receipts")
-        try:
-            require_external_read(reads.get(item["uri"]), item, subject)
-        except IncompleteResourceCoverageError as error:
-            missing.extend(error.missing)
-    if missing:
-        uris = ", ".join(row["uri"] for row in missing)
-        raise IncompleteResourceCoverageError(
-            f"{subject} without a verified task-mcp read receipt for workspace artifact {uris}", missing=missing,
-        )
+    reads = (verified_mcp or {}).get("external_reads", {})
+    if not isinstance(reads, dict):
+        raise ValueError("Invalid external read receipts")
+    for item in workspace_artifacts or ():
+        require_external_read(reads.get(item["uri"]), item, subject)
 
 
 def _verify_leaf_provenance(
@@ -607,8 +585,6 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
     scope = {}
     envelope = supplied.get("leaf_envelope") or {}
     trial = _verified_response(run, leaf, document, task, envelope)
-    if trial is not None and benchmark.review_measurement_sha256(trial) != node.get("trial_measurement_sha256"):
-        raise ReceiptVerificationError(path, "Recorded measurement differs from the original trial review")
     spilled_upstream = envelope.get("spilled_upstream")
     workspace_artifacts = envelope.get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:
@@ -636,7 +612,6 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
                 verdict=verdict,
                 require_repo_view=requires_candidate_repo_view(run, leaf),
                 repo_view_granted=repo is not None,
-                required_coverage=compaction_coverage(run, leaf),
                 trial=trial,
             )
         except (OSError, ValueError) as error:

@@ -20,7 +20,9 @@ from fixtures import autopilot_support as persistence
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
     install_training_dag,
+    measure_request,
     measurement_check,
+    measurement_contract,
     patch_supported_task_mcp_preflight,
     trial_review,
     workspace_reply,
@@ -173,14 +175,14 @@ def _make_workspace_runner(
             return {
                 "status": "succeeded",
                 "summary": f"committed round {round_num} value={val}",
-                "response": f"round {round_num} value={val}",
+                "result": measure_request(ws_identity.git_head(repo)),
             }
         verdict = (review_verdicts or {}).get(round_num, "approve")
         return {
             "status": "succeeded",
             "summary": f"reviewed round {round_num} ({verdict})",
             "verdict": verdict,
-            "result": trial_review(ws_identity.git_head(repo), seen_start_heads[-1][1]),
+            "result": trial_review(prompt=req["task_text"]),
         }
 
     return runner
@@ -213,6 +215,7 @@ def _run_two_rounds_to_acceptance(
             "workflow": "training-optimization-loop",
             "goal": "Optimize value without regression",
             "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "budget": {"max_rounds": max_rounds, "wall_seconds": 3600},
@@ -363,7 +366,7 @@ def test_rollback_happy_path_round2_to_round1_then_round3(
     assert completed["status"] == "completed"
     inspected = engine.inspect_run(state, run["run_id"])
     assert inspected["round"] == 3
-    assert inspected["resource_meter"]["completed_leaves"] == 9
+    assert inspected["resource_meter"]["completed_leaves"] == 3 * len(inspected["leaves"])
 
 
 def test_rollback_cli_and_idempotent_conflicting_replay(
@@ -799,6 +802,7 @@ def test_rollback_from_node_checkpoint_preserves_partial_round_history_and_advan
             "workflow": "training-optimization-loop",
             "goal": "Test node checkpoint rollback",
             "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
@@ -1002,12 +1006,12 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
         elif request.role == "reviewer":
             verdict = "request-changes" if exec_calls[0] == 1 else "approve"
             reply = {"summary": f"Reviewed ({verdict})", "decision": verdict,
-                     **trial_review(ws_identity.git_head(repo), _git_output(repo, "rev-parse", "HEAD^"))}
+                     **trial_review(prompt=request.prompt)}
             commit_val = None
         else:
             exec_calls[0] += 1
             commit_val = {1: 11, 2: 999, 3: 22}[exec_calls[0]]
-            reply = {"summary": f"Committed value {commit_val}", "artifacts": {"response": f"value={commit_val}"}}
+            reply = {"summary": f"Committed value {commit_val}", **measure_request("HEAD_PLACEHOLDER")}
         prelude = ""
         if commit_val is not None:
             # Keep real Git writes in the restricted writer process, under the launcher's workspace grant.
@@ -1016,6 +1020,7 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
                 f"pathlib.Path('model.py').write_text('VALUE = {commit_val}\\n', encoding='utf-8'); "
                 "subprocess.run(['git', 'add', 'model.py'], check=True); "
                 f"subprocess.run(['git', 'commit', '-qm', 'val {commit_val}'], check=True); "
+                "import sys; sys.argv[5] = sys.argv[5].replace('HEAD_PLACEHOLDER', subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()); "
             )
         return workspace_reply(request, reply, read=False, list_workspace=commit_val is None, prelude=prelude)
 
@@ -1025,9 +1030,10 @@ def test_rollback_native_run_passes_observer_input_and_handoff(
         raw_config={
             "schema_version": 1,
             "project": "demo",
-            "workflow": "training-optimization-loop",
+            "workflow": workflow_support.install_trial_control(state, tmp_path)["id"],
             "goal": "Native rollback observer and handoff test",
             "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
@@ -1558,7 +1564,10 @@ def test_rollback_unverified_git_status_requires_reconciliation(tmp_path: Path, 
     repo_g = tmp_path / "git_status_false" / "repo"
     init_git_repo(repo_g)
     projects.create(state_g, "demo", repo_g)
-    runner_g = _make_workspace_runner(repo_g, round_values={1: 9}, seen_start_heads=[], review_verdicts={1: "approve"})
+    def runner_g(req):
+        commit_files(repo_g, "Test unverified capture", {"model.py": "VALUE = 9\n"})
+        return {"status": "succeeded", "summary": "Edited"}
+
     def _capture_unverified_status(run_dir_arg, ws_arg, req_arg):
         resolved_ws = ws_arg.resolve()
         rec = {
@@ -1651,6 +1660,8 @@ def test_rollback_partial_checkpoint_drops_stale_loop_feedback(tmp_path: Path, m
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Partial rollback loop_feedback hygiene",
+            "measurement_contract": measurement_contract(),
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo_p),
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
@@ -2245,6 +2256,8 @@ def test_rollback_crash_point_b_blocks_node_checkpoint_until_retry(tmp_path: Pat
             "project": "demo",
             "workflow": "training-optimization-loop",
             "goal": "Node checkpoint crash-point-B guard",
+            "measurement_contract": measurement_contract(),
+            "acceptance_command": measurement_check(monkeypatch),
             "workspace_dir": str(repo_n),
             "auto_accept": False,
             "checkpoints": {"review": {"mode": "human", "when": "before"}},
@@ -2306,6 +2319,7 @@ def test_rollback_expiry_clears_orphaned_intent_only_after_save(tmp_path: Path, 
             "workflow": "training-optimization-loop",
             "goal": "Expiry cleans up orphaned rollback intent",
             "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "workspace_dir": str(repo_e),
             "auto_accept": False,
             "budget": {"max_rounds": 4, "wall_seconds": 3600, "checkpoint_ttl_seconds": 60},

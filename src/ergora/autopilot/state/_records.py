@@ -65,11 +65,13 @@ def admission(directory: Path, *, timeout: bool = False) -> dict | None:
 
 
 def projection(state: State, run_id: str, *, strict_round: bool = True) -> dict:
-    row = state.read_query(
-        lambda db: db.execute(
-            "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs WHERE run_id=?", (run_id,)
-        ).fetchone()
-    )
+    return state.read_query(lambda db: projection_tx(db, run_id, strict_round=strict_round))
+
+
+def projection_tx(db: sqlite3.Connection, run_id: str, *, strict_round: bool = True) -> dict:
+    row = db.execute(
+        "SELECT run_id, project, status, fencing_epoch, document FROM autopilot_runs WHERE run_id=?", (run_id,)
+    ).fetchone()
     if row is None:
         raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
     return decode(row, strict_round=strict_round)

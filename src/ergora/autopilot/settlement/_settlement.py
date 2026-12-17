@@ -8,21 +8,21 @@ from typing import Any
 
 from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.inputs import _admission
-from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
+from ergora.autopilot.policy import _control_flow, profiles, slice_metrics, trial_custody
 from ergora.autopilot.policy._types import TERMINAL_STATUSES, ExecContext
 from ergora.autopilot.prompts import _task_context
-from ergora.autopilot.settlement import _acceptance, _pauses, _preverify, _progression
-from ergora.autopilot.state import _store, external_ops
+from ergora.autopilot.settlement import _acceptance, _challenges, _pauses, _preverify, _progression
+from ergora.autopilot.state import _checkpoints, _measurement_history, _store, external_ops
 from ergora.autopilot.state._rounds import (
     advancement_measurement,
     incumbent_at,
-    stagnation_advisory,
+    require_conclusive_check,
     trial_exclusion,
     trial_slots,
 )
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.evidence.workspace import evidence_exclusion
+from ergora.evidence.workspace import capture_complete, evidence_exclusion
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
@@ -78,6 +78,7 @@ def _resolve_trial_disposition(
     view = receipt.get("workspace_repo_view") or {}
     if changed and view.get("commit") != receipt.get("round_end_head"):
         raise ValueError("missing_workspace_repo_view: preserve candidate for reconciliation")
+    require_conclusive_check(run, receipt, trial, report)
     if requested != "advance_incumbent":
         return requested, None, None
     acceptance = report.get("acceptance_command") or {}
@@ -116,14 +117,16 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
         "round": run["round"], "candidate_disposition": disposition, "measured_candidate": candidate,
         "comparator_commit": incumbent, "verdict": review["verdict"], "artifact_sha256": artifact["sha256"],
         "review_sha256": review["output_sha256"], "review_summary": review["summary"][:512],
-        "measured_delta_summary": trial["measured_delta_summary"],
+        "measurement_ref": trial["measurement_ref"], "measured_delta_summary": trial["measured_delta_summary"],
         "falsified_constraints": trial["falsified_constraints"],
         "advisory_observations": rows[slots.writer].get("advisory_observations", []),
     }
     if measurement is not None:
         settlement["measurement_sha256"] = measurement
-        if "verifier_sha256" not in (receipt.get("acceptance_check") or {}):
-            settlement["measurement"] = trial["measurement"]
+        for revision in run.get("contract_revisions", ()):
+            if revision["measurement_ref"] == measurement and revision["grade"].get("verified_gain") is True:
+                settlement["revision_sha256"] = revision["revision_sha256"]
+
     settlement.update(trial_exclusion(rows[slots.writer], review, receipt))
     if downgrade_reason is not None:
         settlement["requested_disposition"] = requested
@@ -148,9 +151,7 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     settlement["working_incumbent_head"] = run["working_incumbent_head"]
     settlement["working_incumbent_view"] = run["working_incumbent_view"]
     run["settlement"] = settlement
-    if advisory := stagnation_advisory(run):
-        run["stagnation_advisory"] = advisory
-    else:
+    if advance:
         run.pop("stagnation_advisory", None)
     report.update(_acceptance.incumbent_fields(run))
     return intent_id
@@ -164,13 +165,7 @@ def _save_settled(
     settlement: dict | None = None,
 ) -> dict:
     changes: list[tuple[str, dict]] = []
-    if advisory := run.get("stagnation_advisory"):
-        number = run["round"] if "settlement" in run else run["round"] - 1
-        changes.append(("stagnation_advisory", {"round": number, **advisory}))
-    if event[0] == "checkpoint_waiting":
-        changes.insert(0, event)
-    else:
-        changes.append(event)
+    changes.append(event)
     settled = settlement if settlement is not None else run.get("settlement") or {}
     if settled.get("downgrade_reason") is not None:
         changes.insert(0, ("trial_disposition_downgraded", {
@@ -181,10 +176,68 @@ def _save_settled(
             "measured_candidate": settled["measured_candidate"],
             "comparator_commit": settled["comparator_commit"],
         }))
-    persisted = _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
-    if intent_id is not None:
-        ws_rollback.clear_rollback_intent(ctx.run_dir, intent_id)
-    return persisted
+    epoch = run["fencing_epoch"]
+    try:
+        return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+    finally:
+        # save_run_state advances the in-memory epoch only after the transaction commits, before notifying listeners.
+        if intent_id is not None and run["fencing_epoch"] == epoch + 1:
+            ws_rollback.clear_rollback_intent(ctx.run_dir, intent_id)
+
+
+def sprint_boundary(ctx: ExecContext, run: dict) -> dict | None:
+    """After a terminal trial reopen the writer. A later clean return can end exploration."""
+    slots = trial_slots(run)
+    if not slots or not run.get("trial_measurements"):
+        return None
+    writer = run["node_states"][slots.writer]
+    reviewer = run["node_states"][slots.reviewer]
+    if writer["status"] != "completed" or reviewer["status"] != "pending":
+        return None
+    if writer.get("challenge_requested") and not run.get("sprint_challenge"):
+        leaf = next(item for item in run["leaves"] if item["path"] == slots.writer)
+        try:
+            if hold := _challenges.hold(ctx, run, _acceptance._acceptance_leaf_row(ctx, run, leaf)):
+                return hold
+        except (OSError, ValueError) as error:
+            return record_reconciliation(ctx, run, slots.writer, str(error))
+    shot = run["trial_measurements"][-1]
+    if shot["purpose"] != "trial" or (writer["workspace_receipt"].get("acceptance_check") or {}).get("reused_attempt"):
+        return None
+    receipt = writer["workspace_receipt"]
+    candidate = receipt["round_end_head"]
+    if writer["last_run_id"] == shot["attempt_id"]:
+        _measurement_history.retain_attempt(ctx.state, run, slots.writer)
+        writer.pop("timeout_grant", None)  # The cumulative sprint grant excludes external waiting.
+        _admission.reset_node_outcome(writer, retry_round=run["round"])
+        writer["workspace_round"]["interrupted_head"] = candidate
+        _checkpoints.sync_cursor(run)
+        return _store.save_run_state(ctx.run_dir, run, changes=[("trial_writer_reopened", {
+            "round": run["round"], "node": slots.writer, "measurement_ref": shot["measurement_ref"],
+        })], on_event=ctx.on_event)
+    incumbent = run["working_incumbent_head"]
+    if not trial_custody.should_skip_milestone_review(
+        purpose=shot["purpose"], admitted_optimization_sprint=True, round_end_head=candidate,
+        incumbent_commit=incumbent, has_held_challenge=bool(run.get("sprint_challenge")),
+        is_final_delivery=run["round"] >= run["config"]["budget"]["max_rounds"],
+        needs_reconciliation=bool(run.get("pending_measurement") or run.get("reconciliation")),
+        workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
+    ):
+        return None
+    try:
+        leaf = next(item for item in run["leaves"] if item["path"] == slots.writer)
+        _completion.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
+        with ws_identity.workspace_lock(Path(run["config"]["workspace_dir"])):
+            ws_rollback.verify_trial_workspace(Path(run["config"]["workspace_dir"]), run["initial_context"], incumbent)
+            run["review_skip"] = skip = {"reason": "clean_unchanged_exploration", "round": run["round"],
+                                          "working_incumbent_head": incumbent, "artifact_sha256": receipt["artifact_sha256"]}
+            details = _progression.begin_next_round(run, source="exploration", note="")
+            run["round_history"][-1]["partial"] = True
+            return _store.save_run_state(ctx.run_dir, run, changes=[
+                ("milestone_review_skipped", skip), ("round_started", details),
+            ], on_event=ctx.on_event)
+    except (OSError, ValueError) as error:
+        return record_reconciliation(ctx, run, slots.writer, str(error))
 
 
 def _can_auto_accept(
@@ -236,12 +289,15 @@ def finish_round_or_loop(
     except (OSError, ValueError, RecursionError) as error:
         return _progression._end_failed_round(ctx, run, f"Invalid loop feedback: {error}")
     if ("benchmark" in run["config"].get("loop", {}) and decision not in
-            {"continue", "target", "max_rounds", "ceiling_reached", "recurring_stall"}):
+            {"continue", "target", "max_rounds", "ceiling_reached"}):
         detail = run["loop_feedback"].get("review_error")
         return _progression._end_failed_round(ctx, run, f"{decision}: {detail}" if detail else decision)
     intent_id, settled = None, None
     if slots := trial_slots(run):
         try:
+            review = next(row for row in report["leaf_results"] if row["node"] == slots.reviewer)
+            if hold := _challenges.hold(ctx, run, review):
+                return hold
             intent_id = _settle_trial(ctx, run, report, preverified_captures, slots)
             settled = run.get("settlement")
         except (OSError, ValueError) as error:
@@ -257,10 +313,10 @@ def finish_round_or_loop(
     final_gate = run["checkpoints"].get(profiles.FINAL_ACCEPT_GATE, {"mode": "human", "when": "after"})
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
-    if decision in ("max_rounds", "recurring_stall"):
+    if decision == "max_rounds":
         run["loop_stop_reason"] = decision
     if (final_gate["mode"] == "human" or rejected or not _can_auto_accept(run, leaves, report, evidence_trust)
-            or adoption_blocked or decision in ("max_rounds", "recurring_stall")):
+            or adoption_blocked or decision == "max_rounds"):
         event = _pauses._pause_final_acceptance(ctx, run, report, rejected=bool(rejected), evidence_trust=evidence_trust)
     else:
         run["status"] = "completed"

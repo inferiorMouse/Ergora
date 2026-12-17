@@ -920,7 +920,7 @@ def test_stacked_mounts_keep_visible_type_and_unrelated_local_deduplication(tmp_
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
-@pytest.mark.parametrize("fstype", ["nfs4", "fuse.sshfs", "incomplete"])
+@pytest.mark.parametrize("fstype", ["stacked-nfs4", "fuse.sshfs", "incomplete"])
 def test_grant_walk_compares_single_link_inodes_on_untrusted_mounts(tmp_path, monkeypatch, fstype):
     store, grant = tmp_path / "checkout", tmp_path / "environment"
     store.mkdir()
@@ -932,6 +932,8 @@ def test_grant_walk_compares_single_link_inodes_on_untrusted_mounts(tmp_path, mo
     inode = secret.stat().st_dev, secret.stat().st_ino
     targets = {(store.stat().st_dev, store.stat().st_ino)}
     table = _root_mount(store) + "torn-record\n" if fstype == "incomplete" else _root_mount(store, fstype)
+    if fstype == "stacked-nfs4":
+        table = _root_mount(store) + _root_mount(store, "nfs4").replace("1 0 ", "2 1 ")
     mounts = antigravity._parse_mountinfo_entries(table)
 
     def single_link(read_stat):
@@ -959,7 +961,7 @@ def test_grant_walk_compares_single_link_inodes_on_untrusted_mounts(tmp_path, mo
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
 @pytest.mark.parametrize("fstype", ["xfs", "overlay", "btrfs", "fuse.sshfs", "nfs4", "unknown", "incomplete", "mixed"])
-def test_device_pruning_requires_valid_local_mount_and_no_return_route(tmp_path, fstype):
+def test_device_pruning_requires_valid_mount_and_no_return_route(tmp_path, fstype):
     grant = tmp_path / "grant"
     grant.mkdir()
     (grant / "child").mkdir()
@@ -976,14 +978,50 @@ def test_device_pruning_requires_valid_local_mount_and_no_return_route(tmp_path,
             f"4 1 {os.major(device)}:{os.minor(device)} / /other rw - fuse.sshfs disk rw\n")
     mounts = antigravity._parse_mountinfo_entries(records)
     result = grant_walk.Scan(mounts, target, grant_walk.Limits()).check([grant], [])
-    assert result["entries"] == (0 if fstype == "xfs" else 2)
-    if fstype != "xfs":
-        assert result["store_walk_activated"]
+    assert result["entries"] == (0 if fstype in {"xfs", "nfs4"} else 2)
+    # Even on an unknown grant mount, the observed leaf device is disjoint
+    # from the known store. An incomplete mount table cannot prove that.
+    assert result["store_walk_activated"] is (fstype == "incomplete")
     # A mount returning to a target device below a different device keeps all its ancestors.
     records += f"3 1 0:10001 /other {grant}/child rw - ext4 disk rw\n"
     mounts = antigravity._parse_mountinfo_entries(records)
     result = grant_walk.Scan(mounts, target, grant_walk.Limits()).check([grant], [])
     assert result["entries"] == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
+def test_mixed_launcher_roots_skip_only_files_disjoint_from_the_nfs_store(tmp_path, monkeypatch):
+    store, runtime = tmp_path / "checkout", tmp_path / "runtime"
+    store.mkdir()
+    runtime.mkdir()
+    protected = store / "private"
+    protected.touch()
+    tool = runtime / "binary"
+    tool.touch()
+    os.link(tool, runtime / "other-name")
+    dev = store.stat().st_dev
+    table = (f"1 0 0:10001 / / rw - overlay overlay rw\n"
+             f"2 1 {os.major(dev)}:{os.minor(dev)} /repository {store} rw - nfs disk rw\n")
+    stat_entry = os.DirEntry.stat
+
+    def mixed_mount(entry, **kwargs):
+        info = stat_entry(entry, **kwargs)
+        if entry.name in ("binary", "other-name"):
+            fields = list(info)
+            fields[stat.ST_DEV] = os.makedev(0, 10001)
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os.DirEntry, "stat", mixed_mount)
+    monkeypatch.setattr(antigravity, "_read_mountinfo", lambda: antigravity._parse_mountinfo_entries(table))
+    report = antigravity._check_landlock_excludes_git_store((store,), [runtime])
+    assert report["entries"] == 2 and not report["store_walk_activated"]
+    nested = runtime / "mount"
+    nested.mkdir()
+    table += f"3 1 {os.major(dev)}:{os.minor(dev)} /runtime {nested} rw - nfs disk rw\n"
+    os.link(protected, nested / "alias")
+    with pytest.raises(ValueError, match="exposes a hard link"):
+        antigravity._check_landlock_excludes_git_store((store,), [runtime])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux directory descriptors")
@@ -1010,6 +1048,13 @@ def test_grant_walk_fails_closed_on_bounds_and_worker_errors(tmp_path, monkeypat
         with pytest.raises(ValueError, match="Unable to verify hard-link isolation") as exc:
             antigravity._check_landlock_excludes_git_store((store,), [grant], limits=grant_walk.Limits(workers=4))
         assert isinstance(exc.value.__cause__, PermissionError)
+    with monkeypatch.context() as patch:
+        def unreadable(entry, **kwargs):
+            raise PermissionError("metadata unavailable")
+
+        patch.setattr(os.DirEntry, "stat", unreadable)
+        with pytest.raises(ValueError, match=r"environment/[0-7]: metadata unavailable"):
+            antigravity._check_landlock_excludes_git_store((store,), [grant], limits=grant_walk.Limits(workers=4))
     assert not any(thread.name.startswith("landlock_") for thread in threading.enumerate())
 
 

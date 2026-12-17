@@ -13,6 +13,7 @@ from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
 from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes
 from ergora.autopilot.inputs import _admission
+from ergora.autopilot.policy import profiles
 from ergora.autopilot.policy._types import ExecContext, LeafOutcome, RunVerificationPolicy
 from ergora.autopilot.state import _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -60,7 +61,7 @@ def suspend_live(
 
 def suspend_on_recovery(
     workspace_dir: Path, expected_identity: Any, round_start_head: str | None,
-    acceptance_command: dict[str, Any] | None, outcome: LeafOutcome,
+    acceptance_command: dict[str, Any] | None, outcome: LeafOutcome, *, trial_context: dict | None,
 ) -> LeafOutcome:
     """Recover an unregistered external_wait only when the workspace is provably clean and unchanged from round start."""
     if ws_sandbox.should_skip_candidate_git_for_acceptance(workspace_dir, acceptance_command):
@@ -68,10 +69,14 @@ def suspend_on_recovery(
         return LeafOutcome(status="needs_reconciliation", summary=msg, needs_reconciliation=True, error=msg)
     try:
         with ws_identity.workspace_lock(workspace_dir):
-            ws_identity.verify_workspace_identity(workspace_dir, expected_identity, check_git_root=True)
-            dirs = ws_rollback.verify_worktree_git_dirs(workspace_dir)
-            ws_rollback._check_workspace_clean(workspace_dir, dirs)
-            current_head = ws_identity.git_head(workspace_dir)
+            if trial_context is not None and round_start_head:
+                ws_rollback.verify_trial_workspace(workspace_dir, trial_context, round_start_head)
+                current_head = round_start_head
+            else:
+                ws_identity.verify_workspace_identity(workspace_dir, expected_identity, check_git_root=True)
+                dirs = ws_rollback.verify_worktree_git_dirs(workspace_dir)
+                ws_rollback._check_workspace_clean(workspace_dir, dirs)
+                current_head = ws_identity.git_head(workspace_dir)
     except (BlockingIOError, OSError, ValueError) as error:
         msg = f"Host workspace inspection failed recovering external_wait handoff: {error}"
         return LeafOutcome(status="needs_reconciliation", summary=msg, needs_reconciliation=True, error=msg)
@@ -91,7 +96,7 @@ def suspend_entry_on_recovery(run_dir: Path, run: dict[str, Any], entry: dict[st
         entry.get("workspace_identity") or (run.get("initial_context") or {}).get("workspace_identity"),
         entry.get("round_start_head"),
         _completion.load_admitted_acceptance_command(run_dir, run),
-        outcome,
+        outcome, trial_context=run["initial_context"] if _rounds.trial_slots(run) else None,
     )
 
 
@@ -178,7 +183,7 @@ def merge_wait_context_on_retry(
         diag = dict(new_ctx.get("failure_diagnostic") or {})
         for key in (
             "previous_evidence_dir", "previous_evidence_identity", "paused_head",
-            "op_id", "provider", "external_handle", "summary", "resume_hint", "note",
+            "op_id", "provider", "external_handle", "summary", "resume_hint", "resume_hint_ref", "note", "note_sha256",
         ):
             if key in prior_diag and key not in diag:
                 diag[key] = prior_diag[key]
@@ -245,6 +250,7 @@ def commit_external_wait_locked(
         return False, cancelled_external_wait(outcome)
 
     request, handoff_sha = _build_wait_request(run, leaf, entry, handoff)
+    handoff = external_ops.compact_wait_handoff(ctx.state, handoff)
     existing = external_ops.operation_for_attempt(ctx.state, run["run_id"], request["attempt_id"])
     if existing is not None:
         if (
@@ -270,15 +276,18 @@ def commit_external_wait_locked(
     nstate["status"] = external_ops.WAITING
     nstate["external_wait"] = {**handoff, "op_id": op_id, "round": run["round"]}
     _pin_paused_head_on_node(run, nstate, entry, paused_head)
+    window = run.get("sprint_window")
+    sprint = run.get("sprint_budget") if window else None
     if not nstate.get("elapsed_charged"):
         run["pending_window_seconds"] = max(run.get("pending_window_seconds", 0.0), elapsed)
+        profiles.charge_writer_window(run, run["pending_window_seconds"])
     run.update(status=external_ops.WAITING, stop_reason=detail, reconciliation=None)
 
     op_doc = {
         "kind": external_ops.AGENT_EXTERNAL_WAIT_KIND, "round": entry.get("round", run["round"]),
         "input_digest": entry.get("input_digest"), "handoff_sha256": handoff_sha,
         "summary": handoff["summary"], "paused_head": paused_head,
-        **({"resume_hint": handoff["resume_hint"]} if handoff.get("resume_hint") else {}),
+        **{key: handoff[key] for key in ("resume_hint", "resume_hint_ref") if key in handoff},
     }
     change = (
         "external_wait_recorded",
@@ -299,6 +308,10 @@ def commit_external_wait_locked(
         )
     except external_ops.ExternalWaitStoppedError:
         run["node_states"][leaf["path"]] = saved_nstate
+        if window:
+            run["sprint_window"] = window
+            if sprint is not None:
+                run["sprint_budget"] = sprint
         run["status"], run["stop_reason"], run["reconciliation"], prev_pending = saved_meta
         if prev_pending is None:
             run.pop("pending_window_seconds", None)
@@ -339,7 +352,7 @@ def apply_external_resume(run: dict[str, Any], leaf_path: str, entry: dict[str, 
 
 
 def _reconstructed_registered_handoff(
-    run: dict[str, Any], entry: dict[str, Any], op: dict[str, Any], doc: dict[str, Any],
+    state: State, run: dict[str, Any], entry: dict[str, Any], op: dict[str, Any], doc: dict[str, Any],
 ) -> dict[str, str] | None:
     node_path = str(entry.get("node") or "")
     attempt_id = str(entry.get("agent_run_id") or "")
@@ -359,10 +372,10 @@ def _reconstructed_registered_handoff(
         "operation_key": op_key[len(prefix):],
         "summary": summary,
     }
-    if "resume_hint" in doc:
-        if not isinstance(doc["resume_hint"], str) or not doc["resume_hint"]:
-            return None
-        handoff["resume_hint"] = doc["resume_hint"]
+    try:
+        handoff.update(external_ops.original_resume_hint(state, doc))
+    except (OSError, ValueError):
+        return None
     return handoff
 
 
@@ -378,7 +391,7 @@ def _verify_original_attempt_for_wait(
     doc: dict[str, Any] = raw_doc if isinstance(raw_doc, dict) else {}
     node_path = str(entry.get("node") or "")
     pinned_head = expected_paused_head(run, node_path)
-    registered = _reconstructed_registered_handoff(run, entry, op, doc)
+    registered = _reconstructed_registered_handoff(state, run, entry, op, doc)
     expected_digest = (
         canonical_sha256({
             "run_id": run["run_id"],
@@ -471,8 +484,9 @@ def _reconcile_wait_outcome(op: dict[str, Any], doc: dict[str, Any], *, cancel: 
             "provider": op["provider"],
             "external_handle": handle,
             "summary": str(doc.get("summary") or ""),
-            **({"resume_hint": doc["resume_hint"]} if doc.get("resume_hint") else {}),
+            **{key: doc[key] for key in ("resume_hint", "resume_hint_ref") if key in doc},
             **({"note": doc["resolved_note"]} if doc.get("resolved_note") else {}),
+            **({"note_sha256": doc["resolved_note_ref"]} if doc.get("resolved_note_ref") else {}),
             **({"paused_head": doc["paused_head"]} if doc.get("paused_head") else {}),
         }
         return LeafOutcome(
@@ -624,6 +638,8 @@ def consume_observer_wait_step(
         or handoff["provider"] != wait_event.get("provider")
         or handoff["external_handle"] != wait_event.get("external_handle")
         or handoff["operation_key"] != wait_event.get("operation_key")
+        or handoff["summary"] != wait_event.get("summary")
+        or handoff.get("resume_hint") != external_ops.original_resume_hint(verifier.state, wait_event).get("resume_hint")
     ):
         raise ValueError("Suspended external_wait payload differs from recorded wait event")
     usage = verifier.require_telemetry_fn(observed, attempt)

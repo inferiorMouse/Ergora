@@ -1,5 +1,1 @@
-Execute one bounded, attributable optimization step or decisive diagnostic probe in the granted workspace.
-
-Verify applicable numerical/algorithmic parity, real-caller tests, and matched unprofiled hardware measurements. Save consolidated raw receipts to the Round Evidence Drop Directory and keep temporary helper scripts in scratch outside git.
-
-Never push to remotes, merge branches, relax forbidden precision/algorithm redlines, or hide unablated switches behind default-off environment variables.
+Investigate the objective in the granted workspace. Keep the candidate reproducible and leave a clean commit for review. Record raw observations in the round evidence directory and keep interpretation under notes/. Use the host handoff for authorized external effects. Never push, merge or relax precision or algorithm constraints.

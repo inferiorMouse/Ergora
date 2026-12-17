@@ -7,15 +7,11 @@ authenticated_receipts mapping (operation ID to verified blob SHA-256).
 Neither a writer nor a reviewer supplies that mapping.
 """
 
-import re
-import unicodedata
-from collections.abc import Iterable, Mapping
-from typing import Literal
+from collections.abc import Iterable
 
 from ergora.autopilot.policy import paired
 from ergora.autopilot.policy._types import RUN_ID_RE
-from ergora.graph.acceptance_contracts import git_oid, nonblank_text, sha256
-from ergora.identity import canonical_sha256
+from ergora.identity import canonical_sha256, git_oid, nonblank_text, sha256
 
 _INDEPENDENT = ("pinned_local_verifier", "host_collector_verified")
 _INFRA = ("infra_failed", "timed_out", "incomplete")
@@ -27,11 +23,9 @@ _REQUIRED = {
 }
 _OPTIONAL = {
     *_SCORE, "paired_samples", "quality_passed", "peak_hbm_gib", "warning_signatures", "cleanup_confirmed",
-    "comparison_policy_digest", "profiled",
+    "comparison_policy_digest", "profiled", "controls", "failed_comparison",
 }
-_IMMUTABLE_SUBJECTS = {"nan_inf", "dirty_tree", "commit_mismatch", "oom_safety"}
 _SHOT_PINS = ("round", "ordinal", "candidate_ref", "op_id", "producer_kind", "request_sha256", "package_sha256")
-ChallengeRefs = Mapping[str, Literal["control", "measurement"]]
 
 
 def _line(value: object) -> bool:
@@ -46,15 +40,69 @@ def _slot(run_id: str, round: int, ordinal: int) -> tuple[str, str]:
     return f"measurement:{run_id}:{round}:{ordinal}", f"refs/ergora/trials/{run_id}/r{round}/m{ordinal}"
 
 
-def validate_measure_request(request: dict, *, run_id: str, round: int, ordinal: int) -> dict:
+def validate_measurement_contract(raw: dict) -> dict:
+    """Normalize the operator's scientific grant. Configuration names have no path semantics."""
+    required = {"shot_limit", "configurations", "workload_digest", "hardware_class", "scoring_window_digest",
+                "comparison_policy_digest", *_SCORE}
+    if (not isinstance(raw, dict) or not required <= raw.keys() <= required | {"provider", "amendable_rules"}
+            or type(raw["shot_limit"]) is not int or raw["shot_limit"] < 1
+            or not _line(raw["hardware_class"]) or not _line(raw.get("provider", "pinned_local_verifier"))
+            or not all(sha256(raw[key]) for key in ("workload_digest", "scoring_window_digest", "comparison_policy_digest"))
+            or not paired._name(raw["metric"]) or not paired._name(raw["unit"])
+            or raw["direction"] not in ("at_least", "at_most")):
+        raise ValueError("Invalid measurement_contract science, provider or shot limit")
+    configs = raw["configurations"]
+    if (not isinstance(configs, dict) or not configs or
+            any(not _line(key) or not isinstance(value, dict) or not value for key, value in configs.items())):
+        raise ValueError("measurement_contract.configurations requires named frozen JSON objects")
+    rules = raw.get("amendable_rules", {})
+    if not isinstance(rules, dict):
+        raise ValueError("Invalid amendable comparison rules")
+    for key, rule in rules.items():
+        if (not _line(key) or not isinstance(rule, dict) or rule.keys() != {"kind", "tolerance", "replacement"}
+                or rule["kind"] not in ("comparison_noise", "parity_tolerance")
+                or not all(type(rule[k]) in (float, int) and 0 <= rule[k] < float("inf") for k in ("tolerance", "replacement"))
+                or rule["tolerance"] == rule["replacement"]):
+            raise ValueError("Only admitted finite comparison tolerances can be amended")
+    result = {"provider": "pinned_local_verifier", "amendable_rules": rules, **raw}
+    canonical_sha256(result)
+    return result
+
+
+def frozen_contract(raw: dict, verifier_sha256: str) -> dict:
+    """Bind an immutable grant to the evaluator and the actual configuration bytes."""
+    grant = validate_measurement_contract(raw)
+    return {**grant, "evaluator_digest": verifier_sha256,
+            "configurations": {key: canonical_sha256(value) for key, value in grant["configurations"].items()}}
+
+
+def validate_measure_request(request: dict, *, run_id: str, round: int, ordinal: int, configuration_sha256: str) -> dict:
     """Bind a writer action to a host-assigned slot. Reusing the key requires the same request digest."""
-    if (not isinstance(request, dict) or request.keys() != {"candidate_commit", "configuration_ref", "purpose"}
+    if (not sha256(configuration_sha256) or not isinstance(request, dict) or request.keys() != {"candidate_commit", "configuration_ref", "purpose"}
             or not git_oid(request["candidate_commit"]) or not _line(request["configuration_ref"])
             or request["purpose"] not in ("trial", "milestone")):
         raise ValueError("Invalid measure_request candidate_commit, configuration_ref or purpose")
     key, ref = _slot(run_id, round, ordinal)
-    return {**request, "run_id": run_id, "round": round, "ordinal": ordinal, "operation_key": key,
-            "candidate_ref": ref, "request_sha256": canonical_sha256(request)}
+    bound = {**request, "configuration_sha256": configuration_sha256}
+    return {**bound, "run_id": run_id, "round": round, "ordinal": ordinal, "operation_key": key,
+            "candidate_ref": ref, "request_sha256": canonical_sha256(bound)}
+
+
+def reserved_contract(grant: dict, intent: dict, comparator: str) -> dict:
+    """Derive the same immutable scientific contract at reservation and on journal replay."""
+    key = intent["operation_key"]
+    configuration = intent["configuration_sha256"]
+    provider = grant["provider"]
+    package = {"candidate_commit": intent["candidate_commit"], "configuration_sha256": configuration,
+               "workload_digest": grant["workload_digest"]}
+    return {
+        **{k: grant[k] for k in ("metric", "unit", "direction", "evaluator_digest", "hardware_class",
+                                 "workload_digest", "scoring_window_digest", "comparison_policy_digest", "amendable_rules")},
+        **({"comparison_rules": grant["comparison_rules"]} if "comparison_rules" in grant else {}),
+        **intent, "op_id": key, "verifier_sha256": grant["evaluator_digest"], "contract_sha256": canonical_sha256(grant),
+        "comparator_commit": comparator, "package_sha256": canonical_sha256(package),
+        "producer_kind": "pinned_local_verifier" if provider == "pinned_local_verifier" else "host_collector_verified",
+    }
 
 
 def _validate_result(receipt: dict) -> None:
@@ -74,6 +122,18 @@ def _validate_result(receipt: dict) -> None:
         raise ValueError("Invalid measurement metric or unit")
     if "direction" in receipt and receipt["direction"] not in ("at_least", "at_most"):
         raise ValueError("Invalid measurement direction")
+    controls = receipt.get("controls", [])
+    if (not isinstance(controls, list) or any(not isinstance(c, dict)
+            or c.keys() != {"subject", "left_sha256", "right_sha256", "absolute_error"}
+            or not _line(c["subject"]) or not sha256(c["left_sha256"]) or not sha256(c["right_sha256"])
+            or not _finite_error(c["absolute_error"]) for c in controls)):
+        raise ValueError("Invalid paired control observations")
+    if "failed_comparison" in receipt:
+        failure = receipt["failed_comparison"]
+        if (not isinstance(failure, dict) or failure.keys() != {"subject", "absolute_error", "other_checks_passed"}
+                or receipt["status"] != "numerical_rejected" or not _line(failure["subject"])
+                or type(failure["other_checks_passed"]) is not bool or not _finite_error(failure["absolute_error"])):
+            raise ValueError("Invalid comparison failure")
     if "paired_samples" in receipt:
         # The policy's paired scorer owns the numeric domain and sample bounds.
         try:
@@ -102,6 +162,10 @@ def validate_measurement_receipt(receipt: dict) -> dict:
         raise ValueError("Invalid measurement hardware_class")
     _validate_result(receipt)
     result = dict(receipt)
+    if "controls" in receipt:
+        result["controls"] = [dict(c) for c in receipt["controls"]]
+    if "failed_comparison" in receipt:
+        result["failed_comparison"] = dict(receipt["failed_comparison"])
     if "warning_signatures" in receipt:
         result["warning_signatures"] = list(receipt["warning_signatures"])
     if "paired_samples" in receipt:
@@ -125,7 +189,7 @@ def _policy_digest(fields: dict) -> str:
     return fields.get("comparison_policy_digest", fields["contract_sha256"])
 
 
-def _comparison(receipt: dict, contract: dict) -> bool | None:
+def comparable_gain(receipt: dict, contract: dict) -> bool | None:
     """Return a verified gain, verified non-improvement, or None for incomparable evidence."""
     if (receipt["status"] != "measured" or receipt.get("quality_passed") is not True
             or receipt.get("cleanup_confirmed") is not True or receipt.get("profiled") is not False
@@ -156,7 +220,7 @@ def authenticated_measurement(receipt: dict, *, admitted_contract: dict) -> bool
             and all(observed[key] == admitted_contract.get(key) for key in _SCIENCE)
             and _policy_digest(observed) == _policy_digest(admitted_contract)
             and all(observed[key] == admitted_contract.get(key) for key in _SCORE if key in observed)
-            and admitted_contract.get("operation_key", observed["op_id"]) == observed["op_id"]
+            and admitted_contract.get("operation_key") == observed["op_id"]
             and all(type(observed[key]) is type(admitted_contract[key]) and observed[key] == admitted_contract[key]
                     for key in _SHOT_PINS if key in admitted_contract))
 
@@ -165,7 +229,8 @@ def measurement_exclusions(observed: dict, *, admitted_contract: dict) -> dict:
     """Keep infrastructure failures and missing proof out of scientific comparisons."""
     if observed.get("cleanup_confirmed") is not True:
         return {"evidence_incomplete": True, "needs_reconciliation": True}
-    if observed["status"] in _INFRA or (observed["status"] == "measured" and _comparison(observed, admitted_contract) is None):
+    if observed["status"] in _INFRA or (observed["status"] == "measured"
+            and observed["candidate_commit"] != observed["comparator_commit"] and comparable_gain(observed, admitted_contract) is None):
         return {"evidence_incomplete": True}
     return {}
 
@@ -173,10 +238,10 @@ def measurement_exclusions(observed: dict, *, admitted_contract: dict) -> dict:
 def is_promotion_eligible_measurement(receipt: dict, *, admitted_contract: dict) -> bool:
     """Require an authenticated producer and recompute gain from the frozen pair."""
     return (authenticated_measurement(receipt, admitted_contract=admitted_contract)
-            and _comparison(receipt, admitted_contract) is True)
+            and comparable_gain(receipt, admitted_contract) is True)
 
 
-def promotion_reference(check: dict, *, run_id: str, round: int) -> str | None:
+def promotion_reference(check: dict, *, run_id: str, round: int, revision: dict | None = None) -> str | None:
     """Require the complete host binding on the verified capture, including during in-memory settlement."""
     try:
         op_id, _ = _slot(run_id, round, check.get("ordinal", 0))
@@ -184,8 +249,20 @@ def promotion_reference(check: dict, *, run_id: str, round: int) -> str | None:
         return None
     refs = check.get("verifier_inputs")
     remote = check.get("producer_kind") == "host_collector_verified"
-    if (check.get("producer_kind") not in _INDEPENDENT or check.get("measurement_status") != "measured"
-            or check.get("is_promotion_eligible_measurement") is not True or check.get("measured_gain") is not True
+    if revision is not None:
+        grade = revision.get("grade") or {}
+        authorized = (check.get("measurement_status") == "numerical_rejected"
+                      and revision.get("action") == "amend_contract" and revision.get("round") == round
+                      and revision.get("parent_contract_sha256") == check.get("contract_sha256")
+                      and revision.get("measurement_ref") == check.get("measurement_ref") == grade.get("measurement_ref")
+                      and revision.get("replacement_sha256") == grade.get("contract_sha256")
+                      and grade.get("quality_passed") is True and grade.get("needs_remeasurement") is False
+                      and grade.get("verified_gain") is True
+                      and canonical_sha256({k: v for k, v in revision.items() if k != "revision_sha256"}) == revision.get("revision_sha256"))
+    else:
+        authorized = (check.get("measurement_status") == "measured" and check.get("measured_gain") is True
+                      and check.get("is_promotion_eligible_measurement") is True)
+    if (check.get("producer_kind") not in _INDEPENDENT or not authorized
             or check.get("op_id") != op_id or check.get("stdout_truncated") is not False
             or not all(sha256(check.get(key)) for key in ("contract_sha256", "measurement_ref", "request_sha256",
                                                          "package_sha256", "verifier_sha256", "stdout_sha256"))
@@ -244,10 +321,13 @@ def evaluate_measurement_stagnation(receipts: Iterable[dict], *, admitted_contra
                 oom, rejected = oom + 1, 0
             elif status == "numerical_rejected":
                 oom, rejected = 0, rejected + 1
-            elif (improved := _comparison(observed, admitted_contract)) is not None:
+            elif (improved := comparable_gain(observed, admitted_contract)) is not None:
                 oom = rejected = 0
                 count = 0 if improved else count + 1
-                triggering = digest if count >= threshold else None
+                if count == threshold:
+                    triggering = digest
+                elif improved:
+                    triggering = None
     advisory = None
     if triggering is not None:
         advisory = {"cohort_id": active, "triggering_receipt_sha256": triggering,
@@ -258,68 +338,114 @@ def evaluate_measurement_stagnation(receipts: Iterable[dict], *, admitted_contra
             "stagnation_advisory": advisory}
 
 
-def _subject_key(subject: str) -> str:
-    if not _line(subject):
-        raise ValueError("Invalid challenge subject")
-    key = re.sub(r"[\s_/-]+", "_", unicodedata.normalize("NFKC", subject).casefold())
-    if key in _IMMUTABLE_SUBJECTS:
-        raise ValueError("An immutable safety subject cannot be challenged")
-    return key
+def _finite_error(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value < float("inf")
 
 
-def challenge_dedup_key(contract_sha256: str, subject: str, evidence_refs: Iterable[str]) -> str:
-    """Ignore prose, ordering and duplicate mentions of the same control."""
-    if not sha256(contract_sha256) or isinstance(evidence_refs, str):
-        raise ValueError("Invalid challenge identity")
-    refs = list(evidence_refs)
-    if not all(_line(ref) for ref in refs):
-        raise ValueError("Invalid challenge evidence_refs")
-    return canonical_sha256([contract_sha256, _subject_key(subject), sorted(set(refs))])
-
-
-def validate_assumption_challenge(response: dict, *, authenticated_refs: ChallengeRefs) -> dict | None:
-    """Read a parsed artifacts.response against the host's inventory for this sprint and contract.
-
-    The host labels contradictory controls as "control" and candidate receipts
-    eligible for a hold as "measurement". Neither role implies the other.
-    """
-    if not isinstance(response, dict) or not isinstance(authenticated_refs, Mapping):
-        raise ValueError("Expected a response object and a typed inventory of authenticated refs")
-    if "assumption_challenge" not in response:
-        if "salvageable_candidate" in response:
-            raise ValueError("A salvageable_candidate requires an assumption_challenge")
-        return None
-    raw = response["assumption_challenge"]
-    if (not isinstance(raw, dict) or raw.keys() != {"subject", "contract_sha256", "claim", "evidence_refs", "requested_change"}
-            or not all(nonblank_text(raw[key]) for key in ("claim", "requested_change"))
-            or not isinstance(raw["evidence_refs"], list) or not all(_line(ref) for ref in raw["evidence_refs"])):
-        raise ValueError("Invalid assumption_challenge fields")
-    refs = sorted({ref for ref in raw["evidence_refs"] if authenticated_refs.get(ref) == "control"})
-    key = challenge_dedup_key(raw["contract_sha256"], raw["subject"], refs)
-    result = {**raw, "evidence_refs": refs, "advisory_only": not refs, "dedup_key": key}
-    if "salvageable_candidate" in response:
-        candidate = response["salvageable_candidate"]
-        if (not isinstance(candidate, dict) or candidate.keys() != {"measurement_ref"}
-                or not _line(candidate["measurement_ref"]) or authenticated_refs.get(candidate["measurement_ref"]) != "measurement"):
-            raise ValueError("A salvageable_candidate requires an authenticated measurement_ref")
-        result["salvageable_candidate"] = dict(candidate)
+def contradictory_controls(observed: dict, contract: dict) -> dict[str, dict]:
+    """Only matched, byte-identical inputs that fail the named admitted comparison are counterexamples."""
+    result = {}
+    if not authenticated_measurement(observed, admitted_contract=contract) or observed.get("cleanup_confirmed") is not True:
+        return result
+    for control in observed.get("controls", ()):
+        rule = contract.get("amendable_rules", {}).get(control["subject"])
+        if (not rule or control["left_sha256"] != control["right_sha256"]
+                or control["absolute_error"] <= rule["tolerance"]):
+            continue
+        witness = {**control, "contract_sha256": observed["contract_sha256"], "op_id": observed["op_id"],
+                   "candidate_commit": observed["candidate_commit"], "measurement_ref": canonical_sha256(observed)}
+        result[canonical_sha256(witness)] = witness
     return result
 
 
-def build_challenge_decision_card(response: dict, *, authenticated_refs: ChallengeRefs, contract_sha256: str,
+def challenge_dedup_key(contract_sha256: str, subject: str, evidence_refs: Iterable[str]) -> str:
+    """Ignore prose, ordering and duplicate mentions of one control."""
+    if not sha256(contract_sha256) or not _line(subject) or isinstance(evidence_refs, str):
+        raise ValueError("Invalid challenge identity")
+    refs = list(evidence_refs)
+    if not all(sha256(ref) for ref in refs):
+        raise ValueError("Invalid challenge evidence_refs")
+    return canonical_sha256([contract_sha256, subject, sorted(set(refs))])
+
+
+def validate_assumption_challenge(response: dict, *, admitted_contract: dict, observed: dict) -> dict | None:
+    """Prose and unrelated observations remain advisory, even if they name a real rule."""
+    if "assumption_challenge" not in response:
+        return None
+    raw = response["assumption_challenge"]
+    if (not isinstance(raw, dict) or raw.keys() != {"subject", "contract_sha256", "claim", "evidence_refs", "requested_change"}
+            or not _line(raw["subject"]) or not sha256(raw["contract_sha256"])
+            or not all(nonblank_text(raw[key]) for key in ("claim", "requested_change"))
+            or not isinstance(raw["evidence_refs"], list) or not all(_line(ref) for ref in raw["evidence_refs"])):
+        raise ValueError("Invalid assumption_challenge fields")
+    subject = raw["subject"]
+    rules = admitted_contract.get("amendable_rules", {})
+    rule = rules.get(subject)
+    # The only mutable quantity is the tolerance in a typed comparison. No rule can change safety predicates.
+    if not rule or rule.get("kind") not in ("comparison_noise", "parity_tolerance"):
+        raise ValueError("Challenge subject is not an admitted amendable comparison")
+    candidate = response.get("salvageable_candidate")
+    controls = contradictory_controls(observed, admitted_contract)
+    refs = sorted({ref for ref in raw["evidence_refs"] if ref in controls and controls[ref]["subject"] == subject})
+    failure = observed.get("failed_comparison") or {}
+    supported = bool(
+        refs and candidate == {"measurement_ref": canonical_sha256(observed)}
+        and raw["contract_sha256"] == admitted_contract["contract_sha256"]
+        and observed["status"] == "numerical_rejected" and observed["candidate_commit"] != observed["comparator_commit"]
+        and failure.get("subject") == subject and failure["absolute_error"] > rule["tolerance"]
+        and failure["other_checks_passed"] is True
+    )
+    key = challenge_dedup_key(raw["contract_sha256"], subject, refs)
+    return {**raw, "evidence_refs": refs, "advisory_only": not supported, "dedup_key": key,
+            **({"salvageable_candidate": {"measurement_ref": canonical_sha256(observed)}} if supported else {})}
+
+
+def build_challenge_decision_card(response: dict, *, admitted_contract: dict, observed: dict,
                                   seen_keys: Iterable[str] = (), sprint_challenge_used: bool = False) -> dict | None:
-    """Build pending_decision.decision_card only for the first new, supported challenge."""
-    challenge = validate_assumption_challenge(response, authenticated_refs=authenticated_refs)
-    if (not challenge or challenge["advisory_only"] or challenge["contract_sha256"] != contract_sha256
-            or sprint_challenge_used is not False or challenge["dedup_key"] in seen_keys):
+    challenge = validate_assumption_challenge(response, admitted_contract=admitted_contract, observed=observed)
+    if (not challenge or challenge["advisory_only"] or sprint_challenge_used is not False
+            or challenge["dedup_key"] in seen_keys):
         return None
     return {"kind": "assumption_challenge", **challenge, "challenge_sha256": canonical_sha256(challenge)}
 
 
-def should_skip_milestone_review(*, admitted_optimization_sprint: bool, round_end_head: str | None,
+def amended_contract(grant: dict, subject: str) -> dict:
+    """Change only the predeclared comparison tolerance, leaving all other checks and limits intact."""
+    original = grant["amendable_rules"][subject]
+    rules = {key: value for key, value in grant["amendable_rules"].items() if key != subject}
+    applied = {**grant.get("comparison_rules", {}), subject: {"kind": original["kind"], "tolerance": original["replacement"]}}
+    return {**grant, "amendable_rules": rules, "comparison_rules": applied,
+            "comparison_policy_digest": canonical_sha256([grant["comparison_policy_digest"], applied])}
+
+
+def regrade(observed: dict, bound: dict, replacement: dict, subject: str) -> dict:
+    """Re-evaluate the single failed finite comparison, retaining the original sealed observation."""
+    failure = observed["failed_comparison"]
+    if (not authenticated_measurement(observed, admitted_contract=bound) or failure["subject"] != subject
+            or observed["status"] != "numerical_rejected" or failure["other_checks_passed"] is not True
+            or observed.get("cleanup_confirmed") is not True):
+        raise ValueError("Cannot regrade a safety failure or unrelated measurement")
+    passed = failure["absolute_error"] <= replacement["comparison_rules"][subject]["tolerance"]
+    result = {"measurement_ref": canonical_sha256(observed), "contract_sha256": canonical_sha256(replacement),
+              "subject": subject, "quality_passed": passed,
+              "needs_remeasurement": passed and (not observed.get("paired_samples") or observed.get("profiled") is not False)}
+    if passed and not result["needs_remeasurement"]:
+        # Score the immutable samples under the approved policy. This is a grade, never a second terminal shot.
+        graded = {**observed, "status": "measured", "quality_passed": True,
+                  "contract_sha256": result["contract_sha256"], "comparison_policy_digest": replacement["comparison_policy_digest"]}
+        graded.pop("failed_comparison")
+        grading = {**bound, "contract_sha256": result["contract_sha256"],
+                   "comparison_policy_digest": replacement["comparison_policy_digest"],
+                   "authenticated_receipts": {observed["op_id"]: canonical_sha256(graded)}}
+        result["verified_gain"] = is_promotion_eligible_measurement(graded, admitted_contract=grading)
+    return result
+
+
+def should_skip_milestone_review(*, purpose: str, admitted_optimization_sprint: bool, round_end_head: str | None,
                                  incumbent_commit: str | None, has_held_challenge: bool, is_final_delivery: bool,
                                  needs_reconciliation: bool, workspace_clean: bool) -> bool:
     """Only a verified zero-diff exploration sprint can bypass milestone review."""
-    return (admitted_optimization_sprint is True and git_oid(incumbent_commit) and round_end_head == incumbent_commit
+    return (purpose == "trial" and admitted_optimization_sprint is True
+            and git_oid(incumbent_commit) and round_end_head == incumbent_commit
             and has_held_challenge is False and is_final_delivery is False and needs_reconciliation is False
             and workspace_clean is True)

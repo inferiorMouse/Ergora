@@ -10,6 +10,7 @@ import stat
 import tempfile
 from contextlib import suppress
 from pathlib import Path
+from typing import NamedTuple
 
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -50,20 +51,30 @@ def _evidence_name(rel: str) -> str:
     return prefix + "_encoded/" + hashlib.sha256(rel.encode()).hexdigest()
 
 
+class EvidenceFile(NamedTuple):
+    rel: str
+    name: str
+    raw: bytes
+    media_type: str
+    provenance: str
+    opaque_id: str
+    detected_format: str
+    size: int
+    clipped: bool
+
+
 def _evidence_index(rows: list[dict]) -> tuple[str, str | None]:
     if not rows:
         return "", None
     heading = "# Writer submissions · untrusted\nopaque_id | detected_format | size_bytes\n---|---|---:\n"
     lines = [f"{row['opaque_id']} | {row['detected_format']} | {row['size_bytes']}\n"
              for row in sorted(rows, key=lambda r: r["opaque_id"])]
-    # The host Markdown is common to both phases. Only the initial reader
-    # receives the inventory. Supplemental grants enumerate the selected IDs.
     return "Writer submissions are listed separately by opaque ID.\n", heading + "".join(lines)
 
 
 def _prepare_evidence_view(
     collection: ws_drops._DropCollection, receipt: dict,
-) -> tuple[list[ws_report.EvidenceFile], tuple[str, str | None]]:
+) -> tuple[list[EvidenceFile], tuple[str, str | None]]:
     """Classify all drops before rendering anything reachable by a reviewer."""
     rows, records = [], []
     capture = {key: receipt[key] for key in ("agent_run_id", "instance", "round", "round_end_head")}
@@ -72,7 +83,7 @@ def _prepare_evidence_view(
         name = _evidence_name(rel)
         origin = catalog.classify_provenance(name, producer="writer")
         opaque = canonical_sha256([capture, rel, size, hashlib.sha256(raw).hexdigest()])
-        records.append(ws_report.EvidenceFile(rel, name, raw, media, origin, opaque, detected, size, clipped))
+        records.append(EvidenceFile(rel, name, raw, media, origin, opaque, detected, size, clipped))
         if origin == catalog.PROVENANCE_WRITER_SUBMISSION:
             rows.append(catalog.submission_inventory_item(opaque, detected, media, size))
     # A notes-only capture has a sealed private manifest, but no public drop inventory.
@@ -80,17 +91,14 @@ def _prepare_evidence_view(
 
 
 def _publish_evidence_view(
-    run_dir: Path, request: ws_identity.CaptureRequest, records: list[ws_report.EvidenceFile],
-    pages: tuple[str, str | None], inlined: set[str],
+    run_dir: Path, request: ws_identity.CaptureRequest, records: list[EvidenceFile], pages: tuple[str, str | None],
 ) -> str:
-    if inlined:
-        raise ValueError("Writer drops cannot be inlined in a workspace capture")
     root = run_dir / "artifacts/workspace"
     prefix = f"evidence-{request.agent_run_id}"
     handles = {}
     store = LocalReadOnlyArtifactStore()
 
-    def publish(name, raw, media_type="text/plain", *, item: ws_report.EvidenceFile | None = None):
+    def publish(name, raw, media_type="text/plain", *, item: EvidenceFile | None = None):
         origin = item.provenance if item else catalog.PROVENANCE_HOST_OBSERVATION
         provenance = {"run_id": request.agent_run_id, "provenance": origin, "clipped": bool(item and item.clipped)}
         locator = f"{prefix}/{item.opaque_id if item else name}"
@@ -116,13 +124,10 @@ def _publish_evidence_view(
     return hashlib.sha256(manifest).hexdigest()
 
 
-def evidence_handles(root: Path, receipt: dict, *, verify: bool, audience: str = experiments.INITIAL,
-                     requested_opaque_ids: tuple[str, ...] = ()) -> dict:
-    """Authenticate the private manifest, then grant only this phase's regular files."""
-    requests = catalog.requested_ids(audience, requested_opaque_ids)
+def evidence_handles(root: Path, receipt: dict, *, verify: bool, audience: str = experiments.REVIEWER) -> dict:
+    """Grant raw writer submissions by opaque ID for on-demand reads, never commentary."""
+    experiments.check_audience(audience)
     if "evidence_manifest_sha256" not in receipt:
-        if requests:
-            raise ValueError("Requested opaque ID is absent from the frozen submission inventory")
         return {}
     prefix = f"evidence-{receipt['agent_run_id']}"
     with fixed_file(root, prefix + ".json", "Evidence manifest") as (stream, info):
@@ -146,13 +151,36 @@ def evidence_handles(root: Path, receipt: dict, *, verify: bool, audience: str =
         if verify:
             LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=root.parent / "blocks",
                                                 verify_all_blocks=True)
-        if audience in experiments.FULL or (host and audience == experiments.INITIAL and ws_report.has_submissions(receipt)):
+        if audience in experiments.FULL or (host and ws_report.has_submissions(receipt)):
             visible[name] = handle
-        elif origin == catalog.PROVENANCE_WRITER_SUBMISSION and opaque in requests:
+        elif origin == catalog.PROVENANCE_WRITER_SUBMISSION:
             visible[opaque] = {**handle, "provenance": {**provenance, "untrusted_writer_submission": True}}
-    if requests - visible.keys():
-        raise ValueError("Requested opaque ID is absent from the frozen submission inventory")
     return visible
+
+
+def measurement_manifest(run_dir: Path, receipt: dict, contract: dict, ref: str) -> dict:
+    """Bind a host receipt and its sealed raw drops without copying any experiment payloads."""
+    root = run_dir / "artifacts"
+    tables = root / "blocks"
+    handle = LocalReadOnlyArtifactStore().register(
+        root, f"measurements/{ref}.json", media_type="application/json", sealed_readonly=True,
+        block_table_dir=tables, provenance={"run_id": run_dir.name, "op_id": contract["op_id"]},
+    )
+    if handle["sha256"] != ref:
+        raise ValueError("Experiment receipt differs from original measurement")
+    originals = evidence_handles(root / "workspace", receipt, verify=False, audience="writer")
+    members = {}
+    for name, source in originals.items():
+        if name == "INDEX.md":
+            continue
+        members[name] = {"handle": {**source, "locator": "workspace/" + source["locator"]},
+                         "producer": "writer", "clipped": source["provenance"]["clipped"]}
+    host_name = "measurement.json"
+    while any(name.partition("/")[0] == host_name for name in members):
+        host_name = "_" + host_name
+    members[host_name] = {"producer": "host", "handle": handle}
+    return {"run_id": run_dir.name, "round": contract["round"], "ordinal": contract["ordinal"],
+            "grant_root": str(root), "block_table_dir": str(tables), "members": members}
 
 
 def _verify_existing_sealed(

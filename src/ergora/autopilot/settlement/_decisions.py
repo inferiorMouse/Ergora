@@ -11,7 +11,7 @@ from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
 from ergora.autopilot.policy._types import AutopilotConflictError, CheckpointOptions, ExecContext
-from ergora.autopilot.settlement import _acceptance, _pauses, _progression, _rollback, _settlement
+from ergora.autopilot.settlement import _acceptance, _challenges, _pauses, _progression, _rollback, _settlement
 from ergora.autopilot.state import _checkpoints
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.identity import canonical_json_bytes
@@ -117,7 +117,7 @@ def release_pending_checkpoint_if_unblocked(
     evidence_trust = report.get("evidence_trust")
     run["acceptance_report"] = report
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
-    exhausted = run.get("loop_stop_reason") in ("max_rounds", "recurring_stall")
+    exhausted = run.get("loop_stop_reason") == "max_rounds"
     if _settlement._can_auto_accept(run, leaves, report, evidence_trust) and not adoption_blocked and not exhausted:
         verify_release()
         run["pending_decision"] = None
@@ -290,6 +290,8 @@ def _apply_wall_budget_extension(
     reopened_leaves: list[str] = []
     for leaf in leaves:
         nstate = run["node_states"][leaf["path"]]
+        if nstate["status"] != "completed":
+            profiles.extend_writer_wall(run, leaf, updated_budget["wall_seconds"] - previous_budget["wall_seconds"])
         if nstate["status"] == "cancelled" or (
             nstate["status"] == "failed" and nstate.get("timeout_reason") == "wall_timeout"
         ):
@@ -502,7 +504,8 @@ def _continue_specialists(ctx: ExecContext, run: dict, request: _checkpoints.Dec
     _resume_review(run)
 
 
-_CARD_HANDLERS = {"continue_specialists": _continue_specialists}
+_CARD_HANDLERS = {"continue_specialists": _continue_specialists,
+                  "amend_contract": _challenges.decide, "reject_challenge": _challenges.decide}
 
 
 def _apply_review_retry(ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest,
@@ -608,6 +611,9 @@ def apply_decision(
     *,
     preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
 ) -> dict[str, Any]:
+    if (run["pending_decision"].get("kind") == "assumption_challenge"
+            and request.action != "abort" and _checkpoints.CARD_ACTIONS.get(request.action) != "assumption_challenge"):
+        raise ValueError("Action unavailable on the held assumption challenge")
     if request.carryover_blockers and request.action not in ("revise", "extend"):
         raise ValueError("carryover_blockers is only supported with action='revise' or 'extend'")
     if request.finding_adjudications and run["pending_decision"]["kind"] != "final_acceptance":

@@ -13,6 +13,7 @@
       "tests/test_round_offload.py",
       "tests/test_rsi_incident_replay.py",
       "tests/test_rsi_policy.py",
+      "tests/test_slice2_two_mode_acceptance.py",
       "tests/test_template_model_switching.py",
       "tests/test_ui_cli_tui.py"
     ],
@@ -36,6 +37,7 @@
     [
       "tests/test_autopilot_handoff.py",
       "tests/test_definition_console.py",
+      "tests/test_evidence_catalog.py",
       "tests/test_external_operations.py",
       "tests/test_issue_label_writebacks.py",
       "tests/test_issue_mapping.py",
@@ -59,6 +61,7 @@
       "tests/test_bench_cli_backend_gates.py",
       "tests/test_components.py",
       "tests/test_control_flow_and_diagnostics.py",
+      "tests/test_host_capabilities_projection.py",
       "tests/test_identity.py",
       "tests/test_installation.py",
       "tests/test_leaf_input_projections.py",
@@ -85,6 +88,7 @@
       "tests/test_registrations.py",
       "tests/test_review_dags.py",
       "tests/test_review_tiering_and_efficiency.py",
+      "tests/test_shared_cases_sibling_pointers.py",
       "tests/test_slice_metrics_and_recovery.py",
       "tests/test_task_mcp.py",
       "tests/test_template_forge_eval.py",
@@ -108,6 +112,7 @@
       "tests/test_repo_topology.py",
       "tests/test_shared_cases.py",
       "tests/test_stage2_workspace_loop.py",
+      "tests/test_trial_custody.py",
       "tests/test_windows.py",
       "tests/test_workflow_definitions.py",
       "tests/test_workflow_tool_lifecycle.py"

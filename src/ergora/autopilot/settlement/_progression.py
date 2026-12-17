@@ -11,7 +11,7 @@ from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import _control_flow, benchmark, experiment_cards
 from ergora.autopilot.policy._types import EventCallback, ExecContext
 from ergora.autopilot.settlement import _acceptance
-from ergora.autopilot.state import _projections, _store
+from ergora.autopilot.state import _projections, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.definitions import graph_contracts
 from ergora.graph.kernel import RoundPlan
@@ -57,7 +57,7 @@ def _archive_round(run: dict, *, revised_node: str | None = None, partial: bool 
         and run["loop_feedback"].get("round") == run["round"]
     ):
         entry["loop_feedback"] = run["loop_feedback"]
-    for field in ("benchmark_sha256", "artifact_handles", "settlement"):
+    for field in ("benchmark_sha256", "artifact_handles", "settlement", "sprint_budget", "trial_measurements", "sprint_attempts", "review_skip", "sprint_challenge"):
         if field in run:
             entry[field] = run.pop(field)
     if run.get("advisory_blocker_handoffs"):
@@ -114,6 +114,7 @@ def begin_next_round(
         node = run["node_states"][path]
         _admission.reset_node_outcome(node)
         node.pop("timeout_grant", None)
+        node.pop("sprint_budget", None)
         if isinstance(overrides, dict):
             overrides.pop(path, None)
     return {**_round_started_details(run, source, note), **revision, "preserved_leaves": preserved,
@@ -138,7 +139,15 @@ def finalize_stopped(
     event_data: dict[str, Any] = {"run_id": run["run_id"], "round": run["round"], "reason": reason}
     if extra_event:
         event_data.update(extra_event)
-    persisted = _store.save_run_state(run_dir, run, changes=[("run_stopped", event_data)], on_event=on_event)
+    changes = [("run_stopped", event_data)]
+    if shot := run.pop("pending_measurement", None):
+        run["cancelled_measurement"] = shot
+        persisted = _store.save_run_state_with_tx(
+            run_dir, run, lambda db: external_ops.require_measurement_stop_tx(db, shot),
+            changes=changes, on_event=on_event,
+        )
+    else:
+        persisted = _store.save_run_state(run_dir, run, changes=changes, on_event=on_event)
     if isinstance(pending_id, str):
         ws_rollback.clear_rollback_intent(run_dir, pending_id)
     return persisted
@@ -226,7 +235,7 @@ def _schedule_diagnostic(run, verdict, available, previous):
     if verdict["stall"] and not verdict["next_diagnostic"]:
         verdict["missing_evidence"] = "Diagnostic authorization, time or rounds exhausted"
         if limit is not None and verdict["decision"] == "continue":
-            verdict.update(decision="recurring_stall", next_candidate=None)
+            verdict["recurring_stall"] = True
 
 
 def _commit_benchmark(ctx, run):

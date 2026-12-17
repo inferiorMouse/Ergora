@@ -323,11 +323,6 @@ def _trial(observed):
     return _paired_score(trial)
 
 
-def review_measurement_sha256(trial: dict) -> str | None:
-    measurement = trial.get("measurement")
-    return canonical_sha256(measurement) if isinstance(measurement, dict) else None
-
-
 def verifier_observations(stdout: bytes, candidate: str, comparator: str | None, *,
                           admitted_contract: dict | None = None, host_receipt: dict | None = None,
                           verifier_sha256: str | None = None) -> dict:

@@ -39,7 +39,10 @@ class ResourceView:
         self._enforce_response_limit: bool = "max_response_bytes" in document
         self.max_response_bytes: int = document.get("max_response_bytes", git_blobs._PAGE_BYTES)
         self.experiments = mcp_resources.ExperimentResources(document)
-        self.external = mcp_resources._external_resources(document)
+        # Only the host inventory advertises submissions. Keep exact-ID reads and
+        # integrity checks on the full grant, outside generic discovery and hints.
+        self._external_grants = mcp_resources._external_resources(document)
+        self.external = {uri: resource for uri, resource in self._external_grants.items() if not resource._opaque}
         self.repo_files: dict[str, dict] = {}
         self._repo_text_lines: dict[str, int] = {}
         self._git_store: git_object_store._GitObjectStore | git_proxy._RemoteGitObjectStore | None = None
@@ -92,7 +95,7 @@ class ResourceView:
             _, side, path = uri.split("/", 2)
             paths.add(path)
             origins.add((entry["root"], entry["packet_sha256"]))
-            if uri in self.contents or uri in self.external or not Path(entry["root"]).is_absolute():
+            if uri in self.contents or uri in self._external_grants or not Path(entry["root"]).is_absolute():
                 raise ValueError("Invalid or overlapping packet source grant")
             identity = entry["sha256"], entry["size"]
             if (identities.setdefault(entry["git_object"], identity) != identity
@@ -104,8 +107,8 @@ class ResourceView:
     def _content(self, path: str):
         if path.startswith("experiments/"):
             return mcp_resources._ExternalArtifact(self.experiments.file(path))
-        if path in self.external:
-            return self.external[path]
+        if path in self._external_grants:
+            return self._external_grants[path]
         if path not in self.contents and (entry := self.packet_files.get(path)):
             self.contents[path] = mcp_resources.packet_resource(entry)
         return self.contents[path]
@@ -170,7 +173,7 @@ class ResourceView:
         return mcp_paging._serialized_response_bytes(probe)
 
     def _validate_list_entry_limits(self) -> None:
-        all_names = self.contents.keys() | self.external.keys() | self.packet_files.keys()
+        all_names = self.contents.keys() | self._external_grants.keys() | self.packet_files.keys()
         worst_next = max(len(all_names), 1000)
         for name in all_names:
             entry = self._list_entry(name)
@@ -185,7 +188,7 @@ class ResourceView:
             sources = details["sources"]
             if len(sources) == 1 and sources[0].get("kind") == "operator_evidence":
                 selector = f"operator-evidence/{sources[0]['ordinal']:04d}"
-                if selector in self._evidence_selectors or selector in self.contents or selector in self.external:
+                if selector in self._evidence_selectors or selector in self.contents or selector in self._external_grants:
                     raise ValueError("Duplicate operator evidence selector in Task MCP scope")
                 self._evidence_selectors[selector] = uri
                 self._uri_to_selector[uri] = selector
@@ -197,7 +200,7 @@ class ResourceView:
         socket_env = os.environ.get(git_proxy.GIT_STORE_SOCKET_ENV, "").strip()
         use_proxy = repo.get("mode") == "git-objects" and bool(socket_env)
         repo_views.verify_repo_materialization(repo, check_store_isolation=not use_proxy)
-        if any(uri == "repo" or uri.startswith("repo/") for uri in self.external.keys() | self.document["files"].keys()):
+        if any(uri == "repo" or uri.startswith("repo/") for uri in self._external_grants.keys() | self.document["files"].keys()):
             raise ValueError("Repository resource namespace overlaps another grant")
         if repo.get("mode") == "git-objects":
             self._mount_git_repo(repo, proxy_socket=Path(socket_env) if use_proxy else None)
@@ -252,8 +255,8 @@ class ResourceView:
             return {"uri": name, **self.repo_files[name], "kind": "repo_file", "inlined_in_prompt": False,
                     **{k: v for k, v in self.document["repo_view"].items() if k in ("commit", "overlay_sha256")}}
         contract = {"exhaustive_ingestion": True} if name in self._required_uris else {}
-        if name in self.external:
-            return {"uri": name, **self.external[name].metadata(), **contract}
+        if name in self._external_grants:
+            return {"uri": name, **self._external_grants[name].metadata(), **contract}
         raw = self.document["files"][name]
         details = {key: raw[key] for key in ("sha256", "size", "sources")}
         entry = {"uri": name, **details, **contract, "inlined_in_prompt": mcp_resources.is_inlined_in_prompt(name, raw)}
@@ -360,7 +363,8 @@ class ResourceView:
         contracts.validate(max_entries, {"type": "integer", "minimum": 1, "maximum": 100}, "List page size")
         if path == "experiments" or path.startswith("experiments/"):
             return self._list_experiments(path, offset, max_entries)
-        names = [name for name in sorted(self.contents.keys() | self.external.keys() | self.packet_files.keys()) if not path or name.startswith(path + "/")]
+        names = [name for name in sorted(self.contents.keys() | self.external.keys() | self.packet_files.keys())
+                 if not path or name.startswith(path + "/")]
         if path and not names and not (path == "repo" and "repo_view" in self.document):
             if path in self.contents or path in self.external or path in self.packet_files:
                 raise ValueError(f"File supplied to list. Call read(path={path!r}) instead.")
@@ -442,7 +446,7 @@ class ResourceView:
             self.experiments.file(path)
             return path
         canonical = self._evidence_selectors.get(path, path)
-        if canonical not in self.contents and canonical not in self.external and canonical not in self.packet_files:
+        if canonical not in self.contents and canonical not in self._external_grants and canonical not in self.packet_files:
             hint = ""
             if len(path) <= 512:
                 definition_bundles.relative_path(path, "Task MCP")
@@ -604,7 +608,7 @@ class ResourceView:
 
 
     def verify_external_contents(self) -> None:
-        for resource in self.external.values():
+        for resource in self._external_grants.values():
             resource.store.verify(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
                                   verify_all_blocks=True)
 
@@ -628,7 +632,7 @@ class ResourceView:
                 return
 
     def query(self, uri: str, adapter: str, query: str | dict, **options: Unpack[QueryOptions]) -> dict:
-        if uri == "experiments" or uri not in self.external:
+        if uri == "experiments" or uri not in self._external_grants:
             raise ValueError("Unknown external artifact")
         if adapter not in ("sqlite_ro", "structured_filter"):
             raise ValueError("Unsupported artifact adapter")
@@ -637,7 +641,7 @@ class ResourceView:
         if type(timeout) not in (float, int) or not 0 < timeout <= MAX_SECONDS:
             raise ValueError("timeout_seconds must be positive and at most 30")
         self._claim_query()
-        resource = self.external[uri]
+        resource = self._external_grants[uri]
         labels = mcp_paging.evidence_labels(resource.metadata())
         if not self._enforce_response_limit:
             response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,

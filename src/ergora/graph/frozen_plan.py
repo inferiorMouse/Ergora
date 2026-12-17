@@ -18,7 +18,6 @@ from ergora.graph.receipt_fields import (
     PENDING_JOB_STATES,
     ROLLOVER_UPDATE_PREFIX,
     TRAINING_RESULT_SOURCE,
-    _nonblank_text,
     _update_intent,
     acceptance_contracts_by_id,
     is_completed_first_owner_notice,
@@ -39,6 +38,7 @@ from ergora.graph.receipt_fields import (
     uuid_text,
 )
 from ergora.graph.wake_evidence import readback_ready_tasks, same_check_observation, validate_recipient
+from ergora.identity import nonblank_text
 from ergora.storage.assets import canonical_sha256 as identity
 
 
@@ -238,7 +238,7 @@ def validate_assignment(plan):
         contracts = acceptance_contracts_by_id({'plan': plan})
         if (not isinstance(selected, dict) or selected.keys() != {'parent_task_id', 'obligation_id', 'scope'}
                 or not safe_id(selected['parent_task_id']) or not safe_id(selected['obligation_id'])
-                or not _nonblank_text(selected['scope'])
+                or not nonblank_text(selected['scope'])
                 or selected['parent_task_id'] not in contracts
                 or selected['obligation_id'] not in contracts[selected['parent_task_id']]['declared_obligations']):
             raise ValueError('Campaign assignment successor must select a declared acceptance obligation')

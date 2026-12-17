@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
+from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 
@@ -26,6 +27,27 @@ def ref(document: dict, kind: str) -> dict:
         "version": document["definition"]["version"],
         "digest": document["digest"],
     }
+
+
+def trial_control_agents(state: State) -> tuple[dict, dict, dict]:
+    """Pin the evaluation-only designer alongside exactly the shipped writer and reviewer."""
+    writer, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
+    with ExitStack() as stack:
+        designer, = workflows._PresetBundles(stack).resolve("agent", ["ergora-experiment-designer"])
+        installed = agent_definitions.library(state.root).import_bundle(Path(designer["path"]), expected_digest=designer["digest"])
+    return ref(installed, "agent"), writer, reviewer
+
+
+def install_trial_control(state: State, stage: Path) -> dict:
+    planner, writer, reviewer = trial_control_agents(state)
+    permissions = {**READ, "write": ["workspace"], "shell": True}
+    control = definition("optimization-control", [
+        {**leaf("plan", planner), "role": "experiment-planner"},
+        {**leaf("execute", writer), "role": "implementer", "permissions": permissions, "depends_on": ["plan"]},
+        {**leaf("review", reviewer), "review_requirement": "required", "depends_on": ["execute"]},
+    ])
+    control.update(permissions=permissions, trial_roles={"planner": "root/plan", "writer": "root/execute", "reviewer": "root/review"})
+    return ref(workflows.import_bundle(state, write_bundle(stage / control["id"], control)), "workflow")
 
 
 def write_bundle(path: Path, definition_doc: dict, text: str | None = None) -> Path:

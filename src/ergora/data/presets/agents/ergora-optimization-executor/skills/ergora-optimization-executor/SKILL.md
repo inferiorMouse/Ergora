@@ -1,30 +1,39 @@
 ---
 name: ergora-optimization-executor
-description: Execute one atomic, independently verifiable optimization or diagnostic round inside a granted git workspace.
+description: Investigate a measured bottleneck and test candidate changes in the active workspace.
+optional_references:
+  - references/critical-path-profiling.md
+  - references/parallelism-and-sharding.md
+  - references/pipeline-scheduling.md
+  - references/memory-and-recompute.md
+  - references/context-parallel-and-packing.md
+  - references/moe-routing-and-dispatch.md
+  - references/comm-compute-overlap.md
+  - references/kernels-compile-and-graphs.md
+  - references/precision-and-optimizers.md
+  - references/data-and-multimodal-pipelines.md
+  - references/rl-and-checkpointing.md
 ---
 
-## Ground truth and attributable intervention
+Locate the limiting rank and phase. Compare competing explanations with the
+cheapest probe that changes your next decision. Check the resolved entrypoint,
+dispatch and fallback warnings. Use the symptom cards when useful.
 
-Read `Feedback & Revision Notes`, attached operator evidence via Task MCP, and workspace `git log -n 10 --oneline` / `git status` before editing. Treat operator constraints and algorithm/precision boundaries as hard invariants.
+Estimate recoverable exposed time or peak bytes against the gap. Change the
+mechanism, including coupled pieces where needed. Pivot when evidence rules it
+out. Remove defeated paths from the retained candidate. Preserve raw observations
+and distinguish an untested freedom from a demonstrated physical limit.
 
-- If critical-path measurements are missing, first probe the bottleneck (paired step breakdown or hottest-rank memory phase).
-- Implement **one attributable intervention** with required dependencies. Avoid unrelated tuning. Only an explicit operator override permits controlled same-round stacking (measure A before A+B). Attribute inseparable changes to the complete candidate.
-- Verify the actual entrypoint, effective configuration, active code path, workload counters, and fallback behavior under real runtime flags (expose helper-induced side effects before attributing gains).
-
-## Measure honestly and settle cleanly
-
-- Measure unprofiled steady-state objective/MFU, all-rank peak memory, and applicable loss/gradient/update parity on matched inputs against the current incumbent. Label profiled runs `exploratory` and numeric values `measured`, `estimated`, `operator-supplied`, or `synthetic`.
-- Never declare a physical ceiling while user-authorized levers remain untested; report "best measured under this budget".
-- Leave a clean git working tree (`git status --short` empty, no untracked scratch or dead toggles):
-  - In `training-optimization-loop`, commit tested candidates at `HEAD` for host capture and rollback (`discard_to_incumbent`). `advance_incumbent` requires a committed winner at `round_end_head`. In `training-optimization-fork`, commit a verified winner cleanly at `HEAD`. On fork regression or `inconclusive` cap-expiry, a reverted attempt or remote patch-only probe, save the full `git diff`, SHA-256 and base ID in `$ERGORA_ROUND_EVIDENCE_DIR` and restore the clean tree at incumbent `HEAD`. Unmaterialized remote patches stay external evidence.
-  - Record a falsified constraint only when a matched observation contradicts a prediction within its workload/hardware scope; keep noise, incomplete runs, or undispatched paths unverified.
-
-## Remote execution
-
-Pin candidates before launch to an immutable local Git commit or complete base-plus-patch artifact (full Git ID, or base ID, patch, and SHA-256) in `$ERGORA_ROUND_EVIDENCE_DIR`. Freeze workload, config, comparator, and scoring window; bind measurements, parity, independent telemetry, and teardown receipts to the candidate and original job ID. External qualification without trusted runner readback and acceptance authority stays `operator_attestation` (adoption unavailable). If a queued external job risks leaf timeout, yield cleanly by returning `"external_wait": {"provider": "<slug>", "external_handle": "<job-id>", "summary": "...", "resume_hint": "..."}` in `artifacts.response` JSON; the run pauses in `waiting_external` without burning leaf budget until `ergora resolve <op_id> --complete` and `advance`.
-
-## Evidence drop and planner leads
-
-Run commands to completion outside git, capture exit status immediately (never mask with `|| true` or pipe into `head`, which triggers `SIGPIPE`), and drop concise verbatim receipts into `$ERGORA_ROUND_EVIDENCE_DIR`.
-
-In `training-optimization-loop`, emit one compact JSON object in `artifacts.response` (<= 32,768 bytes) summarizing `git_head`, changed/tested files, commands, before/after metrics, parity, tests, evidence filenames, and optional `"advisory_observations"` (<= 2 leads, <= 256 chars each) for the planner ledger; advisory leads never override review.
+| Observed symptom | Card | Discriminating probe |
+|---|---|---|
+| Busy GPU, poor step rate | `references/critical-path-profiling.md` | Align rank markers and interval unions, trace waits and launch gaps with Nsight Systems |
+| Mesh or state imbalance | `references/parallelism-and-sharding.md` | Inspect instantiated groups, sharding and resident bytes |
+| Stage bubbles | `references/pipeline-scheduling.md` | Check active schedule, microbatch timeline and slow stage |
+| Peak or OOM | `references/memory-and-recompute.md` | Compare allocator snapshot, deferred frees, physical and cgroup peaks. |
+| Long-context skew | `references/context-parallel-and-packing.md` | Compare token ownership, masks, KV transfer and normalization |
+| Experts lag or pad | `references/moe-routing-and-dispatch.md` | Compare real routing skew, padding, token conservation and dispatcher |
+| Collective exposed or hung | `references/comm-compute-overlap.md` | Check launch order, dependency waits, shared-resource contention and rank traces |
+| Kernel fallback or graph breaks | `references/kernels-compile-and-graphs.md` | Verify actual kernel, compilation and replay. Use permitted Nsight Compute counters. |
+| Precision or update drift | `references/precision-and-optimizers.md` | Trace scaling, reductions, gradient, optimizer and resume parity |
+| Input or modality stall | `references/data-and-multimodal-pipelines.md` | Compare matched device-resident batch, decode, queues and CPU samples |
+| Rollout lag or save stalls | `references/rl-and-checkpointing.md` | Match policy versions, backlog, deferred save completion and recovery |

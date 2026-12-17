@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from collections.abc import Sequence
@@ -18,7 +19,7 @@ from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes, _
 from ergora.autopilot.attempts._routing import LeafAdmissionRejectionError
 from ergora.autopilot.dispatch import _dispatch, _external_wait, _invocation
 from ergora.autopilot.inputs import _admission, _grants, _provenance
-from ergora.autopilot.policy import _control_flow, _isolation_hints, benchmark, profiles
+from ergora.autopilot.policy import _control_flow, _isolation_hints, profiles
 from ergora.autopilot.policy._types import (
     MAX_SUMMARY_CHARS,
     SUPPORTED_INSTANCE_KINDS,
@@ -27,6 +28,7 @@ from ergora.autopilot.policy._types import (
     DispatchTicket,
     ExecContext,
     LeafOutcome,
+    MeasurementProvider,
     RunVerificationPolicy,
     current_epoch,
     measure_tick,
@@ -34,7 +36,7 @@ from ergora.autopilot.policy._types import (
 from ergora.autopilot.prompts import _feedback, _tickets
 from ergora.autopilot.prompts._feedback import FlowMapBlockError
 from ergora.autopilot.settlement import _pauses, _preverify, _progression, _settlement
-from ergora.autopilot.state import _checkpoints, _events, _records, _store, external_ops
+from ergora.autopilot.state import _checkpoints, _events, _measurements, _records, _store, external_ops
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -156,9 +158,8 @@ def _apply_observed_leaf_result(
         nstate["response_excerpt"] = outcome.response_excerpt
         nstate["verdict"] = outcome.verdict
         nstate["output_sha256"] = outcome.output_sha256
-        # Bind the reviewer's original measurement before the round can settle or be archived.
-        if digest := benchmark.review_measurement_sha256((outcome.trial_fields or {}).get("trial", {})):
-            nstate["trial_measurement_sha256"] = digest
+        if "assumption_challenge" in (outcome.trial_fields or {}):
+            nstate["challenge_requested"] = True
         nstate["timeout_reason"] = None
         nstate.pop("failure_kind", None)
         nstate.pop("failure_diagnostic", None)
@@ -349,6 +350,11 @@ def _require_workspace_capture(
         return _needs_capture_reconcile_outcome(
             f"Original workspace attempt {agent_run_id} lacks verified host capture: {error}"
         )
+    if (slots := trial_slots(run)) and leaf["path"] == slots.writer and (
+            not ws_identity.verified_clean(receipt) or not receipt.get("round_end_head")
+            or receipt.get("git_observations_ok") is not True):
+        return replace(_needs_capture_reconcile_outcome("Unverified trial workspace, preserving the original candidate"),
+                       workspace_receipt=receipt, workspace_artifact=artifact)
     acc = receipt.get("acceptance_check")
     if (isinstance(acc, dict) and acc.get("needs_reconciliation")) or ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir):
         return _needs_capture_reconcile_outcome(
@@ -396,6 +402,59 @@ def _recover_writer(ctx, run, entry, leaf, outcome):
         return _needs_capture_reconcile_outcome(f"Interrupted workspace capture unavailable: {error}")
 
 
+def _recover_measurement(ctx: ExecContext, run: dict, entry: dict, leaf: dict, outcome: LeafOutcome) -> LeafOutcome:
+    """Resume only an authenticated, completed writer, outside the coordinator lock."""
+    original = entry["agent_run_id"]
+    root = ctx.run_dir / "artifacts/workspace"
+    pending = run.get("pending_measurement")
+    if outcome.status != "succeeded" or outcome.needs_reconciliation:
+        return _needs_capture_reconcile_outcome("Original measurement writer result is unavailable")
+    try:
+        # A sealed outcome or prepared journal always wins. Never execute a verifier over an uncertain local shot.
+        if any(os.path.lexists(root / name) for name in (
+            f"ws-{original}.md", f"ws-{original}.receipt.json", f"accept-{original}.outcome.json",
+        )):
+            capture = _require_workspace_capture(ctx, run, leaf, entry, outcome)
+            if capture.workspace_receipt:
+                _invocation.store_measurement_receipt(ctx, capture.workspace_receipt)
+            return capture
+        if ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir):
+            raise ValueError("Previous acceptance cleanup needs confirmation")
+        if not pending and external_ops.operation_for_attempt(ctx.state, run["run_id"], original):
+            raise ValueError("Existing measurement lost its reservation")
+        stop = _store.make_stop_poll(ctx.run_dir)
+        if stop():
+            raise ValueError("Original measurement requires confirmed cleanup after STOP")
+        prepared = workflow_definitions.inspect_input(
+            Path(entry["input_dir"]), material=True, expected_digest=entry["input_digest"], expected_owner=str(ctx.run_dir),
+        )
+        _, task = _agent_receipts.read_bound_leaf_task(prepared, run, leaf, entry["round"], ctx.run_dir)
+        envelope = prepared["leaf_envelope"]
+        manifest = workflow_definitions.inspect_manifest(ctx.run_dir / "manifest")
+        binding = _tickets.bind_tickets(run, ctx.run_dir, [leaf], manifest)[leaf["path"]]
+        ticket = _tickets._dispatch_ticket(run, leaf, entry, (
+            task, envelope.get("spilled_upstream"), envelope.get("workspace_artifacts"),
+        ), binding)
+        if ticket.grant_sha256 != entry.get("grant_sha256") or not ticket.workspace_dir or not ticket.measurement_enabled:
+            raise ValueError("Original writer grant differs from measurement reservation")
+        left = min(_tickets.remaining_wall_seconds(run, ctx) - run.get("pending_window_seconds", 0),
+                   profiles.remaining_sprint_seconds(run["sprint_budget"]), entry["hard_timeout_seconds"])
+        started = measure_tick(ctx.clock)
+        if not pending:
+            # A pin alone is not a grant. The original writer still has to have time to make the first reservation.
+            left = min(left, entry["window_deadline"] - started)
+        if left <= 0:
+            raise ValueError("No remaining active time to verify original measurement")
+        with ws_identity.workspace_lock(ticket.workspace_dir):
+            ticket = replace(ticket, hard_timeout_seconds=left, window_deadline=started + left)
+            try:
+                return _invocation._capture_workspace_outcome(ctx, ticket, outcome, started, stop, recovery=run)
+            finally:
+                _measurements.charge_recovery(ctx, entry, started, resumed=pending is not None)
+    except (KeyError, OSError, ValueError) as error:
+        return _needs_capture_reconcile_outcome(f"Original measurement requires reconciliation: {error}")
+
+
 def _inspect_reconcile_entry(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -428,6 +487,8 @@ def _inspect_reconcile_entry(
             policy=policy,
         ),
     )
+    if ws_auth and (run.get("pending_measurement") or (outcome.trial_fields or {}).get("measure_request")):
+        return _recover_measurement(ctx, run, entry, leaf, outcome)
     if outcome.external_wait_handoff is not None and ws_auth:
         return _external_wait.suspend_entry_on_recovery(ctx.run_dir, run, entry, outcome)
     if ws_auth and not entry.get("used_custom_runner"):
@@ -468,7 +529,13 @@ def _save_leaf_result(ctx: ExecContext, run: dict, node: dict, changes: list[tup
     # A restart after the last promotion must be able to settle without an in-flight entry.
     if not run["in_flight"] and run["status"] in ("needs_reconciliation", external_ops.WAITING):
         run.update(status="running", reconciliation=None, stop_reason=None)
-    _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+    pending = run.get("pending_measurement")
+    if pending and pending["attempt_id"] == node.get("last_run_id"):
+        if node["status"] != "completed" or not node.get("workspace_receipt"):
+            raise ValueError("Original measurement has no completed workspace receipt")
+        _measurements.close(ctx, run, node["workspace_receipt"], changes)
+    else:
+        _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
 
 
 def _commit_recovered_failed_leaf(
@@ -563,6 +630,8 @@ def _commit_promoted_leaf(ctx: ExecContext, run: dict, leaf: dict, entry: dict, 
         nstate["elapsed_seconds"] = round(max(0.0, float(outcome.elapsed_seconds)), 4)
     elif type(nstate.get("elapsed_seconds")) not in (int, float) or float(nstate["elapsed_seconds"]) < 0:
         nstate["elapsed_seconds"] = 0.0
+    if run.get("pending_measurement"):
+        nstate["elapsed_seconds"] = max(nstate["elapsed_seconds"], run.get("pending_window_seconds", 0.0))
     _apply_observed_leaf_result(run, leaf["path"], outcome)
     _merge_advisory_blockers(ctx, run, leaf)
     details = _build_leaf_completed_event_details(run, leaf, nstate, outcome, reconciled=True)
@@ -621,8 +690,6 @@ def _settle_failure(
     phase: str,
 ) -> list[tuple[str, dict]]:
     timeout_reason, failure_kind = failure
-    if failure_kind == _agent_receipts.INVALID_TRIAL_FEEDBACK:
-        run.pop("stagnation_advisory", None)
     if failure_kind == _provenance.QUOTA_DECISION_KIND:
         kind = _provenance.QUOTA_DECISION_KIND
     elif timeout_reason == "wall_timeout":
@@ -642,7 +709,9 @@ def refresh_tool_attempts(state, run, *, cancel=False):
             for entry in _store.active_in_flight_list(run) if entry["node"] in tools}
 
 
-def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: bool = False) -> dict[str, LeafOutcome]:
+def refresh_workspace_attempts(
+    state: State, run: dict[str, Any], *, cancel: bool = False, measurement_provider: MeasurementProvider | None = None,
+) -> dict[str, LeafOutcome]:
     """Verify termination and scratch cleanup for in-flight workspace writers outside the coordinator lock."""
     if not cancel:
         return {}
@@ -668,12 +737,24 @@ def refresh_workspace_attempts(state: State, run: dict[str, Any], *, cancel: boo
             observed["__acceptance_cleanup__"] = LeafOutcome(
                 status="lost_parent", summary=acc_detail, needs_reconciliation=True, error=acc_detail,
             )
+    if pending := run.get("pending_measurement"):
+        attempt = pending["attempt_id"]
+        local_cleanup = bool(attempt in observed and not observed[attempt].needs_reconciliation
+                             and "__acceptance_cleanup__" not in observed)
+        ctx = ExecContext(state, _store.run_dir(state, run_id), measurement_provider=measurement_provider)
+        try:
+            _measurements.stop(ctx, run, local_cleanup=local_cleanup)
+            if not local_cleanup:
+                raise ValueError("Workspace or verifier cleanup is unconfirmed")
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
+            observed[attempt] = _needs_capture_reconcile_outcome(f"Measurement STOP requires reconciliation: {error}")
     return observed
 
 
 def _charge_window(run, elapsed=0.0, *, mark_charged: str | None = None):
     """Count overlapping live or recovered work once, retaining the longest observation."""
     seconds = max(elapsed, run.pop("pending_window_seconds", 0.0))
+    profiles.charge_writer_window(run, seconds)
     run["execution_elapsed_seconds"] = round(run.get("execution_elapsed_seconds", 0.0) + seconds, 4)
     if mark_charged is not None:
         run["node_states"][mark_charged]["elapsed_charged"] = True
@@ -727,8 +808,19 @@ def reconcile_in_flight_locked(ctx: ExecContext, run: dict[str, Any], observed=N
         else:
             # Keep both unresolved siblings and those we have not inspected yet.
             _store.set_in_flight_leaves(run, remaining_entries + entries[index + 1:])
-            _apply_reconciled_outcome(ctx, run, leaf, entry, outcome)
-    if not first_unreconciled or (first_unreconciled[1].status != external_ops.WAITING and not tool_nodes.detached(run, first_unreconciled[0])):
+            pending = run.get("pending_measurement")
+            try:
+                _apply_reconciled_outcome(ctx, run, leaf, entry, outcome)
+            except (OSError, ValueError) as error:
+                if not pending or isinstance(error, _records.StaleEpochError):
+                    raise
+                _, latest = _store.load_run_state(ctx.state, run["run_id"])
+                if latest.get("pending_measurement") != pending:
+                    raise
+                _settlement.record_reconciliation(ctx, latest, leaf["path"], str(error))
+                return False
+    if not first_unreconciled or (not run.get("pending_measurement") and first_unreconciled[1].status != external_ops.WAITING
+                                  and not tool_nodes.detached(run, first_unreconciled[0])):
         _charge_window(run, mark_charged=(first_unreconciled or (None,))[0])
     if first_unreconciled is not None:
         _settlement.record_reconciliation(ctx, run, first_unreconciled[0], first_unreconciled[1].summary, first_unreconciled[1].status)
@@ -759,6 +851,10 @@ def commit_single_leaf_in_batch_locked(
         outcome = _require_workspace_capture(ctx, run, leaf, entry, outcome)
     if outcome.needs_reconciliation:
         nstate["timeout_reason"] = outcome.timeout_reason
+        if outcome.workspace_receipt is not None:
+            nstate.update(workspace_receipt=outcome.workspace_receipt, workspace_artifact=outcome.workspace_artifact)
+        if run.get("pending_measurement"):
+            profiles.charge_writer_window(run, run.get("pending_window_seconds", leaf_elapsed), close=False)
         _store.save_run_state(ctx.run_dir, run)
         return outcome
     remaining_in_flight = [item for item in in_flight if item.get("node") != leaf["path"]]
@@ -931,7 +1027,10 @@ def _finalize_window_locked(
     stop_reason = _store.read_stop_reason(ctx.run_dir, run)
     first_reconcile = next(((t, window.outcomes[t.leaf["path"]]) for t in window.tickets
                             if window.outcomes[t.leaf["path"]].needs_reconciliation), None)
-    if not first_reconcile or first_reconcile[1].status != external_ops.WAITING:
+    if first_reconcile and run.get("pending_measurement"):
+        run["pending_window_seconds"] = max(window.elapsed_seconds, run.get("pending_window_seconds", 0.0))
+        profiles.charge_writer_window(run, run["pending_window_seconds"], close=False)
+    elif not first_reconcile or first_reconcile[1].status != external_ops.WAITING:
         _charge_window(run, window.elapsed_seconds, mark_charged=first_reconcile[0].leaf["path"] if first_reconcile else None)
     if first_reconcile is not None:
         if stop_reason is None:
@@ -1035,6 +1134,10 @@ def _advance_round_boundary(ctx, run, *, preverified_captures=None):
         changes = []
         if not _settle_terminal_leaves(ctx, run, changes) or changes:
             return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+        if transition := _settlement.sprint_boundary(ctx, run):
+            run = transition
+            preverified_captures = None
+            continue
         if terminal := _settlement.triage_short_circuit(ctx, run, preverified_captures=preverified_captures):
             return terminal
         cursor = _checkpoints.sync_cursor(run)
@@ -1248,6 +1351,9 @@ def _commit_effects(ctx, run, path, outcome):
         if _isolated_review_failure(run, outcome):
             return kernel.NodeEffects(blocked=[path])
         return kernel.NodeEffects(blocked=[path], control=kernel.RoundControl("failed", outcome.summary, path))
+    if (run["admission"].get("trial_roles") or {}).get("writer") == path:
+        # Settle the sprint before the DAG can reserve a downstream reviewer.
+        return kernel.NodeEffects(control=kernel.RoundControl("paused"))
     if (path == tiering.TRIAGE_LEAF and _completion.triage_ready(run)) or _settlement.diagnostic_pending(ctx, run, path):
         return kernel.NodeEffects(control=kernel.RoundControl("paused"))
     return kernel.NodeEffects({path: {}})
@@ -1264,6 +1370,7 @@ class _RoundWindow:
         self.ctx = ctx
         self.run_id = opening["run_id"]
         self._opening_config = opening["config"]
+        self._acceptance_command = opening["admission"].get("acceptance_command")
         self._trial = trial_slots(opening)
         self._opening_context = opening["initial_context"]
         self._expected_head = _expected_trial_head(opening, self._trial.writer) if self._trial else None
@@ -1301,7 +1408,7 @@ class _RoundWindow:
                 ws_stack.close()
                 return None, None, None, error, None, False
         try:
-            skip = ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, self._opening_config.get("acceptance_command"))
+            skip = ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, self._acceptance_command)
             if self._trial:
                 if skip or not self._expected_head:
                     raise ValueError("Cannot verify the admitted optimization workspace")
@@ -1336,7 +1443,20 @@ class _RoundWindow:
     def _commit(self, ctx, ticket, outcome, elapsed):
         _, latest = _store.load_run_state(ctx.state, self.run_id)
         latest["pending_window_seconds"] = self.elapsed()
-        committed = commit_single_leaf_in_batch_locked(ctx, latest, ticket.payload, outcome, elapsed)
+        pending = latest.get("pending_measurement")
+        try:
+            committed = commit_single_leaf_in_batch_locked(ctx, latest, ticket.payload, outcome, elapsed)
+        except (OSError, ValueError) as error:
+            if not pending or isinstance(error, _records.StaleEpochError):
+                raise
+            _, latest = _store.load_run_state(ctx.state, self.run_id)
+            if latest.get("pending_measurement") != pending:
+                raise
+            committed = replace(outcome, needs_reconciliation=True, summary=str(error), error=str(error))
+            node = latest["node_states"][ticket.path]
+            if outcome.workspace_receipt is not None:
+                node.update(workspace_receipt=outcome.workspace_receipt, workspace_artifact=outcome.workspace_artifact)
+            _store.save_run_state(ctx.run_dir, latest)
         return latest, committed
 
     def settle(self, ticket, result):
@@ -1565,7 +1685,7 @@ def _verify_retryable_workspace_access_unlocked(
     ws_stack = ExitStack()
     try:
         lock_fd = ws_stack.enter_context(ws_identity.workspace_lock(ws_dir))
-        if ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["config"].get("acceptance_command")):
+        if ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["admission"].get("acceptance_command")):
             ws_ident = ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
             curr_head = None
         else:
@@ -1843,7 +1963,7 @@ def is_run_retry_eligible_readonly(state: State, run_dir: Path, run: dict[str, A
             ws_dir = Path(run["config"]["workspace_dir"])
             expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
             check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
-                ws_dir, run["config"].get("acceptance_command"),
+                ws_dir, run["admission"].get("acceptance_command"),
             )
             ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=check_git)
     except (OSError, ValueError, KeyError):
@@ -2087,6 +2207,8 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 if retry_failed:
                     _, opening = _store.load_run_state(ctx.state, run_id)
                 observed = refresh_tool_attempts(ctx.state, opening, cancel=_store.stop_flag_present(ctx.run_dir))
+            if opening.get("pending_measurement") and _store.stop_flag_present(ctx.run_dir):
+                observed.update(refresh_workspace_attempts(ctx.state, opening, cancel=True, measurement_provider=ctx.measurement_provider))
             while True:
                 opening = _open_round(ctx, run_id, observed)
                 observed = {}
@@ -2100,10 +2222,10 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 preheld_ws = None
                 keep_going, latest = window.execute()
                 if not keep_going:
-                    if latest["status"] == external_ops.WAITING and _store.stop_flag_present(ctx.run_dir):
+                    if (latest["status"] == external_ops.WAITING or latest.get("pending_measurement")) and _store.stop_flag_present(ctx.run_dir):
                         cancel_observed = {
                             **refresh_tool_attempts(ctx.state, latest, cancel=True),
-                            **refresh_workspace_attempts(ctx.state, latest, cancel=True),
+                            **refresh_workspace_attempts(ctx.state, latest, cancel=True, measurement_provider=ctx.measurement_provider),
                         }
                         return _open_round(ctx, run_id, cancel_observed)
                     return latest

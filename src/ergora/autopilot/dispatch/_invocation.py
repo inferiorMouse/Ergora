@@ -31,7 +31,7 @@ from ergora.autopilot.policy._types import (
     RunVerificationPolicy,
     measure_tick,
 )
-from ergora.autopilot.state import _events, _owner_receipts, _store
+from ergora.autopilot.state import _events, _measurements, _owner_receipts, _store
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -380,7 +380,6 @@ def _invoke_agent_backend(
                 mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
                 require_repo_view=ticket.require_repo_view,
-                required_coverage=ticket.required_coverage,
                 trial_review=ticket.trial_review,
                 evidence_report=ticket.evidence_report,
                 public_audience=ticket.public_audience,
@@ -412,12 +411,23 @@ def _verify_launch_skills(ctx: ExecContext, ticket: DispatchTicket, stop_request
             raise ValueError("Frozen shared Skill manifest differs from admission at launch")
 
 
+def store_measurement_receipt(ctx: ExecContext, receipt: dict) -> None:
+    """Publish sealed bytes idempotently, including after interruption between sealing and settlement."""
+    ref = (receipt.get("acceptance_check") or {}).get("measurement_ref")
+    if ref:
+        with fixed_file(ctx.run_dir / "artifacts/measurements", ref + ".json", "Measurement receipt") as (stream, info):
+            if (info.st_mode & 0o222 or info.st_size > MAX_TREE_BYTES
+                    or blobs.put_blob(ctx.state, stream.read(MAX_TREE_BYTES + 1), "application/json") != ref):
+                raise ValueError("Measurement receipt differs from the authenticated verifier result")
+
+
 def _capture_workspace_outcome(
     ctx: ExecContext,
     ticket: DispatchTicket,
     outcome: LeafOutcome,
     started: float,
     stop_fn: Callable[[], bool],
+    *, recovery: dict | None = None,
 ) -> LeafOutcome:
     interrupted = outcome.status != "succeeded"
     if (
@@ -432,6 +442,23 @@ def _capture_workspace_outcome(
     if interrupted and capture_deadline <= time.monotonic():
         return outcome
     try:
+        command = None if interrupted else ticket.acceptance_command
+        fields = outcome.trial_fields or {}
+        if recovery and recovery.get("pending_measurement"):
+            refs = _measurements.recover_inputs(ctx, recovery, ticket, fields.get("measure_request", {}), stop_fn)
+            command = {**(command or {}), "verifier_inputs": refs}
+        elif not interrupted and ticket.measurement_enabled and (prior := _measurements.referenced_check(ctx, ticket, fields)):
+            command = {**(command or {}), "reused_check": prior}
+        elif not interrupted and "measure_request" in fields:
+            if not ticket.measurement_enabled or not command or capture_deadline <= time.monotonic():
+                raise ValueError("measure_request requires an admitted grant and remaining active time")
+            if fields.get("evidence_incomplete"):
+                raise ValueError("Incomplete writer evidence cannot authorize a measurement")
+            refs = _measurements.submit(ctx, ticket, fields["measure_request"], stop_fn)
+            command = {**command, "verifier_inputs": refs}
+        elif ticket.measurement_enabled:
+            # A plain writer handoff is never authority to spend another shot.
+            command = None
         receipt, artifact = ws_capture.capture_round_evidence(
             ctx.run_dir,
             ticket.workspace_dir,
@@ -447,17 +474,13 @@ def _capture_workspace_outcome(
                 expected_drop_identity=ticket.round_evidence_identity,
                 deadline=capture_deadline,
                 stop_requested=stop_fn,
-                acceptance_command=None if interrupted else ticket.acceptance_command,
+                acceptance_command=command,
                 interrupted_status=outcome.status if interrupted else None,
                 strip_commit_subjects=ticket.strip_commit_subjects,
             ),
         )
         acc_check = receipt.get("acceptance_check")
-        if isinstance(acc_check, dict) and (ref := acc_check.get("measurement_ref")):
-            with fixed_file(ctx.run_dir / "artifacts/measurements", ref + ".json", "Measurement receipt") as (stream, info):
-                if (info.st_mode & 0o222 or info.st_size > MAX_TREE_BYTES or
-                        blobs.put_blob(ctx.state, stream.read(MAX_TREE_BYTES + 1), "application/json") != ref):
-                    raise ValueError("Measurement receipt differs from the authenticated verifier result")
+        store_measurement_receipt(ctx, receipt)
         if isinstance(acc_check, dict) and acc_check.get("needs_reconciliation") is True:
             msg = f"Host acceptance_command cleanup is unconfirmed: {acc_check.get('reason')}"
             return LeafOutcome(
@@ -468,6 +491,8 @@ def _capture_workspace_outcome(
         return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
     except ws_identity.NoSurvivingWork:
         return outcome
+    except _measurements.MeasurementPending as error:
+        return replace(outcome, needs_reconciliation=True, status="waiting_external", summary=str(error))
     except ws_identity.CaptureStoppedError as error:
         status, msg, reason = "cancelled", str(error), None
     except ws_identity.CaptureTimeoutError as error:
@@ -502,6 +527,8 @@ def _dispatch_leaf_body(
                 response_excerpt=None, error=str(error),
             )
     capture_ticket = current_ticket
+    if current_ticket.hard_timeout_seconds <= 0:
+        return LeafOutcome(status="timed_out", summary="Active time exhausted", timeout_reason="wall_timeout", launched=False)
     if current_ticket.capture_reserve_seconds:
         allowance = current_ticket.hard_timeout_seconds - current_ticket.capture_reserve_seconds
         if allowance <= 0:

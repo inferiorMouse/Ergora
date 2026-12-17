@@ -106,7 +106,7 @@ def _win(signal: dict) -> str | None:
 
 def _constraints(payload):
     rows = payload.get("falsified_constraints", [])
-    if not isinstance(rows, list) or len(rows) > 16:
+    if not isinstance(rows, list):
         return []
     return [row for row in rows if isinstance(row, dict)]
 
@@ -117,8 +117,8 @@ def _excluded(row):
 
 
 def _contradiction(row):
-    hypothesis = row.get("hypothesis", row.get("assumption"))
-    observation = row.get("observed_contradiction", row.get("observation"))
+    hypothesis = row.get("hypothesis")
+    observation = row.get("observation")
     if (_text(hypothesis) and _text(observation) and hypothesis.strip().casefold() != observation.strip().casefold()
             and not _excluded(row)):
         return hypothesis, observation
@@ -143,17 +143,20 @@ def workspace_diagnostic_signals(node, producer, reviewer, review_sha256, settle
     claims = {_contradiction(row) for row in _constraints(producer)
               if row.get("evidence_uri", uri) == uri and row.get("evidence_sha256", digest) == digest
               and row.get("commit", commit) == commit}
+    signals = []
+    seen = set()
     for row in _constraints(settlement or reviewer):
         pair = _contradiction(row)
         if (not pair or row.get("commit", commit) != commit or row.get("applicability_class", "revision_bound") != "revision_bound"
-                or row.get("evidence_uri", uri) != uri or row.get("evidence_sha256", digest if settlement else None) != digest):
+                or row.get("evidence_uri", uri) != uri or row.get("evidence_sha256", digest) != digest):
             continue
-        if not settlement and pair not in claims:
+        if pair in seen or (not settlement and pair not in claims):
             continue
-        return [{"category": "falsified_constraints", "assumption": pair[0], "observation": pair[1],
-                 "source": {"uri": uri, "revision": digest}, "review_sha256": review_sha256,
-                 "commit": commit, "applicability_class": "revision_bound"}]
-    return []
+        seen.add(pair)
+        signals.append({"category": "falsified_constraints", "assumption": pair[0], "observation": pair[1],
+                        "source": {"uri": uri, "revision": digest}, "review_sha256": review_sha256,
+                        "commit": commit, "applicability_class": "revision_bound"})
+    return signals
 
 
 def _resolution(signal: dict, scope: dict) -> str | None:
@@ -176,7 +179,8 @@ def _claim(signal: dict, evidence: dict) -> str | None:
         return _resolution(signal, evidence["repo_scope"])
     if status == "completed" and signal["category"] == "verified_win":
         return _win(signal)
-    if status == "completed" and signal["category"] == "falsified_constraints" and _contradiction(signal):
+    if (status == "completed" and signal["category"] == "falsified_constraints"
+            and _contradiction({**signal, "hypothesis": signal.get("assumption")})):
         return _constraint_claim(signal)
     return None
 

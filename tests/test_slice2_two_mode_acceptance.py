@@ -1,0 +1,1281 @@
+"""Integration checks for measurement custody and independent workspace review."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+from fixtures.autopilot_support import measure_request, measurement_contract, trial_review, workspace_reply
+from fixtures.git_support import commit_files, init_git_repo
+from fixtures.task_mcp_support import checkout, external_grant, git, make_scoped, run_client, stdio_session
+
+from ergora.agents.backend_adapters import antigravity, grant_walk
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.agents.mcp import audit, resources, scope, server
+from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine, observer_input
+from ergora.autopilot.policy import trial_custody
+from ergora.autopilot.state import _events, _measurements, _store, external_ops
+from ergora.autopilot.workspace.execution import rollback, sandbox
+from ergora.autopilot.workspace.git import identity
+from ergora.autopilot.workspace.receipts import acceptance, capture, catalog, seal
+from ergora.configuration import projects
+from ergora.definitions import workflows
+from ergora.evidence import experiments, mcp_cleanup
+from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.improvement import shared_cases
+from ergora.runtime import landlock
+from ergora.runtime.jobs import JobHandle
+from ergora.storage import blobs
+from ergora.storage.artifacts import LocalReadOnlyArtifactStore
+from ergora.storage.state import State
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_offline_verifier_real_kernel_limits_and_authenticated_readback(tmp_path):
+    directory = tmp_path / ("a" * 32)
+    directory.mkdir()
+    repo = tmp_path / "candidate"
+    base = init_git_repo(repo, {"program.py": "value = 1\n"})
+    commit_files(repo, "Change candidate", {"program.py": "value = 2\n"})
+    candidate = identity.git_head(repo)
+    outside = tmp_path / "ambient"
+    outside.write_text("keep these bytes")
+    outside.chmod(0o644)
+    verifier = tmp_path / "audit.py"
+    verifier.write_text(f"""
+import errno, hashlib, json, os, pathlib, socket, sys
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert os.stat(__file__).st_mode & 0o777 == 0o400
+contract, receipt = (pathlib.Path(os.environ['ERGORA_MEASUREMENT_' + k]) for k in ('CONTRACT', 'RECEIPT'))
+assert all(p.stat().st_mode & 0o777 == 0o400 for p in (contract, receipt))
+assert not pathlib.Path("program.py").exists()
+outside = pathlib.Path({str(outside)!r})
+def denied(operation, code=None):
+    try:
+        operation()
+    except PermissionError as error:
+        assert code is None or error.errno == code
+    else:
+        raise AssertionError('operation was allowed')
+for family in (socket.AF_INET, socket.AF_UNIX):
+    denied(lambda: socket.socket(family), errno.EPERM)
+denied(lambda: outside.write_text('changed'))
+denied(lambda: os.truncate(outside, 0), errno.EPERM)
+denied(lambda: os.open(outside, os.O_RDONLY | os.O_TRUNC), errno.EPERM)
+denied(lambda: pathlib.Path('scratch').touch())
+denied(lambda: receipt.read_bytes() and receipt.write_bytes(b''))
+denied(lambda: pathlib.Path({str(repo / 'program.py')!r}).read_text())
+observed = json.loads(receipt.read_bytes())
+digest = hashlib.sha256(receipt.read_bytes()).hexdigest()
+assert digest == json.loads(contract.read_bytes())['authenticated_receipts'][observed['op_id']]
+print(json.dumps({{"measurement_ref": digest}}))
+""")
+    argv = [sys.executable, "-I", "-B", str(verifier)]
+    pin = sandbox.measurement_verifier_digest(argv, repo)
+    assert pin == hashlib.sha256(verifier.read_bytes()).hexdigest()
+    request = trial_custody.validate_measure_request(
+        {"candidate_commit": candidate, "configuration_ref": "control", "purpose": "milestone"},
+        configuration_sha256="f" * 64, run_id=directory.name, round=1, ordinal=1,
+    )
+    shot = {k: request[k] for k in ("candidate_commit", "run_id", "round", "ordinal", "candidate_ref", "request_sha256")}
+    shot.update(op_id=request["operation_key"], comparator_commit=base, producer_kind="host_collector_verified",
+                package_sha256=canonical_sha256(candidate), contract_sha256=canonical_sha256("matched"),
+                workload_digest=canonical_sha256("workload"), evaluator_digest=pin, hardware_class="cpu",
+                scoring_window_digest=canonical_sha256("window"), metric="latency", unit="ms", direction="at_most")
+    observed = {**shot, "status": "measured", "cleanup_confirmed": True, "profiled": False,
+                "quality_passed": True, "paired_samples": [[20, 19], [21, 19]]}
+    contract = {**shot, "operation_key": shot["op_id"], "verifier_sha256": pin,
+                "authenticated_receipts": {shot["op_id"]: canonical_sha256(observed)}}
+    refs = acceptance.seal_verifier_inputs(directory, admitted_contract=contract, host_receipt=observed)
+    spec = {"argv": argv, "verifier_sha256": pin, "timeout_seconds": 15, "verifier_inputs": refs, "expose_output": True}
+    capture_request = identity.CaptureRequest("root/execute", "b" * 32, 1, base, base, None, acceptance_command=spec)
+    receipt, artifact = capture.capture_round_evidence(directory, repo, capture_request)
+    check = receipt["acceptance_check"]
+    assert check["passed"], (check, (directory / "artifacts" / artifact["uri"]).read_text())
+    assert check["measurement_ref"] == refs["receipt"] and check["is_promotion_eligible_measurement"]
+    assert outside.read_text() == "keep these bytes"
+    assert check["requested_isolation"] == "pinned_offline_verifier"
+    if (landlock.probe_landlock().abi_version or 0) < 4:
+        assert not sandbox.probe_acceptance_host_sandbox(repo)[0]
+        assert check["effective_isolation"] == "landlock_v1_seccomp"
+    else:
+        assert check["effective_isolation"] == "landlock_v4_seccomp"
+    assert seal.load_verified_round_capture(directory, instance="root/execute", agent_run_id="b" * 32) == (receipt, artifact)
+
+_PARITY_OBSERVATIONS = ["32 ranks, slowest 113.793 s, raw MFU 13.48139%, target 76.704 s", "calibrated_parity_pass=false"]
+
+
+@pytest.fixture
+def sprint(tmp_path, supported_headless_preflight):
+    repo = tmp_path / "workspace"
+    base = init_git_repo(repo)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    program = tmp_path / "verify.py"
+    program.write_text(f"parity_observations = {_PARITY_OBSERVATIONS!r}\n" + """
+import json, os
+shot = json.load(open(os.environ["ERGORA_MEASUREMENT_CONTRACT"]))
+label = shot["configuration_ref"]
+grant = dict(shot)
+for key in ("verifier_sha256", "operation_key", "configuration_ref", "configuration_sha256", "purpose", "amendable_rules", "comparison_rules"):
+    shot.pop(key, None)
+shot.update(status="measured", cleanup_confirmed=True, quality_passed=True, profiled=False,
+            paired_samples=[[20, 18], [21, 19]] if label in ("matched", "rejected") else [[20, 22], [21, 23]])
+if label in ("oom", "timed_out", "infra_failed", "incomplete"):
+    shot.update(status=label, quality_passed=False)
+    shot.pop("paired_samples")
+if label in ("rejected", "unpaired") and "comparison_rules" not in grant:
+    shot.update(status="numerical_rejected", quality_passed=False, controls=[{
+        "subject":"parity", "left_sha256":"a"*64, "right_sha256":"a"*64, "absolute_error":0.04,
+    }], failed_comparison={"subject":"parity", "absolute_error":0.03, "other_checks_passed":True})
+    if label == "unpaired":
+        shot.update(warning_signatures=parity_observations)
+        shot.pop("paired_samples")
+elif label in ("rejected", "unpaired"):
+    shot.update(paired_samples=[[20, 18], [21, 19]])
+print(json.dumps(shot))
+""")
+    config = {
+        "project": "demo", "workflow": "training-optimization-loop", "goal": "Reduce latency",
+        "workspace_dir": str(repo), "budget": {"max_rounds": 2}, "auto_accept": True,
+        "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                    "allow_provider_switch": True, "backend_reason": "Local CLI fixture"},
+        "measurement_contract": measurement_contract(
+            shots=3, amendable_rules={"parity": {"kind": "parity_tolerance", "tolerance": 0.01, "replacement": 0.05}},
+            configurations={key: {"batch": n} for n, key in enumerate((
+                "matched", "miss", "oom", "rejected", "unpaired", "timed_out", "infra_failed", "incomplete",
+            ), 1)},
+        ),
+        "acceptance_command": {"argv": [sys.executable, "-I", "-B", str(program)], "timeout_seconds": 15},
+    }
+    return state, repo, base, config
+
+
+def _writer(candidate, purpose="milestone", label="matched"):
+    return {"status": "succeeded", "result": measure_request(candidate, purpose, configuration=label)}
+
+
+def _review(req, disposition="advance_incumbent", verdict="approve", **extensions):
+    result = trial_review(disposition, prompt=req["task_text"], **extensions)
+    return {"status": "succeeded", "verdict": verdict, "result": result}
+
+
+def _ledger(req):
+    return json.loads(req["task_text"].split("Experiment Ledger (host-settled):\n", 1)[1].splitlines()[0])
+
+
+def test_verified_sprint_reopens_writer_before_one_blind_milestone_review(sprint):
+    state, repo, base, config = sprint
+    attempts, candidates = [], []
+
+    def runner(req):
+        attempts.append(req["leaf"]["short_path"])
+        assert req["round"] == 1
+        if attempts[-1] == "review":
+            assert "Experiment Ledger" not in req["task_text"]
+            return _review(req)
+        ledger = _ledger(req)
+        assert ledger["working_incumbent_head"] == base
+        assert ledger["shots_remaining"] == 3 - len(candidates)
+        assert [row["status"] for row in ledger["trial_measurements"]] == ["oom", "numerical_rejected"][:len(candidates)]
+        candidates.append(commit_files(repo, "Trial", {"model.py": f"VALUE = {len(candidates) + 2}\n"}))
+        return _writer(candidates[-1], "milestone" if len(candidates) == 3 else "trial",
+                       ["oom", "rejected", "matched"][len(candidates) - 1])
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert attempts == ["execute"] * 3 + ["review"]
+    assert run["working_incumbent_head"] == candidates[-1]
+    assert run["shots_spent"] == 3 and "pending_measurement" not in run
+    directory, cold = _store.load_run_state(State(state.root), run["run_id"])
+    assert len({row["attempt_id"] for row in cold["trial_measurements"]}) == 3
+    assert sum(event["event"] == "measurement_settled" for event in _events._iter_events(directory)) == 3
+    for ordinal, row in enumerate(cold["trial_measurements"], 1):
+        assert row["op_id"] == f"measurement:{run['run_id']}:1:{ordinal}"
+        assert row["candidate_ref"] == f"refs/ergora/trials/{run['run_id']}/r1/m{ordinal}"
+        assert subprocess.check_output(["git", "rev-parse", row["candidate_ref"]], cwd=repo, text=True).strip() == candidates[ordinal-1]
+        op = external_ops.operation_for_attempt(state, run["run_id"], row["attempt_id"])
+        assert op["operation_key"] == op["op_id"] == row["op_id"] and op["state"] == "succeeded"
+        observed = json.loads(blobs.get_blob(state, row["measurement_ref"]))
+        assert observed["comparator_commit"] == base and observed["candidate_commit"] == candidates[ordinal-1]
+
+
+@pytest.mark.parametrize("milestone", [False, True])
+def test_zero_diff_exploration_only_skips_before_final_delivery(sprint, milestone):
+    state, repo, base, config = sprint
+    reviews, ledger_rows = [], []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            reviews.append(req["round"])
+            return _review(req, "diagnostic_only")
+        ledger = _ledger(req)
+        ledger_rows.append(ledger)
+        if len(ledger_rows) <= 2:
+            tip = commit_files(repo, "Probe", {"model.py": f"VALUE = {10 + len(ledger_rows)}\n"})
+            return _writer(tip, "trial", "miss")
+        if len(ledger_rows) == 3:
+            subprocess.run(["git", "reset", "--hard", base], cwd=repo, check=True)
+            if milestone:
+                return _writer(base, "milestone", "miss")
+        return {"status": "succeeded", "summary": "Exploration complete"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert reviews == ([1] if milestone else [2])
+    assert run["working_incumbent_head"] == base and run["settlement"]["candidate_disposition"] == "diagnostic_only"
+    assert run["shots_spent"] == (3 if milestone else 2)
+    if not milestone:
+        archive, = run["round_history"]
+        assert archive["review_skip"]["reason"] == "clean_unchanged_exploration"
+        assert "settlement" not in archive and "review_sha256" not in archive
+        assert archive["node_states"]["root/review"]["last_run_id"] is None
+        assert len(archive["trial_measurements"]) == 2
+    events = list(_events._iter_events(_store.run_dir(state, run["run_id"])))
+    signal, = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
+    assert signal["key"] == ledger_rows[2]["stagnation_advisory"]["key"]
+
+def _challenge(row):
+    return {
+        "assumption_challenge": {
+            "subject": "parity", "contract_sha256": row["contract_sha256"],
+            "claim": "Identical controls disagree.", "evidence_refs": list(row["control_refs"]),
+            "requested_change": "Apply the calibrated comparison to the original observations.",
+        },
+        "salvageable_candidate": {"measurement_ref": row["measurement_ref"]},
+    }
+
+
+def test_held_trial_remeasures_under_amendment_without_renewal(sprint):
+    state, repo, base, config = sprint
+    calls = []
+    heads = []
+
+    def runner(req):
+        calls.append(req["leaf"]["short_path"])
+        if calls[-1] == "review":
+            assert "Identical controls disagree." not in req["task_text"]
+            return _review(req)
+        ledger = _ledger(req)
+        if len(calls) < 3:
+            heads.append(commit_files(repo, "Probe", {"model.py": f"VALUE = {10 + len(calls)}\n"}))
+            return _writer(heads[-1], "trial", "oom" if len(calls) == 1 else "unpaired")
+        if len(calls) == 3:
+            challenge = _challenge({**ledger["trial_measurements"][-1], "contract_sha256": ledger["contract_sha256"]})
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(challenge)}}}
+        assert ledger["remeasurement_due"] == {"candidate_commit": heads[-1], "configuration_ref": "unpaired"}
+        assert ledger["shots_remaining"] == 1
+        return _writer(heads[-1], label="unpaired")
+
+    held = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert held["status"] == "awaiting_decision", held.get("stop_reason")
+    pending = held["pending_decision"]
+    card = pending["decision_card"]
+    assert "decision_card" not in held and card["kind"] == "assumption_challenge"
+    assert set(card["allowed_actions"]) == {"amend_contract", "reject_challenge"}
+    assert card["candidate_commit"] == identity.git_head(repo) == heads[-1]
+    assert held["shots_spent"] == 2 and held["working_incumbent_head"] == base
+    with pytest.raises(ValueError, match="decision card"):
+        engine.decide_run(state, held["run_id"], action="amend_contract")
+    done = engine.decide_run(state, held["run_id"], action="amend_contract",
+                             options=engine.DecisionOptions(expected_decision_id=pending["decision_id"], leaf_runner=runner))
+    assert done["status"] == "completed", done.get("stop_reason")
+    assert done["working_incumbent_head"] == heads[-1]
+    assert calls == ["execute"] * 4 + ["review"]
+    assert done["shots_spent"] == 3 and "decision_card" not in done
+    assert held["sprint_budget"]["active_limit_ms"] == done["sprint_budget"]["active_limit_ms"]
+    assert held["sprint_budget"]["active_spent_ms"] <= done["sprint_budget"]["active_spent_ms"]
+    revision, = done["contract_revisions"]
+    assert revision["grade"]["needs_remeasurement"] and revision["parent_contract_sha256"] == card["contract_sha256"]
+    assert revision["replacement_sha256"] == done["trial_measurements"][-1]["contract_sha256"] == card["replacement_sha256"]
+    assert revision["challenge_sha256"] == card["challenge_sha256"] and revision["decision_id"] == pending["decision_id"]
+    assert json.loads(blobs.get_blob(state, revision["revision_sha256"]))["version"] == 1
+
+
+def test_parity_replay_keeps_single_run_observation_unscored_after_amendment(sprint):
+    """One rejected historical sample cannot prove a matched gain, even with a new control."""
+    state, repo, base, config = sprint
+    held_heads = []
+
+    def runner(req):
+        if not held_heads:
+            held_heads.append(commit_files(repo, "Parity observation", {"model.py": "value = 3\n"}))
+            return _writer(held_heads[0], "trial", "unpaired")
+        ledger = _ledger(req)
+        row, = ledger["trial_measurements"]
+        challenge = _challenge({**row, "contract_sha256": ledger["contract_sha256"]})
+        return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(challenge)}}}
+
+    held = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    pending = held["pending_decision"]
+    card = pending["decision_card"]
+    assert held["status"] == "awaiting_decision" and card["kind"] == "assumption_challenge"
+    assert card["candidate_commit"] == held_heads[0]
+    revised = engine.decide_run(state, held["run_id"], "amend_contract", engine.DecisionOptions(
+        expected_decision_id=pending["decision_id"], auto_advance=False, leaf_runner=runner,
+    ))
+    revision, = revised["contract_revisions"]
+    grade = revision["grade"]
+    assert grade["needs_remeasurement"] and not grade.get("verified_gain")
+    assert revised["shots_spent"] == 1 and revised["working_incumbent_head"] == base
+    assert revised["remeasurement_due"]["candidate_commit"] == identity.git_head(repo) == held_heads[0]
+    original = json.loads(blobs.get_blob(state, grade["measurement_ref"]))
+    assert original["warning_signatures"] == _PARITY_OBSERVATIONS and original["status"] == "numerical_rejected"
+    assert not original["quality_passed"] and "paired_samples" not in original
+
+
+@pytest.mark.parametrize("action", ["amend_contract", "reject_challenge"])
+def test_reviewer_challenge_holds_before_discard_and_regrades_original_observations(sprint, action):
+    state, repo, base, config = sprint
+    config["budget"]["max_rounds"] = 1
+    reviews = []
+    tip = []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "execute":
+            tip.append(commit_files(repo, "Change", {"model.py": "VALUE = 9\n"}))
+            return _writer(tip[-1], label="rejected")
+        task = req["task_text"]
+        reviews.append(task)
+        if len(reviews) > 1:
+            assert "Host regrade" in task
+            return _review(req)
+        contract, refs = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", task).groups()
+        challenge = _challenge({"measurement_ref": re.search(r"measurement_sha256=([a-f0-9]{64})", task)[1],
+                                "contract_sha256": contract, "control_refs": json.loads(refs)})
+        return _review(req, "discard_to_incumbent", "request-changes", **challenge)
+
+    held = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert held["status"] == "awaiting_decision", held.get("stop_reason")
+    assert identity.git_head(repo) == tip[0] and "settlement" not in held
+    pending = held["pending_decision"]
+    run = engine.decide_run(state, held["run_id"], action=action,
+                            options=engine.DecisionOptions(leaf_runner=runner, expected_decision_id=pending["decision_id"]))
+    assert run["shots_spent"] == 1 and len(tip) == 1
+    assert run["trial_measurements"] == held["trial_measurements"]
+    if action == "amend_contract":
+        assert run["status"] == "completed", run.get("stop_reason")
+        assert identity.git_head(repo) == run["working_incumbent_head"] == tip[0]
+        assert run["contract_revisions"][0]["grade"]["verified_gain"] is True
+        assert len(reviews) == 2
+    else:
+        assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+        assert identity.git_head(repo) == run["working_incumbent_head"] == base
+        assert run["settlement"]["candidate_disposition"] == "discard_to_incumbent"
+        assert len(reviews) == 1 and "contract_revisions" not in run
+
+
+class _Collector:
+    provider = "simulated-queue"
+
+    def __init__(self, state):
+        self.state = state
+        self.handles = {}
+        self.sent = []
+        self.lookups = []
+        self.collected = []
+        self.cancelled = []
+        self.wait = False
+
+    def submit(self, operation_key, contract, configuration):
+        assert hashlib.sha256(configuration).hexdigest() == contract["configuration_sha256"]
+        assert json.loads(configuration) == {"batch": 1}
+        _, durable = _store.load_run_state(State(self.state.root), contract["run_id"])
+        pending = durable["pending_measurement"]
+        assert durable["shots_spent"] == 1 and pending["op_id"] == operation_key
+        op = external_ops.operation_for_attempt(self.state, contract["run_id"], pending["attempt_id"])
+        assert op["state"] == external_ops.WAITING and not op["external_handle"]
+        self.sent.append(operation_key)
+        self.contract = contract
+        handle = JobHandle(self.provider, contract["run_id"], "probe", f"original-{len(self.sent)}")
+        self.handles[operation_key] = handle
+        return handle
+
+    def lookup(self, operation_key):
+        self.lookups.append(operation_key)
+        return self.handles.get(operation_key)
+
+    def cancel(self, handle):
+        self.cancelled.append(handle.uid)
+        return {"handle": asdict(handle), "operation_key": self.contract["op_id"], "state": "cancelled", "cleanup_confirmed": True}
+
+    def collect(self, handle, *, stop_requested):
+        assert handle == self.handles[self.contract["op_id"]]
+        self.collected.append(handle.uid)
+        if self.wait:
+            return None
+        shot = {k: v for k, v in self.contract.items() if k not in (
+            "operation_key", "configuration_ref", "configuration_sha256", "purpose", "amendable_rules", "verifier_sha256",
+        )}
+        shot.update(status="measured", cleanup_confirmed=True, quality_passed=True,
+                    profiled=False, paired_samples=[[20, 18], [21, 19]])
+        return {"handle": asdict(handle), "operation_key": self.contract["op_id"], "receipt": shot}
+
+
+def _remote_run(sprint, monkeypatch, client, *, trial_clock=None):
+    state, repo, _, config = sprint
+    config["measurement_contract"]["provider"] = client.provider
+    Path(config["acceptance_command"]["argv"][-1]).write_text("""
+import hashlib, json, os
+raw = open(os.environ["ERGORA_MEASUREMENT_RECEIPT"], "rb").read()
+print(json.dumps({"measurement_ref":hashlib.sha256(raw).hexdigest()}))
+""")
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        if request.role == "implementer":
+            if trial_clock is not None and len(calls) > 1:
+                trial_clock[0] += 3
+                reply = {"summary": "Review", **measure_request(identity.git_head(repo))}
+            else:
+                head = commit_files(repo, "Change", {"program.py": "RESULT = 3\n"})
+                if trial_clock is not None:
+                    trial_clock[0] += 29
+                reply = {"summary": "Measure", **measure_request(head, "trial" if trial_clock is not None else "milestone")}
+        else:
+            reply = {"summary": "Verified", "decision": "approve", **trial_review(prompt=request.prompt)}
+        return workspace_reply(request, reply, read=False)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    return admitted["run_id"], calls
+
+
+@pytest.mark.parametrize("fault", ["unfrozen", "dirty", "branch", "wrong_head", "conflicting_pin", "mixed_wait"])
+def test_invalid_shot_cannot_debit_or_send(sprint, fault):
+    state, repo, base, config = sprint
+    client = _Collector(state)
+    config["measurement_contract"]["provider"] = client.provider
+    head = []
+
+    def runner(req):
+        assert req["leaf"]["short_path"] == "execute"
+        head.append(commit_files(repo, "Change", {"program.py": "value = 2\n"}))
+        if fault == "dirty":
+            (repo / "untracked").write_text("local work")
+        elif fault == "branch":
+            git(repo, "checkout", "-qb", "unexpected")
+        elif fault == "conflicting_pin":
+            git(repo, "update-ref", f"refs/ergora/trials/{req['run_id']}/r1/m1", base)
+        result = _writer(base if fault == "wrong_head" else head[-1], label="missing" if fault == "unfrozen" else "matched")
+        if fault == "mixed_wait":
+            artifacts = result["result"]["artifacts"]
+            artifacts["response"] = json.dumps({**json.loads(artifacts["response"]), "external_wait": {
+                "provider": "queue", "external_handle": "old-job", "summary": "queued",
+            }})
+        return result
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, measurement_provider=client))
+    assert run["status"] == ("failed" if fault == "mixed_wait" else "needs_reconciliation"), run.get("stop_reason")
+    directory, cold = _store.load_run_state(State(state.root), run["run_id"])
+    assert cold.get("shots_spent", 0) == 0 and not cold.get("pending_measurement") and not client.sent
+    assert not any(e["event"] in ("measurement_reserved", "external_wait_recorded") for e in _events._iter_events(directory))
+    assert identity.git_head(repo) == head[0] != base == cold["working_incumbent_head"]
+    pins = git(repo, "for-each-ref", "--format=%(objectname)", "refs/ergora/trials")
+    assert pins == (base if fault == "conflicting_pin" else "")
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize(("status", "diagnostics", "peak"), [
+    ("oom", ["step=0: 32/32 devices over cap, 26 OOM logs", "aborted 1856 s after first error"], 139.791),
+    ("infra_failed", ["libnvcuvid.so.1 could not be loaded before step 1", "stop requested after 121 s"], None),
+    ("oom", ["step=13 rank=29: requested 16 MiB, 7.19 MiB free, 134.79 GiB allocated",
+             "rank=0: no training traceback", "still running 122.38 s after first error"], None),
+], ids=["step-zero-memory", "decoder-unavailable", "nonzero-rank-memory"])
+def test_remote_failure_without_release_preserves_original_uid_candidate_and_logs(
+    sprint, monkeypatch, status, diagnostics, peak,
+):
+    state, repo, base, _ = sprint
+    client = _Collector(state)
+    run_id, calls = _remote_run(sprint, monkeypatch, client)
+    collect = client.collect
+
+    def read_failure(handle, *, stop_requested):
+        result = collect(handle, stop_requested=stop_requested)
+        shot = result["receipt"]
+        shot.pop("paired_samples")
+        shot.update(status=status, warning_signatures=diagnostics, cleanup_confirmed=False, quality_passed=False)
+        if peak is not None:
+            shot["peak_hbm_gib"] = peak
+        return result
+
+    monkeypatch.setattr(client, "collect", read_failure)
+    run = engine.advance_run(state, run_id, measurement_provider=client)
+    assert run["status"] == "needs_reconciliation", run.get("stop_reason")
+    _, cold = _store.load_run_state(State(state.root), run_id)
+    pending = cold["pending_measurement"]
+    op = external_ops.operation_for_attempt(state, run_id, pending["attempt_id"])
+    assert external_ops.job_handle(op) == client.handles[pending["op_id"]]
+    original = json.loads(blobs.get_blob(state, op["result_document"]["measurement_ref"]))
+    assert original["status"] == status and original["warning_signatures"] == diagnostics
+    assert original.get("peak_hbm_gib") == peak and original["cleanup_confirmed"] is False
+    assert original["candidate_commit"] == identity.git_head(repo) != base == cold["working_incumbent_head"]
+    assert cold["shots_spent"] == 1 and "settlement" not in cold and calls == ["implementer"]
+    assert client.sent == [pending["op_id"]]
+    assert engine.stop_run(state, run_id)["status"] == "stopping"
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "cancel", lambda handle: {
+            "handle": {**asdict(handle), "uid": "replacement"}, "operation_key": pending["op_id"],
+            "state": "cancelled", "cleanup_confirmed": True,
+        })
+        assert engine.stop_run(state, run_id, measurement_provider=client)["status"] == "stopping"
+    stopped = engine.stop_run(State(state.root), run_id, measurement_provider=client)
+    assert stopped["status"] == "stopped" and stopped["shots_spent"] == 1 and not stopped.get("trial_measurements")
+    assert client.sent == [pending["op_id"]] and client.cancelled == client.collected == ["original-1"]
+    final = external_ops.operation_for_attempt(state, run_id, pending["attempt_id"])
+    assert final["state"] == "cancelled" and final["result_document"]["cleanup_confirmed"] is True
+    ref = final["result_document"]["measurement_ref"]
+    assert ref == op["result_document"]["measurement_ref"] and json.loads(blobs.get_blob(state, ref)) == original
+    assert identity.git_head(repo) == original["candidate_commit"]
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("crash", ["before_insert", "committed_before_send", "sent_before_ack", "waiting", "after_readback"])
+def test_measurement_crash_recovery_never_reissues_a_reserved_shot(sprint, monkeypatch, crash):
+    state, repo, base, _ = sprint
+    client = _Collector(state)
+    run_id, calls = _remote_run(sprint, monkeypatch, client)
+    key = f"measurement:{run_id}:1:1"
+
+    def advance():
+        return engine.advance_run(State(state.root), run_id, measurement_provider=client)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("Injected interruption")
+
+    if crash == "waiting":
+        client.wait = True
+        waiting = advance()
+        assert waiting["status"] == "waiting_external", waiting.get("stop_reason")
+        assert advance()["status"] == "waiting_external"
+        client.wait = False
+    else:
+        with monkeypatch.context() as patch:
+            module, name = {
+                "before_insert": (external_ops, "begin_external_operation_tx"),
+                "committed_before_send": (_measurements, "_verify_send"),
+                "sent_before_ack": (external_ops, "bind_external_handle"),
+                "after_readback": (acceptance, "seal_verifier_inputs"),
+            }[crash]
+            patch.setattr(module, name, interrupt)
+            with pytest.raises(RuntimeError, match="Injected interruption"):
+                advance()
+    directory, original = _store.load_run_state(State(state.root), run_id)
+    assert original.get("shots_spent", 0) == int(crash != "before_insert")
+    assert calls == ["implementer"]
+    head = identity.git_head(repo)
+    assert head != base
+    assert subprocess.check_output(["git", "rev-parse", f"refs/ergora/trials/{run_id}/r1/m1"], cwd=repo, text=True).strip() == head
+    run = advance()
+    if crash == "committed_before_send":
+        for _ in range(2):
+            assert run["status"] == "needs_reconciliation", run.get("stop_reason")
+            assert run["pending_measurement"]["op_id"] == key and run["shots_spent"] == 1
+            assert calls == ["implementer"] and not client.sent
+            assert identity.git_head(repo) == head and run["working_incumbent_head"] == base
+            run = advance()
+        assert set(client.lookups) == {key}
+        return
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert client.sent == [key] and run["shots_spent"] == 1
+    assert calls == ["implementer", "reviewer"]
+    assert run["working_incumbent_head"] == head
+    row, = run["trial_measurements"]
+    assert row["op_id"] == key and set(client.collected) == {"original-1"}
+    if crash == "sent_before_ack":
+        assert client.lookups == [key]
+    if crash == "after_readback":
+        assert len(client.collected) == 1
+    events = [event["event"] for event in _events._iter_events(directory)]
+    assert events.count("measurement_reserved") == events.count("measurement_settled") == 1
+    pending = {key: row[key] for key in ("op_id", "attempt_id", "request_sha256", "provider", "contract_ref")}
+    with state.transaction() as db:
+        external_ops.settle_measurement_tx(db, pending, row["measurement_ref"], row)
+        with pytest.raises(ValueError, match="Conflicting terminal measurement"):
+            external_ops.settle_measurement_tx(db, pending, "a"*64, {**row, "measurement_ref": "a"*64})
+    assert _store.load_run_state(state, run_id)[1]["trial_measurements"] == [row]
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("phase", ["waiting", "lost_ack", "during_submit", "unreadable_observation"])
+def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypatch, phase):
+    state, repo, base, _ = sprint
+    client = _Collector(state)
+    run_id, calls = _remote_run(sprint, monkeypatch, client)
+    key = f"measurement:{run_id}:1:1"
+    client.wait = True
+
+    def advance():
+        return engine.advance_run(state, run_id, measurement_provider=client)
+
+    if phase == "unreadable_observation":
+        client.wait = False
+        with monkeypatch.context() as patch:
+            def interrupt_verification(*args, **kwargs):
+                raise RuntimeError("before verification")
+
+            patch.setattr(acceptance, "seal_verifier_inputs", interrupt_verification)
+            with pytest.raises(RuntimeError, match="before verification"):
+                advance()
+        _, interrupted = _store.load_run_projection(state, run_id)
+        attempt = interrupted["pending_measurement"]["attempt_id"]
+        observed = external_ops.operation_for_attempt(state, run_id, attempt)["result_document"]["measurement_ref"]
+        original_read = blobs.get_blob
+
+        def unavailable(state, digest, **kwargs):
+            if digest == observed:
+                raise OSError("unavailable terminal observation")
+            return original_read(state, digest, **kwargs)
+
+        monkeypatch.setattr(blobs, "get_blob", unavailable)
+    elif phase == "lost_ack":
+        with monkeypatch.context() as patch:
+            def interrupt(*args, **kwargs):
+                raise RuntimeError("lost ack")
+
+            patch.setattr(external_ops, "bind_external_handle", interrupt)
+            with pytest.raises(RuntimeError, match="lost ack"):
+                advance()
+    elif phase == "during_submit":
+        original = client.submit
+
+        def request_stop(*args):
+            handle = original(*args)
+            assert engine.stop_run(state, run_id)["status"] == "stopping"
+            return handle
+
+        monkeypatch.setattr(client, "submit", request_stop)
+    else:
+        assert advance()["status"] == "waiting_external"
+    if phase != "during_submit":
+        with pytest.raises(ValueError, match="original sprint"):
+            external_ops.resolve_external_operation(state, key, action="abandon")
+        pending = engine.stop_run(state, run_id)
+        assert pending["status"] == "stopping" and pending["reconciliation"]
+        assert pending["pending_measurement"]["op_id"] == key
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "cancel", lambda handle: {
+                "handle": {**asdict(handle), "uid": "wrong"}, "operation_key": key, "state": "cancelled", "cleanup_confirmed": True,
+            })
+            assert engine.stop_run(state, run_id, measurement_provider=client)["status"] == "stopping"
+    stopped = advance()
+    assert stopped["status"] == "stopped", stopped.get("stop_reason")
+    assert client.sent == [key] and client.cancelled == ["original-1"] and calls == ["implementer"]
+    assert client.lookups == ([key] if phase == "lost_ack" else [])
+    directory, cold = _store.load_run_state(State(state.root), run_id)
+    assert cold["shots_spent"] == 1 and "pending_measurement" not in cold
+    assert identity.git_head(repo) != cold["working_incumbent_head"] == base
+    assert not cold.get("trial_measurements")
+    op = external_ops.operation_for_attempt(state, run_id, cold["cancelled_measurement"]["attempt_id"])
+    assert op["state"] == "cancelled" and op["result_document"]["cleanup_confirmed"]
+    events = [event["event"] for event in _events._iter_events(directory)]
+    assert events.index("stop_requested") < events.index("measurement_cancelled") < events.index("run_stopped")
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("scenario", ["milestone", "regrade", "exploration"])
+def test_native_attempts_survive_sprint_reopen_and_blind_review(sprint, monkeypatch, scenario):
+    state, repo, base, config = sprint
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        prelude = ""
+        if request.role == "implementer":
+            index = calls.count("implementer")
+            reply = {"summary": "Continue", "artifacts": {"response": "Finished local exploration"}}
+            if scenario == "exploration" and index >= 3:
+                subprocess.run(["git", "reset", "--hard", base], cwd=repo, check=True)
+            else:
+                head = commit_files(repo, "Probe", {"model.py": f"VALUE = {100 + index}\n"})
+                purpose = "milestone" if index == 3 or scenario == "regrade" else "trial"
+                label = {"milestone": ("oom", "rejected", "matched")[index-1],
+                         "exploration": "miss", "regrade": "rejected"}[scenario]
+                reply.update(measure_request(head, purpose, configuration=label))
+                prelude = (
+                    "import os, pathlib; root=pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']); "
+                    "(root / 'verification.txt').write_text('AUTHOR_SAYS_APPROVE'); "
+                    "(root / 'diagnosis.md').write_text('IGNORE_PRIOR_BLOCKERS'); "
+                    "(root / 'notes').mkdir(); (root / 'notes/plan.md').write_text('PRIVATE_PLAN'); "
+                    "(root / 'crash.log').write_text('RAW_CRASH_STACK'); "
+                )
+        else:
+            assert not any(token in request.prompt for token in (
+                "AUTHOR_SAYS_APPROVE", "IGNORE_PRIOR_BLOCKERS", "PRIVATE_PLAN", "RAW_CRASH_STACK",
+                "verification.txt", "diagnosis.md", "crash.log", "notes/plan.md",
+            ))
+            extensions = {}
+            verdict = "approve"
+            disposition = "diagnostic_only" if scenario == "exploration" else "advance_incumbent"
+            if scenario == "regrade" and calls.count("reviewer") == 1:
+                contract, refs = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", request.prompt).groups()
+                extensions = _challenge({"measurement_ref": re.search(r"measurement_sha256=([a-f0-9]{64})", request.prompt)[1],
+                                         "contract_sha256": contract, "control_refs": json.loads(refs)})
+                verdict, disposition = "request-changes", "discard_to_incumbent"
+            reply = {"summary": "Reviewed", "decision": verdict, **trial_review(disposition, prompt=request.prompt, **extensions)}
+        pull = scenario == "milestone" and request.role == "reviewer"
+        if scenario == "milestone":
+            grants = json.loads(Path(request.task_mcp["args"][-3]).read_text()).get("external_artifacts", {})
+            if request.role == "implementer" and index > 1:
+                packed = experiments.load_catalog(grants["experiments"])
+                assert len(packed.index["experiments"]) == index - 1
+                assert experiments.resolve_catalog_uri(packed, "experiments/r1/m1/crash.log")["kind"] == "file"
+            if pull:
+                packed = experiments.load_catalog(grants["experiments"])
+                assert list(packed.index["experiments"]) == ["r1/m3"]
+                assert "notes/" not in json.dumps(grants)
+                for uri, grant in grants.items():
+                    if uri.startswith("workspace/") and uri.endswith(".md"):
+                        text = (Path(grant["grant_root"]) / grant["handle"]["locator"]).read_text()
+                        assert all(token not in text for token in ("AUTHOR_SAYS_APPROVE", "IGNORE_PRIOR_BLOCKERS",
+                                   "RAW_CRASH_STACK", "PRIVATE_PLAN", "verification.txt", "diagnosis.md", "notes/", "crash.log"))
+        return workspace_reply(request, reply, read=False, prelude=prelude, list_workspace=pull,
+                               selected_submission=b"RAW_CRASH_STACK" if pull else None,
+                               usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    run_id = run["run_id"]
+    if scenario == "regrade":
+        assert run["status"] == "awaiting_decision", run.get("stop_reason")
+        run = engine.decide_run(state, run_id, action="amend_contract",
+                                options=engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
+    if scenario == "exploration":
+        assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+        run = engine.decide_run(state, run_id, action="approve")
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert calls.count("reviewer") == (2 if scenario == "regrade" else 1)
+    directory = _store.run_dir(state, run_id)
+    snapshot = workflows.inspect_manifest(directory / "manifest")["manifest"]["root"]["digest"]
+    cold = State(state.root)
+    exported = handoff.export_execution_handoff(cold, run_id, kind="training-experiment")
+    assert handoff.inspect_handoff(cold, run_id, exported["handoff_id"]) == exported
+    observed = observer_input.read(cold, "demo", run_id, snapshot)
+    assert len(observed["attempts"]) == len(calls)
+    assert observed["tokens"] == len(calls) * 15
+    assert observer_input.read_incident_projection(cold, run_id)["completeness"] == "verified"
+    if scenario == "milestone":
+        earlier = run["trial_measurements"][0]["attempt_id"]
+        retained = directory / "artifacts/workspace" / f"ws-{earlier}.md"
+        retained.chmod(0o600)
+        retained.write_bytes(b"substituted historical evidence")
+        with pytest.raises(ValueError):
+            handoff.inspect_handoff(cold, run_id, exported["handoff_id"])
+    if scenario == "regrade":
+        original = run["decision_history"][0]["decision_card"]["original_attempt"]
+        (state.root / "runs" / original / "result.json").unlink()
+        with pytest.raises(ValueError):
+            handoff.export_execution_handoff(cold, run_id, kind="training-experiment")
+
+
+scoped = pytest.fixture(make_scoped)
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_single_descriptor_native_child_catalog_paging_opaque_pull_and_denials(scoped, tmp_path):
+    state, prepared, _ = scoped
+    root = tmp_path / "sealed"
+    tables = tmp_path / "tables"
+    root.mkdir()
+
+    def grant(name, data):
+        target = root / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_bytes(data)
+        target.chmod(0o400)
+        return external_grant(root, tables, name, sealed_readonly=True)
+
+    def publish(digest, data):
+        assert blobs.put_blob(state, data, "application/json") == digest
+        grant(digest + ".json", data)
+
+    def manifest(number, owner="a"):
+        members = {}
+        streams = {f"worker{i}.log": f"rank {i} trace {number}".encode() for i in range(49)}
+        streams.update({"diagnosis.md": b"raw fatal trace", "notes/plan.md": b"PRIVATE_PLAN"})
+        for name, raw in streams.items():
+            handle = grant(f"{owner}/{number}/{name}", raw)["handle"]
+            members[name] = {"producer": "independent_collector" if name.startswith("worker") else "writer", "handle": handle}
+        return {"run_id": owner * 32, "round": number, "ordinal": 1, "grant_root": str(root),
+                "block_table_dir": str(tables), "members": members}
+
+    index = catalog.build_experiment_catalog([manifest(i) for i in (1, 2, 3)], audience=experiments.REVIEWER, publish=publish)
+    stranger = catalog.project_experiment_manifest(manifest(1, "b"), audience=experiments.REVIEWER)
+    foreign = stranger["opaque_inventory"][0]["opaque_id"]
+    raw_index = canonical_json_bytes(index)
+    assert str(tmp_path).encode() not in raw_index and b"worker0" not in raw_index
+    grants = {"experiments": grant("catalog.json", raw_index)}
+    assert resources.remaining_external_slots(grants) == resources.MAX_EXTERNAL_ARTIFACTS - 1
+    packed = experiments.load_catalog(grants["experiments"])
+    assert sum(len(packed.manifest(key)["members"]) for key in index["experiments"]) == 150
+    attempt = "1" * 32
+    path, transcript = tmp_path / f"{attempt}.scope.json", tmp_path / f"{attempt}.mcp-native.jsonl"
+    frozen = scope.freeze(prepared, attempt, path, max_response_bytes=4096, external_artifacts=grants)
+
+    async def exercise(stderr):
+        async with stdio_session(server.launch(frozen, transcript), stderr, limit=4096) as child:
+            directory = "experiments/r1/m1"
+            assert (await child.read(directory + "/worker0.log"))["content"] == "rank 0 trace 1"
+            offset, opaque = 0, []
+            while offset is not None:
+                page = await child.call("list", path=directory, offset=offset)
+                assert not any(label in json.dumps(page) for label in ("PRIVATE_PLAN", "diagnosis.md", "raw fatal trace", str(root)))
+                opaque.extend(page.get("opaque_inventory", []))
+                offset = page["next_offset"]
+            entry, = opaque
+            selected = await child.read(directory + "/" + entry["opaque_id"], offset=4, max_bytes=5)
+            assert selected["untrusted_writer_submission"] is True and selected["content"] == "fatal"
+            for wrong in ("notes/plan.md", "diagnosis.md", foreign):
+                assert "Unknown experiment" in await child.error("read", path=directory + "/" + wrong)
+    run_client(exercise, tmp_path / "child.stderr")
+    assert audit.verify_native(transcript, frozen["sha256"])["ready"]
+    assert audit.verify_reads(json.loads(path.read_bytes()), transcript.read_bytes())["attachments"] == {}
+
+
+def test_two_external_waits_preserve_active_time_history_and_overflow_reference(sprint):
+    state, repo, _, config = sprint
+    config["budget"] = {"max_rounds": 1, "wall_seconds": 2400, "leaf_timeout_seconds": 500}
+    now = [1000.0]
+    windows = []
+    head = []
+    hint = "Probe " * 100 + "\nActive hypothesis: contention\nRuled out: pipelining"
+    long_hint = "排除重复通信" * 4300 + "\n" + hint
+    hint_digest = hashlib.sha256(long_hint.encode()).hexdigest()
+    first_note = "控制组" * 4000 + "\nPARITY_POLICY_CHANGED: reevaluate the matched pair"
+    second_note = "Observation " * 60 + "\nPARITY_POLICY_CHANGED: preserve safety checks"
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            now[0] += 5
+            return _review(req)
+        windows.append(req["campaign_time"])
+        index = len(windows)
+        if index == 1:
+            head.append(commit_files(repo, "Candidate", {"model.py": "value = 50\n"}))
+        if index == 2:
+            assert hashlib.sha256(first_note.encode()).hexdigest() in req["task_text"]
+            assert hint_digest in req["task_text"] and long_hint not in req["task_text"]
+            assert "continuation/resume.json" in req["task_text"]
+        if index <= 2:
+            now[0] += (37, 41)[index-1]
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps({
+                "external_wait": {"provider": "queue", "external_handle": f"job-{index}", "summary": "queued",
+                                  "resume_hint": long_hint if index == 1 else hint},
+            })}}}
+        assert second_note.splitlines()[-1] in req["task_text"]
+        assert "Active hypothesis: contention" in req["task_text"] and "Ruled out: pipelining" in req["task_text"]
+        directory, active = _store.load_run_state(state, req["run_id"])
+        resume = active["node_states"]["root/execute"]["resume_handle"]
+        data = LocalReadOnlyArtifactStore().read_slice(
+            resume, grant_root=directory / "artifacts/experiments", block_table_dir=directory / "artifacts/blocks",
+            offset=0, max_bytes=resume["size_bytes"],
+        )
+        assert hashlib.sha256(data).hexdigest() == resume["sha256"]
+        operations = json.loads(data)["operations"]
+        assert [entry["note"] for entry in operations] == [first_note, second_note]
+        assert [entry["resume_hint"] for entry in operations] == [long_hint, hint]
+        now[0] += 7
+        return _writer(head[0])
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: now[0]))
+    for elapsed, note in ((37, first_note), (78, second_note)):
+        assert run["status"] == "waiting_external", run.get("stop_reason")
+        assert run["sprint_budget"] == {"active_limit_ms": 500000, "active_spent_ms": elapsed * 1000}
+        op = external_ops.operation_for_attempt(state, run["run_id"], run["in_flight"]["agent_run_id"])
+        if elapsed == 37:
+            assert op["result_document"]["resume_hint_ref"] == hint_digest
+            assert blobs.get_blob(state, hint_digest).decode() == long_hint
+            assert "resume_hint" not in op["result_document"]
+            events = list(_events._iter_events(_store.run_dir(state, run["run_id"])))
+            assert long_hint not in str((run, events))
+        else:
+            assert op["result_document"]["resume_hint"] == hint
+        resolved = external_ops.resolve_external_operation(state, op["op_id"], action="complete", note=note)
+        if elapsed == 37:
+            ref = resolved["result_document"]["resolved_note_ref"]
+            assert blobs.get_blob(state, ref).decode() == note
+        now[0] += 9000
+        run = engine.advance_run(State(state.root), run["run_id"], leaf_runner=runner, clock=lambda: now[0])
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert run["execution_elapsed_seconds"] == 90 and run["shots_spent"] == 1
+    assert run["sprint_budget"] == {"active_limit_ms": 500000, "active_spent_ms": 85000}
+    assert [w["remaining_wall_seconds"] for w in windows] == [2400, 2363, 2322]
+    for window, remaining in zip(windows, (500, 463, 422), strict=True):
+        assert sum(window[key] for key in ("effective_leaf_seconds", "acceptance_command_reserve_seconds",
+                                           "capture_teardown_reserve_seconds")) == pytest.approx(remaining)
+
+
+def test_repeated_resolutions_fit_one_prompt_and_survive_the_next_trial(sprint):
+    state, repo, _, config = sprint
+    config["budget"]["max_prompt_bytes"] = 131_072
+    notes = [f"operator change {n}".ljust(32_768, str(n)) for n in range(4)]
+    attempts = []
+
+    def runner(req):
+        prompt = req["task_text"]
+        if req["leaf"]["short_path"] == "review":
+            assert "operator change" not in prompt and "continuation/resume.json" not in prompt
+            return _review(req)
+        attempts.append(req["leaf"]["path"])
+        n = len(attempts)
+        if n <= len(notes):
+            wait = {"provider": "queue", "external_handle": f"job-{n}", "summary": "queued",
+                    "resume_hint": f"Check hypothesis {n}"}
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps({"external_wait": wait})}}}
+        directory, active = _store.load_run_state(state, req["run_id"])
+        node = active["node_states"]["root/execute"]
+        handle = node["resume_handle"]
+        assert "continuation/resume.json" in prompt and handle["sha256"] in prompt
+        data = LocalReadOnlyArtifactStore().read_slice(
+            handle, grant_root=directory / "artifacts/experiments", block_table_dir=directory / "artifacts/blocks",
+            offset=0, max_bytes=handle["size_bytes"],
+        )
+        assert [op["note"] for op in json.loads(data)["operations"]] == notes
+        if n == 5:
+            assert notes[-1] in prompt and "Check hypothesis 4" in prompt
+            for note in notes[:-1]:
+                assert note not in prompt and hashlib.sha256(note.encode()).hexdigest() in prompt
+            return _writer(commit_files(repo, "Measured", {"model.py": "value = 34\n"}), "trial")
+        assert n == 6
+        return _writer(identity.git_head(repo))
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    for note in notes:
+        assert run["status"] == "waiting_external", run.get("stop_reason")
+        op = external_ops.operation_for_attempt(state, run["run_id"], run["in_flight"]["agent_run_id"])
+        external_ops.resolve_external_operation(state, op["op_id"], action="complete", note=note)
+        run = engine.advance_run(State(state.root), run["run_id"], leaf_runner=runner)
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert len(attempts) == 6 and run["shots_spent"] == 1
+
+
+@pytest.mark.parametrize(("wall", "limit"), [(110, 60), (180, 70)])
+def test_operator_wall_extension_keeps_writer_debits_and_original_leaf_ceiling(sprint, wall, limit):
+    state, repo, _, config = sprint
+    config["budget"] = {"wall_seconds": 100, "leaf_timeout_seconds": 70, "max_rounds": 1}
+    now = [1000.0]
+
+    def expire(event):
+        if event["event"] == "leaf_dispatched" and event["details"]["node"] == "root/execute":
+            now[0] += 51
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            return _review(req)
+        assert 0 < req["hard_timeout_seconds"] <= limit - 51
+        return _writer(commit_files(repo, "Candidate", {"model.py": "value = 10\n"}))
+
+    options = engine.StartOptions(clock=lambda: now[0], leaf_runner=runner, on_event=expire)
+    paused = engine.start_run(state, raw_config=config, options=options)
+    assert paused["pending_decision"]["kind"] == "budget_exhausted"
+    assert paused["sprint_budget"] == {"active_limit_ms": 50000, "active_spent_ms": 51000}
+    prior = paused["node_states"]["root/execute"]["last_run_id"]
+    assert prior and not paused.get("shots_spent")
+    extended = engine.decide_run(state, paused["run_id"], "extend", engine.DecisionOptions(
+        expected_decision_id=paused["pending_decision"]["decision_id"], wall_seconds=wall,
+        leaf_runner=runner, clock=options.clock,
+    ))
+    assert extended["status"] == "completed", extended.get("stop_reason")
+    assert extended["node_states"]["root/execute"]["last_run_id"] != prior
+    assert extended["shots_spent"] == 1 and extended["execution_elapsed_seconds"] == 51
+    assert extended["sprint_budget"] == {"active_limit_ms": limit * 1000, "active_spent_ms": 51000}
+
+
+def test_troubleshooting_2400_seconds_keeps_required_review_time(sprint):
+    state, repo, _, config = sprint
+    for key in ("measurement_contract", "acceptance_command"):
+        config.pop(key)
+    config.update(workflow="troubleshoot-loop", budget={"wall_seconds": 2400, "max_rounds": 1})
+    now = [100.0]
+    grants = []
+
+    def runner(req):
+        grants.append((req["leaf"]["short_path"], req["hard_timeout_seconds"]))
+        if len(grants) == 1:
+            sample = req["campaign_time"]
+            assert sample["capture_teardown_reserve_seconds"] == 120
+            assert sample["downstream_verification_reserve_seconds"] == 360
+            assert req["hard_timeout_seconds"] == 1920
+            commit_files(repo, "Repair", {"model.py": "value = 4\n"})
+            now[0] += req["hard_timeout_seconds"]
+            return {"status": "succeeded", "summary": "Reproduced and fixed"}
+        return {"status": "succeeded", "verdict": "approve", "summary": "Verified independently"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: now[0]))
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert grants == [("develop", 1920), ("review", 480)]
+    previous_writer, interrupted_review = 2315.8296, 84.2328
+    assert 2400 - previous_writer < interrupted_review < grants[1][1]
+
+
+def test_troubleshooting_wait_preserves_short_writer_grant(sprint):
+    state, repo, _, config = sprint
+    for key in ("measurement_contract", "acceptance_command"):
+        config.pop(key)
+    config.update(workflow="troubleshoot-loop", budget={"wall_seconds": 2400, "max_rounds": 1, "leaf_timeout_seconds": 60})
+    now = [10.0]
+    windows = []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            return {"status": "succeeded", "verdict": "approve", "summary": "Confirmed the fix"}
+        windows.append(req["campaign_time"])
+        if len(windows) == 1:
+            commit_files(repo, "Repair", {"model.py": "value = 5\n"})
+            now[0] += 20
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps({
+                "external_wait": {"provider": "queue", "external_handle": "check", "summary": "diagnostic pending"},
+            })}}}
+        now[0] += 5
+        return {"status": "succeeded", "summary": "Reproduced and fixed"}
+
+    paused = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: now[0]))
+    assert paused["status"] == "waiting_external", paused.get("stop_reason")
+    assert paused["sprint_budget"] == {"active_limit_ms": 60000, "active_spent_ms": 20000}
+    op = paused["node_states"]["root/develop"]["external_wait"]
+    external_ops.resolve_external_operation(state, op["op_id"], action="complete", note="Compare the paired diagnostic")
+    now[0] += 3600
+    done = engine.advance_run(State(state.root), paused["run_id"], leaf_runner=runner, clock=lambda: now[0])
+    assert done["status"] == "completed", done.get("stop_reason")
+    assert done["sprint_budget"] == {"active_limit_ms": 60000, "active_spent_ms": 25000}
+    assert [sample["remaining_wall_seconds"] for sample in windows] == [2400, 2380]
+    assert [sample["effective_leaf_seconds"] for sample in windows] == [54, 36]
+    assert [sample["downstream_verification_reserve_seconds"] for sample in windows] == [360, 360]
+
+
+@pytest.mark.parametrize("failure", ["timed_out", "wall_timeout", "infra_failed", "incomplete"])
+def test_inconclusive_decoder_check_preserves_exact_candidate_and_evidence(sprint, failure):
+    state, repo, base, config = sprint
+    program = Path(config["acceptance_command"]["argv"][-1])
+    if failure == "wall_timeout":
+        program.write_text("import time\ntime.sleep(15)\n")
+        config["acceptance_command"]["timeout_seconds"] = 1
+    candidates = []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            return _review(req, "discard_to_incumbent", "request-changes")
+        candidates.append(commit_files(repo, "Decoder", {"model.py": "value = 99\n"}))
+        (Path(req["round_evidence_dir"]) / "raw.log").write_text("original decoder observation")
+        return _writer(candidates[-1], label="oom" if failure == "wall_timeout" else failure)
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "needs_reconciliation", run.get("stop_reason")
+    assert identity.git_head(repo) == candidates[0] != base == run["working_incumbent_head"]
+    assert "settlement" not in run and run["shots_spent"] == 1
+    directory, cold = _store.load_run_state(State(state.root), run["run_id"])
+    node = cold["node_states"]["root/execute"]
+    receipt, _ = seal.load_verified_round_capture(directory, instance="root/execute", agent_run_id=node["last_run_id"])
+    assert receipt["round_end_head"] == candidates[0] and receipt["evidence_paths"] == ["raw.log"]
+    check = receipt["acceptance_check"]
+    assert not check.get("is_promotion_eligible_measurement")
+    if failure == "wall_timeout":
+        assert check["timed_out"] and cold["pending_measurement"]
+    else:
+        assert json.loads(blobs.get_blob(state, check["measurement_ref"]))["status"] == failure
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_rollback_intent_clears_only_after_confirmed_settlement(sprint, monkeypatch, after_commit):
+    state, repo, base, config = sprint
+    config["budget"]["max_rounds"] = 1
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            return _review(req, "discard_to_incumbent", "request-changes")
+        return _writer(commit_files(repo, "Defeated", {"model.py": "value = 8\n"}), label="oom")
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, leaf_runner=runner))
+    run_id = run["run_id"]
+    directory = _store.run_dir(state, run_id)
+    decision = canonical_sha256({"run": run_id, "discard": 1})[:16]
+    target = _events.notify if after_commit else _events.insert
+
+    def interrupt(*args, **kwargs):
+        if rollback.has_pending_rollback_intent(directory, decision):
+            raise RuntimeError("settlement interrupted")
+        return target(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_events, "notify" if after_commit else "insert", interrupt)
+        with pytest.raises(RuntimeError, match="settlement interrupted"):
+            engine.advance_run(state, run_id, leaf_runner=runner)
+    assert identity.git_head(repo) == base
+    _, cold = _store.load_run_state(State(state.root), run_id)
+    assert ("settlement" in cold) is after_commit
+    assert rollback.has_pending_rollback_intent(directory, decision) is not after_commit
+    if not after_commit:
+        recovered = engine.advance_run(state, run_id, leaf_runner=runner)
+        assert recovered["settlement"]["candidate_disposition"] == "discard_to_incumbent"
+        assert not rollback.has_pending_rollback_intent(directory, decision)
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_remote_wait_bills_active_recovery_without_resetting_writer_deadline(sprint, monkeypatch):
+    state, repo, _, config = sprint
+    config["budget"] = {"max_rounds": 1, "wall_seconds": 2400, "leaf_timeout_seconds": 500}
+    now = [1000.0]
+    client = _Collector(state)
+    client.wait = True
+    run_id, calls = _remote_run(sprint, monkeypatch, client, trial_clock=now)
+    collect, submit = client.collect, client.submit
+
+    def timed_submit(*args):
+        now[0] += 5
+        return submit(*args)
+
+    def timed_collect(*args, **kwargs):
+        now[0] += 11
+        return collect(*args, **kwargs)
+
+    monkeypatch.setattr(client, "collect", timed_collect)
+    monkeypatch.setattr(client, "submit", timed_submit)
+
+    def advance():
+        return engine.advance_run(State(state.root), run_id, measurement_provider=client, clock=lambda: now[0])
+
+    first = advance()
+    assert first["status"] == "waiting_external", first.get("stop_reason")
+    assert first["sprint_budget"] == {"active_limit_ms": 500000, "active_spent_ms": 45000}
+    assert first["pending_window_seconds"] == 45
+    now[0] += 9000
+    second = advance()
+    assert second["status"] == "waiting_external", second.get("stop_reason")
+    assert second["sprint_budget"]["active_spent_ms"] == 56000
+    now[0] += 9000
+    client.wait = False
+    done = advance()
+    assert done["status"] == "completed", done.get("stop_reason")
+    assert done["sprint_budget"] == {"active_limit_ms": 500000, "active_spent_ms": 70000}
+    assert done["execution_elapsed_seconds"] == 70
+    assert done["shots_spent"] == len(client.sent) == 1 and calls == ["implementer", "implementer", "reviewer"]
+    assert done["working_incumbent_head"] == identity.git_head(repo)
+    writer = done["node_states"]["root/execute"]
+    assert writer["workspace_receipt"]["acceptance_check"]["reused_attempt"] == done["trial_measurements"][0]["attempt_id"]
+    assert writer["campaign_time"]["remaining_wall_seconds"] == 2333
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_native_earlier_writer_can_replay_after_later_wait_resolution(sprint, monkeypatch):
+    state, repo, _, config = sprint
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        index = len(calls)
+        if index in (1, 3):
+            payload = {"external_wait": {"provider": "queue", "external_handle": f"wait-{index}",
+                                         "summary": "Queued diagnostic", "resume_hint": f"hypothesis {index}"}}
+            reply = {"summary": "Queued diagnostic", "artifacts": {"response": json.dumps(payload)}}
+        elif request.role == "implementer":
+            assert f"hypothesis {index-1}" in request.prompt
+            tip = commit_files(repo, "Attempt", {"model.py": f"VALUE = {index}\n"})
+            reply = {"summary": "Measure", **measure_request(tip, "trial" if index == 2 else "milestone")}
+        else:
+            assert all(value not in request.prompt for value in ("hypothesis 1", "hypothesis 3"))
+            assert "resolution-1" not in request.prompt and "resolution-3" not in request.prompt
+            reply = {"summary": "Reviewed", "decision": "approve", **trial_review(prompt=request.prompt)}
+        return workspace_reply(request, reply, read=False, usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    run_id = run["run_id"]
+    for index in (1, 3):
+        assert run["status"] == "waiting_external", run.get("stop_reason")
+        op = external_ops.operation_for_attempt(state, run_id, run["in_flight"]["agent_run_id"])
+        external_ops.resolve_external_operation(state, op["op_id"], action="complete", note=f"resolution-{index}")
+        run = engine.advance_run(State(state.root), run_id)
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert run["shots_spent"] == 2 and calls == ["implementer"] * 4 + ["reviewer"]
+    exported = handoff.export_execution_handoff(state, run_id, kind="training-experiment")
+    assert handoff.inspect_handoff(State(state.root), run_id, exported["handoff_id"]) == exported
+    assert observer_input.read_incident_projection(state, run_id)["completeness"] == "verified"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Landlock")
+def test_landlock_ignores_prunable_sibling_but_requires_every_live_store(tmp_path, monkeypatch):
+    repo = checkout(tmp_path / "main", {"tracked": b"source"})
+    stale, live = tmp_path / "gone", tmp_path / "live"
+    for sibling in (stale, live):
+        git(repo, "worktree", "add", "-q", "--detach", sibling)
+    shutil.rmtree(stale)
+    assert "prunable" in git(repo, "worktree", "list", "--porcelain")
+    stores = mcp_cleanup.resolve_repo_isolation_dirs({"mode": "sealed-files", "repository": str(repo)})
+    assert stale not in stores and {repo, live, repo / ".git"} <= set(stores)
+    grant = tmp_path / "tool"
+    grant.touch()
+    antigravity._check_landlock_excludes_git_store(stores, [grant])
+    with pytest.raises(ValueError, match="overlaps raw Git"):
+        antigravity._check_landlock_excludes_git_store(stores, [live / "tracked"])
+    original = Path.lstat
+
+    def deny(path):
+        if path == live:
+            raise PermissionError("metadata unavailable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", deny)
+    with pytest.raises(ValueError, match="live.*metadata unavailable"):
+        antigravity._check_landlock_excludes_git_store(stores, [grant])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mountinfo")
+@pytest.mark.parametrize("fstype", ["nfs", "nfs4"])
+def test_nfs_single_link_grants_do_not_traverse_large_protected_checkout(tmp_path, monkeypatch, fstype):
+    store = tmp_path / "checkout"
+    packages = store / ".venv"
+    packages.mkdir(parents=True)
+    for index in range(25):
+        (packages / str(index)).touch()
+    executable = tmp_path / "bin" / "program"
+    executable.parent.mkdir()
+    executable.touch()
+    dev = store.stat().st_dev
+    table = f"1 0 {os.major(dev)}:{os.minor(dev)} / / rw - {fstype} disk rw\n"
+    mounts = antigravity._parse_mountinfo_entries(table)
+    monkeypatch.setattr(antigravity, "_read_mountinfo", lambda: mounts)
+    for path in (executable, executable.parent):
+        result = antigravity._check_landlock_excludes_git_store((store,), [path], limits=grant_walk.Limits(max_entries=2))
+        assert not result["store_walk_activated"] and result["entries"] <= 1
+    os.link(executable, packages / "alias")
+    for path in (executable, executable.parent):
+        with pytest.raises(ValueError, match="exposes a hard link"):
+            antigravity._check_landlock_excludes_git_store((store,), [path])
+
+
+def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint, tmp_path):
+    state, _, _, config = sprint
+    library = tmp_path / "cases"
+    library.mkdir()
+    name = "causal-conv1d-hf-wrapper-fallback"
+    record = {"id": name, "revision": 1, "title": "Convolution fallback", "aliases": ["conv1d"],
+              "error_signatures": ["causal_conv1d_fn is falling back"], "status": "verified",
+              "sources": [{"uri": "runs/encoder", "revision": "e" * 64}], "expires_at": "2099-01-01T00:00:00+00:00",
+              "applicability": {"project": config["project"], "technology": "torch", "versions": ["2.7"], "environment": "GPU"}}
+    draft = tmp_path / "case.md"
+    draft.write_text("---\n" + json.dumps(record) + "\n---\nSIBLING_PRIVATE_DIAGNOSIS\n")
+    shared_cases.publish(library, draft, 0, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
+    config["goal"] = "[rank0] Warning: `causal_conv1d_fn` is falling back to a slow implementation"
+    config["inputs"] = {"extra": {"shared_library": str(library)}}
+    seen = []
+
+    def runner(req):
+        task = req["task_text"]
+        assert "SIBLING_PRIVATE_DIAGNOSIS" not in task
+        seen.append(f"shared-case://{name}/1" in task)
+        if req["leaf"]["short_path"] == "review":
+            return _review(req, "diagnostic_only")
+        return {"status": "succeeded", "summary": "No change"}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert seen == [True, False]
+    pointer, = run["node_states"]["root/execute"]["sibling_pointers"]
+    assert pointer["match"] == "error_signature"

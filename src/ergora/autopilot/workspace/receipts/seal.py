@@ -13,6 +13,7 @@ from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import evidence as ws_evidence
 from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.definitions import workflows as workflow_definitions
+from ergora.evidence import experiments
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -229,6 +230,9 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
             "post_head": None,
             "elapsed_seconds": float(outcome.get("elapsed", 0.0)),
             "sandboxed": sandboxed,
+            "effective_isolation": outcome.get("effective_isolation"),
+            "wall_timed_out": bool(outcome.get("wall_timed_out")),
+            "tree_clean": bool(outcome.get("tree_clean")),
             "stdout_sha256": outcome["stdout_sha256"],
             "stderr_sha256": outcome["stderr_sha256"],
             "stdout_bytes": int(outcome.get("stdout_bytes", 0)),
@@ -275,11 +279,9 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
     out_text = outcome.get("stdout_text", "") if isinstance(outcome.get("stdout_text"), str) else ""
     err_text = outcome.get("stderr_text", "") if isinstance(outcome.get("stderr_text"), str) else ""
     header_reserve = len(ws_report._format_capture_header(req, recovered_receipt).encode("utf-8")) + 1 + ws_report._index_reserve(req, 0)
-    body_sections, _, _, _ = ws_report._build_body_sections(
+    body_sections, _ = ws_report._build_body_sections(
         body_budget=ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
         diffs=ws_report.DiffSections(req, ("", False), ("", False)),
-        dropped=[],
-        inventory_paths=[],
         acceptance_output=(acc, out_text, err_text),
     )
     markdown = ws_report._indexed_capture(req, recovered_receipt, body_sections)
@@ -340,7 +342,6 @@ class CaptureExpectations(TypedDict, total=False):
     expected_start_head: str | None
     expected_artifact_sha256: str | None
     audience: str
-    requested_opaque_ids: tuple[str, ...]
 
 
 def _verify_report(root: Path, handle: dict, receipt: dict) -> None:
@@ -452,8 +453,7 @@ def _load_round_capture(
     _verify_report(root, handle, receipt)
     ws_acceptance.verify_measurement_evidence(run_dir, receipt)
     handles = ws_evidence.evidence_handles(root, receipt, verify=True,
-                                            audience=expected.get("audience", "blind_initial_reviewer"),
-                                            requested_opaque_ids=expected.get("requested_opaque_ids", ()))
+                                            audience=expected.get("audience", experiments.REVIEWER))
     if members is not None:
         members.update(handles)
     return receipt, artifact

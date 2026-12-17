@@ -71,6 +71,15 @@ def test_catalog_closes_over_shipped_definitions_and_installs_idempotently(tmp_p
     for kind in ('agent', 'workflow'):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
+        if kind == 'agent':
+            from fixtures.workflow_support import install_trial_control
+
+            assert 'ergora-experiment-designer' not in published
+            control = install_trial_control(state, tmp_path)
+            manifest = _manifest(state, control, tmp_path / 'control')
+            composition = workflows.inspect_manifest(manifest, material=True)['composition']
+            assert composition['trial_roles']['planner'] == 'root/plan'
+            published.update(leaf['ref']['id'] for leaf in composition['instances'] if leaf['kind'] == 'agent')
         assert {path.name for path in root.iterdir() if path.is_dir()} == published
         assert set(root.rglob(f'{kind}.json')) == {root / name / f'{kind}.json' for name in published}
 
@@ -108,9 +117,9 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         for preset_name in ('training-optimization-loop', 'training-optimization-fork')
         for kind, filename in [('agents', 'agent.json'), ('workflows', 'workflow.json')]
         for ref in old[preset_name][kind]
-        if ref['id'] not in ('ergora-optimization-executor', 'ergora-blind-optimization-proposer')
+        if ref['id'] != 'ergora-blind-optimization-proposer'
     }
-    affected.add(Path('presets.json'))
+    affected.update({Path('presets.json'), Path('agents/ergora-experiment-designer/agent.json')})
     assert all(path.as_posix() in report for path in affected)
     assert _preset_bytes(tree) == dirty
     _sync_presets('--write', *args)
@@ -243,7 +252,7 @@ def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, le
 
 
 @pytest.mark.parametrize('preset, leaf, skill', [
-    ('training-optimization-loop', 'root/plan', 'ergora-training-flow-map'),
+    ('training-optimization-loop', 'root/execute', 'ergora-training-flow-map'),
     ('evidence-report', 'root/author', 'ergora-optimization-report'),
     ('dev-loop', 'root/develop', 'ergora-mr-compaction'),
     ('dev-loop', 'root/review', 'ergora-mr-compaction'),
@@ -263,7 +272,7 @@ def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, sk
     if skill == 'ergora-optimization-report':
         template = 'optimization-report-template.md'
         frozen, = manifest.rglob(template)
-        assert frozen.read_bytes() == (_PRESETS_ROOT / 'skills' / skill / 'assets' / template).read_bytes()
+        assert frozen.read_bytes() == (_PRESETS_ROOT / 'skills' / skill / 'references' / template).read_bytes()
     if skill != 'ergora-training-flow-map':
         return
     original = {"baseline": {"raw_sha256": "a" * 64}, "source": {"source_sha256": "b" * 64}}
@@ -821,7 +830,10 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
         'root/review': 'reviewer_factual_manifest',
     }
     # The blind projection applies only to the fork.
-    assert 'leaf_projections' not in listed['training-optimization-loop']
+    loop = listed['training-optimization-loop']
+    assert loop['leaf_projections'] == {'root/review': 'reviewer_factual_manifest'}
+    assert loop['trial_roles'] == {'writer': 'root/execute', 'reviewer': 'root/review'}
+    assert loop['revise_from'] == 'root/execute'
 
     state = State(tmp_path / 'fork-state')
     recipe = workflows.install_preset(state, 'training-optimization-fork')
@@ -967,7 +979,7 @@ def test_preset_leaf_projections_validation_fails_closed(tmp_path, preset_copy, 
     assert all(not library.exists() for library in _definition_libraries(state))
 
 
-def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_repo_view(tmp_path):
+def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_edit_view(tmp_path):
     from ergora.autopilot.coordination import engine
     from ergora.configuration import projects
 
@@ -982,16 +994,15 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     manifest = _manifest(state, root, tmp_path / 'manifest')
     _remove_definition_libraries(state)
     checked = workflows.inspect_manifest(manifest, material=True)
-    workflow, diagnose, develop, review = checked['composition']['instances']
-    assert workflow['ref'] == root
-    assert (diagnose['path'], diagnose['role'], diagnose['depends_on']) == ('root/diagnose', 'inspector', [])
-    assert (develop['path'], develop['role'], develop['depends_on']) == ('root/develop', 'implementer', ['root/diagnose'])
+    workflow, develop, review = checked['composition']['instances']
+    assert workflow['ref'] == root and 'stop_on' not in checked['composition']
+    assert (develop['path'], develop['role'], develop['depends_on']) == ('root/develop', 'implementer', [])
     assert (review['path'], review['role'], review['review_requirement'], review['depends_on']) == (
-        'root/review', 'reviewer', 'required', ['root/diagnose', 'root/develop'],
+        'root/review', 'reviewer', 'required', ['root/develop'],
     )
+    assert not review.get('min_start_seconds')
     ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
     ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
-    assert diagnose['permissions'] == ro_perms
     assert develop['permissions'] == ws_perms
     assert review['permissions'] == ro_perms
 
@@ -999,7 +1010,6 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_req, expected_min in (
-        (diagnose, 'ergora-root-cause-diagnostician', expected_gemini, expected_gemini),
         (develop, 'ergora-dev-implementer', expected_astra_exec, expected_astra_exec_min),
         (review, 'ergora-dev-reviewer', expected_gemini, expected_gemini),
     ):
@@ -1008,9 +1018,9 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
         assert leaf['invocation_minimum'] == expected_min
         assert leaf['material_bytes'] == len(leaf['prompt'].encode())
         diagnosis = [r for r in leaf['resources'] if r['id'] == 'ergora-root-cause-diagnosis-skill']
-        assert len(diagnosis) == (1 if leaf is diagnose else 0)
+        assert len(diagnosis) == 1
+        assert diagnosis[0]['text'] in leaf['prompt']
 
-    # Real admission with workspace_dir (no explicit inputs.repo_view) auto-freezes baseline repo_view for root/diagnose.
     repo = tmp_path / 'repo'
     head = init_git_repo(repo, {"buggy.py": "def f(x):\n    return x\n"}, message="init")
 
@@ -1026,13 +1036,10 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    assert admitted['initial_context']['repo_view']['commit'] == head
+    assert admitted['initial_context']['workspace_baseline_head'] == head
+    assert 'repo_view' not in admitted['initial_context']
     routes = {r['path']: r for r in admitted['admission']['routes']}
-    assert routes['root/diagnose']['tool'] == 'antigravity-cli'
-    assert routes['root/diagnose']['model'] == 'gemini-4-neon-xhigh'
-    assert routes['root/diagnose']['mode'] == 'task-mcp'
-    assert routes['root/diagnose']['requested_mode'] == 'repo-ro'
-    assert routes['root/diagnose']['commit'] == head
+    assert routes.keys() == {'root/develop', 'root/review'}
     assert routes['root/develop']['tool'] == 'codex'
     assert routes['root/develop']['model'] == 'gpt-6.3-astra'
     assert routes['root/develop']['effective_effort'] == 'high'
@@ -1043,8 +1050,6 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
 
     run_dir, loaded = _store.load_run_state(run_state, admitted['run_id'])
     leaves_by_path = {leaf['path']: leaf for leaf in loaded['leaves']}
-    _, diag_view = _views.leaf_read_grants(run_dir, loaded, leaves_by_path['root/diagnose'], verify=True)
-    assert isinstance(diag_view, dict) and diag_view['commit'] == head
     _, rev_view = _views.leaf_read_grants(run_dir, loaded, leaves_by_path['root/review'], verify=False)
     assert rev_view is None  # review never falls back to pre-edit baseline repo_view
 
@@ -1082,7 +1087,7 @@ def test_skill_hygiene_rejects_invalid_updates(preset_copy, damage, error):
 def test_large_heading_free_skill_rewrite_preserves_resource_closure(tmp_path, preset_copy):
     body = b'Compare each candidate with the same workload.\n\n' * 400
     for relative in ('skills/ergora-optimization-evidence',
-                     'agents/ergora-experiment-designer/skills/ergora-experiment-designer'):
+                     'agents/ergora-optimization-executor/skills/ergora-optimization-executor'):
         path = preset_copy / relative / 'SKILL.md'
         path.write_bytes(path.read_bytes().split(b'\n---\n', 1)[0] + b'\n---\n' + body)
     args = ('--root', preset_copy, '--baseline', _PRESETS_ROOT)
@@ -1101,25 +1106,25 @@ def test_large_heading_free_skill_rewrite_preserves_resource_closure(tmp_path, p
         assert all(r['text'].encode() in prompt for r in leaf['resources'])
 
 
-def test_experiment_designer_optional_references_are_on_demand_and_validated(tmp_path, preset_copy):
+def test_optimization_executor_optional_references_are_on_demand_and_validated(tmp_path, preset_copy):
     state = State(tmp_path / 'opt-ref-state')
     recipe = workflows.install_preset(state, 'training-optimization-loop')
     manifest = _manifest(state, recipe['root'], tmp_path / 'manifest')
     _remove_definition_libraries(state)
     checked = workflows.inspect_manifest(manifest, material=True)
-    plan_leaf = next(inst for inst in checked['composition']['instances'] if inst['path'] == 'root/plan')
-    assert plan_leaf['material_bytes'] == len(plan_leaf['prompt'].encode())
-    skill_dir = _PRESETS_ROOT / 'agents' / 'ergora-experiment-designer' / 'skills' / 'ergora-experiment-designer'
+    executor = next(inst for inst in checked['composition']['instances'] if inst['path'] == 'root/execute')
+    assert executor['material_bytes'] == len(executor['prompt'].encode())
+    skill_dir = _PRESETS_ROOT / 'agents' / 'ergora-optimization-executor' / 'skills' / 'ergora-optimization-executor'
     opt_refs = skills.metadata(skill_dir)['optional_references']
     assert opt_refs
     for rel in opt_refs:
         card = (skill_dir / rel).read_text(encoding='utf-8')
-        assert card not in plan_leaf['prompt']
+        assert card not in executor['prompt']
 
     run_id = '9' * 32
     prepared = tmp_path / f'{run_id}.input'
     workflows.prepare_input_from_manifest(
-        manifest, 'root/plan', b'{"goal":"Optimize step time"}', prepared, checked['composition']['grant']['limits']['material_bytes'],
+        manifest, 'root/execute', b'{"goal":"Optimize step time"}', prepared, checked['composition']['grant']['limits']['material_bytes'],
         inventory_root=tmp_path, manifest_digest=checked['digest'],
     )
     scope_path = tmp_path / f'{run_id}.scope.json'
@@ -1135,7 +1140,7 @@ def test_experiment_designer_optional_references_are_on_demand_and_validated(tmp
         listed.extend(page['files'])
         offset = page['next_offset']
     opt_entries = [item for item in listed if item.get('optional_reference') is True]
-    expected_prefix = f"definitions/agent/ergora-experiment-designer/{plan_leaf['ref']['version']}/skills/ergora-experiment-designer/"
+    expected_prefix = f"definitions/agent/ergora-optimization-executor/{executor['ref']['version']}/skills/ergora-optimization-executor/"
     assert {item['uri'] for item in opt_entries} == {expected_prefix + rel for rel in opt_refs}
     assert all(item['inlined_in_prompt'] is False for item in opt_entries)
     # Zero optional references read still satisfies verify_reads() cleanly.
@@ -1145,7 +1150,7 @@ def test_experiment_designer_optional_references_are_on_demand_and_validated(tmp
 
     # Optional resources remain digest-bound and use the same file encoding.
     sync_args = ('--check', '--root', preset_copy, '--baseline', _PRESETS_ROOT)
-    card_copy = preset_copy / 'agents' / 'ergora-experiment-designer' / 'skills' / 'ergora-experiment-designer' / opt_refs[0]
+    card_copy = preset_copy / 'agents' / 'ergora-optimization-executor' / 'skills' / 'ergora-optimization-executor' / opt_refs[0]
     original = card_copy.read_bytes()
     card_copy.write_bytes(original.replace(b'\n', b'\r\n'))
     assert 'LF only' in _sync_presets(*sync_args, expected=2)

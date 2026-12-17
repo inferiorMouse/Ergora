@@ -12,7 +12,8 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 _Inode = tuple[int, int]
-_LOCAL = frozenset({"ext2", "ext3", "ext4", "xfs", "tmpfs"})
+_NFS = frozenset({"nfs", "nfs4"})
+_LINK_COUNTS = _NFS | {"ext2", "ext3", "ext4", "xfs", "tmpfs"}
 _OVERLAP = "Landlock grant overlaps raw Git metadata or source repository directory"
 _LINK = "Landlock grant exposes a hard link to raw Git metadata or source repository directory"
 _FAILURE = "Unable to verify hard-link isolation for Landlock grants"
@@ -36,7 +37,7 @@ class _Directory(NamedTuple):
     path: str
     key: _Inode
     root: str
-    local: bool
+    reliable: bool
 
 
 @dataclass
@@ -54,10 +55,9 @@ class _Mounts:
         self.overmounted = {point for point, count in Counter(m.point for m in mounts).items() if count > 1}
         # Even two bind aliases of one directory may expose different submounts.
         self.ancestors = {str(p) for m in mounts for p in m.point.parents}
-        supported = _LOCAL | {"nfs", "nfs4"}
         self.complete = "/" in self.by_path and all(m.fstype for m in mounts)
-        known = {os.makedev(*m.device) for m in mounts if m.fstype in supported}
-        self.unknown = {os.makedev(*m.device) for m in mounts if m.fstype not in supported}
+        known = {os.makedev(*m.device) for m in mounts if m.fstype in _LINK_COUNTS}
+        self.unknown = {os.makedev(*m.device) for m in mounts if m.fstype not in _LINK_COUNTS}
         self.trusted = self.complete and targets <= known - self.unknown
 
     def filesystem(self, path: Path) -> Mount | None:
@@ -66,8 +66,10 @@ class _Mounts:
                 return mount
         return None
 
-    def local(self, mount: Mount | None, dev: int) -> bool:
-        return bool(self.trusted and mount and mount.fstype in _LOCAL and mount.point not in self.overmounted
+    def reliable(self, mount: Mount | None, dev: int) -> bool:
+        # NFS reports POSIX link counts too. Only trust a complete, unstacked
+        # mount with the observed device. Bind aliases are checked separately.
+        return bool(self.trusted and mount and mount.fstype in _LINK_COUNTS and mount.point not in self.overmounted
                     and dev not in self.unknown and os.makedev(*mount.device) == dev)
 
     def child(self, parent: _Directory, name: str, key: _Inode) -> _Directory:
@@ -75,8 +77,8 @@ class _Mounts:
         # a mount point. This avoids a parent-path search for every directory.
         path = os.path.join(parent.path, name)
         mount = self.by_path.get(path)
-        local = self.local(mount, key[0]) if mount else parent.local and key[0] == parent.key[0]
-        return _Directory(path, key, parent.root, local)
+        reliable = self.reliable(mount, key[0]) if mount else parent.reliable and key[0] == parent.key[0]
+        return _Directory(path, key, parent.root, reliable)
 
 
 class Scan:
@@ -115,9 +117,22 @@ class Scan:
                 "Reduce the granted tree or use a smaller isolated environment."
             )
 
-    def _entry(self, directory: _Directory, entry: os.DirEntry[str], batch: _Batch, local: bool) -> None:
+    def _candidate(self, info: os.stat_result, reliable: bool) -> bool:
+        if (info.st_dev, info.st_ino) in self.store_inodes:
+            raise ValueError(_OVERLAP)
+        # Unknown grant filesystems still require visiting every directory
+        # and nested mount. Once statted, a regular file on a different
+        # device cannot match any inode in a complete, known store topology.
+        if self.mounts.trusted and info.st_dev not in self.mounts.targets:
+            return False
+        return not reliable or info.st_nlink != 1
+
+    def _entry(self, directory: _Directory, entry: os.DirEntry[str], batch: _Batch, reliable: bool) -> None:
         self._check(directory.root, entry=True)
-        info = entry.stat(follow_symlinks=False)
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError as error:
+            raise ValueError(f"{_FAILURE} at {os.path.join(directory.path, entry.name)}: {error}") from error
         if stat.S_ISDIR(info.st_mode):
             batch.children.append(self.mounts.child(directory, entry.name, (info.st_dev, info.st_ino)))
         elif stat.S_ISREG(info.st_mode):
@@ -125,12 +140,12 @@ class Scan:
             if self.store_walk_activated:
                 if key in self.candidates:
                     raise ValueError(_LINK)
-            elif not local or info.st_dev != directory.key[0] or info.st_nlink > 1:
+            elif self._candidate(info, reliable and info.st_dev == directory.key[0]):
                 batch.candidates.append(key)
 
     def _read(self, directory: _Directory) -> _Batch:
         batch = _Batch()
-        local = directory.local and directory.path not in self.mounts.ancestors
+        reliable = directory.reliable and directory.path not in self.mounts.ancestors
         fd = os.open(directory.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             opened = os.fstat(fd)
@@ -140,7 +155,7 @@ class Scan:
                 for entry in entries:
                     if self.stop.is_set():
                         break
-                    self._entry(directory, entry, batch, local)
+                    self._entry(directory, entry, batch, reliable)
         finally:
             os.close(fd)
         return batch
@@ -150,26 +165,29 @@ class Scan:
         for path in paths:
             root = str(path)
             self._check(root, entry=False)
-            info = path.lstat()
+            try:
+                info = path.lstat()
+            except OSError as error:
+                raise ValueError(f"{_FAILURE} at {path}: {error}") from error
             self._budget(root)
             key = (info.st_dev, info.st_ino)
-            local = self.mounts.local(self.mounts.filesystem(path), info.st_dev)
+            reliable = self.mounts.reliable(self.mounts.filesystem(path), info.st_dev)
             if stat.S_ISDIR(info.st_mode):
-                result.append(_Directory(root, key, root, local))
+                result.append(_Directory(root, key, root, reliable))
             elif self.store_walk_activated:
                 raise ValueError(f"{_FAILURE}: protected root changed during scan")
             elif stat.S_ISLNK(info.st_mode):
                 raise ValueError(f"{_FAILURE}: root changed to a symlink")
-            elif stat.S_ISREG(info.st_mode) and (not local or info.st_nlink > 1):
+            elif stat.S_ISREG(info.st_mode) and self._candidate(info, reliable):
                 self.candidates.add(key)
         return result
 
     def _visit(self, directory: _Directory, seen: set[_Inode]) -> bool:
-        path, key, _, local = directory
+        path, key, _, reliable = directory
         if not self.store_walk_activated:
             if key in self.store_inodes:
                 raise ValueError(_OVERLAP)
-            if local and key[0] not in self.mounts.targets and path not in self.mounts.ancestors:
+            if reliable and key[0] not in self.mounts.targets and path not in self.mounts.ancestors:
                 return False
         if not self.mounts.complete or path in self.mounts.ancestors:
             return True
@@ -208,7 +226,7 @@ class Scan:
         # devices the synchronization overhead exceeds the cost of the syscalls.
         workers = self.limits.workers
         if workers is None:
-            remote = any((m := self.mounts.filesystem(p)) and m.fstype in {"nfs", "nfs4"} for p in grants)
+            remote = any((m := self.mounts.filesystem(p)) and m.fstype in _NFS for p in grants)
             workers = 16 if remote else 1
         if workers < 1:
             raise ValueError("Landlock walk requires at least one worker")
@@ -222,7 +240,7 @@ class Scan:
             if grants:
                 self._budget(str(grants[0]))
         except OSError as error:
-            raise ValueError(_FAILURE) from error
+            raise ValueError(f"{_FAILURE}: {error}") from error
         finally:
             self.stop.set()
             if pool:

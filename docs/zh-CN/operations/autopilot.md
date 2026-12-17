@@ -6,7 +6,7 @@
 
 ## 1. 快速上手
 
-运行 `ergora workflow autopilot init --out autopilot.yaml` 生成配置，填写项目和目标。默认的 `training-optimization-loop` 每轮依次进行只读规划、工作区执行和独立测量审查。将 `WORKTREE` 设为干净的 Git 工作树绝对路径，启动时通过 `--workspace-dir` 传入，授权执行叶修改文件并运行命令。
+运行 `ergora workflow autopilot init --out autopilot.yaml` 生成配置，填写项目和目标。默认的 `training-optimization-loop` 由工作区执行节点开展试验，里程碑和最终交付由独立审查节点核验。将 `WORKTREE` 设为干净的 Git 工作树绝对路径，启动时通过 `--workspace-dir` 传入，授权执行叶修改文件并运行命令。
 
 ```yaml
 project: demo-opt
@@ -18,7 +18,7 @@ goal: 在保持数值一致的前提下降低训练单步耗时
 ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
-如需绘制训练流图，在启动命令中添加 `--leaf-skill root/plan=ergora-training-flow-map`。
+如需绘制训练流图，在启动命令中添加 `--leaf-skill root/execute=ergora-training-flow-map`。
 
 内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
@@ -63,7 +63,7 @@ ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora
 
 配置文件和已保存的配置档都支持 `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`。键为 Agent 叶节点的完整路径，值为单个选择器或选择器列表。可重复使用该命令行选项，向配置追加 Skill。每个叶节点按选择器排序并去重后加载。
 
-每棵完整的 Skill 目录树在运行中只冻结一份。准入记录按叶节点列出 Skill ID、目录树摘要及相对于运行目录的路径。只有被选中的叶节点能在其读取授权内收到对应指令与附件句柄。未声明的附属文件保持必读：文本模式会将其内联到提示中，任务 MCP 模式要求从 `0..EOF` 完整读取；而在 `SKILL.md` 的 YAML frontmatter 中通过 `optional_references: [references/...]` 声明的参考文件不会内联到提示或阻塞文本模式，在任务 MCP 模式下以 `optional_reference=true` 按需暴露，并对实际读取的卡片核验原生完整投递。准入时检查完整提示的字节上限，推进和重试都会在派发前复核冻结目录树。独立导出包包含整个工作流，供操作者独立核验。后端仅接收所选叶节点的提示，任务 MCP 模式还会提供该叶获准读取的 URI。
+每棵完整的 Skill 目录树在运行中只冻结一份。准入记录按叶节点列出 Skill ID、目录树摘要及相对于运行目录的路径。只有被选中的叶节点能在其读取授权内收到对应指令与附件句柄。主机必须提供对附属文件的访问。任务 MCP 记录实际交付的字节范围，仅对 `exhaustive_ingestion` 合同明确指定的文件检查完整读取。在 `SKILL.md` 的 YAML frontmatter 中通过 `optional_references: [references/...]` 声明的参考文件不会内联到提示或阻塞文本模式，在任务 MCP 模式下以 `optional_reference=true` 按需暴露，并对实际读取的卡片核验原生完整投递。准入时检查完整提示的字节上限，推进和重试都会在派发前复核冻结目录树。独立导出包包含整个工作流，供操作者独立核验。后端仅接收所选叶节点的提示，任务 MCP 模式还会提供该叶获准读取的 URI。
 
 ### 将个人知识库绑定到叶节点
 
@@ -108,11 +108,11 @@ leaf_skills:
 
 若只读叶节点需要查看来自 `--workspace-dir` 的基线或候选，请使用已注册的检出目录或其关联工作树。独立克隆即使指向同一提交，也无法通过该准入检查。显式指定 `inputs.repo_view` 时，初始视图来自已注册的仓库，下游评审仍需查看工作区候选。
 
-自定义工作流也可以使用实验台账。按依赖顺序声明三个 Agent 叶节点，例如 `design` → `run-trial` → `audit`。只读实验规划者需要工作区读取权限。执行者需要工作区写入和命令执行权限，且不能访问网络。末端须由独立的只读审查者执行必需审查。运行执行者仍需显式授权工作区。重命名叶节点会改变路由和检查点引用的路径，试验响应约定和对起始提交、实测提交的核验保持不变。
+自定义工作流在根 `workflow.json` 声明 `"trial_roles":{"writer":"root/execute","reviewer":"root/review"}` 来启用试验台账。唯一写入者需要工作区写权限和无网络的命令执行权限。独立只读审查者必须依赖写入者且审查为必需。可另行指定上游 `planner`，它须能只读访问工作区和实验台账。执行仍需显式授权工作区。
 
 无工作区读取权限的盲提案不能根据当前保留提交规划。工作流声明的输入投影和修订起点决定它能看到哪些信息、哪些叶节点会重复执行。
 
-在 `training-optimization-loop` 中，显式指定的初始视图必须与工作区基线一致。后续规划节点通过 `repo/` 读取保留提交，另行读取上轮试验证据。若收益已核验但尚未达标，审查者可保留收益并请求继续迭代。已拒绝的提交保存在 `refs/ergora/abandoned/<run_id>/r<n>`。若工作树不干净、分支或提交意外变化，运行会暂停以便核对。结束运行前请检查 `working_incumbent_head`。
+在 `training-optimization-loop` 中，显式指定的初始视图必须与工作区基线一致。执行节点从台账读取试验记录和当前保留提交。若收益已核验但尚未达标，审查者可保留收益并请求继续迭代。已拒绝的提交保存在 `refs/ergora/abandoned/<run_id>/r<n>`。若工作树不干净、分支或提交意外变化，运行会暂停以便核对。结束运行前请检查 `working_incumbent_head`。
 
 评估结果前请先查看 `workspace/ws-*.md` 的开头。章节索引给出从 1 开始的行号范围，便于按需读取。若差异或日志被截断、读取失败或采集达到上限，这里会给出提示。达到上限后，额外遗漏的文件数量未知。
 
@@ -122,7 +122,7 @@ leaf_skills:
 
 检查已提交的源码时，将 `inputs.repo_view.commit` 设为完整 Git 提交 OID，可在 `inputs.repo_view.paths` 中列出相对路径。任务 MCP 叶节点须继承 `workspace` 读取授权。准入记录含提交和实际模式。宿主一次性固化普通 Git 文件，叶节点可列举、读取和搜索冻结树。工作树中未提交的改动不在视图中。已准入的 `review.hotspots` 节点可以直接使用核验后的 `--review-packet DIR`。命令作业仍须提供选定的请求、shell 权限和 `--allow-tool`。
 
-只读任务与私有暂存区内的探索沿用原有轮次和时间授权。命令工具声明写入、网络访问或共享导出时，运行会在派发前展示所选动作。批准时须提供显示的 `--decision-id`。运行时间耗尽后只能中止。循环轮次用尽，或已用诊断额度后再次核实停滞时，运行暂停等待最终决策。继续执行需要新授权。显式人工关卡、独立评审和基于所有者回执的人工终审仍然适用。
+只读任务与私有暂存区内的探索沿用原有轮次和时间授权。命令工具声明写入、网络访问或共享导出时，运行会在派发前展示所选动作。批准时须提供显示的 `--decision-id`。运行时间耗尽后只能中止。循环轮次用尽时，运行暂停等待最终决策。基准记录会标明反复停滞的情况，循环可在剩余预算内继续。继续执行需要新授权。显式人工关卡、独立评审和基于所有者回执的人工终审仍然适用。
 
 ## 分离执行与作业恢复
 
@@ -142,7 +142,7 @@ ergora resolve OP_ID --complete --note "外部训练作业已完成"
 - 关联原作业时，可提供 UID 或带引号的完整 JSON `JobHandle`，尝试身份与提供方范围须与原请求一致。Kubernetes 使用非默认控制器标签时，请提供完整句柄。
 - 只有确认未创建作业后才能声明缺失。再次推进时，重试会使用新键，仍受审批和剩余预算约束。
 - 放弃操作会结束运行。再次推进时，Autopilot 请求取消已关联的提供方作业并等待清理确认。若缺少句柄，或属于执行器上报的 `external_wait` 外部等待，外部清理仍由操作者自行负责，请在提供方手动核实。
-- `--complete` 仅适用于工作区执行器的 `external_wait` 交接（`waiting_external`）。当执行器因排队中的外部作业主动挂起时，Autopilot 锁定暂停时的工作区提交、继承暂停前落盘的证据文件，并在等待期间不计入执行耗时。外部作业结束后，先运行 `ergora resolve OP_ID --complete [--note ...]`，再运行 `ergora workflow autopilot advance RUN_ID` 携带已绑定的外部操作诊断信息并在核验暂停提交后恢复执行器。
+- `--complete` 仅适用于工作区执行器的 `external_wait` 交接（`waiting_external`）。当执行器因排队中的外部作业主动挂起时，Autopilot 锁定暂停时的工作区提交、继承暂停前落盘的证据文件，并在等待期间不计入执行耗时。外部作业结束后，先运行 `ergora resolve OP_ID --complete [--note ...]`，再运行 `ergora workflow autopilot advance RUN_ID` 携带已绑定的外部操作诊断信息并在核验暂停提交后恢复执行器。 已用的执行时间和测量次数不会恢复。续接说明与操作员的决议保存在 `continuation/resume.json`，超长说明可按内容摘要核对。
 
 每次决策都记录为 `external_operation_resolved` 事件。再次运行 `advance` 将结果应用到图中。前缀 `r` 同时匹配 `run` 和 `resolve`，运行类命令请用 `run` 或 `ru`。
 
@@ -165,23 +165,19 @@ routing:
 
 ### 推进当前最佳版本所需的证据
 
-推进前，主机须确认工作区干净、采集完整、候选快照匹配，且独立试验审查与两次提交相符。配置了 `acceptance_command` 时，命令必须通过。仅通过普通检查无法证明收益。
+试验工作流通过顶层 `measurement_contract` 授权测量。指定正整数 `shot_limit`，在 `configurations` 下按名称提供非空 JSON 对象，并固定 `workload_digest`、`hardware_class`、`scoring_window_digest`、`comparison_policy_digest`、`metric`、`unit` 和 `direction`（`at_most` 或 `at_least`）。摘要使用小写 SHA-256。主机冻结配置内容与验证脚本。试验工作流不使用 `loop.feedback_node`。
 
-在远程 GPU 试验、`external_wait`、普通 Shell 检查或独立 Python 环境中，审查者须独立核实采集到的测量证据，并在 `artifacts.response` 的 JSON 中提供 `measurement` 对象。审查者须根据原始证据核对工作负载、硬件、基线和质量标准。
+将 `acceptance_command.argv` 设为运行 Ergora 的 Python 绝对路径、`-I`、`-B` 和检出目录外无符号链接的 `.py` 脚本绝对路径。离线脚本读取 `ERGORA_MEASUREMENT_CONTRACT` 指向的冻结输入。默认的 `pinned_local_verifier` 在标准输出返回完整的测量 JSON。远端 `provider` 需要宿主注入同名 `MeasurementProvider`，由它按原作业 UID 采集。脚本另读 `ERGORA_MEASUREMENT_RECEIPT`，核验后输出 `{"measurement_ref":"<SHA-256>"}`。仅指定提供方名称不会创建远端作业。
 
-如需本地核验，请在 `acceptance_command.argv` 中依次填写运行 Ergora 的 Python 解释器绝对路径、`-I`、可选的 `-B` 和工作区外普通 `.py` 文件的绝对路径。脚本路径不能含符号链接，后面可跟脚本参数。主机在准入时固定脚本的 SHA-256，在只读候选副本上运行经核实的脚本。固定后，只有该脚本能证明收益。它须向标准输出写入一个完整的 JSON 对象。两类测量证据都使用下列字段。
+离线脚本和输入均为只读，无法访问候选工作树。检查回执中的 `requested_isolation` 和 `effective_isolation`。Linux 的 `landlock_v1_seccomp` 仅用于固定的离线验证器，禁止套接字、写入和截断。执行任意候选代码要求 Landlock ABI 4 或更高版本和 seccomp。
 
-| 字段 | 取值 |
-| --- | --- |
-| `measured_candidate`、`comparator_commit` | 实际测量的候选提交和进入本轮时的最佳提交。主机通过 `ERGORA_MEASURED_CANDIDATE` 和 `ERGORA_COMPARATOR_COMMIT` 将两者传给固定的核验程序。 |
-| `metric`、`unit`、`comparison` | 指标名称、单位和方向。越低越好用 `at_most`，越高越好用 `at_least`。 |
-| `window_sha256` | 匹配测量窗口的 SHA-256 小写十六进制摘要。 |
-| `quality_passed`、`profiled` | 分别为 `true` 和 `false`。 |
-| `paired_samples` | 由正数组成的 `[对照值, 候选值]` 配对列表，例如 `[[20, 18], [21, 19]]`。 |
+执行节点在 `artifacts.response` 字符串内交回 `{"measure_request":{"candidate_commit":"<完整提交 ID>","configuration_ref":"<配置名>","purpose":"trial"}}`。主机核验干净的提交，在 `refs/ergora/trials/<run_id>/r<round>/m<ordinal>` 固定它，并在发送前原子记录扣减、待处理测量与操作意图。效果不明时，按原操作核对，不能重发。`external_wait` 只记录已知句柄，无法证明测量结果。
 
-主机比较均值并封存审查者的测量对象或固定核验程序输出的摘要。仅在启用 `expose_output` 时公开命令原始输出。已核实的收益尚未达标时，审查者可同时给出 `advance_incumbent` 和 `request-changes`。试验工作流在准入时拒绝通用指标反馈配置 `loop.feedback_node`。证据缺失或不完整时，禁止推进并禁止自动验收。候选快照缺失或无法核实推进请求时，保留工作区以便对账。
+`trial` 结算后，执行节点以新尝试继续，比较基准不变。若探索结束时干净地回到原版本，无待核对操作或保留的质疑，且尚未到最终交付，可以记录原因并跳过本轮审查，不产生批准。`milestone`、质疑获准后的复核和最终交付都需要新的盲审。相同条件下两次可比测量未取得收益会触发一次 `stagnation_advisory`。内存不足、数值拒绝和基础设施故障单独统计。
 
-执行者、审查者和固定的核验程序都可在 JSON 响应中标记 `evidence_incomplete`。如果本地预检或基础设施问题导致试验在取得可信测量前中止，请将 `outcome_reason` 分别设为 `local_preflight_aborted` 或 `infra_env_abort`。此类试验不能证明改进，不计入停滞提示，也不会被采纳为已证伪的约束。
+审查者在 `artifacts.response` 中提供 `candidate_disposition`、`measurement_ref`、`measured_delta_summary` 和 `falsified_constraints`。主机从已认证回执核对候选、比较基准、工作负载、质量、未插桩配对样本及清理结果，独立计算收益。已核验的收益可用 `advance_incumbent` 保留，未达标时可同时请求 `request-changes`。明确失败的候选可用 `discard_to_incumbent` 回退。提交未变时用 `diagnostic_only`，最终验收需要人工决定。没有测量且不推进时，引用可为空。未核验观察、超时、回执缺失或基础设施故障会保留候选以供核对，不能自动批准。
+
+可在 `amendable_rules` 中按规则 ID 预先声明 `kind`（`comparison_noise` 或 `parity_tolerance`）、`tolerance` 和 `replacement`。执行或审查节点可附上 `assumption_challenge` 和 `salvageable_candidate`。只有与同一候选、规则和合同绑定的已认证反例才能触发 `pending_decision.decision_card`，每轮最多一次。核对后执行 `ergora workflow autopilot decide RUN_ID amend_contract --decision-id ID`，或用 `reject_challenge` 保留原裁决。修订保留原始证据并生成新版本，随后重新评分，必要时用剩余次数重测。时间、次数及安全条件保持原约束。
 
 ## 2. 默认全自动、受控并发、超时语义与可插拔检查点
 
@@ -190,7 +186,7 @@ routing:
 - 所有只读 DAG 叶节点默认自动流转（`default_gate: auto`），底层通过冻结清单（`prepare-manifest`）与逐叶冻结输入包（`prepare-from-manifest`）执行，并通过 `agent_runs.inspect_run` 校验原结构化结果与 SHA-256 回执后，将上游正文证据传递给后继叶节点。
 - 彼此无依赖且已就绪的 DAG 分支可在 `budget.max_concurrency` 上限内并行推进（同时受冻结图依赖边与祖先并发配额约束）。
 - 准入记录和启动事件同时列出配置上限 `configured_max_concurrency` 与生效上限 `effective_max_concurrency`。终端界面显示生效上限。依赖关系仍可能进一步限制并行度。
-- `budget.min_leaf_start_seconds` 取值为 0 至 3,600 秒，默认 0。启动门槛只取决于操作者的显式设置。剩余时间不足时，叶节点保持待执行状态，运行在预留尝试前暂停。若允许延期，可选 `extend --wall-seconds N`，也可以中止。延期不会重置已预留尝试的截止时间。
+- `budget.min_leaf_start_seconds` 取值为 0 至 3,600 秒，默认 0。启动门槛只取决于操作者的显式设置。剩余时间不足时，叶节点保持待执行状态，运行在预留尝试前暂停。若允许延期，可选 `extend --wall-seconds N`，也可以中止。延期不会重置已预留尝试的截止时间。重新启动的写入节点最多获得获批的增量，仍受原单叶时限约束。已消耗的活跃时间和测量次数继续计入预算。
 - 省略模式时，若主机、SDK 与所选后端均支持 `task-mcp`，只读叶会优先使用该模式。否则准入报告会说明回退到 `text-only` 的原因。两种模式都不可用、显式模式不兼容或无法交付必需的冻结资料时，准入失败。盲提案固定使用 `text-only`，获授权的工作区写入叶使用 `workspace-task-mcp`。在 `task-mcp` 模式下，超出提示词容量的上游叶输出会自动溢出到只读外部制品中，下游综合与审查叶可通过 `ergora_task` 分页读取或检索，避免触发 `PromptCapacityError`。
 - 叶节点输出会重置空闲计时器。空闲超时默认为 1,200 秒。Codex `persistent` 的默认空闲时限随实际硬截止时间确定，操作者可以显式指定更短的时限。工程审查叶节点的默认硬时限为 3,600 秒。按已安装工作流标识启动或将其嵌为子模板时同样生效。
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
@@ -198,7 +194,7 @@ routing:
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
 - 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
 - 在根工作流或 `loop` 中声明 `revise_routes`，可按结果选择重跑起点。例如，配置 `{"source":"root/check","default":"root/plan","routes":{"local":"root/edit"}}` 后，若检查节点的原始结果给出 `artifacts.revise_route = "local"`，则重跑编辑节点及其下游。JSON 空值选择默认起点，未知路由会导致运行失败。每个起点都必须覆盖信号源和反馈生产者，保留盲节点，并覆盖已绑定试验的写入和审查节点。
-- 根工作流可通过 `stop_on` 声明只读 Agent 生产者 `producer` 和处置列表 `dispositions`。`troubleshoot-loop` 的诊断节点可在 `artifacts.response` 中返回 JSON 对象，指定 `stop_disposition` 为 `diagnosis_only` 或 `infra_blocked`，并附非空的 `evidence_refs` 列表。请使用内联文件名、收到的源码片段标签或本次尝试实际读取的任务 MCP URI。主机逐条核对已交付的证据后停止运行，不启动写入节点，也不产生批准或验收交接。
+- 自定义工作流可通过 `stop_on` 声明只读生产者和允许的处置。主机核对 `stop_disposition` 和 `evidence_refs` 后可在写入前停止，不产生批准或交接。`troubleshoot-loop` 由 `root/develop` 诊断并处理问题，`root/review` 负责独立审查。
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。格式无效的建议性结论标为 `unknown` 并注明契约缺口。交接时仍须核验每位已执行审查者的回执。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
 
@@ -219,7 +215,7 @@ human_gates:
   - execute
   - final_accept
 checkpoints:
-  plan:
+  review:
     mode: human
     when: after
 inputs:
@@ -392,6 +388,6 @@ inputs:
 
 在工作区回执中查看 `change_metrics`。触发警告或违反硬性上限时，`ergora workflow autopilot status RUN_ID --json` 还会显示 `compaction_advisory`。只有显式硬性上限会阻止验收，包括相应指标无法测量的情况。不可拆分的工作可在最终验收时执行 `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "原因"`，决策记录会保存豁免原因。
 
-批准、压缩变更或给出可执行试验结论前，应完整读取授权的 `workspace/ws-*.md`，可乱序分页。列出对应的 `workspace/evidence-<attempt>/` 目录，完整读取标有 `required_read=true` 的文件，包括溢出表 `CONTENTS.md` 和未完整内联的小型文本证据。其他目录成员仍可按需读取。普通修改请求无需完整读取。
+审查时根据问题选择 `workspace/ws-*.md` 中的 Git 事实与命令执行记录。命令的标准输出和标准错误默认隐藏。将 `acceptance_command.expose_output` 设为 `true` 后，报告会在字节限额内显示这两项，并标记为不可信。单凭输出不能认证指标或消除阻塞项。在同一次审查中，可通过只读任务 MCP 列出 `workspace/evidence-<attempt>/` 或 `experiments/`，按不透明 ID 读取所需的原始字节。写入者的文件名和预览不出现在清单中，`notes/` 不授权。主机记录读取范围，仅显式要求完整摄取时才检查全量覆盖。
 
 只读节点遇到暂时断流时，每轮可在原截止时间内自动重试一次。驱动中断后执行 `advance RUN_ID`。确认写入进程已清理后，宿主可在剩余预算内封存干净提交或留存的证据文件。原尝试仍记为失败。显式重试写入节点前，请检查回执和外部操作。采集不调用模型总结，也不执行回滚。

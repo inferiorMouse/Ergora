@@ -291,14 +291,16 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 item["leaf_projections"] = _validate_preset_leaf_projections(
                     identity, entry["leaf_projections"], leaf_nodes=leaf_nodes,
                 )
-            if "trial_roles" in entry:
-                definition = root["definition"]
+            definition = root["definition"]
+            if entry.get("trial_roles") != definition.get("trial_roles"):
+                raise ValueError(f"Preset {identity} trial_roles differ from the frozen root")
+            if "trial_roles" in definition:
                 grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
                 drafts = {_ref_key(_reference(doc, kind)): doc for kind, docs in (("agent", agent_docs), ("workflow", wf_docs))
                           for doc in docs}
                 compiled = _compile_candidate(directory, root, grant, drafts)
-                graph_contracts.verify_compiled_roles({**compiled, "trial_roles": entry["trial_roles"]})
-                item["trial_roles"] = dict(entry["trial_roles"])
+                graph_contracts.verify_compiled_roles(compiled)
+                item["trial_roles"] = dict(compiled["trial_roles"])
             items.append(item)
     return items
 
@@ -1488,15 +1490,11 @@ class _InputOptions(_RenderOptions, total=False):
     input_origin: str
 
 
-_HOST_PORT_SCOPE = "Host invocation metadata: this invocation has not executed workflow ports."
-
-
 def _task_label(composition: dict, document: dict, evidence: tuple[OperatorEvidence, ...]) -> str:
     if document["input_origin"] == "operator-supplied":
-        document["host_port_scope"] = _HOST_PORT_SCOPE
         if evidence:
             document["operator_evidence"] = operator_evidence_index(evidence)
-        return _HOST_PORT_SCOPE + "\nOperator supplied task:"
+        return "Operator supplied task:"
     if evidence:
         raise ValueError("Operator evidence requires an operator-supplied task")
     label = "Workflow task port (JSON value):"

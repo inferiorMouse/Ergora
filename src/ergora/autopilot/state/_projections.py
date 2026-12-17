@@ -1667,9 +1667,9 @@ def _build_contract_section(
     return contract
 
 
-def planner_ledger_lines(run: dict, leaf: dict, number: int) -> list[str]:
+def trial_ledger_lines(run: dict, leaf: dict, number: int, *, attempt_id: str | None = None) -> list[str]:
     contract = _build_contract_section(run, leaf, _extract_extra(run), effective_run_projection(run, leaf))
-    ledger = _rounds.experiment_ledger(run, number, contract)
+    ledger = _rounds.experiment_ledger(run, number, contract, attempt_id=attempt_id)
     return ["", "Experiment Ledger (host-settled):", json.dumps(ledger, sort_keys=True, ensure_ascii=False, separators=(",", ":"))]
 
 

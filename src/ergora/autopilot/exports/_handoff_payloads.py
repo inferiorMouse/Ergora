@@ -107,7 +107,7 @@ def _bound_stages(run: dict) -> dict[str, str]:
         job, planner, reviewer = benchmark.run_slots(run)
         return {job["path"]: "other", planner["path"]: "planning", reviewer["path"]: "review"}
     if slots := _rounds.trial_slots(run):
-        return {slots.planner: "planning", slots.writer: "other", slots.reviewer: "review"}
+        return {**({slots.planner: "planning"} if slots.planner else {}), slots.writer: "other", slots.reviewer: "review"}
     return {}
 
 

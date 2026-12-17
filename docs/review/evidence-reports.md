@@ -6,7 +6,7 @@ The `evidence-report` preset provides the read-only author `ergora-evidence-repo
 
 ## Optimization reports
 
-Attach the [optimization report Skill](../../src/ergora/data/presets/skills/ergora-optimization-report/SKILL.md) to the evidence author. It includes a [layout](../../src/ergora/data/presets/skills/ergora-optimization-report/assets/optimization-report-template.md).
+Attach the [optimization report Skill](../../src/ergora/data/presets/skills/ergora-optimization-report/SKILL.md) to the evidence author. It includes a [layout](../../src/ergora/data/presets/skills/ergora-optimization-report/references/optimization-report-template.md).
 
 Supply the complete original task, algorithm/computation/data-flow analysis (for example, the original `ergora-training-flow-map` result), redundancy evidence, baseline and every retained trial's full configuration, actual output locations, raw measurements and quality checks. The report proceeds from scope/objective to source flow and redundancy hypotheses, then comparable baseline/candidate tables, diagnosis, decisions and remaining bottlenecks. It preserves complete combined settings, negative results, missing evidence and measured/estimated/unverified distinctions. Different phases, hardware or useful work use separate tables; MFU is optional. This author does not run the flow-map predecessor or measure performance.
 

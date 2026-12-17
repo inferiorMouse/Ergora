@@ -103,7 +103,7 @@ def test_effective_prompt_limit_uses_the_selected_route_and_configured_budget(to
 
 @pytest.mark.parametrize(("workflow", "budget", "sizes", "message"), [
     ("evidence-report", 64_000, (40_000, 40_000), r"root/author: Complete composition prompt exceeds"),
-    ("test-training-dag", 250_000, (62_000, 62_000, 62_000),
+    ("test-training-dag", 250_000, (64_000, 64_000, 64_000),
      r"root/analysis/design: Antigravity text-only compiled prompt.*190,000-byte limit"),
 ])
 def test_initial_leaf_prompt_capacity_refuses_run_before_backend(tmp_path: Path, workflow, budget, sizes, message):

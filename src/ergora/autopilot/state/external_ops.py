@@ -14,7 +14,10 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal, TypedDict, Unpack
 
 from ergora.autopilot.state import _events
+from ergora.definitions.agents import MAX_RESULT_BYTES
+from ergora.identity import sha256
 from ergora.runtime.jobs import JobHandle, JobObservation
+from ergora.storage import blobs
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
 from ergora.storage.state import State, now
 from ergora.storage.state import owner_epoch as current_owner
@@ -26,7 +29,7 @@ SETTLED = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
 AGENT_EXTERNAL_WAIT_KIND = "agent_external_wait"
 EXTERNAL_WAIT_RESOLVED = "external_wait_resolved"
 INVALID_EXTERNAL_WAIT = "invalid_external_wait"
-_MAX_WAIT_RESPONSE_BYTES = 32_768
+INLINE_CONTINUATION_BYTES = 32_768
 _MAX_WAIT_ERROR_CHARS = 500
 _PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ASCII_UNICODE_ESCAPE_RE = re.compile(r"\\u00([0-7][0-9a-fA-F])")
@@ -62,6 +65,12 @@ def operation_for_attempt(state: State, run_id: str, attempt_id: str) -> dict | 
     return _operation(rows[0]) if rows else None
 
 
+def measurement_journal(db: sqlite3.Connection, run_id: str) -> dict[str, dict]:
+    """All measurement reservations carry deterministic IDs equal to their operation keys."""
+    rows = db.execute("SELECT * FROM external_operations WHERE run_id=? AND op_id=operation_key", (run_id,))
+    return {row["op_id"]: _operation(row) for row in rows}
+
+
 class ExternalRequest(TypedDict):
     run_id: str
     leaf_path: str
@@ -72,6 +81,13 @@ class ExternalRequest(TypedDict):
 
 
 def _begin(state, request: ExternalRequest, owner_epoch, fencing_epoch) -> tuple[dict, bool]:
+    with state.transaction() as db:
+        return begin_external_operation_tx(db, request, owner_epoch, fencing_epoch)
+
+
+def begin_external_operation_tx(db: sqlite3.Connection, request: ExternalRequest, owner_epoch, fencing_epoch,
+                                *, op_id: str | None = None) -> tuple[dict, bool]:
+    """Insert an intent in the caller's transaction. Only an inserting owner may dispatch after commit."""
     run_id = request["run_id"]
     identity = (run_id, request["leaf_path"], request["attempt_id"], request["operation_key"],
                 request["request_digest"], request["provider"])
@@ -83,26 +99,38 @@ def _begin(state, request: ExternalRequest, owner_epoch, fencing_epoch) -> tuple
         raise ValueError("Invalid external operation owner epoch")
     if type(fencing_epoch) is not int or fencing_epoch < 1:
         raise ValueError("Invalid external operation fencing epoch")
-    with state.transaction() as db:
-        existing = db.execute("SELECT * FROM external_operations WHERE operation_key=?", (request["operation_key"],)).fetchone()
-        if existing:
-            if existing["request_digest"] != request["request_digest"]:
-                raise ValueError("External operation key has a different request digest")
-            if (existing["run_id"], existing["leaf_path"], existing["attempt_id"], existing["provider"]) != (
-                    run_id, request["leaf_path"], request["attempt_id"], request["provider"]):
-                raise ValueError("External operation key belongs to a different attempt")
-            return _operation(existing), False
-        run = db.execute("SELECT fencing_epoch, status FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
-        if not run or run["fencing_epoch"] != fencing_epoch or run["status"] != "running":
-            raise ValueError("Unknown, inactive or stale Autopilot run for external submission")
-        if db.execute("SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
-                      (run_id,)).fetchone():
-            raise ValueError("External submission blocked by STOP")
-        op_id, stamp = uuid.uuid4().hex, now()
-        db.execute("INSERT INTO external_operations(op_id,run_id,leaf_path,attempt_id,operation_key,request_digest,"
-                   "provider,state,owner_epoch,fencing_epoch,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (op_id, *identity, WAITING, json.dumps(owner_epoch), fencing_epoch, stamp, stamp))
-        return _read(db, op_id), True
+    existing = db.execute("SELECT * FROM external_operations WHERE operation_key=?", (request["operation_key"],)).fetchone()
+    if existing:
+        if existing["request_digest"] != request["request_digest"]:
+            raise ValueError("External operation key has a different request digest")
+        if (existing["run_id"], existing["leaf_path"], existing["attempt_id"], existing["provider"]) != (
+                run_id, request["leaf_path"], request["attempt_id"], request["provider"]):
+            raise ValueError("External operation key belongs to a different attempt")
+        return _operation(existing), False
+    run = db.execute("SELECT fencing_epoch, status FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+    if not run or run["fencing_epoch"] != fencing_epoch or run["status"] != "running":
+        raise ValueError("Unknown, inactive or stale Autopilot run for external submission")
+    if db.execute("SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
+                  (run_id,)).fetchone():
+        raise ValueError("External submission blocked by STOP")
+    if op_id is not None:
+        if op_id != request["operation_key"] or tuple(owner_epoch) != tuple(current_owner()):
+            raise ValueError("Mismatched measurement identity or owner")
+        _require_unused_attempt(db, request)
+        row = db.execute("SELECT owner_epoch,document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+        document = json.loads(row["document"])
+        node = document["node_states"][request["leaf_path"]]
+        pending = document["pending_measurement"]
+        if (tuple(json.loads(row["owner_epoch"])) != tuple(owner_epoch)
+                or node["last_run_id"] != request["attempt_id"] or node["status"] != "dispatched"
+                or pending["op_id"] != op_id or pending["request_sha256"] != request["request_digest"]
+                or pending["provider"] != request["provider"] or pending["attempt_id"] != request["attempt_id"]):
+            raise ValueError("Measurement differs from the original dispatched attempt")
+    op_id, stamp = op_id or uuid.uuid4().hex, now()
+    db.execute("INSERT INTO external_operations(op_id,run_id,leaf_path,attempt_id,operation_key,request_digest,"
+               "provider,state,owner_epoch,fencing_epoch,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+               (op_id, *identity, WAITING, json.dumps(owner_epoch), fencing_epoch, stamp, stamp))
+    return _read(db, op_id), True
 
 
 def begin_external_operation(state: State, *, owner_epoch, fencing_epoch, **request: Unpack[ExternalRequest]) -> dict:
@@ -163,6 +191,73 @@ def bind_external_handle(state: State, op_id: str, *, external_handle, fencing_e
         return _change(db, op, RUNNING, handle=_encode_handle(external_handle, op["provider"]))
 
 
+def record_measurement_readback(state: State, op: dict, observed: dict) -> dict:
+    """Pin the original terminal observations before running an offline verifier."""
+    raw = canonical_json_bytes(observed)
+    with state.transaction() as db:
+        current = _read(db, op["op_id"])
+        if (current["state"] != RUNNING or current["external_handle"] != op["external_handle"]
+                or current["operation_key"] != observed["op_id"] or current["request_digest"] != observed["request_sha256"]):
+            raise ValueError("Measurement readback differs from the original job")
+        ref = blobs.put_blob(state, raw, "application/json", db=db)
+        witness = {"kind": "measurement_observed", "measurement_ref": ref}
+        if current.get("result_document") is not None:
+            if current["result_document"] != witness:
+                raise ValueError("Conflicting terminal measurement")
+            return current
+        return _change(db, current, RUNNING, result=witness)
+
+
+def record_measurement_stop(state: State, op: dict, terminal: str) -> None:
+    """Keep any original readback when STOP closes a shot without a scientific settlement."""
+    with state.transaction() as db:
+        current = _read(db, op["op_id"])
+        if (op["operation_key"] != op["op_id"] or terminal not in SETTLED
+                or not db.execute("SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
+                                  (op["run_id"],)).fetchone()):
+            raise ValueError("Measurement cleanup requires the original STOP")
+        if current["state"] == "cancelled" and current["external_handle"] == op["external_handle"]:
+            return
+        if current != op or op["state"] not in (WAITING, RUNNING):
+            raise ValueError("Original measurement changed while confirming STOP")
+        result = {"kind": "measurement_cancelled", "cleanup_confirmed": True, "terminal": terminal}
+        if op.get("result_document"):
+            result["measurement_ref"] = op["result_document"]["measurement_ref"]
+        _change(db, op, "cancelled", result=result)
+        _events.insert(db, op["run_id"], "measurement_cancelled", {
+            "op_id": op["op_id"], "external_handle": op["external_handle"], **result,
+        })
+
+
+def require_measurement_stop_tx(db: sqlite3.Connection, pending: dict) -> None:
+    op = _read(db, pending["op_id"])
+    if (op["state"] != "cancelled" or op["attempt_id"] != pending["attempt_id"]
+            or op["request_digest"] != pending["request_sha256"] or op["provider"] != pending["provider"]
+            or (op.get("result_document") or {}).get("cleanup_confirmed") is not True):
+        raise ValueError("Original measurement cleanup is unconfirmed")
+
+
+def settle_measurement_tx(db: sqlite3.Connection, pending: dict, digest: str, result: dict) -> None:
+    """Close the original journal entry in the same commit as the sprint ledger."""
+    op = _read(db, pending["op_id"])
+    if (op["attempt_id"] != pending["attempt_id"] or op["provider"] != pending["provider"]
+            or op["operation_key"] != pending["op_id"] or op["request_digest"] != pending["request_sha256"]):
+        raise ValueError("Measurement journal differs from its original request")
+    if result.get("measurement_ref") != digest or any(result.get(key) != value for key, value in pending.items()):
+        raise ValueError("Conflicting terminal measurement")
+    terminal = {"kind": "measurement", **result}
+    if op["state"] in SETTLED:
+        if op["result_document"] != terminal:
+            raise ValueError("Conflicting terminal measurement")
+        return
+    if op["state"] != RUNNING or not op["external_handle"]:
+        raise ValueError("Measurement lacks its original provider handle")
+    if (op["provider"] != "pinned_local_verifier"
+            and op.get("result_document") != {"kind": "measurement_observed", "measurement_ref": digest}):
+        raise ValueError("Conflicting terminal measurement")
+    _change(db, op, "succeeded", result=terminal)
+
+
 def job_submit(state: State, *, fencing_epoch, submit: Callable[[str], JobHandle | dict],
                **request: Unpack[ExternalRequest]) -> dict:
     """Call the admitted host submitter at most once, with no open database transaction."""
@@ -210,6 +305,8 @@ def reconcile_external_operation(state: State, op_id: str, runner, *, lookup_att
     """Recover by key or by UID. A missing reply never authorizes a new send."""
     with state.connect() as db:
         op = _read(db, op_id)
+    if op["op_id"] == op["operation_key"]:
+        raise ValueError("A measurement must be reconciled with its original sprint and verifier")
     if op["state"] == WAITING:
         handle = _lookup(op, runner, lookup_attempts, lookup_interval_seconds)
         with state.transaction() as db:
@@ -293,9 +390,9 @@ def _parse_wait_response_json(raw: str) -> dict[str, Any] | None:
         if looks_like_wait:
             raise ValueError("Invalid external_wait handoff: invalid UTF-8 string") from error
         return None
-    if len(raw_bytes) > _MAX_WAIT_RESPONSE_BYTES:
+    if len(raw_bytes) > MAX_RESULT_BYTES:
         if looks_like_wait:
-            raise ValueError(f"Invalid external_wait handoff: response exceeds {_MAX_WAIT_RESPONSE_BYTES} bytes")
+            raise ValueError(f"Invalid external_wait handoff: response exceeds {MAX_RESULT_BYTES} bytes")
         return None
     try:
         payload = parse_json(raw, "Agent response", bounded=True, finite=True)
@@ -350,7 +447,42 @@ def extract_agent_external_wait(document: dict[str, Any] | None) -> dict[str, st
     if not isinstance(raw, str) or not raw.strip():
         return None
     payload = _parse_wait_response_json(raw)
+    if payload is not None and "measure_request" in payload:
+        raise ValueError("An external_wait cannot also request a new measurement")
     return _validate_wait_handoff(payload["external_wait"]) if payload is not None else None
+
+
+def compact_wait_handoff(state: State, handoff: dict[str, str]) -> dict[str, str]:
+    """Keep the full handoff digest while bounding what enters the run and event documents."""
+    raw = handoff.get("resume_hint", "").encode("utf-8")
+    if len(raw) <= INLINE_CONTINUATION_BYTES:
+        return handoff
+    compact = dict(handoff)
+    del compact["resume_hint"]
+    compact["resume_hint_ref"] = blobs.put_blob(state, raw, "text/plain")
+    return compact
+
+
+def original_resume_hint(state: State, document: dict) -> dict[str, str]:
+    """Reopen a stored hint for identity checks and authorized Task MCP delivery."""
+    if "resume_hint_ref" in document:
+        ref = document["resume_hint_ref"]
+        if "resume_hint" in document or not sha256(ref):
+            raise ValueError("Invalid external_wait resume reference")
+        hint = blobs.get_blob(state, ref).decode("utf-8")
+    elif "resume_hint" in document:
+        hint = document["resume_hint"]
+    else:
+        return {}
+    if not isinstance(hint, str) or not hint or "\0" in hint:
+        raise ValueError("Invalid external_wait resume hint")
+    return {"resume_hint": hint}
+
+
+def _require_unused_attempt(db: sqlite3.Connection, request: ExternalRequest) -> None:
+    if db.execute("SELECT 1 FROM external_operations WHERE run_id=? AND attempt_id=? LIMIT 1",
+                  (request["run_id"], request["attempt_id"])).fetchone():
+        raise ValueError("This writer attempt already has an external operation")
 
 
 def verify_agent_external_wait_rejection(
@@ -408,6 +540,7 @@ def upsert_agent_external_wait_tx(
         ):
             raise ValueError("External operation key belongs to a different attempt")
         return _operation(existing)
+    _require_unused_attempt(db, request)
     stamp = now()
     encoded_handle = _encode_handle(registration.external_handle, request["provider"])
     encoded_result = canonical_json_bytes(registration.result_document).decode()
@@ -429,13 +562,25 @@ def operation_state_key(state: State, run_id: str, attempt_id: str) -> tuple[str
     return (op["state"], op["fencing_epoch"]) if op is not None else None
 
 
-def completed_wait_attempts(state: State, run_id: str, path: str, round_num: int) -> list[str]:
-    """Require a matching original pause, operation and operator resolution for every wait in this round."""
+def completed_wait_attempts(
+    state: State, run_id: str, path: str, round_num: int, *, before_attempt: str | None = None,
+) -> list[str]:
+    """Verify the wait history available when the specified original writer was dispatched."""
     def history(db):
+        cutoff = None
+        if before_attempt is not None:
+            dispatch = db.execute(
+                "SELECT seq FROM autopilot_events WHERE run_id=? AND event='leaf_dispatched' "
+                "AND json_extract(document,'$.details.node')=? AND json_extract(document,'$.details.round')=? "
+                "AND json_extract(document,'$.details.agent_run_id')=?", (run_id, path, round_num, before_attempt),
+            ).fetchall()
+            if len(dispatch) != 1:
+                raise ValueError("Missing original writer dispatch for resolved wait history")
+            cutoff = dispatch[0][0]
         pauses = db.execute(
             "SELECT document FROM autopilot_events WHERE run_id=? AND event='external_wait_recorded' "
-            "AND json_extract(document,'$.details.node')=? AND json_extract(document,'$.details.round')=? ORDER BY seq",
-            (run_id, path, round_num),
+            "AND json_extract(document,'$.details.node')=? AND json_extract(document,'$.details.round')=? "
+            "AND (? IS NULL OR seq < ?) ORDER BY seq", (run_id, path, round_num, cutoff, cutoff),
         ).fetchall()
         resolved = db.execute(
             "SELECT op.attempt_id, op.op_id, op.provider, op.external_handle, op.result_document, ev.document "
@@ -446,7 +591,7 @@ def completed_wait_attempts(state: State, run_id: str, path: str, round_num: int
             "AND json_extract(ev.document, '$.details.state')='succeeded' "
             "WHERE op.run_id=? AND op.leaf_path=? AND op.state='succeeded' "
             "AND json_extract(op.result_document, '$.kind')=? AND json_extract(op.result_document, '$.round')=? "
-            "ORDER BY ev.seq", (run_id, path, AGENT_EXTERNAL_WAIT_KIND, round_num),
+            "AND (? IS NULL OR ev.seq < ?) ORDER BY ev.seq", (run_id, path, AGENT_EXTERNAL_WAIT_KIND, round_num, cutoff, cutoff),
         ).fetchall()
         return pauses, resolved
 
@@ -458,13 +603,14 @@ def completed_wait_attempts(state: State, run_id: str, path: str, round_num: int
         attempt, op_id, provider, handle, result, event = row
         original = json.loads(pause)["details"]
         handoff = {key: original[key] for key in _WAIT_KEYS if key in original}
+        handoff.update(original_resume_hint(state, original))
         doc = json.loads(result)
         resolution = json.loads(event)["details"] if event else {}
         note = resolution.get("note")
         if (attempt in attempts or original.get("agent_run_id") != attempt or original.get("op_id") != op_id
                 or original.get("provider") != provider or original.get("external_handle") != handle
                 or canonical_sha256(handoff) != doc.get("handoff_sha256")
-                or any(original.get(key) != doc.get(key) for key in ("summary", "resume_hint"))
+                or any(original.get(key) != doc.get(key) for key in ("summary", "resume_hint", "resume_hint_ref"))
                 or (not resolution.get("_truncated") and doc.get("resolved_note") != (note if note and note.strip() else None))
                 or resolution.get("result_sha256") != canonical_sha256(doc)):
             raise ValueError("Wait resolution differs from its original operator event")
@@ -492,6 +638,8 @@ def resolve_external_operation(state: State, op_id: str, *, action: Literal["att
         raise ValueError("Expected attach with a handle, confirm_absent, abandon or complete")
     with state.transaction() as db:
         op = _read(db, op_id)
+        if op["op_id"] == op["operation_key"]:
+            raise ValueError("A measurement must be reconciled with its original sprint and verifier")
         agent_wait = is_agent_external_wait(op)
         if action == "complete":
             if not agent_wait:
@@ -503,11 +651,17 @@ def resolve_external_operation(state: State, op_id: str, *, action: Literal["att
                 (op["run_id"],),
             ).fetchone():
                 raise ValueError(f"Cannot complete external operation {op_id}: Autopilot run {op['run_id']} has been stopped")
-            result = {
-                **op["result_document"],
-                "resolved_at": now(),
-                **({"resolved_note": note} if isinstance(note, str) and note.strip() else {}),
-            }
+            result = {**op["result_document"], "resolved_at": now()}
+            if note is not None:
+                if not isinstance(note, str) or "\0" in note:
+                    raise ValueError("Invalid external wait resolution text")
+                raw = note.encode("utf-8")
+                if len(raw) > INLINE_CONTINUATION_BYTES:
+                    # Store the complete resolution outside bounded events and the run document.
+                    result["resolved_note_ref"] = blobs.put_blob(state, raw, "text/plain", db=db)
+                    note = None
+                elif note.strip():
+                    result["resolved_note"] = note
             updated = _change(db, op, statuses[action], result=result)
         else:
             if op["state"] != UNKNOWN and not (action == "abandon" and op["state"] in (WAITING, RUNNING)):

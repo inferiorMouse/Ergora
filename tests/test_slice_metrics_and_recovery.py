@@ -287,7 +287,6 @@ def external_reads(intervals, *, delivered=True, digest="a" * 64):
 @pytest.mark.parametrize("claim", [
     {"role": "reviewer", "verdict": "approve"},
     {"role": "reviewer", "verdict": "request-changes", "trial": {"measured_delta_summary": "faster"}},
-    {"role": "implementer", "verdict": None, "required_coverage": True},
 ])
 def test_partial_reads_are_observations_even_for_certifying_claims(intervals, claim):
     args = external_reads(intervals)
@@ -492,7 +491,7 @@ def test_empty_evidence_file_is_sealed_without_omission(tmp_path, repo):
     run = engine.start_run(state, raw_config=config(repo), options=engine.StartOptions(leaf_runner=runner))
     receipt = run["node_states"]["root/develop"]["workspace_receipt"]
     assert not receipt["evidence_collection_limit_reached"]
-    assert receipt["evidence_omitted_files"] == receipt["evidence_omitted_during_fitting"] == 0
+    assert receipt["evidence_omitted_files"] == 0
     assert receipt["captured_evidence_files"] == [
         {"path": "empty.log", "included": True, "bytes": 0, "truncated": False,
          "clipped": False, "provenance": "writer_submission"},

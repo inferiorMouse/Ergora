@@ -1774,41 +1774,40 @@ def test_experiment_catalog_sdk_stdio_disclosure_and_partial_read_audit(prepared
     location = "experiments/r3/m2"
 
     async def exercise(stderr):
-        requested = []
-        for i, audience in enumerate(("blind_initial_reviewer", "supplemental_reviewer"), 1):
-            run_id = str(i) * 32
-            packed = catalog.build_experiment_catalog([manifest], audience=audience, requested_opaque_ids=requested)
-            path, audit = tmp_path / f"{run_id}.scope.json", tmp_path / f"{run_id}.mcp-native.jsonl"
-            scope = freeze_scope(prepared, run_id, path, max_response_bytes=4096,
-                                 external_artifacts={"experiments": sealed(f"catalog-{i}", _canonical_bytes(packed))})
-            async with stdio_session(launch_server(scope, audit), stderr, limit=4096) as session:
-                roots = []
-                offset = 0
-                while offset is not None:
-                    listing = await session.call("list", offset=offset)
-                    roots.extend(listing["files"])
-                    offset = listing["next_offset"]
-                assert {"uri": "experiments", "kind": "directory"} in roots
-                assert await session.files(path="experiments/") == [{"uri": "experiments/r3", "kind": "directory"}]
-                assert await session.files(path="experiments/r3") == [{"uri": location, "kind": "directory"}]
-                page = await session.call("list", path=location)
-                assert not any(word in dumps(page) for word in ("winning-trial", "notes/", "PRIVATE", "raw bytes", str(root)))
-                item, = page["opaque_inventory"]
-                assert item == {"opaque_id": item["opaque_id"], "size_bytes": 9, "detected_format": "text"}
-                uri = location + "/" + item["opaque_id"]
-                if not requested:
-                    requested.append(item["opaque_id"])
-                    assert "Unknown experiment" in await session.error("read", path=uri)
-                    uri = location + "/host.log"
-                result = await session.read(uri, offset=1, max_bytes=3)
-                assert result["content"] == ("eri" if i == 1 else "aw ")
-                assert bool(result.get("untrusted_writer_submission")) is (i == 2)
-                assert "required_remaining" not in result and "unread_ranges" not in result
-            assert verify_native(audit, scope["sha256"])["ready"]
-            raw = audit.read_bytes()
-            assert b"winning-trial" not in raw and b"notes/verdict" not in raw
-            assert verify_reads(_read_json(path), raw)["attachments"] == {}
-            assert run_delivery.external_delivery(_read_json(path), raw, None)["external_reads"][uri]["intervals"] == [(1, 4)]
+        run_id = "1" * 32
+        packed = catalog.build_experiment_catalog([manifest], audience="blind_reviewer",
+                                                  publish=lambda digest, raw: sealed(digest + ".json", raw))
+        path, audit = tmp_path / f"{run_id}.scope.json", tmp_path / f"{run_id}.mcp-native.jsonl"
+        scope = freeze_scope(prepared, run_id, path, max_response_bytes=4096,
+                             external_artifacts={"experiments": sealed("catalog", _canonical_bytes(packed))})
+        async with stdio_session(launch_server(scope, audit), stderr, limit=4096) as session:
+            roots = []
+            offset = 0
+            while offset is not None:
+                listing = await session.call("list", offset=offset)
+                roots.extend(listing["files"])
+                offset = listing["next_offset"]
+            assert {"uri": "experiments", "kind": "directory"} in roots
+            assert await session.files(path="experiments/") == [{"uri": "experiments/r3", "kind": "directory"}]
+            assert await session.files(path="experiments/r3") == [{"uri": location, "kind": "directory"}]
+            page = await session.call("list", path=location)
+            assert not any(word in dumps(page) for word in ("winning-trial", "notes/", "PRIVATE", "raw bytes", str(root)))
+            item, = page["opaque_inventory"]
+            assert item == {"opaque_id": item["opaque_id"], "size_bytes": 9, "detected_format": "text"}
+            uri = location + "/" + item["opaque_id"]
+            assert "Unknown experiment" in await session.error("read", path=location + "/winning-trial.log")
+            assert (await session.read(location + "/host.log", offset=1, max_bytes=3))["content"] == "eri"
+            result = await session.read(uri, offset=1, max_bytes=3)
+            assert result["content"] == "aw "
+            assert result["untrusted_writer_submission"] is True
+            assert "required_remaining" not in result and "unread_ranges" not in result
+        assert verify_native(audit, scope["sha256"])["ready"]
+        raw = audit.read_bytes()
+        events = [loads(line) for line in raw.splitlines()]
+        assert all("winning-trial" not in dumps(row) for row in events if row.get("success"))
+        assert b"notes/verdict" not in raw and b"raw bytes" not in raw
+        assert verify_reads(_read_json(path), raw)["attachments"] == {}
+        assert run_delivery.external_delivery(_read_json(path), raw, None)["external_reads"][uri]["intervals"] == [(1, 4)]
 
     run_client(exercise, tmp_path / "stdio.stderr")
 
@@ -3026,10 +3025,12 @@ def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_option
     definition = workflows.get(state, root["id"], root["version"])["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     manifest = tmp_path / "manifest"
-    workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest)
+    overlay = tmp_path / "overlay"
+    workflows.stage_leaf_skills(overlay, {"root/review": ["ergora-optimization-report"]}, indexed_leaves=set())
+    workflows.prepare_manifest(state.root, root["id"], root["version"], grant, manifest, leaf_skill_root=overlay)
     source_dir = tmp_path / "plan-input"
     workflows.prepare_input_from_manifest(
-        manifest, "root/plan", b'{"goal":"Verify optional card native delivery"}', source_dir, 65_536,
+        manifest, "root/review", b'{"goal":"Verify optional card native delivery"}', source_dir, 65_536,
     )
     digest = inspect_input(source_dir, material=True)["digest"]
     binding = {
@@ -3054,7 +3055,7 @@ def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_option
     monkeypatch.setattr(agents, "invoke", invoke)
     receipt = run_review(state, source_dir, binding, digest, "Verify optional native receipt")
     verified = run_delivery.verify_task_mcp_receipt(
-        state, "demo", receipt["id"], input_digest=digest, instance="root/plan",
+        state, "demo", receipt["id"], input_digest=digest, instance="root/review",
     )
     assert read_uri["uri"] in verified["coverage"]["optional_references_read"]
     assert verified["coverage"]["optional_references_read"][read_uri["uri"]]["read_bytes"] > 0
@@ -3062,7 +3063,7 @@ def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_option
     truncate_first_tool_output(state, receipt["id"])
     with raises(ValueError, match="Optional reference read lacks intact native delivery"):
         run_delivery.verify_task_mcp_receipt(
-            state, "demo", receipt["id"], input_digest=digest, instance="root/plan",
+            state, "demo", receipt["id"], input_digest=digest, instance="root/review",
         )
 
 

@@ -29,7 +29,16 @@ from ergora.autopilot.policy._types import (
     LeafOutcome,
     LeafRunner,
 )
-from ergora.autopilot.state import _events, _evidence, _owner_receipts, _projections, _records, _rounds
+from ergora.autopilot.state import (
+    _events,
+    _evidence,
+    _measurement_history,
+    _owner_receipts,
+    _projections,
+    _records,
+    _rounds,
+    external_ops,
+)
 from ergora.definitions import workflows as workflow_definitions
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, check_document_tree
 from ergora.storage.state import State, file_lock, is_transient_sqlite_error, now, owner_epoch
@@ -356,6 +365,7 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
         for decision_id, slot, kind, details in options.decision_events:
             events.append(_events.insert(db, directory.name, kind, details, decision_id=decision_id, event_slot=slot))
     run["fencing_epoch"] = body["fencing_epoch"] = (epoch or 0) + 1
+    # Callers can distinguish a listener failure from an uncertain commit by this published epoch.
     _events.notify(options.on_event, *events)
     return body
 
@@ -426,25 +436,33 @@ def _checked_projection(directory: Path, record: dict) -> dict:
 
 
 def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
-    directory, record = load_run_projection(state, run_id)
-    return directory, _expand_projection(directory, record)
+    directory, run, _ = load_handoff_source(state, run_id)
+    return directory, run
 
 
 def load_handoff_source(state: State, run_id: str) -> tuple[Path, dict, list[dict] | None]:
-    """Read run and owner history at one SQLite epoch. Keep history out of exported fields."""
+    """Read the run, owner history and mutable shot journal at the same SQLite epoch."""
+    def snapshot(db):
+        db.execute("BEGIN")
+        record = _records.projection_tx(db, run_id)
+        journal = external_ops.measurement_journal(db, run_id) if record.get("admission", {}).get("measurement_contract") else {}
+        return record, journal
+
     directory = run_dir(state, run_id)
-    record = _records.projection(state, run_id)
+    record, journal = state.read_query(snapshot)
     history = record.get("owner_history")
-    run = _expand_projection(directory, _checked_projection(directory, record))
+    run = _expand_projection(directory, _checked_projection(directory, record), journal)
     return directory, run, history
 
 
-def _expand_projection(directory: Path, record: dict) -> dict:
+def _expand_projection(directory: Path, record: dict, journal: dict) -> dict:
     workflow_definitions.require_render_policy(record.get("render_policy"))
     _projections.require_projection_policy(record)
     if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
         raise ValueError("Unsupported Autopilot dependency graph")
-    return _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
+    expanded = _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
+    _measurement_history.verify(_records.database(directory), expanded, journal)
+    return expanded
 
 
 def list_runs(state: State, project: str | None) -> Iterable[dict]:
@@ -455,8 +473,7 @@ def list_runs(state: State, project: str | None) -> Iterable[dict]:
     )])
     for run_id in run_ids:
         try:
-            directory = run_dir(state, run_id)
-            yield _expand_projection(directory, _checked_projection(directory, _records.projection(state, run_id)))
+            yield load_run_state(state, run_id)[1]
         except (AutopilotNotFoundError, OSError, ValueError):
             continue
 

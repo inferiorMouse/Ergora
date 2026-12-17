@@ -68,7 +68,7 @@ def test_recoverable_graph_save_retries_the_run_directory_sync_once(tmp_path, mo
 
 @pytest.mark.parametrize("preset,instance,effort", [
     ("evidence-report", "root/author", "low"),
-    ("training-optimization-loop", "root/plan", "high"),
+    ("training-optimization-loop", "root/review", "high"),
     ("engineering-review", "root/architecture", "medium"),
     ("engineering-review", "root/correctness", "medium"),
 ])
@@ -3908,7 +3908,7 @@ def _flow_map_proposal(state, directory):
     from fixtures.workflow_support import leaf
 
     installed = workflows.install_preset(state, 'training-optimization-loop')
-    planner, _, reviewer = installed['agents']
+    planner, reviewer = analysis_agent(state, directory, 'experiment-planner'), installed['agents'][-1]
     analyst = analysis_agent(state, directory, 'performance-analyst')
     profile = {**leaf('profile', analyst), 'role': 'performance-analyst', 'required_flow_map': 'flow'}
     flow_doc = workflow_definition('source-map', [

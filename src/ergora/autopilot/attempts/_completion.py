@@ -9,7 +9,7 @@ from typing import Any, NamedTuple
 
 from ergora.autopilot.attempts import _receipts
 from ergora.autopilot.inputs import _admission, _provenance, _views
-from ergora.autopilot.policy import profiles, slice_metrics
+from ergora.autopilot.policy import profiles, slice_metrics, trial_custody
 from ergora.autopilot.state import _events, _projections, _records, _rounds
 from ergora.autopilot.state._rounds import (
     has_triage_exclusion as has_triage_exclusion,
@@ -104,6 +104,13 @@ def _verify_acceptance_command_record(
         raise ValueError("Frozen acceptance-command record differs from immutable opening binding")
     if record.get("slice_policy") != admission_map.get("slice_policy"):
         raise ValueError("Slice policy differs from frozen admission")
+    grant = admission_map.get("measurement_contract")
+    if (record.get("measurement_contract_sha256") != (canonical_sha256(grant) if grant is not None else None)
+            or ("measurement_contract" in cfg) != (grant is not None)
+            or (grant is not None and trial_custody.frozen_contract(
+                cfg["measurement_contract"], (record.get("acceptance_command") or {}).get("verifier_sha256", ""),
+            ) != grant)):
+        raise ValueError("Measurement contract differs from frozen admission")
     admitted = record.get("acceptance_command")
     if admitted is not None and not isinstance(admitted, dict):
         raise ValueError("Frozen acceptance-command admission record is malformed")
@@ -161,10 +168,22 @@ def acceptance_check_row(receipt: dict, path: str, passed: bool) -> dict:
         "reason": str(acc.get("reason") or ("passed" if passed else "failed")),
         "head": acc.get("head"),
         "isolation": acc.get("isolation"),
+        **{k: acc[k] for k in ("requested_isolation", "effective_isolation", "wall_timed_out", "tree_clean") if k in acc},
         **evidence_exclusion(acc),
         **({"verifier_sha256": acc["verifier_sha256"]} if "verifier_sha256" in acc else {}),
-        **({"measurement_sha256": acc["stdout_sha256"]} if passed and acc.get("measured_gain") else {}),
+        **({"measurement_sha256": acc["measurement_ref"]} if passed and acc.get("measurement_ref") else {}),
     }
+
+
+def verified_check_row(run: dict, receipt: dict, path: str, command: dict) -> dict:
+    """An unchanged delivery audit has no new shot or acceptance result to credit."""
+    if (run["admission"].get("measurement_contract") and "acceptance_check" not in receipt
+            and receipt.get("round_start_head") and receipt["round_start_head"] == receipt.get("round_end_head")
+            and ws_identity.verified_clean(receipt)):
+        return {"node": path, "passed": False, "executed": False, "reason": "unchanged_incumbent_audit",
+                "head": receipt["round_end_head"]}
+    passed = ws_acceptance.producer_acceptance_passed(receipt, command, path)
+    return acceptance_check_row(receipt, path, passed)
 
 
 def requires_workspace_verification(run: dict) -> bool:
@@ -250,11 +269,9 @@ def verify_completed_acceptance_command(
         receipt = verified[0] if verified is not None else None
         if not isinstance(receipt, dict):
             raise ValueError(f"Autopilot run {label_id} producer {leaf['path']} lacks sealed capture")
-        producer_passed = ws_acceptance.producer_acceptance_passed(
-            receipt, expected_acc, f"Autopilot run {label_id} producer {leaf['path']}",
-        )
-        all_passed = all_passed and producer_passed
-        checks.append(acceptance_check_row(receipt, leaf["path"], producer_passed))
+        row = verified_check_row(run, receipt, leaf["path"], expected_acc)
+        all_passed = all_passed and row["passed"]
+        checks.append(row)
     if acc_report.get("passed") is not all_passed or canonical_json_bytes(acc_report.get("checks")) != canonical_json_bytes(checks):
         raise ValueError(
             f"Autopilot run {label_id} acceptance_command report verdict disagrees with sealed producer captures"
@@ -523,6 +540,9 @@ def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False
     exclusion = _rounds.trial_exclusion(rows[slots.writer], review, receipt)
     if any(settled.get(k) != v or report.get(k) != v for k, v in exclusion.items()):
         raise ValueError("Acceptance lost an exclusion from the original trial")
+    _rounds.require_conclusive_check(run, receipt, trial, report)
+    if settled.get("measurement_ref") != trial.get("measurement_ref"):
+        raise ValueError("Settlement differs from original host measurement reference")
     if not advanced:
         return
     if (exclusion or evidence_exclusion(report)

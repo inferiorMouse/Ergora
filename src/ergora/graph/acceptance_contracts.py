@@ -3,7 +3,7 @@
 import re
 from typing import Any
 
-from ergora.storage.assets import canonical_sha256
+from ergora.identity import canonical_sha256, git_oid, nonblank_text, sha256
 
 ACCEPTANCE_NON_ACCEPTING_DISPOSITIONS = frozenset({
     'rejected_variant_closed',
@@ -41,18 +41,6 @@ ACCEPTANCE_EVIDENCE_IDENTITY_FIELDS = (
 
 def safe_id(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', value) is not None
-
-
-def sha256(value):
-    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
-
-
-def nonblank_text(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and '\0' not in value
-
-
-def git_oid(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', value) is not None
 
 
 def validate_human_approval_requirement(value: Any) -> None:
