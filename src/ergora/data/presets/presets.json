@@ -30,7 +30,7 @@
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
-      "description": "Closed-loop template authoring, validation, and empirical adversarial stress-testing with an independent read-only auditor.",
+      "description": "Author or reuse a workflow or Skill and independently audit the frozen product and host checks.",
       "runtime": "workspace-loop",
       "root": "ergora-template-forge",
       "agents": [
@@ -40,7 +40,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9"
+      "bundle_sha256": "280004fc065d24f734a06bf99cac36c525d6b64b42efb74398f7556490b7176f"
     },
     "training-optimization-loop": {
       "revise_from": "root/plan",

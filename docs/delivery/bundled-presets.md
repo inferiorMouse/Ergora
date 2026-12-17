@@ -2,6 +2,21 @@
 
 English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan](../PLAN.md)
 
+## Step 8B
+
+Both leaves of `template-forge@2.0.7` inherit a 3,068-byte core with packaging and subtraction cards on demand. The author selects bundled maintenance or external packaging. Standalone calls retain the proposal port. Autopilot strips persuasive prose, so the auditor corroborates four claims from `claims.json` against frozen files and receipts. Reuse requires complete coverage and a clean, unchanged HEAD. Author smoke tests carry no qualification authority.
+
+### Host counterfactual checks
+
+1. Launch with `checkpoints: {root/author-and-pack: {mode: human, when: after}}` to pause before reviewer dispatch. Accept the clean commit in a detached worktree. Check materialized workflows, preview grants, locks and sync availability. Outside agent grants, stage read-only before and after workflows with their respective `deps/<kind>/<digest>` closures.
+2. In the [evaluation module](../../src/ergora/improvement/template_forge_eval.py), construct `Binding` from independent run, leaf, attempt, round, HEAD, installed product pins (map each `kind/id/version` in the after closure to its digest), workload, model, routing, grader and defect identities. Call `HostRunner.run` with a trusted grader command. Each of four invocations reads JSON with paths, binding, digests and case from stdin. Keep the answer key separate from downstream execution. Return only `decision`, `defects`, `violations` and nonnegative integer `cost_micros` on stdout. Retain the sealed bytes and private logs.
+3. While paused, authenticate with the host-only key through `host_check_receipt` and call `record_host_check_receipt(state, binding.run_id, receipt)`. Resume only after recording the receipt. A pass requires a change request identifying the planted defect and approval with no defects on its clean twin. The host projection derives `certifies_candidate` for the current round and attested HEAD.
+4. Pin the host-authenticated archive SHA-256 and expected binding in trusted offline `verify.py`. Keep the key on the host. Apply `verify_counterfactual_archive` to each staged tree. A behavioral miss returns false. Invalid evidence raises. The [local grader test](../../tests/test_template_forge_eval.py) exercised isolated replay with exits `1 / 0 / 0`. Live models, hidden transfer and human adoption remain unverified.
+
+Local validation covered seven presets and twelve mutation pairs in 13 tests without model calls (2.61 seconds including startup). Five host tests passed. Independent review caught stale inventory at signing. Both launch and replay now check the inventory, with a regression test. Portable sync reported `ready` for the installed preset and the local grader passed the reuse case.
+
+**Sibling Sweep** used `rg -n 'earliest mutable|adversarial pair experiment|sync_presets.py' src/ergora/data/presets` and compared authors, reviewers and revision paths across all seven presets. Only template-forge owns this procedure. With `rg -n 'product_inventory|class HostRunner|host_check_receipt' src/ergora/improvement`, signing, replay and receipt generation were compared and now share the same inventory check. No additional affected siblings.
+
 ## Test governance Phase 1
 
 Development and engineering review presets now share evidence requirements for blockers and restrict new structural findings on follow-up. Generic reviewers use portable graph and collection rules. Rollback request and CLI replay checks run independently of optional HTTP dependencies. [Best practices](../operations/best-practices.md) covers workflow selection, large changes and audited decisions.
@@ -92,7 +107,7 @@ Grant a workspace with `--workspace-dir`. Each round of `training-optimization-l
 
 Install the optional fork with `ergora workflow install-preset training-optimization-fork`. The tool-free `root/propose` receives only the Problem Brief. Bounded calibration rounds restart at `root/calibrate` and retain the blind proposal. Declare the minimum post-warmup sample count and total time cap before calibration and retain commits with immutable local Git refs. Compare measured regression cost with recoverable critical-path cost plus credible compensating gains on the same workload. The independent `root/review` checks `workspace/ws-*.md` directly. Approval of an `inconclusive` timeout with the incumbent unchanged certifies only the procedure and establishes no gain.
 
-Install `template-forge` with `ergora workflow install-preset template-forge`. Grant a clean git workspace (`--workspace-dir`), supply the caller's task and SOTA/domain references, and run the closed loop (`revise_from: root/author-and-pack`). The workspace author (`ergora-template-author`, `workspace-task-mcp`) researches, writes files directly, runs `sync_presets.py` and tests, and executes real adversarial defect + clean-control pair checks in isolated scratch outside git. The required read-only auditor (`ergora-template-stress-auditor`, `task-mcp`) verifies the host-captured `workspace/ws-*.md` receipt, git diff, sync/test outputs, and empirical stress-test results before returning `result.decision`. The external evaluator owns final grading and promotion.
+Install with `ergora workflow install-preset template-forge`, grant a clean `--workspace-dir` and arrange the [Step 8B host checks](#step-8b). Revisions restart at `root/author-and-pack`.
 
 The current root `ergora-template-forge` carries the shared method at `skills/ergora-template-forge/SKILL.md` with a 262,144-byte material budget and `workspace-loop` runtime defaults. Live model quality and promotion require separate evaluation on the frozen suite.
 

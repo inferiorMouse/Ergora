@@ -34,7 +34,7 @@ _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
     'engineering-review': '5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089',
     'evidence-report': '7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39',
-    'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
+    'template-forge': '280004fc065d24f734a06bf99cac36c525d6b64b42efb74398f7556490b7176f',
     'training-optimization-loop': '4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315',
     'training-optimization-fork': '101bb3cb74e1aa7e2045143fd0e0c7ae34d40ea8eabf03c3beee970dacb7c899',
     'dev-loop': 'f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d',
@@ -442,7 +442,7 @@ def template_forge(tmp_path):
 def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(template_forge):
     state, recipe, manifest = template_forge
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.6')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', _FORGE_ROOT, '2.0.7')
     assert workflows.presets_by_id()['template-forge']['revise_from'] == 'root/author-and-pack'
     assert recipe['workflows'] == [root]
     shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
@@ -492,8 +492,8 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     assert audit['permissions'] == ro_perms
     assert bundle['definition']['limits']['material_bytes'] == 262144
     for leaf, agent_id, expected_ver in (
-        (author, 'ergora-template-author', '2.0.4'),
-        (audit, 'ergora-template-stress-auditor', '2.0.2'),
+        (author, 'ergora-template-author', '2.0.5'),
+        (audit, 'ergora-template-stress-auditor', '2.0.3'),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         method, = (r for r in leaf['resources'] if r['id'] == 'ergora-template-forge-skill')
@@ -536,7 +536,16 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     view = mcp_view.ResourceView.load(scope, frozen['sha256'])
     uri = f"definitions/workflow/{_FORGE_ROOT}/{graph['root']['version']}/{_FORGE_METHOD}"
     assert view.read(uri)['content'].encode() == raw
-    assert all(entry['inlined_in_prompt'] for entry in view.list()['files'])
+    shared = _PRESETS_ROOT / 'skills' / _FORGE_ROOT
+    cards = skills.metadata(shared)['optional_references']
+    entries = view.list()['files']
+    assert {entry['uri'] for entry in entries if not entry['inlined_in_prompt']} == {
+        uri.removesuffix('SKILL.md') + card for card in cards
+    }
+    for card in cards:
+        content = view.read(uri.removesuffix('SKILL.md') + card)['content']
+        assert content.encode() == (shared / card).read_bytes()
+        assert content.splitlines()[0] not in selected['prompt']
 
 
 def test_template_forge_rejects_changed_shared_method_before_install(tmp_path, preset_copy):
@@ -571,7 +580,7 @@ def test_template_forge_rejects_auditor_bound_to_author_digest(tmp_path, preset_
     catalog_file.write_bytes(json.dumps(catalog).encode())
     with pytest.raises(ValueError, match='Definition reference digest mismatch: ergora-template-stress-auditor'):
         workflows.install_preset(state, 'template-forge')
-    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.6') is None
+    assert workflows.library(state.root).lookup(_FORGE_ROOT, '2.0.7') is None
 
 
 @pytest.mark.parametrize('target', ['instructions.md', _FORGE_METHOD])
@@ -589,7 +598,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     )
     checked = workflows.inspect_manifest(Path(candidate['path']), material=True)
     ref = checked['manifest']['root']
-    assert ref['version'] == '2.0.7' and ref['digest'] != root['digest']
+    assert ref['version'] == '2.0.8' and ref['digest'] != root['digest']
     revised = workflows.library(scratch).get(ref['id'], ref['version'])
     assert revised['files'].keys() == original['files'].keys()
     assert {f for f in revised['files'] if revised['files'][f] != original['files'][f]} == {target, 'workflow.json'}

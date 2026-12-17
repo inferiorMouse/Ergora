@@ -2,6 +2,21 @@
 
 [English](../../delivery/bundled-presets.md) · 简体中文 · [当前计划](../PLAN.md)
 
+## 第 8B 步
+
+`template-forge@2.0.7` 的两个节点共用 3,068 字节的核心技能，按需读取打包和删减指南。编写者明确选择内置预设或外部包。独立调用仍传递提案。自动驾驶会剥离编写者的叙述，审查者从 `claims.json` 读取四项主张，对照冻结的源文件及回执逐项核实。复用须证明覆盖完整、提交未变且工作区干净。编写者的冒烟测试不计入验收。
+
+### 宿主对照实验
+
+1. 启动时设置 `checkpoints: {root/author-and-pack: {mode: human, when: after}}`，在派发审查前暂停。在独立工作树验收干净提交，检查物化工作流、授权预览、锁文件和同步可用性。在代理权限之外准备只读的前后两份工作流及其 `deps/<kind>/<digest>` 依赖闭包。
+2. 宿主通过 [评估模块](../../../src/ergora/improvement/template_forge_eval.py) 构造 `Binding`，独立提供运行、节点、尝试、轮次、提交、已安装产品摘要清单（变更后闭包中的每个 `kind/id/version` 映射到对应摘要）以及工作负载、模型、路由、评分器和缺陷标识。用 `HostRunner.run` 调用可信评分命令四次。标准输入是包含路径、绑定、摘要和用例的 JSON。评分器隔离答案和下游执行，标准输出只返回 `decision`、`defects`、`violations` 和非负整数 `cost_micros`。宿主保存签封字节和私有日志。
+3. 在派发审查前，用仅宿主持有的密钥调用 `host_check_receipt`，将结果交给 `record_host_check_receipt(state, binding.run_id, receipt)`。记录回执后再恢复运行。仅当缺陷侧指出目标缺陷且要求修改、干净侧无缺陷且批准时，才可通过。宿主投影按当前轮次和提交判定 `certifies_candidate`。
+4. 离线 `verify.py` 固定宿主已认证的归档摘要和预期绑定，密钥留在宿主。对每个暂存目录执行同一 `verify_counterfactual_archive`。行为未达标返回假，证据无效则抛错。[本地测试](../../../tests/test_template_forge_eval.py)在隔离环境中验证了退出码 `1 / 0 / 0`。实际模型、隐藏迁移集与人工采纳尚未验证。
+
+本地验证覆盖七项预设和十二组变异对照，13 项测试共用时 2.61 秒（含启动），未调用模型。五项宿主测试通过。独立复核发现旧安装清单可能通过签封，现已在启动与回放时核实清单并补充回归测试。实际预设的可移植同步检查返回 `ready`，使用本地评分器的复用检查通过。
+
+**同类排查** 用 `rg -n 'earliest mutable|adversarial pair experiment|sync_presets.py' src/ergora/data/presets` 对照全部七项预设的编写、审查和修订入口，仅模板编写预设涉及此流程。用 `rg -n 'product_inventory|class HostRunner|host_check_receipt' src/ergora/improvement` 对照签封、回放和回执，三处共用清单核验逻辑。没有其他同类缺陷。
+
 ## 测试治理第一阶段
 
 开发与工程审查预设统一了阻塞项的证据要求，限制复核阶段新增的结构性问题。通用审查技能改用可移植的图与集合规则。回滚的请求和 CLI 重放检查独立于可选 HTTP 依赖。[最佳实践](../operations/best-practices.md)说明如何选择工作流、拆分大型变更和记录裁决。
@@ -92,7 +107,7 @@ Linux 源码检查覆盖配置往返、CLI 和 HTTP 准入、冻结输入交付�
 
 运行 `ergora workflow install-preset training-optimization-fork` 安装可选分叉预设。无工具的 `root/propose` 仅接收问题摘要。后续有界校准轮次从 `root/calibrate` 开始，保留盲提案。校准前声明最少预热后样本数与总用时上限，用不可变本地 Git 引用保留提交。止损时将同等负载的实测回退成本与关键路径可回收成本及可信补偿收益之和比较。`root/review` 直接核验 `workspace/ws-*.md`。若达到时限且保留原版本，`inconclusive` 仅表示流程审计通过，不能证明性能提升。
 
-运行 `ergora workflow install-preset template-forge` 安装模板编写预设。授予干净的 Git 工作区（`--workspace-dir`），提供调用方任务与参考资料，即可启动闭环（`revise_from: root/author-and-pack`）。工作区编写节点（`ergora-template-author`，`workspace-task-mcp`）直接在工作区内调研、落盘、运行 `sync_presets.py` 与测试，并在 git 外的隔离目录执行缺陷用例与干净对照的真实对抗实验；必需的只读审查节点（`ergora-template-stress-auditor`，`task-mcp`）核验宿主捕获的 `workspace/ws-*.md` 回执、代码差异、同步/测试输出与对抗实测证据后返回 `result.decision`。外部评估方负责最终评分与晋升。
+通过 `ergora workflow install-preset template-forge` 安装，指定干净的 `--workspace-dir`，按[第 8B 步](#第-8b-步)准备宿主检查。修订从 `root/author-and-pack` 开始。
 
 当前根定义 `ergora-template-forge` 在 `skills/ergora-template-forge/SKILL.md` 中保存共享方法，采用 262,144 字节材料上限与 `workspace-loop` 运行时默认预算。实际模型效果与晋升需使用冻结的评估集另行验证。
 

@@ -85,6 +85,8 @@
       "tests/test_review_dags.py",
       "tests/test_slice_metrics_and_recovery.py",
       "tests/test_task_mcp.py",
+      "tests/test_template_forge_eval.py",
+      "tests/test_template_forge_mutants.py",
       "tests/test_web.py",
       "tests/test_workflow_packages.py"
     ],
