@@ -204,6 +204,27 @@ def test_production_replaced_by_symlink_exceeds_hard_slice_budget(tmp_path):
     assert row["budget_status"] == "exceeded" and row["exceeded_limits"] == ["prod_changed"]
 
 
+def test_symlink_typechange_reverse_and_equal_oid_under_suppressed_diff(tmp_path):
+    repo = _repository(tmp_path)
+    payload = b"pass\n" * 6
+    base = _snapshot(repo, {".gitattributes": "* -diff\n", "model.py": payload.decode()})
+    oid = git(repo, "hash-object", "-w", "--stdin", input=payload).decode().strip()
+    git(repo, "update-index", "--cacheinfo", f"120000,{oid},model.py")
+    as_link = commit(repo, "replace regular file with equal-oid symlink")
+    change, = _plan(repo, base, as_link, tmp_path / "to_link")["changes"]
+    assert (change["status"], change["category"], change["added"], change["deleted"]) == ("T", "prod_code", 6, 6)
+    row = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""),
+                                       start=base, baseline=base, head=as_link)["round"]
+    assert (row["prod_deleted"], row["prod_changed"], row["docs_config"], row["total_changed"]) == (6, 6, 6, 12)
+    git(repo, "update-index", "--cacheinfo", f"100644,{oid},model.py")
+    as_file = commit(repo, "replace symlink with equal-oid regular file")
+    rev, = _plan(repo, as_link, as_file, tmp_path / "to_file")["changes"]
+    assert (rev["status"], rev["category"], rev["added"], rev["deleted"]) == ("T", "prod_code", 6, 6)
+    rev_row = slice_metrics.change_metrics(lambda args: (True, git(repo, *args), ""),
+                                           start=as_link, baseline=as_link, head=as_file)["round"]
+    assert (rev_row["prod_added"], rev_row["prod_changed"], rev_row["docs_config"], rev_row["total_changed"]) == (6, 6, 6, 12)
+
+
 @pytest.mark.parametrize("count,size", [(505, 10), (2, 2_600_000)])
 def test_large_inventory_exceeds_packet_limits_with_exact_patches(tmp_path, count, size):
     repo = _repository(tmp_path)

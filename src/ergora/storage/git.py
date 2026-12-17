@@ -379,7 +379,7 @@ def resolve_numstat(changes: list[GitChange], read: Callable[..., bytes]) -> lis
     def resolve(change: GitChange) -> GitChange:
         if change.added is not None or "160000" in (change.before, change.after):
             return change
-        if change.old == change.new:
+        if change.old == change.new and change.status != "T":
             return change._replace(added=0, deleted=0)
         before = 0 if change.status == "A" else text_lines(change.old)
         if before is None:
