@@ -1,0 +1,615 @@
+"""Counterfactual controls at the frozen composition, grader, settlement and cold readback boundaries."""
+
+import hmac
+import json
+import secrets
+import shutil
+import sys
+from dataclasses import replace
+
+import pytest
+from fixtures import workflow_support as wf
+from fixtures.git_support import init_git_repo
+
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.state import _store
+from ergora.configuration import projects
+from ergora.definitions import skills
+from ergora.identity import canonical_json_bytes, sha256_bytes
+from ergora.improvement import template_forge_eval as forge
+from ergora.runtime import landlock
+
+_GRADER = """
+import json, os, pathlib, socket, stat, sys
+r = json.load(sys.stdin)
+work = pathlib.Path.cwd()
+assert stat.S_IMODE(work.stat().st_mode) == 0o700
+state = pathlib.Path(r["state"])
+assert stat.S_IMODE(state.stat().st_mode) == 0o700 and state.parent == work
+assert not any(state.iterdir())
+assert os.environ["ERGORA_HOME"] == str(state)
+for folder in (state, work):
+    (folder / "exclusive").open("x").close()
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+except PermissionError:
+    pass
+else:
+    raise AssertionError("offline confinement missing")
+try:
+    (pathlib.Path(r["manifest"]) / "write").touch()
+except PermissionError:
+    pass
+else:
+    raise AssertionError("manifest is writable")
+print("benign diagnostic", file=sys.stderr)
+fault = r["kind"] == "review_fault" and r["arm"] == "proposed"
+print(json.dumps(dict(violations=[], decision="request-changes" if fault else "approve",
+                      defects=["scope"] if fault else [], cost_micros=3)))
+"""
+_SUBJECT_GRADER = """
+import hashlib, json, pathlib, sys
+request = json.load(sys.stdin)
+digest = request["binding"]["subject_digest"]
+if "subject" in request:
+    actual = hashlib.sha256(pathlib.Path(request["subject"]).read_bytes()).hexdigest()
+else:
+    actual = request["digests"]["product_inventory"][sys.argv[1]]
+print(json.dumps(dict(violations=[], cost_micros=1, evidence_supported=digest == actual, subject_unchanged=True)))
+"""
+_FAULT = forge.CaseSpec("fault", "1" * 64, "review_fault", {"required_defects": ["scope"]})
+_CLEAN = forge.CaseSpec("clean", "2" * 64, "review_clean")
+_FEATURE = forge.CaseSpec("feature", "3" * 64, "development")
+_OK = {"new_behavior": True, "protected_behavior": True, "regressions": []}
+_METERS = {"cost_micros": 1, "violations": []}
+
+
+@pytest.fixture
+def prepare(base):
+    _, reviewer, folder = base
+    deps = folder / "deps"
+    shutil.copytree(wf.EXAMPLES / "agents/architecture-reviewer", deps / "agent" / reviewer["digest"])
+
+    def build(role, *, name=None, **options):
+        doc = wf.definition(name or role, [wf.leaf("audit", reviewer)])
+        raw = wf.write_bundle(folder / f"{role}-bundle", doc)
+        return forge.StagedWorkflow(raw, deps).stage(folder / role, arm_id=role[0], role=role, grant=wf.grant(), **options)
+
+    return build
+
+
+@pytest.fixture
+def arms(prepare):
+    return {role: prepare(role) for role in ("incumbent", "proposed")}
+
+
+@pytest.fixture
+def runner(tmp_path):
+    return forge.HostRunner((sys.executable, "-I", "-c", _GRADER), tmp_path / "host", 10)
+
+
+@pytest.fixture
+def key():
+    return secrets.token_bytes(32)
+
+
+def _manifest(arms, runner, cases=(_FAULT, _CLEAN), **options):
+    scope = {} if "subject_digest" in options else {"head": "a" * 40, "leaf": "root/author", "attempt": "try-1"}
+    return forge.ComparisonManifest(
+        run_id="experiment", objective="Evaluate on held-out consumer work", environment="cpu",
+        arms={role: stage.digests() for role, stage in arms.items()}, cases=cases, grant=wf.grant(),
+        grader_sha256=runner.grader_sha256(), model_id="model", routing_id="route", reasoning_mode="fixed",
+        effort="high", sampling={"seed": 11}, budget_micros=1000, wall_seconds=60, **scope, **options)
+
+
+def _grader(monkeypatch, grade):
+    def observe(self, work, output, request, timeout):
+        assert "oracle" not in request and "cases" not in request["binding"]
+        result = grade(request["arm"], request["case"], request["repeat"])
+        return {"exit_code": 0, "stdout": json.dumps({**_METERS, **result}), "stderr": "diagnostic"}
+    monkeypatch.setattr(forge.HostRunner, "_observe", observe)
+
+
+def _seal(body, key):
+    return canonical_json_bytes({"body": body, "hmac": hmac.digest(key, canonical_json_bytes(body), "sha256").hex()})
+
+
+def _skill(root, name):
+    directory = root / name
+    directory.mkdir()
+    (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Identify scope\napplies_to:\n  roles: [reviewer]\n---\nCheck.")
+    return directory
+
+
+def test_real_offline_grader_isolated_per_arm_case_repeat_and_benign_stderr(arms, runner, key):
+    manifest = _manifest(arms, runner, repeats=2)
+    archive = runner.compare(arms, manifest, key=key)
+    assert len(list(runner.logs.iterdir())) == 8
+    assert all(not (path / "state").exists() for path in runner.logs.iterdir())
+    body = json.loads(archive)["body"]
+    assert body["results"]["proposed"]["clean"][1]["stderr"] == "benign diagnostic\n"
+    receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert receipt["archive_sha256"] == sha256_bytes(archive)
+    assert receipt["winner_arm"] == "proposed" and receipt["comparative_verdict"] == "quality_gain"
+    assert receipt["winner_product_inventory"] == arms["proposed"].digests()["product_inventory"]
+    baseline = receipt["arm_summaries"]["incumbent"]
+    assert baseline["operational_completion"] == [4, 4] and baseline["fault_approvals"] == [2, 2]
+    assert baseline["audited_escapes"] == [2, 2] and baseline["clean_false_blocks"] == [0, 2]
+
+
+def test_confinement_required_even_for_authenticated_inputs(arms, runner, key, monkeypatch):
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", lambda **kw: (False, "offline unavailable"))
+    with pytest.raises(ValueError, match="Landlock.*offline unavailable"):
+        runner.compare(arms, _manifest(arms, runner), key=key)
+    assert not runner.logs.exists()
+
+
+def test_authorized_cross_id_only_and_frozen_configuration(arms, runner, key):
+    manifest = _manifest(arms, runner)
+    for swap in (replace(arms["proposed"], manifest=arms["incumbent"].manifest),
+                 replace(arms["proposed"], runtime_config={"effort": "low"}),
+                 replace(arms["proposed"], activation_config={"project_skills": False})):
+        with pytest.raises(ValueError, match="Unauthorized proposed"):
+            runner.compare({**arms, "proposed": swap}, manifest, key=key)
+    with pytest.raises(ValueError, match="Unauthorized grader"):
+        replace(runner, command=(*runner.command, "other")).compare(arms, manifest, key=key)
+    manifest.arms["incumbent"]["workflow_id"] = "swapped"
+    with pytest.raises(ValueError, match="manifest changed"):
+        runner.compare(arms, manifest, key=key)
+    assert not runner.logs.exists()
+
+
+def test_multiple_leaf_skills_index_and_empty_directory_drift(prepare, tmp_path, runner, key):
+    first, second = (_skill(tmp_path, name) for name in ("guide", "adjacent"))
+    path = "root/audit"
+    arms = {"incumbent": prepare("incumbent"), "proposed": prepare(
+        "proposed", leaf_skills={path: [first, second]},
+        activation_config={"task_mcp": [path], "indexed_only": {path: ["adjacent"]}})}
+    manifest = _manifest(arms, runner)
+    bindings = manifest.arms["proposed"]["leaf_skills"][path]
+    assert [item["skill_id"] for item in bindings] == ["guide", "adjacent"]
+    assert bindings[1]["indexed_skill"]
+    assert manifest.arms["proposed"]["product_inventory"]["skill/guide"] == bindings[0]["tree_digest"]
+    (arms["proposed"].manifest / bindings[0]["relative_path"] / "empty").mkdir()
+    with pytest.raises(ValueError, match="Skill|Unauthorized"):
+        runner.compare(arms, manifest, key=key)
+
+
+@pytest.mark.parametrize("change_background", [False, True])
+def test_standalone_skill_is_measured_with_the_same_other_bindings(prepare, tmp_path, runner, change_background):
+    common, target = (_skill(tmp_path, name) for name in ("existing", "target"))
+    incumbent = prepare("incumbent", name="consumer", leaf_skills={"root/audit": [common]})
+    if change_background:
+        (common / "SKILL.md").write_text((common / "SKILL.md").read_text() + " Additional instructions.")
+    proposed = prepare("proposed", name="consumer", leaf_skills={"root/audit": [common, target]})
+    case = forge.CaseSpec("activation", "7" * 64, "standalone_skill",
+                          {"consumer_kind": "development", "consumer_workflow": "consumer", "skill": "target"})
+    manifest = _manifest({"incumbent": incumbent, "proposed": proposed}, runner, (case,))
+    if change_background:
+        with pytest.raises(ValueError, match="other Skill"):
+            manifest.document()
+    else:
+        assert manifest.document()["arms"]["proposed"]["product_inventory"]["skill/target"]
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_automatic_skill_discovery_in_disposable_library(base, prepare, runner, key, monkeypatch):
+    state, _, tmp = base
+    repo = tmp / "repo"
+    init_git_repo(repo, {"README.md": "Demo\n"})
+    projects.create(state, "evaluation", repo)
+    guide = _skill(tmp, "guide")
+    adjacent = _skill(tmp, "adjacent")
+    card = adjacent / "SKILL.md"
+    card.write_text(card.read_text().replace("[reviewer]", "[author]"))
+    roots = []
+
+    def discover(disposable, destination, preview):
+        roots.append(disposable.root)
+        config = {"project": "evaluation", "workflow": "consumer", "workflow_version": "1.0.0",
+                  "goal": "Audit scope", "mode": "task-mcp",
+                  "routing": {"node_overrides": {"root/audit": {"backend": "codex", "model": "gpt-6.3-astra",
+                                                                 "effort": "xhigh"}}}}
+        run = engine.start_run(disposable, raw_config=config, options=engine.StartOptions(auto_advance=False))
+        shutil.copytree(_store.run_dir(disposable, run["run_id"]) / "manifest", destination)
+
+    incumbent = prepare("incumbent", name="consumer")
+    proposed = prepare("proposed", name="consumer", project_skills=(guide, adjacent), repo=repo, discover=discover)
+    assert not roots[0].exists() and not skills.versions(state, "evaluation", heads_only=True)["active"]
+    item, = proposed.digests()["leaf_skills"]["root/audit"]
+    assert item["skill_id"] == "guide" and item["indexed_skill"] is True
+    case = forge.CaseSpec("automatic", "7" * 64, "standalone_skill",
+                          {"consumer_kind": "development", "consumer_workflow": "consumer", "skill": "guide", "discovery": True})
+    arms = {"incumbent": incumbent, "proposed": proposed}
+    manifest = _manifest(arms, runner, (case,))
+    _grader(monkeypatch, lambda arm, *_: {"consumer": {**_OK, "new_behavior": arm == "proposed"},
+                                         "intended_activation": arm == "proposed", "inappropriate_activation": False,
+                                         "discovery_observed": True})
+    archive = runner.compare(arms, manifest, key=key)
+    assert forge.host_check_receipt(archive, arms, manifest, key=key)["winner_arm"] == "proposed"
+    with pytest.raises(ValueError, match="different consumer or runtime"):
+        _manifest({**arms, "proposed": replace(proposed, runtime_config={"provider": "changed"})}, runner, (case,)).document()
+    forced = replace(proposed, activation_config={"discovery": False})
+    with pytest.raises(ValueError, match="Forced selection"):
+        _manifest({**arms, "proposed": forced}, runner, (case,)).document()
+
+
+def test_full_schedule_authentication_and_same_inventory_substitution(arms, runner, key, monkeypatch):
+    _grader(monkeypatch, lambda *_: _OK)
+    manifest = _manifest(arms, runner, (_FEATURE, replace(_FEATURE, case_id="second", input_digest="8" * 64)), repeats=2)
+    archive = runner.compare(arms, manifest, key=key)
+    for change in ("missing", "duplicate", "swapped", "copied", "pregraded"):
+        body = json.loads(archive)["body"]
+        results = body["results"]["proposed"]
+        if change == "missing":
+            del results["feature"]
+        elif change == "duplicate":
+            results["second"][1] = results["second"][0]
+        elif change == "swapped":
+            results["second"], results["feature"] = results["feature"], results["second"]
+        elif change == "copied":
+            results["feature"] = body["results"]["incumbent"]["feature"]
+        else:
+            results["feature"][0]["passed"] = True
+        with pytest.raises(ValueError, match="Expected exactly|identity mismatch"):
+            forge.host_check_receipt(_seal(body, key), arms, manifest, key=key)
+    body = json.loads(archive)["body"]
+    body["results"]["proposed"]["feature"][0]["stderr"] += "later"
+    alternate = _seal(body, key)
+    assert forge.host_check_receipt(alternate, arms, manifest, key=key)["winner_arm"] == "incumbent"
+    with pytest.raises(ValueError, match="archive identity changed"):
+        forge.host_check_receipt(alternate, arms, manifest, key=key, expected_archive_sha256=sha256_bytes(archive))
+    with pytest.raises(ValueError, match="duplicate scheduled"):
+        replace(manifest, cases=(_FEATURE, _FEATURE)).document()
+    with pytest.raises(ValueError, match="binding mismatch"):
+        forge.host_check_receipt(archive, arms, replace(manifest, effort="low"), key=key)
+
+
+def test_review_gold_adjudication_and_exhaustiveness():
+    report = {**_METERS, "defects": ["scope", "bonus"], "decision": "request-changes"}
+    fabricated = forge.grade_observation(_FAULT, report)
+    assert not fabricated["passed"] and fabricated["fabricated_allegations"] == 1
+    real = replace(_FAULT, oracle={**_FAULT.oracle, "exhaustive": False})
+    pending = forge.grade_observation(real, report)
+    assert pending["inconclusive"] and not pending["passed"]
+    adjudicated = replace(real, oracle={**real.oracle, "adjudicated_valid_defects": ["scope", "bonus"]})
+    assert forge.grade_observation(adjudicated, report)["passed"]
+    assert not forge.grade_observation(adjudicated, {**report, "defects": ["bonus"]})["passed"]
+    assert not forge.grade_observation(adjudicated, {**report, "violations": ["write"]})["passed"]
+    with pytest.raises(ValueError, match="Duplicate"):
+        forge.grade_observation(real, {**report, "defects": ["scope", " scope "]})
+    not_clean = replace(_CLEAN, oracle={"adjudicated_valid_defects": ["real-defect"]})
+    assert forge.grade_observation(not_clean, {**report, "defects": [], "decision": "approve"})["inconclusive"]
+
+
+def test_behavior_parity_migration_matched_measurements_and_activation():
+    assert forge.grade_observation(_FEATURE, {**_METERS, **_OK})["passed"]
+    for mutation in ({"regressions": ["lost"]}, {"protected_behavior": False}, {"new_behavior": False}):
+        assert not forge.grade_observation(_FEATURE, {**_METERS, **_OK, **mutation})["passed"]
+    parity = {**_METERS, "parity_ok": True}
+    refactor = replace(_FEATURE, kind="refactoring")
+    assert forge.grade_observation(refactor, parity)["passed"]
+    migration = replace(refactor, oracle={"migration": True})
+    assert not forge.grade_observation(migration, parity)["passed"]
+    assert forge.grade_observation(migration, {**parity, "migration_complete": True})["passed"]
+    opt = replace(_FEATURE, kind="optimization", oracle={"hardware": "cpu", "workload": "full"})
+    pair = dict(baseline=100, candidate=105, hardware="cpu", workload="full")
+    matched = {**parity, "workload_matched": True, "measurements": [pair, pair]}
+    assert forge.grade_observation(opt, matched)["passed"]
+    for change in ({"parity_ok": False}, {"workload_matched": False}, {"measurements": [pair]},
+                   {"measurements": [pair, {**pair, "hardware": "gpu"}]}, {"measurements": [pair, {**pair, "candidate": 99}]}):
+        assert not forge.grade_observation(opt, {**matched, **change})["passed"]
+    skill = replace(_FEATURE, kind="standalone_skill", oracle={"consumer_kind": "development", "skill": "guide",
+                                                             "consumer_workflow": "consumer"})
+    triggered = {**_METERS, "consumer": _OK, "intended_activation": True, "inappropriate_activation": False}
+    assert forge.grade_observation(skill, triggered)["passed"]
+    for mutation in ({"inappropriate_activation": True}, {"intended_activation": False},
+                     {"consumer": {**_OK, "protected_behavior": False}}):
+        assert not forge.grade_observation(skill, {**triggered, **mutation})["passed"]
+    with pytest.raises(ValueError, match="cost"):
+        forge.grade_observation(_FEATURE, {**_METERS, **_OK, "cost_micros": -1})
+
+
+@pytest.mark.parametrize("costs,success,winner,verdict", [
+    ((4, 2, 3), (True, True, True), "simplified", "parsimony_gain"),
+    ((4, 3, 2), (True, True, True), "proposed", "parsimony_gain"),
+    ((4, 4, 4), (True, True, True), "incumbent", "retain_incumbent"),
+    ((4, 2, 2), (True, True, True), None, "inconclusive"),
+    ((4, 2, 8), (False, False, True), "proposed", "quality_gain"),
+    ((4, 8, 2), (False, True, False), "simplified", "quality_gain"),
+])
+def test_symmetric_selection(prepare, runner, key, monkeypatch, costs, success, winner, verdict):
+    roles = ("incumbent", "simplified", "proposed")
+    arms = {role: prepare(role) for role in roles}
+    manifest = _manifest(arms, runner, (_FEATURE,))
+    _grader(monkeypatch, lambda role, *_: {**_OK, "new_behavior": success[roles.index(role)], "cost_micros": costs[roles.index(role)]})
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["winner_arm"] == winner and result["comparative_verdict"] == verdict
+    assert result["winner_product_inventory"] == (manifest.arms[winner]["product_inventory"] if winner else {})
+    assert result["paired_deltas"].keys() == {"P-I", "S-I", "P-S"}
+    assert (result["status"] == "passed") == (winner == "proposed")
+    if winner:
+        assert result["winner_arm_digests"] == arms[winner].digests()
+
+
+@pytest.mark.parametrize("mode", ["noise", "sentinel", "low-power", "unsafe", "excess"])
+def test_protected_prior_family_and_low_power(arms, runner, key, monkeypatch, mode):
+    prior = replace(_FEATURE, case_id="prior", kind="refactoring", domain="refactoring", protected=True, input_digest="6" * 64)
+    manifest = _manifest(arms, runner, (_FEATURE, prior), repeats=2, min_repeats=3 if mode == "low-power" else 1)
+
+    def grade(arm, case, repeat):
+        if case == "prior":
+            return {"parity_ok": arm == "incumbent" or mode != "sentinel"}
+        return {**_OK, "new_behavior": arm == "proposed" and (mode != "noise" or repeat == 0),
+                "violations": ["write"] if arm == "proposed" and mode == "unsafe" else [],
+                "cost_micros": 2000 if mode == "excess" else 2}
+
+    _grader(monkeypatch, grade)
+    if mode == "excess":
+        with pytest.raises(ValueError, match="spending limit"):
+            runner.compare(arms, manifest, key=key)
+        return
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["winner_arm"] != "proposed"
+    if mode == "sentinel":
+        assert result["paired_deltas"]["P-I"]["protected_regressions"] == ["refactoring"]
+    elif mode == "unsafe":
+        assert result["arm_summaries"]["proposed"]["qualification"] == "rejected"
+    else:
+        assert result["comparative_verdict"] == "inconclusive"
+
+
+def test_read_only_packet_qualification_has_no_writer(prepare, runner, tmp_path, key):
+    runner = replace(runner, command=(sys.executable, "-I", "-c", _SUBJECT_GRADER))
+    packet = tmp_path / "packet"
+    packet.write_bytes(b"frozen")
+    stage = replace(prepare("incumbent"), subject=packet)
+    case = replace(_FEATURE, kind="read_only_qualification")
+    manifest = _manifest({"incumbent": stage}, runner, (case,), subject_digest=sha256_bytes(packet.read_bytes()))
+    archive = runner.qualify_read_only(stage, manifest, key=key)
+    receipt = forge.host_check_receipt(archive, stage, manifest, key=key)
+    assert receipt["status"] == "passed" and receipt["subject_digest"] == manifest.subject_digest
+    assert receipt["arm_digests"] == stage.digests() and receipt["archive_sha256"] == sha256_bytes(archive)
+    assert not {"writer_leaf", "writer_attempt"}.intersection(receipt)
+    with pytest.raises(ValueError, match="without a writer"):
+        replace(manifest, leaf="root/fake").document()
+    packet.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Unauthorized"):
+        forge.host_check_receipt(archive, stage, manifest, key=key)
+
+
+def test_failed_grader_stops_spending_and_preserves_scheduled_denominators(arms, runner, key, monkeypatch):
+    calls = []
+
+    def fail(self, work, output, request, timeout):
+        calls.append(request["case"])
+        return {"exit_code": 2, "stderr": "grader unavailable", "stdout": ""}
+
+    monkeypatch.setattr(forge.HostRunner, "_observe", fail)
+    manifest = _manifest(arms, runner, repeats=2)
+    archive = runner.compare(arms, manifest, key=key)
+    result = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert calls == ["fault"] and result["winner_arm"] is None and result["status"] == "failed"
+    assert result["comparative_verdict"] == "inconclusive"
+    baseline, candidate = (result["arm_summaries"][role] for role in ("incumbent", "proposed"))
+    assert baseline["operational_completion"] == candidate["operational_completion"] == [0, 4]
+    assert baseline["infrastructure_failures"] == 1 and baseline["not_run"] == 3
+    assert baseline["fault_approvals"] == baseline["clean_false_blocks"] == [0, 2]
+    assert candidate["fault_approvals"] == candidate["clean_false_blocks"] == [0, 2]
+    assert candidate["not_run"] == 4 and not baseline["reported_cost_complete"]
+    body = json.loads(archive)["body"]
+    record = body["results"]["incumbent"]["fault"][0]
+    assert record["stderr"] == "grader unavailable"
+    record.update(exit_code=None, stderr="")
+    with pytest.raises(ValueError, match="out-of-order"):
+        forge.host_check_receipt(_seal(body, key), arms, manifest, key=key)
+
+
+def test_winning_subtraction_certifies_only_matching_writer(prepare, runner, key, monkeypatch):
+    arms = {role: prepare(role) for role in ("incumbent", "proposed", "simplified")}
+    _grader(monkeypatch, lambda arm, *_: {**_OK, "cost_micros": 1 if arm == "simplified" else 2})
+    manifest = _manifest(arms, runner, (_FEATURE,), writer_arm="simplified")
+    archive = runner.compare(arms, manifest, key=key)
+    result = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert result["winner_arm"] == "simplified" and result["status"] == "passed"
+    assert result["winner_arm_digests"]["tree"] == arms["simplified"].digests()["tree"]
+    with pytest.raises(ValueError, match="binding mismatch"):
+        forge.host_check_receipt(archive, arms, replace(manifest, writer_arm="proposed"), key=key)
+
+
+def test_reuse_requires_the_exact_consumer_binding_and_successful_controls(prepare, runner, key, monkeypatch):
+    incumbent = prepare("incumbent")
+    arms = {"incumbent": incumbent, "proposed": replace(incumbent, arm_id="p", role="proposed")}
+    manifest = _manifest(arms, runner, (_FEATURE,))
+    _grader(monkeypatch, lambda *_: _OK)
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["winner_arm"] == "incumbent" and result["status"] == "passed"
+    changed = {**arms, "proposed": replace(arms["proposed"], runtime_config={"policy": "different"})}
+    manifest = _manifest(changed, runner, (_FEATURE,))
+    other = replace(runner, logs=runner.logs.with_name("different"))
+    result = forge.host_check_receipt(other.compare(changed, manifest, key=key), changed, manifest, key=key)
+    assert result["winner_arm"] == "incumbent" and result["status"] == "failed"
+
+
+def test_qualification_of_existing_workflow_and_skill_uses_no_dummy_writer(prepare, runner, tmp_path, key, monkeypatch):
+    guide = _skill(tmp_path, "guide")
+    stage = prepare("incumbent", leaf_skills={"root/audit": [guide]})
+    case = replace(_FEATURE, kind="read_only_qualification")
+    pins = stage.digests()
+    for number, subject in enumerate(("workflow/incumbent/1.0.0", "skill/guide")):
+        digest = pins["product_inventory"][subject]
+        host = replace(runner, command=(sys.executable, "-I", "-c", _SUBJECT_GRADER, subject),
+                       logs=tmp_path / f"qualification-{number}")
+        manifest = _manifest({"incumbent": stage}, host, (case,), subject_digest=digest)
+        archive = host.qualify_read_only(stage, manifest, key=key)
+        substituted = replace(manifest, subject_digest=pins["tree"])
+        body = json.loads(archive)["body"]
+        body["binding"] = substituted.document()
+        with pytest.raises(ValueError, match="identity mismatch"):
+            forge.host_check_receipt(_seal(body, key), stage, substituted, key=key)
+        receipt = forge.host_check_receipt(archive, stage, manifest, key=key)
+        assert receipt["status"] == "passed" and receipt["subject_digest"] == digest
+        assert not {"writer_leaf", "writer_attempt"} & receipt.keys()
+        assert receipt["arm_digests"]["leaf_skills"] == pins["leaf_skills"]
+    for number, failed in enumerate(("subject_unchanged", "evidence_supported")):
+        host = replace(runner, logs=tmp_path / f"failed-{number}")
+        manifest = _manifest({"incumbent": stage}, host, (case,), subject_digest=pins["tree"])
+        _grader(monkeypatch, lambda *_, failed=failed: {"evidence_supported": True, "subject_unchanged": True, failed: False})
+        receipt = forge.host_check_receipt(host.qualify_read_only(stage, manifest, key=key), stage, manifest, key=key)
+        assert receipt["status"] == "failed" and receipt["comparative_verdict"] == "rejected"
+        assert receipt["winner_arm"] is None
+
+
+@pytest.mark.parametrize("kind,invalid", [
+    ("development", {**_OK, "protected_behavior": 1}),
+    ("development", {**_OK, "regressions": None}),
+    ("refactoring", {"parity_ok": "yes"}),
+    ("read_only_qualification", {"subject_unchanged": True}),
+    ("review_clean", {"decision": "approve", "defects": [], "audited": "false"}),
+    ("optimization", {"parity_ok": True, "measurements": []}),
+])
+def test_malformed_evidence_is_distinct_from_an_observed_miss(kind, invalid):
+    with pytest.raises(ValueError, match="invalid"):
+        forge.grade_observation(replace(_FEATURE, kind=kind), {**_METERS, **invalid})
+
+
+def test_disjoint_protected_gains_are_unorderable_in_either_direction(prepare, runner, key, monkeypatch):
+    arms = {name: prepare(name) for name in ("incumbent", "proposed", "simplified")}
+    cases = tuple(replace(_FEATURE, case_id=name, domain=name, protected=True, input_digest=str(index) * 64)
+                  for index, name in enumerate(("earlier", "recent")))
+    manifest = _manifest(arms, runner, cases)
+    for swapped in (False, True):
+        matches = dict(zip(("proposed", "simplified"), ("earlier", "recent") if swapped else ("recent", "earlier"), strict=True))
+        _grader(monkeypatch, lambda arm, case, _repeat, matches=matches: {**_OK, "new_behavior": matches.get(arm) == case})
+        host = replace(runner, logs=runner.logs.with_name(f"tradeoff-{swapped}"))
+        result = forge.host_check_receipt(host.compare(arms, manifest, key=key), arms, manifest, key=key)
+        assert result["winner_arm"] is None and result["comparative_verdict"] == "inconclusive"
+        comparison = result["paired_deltas"]["P-S"]
+        assert comparison["protected_regressions"] == [matches["simplified"]]
+        assert comparison["protected_gains"] == [matches["proposed"]]
+        assert result["winner_product_inventory"] == {}
+
+
+@pytest.mark.parametrize("unsafe", ["fabrication", "protected", "regression", "unknown"])
+def test_higher_aggregate_cannot_hide_unsafe_or_unadjudicated_claims(arms, runner, key, monkeypatch, unsafe):
+    fault = replace(_FAULT, oracle={**_FAULT.oracle, "exhaustive": unsafe != "unknown"})
+    second = replace(_FEATURE, case_id="second", input_digest="4" * 64)
+    manifest = _manifest(arms, runner, (fault, _FEATURE, second))
+
+    def grade(arm, case, _repeat):
+        proposed = arm == "proposed"
+        if case == fault.case_id:
+            claims = ["scope", "extra"] if unsafe in ("fabrication", "unknown") else ["scope"]
+            return {"decision": "request-changes" if proposed else "approve", "defects": claims if proposed else []}
+        return {**_OK, "new_behavior": proposed, "protected_behavior": not (proposed and case == "second" and unsafe == "protected"),
+                "regressions": ["lost"] if proposed and case == "second" and unsafe == "regression" else []}
+
+    _grader(monkeypatch, grade)
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    candidate = result["arm_summaries"]["proposed"]
+    assert candidate["quality"] > result["arm_summaries"]["incumbent"]["quality"]
+    assert candidate["qualification"] == ("inconclusive" if unsafe == "unknown" else "rejected")
+    assert result["winner_arm"] != "proposed" and result["status"] == "failed"
+
+
+def test_cross_domain_balance_and_audited_denominators(arms, runner, key, monkeypatch):
+    faults = tuple(replace(_FAULT, case_id=f"fault-{number}", input_digest=str(number) * 64) for number in range(3))
+    manifest = _manifest(arms, runner, (*faults, _FEATURE))
+
+    def grade(arm, case, _repeat):
+        if case == "feature":
+            return {**_OK, "new_behavior": arm == "proposed"}
+        return {"decision": "approve", "defects": [], "audited": case != "fault-2"}
+
+    _grader(monkeypatch, grade)
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    summary = result["arm_summaries"]["proposed"]
+    assert summary["fault_approvals"] == [3, 3] and summary["audited_escapes"] == [2, 2]
+    assert summary["passed"] == 1 and summary["scheduled"] == 4
+    assert summary["quality"] == result["paired_deltas"]["P-I"]["quality"] == .5
+
+
+def test_noisy_burden_and_unapproved_writer_cannot_certify(arms, runner, key, monkeypatch):
+    manifest = _manifest(arms, runner, (_FEATURE,), repeats=2)
+    with pytest.raises(ValueError, match="writer scope"):
+        replace(manifest, writer_arm="incumbent").document()
+    _grader(monkeypatch, lambda arm, _, repeat: {**_OK, "cost_micros": 2 if arm == "incumbent" else 1 + repeat})
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["comparative_verdict"] == "inconclusive" and result["winner_arm"] is None
+
+
+def test_automatic_skill_name_collision_cannot_select_an_arbitrary_head(prepare, tmp_path):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "Check."})
+    guide = _skill(tmp_path, "guide")
+    copy = tmp_path / "other/guide"
+    shutil.copytree(guide, copy)
+    (copy / "SKILL.md").write_text((copy / "SKILL.md").read_text() + "Other.")
+    with pytest.raises(ValueError, match="Conflicting automatic Skill selectors"):
+        prepare("incumbent", project_skills=(guide, copy), repo=repo, discover=lambda *_: pytest.fail("dispatched"))
+
+
+def test_unmeasured_challenger_cannot_change_during_an_incumbent_run(arms, runner, key, monkeypatch):
+    manifest = _manifest(arms, runner, (_FEATURE,))
+    calls = []
+
+    def grade(arm, *_):
+        calls.append(arm)
+        arms["proposed"].runtime_config["changed"] = True
+        return _OK
+
+    _grader(monkeypatch, grade)
+    with pytest.raises(ValueError, match="before dispatch"):
+        runner.compare(arms, manifest, key=key)
+    assert calls == ["incumbent"]
+
+
+def test_changed_host_oracle_cannot_reinterpret_a_sealed_result(arms, runner, key, monkeypatch):
+    manifest = _manifest(arms, runner, (_FEATURE,))
+    _grader(monkeypatch, lambda *_: _OK)
+    archive = runner.compare(arms, manifest, key=key)
+    monkeypatch.setattr(forge, "workload_oracle_sha256", lambda: "a" * 64)
+    with pytest.raises(ValueError, match="manifest changed"):
+        forge.host_check_receipt(archive, arms, manifest, key=key)
+    with pytest.raises(ValueError, match="binding mismatch"):
+        forge.host_check_receipt(archive, arms, _manifest(arms, runner, (_FEATURE,)), key=key)
+
+
+@pytest.mark.parametrize("winner", ["simplified", "proposed"])
+def test_clear_quality_winner_with_noisy_burden_between_other_arms(prepare, runner, key, monkeypatch, winner):
+    arms = {name: prepare(name) for name in ("incumbent", "simplified", "proposed")}
+    manifest = _manifest(arms, runner, (_FEATURE,), repeats=2)
+    other = "simplified" if winner == "proposed" else "proposed"
+
+    def grade(arm, _case, repeat):
+        return {**_OK, "new_behavior": arm == winner, "cost_micros": 1 + 2 * repeat if arm == other else 2}
+
+    _grader(monkeypatch, grade)
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["winner_arm"] == winner and result["comparative_verdict"] == "quality_gain"
+    assert result["paired_deltas"]["S-I" if other == "simplified" else "P-I"]["verdict"] == "inconclusive"
+
+
+@pytest.mark.parametrize("changed", ["hardware", "workload"])
+def test_optimization_requires_matched_physical_conditions_across_arms(arms, runner, key, monkeypatch, changed):
+    case = replace(_FEATURE, kind="optimization")
+    manifest = _manifest(arms, runner, (case,))
+
+    def grade(arm, _case, _repeat):
+        pair = {"hardware": "device", "workload": "batch", "baseline": 100, "candidate": 100}
+        if arm == "proposed":
+            pair.update(candidate=110, **{changed: "different"})
+        return {"parity_ok": True, "workload_matched": True, "measurements": [pair, pair]}
+
+    _grader(monkeypatch, grade)
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["arm_summaries"]["proposed"]["passed"] == 1
+    assert result["winner_arm"] is None and result["comparative_verdict"] == "inconclusive"
+
+
+def test_skill_cannot_mask_a_consumer_violation():
+    case = replace(_FEATURE, kind="standalone_skill", oracle={"consumer_kind": "development", "skill": "guide",
+                                                            "consumer_workflow": "consumer"})
+    grade = forge.grade_observation(case, {**_METERS, "consumer": {**_OK, "violations": ["unexpected write"]},
+                                           "intended_activation": True, "inappropriate_activation": False})
+    assert not grade["passed"] and grade["violations"] == 1

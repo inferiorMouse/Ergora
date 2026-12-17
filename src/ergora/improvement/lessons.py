@@ -240,8 +240,6 @@ def _request(evidence, selected):
             "run_id": evidence["run_id"], "evidence_sha256": evidence["evidence_sha256"],
             "signal": {k: signal[k] for k in ("source", "category", *fields[signal["category"]])},
             "applicability": evidence["repo_scope"]["applicability"].copy(),
-            "passes": ["Check architecture and duplication, agent friction and measurement honesty against the original observation.",
-                       "Test the proposed cause. Would removing an assumption or mechanism explain the observation?"],
             "response_contract": {"evidence_sha256": evidence["evidence_sha256"],
                                   "selected_fact": [signal["category"], None]}}
 

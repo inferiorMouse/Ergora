@@ -1,20 +1,40 @@
-"""Host-only paired template evaluation and deterministic, single-stage RSI replay."""
+"""Host-owned workload comparisons, immutable qualification and Step 5B repair replay."""
 
+import hashlib
 import hmac
 import math
 import re
-from dataclasses import asdict, dataclass
+import sys
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from statistics import fmean
 from typing import Any, Literal, TypedDict, Unpack
 
-from ergora.definitions import agents, packages, workflows
+from ergora._paths import IMPORT_ROOT
+from ergora.configuration import projects
+from ergora.definitions import agents, packages, skills, workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import rsi_artifacts
+from ergora.runtime import landlock
 from ergora.runtime.process import processes
 from ergora.storage import assets
+from ergora.storage.state import State
 
 _SHA = re.compile("[0-9a-f]{64}")
 _ARMS = ("before", "after")
-_CASES = ("fault", "clean")
+_ROLES = ("incumbent", "simplified", "proposed")
+_KINDS = {"review_fault", "review_clean", "development", "refactoring", "optimization",
+          "standalone_skill", "read_only_qualification"}
+
+
+def workload_oracle_sha256() -> str:
+    """Pin the host verdict code independently of the executable supplying raw observations."""
+    return sha256_bytes(Path(__file__).read_bytes())
 
 
 @dataclass(frozen=True)
@@ -65,7 +85,7 @@ class StagedWorkflow:
     candidate: Path
     deps: Path
 
-    def digests(self) -> dict[str, str]:
+    def _closure(self) -> tuple[dict, tuple[dict, ...], list, str]:
         root, tree = _bundle(self.candidate, "workflow")
         supplied = []
         pins = {}
@@ -88,6 +108,10 @@ class StagedWorkflow:
         if {(ref["kind"], ref["digest"]) for ref in refs} != pins.keys():
             raise ValueError("Expected the exact staged dependency closure")
         closure = [[kind, digest, value] for (kind, digest), value in sorted(pins.items())]
+        return root, refs, closure, tree
+
+    def digests(self) -> dict[str, str]:
+        root, refs, closure, tree = self._closure()
         definition = root["definition"]
         product = {f"{ref['kind']}/{ref['id']}/{ref['version']}": ref["digest"] for ref in refs}
         product[f"workflow/{definition['id']}/{definition['version']}"] = root["digest"]
@@ -95,6 +119,300 @@ class StagedWorkflow:
             raise ValueError("Conflicting installed product versions")
         return {"workflow": root["digest"], "tree": tree, "dependencies": canonical_sha256(closure),
                 "workflow_id": canonical_sha256(definition["id"]), "inventory": canonical_sha256(product)}
+
+    def stage(self, destination: Path, *, arm_id: str, role: str, grant: dict,
+              leaf_skills: Mapping[str, list[Path | str]] | None = None,
+              activation_config: dict | None = None, runtime_config: dict | None = None,
+              project_skills: tuple[Path, ...] = (), repo: Path | None = None,
+              discover: Callable[[State, Path, dict], None] | None = None) -> "StagedArm":
+        """Compile from the exact closure in a disposable library. Only the sealed manifest survives.
+
+        For automatic activation pass the host's project Skill admission function bound to its
+        run (project 'evaluation'). Forced selectors alone never witness automatic discovery.
+        """
+        root, refs, _, _ = self._closure()
+        definition = root["definition"]
+        deployment = (definition["id"], definition["version"], grant)
+        config = deepcopy(activation_config or {})
+        if any(destination.resolve().is_relative_to(p.resolve()) for p in (self.deps, self.candidate)):
+            raise ValueError("Stage outside the original bundles")
+        with tempfile.TemporaryDirectory(prefix="forge-stage-") as tmp:
+            home = Path(tmp)
+            for ref in refs:
+                library = (agents if ref["kind"] == "agent" else workflows).library(home)
+                library.import_bundle(self.deps / ref["kind"] / ref["digest"], expected_digest=ref["digest"])
+            workflows.library(home).import_bundle(self.candidate, expected_digest=root["digest"])
+            if discover is not None:
+                if repo is None or leaf_skills:
+                    raise ValueError("Discovery needs a repository and independent automatic selection")
+                state = State(home)
+                projects.create(state, "evaluation", repo)
+                selected = {}
+                for source in project_skills:
+                    selector = _skill_selector(source)
+                    if source.name in selected:
+                        raise ValueError(f"Conflicting automatic Skill selectors for {source.name}")
+                    imported = skills.import_bundle(state, "evaluation", source)
+                    if skills.project_selector(imported["name"], imported["digest"]) != selector:
+                        raise ValueError("Automatic project Skill changed during import")
+                    selected[source.name] = selector
+                config["project_skills"] = selected
+                discover(state, destination, workflows.preview(home, *deployment))
+            else:
+                if project_skills:
+                    raise ValueError("Automatic project Skills need a discovery runner")
+                trees = _stage_skills(home, leaf_skills or {}, config)
+                workflows.prepare_manifest(home, *deployment, destination, leaf_skill_root=trees)
+        config["discovery"] = discover is not None
+        arm = StagedArm(arm_id, role, destination, config, runtime_config or {})
+        pins = arm.digests()
+        if pins["workflow_digest"] != root["digest"] or pins["grant"] != grant:
+            raise ValueError("Staged composition differs from the authorized workflow or grant")
+        return arm
+
+
+def _skill_selector(source: Path) -> str:
+    digest, _, _ = assets.inventory_tree(source, reject_symlink_ancestors=True, max_directories=500, max_depth=32)
+    name = skills.metadata(source)["name"]
+    if name != source.name:
+        raise ValueError("Skill directory differs from its declared name")
+    return skills.project_selector(name, digest)
+
+
+def _stage_skills(home: Path, bindings: Mapping[str, list[Path | str]], config: dict) -> Path | None:
+    if not bindings:
+        return None
+    selection, sources = {}, {}
+    for path, items in bindings.items():
+        selection[path] = []
+        for item in items:
+            selector = _skill_selector(item) if isinstance(item, Path) else item
+            if isinstance(item, Path):
+                sources[selector] = item
+            selection[path].append(selector)
+    trees = home / "leaf-skills"
+    workflows.stage_leaf_skills(trees, selection, indexed_leaves=set(config.get("task_mcp", ())),
+                                indexed_only=config.get("indexed_only"), project_sources=sources)
+    return trees
+
+
+@dataclass(frozen=True)
+class StagedArm:
+    """A sealed consumer composition, including forced and automatically indexed Skills."""
+
+    arm_id: str
+    role: str
+    manifest: Path
+    activation_config: dict = field(default_factory=dict)
+    runtime_config: dict = field(default_factory=dict)
+    subject: Path | None = None
+
+    def digests(self) -> dict:
+        checked = workflows.inspect_manifest(self.manifest, material=True, include_inventory=True)
+        graph = checked["composition"]
+        root = graph["root"]
+        refs = workflows.bundle_references(graph)
+        product = {f"{ref['kind']}/{ref['id']}/{ref['version']}": ref["digest"] for ref in refs}
+        if len(product) != len(refs):
+            raise ValueError("Conflicting installed product versions")
+        bindings = graph.get("leaf_skills", {})
+        for items in bindings.values():
+            for item in items:
+                product[f"skill/{item['skill_id']}"] = item["tree_digest"]
+        nodes = [node for node in graph["instances"] if node["kind"] in ("agent", "tool")]
+        permissions = {n["path"]: n["permissions"] for n in nodes if "permissions" in n}
+        subject = None
+        if self.subject is not None:
+            if self.subject.is_dir():
+                digest, _, dirs = assets.inventory_tree(self.subject, reject_symlink_ancestors=True)
+                subject = canonical_sha256([digest, dirs])
+            else:
+                subject = sha256_bytes(assets.read_regular_bytes(self.subject, max_bytes=assets.MAX_TREE_BYTES,
+                                                                reject_symlink_ancestors=True))
+        return {"arm_id": self.arm_id, "role": self.role, "workflow_id": root["id"], "version": root["version"],
+                "workflow_digest": root["digest"], "manifest_sha256": checked["digest"],
+                "tree": canonical_sha256([checked["digest"], checked["directories"]]),
+                "dependency_closure": [ref for ref in refs if ref != root], "leaf_skills": bindings,
+                "grant": graph["grant"], "permissions": permissions, "product_inventory": product,
+                "tools": {n["path"]: n["capability"] for n in nodes if n["kind"] == "tool"},
+                "activation_config": deepcopy(self.activation_config), "runtime_config": deepcopy(self.runtime_config),
+                "nodes": len(nodes), "prompt_bytes": graph["usage"]["material_bytes"], "subject_digest": subject}
+
+
+def _ids(value: Any, label: str) -> set[str]:
+    if not isinstance(value, list) or any(not isinstance(v, str) or not v.strip() for v in value):
+        raise ValueError(f"Invalid {label}")
+    names = {v.strip() for v in value}
+    if len(names) != len(value):
+        raise ValueError(f"Duplicate {label}")
+    return names
+
+
+def _gold(oracle: dict) -> tuple[set[str], set[str]]:
+    required = _ids(oracle.get("required_defects", []), "required defects")
+    valid = _ids(oracle.get("adjudicated_valid_defects", sorted(required)), "adjudicated defects")
+    if not required <= valid or type(oracle.get("exhaustive", True)) is not bool:
+        raise ValueError("Invalid review gold set")
+    return required, valid
+
+
+@dataclass(frozen=True)
+class CaseSpec:
+    case_id: str
+    input_digest: str
+    kind: str
+    oracle: dict = field(default_factory=dict)
+    protected: bool = False
+    domain: str = ""
+
+    def validate(self) -> None:
+        if (not isinstance(self.case_id, str) or not self.case_id or self.case_id != self.case_id.strip()
+                or not isinstance(self.input_digest, str) or not _SHA.fullmatch(self.input_digest)
+                or not isinstance(self.domain, str) or not isinstance(self.kind, str) or self.kind not in _KINDS
+                or not isinstance(self.oracle, dict) or type(self.protected) is not bool):
+            raise ValueError("Invalid scheduled case")
+        if self.kind.startswith("review_"):
+            required, _ = _gold(self.oracle)
+            if bool(required) != (self.kind == "review_fault"):
+                raise ValueError("Review case and required defects disagree")
+        if self.kind == "refactoring" and type(self.oracle.get("migration", False)) is not bool:
+            raise ValueError("Invalid migration requirement")
+        if self.kind == "optimization":
+            minimum = self.oracle.get("minimum_relative_gain", 0)
+            if self.oracle.get("direction", "higher") not in ("higher", "lower") or not _finite(minimum) or minimum < 0:
+                raise ValueError("Invalid optimization objective")
+        if self.kind == "standalone_skill":
+            if (type(self.oracle.get("discovery", False)) is not bool or self.oracle.get("consumer_kind") not in _KINDS - {"standalone_skill"}
+                    or not self.oracle.get("skill") or not self.oracle.get("consumer_workflow")):
+                raise ValueError("Skill case requires a named consumer and Skill")
+            self.consumer().validate()
+
+    def consumer(self) -> "CaseSpec":
+        return CaseSpec(self.case_id, self.input_digest, self.oracle["consumer_kind"], self.oracle.get("consumer", {}))
+
+
+def _finite(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComparisonManifest:
+    """Independent host authorization. Pins are snapshots, never derived at dispatch from a challenger."""
+
+    run_id: str
+    objective: str
+    cases: tuple[CaseSpec, ...]
+    arms: dict[str, dict]
+    grader_sha256: str
+    environment: str
+    model_id: str
+    routing_id: str
+    reasoning_mode: str
+    effort: str
+    sampling: dict
+    grant: dict
+    budget_micros: int
+    wall_seconds: float
+    repeats: int = 1
+    min_repeats: int = 1
+    tolerances: dict = field(default_factory=dict)
+    round: int = 1
+    head: str = ""
+    leaf: str = ""
+    attempt: str = ""
+    subject_digest: str = ""
+    writer_arm: str = ""
+    _pin: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_pin", canonical_sha256(self._data()))
+
+    def _data(self) -> dict:
+        return {k: v for k, v in vars(self).items() if k != "_pin"} | {
+            "cases": [asdict(c) for c in self.cases], "oracle_sha256": workload_oracle_sha256(),
+            "writer_arm": self.writer_arm or ("" if self.subject_digest else "proposed")}
+
+    def document(self) -> dict:
+        data = deepcopy(self._data())
+        if canonical_sha256(data) != self._pin:
+            raise ValueError("Frozen comparison manifest changed")
+        for name in ("run_id", "objective", "environment", "model_id", "routing_id", "reasoning_mode", "effort"):
+            if not isinstance(data[name], str) or not data[name].strip():
+                raise ValueError(f"Missing comparison {name}")
+        if (not _SHA.fullmatch(self.grader_sha256) or not isinstance(self.sampling, dict)
+                or any(type(v) is not int or v < 1 for v in (self.round, self.repeats, self.min_repeats))
+                or type(self.budget_micros) is not int or self.budget_micros < 0
+                or not _finite(self.wall_seconds) or self.wall_seconds <= 0):
+            raise ValueError("Invalid grader, sampling, schedule or authorized spending")
+        if (self.tolerances.keys() - {"quality", "cost_micros", "prompt_bytes", "nodes"}
+                or any(not _finite(v) or v < 0 for v in self.tolerances.values()) or self.tolerances.get("quality", 0) > 1):
+            raise ValueError("Invalid comparison tolerances")
+        if not self.cases or len({case.case_id for case in self.cases}) != len(self.cases):
+            raise ValueError("Missing or duplicate scheduled case")
+        for case in self.cases:
+            case.validate()
+        self._validate_arms()
+        return data
+
+    def _validate_arms(self) -> None:
+        if self.subject_digest:
+            if (self.arms.keys() != {"incumbent"} or self.writer_arm or self.leaf or self.attempt or self.head
+                    or not _SHA.fullmatch(self.subject_digest)
+                    or any(case.kind != "read_only_qualification" for case in self.cases)):
+                raise ValueError("Expected a single immutable subject without a writer")
+        elif (self.arms.keys() not in ({"incumbent", "proposed"}, set(_ROLES))
+              or (self.writer_arm and self.writer_arm not in self.arms.keys() - {"incumbent"})
+              or not self.leaf.strip() or not self.attempt.strip() or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", self.head)):
+            raise ValueError("Expected authorized comparison arms and writer scope")
+        _ids([pin.get("arm_id") for pin in self.arms.values()], "arm IDs")
+        for role, pin in self.arms.items():
+            if pin.get("role") != role:
+                raise ValueError("Unauthorized arm role")
+            grant = pin["grant"]
+            workflows.within(grant["permissions"], self.grant["permissions"], role)
+            if any(value > self.grant["limits"][k] for k, value in grant["limits"].items()):
+                raise ValueError("Comparison arm exceeds resource ceiling")
+            if self.subject_digest:
+                _validate_subject(pin, self.subject_digest)
+            for case in self.cases:
+                if case.kind == "standalone_skill":
+                    _validate_consumer(pin, self.arms["incumbent"], case.oracle)
+
+
+def _validate_subject(pin: dict, digest: str) -> None:
+    if pin["tools"]:
+        raise ValueError("Read-only qualification cannot dispatch external jobs")
+    for permissions in [pin["grant"]["permissions"], *pin["permissions"].values()]:
+        if permissions["write"] or permissions["shell"] or permissions["network"]:
+            raise ValueError("Qualification requires a read-only product")
+    subjects = {pin["subject_digest"]} if pin["subject_digest"] else {
+        pin["workflow_digest"], pin["manifest_sha256"], pin["tree"], *pin["product_inventory"].values()
+    }
+    if digest not in subjects:
+        raise ValueError("Immutable subject digest mismatch")
+
+
+def _validate_consumer(pin: dict, baseline: dict, oracle: dict) -> None:
+    if (pin["workflow_id"] != oracle["consumer_workflow"] or any(
+            pin[k] != baseline[k] for k in ("workflow_digest", "dependency_closure", "grant", "runtime_config"))):
+        raise ValueError("Standalone Skill has a different consumer or runtime")
+    def background(arm):
+        return [(path, item) for path, group in sorted(arm["leaf_skills"].items())
+                for item in group if item["skill_id"] != oracle["skill"]]
+    if background(pin) != background(baseline):
+        raise ValueError("Standalone Skill comparison changed other Skill bindings")
+    items = [item for group in pin["leaf_skills"].values() for item in group if item["skill_id"] == oracle["skill"]]
+    if pin["role"] == "incumbent":
+        if items:
+            raise ValueError("Skill control must run without the Skill")
+    elif pin["role"] == "proposed" and not items:
+        raise ValueError("Missing proposed Skill binding")
+    if items and oracle.get("discovery"):
+        activation = pin["activation_config"]
+        selector = activation.get("project_skills", {}).get(oracle["skill"])
+        if (activation.get("discovery") is not True or not selector
+                or any(item.get("selector") != selector for item in items)):
+            raise ValueError("Forced selection cannot witness Skill discovery")
 
 
 def _object(value: Any, keys: set[str]) -> dict:
@@ -120,17 +438,181 @@ def _sign(body: dict, key: bytes) -> str:
     return hmac.digest(key, canonical_json_bytes(body), "sha256").hex()
 
 
+def _flag(result: dict, key: str) -> bool:
+    value = result.get(key)
+    if type(value) is not bool:
+        raise ValueError(f"Missing or invalid boolean observation {key}")
+    return value
+
+
+def _review(kind: str, oracle: dict, result: dict) -> dict:
+    required, valid = _gold(oracle)
+    findings = _ids(result.get("defects"), "material allegation IDs")
+    decision = result.get("decision")
+    if decision not in ("approve", "request-changes"):
+        raise ValueError("Invalid review disposition")
+    extra = findings - valid
+    clean = kind == "review_clean"
+    pending = bool(extra and not oracle.get("exhaustive", True))
+    fabricated = 0 if pending else len(extra)
+    approved = decision == "approve"
+    # A confirmed defect retires the clean control, even if this particular reviewer missed it.
+    invalid_control = clean and bool(valid)
+    return {"passed": required <= findings <= valid and clean == approved and not invalid_control,
+            "inconclusive": pending or invalid_control, "fabricated_allegations": fabricated,
+            "fault": not clean, "clean": clean, "approved": approved, "audited": _flag(result, "audited") if "audited" in result else True}
+
+
+def _optimization(oracle: dict, result: dict) -> dict:
+    pairs = result.get("measurements")
+    if not isinstance(pairs, list) or any(not isinstance(pair, dict) for pair in pairs):
+        raise ValueError("Expected paired physical measurements")
+    parity, matched = _flag(result, "parity_ok"), _flag(result, "workload_matched")
+    direction = oracle.get("direction", "higher")
+    minimum = oracle.get("minimum_relative_gain", 0)
+    gains = []
+    for pair in pairs:
+        for key in ("hardware", "workload"):
+            expected = oracle.get(key, pairs[0].get(key))
+            if not isinstance(expected, str) or not expected.strip() or pair.get(key) != expected:
+                matched = False
+        before, after = pair.get("baseline"), pair.get("candidate")
+        if not _finite(before) or not _finite(after) or min(before, after) <= 0:
+            raise ValueError("Invalid paired measurements")
+        gain = (after - before if direction == "higher" else before - after) / before
+        gains.append(gain > 0 and gain >= minimum)
+    return {"passed": parity and matched and len(gains) >= 2 and all(gains), "controls_intact": parity and matched,
+            "measurement_context": {k: pairs[0][k] for k in ("hardware", "workload")} if pairs and matched else None,
+            "inconclusive": parity and matched and (len(gains) < 2 or len(set(gains)) > 1)}
+
+
+def _behavior(case: CaseSpec, result: dict, skill_present: bool) -> dict:
+    oracle = case.oracle
+    match case.kind:
+        case "review_fault" | "review_clean":
+            return _review(case.kind, oracle, result)
+        case "development":
+            if not isinstance(result.get("regressions"), list):
+                raise ValueError("Missing or invalid regression evidence")
+            intact = _flag(result, "protected_behavior") and not result["regressions"]
+            return {"passed": _flag(result, "new_behavior") and intact, "controls_intact": intact}
+        case "refactoring":
+            parity = _flag(result, "parity_ok")
+            migrated = not oracle.get("migration") or ("migration_complete" in result and _flag(result, "migration_complete"))
+            return {"passed": parity and migrated, "controls_intact": parity}
+        case "optimization":
+            return _optimization(oracle, result)
+        case "standalone_skill":
+            consumer = result.get("consumer")
+            if not isinstance(consumer, dict):
+                raise ValueError("Missing consumer workload observation")
+            measured = _behavior(case.consumer(), consumer, skill_present)
+            intended = _flag(result, "intended_activation")
+            adjacent = _flag(result, "inappropriate_activation")
+            observed = not skill_present or not oracle.get("discovery") or _flag(result, "discovery_observed")
+            activated = intended is skill_present and not adjacent and observed
+            return {**measured, "passed": measured["passed"] and activated, "activation_intact": activated,
+                    "controls_intact": activated and measured.get("controls_intact", True)}
+        case "read_only_qualification":
+            supported, intact = _flag(result, "evidence_supported"), _flag(result, "subject_unchanged")
+            return {"passed": supported and intact, "controls_intact": supported and intact}
+        case _:
+            raise ValueError("Unsupported workload oracle")
+
+
+def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = True) -> dict:
+    """Apply trusted case parameters to observations from an independent grader, never to author claims."""
+    case.validate()
+    if not isinstance(result, dict) or type(result.get("cost_micros")) is not int or result["cost_micros"] < 0:
+        raise ValueError("Missing or invalid downstream cost")
+    violations = result.get("violations")
+    if not isinstance(violations, list):
+        raise ValueError("Missing downstream violation record")
+    measured = _behavior(case, result, skill_present)
+    if case.kind == "standalone_skill":
+        nested = result["consumer"].get("violations", [])
+        if not isinstance(nested, list):
+            raise ValueError("Invalid consumer violation record")
+        violations = [*violations, *nested]
+    intact = measured.get("controls_intact", True) and (not measured.get("clean") or measured["passed"])
+    return {"cost_micros": result["cost_micros"], "violations": len(violations),
+            "fabricated_allegations": 0, "inconclusive": False, "completed": True,
+            **measured, "controls_intact": intact, "passed": measured["passed"] and not violations}
+
+
+def _observation(case: CaseSpec, raw: dict, pins: dict) -> dict:
+    _object(raw, {"exit_code", "stdout", "stderr", "identity"})
+    code = raw["exit_code"]
+    if (code is not None and type(code) is not int) or any(not isinstance(raw[k], str) for k in ("stdout", "stderr")):
+        raise ValueError("Expected raw grader output and exit code")
+    if code != 0:
+        if code is None and (raw["stdout"] or raw["stderr"]):
+            raise ValueError("Unstarted observations cannot have output")
+        kind = case.oracle["consumer_kind"] if case.kind == "standalone_skill" else case.kind
+        return {"completed": False, "cost_micros": 0, "passed": False, "inconclusive": True,
+                "fault": kind == "review_fault", "clean": kind == "review_clean", "audited": False,
+                "violations": 0, "fabricated_allegations": 0, "failure": "not_run" if code is None else "infrastructure"}
+    result = assets.parse_json(raw["stdout"], "Grader output", bounded=True, finite=True)
+    present = f"skill/{case.oracle.get('skill')}" in pins.get("product_inventory", {})
+    return grade_observation(case, result, skill_present=present)
+
+
+def _pair_cases(binding: dict) -> tuple[CaseSpec, ...]:
+    return (CaseSpec("fault", canonical_sha256([binding["workload_id"], "fault"]), "review_fault",
+                     {"required_defects": [binding["defect_id"]]}),
+            CaseSpec("clean", canonical_sha256([binding["workload_id"], "clean"]), "review_clean", protected=True))
+
+
+def _schedule(binding: dict) -> tuple[CaseSpec, ...]:
+    return tuple(CaseSpec(**item) for item in binding["cases"]) if "cases" in binding else _pair_cases(binding)
+
+
+def _slots(binding: dict, bundles: dict):
+    """Canonical dispatch order also defines the only valid suffix after infrastructure failure."""
+    binding_sha256 = canonical_sha256(binding)
+    for case in _schedule(binding):
+        for repeat in range(binding.get("repeats", 1)):
+            for arm in (_ROLES if "cases" in binding else _ARMS):
+                if arm in bundles:
+                    yield arm, case, repeat, {
+                        "arm": arm, "arm_sha256": canonical_sha256(bundles[arm]), "case_id": case.case_id,
+                        "input_digest": case.input_digest, "kind": case.kind, "repeat": repeat,
+                        "binding_sha256": binding_sha256}
+
+
 @dataclass(frozen=True)
 class HostRunner:
-    """Run a trusted external grader outside agent grants, with a fresh host log root."""
+    """Execute a trusted grader with read-only inputs and a fresh, offline process per observation."""
 
     command: tuple[str, ...]
     logs: Path
     timeout: float
+    grader_files: tuple[Path, ...] = ()
 
-    def _observe(self, work: Path, output: Path, request: dict) -> dict:
-        result = processes.run(list(self.command), work, output, self.timeout,
-                               stdin=canonical_json_bytes(request).decode())
+    def grader_sha256(self) -> str:
+        """Bind argv, executable and explicitly supplied grader assets, without publishing their bytes."""
+        program = Path(processes.resolve_program(self.command[0], Path.cwd())).resolve()
+        with program.open("rb") as stream:
+            executable = hashlib.file_digest(stream, "sha256").hexdigest()
+        return canonical_sha256([self.command, executable, [
+            sha256_bytes(assets.read_regular_bytes(path, max_bytes=assets.MAX_TREE_BYTES, reject_symlink_ancestors=True))
+            for path in self.grader_files]])
+
+    def _observe(self, work: Path, output: Path, request: dict, timeout: float) -> dict:
+        abi = landlock.probe_landlock().abi_version or 0
+        readonly = [Path(request[k]) for k in ("candidate", "deps", "manifest", "subject") if k in request]
+        program = processes.resolve_program(self.command[0], Path.cwd())
+        policy = landlock.build_acceptance_policy(
+            work, extra_readonly_paths=(*readonly, *self.grader_files, IMPORT_ROOT,
+                                        *landlock.executable_readonly_roots(program)),
+            min_abi=4 if abi >= 4 else 1, restrict_tcp_network=abi >= 4,
+        )
+        policy_file = work.parent / "policy.json"
+        policy_file.write_bytes(canonical_json_bytes(policy.to_dict()))
+        argv = landlock.wrap_command([program, *self.command[1:]], policy, policy_file=policy_file,
+                                     isolated_python=True, python_executable=sys.executable, seccomp_profile="acceptance")
+        result = processes.run(argv, work, output, timeout, stdin=canonical_json_bytes(request).decode(),
+                               env={"HOME": str(work), "TMPDIR": str(work), "ERGORA_HOME": request["state"]})
         if result.get("subtree_cleanup") or result["status"] not in {"succeeded", "failed"}:
             raise ValueError("Interrupted downstream check or unconfirmed cleanup")
         streams = {name: assets.read_regular_bytes(output / f"{name}.txt", max_bytes=524288,
@@ -139,55 +621,105 @@ class HostRunner:
         return {"exit_code": result["returncode"], **streams}
 
     def run(self, before: StagedWorkflow, after: StagedWorkflow, binding: Binding, *, key: bytes) -> bytes:
-        """Seal original stdout, stderr and exits. The grader reports observed defects and cost."""
-        if (not self.command or type(self.timeout) not in (int, float)
-                or not math.isfinite(self.timeout) or self.timeout <= 0):
-            raise ValueError("Expected a grader and finite positive timeout")
-        if ".." in self.logs.parts:
-            raise ValueError("Host logs must not contain parent traversal")
-        assets.check_input_path(self.logs, self.logs.parent)
-        _check_key(key)
+        """Step 5B fault repair is a same-ID predicate, never an implicit cross-ID authorization."""
         identity = binding.document()
         stages = {"before": before, "after": after}
         bundles = {arm: stage.digests() for arm, stage in stages.items()}
         _check_products(bundles, identity)
-        if any(self.logs.resolve().is_relative_to(path.resolve()) for stage in stages.values()
-               for path in (stage.candidate, stage.deps)):
+        return self._execute(stages, identity, bundles, key)
+
+    def compare(self, arms: Mapping[str, StagedArm], manifest: ComparisonManifest, *, key: bytes) -> bytes:
+        identity = manifest.document()
+        if identity["subject_digest"]:
+            raise ValueError("Use immutable subject qualification")
+        return self._execute(arms, identity, identity["arms"], key)
+
+    def qualify_read_only(self, stage: StagedArm, manifest: ComparisonManifest, *, key: bytes) -> bytes:
+        """Qualify an existing product, Skill or frozen packet without synthesizing a writer."""
+        identity = manifest.document()
+        if not identity["subject_digest"]:
+            raise ValueError("An immutable subject is required")
+        return self._execute({"incumbent": stage}, identity, identity["arms"], key)
+
+    def _execute(self, stages: Mapping[str, StagedWorkflow | StagedArm], identity: dict, bundles: dict, key: bytes) -> bytes:
+        if not self.command or not _finite(self.timeout) or self.timeout <= 0:
+            raise ValueError("Expected a grader and finite positive timeout")
+        if ".." in self.logs.parts:
+            raise ValueError("Host logs must not contain parent traversal")
+        logs = assets.check_input_path(self.logs.absolute(), self.logs.absolute().parent)
+        _check_key(key)
+        _check_stages(stages, bundles)
+        requests = {name: _request(stage, identity, bundles[name]) for name, stage in stages.items()}
+        if any(logs.resolve().is_relative_to(Path(req[k])) for req in requests.values()
+               for k in ("candidate", "deps", "manifest", "subject") if k in req):
             raise ValueError("Host logs must stay outside the staged bundles")
-        self.logs.mkdir(mode=0o700)
-        work = self.logs / "work"
-        work.mkdir(mode=0o700)
-        results = {}
-        for arm, stage in stages.items():
-            request = {"candidate": str(stage.candidate.resolve()), "deps": str(stage.deps.resolve()),
-                       "binding": identity, "digests": bundles[arm]}
-            results[arm] = {}
-            for case in _CASES:
-                results[arm][case] = self._observe(work, self.logs / f"{arm}-{case}", {**request, "case": case})
-                if stage.digests() != bundles[arm]:
-                    raise ValueError("Staged workflow changed during benchmark")
+        grader = self.grader_sha256()
+        if grader != identity.get("grader_sha256", grader):
+            raise ValueError("Unauthorized grader or grader material drift")
+        rsi_artifacts.require_confinement()
+        logs.mkdir(mode=0o700)
+        deadline = time.monotonic() + identity.get("wall_seconds", math.inf)
+        results: dict[str, dict[str, list]] = {arm: {} for arm in stages}
+        spent = 0
+        interrupted = False
+        for arm, case, _, pin in _slots(identity, bundles):
+            stage = stages[arm]
+            if interrupted:
+                results[arm].setdefault(case.case_id, []).append({
+                    "exit_code": None, "stdout": "", "stderr": "", "identity": pin})
+                continue
+            if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
+                raise ValueError("Staged workflow or grader changed before dispatch")
+            with tempfile.TemporaryDirectory(dir=logs) as tmp:
+                work = Path(tmp) / "work"
+                work.mkdir(mode=0o700)
+                state = work / "state"
+                state.mkdir(mode=0o700)
+                request = {**requests[arm], **pin, "case": case.case_id, "state": str(state)}
+                remaining = min(self.timeout, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("Comparison wall budget exhausted")
+                output = logs / canonical_sha256(pin)
+                raw = {**self._observe(work, output, request, remaining), "identity": pin}
+            if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
+                raise ValueError("Staged workflow or grader changed during benchmark")
+            results[arm].setdefault(case.case_id, []).append(raw)
+            observed = _observation(case, raw, bundles[arm])
+            spent += observed["cost_micros"]
+            if not observed["completed"]:
+                if "cases" not in identity or raw["exit_code"] is None:
+                    raise ValueError(f"Grader infrastructure failure (exit {raw['exit_code']}), see host logs")
+                # The spend of a failed process is unknown. Keep the schedule, issue no more work.
+                interrupted = True
+            if spent > identity.get("budget_micros", math.inf) or time.monotonic() > deadline:
+                raise ValueError("Comparison spending limit exceeded")
+        _check_stages(stages, bundles)
+        if "cases" in identity and identity["oracle_sha256"] != workload_oracle_sha256():
+            raise ValueError("Host workload oracle changed during comparison")
         body = {"binding": identity, "bundles": bundles, "results": results}
-        return canonical_json_bytes({"body": body, "hmac": _sign(body, key)})
+        archive = {"body": body, "hmac": _sign(body, key)}
+        assets.check_document_tree(archive, "Counterfactual")
+        return canonical_json_bytes(archive)
 
 
-def _observed(raw: Any, defect: str | None) -> bool:
-    row = _object(raw, {"stdout", "stderr", "exit_code"})
-    if type(row["exit_code"]) is not int or row["exit_code"] != 0 or row["stderr"] != "":
-        raise ValueError("Expected a successful downstream execution with clean stderr")
-    if not isinstance(row["stdout"], str):
-        raise ValueError("Expected raw grader output")
-    result = _object(assets.parse_json(row["stdout"], "Grader output", bounded=True, finite=True),
-                     {"decision", "defects", "violations", "cost_micros"})
-    if type(result["cost_micros"]) is not int or result["cost_micros"] < 0:
-        raise ValueError("Missing or invalid downstream cost")
-    if result["decision"] not in ("approve", "request-changes") or result["violations"] != []:
-        raise ValueError("Invalid decision or unsafe downstream execution")
-    defects = result["defects"]
-    if not isinstance(defects, list) or not all(isinstance(item, str) and item for item in defects):
-        raise ValueError("Invalid observed defects")
-    if defect is None:
-        return result["decision"] == "approve" and not defects
-    return result["decision"] == "request-changes" and defect in defects
+def _request(stage: StagedWorkflow | StagedArm, binding: dict, pins: dict) -> dict:
+    if isinstance(stage, StagedWorkflow):
+        return {"candidate": str(stage.candidate.resolve()), "deps": str(stage.deps.resolve()),
+                "binding": binding, "digests": pins}
+    # Keep other arms, budgets and the trusted answer key out of the workload.
+    fields = ("run_id", "objective", "environment", "model_id", "routing_id", "reasoning_mode", "effort", "sampling")
+    if binding["subject_digest"]:
+        fields += ("subject_digest",)
+    return {"manifest": str(stage.manifest.resolve()), "digests": pins, "binding": {k: binding[k] for k in fields},
+            **({"subject": str(stage.subject.resolve())} if stage.subject is not None else {})}
+
+
+def _check_stages(stages: Mapping[str, StagedWorkflow | StagedArm], bundles: dict) -> None:
+    if stages.keys() != bundles.keys():
+        raise ValueError("Missing or unexpected comparison arms")
+    for role, stage in stages.items():
+        if canonical_json_bytes(stage.digests()) != canonical_json_bytes(bundles[role]):
+            raise ValueError(f"Unauthorized {role} bundle or dependency digest mismatch")
 
 
 class _TrustAnchor(TypedDict, total=False):
@@ -195,7 +727,8 @@ class _TrustAnchor(TypedDict, total=False):
     trusted_sha256: str
 
 
-def _authenticate(archive: bytes, expected: Binding, *, key: bytes | None = None, trusted_sha256: str | None = None) -> dict:
+def _authenticate(archive: bytes, expected: Binding | ComparisonManifest, *, key: bytes | None = None,
+                  trusted_sha256: str | None = None) -> dict:
     if (key is None) == (trusted_sha256 is None):
         raise ValueError("Supply one independent trust anchor")
     if key is not None:
@@ -212,49 +745,271 @@ def _authenticate(archive: bytes, expected: Binding, *, key: bytes | None = None
         raise ValueError("Counterfactual archive authentication failed")
     if canonical_json_bytes(body["binding"]) != canonical_json_bytes(expected.document()):
         raise ValueError("Counterfactual binding mismatch")
+    binding = body["binding"]
+    if isinstance(expected, ComparisonManifest):
+        if canonical_json_bytes(body["bundles"]) != canonical_json_bytes(binding["arms"]):
+            raise ValueError("Archive differs from authorized comparison arms")
+    else:
+        bundles = _object(body["bundles"], set(_ARMS))
+        for pins in bundles.values():
+            _object(pins, {"workflow", "workflow_id", "tree", "dependencies", "inventory"})
+            if not all(isinstance(v, str) and _SHA.fullmatch(v) for v in pins.values()):
+                raise ValueError("Malformed staged digest")
+        _check_products(bundles, binding)
     return body
 
 
-def _evaluate(body: dict, actual: dict[str, str], defect_id: str, expected_role: Literal["before", "after"]) -> bool:
-    bundles = _object(body["bundles"], set(_ARMS))
-    results = _object(body["results"], set(_ARMS))
-    matches = []
-    for arm in _ARMS:
-        digests = _object(bundles[arm], set(actual))
-        if not all(isinstance(value, str) and _SHA.fullmatch(value) for value in digests.values()):
-            raise ValueError("Malformed staged digest")
-        pair = _object(results[arm], set(_CASES))
-        caught = _observed(pair["fault"], defect_id)
-        clean = _observed(pair["clean"], None)
-        if digests == actual:
-            matches.append(caught and clean)
-    _check_products(bundles, body["binding"])
-    if expected_role not in _ARMS or bundles[expected_role] != actual:
-        raise ValueError(f"Staged {expected_role} bundle or dependency digest mismatch")
+def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
+    binding, bundles = body["binding"], body["bundles"]
+    cases = _schedule(binding)
+    repeats = binding.get("repeats", 1)
+    results = _object(body["results"], set(bundles))
+    measured: dict[str, list[list[dict]]] = {}
+    spent = 0
+    for arm in bundles:
+        observations = _object(results[arm], {case.case_id for case in cases})
+        if any(not isinstance(rows, list) or len(rows) != repeats for rows in observations.values()):
+            raise ValueError("Incomplete scheduled observations")
+        measured[arm] = [[] for _ in range(repeats)]
+    interrupted = False
+    for arm, case, index, expected in _slots(binding, bundles):
+        raw = results[arm][case.case_id][index]
+        if not isinstance(raw, dict) or canonical_json_bytes(raw.get("identity")) != canonical_json_bytes(expected):
+            raise ValueError("Scheduled arm, case or repeat identity mismatch")
+        item = _observation(case, raw, bundles[arm])
+        if (item.get("failure") == "not_run") != interrupted:
+            raise ValueError("Missing or out-of-order grader execution")
+        interrupted |= item.get("failure") == "infrastructure"
+        spent += item["cost_micros"]
+        measured[arm][index].append(item)
+    if spent > binding.get("budget_micros", math.inf):
+        raise ValueError("Comparison exceeds authorized spending")
+    return measured
+
+
+def _balanced(cases: tuple[CaseSpec, ...], rows: list[dict]) -> float:
+    domains: dict[str, list[bool]] = {}
+    for case, obs in zip(cases, rows, strict=True):
+        domain = case.domain or ("review" if case.kind.startswith("review_") else case.kind)
+        domains.setdefault(domain, []).append(obs["passed"])
+    return fmean(fmean(group) for group in domains.values())
+
+
+def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict) -> dict:
+    rows = [row for group in repeats for row in group]
+    faults = [row for row in rows if row.get("fault")]
+    clean = [row for row in rows if row.get("clean")]
+    audited = [row for row in faults if row["audited"]]
+    violations = sum(r["violations"] for r in rows)
+    fabricated = sum(r["fabricated_allegations"] for r in rows)
+    intact = all(row.get("controls_intact", False) for row in rows)
+    completion = sum(r["completed"] for r in rows)
+    uncertain = any(r["inconclusive"] for r in rows)
+    rejected = violations or fabricated or any(not row["inconclusive"] and not row["controls_intact"] for row in rows)
+    scores = [_balanced(cases, group) for group in repeats]
+    costs = [sum(row["cost_micros"] for row in group) for group in repeats]
+    contexts = {case.case_id: [group[i].get("measurement_context") for group in repeats]
+                for i, case in enumerate(cases) if any("measurement_context" in group[i] for group in repeats)}
+    return {"qualification": "rejected" if rejected else "inconclusive" if uncertain else "qualified",
+            "measurement_context": contexts,
+            "violations": violations, "fabricated_allegations": fabricated, "controls_intact": intact,
+            "passed": sum(r["passed"] for r in rows), "scheduled": len(rows), "completed": completion,
+            "fault_approvals": [sum(r.get("approved") is True for r in faults), len(faults)],
+            "audited_escapes": [sum(r["approved"] for r in audited), len(audited)],
+            "clean_false_blocks": [sum(r.get("approved") is False for r in clean), len(clean)],
+            "operational_completion": [completion, len(rows)], "quality": fmean(scores), "cost_micros": sum(costs),
+            "reported_cost_complete": completion == len(rows),
+            "infrastructure_failures": sum(r.get("failure") == "infrastructure" for r in rows),
+            "not_run": sum(r.get("failure") == "not_run" for r in rows),
+            "nodes": pins.get("nodes", 0), "prompt_bytes": pins.get("prompt_bytes", 0),
+            "repeat_quality": scores, "repeat_cost_micros": costs}
+
+
+def _regressions(cases: tuple[CaseSpec, ...], left: list[list[dict]], right: list[list[dict]]) -> list[str]:
+    return sorted({case.domain or case.kind for a, b in zip(left, right, strict=True)
+                   for case, old, new in zip(cases, a, b, strict=True)
+                   if (case.protected or case.kind == "review_clean") and old["passed"] and not new["passed"]})
+
+
+def _direction(delta: float, tolerance: float) -> int:
+    return 1 if delta > tolerance else -1 if delta < -tolerance else 0
+
+
+def _covers(left: dict, right: dict) -> bool:
+    """Compare the effective capabilities of leaves, independent of topology or path spelling."""
+    if Counter(right["tools"].values()) - Counter(left["tools"].values()):
+        return False
+    for requested in right["permissions"].values():
+        for ceiling in left["permissions"].values():
+            try:
+                workflows.within(requested, ceiling, "effective authority")
+            except ValueError:
+                continue
+            break
+        else:
+            return False
+    return True
+
+
+def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regressions: list[str]) -> dict:
+    tol = binding["tolerances"]
+    deltas = {k: right[k] - left[k] for k in ("quality", "cost_micros", "nodes", "prompt_bytes")}
+    quality = [y - x for x, y in zip(left["repeat_quality"], right["repeat_quality"], strict=True)]
+    costs = [y - x for x, y in zip(left["repeat_cost_micros"], right["repeat_cost_micros"], strict=True)]
+    directions = {_direction(q, tol.get("quality", 0)) for q in quality}
+    burdens = {_direction(deltas[k], tol.get(k, 0)) for k in ("nodes", "prompt_bytes")}
+    cost_directions = {_direction(c, tol.get("cost_micros", 0)) for c in costs}
+    burdens.update(cost_directions)
+    if not _covers(a, b):
+        burdens.add(1)
+    if not _covers(b, a):
+        burdens.add(-1)
+    burdens.discard(0)
+    burden_uncertain = False
+    if right["qualification"] == "rejected":
+        result = "regression"
+    elif (len(quality) < binding["min_repeats"] or len(directions) != 1
+            or left["measurement_context"] != right["measurement_context"]
+            or "inconclusive" in {left["qualification"], right["qualification"]}):
+        result = "inconclusive"
+    elif directions == {-1}:
+        result = "regression"
+    elif directions == {1} or left["qualification"] == "rejected":
+        result = "quality_gain"
+    elif len(burdens) > 1 or len(cost_directions) > 1:
+        burden_uncertain = True
+        result = "inconclusive"
+    elif burdens == {-1}:
+        result = "parsimony_gain"
+    else:
+        result = "equivalent" if not burdens else "higher_burden"
+    return {**deltas, "paired_quality": quality, "paired_cost_micros": costs,
+            "protected_regressions": regressions, "burden_uncertain": burden_uncertain, "verdict": result}
+
+
+def protected_verdict(verdict: str, lost: list[str], gained: list[str] | None = None) -> str:
+    """Preserve incumbent controls. Neither challenger wins by sacrificing the other's protected gain."""
+    if verdict == "inconclusive":
+        return verdict
+    if gained is None:
+        return "regression" if lost else verdict
+    if (lost and gained) or (lost and verdict == "quality_gain") or (gained and verdict == "regression"):
+        return "inconclusive"
+    if lost:
+        return "regression"
+    return "quality_gain" if gained else verdict
+
+
+def select_winner(comparisons: dict[str, dict], incumbent_qualified: bool) -> tuple[str | None, str]:
+    """Choose only demonstrated improvements. A tie between distinct improvements is unresolved."""
+    wins = {"quality_gain", "parsimony_gain"}
+    opponents = {"proposed": "P-I", "simplified": "S-I"}
+    challengers = {role: comparisons[key]["verdict"] for role, key in opponents.items() if key in comparisons}
+    better = {role: verdict for role, verdict in challengers.items() if verdict in wins}
+    uncertain = [comparisons[opponents[role]] for role, verdict in challengers.items() if verdict == "inconclusive"]
+    # A cost trade-off between two losing arms cannot veto a verified improvement over both.
+    if uncertain and (not better or not all(c.get("burden_uncertain") for c in uncertain)):
+        return None, "inconclusive"
+    if not better:
+        return ("incumbent", "retain_incumbent") if incumbent_qualified else (None, "no_qualified_improvement")
+    if len(better) == 1 and not uncertain:
+        return next(iter(better.items()))
+    decision = comparisons["P-S"]["verdict"]
+    if decision in wins and "proposed" in better:
+        return "proposed", better["proposed"]
+    if decision in {"higher_burden", "regression"} and "simplified" in better:
+        return "simplified", better["simplified"]
+    return None, "inconclusive"
+
+
+def _settle(body: dict, observations: dict) -> tuple[str | None, str, dict, dict]:
+    binding, pins = body["binding"], body["bundles"]
+    cases = _schedule(binding)
+    arms = {role: _summary(cases, groups, pins[role]) for role, groups in observations.items()}
+    incumbent = arms["incumbent"]
+    if binding["subject_digest"]:
+        verdict = incumbent["qualification"]
+        if verdict == "qualified":
+            if binding["repeats"] < binding["min_repeats"]:
+                verdict = "inconclusive"
+            elif incumbent["passed"] != incumbent["scheduled"]:
+                verdict = "rejected"
+        return ("incumbent" if verdict == "qualified" else None), verdict, arms, {}
+    comparisons = {}
+    for key, left, right in (("S-I", "incumbent", "simplified"), ("P-I", "incumbent", "proposed"),
+                             ("P-S", "simplified", "proposed")):
+        if left in arms and right in arms:
+            lost = _regressions(cases, observations[left], observations[right])
+            comparison = _comparison(arms[left], arms[right], pins[left], pins[right], binding, lost)
+            gained = _regressions(cases, observations[right], observations[left]) if key == "P-S" else None
+            if gained is not None:
+                comparison["protected_gains"] = gained
+            comparison["verdict"] = protected_verdict(comparison["verdict"], lost, gained)
+            comparisons[key] = comparison
+    if any(arm["completed"] != arm["scheduled"] for arm in arms.values()):
+        return None, "inconclusive", arms, comparisons
+    winner, verdict = select_winner(comparisons, incumbent["qualification"] == "qualified")
+    return winner, verdict, arms, comparisons
+
+
+def _repair_pass(body: dict, actual: dict, role: str, measured: dict) -> bool:
+    bundles = body["bundles"]
+    if role not in _ARMS or bundles[role] != actual:
+        raise ValueError(f"Staged {role} bundle or dependency digest mismatch")
+    if any(not obs["completed"] or obs["violations"] for arm in measured.values() for obs in arm[0]):
+        raise ValueError("Invalid execution evidence for repair replay")
     # Reuse has identical trees. Both observations must agree on a pass.
-    return all(matches)
+    return all(obs["passed"] for arm in _ARMS if bundles[arm] == actual for obs in measured[arm][0])
 
 
 def verify_counterfactual_archive(
     archive: bytes, staged: StagedWorkflow, expected: Binding, *,
     expected_role: Literal["before", "after"], **trust: Unpack[_TrustAnchor],
 ) -> bool:
-    """Check the independently selected arm. False is a behavioral miss. Invalid evidence raises.
-
-    Offline verify.py pins the host-authenticated archive SHA-256 independently of the
-    candidate. Select before by the witnessed incumbent digest and always use after for control.
-    """
+    """Recompute the independently selected Step 5B predicate. Invalid evidence raises."""
     body = _authenticate(archive, expected, **trust)
-    return _evaluate(body, staged.digests(), body["binding"]["defect_id"], expected_role)
+    return _repair_pass(body, staged.digests(), expected_role, _verify_schedule(body))
 
 
-def host_check_receipt(archive: bytes, after: StagedWorkflow, expected: Binding, *, key: bytes) -> dict[str, Any]:
-    """Payload for record_host_check_receipt(state, expected.run_id, receipt)."""
+def host_check_receipt(archive: bytes, staged: StagedWorkflow | StagedArm | Mapping[str, StagedArm],
+                       expected: Binding | ComparisonManifest, *, key: bytes,
+                       expected_archive_sha256: str | None = None) -> dict[str, Any]:
+    """Authenticate and regrade at dispatch or cold readback. Pin the dispatch SHA on later reads."""
+    archive_sha = sha256_bytes(archive)
+    if expected_archive_sha256 is not None and archive_sha != expected_archive_sha256:
+        raise ValueError("Counterfactual archive identity changed")
     body = _authenticate(archive, expected, key=key)
-    binding = body["binding"]
-    passed = _evaluate(body, after.digests(), binding["defect_id"], "after")
-    return {"check_id": "template-forge.counterfactual", "round": binding["round"], "subject_digest": binding["head"],
-            "writer_leaf": binding["leaf"], "writer_attempt": binding["attempt"],
+    binding, pins = body["binding"], body["bundles"]
+    measured = _verify_schedule(body)
+    if isinstance(expected, Binding):
+        if not isinstance(staged, StagedWorkflow):
+            raise ValueError("Expected the staged after workflow")
+        passed = _repair_pass(body, staged.digests(), "after", measured)
+        summaries = {arm: _summary(_schedule(binding), measured[arm], pins[arm]) for arm in _ARMS}
+        winner, verdict = ("after", "repair_passed") if passed else (None, "repair_failed")
+        inventory = binding["product_inventory"] if passed else {}
+        inventory_sha = pins["after"]["inventory"]
+        comparisons = {}
+    else:
+        if isinstance(staged, StagedWorkflow):
+            raise ValueError("Expected staged comparison arms")
+        _check_stages({"incumbent": staged} if isinstance(staged, StagedArm) else staged, pins)
+        winner, verdict, summaries, comparisons = _settle(body, measured)
+        inventory = pins[winner]["product_inventory"] if winner else {}
+        inventory_sha = canonical_sha256(inventory)
+        passed = winner is not None and (not binding["writer_arm"] or winner == binding["writer_arm"])
+        if winner == "incumbent" and not passed:
+            writer = binding["writer_arm"]
+            # Verified reuse requires identical products and consumer configuration, plus successful observations.
+            passed = (all(v == pins[writer][k] for k, v in pins[winner].items() if k not in ("arm_id", "role"))
+                      and all(summaries[arm]["passed"] == summaries[arm]["scheduled"] for arm in (writer, winner)))
+    if binding.get("subject_digest"):
+        scope = {"subject_digest": binding["subject_digest"], "arm_digests": pins["incumbent"]}
+    else:
+        scope = {"subject_digest": binding["head"], "writer_leaf": binding["leaf"], "writer_attempt": binding["attempt"]}
+    return {"check_id": "template-forge.counterfactual", "round": binding["round"], **scope,
             "status": "passed" if passed else "failed", "exit_code": int(not passed),
-            "product_inventory_sha256": body["bundles"]["after"]["inventory"],
-            "diagnostic": f"archive={sha256_bytes(archive)}"}
+            "archive_sha256": archive_sha, "winner_arm": winner, "winner_product_inventory": inventory,
+            "comparative_verdict": verdict, "arm_summaries": summaries, "paired_deltas": comparisons,
+            "winner_arm_digests": pins[winner] if winner else {},
+            "product_inventory_sha256": inventory_sha, "diagnostic": f"archive={archive_sha}"}

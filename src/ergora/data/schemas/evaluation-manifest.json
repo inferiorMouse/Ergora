@@ -21,9 +21,12 @@
       "properties": {
         "provider": {"type": "string", "maxLength": 128, "pattern": "\\S"},
         "model": {"type": "string", "maxLength": 128, "pattern": "\\S"},
+        "reasoning_mode": {"type": "string", "maxLength": 64, "pattern": "\\S"},
+        "effort": {"type": "string", "maxLength": 64, "pattern": "\\S"},
         "cost_unit": {"type": "string", "maxLength": 32, "pattern": "\\S"}
       },
       "required": ["provider", "model", "cost_unit"],
+      "dependentRequired": {"reasoning_mode": ["effort"], "effort": ["reasoning_mode"]},
       "additionalProperties": false
     },
     "cases": {

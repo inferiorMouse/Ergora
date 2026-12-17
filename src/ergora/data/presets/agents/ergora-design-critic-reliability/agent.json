@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "ergora-design-critic-reliability",
+  "version": "1.0.0",
+  "description": "Trace a consequential failure through the proposed design. Look for the smallest intervention that preserves the required evidence and authority boundaries.",
+  "roles": [
+    "inspector"
+  ],
+  "specialties": [
+    "design-critique",
+    "reliability"
+  ],
+  "backend": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
+  },
+  "invocation_minimum": {
+    "tool": "antigravity-cli",
+    "model": "gemini-4-neon-xhigh",
+    "effort": "xhigh"
+  },
+  "resources": [
+    {
+      "id": "ergora-design-critic-reliability-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "bb02a316c31d761d7faf876d709797bfab4241fd5b2b4af3d3b7116d5aa4f056"
+    }
+  ]
+}

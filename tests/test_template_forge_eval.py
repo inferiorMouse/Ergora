@@ -58,7 +58,11 @@ def paired(base):
 
 def _project(receipt):
     normalized = _projections.normalize_host_check_receipt(receipt)
-    assert normalized == receipt
+    required = {"check_id", "status", "subject_digest", "writer_leaf", "writer_attempt", "product_inventory_sha256",
+                "round", "exit_code", "diagnostic"}
+    assert required <= normalized.keys() and normalized == {k: receipt[k] for k in normalized}
+    assert receipt["winner_arm"] == ("after" if normalized["status"] == "passed" else None)
+    assert receipt["archive_sha256"] in receipt["diagnostic"]
     manifest = _projections.project_reviewer_factual_manifest(
         {}, {"path": "root/adversarial-stress-auditor"}, dispatch_round=2, host_check_receipts=[normalized],
         workspace_receipts=[{"instance": "root/author-and-pack", "agent_run_id": "attempt",
@@ -75,7 +79,8 @@ def test_paired_host_receipt_and_offline_predicate(paired):
     assert projected["certifies_candidate"] is True
     assert projected["writer_leaf"] == binding.leaf and projected["writer_attempt"] == binding.attempt
     assert _project(receipt)["product_inventory_sha256"] == sha256_bytes(canonical_json_bytes(binding.product_inventory))
-    assert sha256_bytes(archive) in receipt["diagnostic"]
+    assert receipt["archive_sha256"] == sha256_bytes(archive)
+    assert receipt["winner_product_inventory"] == binding.product_inventory
     with pytest.raises(ValueError, match="after bundle"):
         host_check_receipt(archive, before, binding, key=key)
     with pytest.raises(ValueError, match="authentication"):
@@ -141,7 +146,7 @@ def test_reuse_requires_both_identical_arms_to_pass(paired, tmp_path):
     assert verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
     assert _project(host_check_receipt(archive, after, binding, key=key))["certifies_candidate"]
     body = json.loads(archive)["body"]
-    body["results"]["before"]["fault"] = body["results"]["before"]["clean"]
+    body["results"]["before"]["fault"][0]["stdout"] = body["results"]["before"]["clean"][0]["stdout"]
     assert not verify_counterfactual_archive(_signed(body, key), after, binding, expected_role="after", key=key)
 
 
@@ -172,7 +177,7 @@ def _signed(body, key):
 def test_unrelated_defect_cannot_certify_candidate(paired):
     _, after, binding, key, archive = paired
     body = json.loads(archive)["body"]
-    fault = body["results"]["after"]["fault"]
+    fault = body["results"]["after"]["fault"][0]
     result = json.loads(fault["stdout"])
     assert result["decision"] == "request-changes"
     fault["stdout"] = json.dumps({**result, "defects": ["unrelated"]})
@@ -202,7 +207,7 @@ def test_resigned_incomplete_or_pregraded_results_fail_closed(paired):
     with pytest.raises(ValueError, match="Expected exactly"):
         host_check_receipt(_signed(body, key), after, binding, key=key)
     del pair["passed"]
-    pair["clean"] = pair["fault"]
+    pair["clean"][0]["stdout"] = pair["fault"][0]["stdout"]
     assert not _project(host_check_receipt(_signed(body, key), after, binding, key=key))["certifies_candidate"]
     del pair["clean"]
     with pytest.raises(ValueError, match="clean"):
@@ -258,7 +263,8 @@ def test_offline_replay_uses_staged_bytes_without_signing_key(paired, base, reve
     if reverse:
         binding, archive = _reverse_archive(paired, folder)
     receipt = host_check_receipt(archive, before if reverse else after, binding, key=key)
-    assert sha256_bytes(archive) in receipt["diagnostic"]
+    assert receipt["archive_sha256"] == sha256_bytes(archive)
+    assert receipt["winner_product_inventory"] == ({} if reverse else binding.product_inventory)
     verifier = folder / "verify.py"
     verifier.write_text(f"""import os, sys
 from pathlib import Path

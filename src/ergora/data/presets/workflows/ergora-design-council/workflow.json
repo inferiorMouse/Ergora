@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "id": "ergora-design-council",
+  "version": "1.0.0",
+  "description": "Independent read-only design proposals and focused challenges to consequential disputed claims.",
+  "resources": [
+    {
+      "id": "ergora-design-council-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "850b7609fe439b53952fe14f07bd41c14e03b228798aa02ebc3090098e896055"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [],
+    "shell": false,
+    "network": []
+  },
+  "limits": {
+    "depth": 4,
+    "instances": 8,
+    "concurrency": 2,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "result": {
+      "node": "gather",
+      "output": "result"
+    }
+  },
+  "nodes": [
+    {
+      "id": "composition",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-design-critic-composition",
+        "version": "1.0.0",
+        "digest": "3bcbfe9b3b4158a9db375226d6800ec5106faa992a0d5993e6a552ada537400b"
+      },
+      "role": "inspector",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      }
+    },
+    {
+      "id": "reliability",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-design-critic-reliability",
+        "version": "1.0.0",
+        "digest": "243ad1b6b7c370eb5de72077a747633db42231b10509a6c389fa3cc1d37dcaf9"
+      },
+      "role": "inspector",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      }
+    },
+    {
+      "id": "gather",
+      "join": "all",
+      "depends_on": [
+        "composition",
+        "reliability"
+      ]
+    }
+  ]
+}

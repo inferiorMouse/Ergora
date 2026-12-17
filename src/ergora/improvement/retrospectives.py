@@ -6,9 +6,9 @@ import json
 import re
 import shutil
 import tempfile
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
-from difflib import SequenceMatcher
 from itertools import pairwise
 from pathlib import Path
 
@@ -20,6 +20,7 @@ import ergora.evidence.handoff as handoff
 import ergora.improvement.memory as memory
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
+from ergora.definitions import graph_contracts
 from ergora.identity import canonical_json_bytes as _encoded
 from ergora.identity import canonical_sha256
 from ergora.storage.assets import (
@@ -440,26 +441,167 @@ def prepare_workflow(state: State, project_id: str, packet: Path, selection: lis
     return workflow_definitions.prepare_input_from_manifest(manifest, instance, _encoded(task), destination, max_prompt_bytes)
 
 
-def _workflow_scope(baseline: dict, definition: dict) -> None:
-    """Keep authority, ports, implementations and existing ordering gates fixed."""
-    original = baseline['definition']
-    contracts.validate(definition, contracts.WORKFLOW_DEFINITION, 'Candidate workflow')
-    allowed = {'version', 'description', 'resources', 'nodes'}
-    if (definition['version'] != baseline['next_version'] or
-            {key: value for key, value in definition.items() if key not in allowed} !=
-            {key: value for key, value in original.items() if key not in allowed}):
-        raise ValueError('Workflow proposal must preserve the selected authority, ports and version')
-    def declarations(items):
-        return [{key: value for key, value in item.items() if key not in ('sha256', 'digest')} for item in items]
-    if declarations(definition['resources']) != declarations(original['resources']):
-        raise ValueError('Workflow proposal must preserve root resource declarations')
-    nodes = definition['nodes']
-    if (len(nodes) != len(original['nodes']) or any(
-            {key: value for key, value in node.items() if key != 'depends_on'} !=
-            {key: value for key, value in before.items() if key != 'depends_on'} or
-            not set(before['depends_on']).issubset(node['depends_on'])
-            for before, node in zip(original['nodes'], nodes, strict=True))):
-        raise ValueError('Workflow proposal must preserve every node and existing dependency')
+def _required_outputs(root: dict) -> set[str]:
+    return root["outputs"].keys() - set(root.get("completion", {}).get("optional_outputs", ()))
+
+
+def _port_providers(graph: dict, consumer: str = "root") -> dict[tuple, str]:
+    """Resolve public outputs or a verifier's inputs to actual providers, through nested scopes and joins."""
+    nodes = {n["path"]: n for n in graph["instances"]}
+    result = {}
+
+    def visit(parent, source, fields):
+        if "fields" in source:
+            for name, binding in source["fields"].items():
+                visit(parent, binding, (*fields, name))
+        elif "input" in source:
+            if parent == "root":
+                result[fields, "input", source["input"]] = parent
+            else:
+                visit(nodes[parent]["parent"], nodes[parent]["inputs"][source["input"]], fields)
+        else:
+            resolve(parent + "/" + source["node"], source["output"], fields)
+
+    def resolve(path, port, fields):
+        node = nodes[path]
+        if node["kind"] == "workflow":
+            visit(path, node["outputs"][port], fields)
+        elif node["kind"] == "join":
+            for dependency in node["depends_on"]:
+                for name in nodes[dependency]["outputs"]:
+                    resolve(dependency, name, (*fields, dependency, name))
+        else:
+            approval = node.get("role") == "reviewer" and node.get("review_requirement", "required") == "required"
+            result[fields, "approval" if approval else node["kind"], port] = path
+
+    node = nodes[consumer]
+    if consumer == "root":
+        for name in _required_outputs(node):
+            visit("root", node["outputs"][name], (name,))
+    else:
+        for name, binding in node["inputs"].items():
+            visit(node["parent"], binding, (name,))
+    return result
+
+
+def _review_obligations(composition: dict, leaves: list[dict], ancestry: dict, outputs: dict) -> Counter:
+    """A reviewer attached to an unrelated branch cannot cover the public result or writer."""
+    instances = {n["path"]: n for n in composition["instances"]}
+    optional = {path for n in instances.values() for path in n.get("completion", {}).get("continue_after_failure", ())}
+    writers = {leaf["path"] for leaf in leaves if "ref" in leaf and not leaf["readonly_safe"]}
+    obligations = Counter()
+    for reviewer in leaves:
+        if not graph_contracts.is_required_reviewer(reviewer):
+            continue
+        path = reviewer["path"]
+        if any(path == p or path.startswith(p + "/") for p in optional):
+            continue
+        producers = [leaf for leaf in leaves if leaf["path"] in ancestry[path] and "ref" in leaf and leaf["role"] != "reviewer"]
+        if any(not graph_contracts.is_independent_reviewer(leaf, reviewer) for leaf in producers):
+            raise ValueError("A producer cannot supply its own independent verification")
+        check = (reviewer.get("required_host_check"), instances[path].get("required_flow_map"))
+        obligations[check, "required"] += 1
+        if producers:
+            obligations[check, "producer"] += 1
+        if any(graph_contracts.is_workspace_writer_leaf(p) for p in producers):
+            obligations[check, "writer"] += 1
+        # A final independent approval must still cover every side-effecting agent.
+        if writers and writers <= ancestry[path]:
+            obligations[check, "all_writers"] += 1
+        received = set(_port_providers(composition, path).values())
+        for field, provider in outputs.items():
+            if provider == path or provider in ancestry[path]:
+                obligations[check, field] += 1
+            if provider in received:
+                obligations[check, field, "received"] += 1
+    return obligations
+
+
+def _check_leaf_authority(old: list[dict], new: list[dict], additions: tuple) -> None:
+    previous = {leaf["path"]: leaf for leaf in old}
+    tools = Counter(leaf["capability"] for leaf in old if "capability" in leaf)
+    if Counter(leaf["capability"] for leaf in new if "capability" in leaf) - tools:
+        raise ValueError("Workflow changes external tool authority")
+    for leaf in new:
+        if "capability" in leaf:
+            continue
+        path = leaf["path"]
+        before = previous.get(path)
+        if before and "ref" in before:
+            workflow_definitions.within(leaf["permissions"], before["permissions"], path)
+        # Renaming a node cannot turn a read-only definition into a writer.
+        allowed = [p for p in (*old, *additions) if p.get("ref") == leaf["ref"]]
+        if not any(_within_permissions(leaf, prior) for prior in allowed):
+            raise ValueError(f"Workflow increases effective leaf authority at {path}")
+
+
+def _within_permissions(leaf: dict, original: dict) -> bool:
+    try:
+        workflow_definitions.within(leaf["permissions"], original["permissions"], leaf["path"])
+    except ValueError:
+        return False
+    return True
+
+
+def revision_projections(before: dict, requested: dict | None) -> dict:
+    """Resolve the policy at the authorized source, before a new digest changes catalog lookup."""
+    leaves = graph_contracts.flatten_composition_leaves(before)
+    declared = workflow_definitions.preset_leaf_projections_for_root(before["root"], leaves=leaves) or {}
+    if requested is None:
+        return declared
+    if (not isinstance(requested, dict) or requested.keys() - {leaf["path"] for leaf in leaves}
+            or any(not isinstance(mode, str) or mode not in workflow_definitions.LEAF_PROJECTION_MODES for mode in requested.values())
+            or any(requested.get(path, mode) != mode for path, mode in declared.items())):
+        raise ValueError("Projection differs from the frozen source policy")
+    return {**declared, **requested}
+
+
+def _check_blind_isolation(before, after, old, new, projections):
+    policy = revision_projections(before, projections)
+    blind = {path for path, mode in policy.items() if mode == "blind_problem_brief"}
+    if not blind:
+        return
+    graph_contracts.admit_workflow_topology(new.leaves, bindings=after, blind_paths=frozenset(blind))
+    previous = {leaf["path"]: leaf for leaf in old.leaves}
+    current = {n["path"]: n for n in after["instances"]}
+    for leaf in new.leaves:
+        path = leaf["path"]
+        if path in blind and (leaf.get("ref") != previous[path].get("ref") or new.ancestry[path] - old.ancestry[path]
+                              or graph_contracts.has_workspace_permission(leaf["permissions"]["read"])
+                              or graph_contracts.has_context_resource(current[path]) or path in after.get("leaf_skills", {})):
+            raise ValueError("Workflow weakens blind isolation")
+        if path not in blind and any(leaf.get("ref") == previous[p].get("ref") for p in blind):
+            raise ValueError("Blind definition exposed outside its isolated projection")
+
+
+def validate_revision(before: dict, after: dict, *, projections: dict | None = None, additions: tuple = ()) -> None:
+    """Check compiled authority and observable obligations under the same frozen grant."""
+    old_root, new_root = (next(n for n in graph["instances"] if n["path"] == "root") for graph in (before, after))
+    if before["root"]["id"] != after["root"]["id"] or before["grant"] != after["grant"]:
+        raise ValueError("Workflow revision differs from the authorized identity or grant")
+    workflow_definitions.within(new_root["permissions"], old_root["permissions"], "root authority")
+    if any(value > old_root["limits"][key] for key, value in new_root["limits"].items()):
+        raise ValueError("Workflow revision exceeds the authorized resource ceiling")
+    if (not _required_outputs(old_root) <= _required_outputs(new_root)
+            or new_root["inputs"].keys() - old_root["inputs"].keys()
+            or old_root.get("response_contract") != new_root.get("response_contract")):
+        raise ValueError("Required externally observable workflow ports or response contract changed")
+    original, revised = _port_providers(before), _port_providers(after)
+    if original.keys() - revised.keys():
+        raise ValueError("Required output dependency or independent verification source changed")
+    old = graph_contracts.verify_compiled_roles(before)
+    new = graph_contracts.verify_compiled_roles(after)
+    _check_leaf_authority(old.leaves, new.leaves, additions)
+    _check_blind_isolation(before, after, old, new, projections)
+    expected = _review_obligations(before, old.leaves, old.ancestry, original)
+    actual = _review_obligations(after, new.leaves, new.ancestry, revised)
+    if expected - actual or any(key in before and key not in after for key in ("trial_roles", "benchmark_roles")):
+        raise ValueError("Required independent verification obligation removed")
+    # The compiler validates each reference and its full transitive closure, including unused branches.
+    authorized_refs = [node["ref"] for node in additions]
+    if not set(map(canonical_sha256, workflow_definitions.bundle_references(after)[:-1])) <= set(
+            map(canonical_sha256, (*workflow_definitions.bundle_references(before)[:-1], *authorized_refs))):
+        raise ValueError("Workflow references a dependency outside the frozen closure")
 
 
 def _workflow_snapshot(baseline: dict) -> dict:
@@ -477,7 +619,7 @@ def _workflow_snapshot(baseline: dict) -> dict:
     return {'digest': baseline['manifest_digest'], 'files': files}
 
 
-def _check_resource_changes(changes: dict, original: dict) -> None:
+def _check_resource_changes(changes: dict, original: dict, definition: dict) -> None:
     for operation in changes['operations']:
         if operation['op'] == 'write':
             raw = base64.b64decode(operation['content_base64'], validate=True)
@@ -485,10 +627,13 @@ def _check_resource_changes(changes: dict, original: dict) -> None:
             if b'\0' in raw:
                 raise ValueError('Workflow retrospective writes require UTF-8 text without NUL')
         path = operation['path']
-        if not any(path == resource['path'] or
-                   (resource['kind'] == 'skill' and path.startswith(resource['path'] + '/'))
-                   for resource in original['definition']['resources']):
+        targets = [r for r in original['definition']['resources']
+                   if path == r['path'] or (r['kind'] == 'skill' and path.startswith(r['path'] + '/'))]
+        if not targets:
             raise ValueError('Workflow resource changes must stay within declared root resources')
+        if operation['op'] == 'write' and not any(
+                all(r[k] == t[k] for k in ('kind', 'path', 'id')) for t in targets for r in definition['resources']):
+            raise ValueError('Workflow writes must address the authorized root resource declarations')
 
 
 @contextmanager
@@ -516,14 +661,24 @@ def _workflow_proposal(source: Path, result: Path, result_sha256: str | None, *,
             raise ValueError('Frozen retrospective root differs from its complete manifest or selected new version')
         candidate, revision, compiled = proposal['candidate'], None, None
         if candidate is not None:
-            _workflow_scope(baseline, candidate['definition'])
+            definition = candidate['definition']
+            contracts.validate(definition, contracts.WORKFLOW_DEFINITION, 'Candidate workflow')
+            if definition['version'] != baseline['next_version'] or definition['id'] != root['id']:
+                raise ValueError('Workflow proposal differs from the selected identity or version')
+            workflow_definitions.within(definition['permissions'], original['definition']['permissions'], 'root authority')
             args = (root['id'], root['version'], root['digest'], candidate['definition'])
             changes = candidate['resource_changes']
+            _check_resource_changes(changes, original, definition)
+            refs = workflow_definitions.bundle_references(restored["composition"])
+            if any(node["ref"] not in refs for node in definition["nodes"] if "ref" in node):
+                raise ValueError("An authorized dependency pin is required for every node reference")
             revision = library.revise(*args, resource_changes=changes, preview_resources=True)
-            _check_resource_changes(changes, original)
             library.revise(root['id'], root['version'], root['digest'], revision['definition'],
                            resource_changes=changes, accepted_candidate=revision['candidate'], publish=True)
-            compiled = workflow_definitions.preview(library.root, root['id'], baseline['next_version'], restored['manifest']['grant'])
+            skill_root = library.root / "leaf-skills" if restored["composition"].get("leaf_skills") else None
+            compiled = workflow_definitions.preview(library.root, root['id'], baseline['next_version'],
+                                                    restored['manifest']['grant'], leaf_skill_root=skill_root)
+            validate_revision(restored["composition"], compiled)
         checked = {'schema_version': 1, 'format': 'ergora-workflow-retrospective-check',
                    'input_digest': prepared['digest'], 'result_sha256': observed_sha256,
                    'candidate_digest': revision['digest'] if revision else None, 'revision_preview': revision,
@@ -625,13 +780,13 @@ def _optional_node_units(definition: dict, slots):
                    "patch": {"operation": "remove", "optional_node": name}}
 
 
-def ablation_units(manifest: Path, spec: dict, *, baseline: Path | None = None) -> list[dict]:
+def ablation_units(manifest: Path, spec: dict, *, baseline: Path | None = None, implicit: bool = False) -> list[dict]:
     """Inventory one-unit deletions from the complete candidate in stable source order."""
     checked = workflow_definitions.inspect_manifest(manifest)
     root = checked["manifest"]["root"]
     original = workflow_definitions.library(manifest / "assets").get(root["id"], root["version"])
     definition = original["definition"]
-    paths = spec["editable_text"]
+    paths = spec.get("editable_text", [])
     editable = _editable_resources(definition)
     declared = set(editable)
     if baseline is not None:
@@ -644,14 +799,54 @@ def ablation_units(manifest: Path, spec: dict, *, baseline: Path | None = None) 
     units = []
     for path in sorted(editable.intersection(paths)):
         text = (Path(original["path"]) / path).read_bytes().decode()
-        for heading, before in _sections(text):
+        try:
+            sections = list(_sections(text))
+        except ValueError:
+            if implicit:
+                continue  # Ambiguous headings cannot supply a diagnostic section selector.
+            raise
+        for heading, before in sections:
             if text.count(before) != 1 or original["files"][path]["executable_bits"]:
+                if implicit:
+                    continue
                 raise ValueError("Section deletion needs an unambiguous editable before image")
             units.append({"selector": {"path": path, "section": heading,
                                        "before_sha256": hashlib.sha256(before.encode()).hexdigest()},
                           "patch": {"path": path, "before": before, "after": ""}})
-    units.extend(_optional_node_units(definition, spec["optional_nodes"]))
+    units.extend(_optional_node_units(definition, spec.get("optional_nodes", {})))
     return units
+
+
+def scheduled_probes(baseline: Path, candidate: Path, spec: dict, *, simplified: bool) -> list[dict]:
+    """Resolve only the host's chosen probes. An explicit subtraction needs no extra deletion sweep."""
+    selected = spec.get("subtraction_probes")
+    if selected == [] or (selected is None and (simplified or "pairs" not in spec)):
+        return []
+    units = ablation_units(candidate, spec, baseline=baseline, implicit=selected is None)
+    if selected is not None:
+        if not isinstance(selected, list) or len(set(map(canonical_sha256, selected))) != len(selected):
+            raise ValueError("Expected unique subtraction probe selectors")
+        choices = {canonical_sha256(unit["selector"]): unit for unit in units}
+        if any(canonical_sha256(selector) not in choices for selector in selected):
+            raise ValueError("Subtraction probe differs from its declared before image")
+        return [choices[canonical_sha256(selector)] for selector in selected]
+    # Paired suites with editable surfaces can screen one changed section and one adjacent
+    # control, preferring a declared optional leaf. No unbounded enumeration of replay arms.
+    original = workflow_definitions.inspect_manifest(baseline)["manifest"]["root"]
+    before = workflow_definitions.library(baseline / "assets").get(original["id"], original["version"])
+    bundle = Path(before["path"])
+    changed = control = None
+    for unit in units:
+        patch = unit["patch"]
+        if "optional_node" in patch:
+            control = unit
+            break
+        source = bundle / patch["path"]
+        if not source.is_file() or patch["before"].encode() not in source.read_bytes():
+            changed = changed or unit
+        else:
+            control = control or unit
+    return [unit for unit in (changed, control) if unit is not None]
 
 
 def _update_text_resources(bundle, definition, name, raw, remove_empty) -> None:
@@ -672,19 +867,16 @@ def _update_text_resources(bundle, definition, name, raw, remove_empty) -> None:
 def _apply_text_patch(bundle, original, definition, patch, spec) -> None:
     name, before, after = (patch[k] for k in ("path", "before", "after"))
     eligible = _editable_resources(definition)
-    if name not in eligible.intersection(spec["editable_text"]) or original["files"][name]["executable_bits"]:
+    if name not in eligible.intersection(spec.get("editable_text", ())) or original["files"][name]["executable_bits"]:
         raise ValueError("Patch target is outside declared editable instruction or Skill text")
-    text = (Path(original["path"]) / name).read_bytes().decode()
+    text = (bundle / name).read_bytes().decode()
     if (not isinstance(before, str) or not isinstance(after, str) or not before or before == after
             or text.count(before) != 1 or "\0" in after):
-        raise ValueError("One unambiguous text hunk with its exact before image is required")
-    revised = text.replace(before, after)
+        raise ValueError("An unambiguous edit with its exact before image is required")
+    revised = text.replace(before, after, 1)
     raw = revised.encode()
     if len(raw) > BASELINE_LIMIT:
         raise ValueError("Candidate text exceeds capacity")
-    diff = SequenceMatcher(None, text.splitlines(keepends=True), revised.splitlines(keepends=True))
-    if sum(tag != "equal" for tag, *_ in diff.get_opcodes()) != 1:
-        raise ValueError("Patch must change a single contiguous text hunk")
     (bundle / name).write_bytes(raw)
     _update_text_resources(bundle, definition, name, raw, not revised.removeprefix("\ufeff").strip() and not after)
 
@@ -756,16 +948,34 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
     definition["version"] = f"{major}.{minor}.{int(number) + 1}"
     bundle = scratch.parent / "revision"
     library.export(root["id"], root["version"], bundle)
-    if set(patch) == {"path", "before", "after"}:
-        _apply_text_patch(bundle, original, definition, patch, spec)
-    elif set(patch) == {"operation", "optional_node"}:
-        _apply_node_patch(state, scratch, definition, patch, spec["optional_nodes"])
-    else:
-        raise ValueError("Observer response must contain one atomic patch")
+    edits = patch["edits"] if set(patch) == {"edits"} else [patch]
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("Expected one nonempty candidate change set")
+    additions = []
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise ValueError("Invalid observer edit")
+        if set(edit) == {"path", "before", "after"}:
+            _apply_text_patch(bundle, original, definition, edit, spec)
+        elif set(edit) == {"operation", "optional_node"}:
+            _apply_node_patch(state, scratch, definition, edit, spec.get("optional_nodes", {}))
+            if edit["operation"] == "add":
+                additions.append(spec["optional_nodes"][edit["optional_node"]]["node"])
+        elif set(edit) == {"nodes"}:
+            definition["nodes"] = deepcopy(edit["nodes"])
+        elif set(edit) == {"nodes", "outputs"}:
+            definition.update(deepcopy(edit))
+        else:
+            raise ValueError("Observer response contains an unsupported edit")
     (bundle / "workflow.json").write_bytes(_encoded(definition) + b"\n")
     library.import_bundle(bundle)
     skill_root = scratch / "leaf-skills" if checked["composition"].get("leaf_skills") else None
-    return workflow_definitions.prepare_manifest(scratch, root["id"], definition["version"], checked["manifest"]["grant"], scratch.parent / "candidate-manifest", leaf_skill_root=skill_root)
+    candidate = workflow_definitions.prepare_manifest(scratch, root["id"], definition["version"], checked["manifest"]["grant"],
+                                                       scratch.parent / "candidate-manifest", leaf_skill_root=skill_root)
+    compiled = workflow_definitions.inspect_manifest(Path(candidate["path"]), material=True, include_inventory=True)
+    validate_revision(checked["composition"], compiled["composition"], projections=spec.get("leaf_projections"),
+                      additions=tuple(additions))
+    return {**candidate, "directories": compiled["directories"]}
 
 
 def observer_source(state, project, run, snapshot, spec, read):  # noqa: PLR0913, RUF100 - public call signature

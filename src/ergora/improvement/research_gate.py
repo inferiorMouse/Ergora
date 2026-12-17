@@ -126,6 +126,8 @@ def validate_route(parsed, policy):
         raise ValueError("Source host outside allowed_hosts")
     transport = urls.parse_proxy_policy(policy)
     route = urls.HttpRoute(parsed, transport)
+    if route.proxy and policy.get("public_only"):
+        raise ValueError("Public-only research requires direct DNS-pinned targets")
     if route.proxy and not allowed and policy.get("trust_proxy_egress") is not True:
         raise ValueError("Proxy DNS requires allowed_hosts or trust_proxy_egress")
     return route
@@ -146,6 +148,8 @@ def check_observation_host(parsed, policy):
 
 
 def validate_target(url, policy, *, endpoint=False):
+    if policy.get("public_only") and policy.get("allow_private"):
+        raise ValueError("Public-only research cannot admit private addresses")
     parsed = source_url(url, allow_private=policy.get("allow_private", False))
     route = validate_route(parsed, policy)
     denied = _denied(policy)
@@ -268,6 +272,7 @@ def policy_receipt(binding, *, egress_via_proxy: bool, limits: dict | None = Non
         "allowed_hosts": list(binding.get("allowed_hosts") or []),
         "trust_proxy_egress": bool(binding.get("trust_proxy_egress", False)),
         "allow_private": bool(binding.get("allow_private", False)),
+        "public_only": bool(binding.get("public_only", False)),
         "deny_terms": explicit,
         "project_terms": identifiers,
         "egress_via_proxy": bool(egress_via_proxy),

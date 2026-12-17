@@ -296,7 +296,7 @@ def test_paired_suite_admission(tmp_path, defect):
         cases[0]["lineage"] = "other"
     suite = tmp_path / "suite.json"
     spec = dict(format="workflow-replay", cases=cases, pairs=pairs, score_tolerance=0, latency_tolerance_seconds=3,
-                model_revision="" if defect == "unpinned-model" else "model-1",
+                model_revision="" if defect == "unpinned-model" else "model-1", reasoning_mode="fixed", effort="high",
                 max_leaf_tokens=100, evaluator_sha256=hashlib.sha256(Path(evaluation.__file__).read_bytes()).hexdigest())
     suite.write_text(json.dumps(spec))
     if defect == "none":
@@ -331,17 +331,18 @@ def test_latency_only_promotion_needs_matched_repeat(repeat_latency, eligible):
 def test_case_measurement_accepts_subtick_zero_latency_and_rejects_invalid_timing(latency, valid):
     from ergora.improvement import evaluation
 
+    deployment = {"model_revision": "model-1", "reasoning_mode": "fixed", "effort": "high"}
     observation = {
         "status": "completed",
         "leaves": {
-            "root/produce": {"prompt_bytes": 120, "tokens": 10, "result": {"summary": "preserve"}},
-            "root/review": {"prompt_bytes": 140, "tokens": 10, "result": {"decision": "approve"}},
+            "root/produce": {**deployment, "prompt_bytes": 120, "tokens": 10, "result": {"summary": "preserve"}},
+            "root/review": {**deployment, "prompt_bytes": 140, "tokens": 10, "result": {"decision": "approve"}},
         },
         "outputs": {"answer": {"summary": "preserve"}},
     }
     case = {"id": "case-1", "split": "train", "required": {}, "quality": {"answer": {"summary": "preserve"}}}
     graph = ({"root/produce": {}, "root/review": {}}, {"root/review"}, {}, "root/produce")
-    limits = {"max_prompt_bytes": 16_384, "max_leaf_tokens": 100}
+    limits = {**deployment, "max_prompt_bytes": 16_384, "max_leaf_tokens": 100}
     if valid:
         row = evaluation._case_measurement(observation, case, graph, limits, latency)
         assert row["latency"] == latency and row["score"] == 1.0

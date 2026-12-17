@@ -25,7 +25,7 @@ from ergora.configuration import catalog as components
 from ergora.configuration.bindings import validate_binding
 from ergora.improvement import research_gate
 from ergora.storage import urls
-from ergora.storage.assets import fsync_directory, read_raw, write_atomic_bytes, write_immutable_record
+from ergora.storage.assets import fsync_directory, parse_json, read_raw, write_atomic_bytes, write_immutable_record
 from ergora.storage.state import State, file_lock, now
 
 
@@ -209,10 +209,9 @@ def validate_request(urls: list[str], max_bytes: int, timeout: int):
 
 _HIDDEN = {"script", "style", "noscript", "template", "svg", "math", "iframe"}
 _CSI = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
-_DIRECTIVE = re.compile(
-    r"(?im)^\s*(?:[$>]\s+|\#!|diff\s|---\s|\+\+\+\s|@@|\*\*\* (?:begin|end) patch|"
-    r"(?:\#\s+)?(?:run\s+)?(?:sudo|bash|sh|zsh|powershell|curl|wget|git apply|patch|rm|chmod|exec|pip install)\b)|```"
-)
+_BRIEF_CHARS = 8192
+_BRIEF_ITEMS = 10
+_PROVENANCE = {"source_trust": "untrusted_external_evidence", "execution_authorized": False}
 
 
 class _Text(HTMLParser):
@@ -317,7 +316,7 @@ def _start(state, project_id, run_id, request):
             if row["project"] != project_id or document["request"] != request:
                 raise ValueError("Research ID already belongs to a different frozen request")
         else:
-            document = {"id": run_id, "project": project_id, "request": request, "started": now(),
+            document = {**_PROVENANCE, "id": run_id, "project": project_id, "request": request, "started": now(),
                         "status": "running", "bytes": 0, "results": []}
             db.execute("INSERT INTO research_runs VALUES (?, ?, 0, ?)", (run_id, project_id, json.dumps(document)))
     return document
@@ -426,7 +425,8 @@ class _Session:
         sha = _snapshot(self.state, doc["project"], partial)
         self.check()
         doc.pop("inflight")
-        observation = {"url": url, "final_url": fetched["final_url"], "sha": sha, "content_type": fetched["content_type"],
+        observation = {**_PROVENANCE, "url": url, "final_url": fetched["final_url"], "sha": sha,
+                       "snapshot_ref": f"sources/{doc['project']}/{sha}.raw", "content_type": fetched["content_type"],
                        "observed": now(), "egress_via_proxy": fetched["egress_via_proxy"]}
         doc["results"].append(_record(self.state, doc["project"], self.run_id, observation))
         self.checkpoint()
@@ -498,22 +498,30 @@ def run(state: State, project_id: str, urls: list[str], options: ObservationOpti
 
 
 def _search_items(raw):
-    """GET ?q=... returns a JSON results array with title and/or snippet strings."""
+    """Result URLs are inert citations, never new transfer targets."""
     try:
-        payload = json.loads(raw)
+        payload = parse_json(raw.decode("utf-8-sig"), "Search response", finite=True, bounded=True)
     except (ValueError, RecursionError):
         raise ValueError("Malformed JSON search response") from None
     results = payload.get("results") if isinstance(payload, dict) else payload
     if not isinstance(results, list):
         raise ValueError("Search response requires a results array")
     items = []
-    for result in results[:5]:
+    for result in results:
         if not isinstance(result, dict):
             raise ValueError("Expected a search result object")
         fields = [result.get(key, "") for key in ("title", "snippet")]
         if not all(isinstance(field, str) for field in fields) or not any(fields):
             raise ValueError("Search results require a title or snippet")
-        items.append(text_content("\n".join(fields).encode("utf-8", "ignore")))
+        url = result.get("url")
+        if url is not None:
+            # A result link does not inherit the authority of its search provider.
+            if (not isinstance(url, str) or len(url) > 4096 or _visible(url) != url
+                    or urls.CONTROL_OR_SPACE_RE.search(url) or "\\" in url):
+                raise ValueError("Invalid search result URL")
+            urls.parse_http_url(url.split("#", 1)[0], allow_trailing_dot=True, allow_query=True)
+        items.append({"text": text_content("\n".join(fields).encode("utf-8", "replace")),
+                      "result_url": url, "evidence_kind": "search_snippet"})
     return items
 
 
@@ -526,34 +534,48 @@ def _verified_snapshot(state, project_id, sha, limit):
 
 def _brief(state, project_id, observations, search):
     items = []
+    count = 0
     for snapshot in observations:
         sha = snapshot["sha"]
         raw = _verified_snapshot(state, project_id, sha, 1_000_000)
-        excerpts = _search_items(raw) if search else [text_content(raw)]
-        for text in excerpts:
-            if text.strip() and not _DIRECTIVE.search(text):
-                items.append({"untrusted": True, "text": text.strip()[:1024],
+        excerpts = _search_items(raw) if search else [{"text": text_content(raw), "evidence_kind": "primary_source_fetch"}]
+        for excerpt in excerpts:
+            text = excerpt["text"]
+            if not text.strip():
+                continue
+            count += 1
+            if len(items) < _BRIEF_ITEMS:
+                items.append({**_PROVENANCE, **excerpt, "untrusted": True, "text": text[:_BRIEF_CHARS],
+                              "truncated": len(text) > _BRIEF_CHARS, "source_chars": len(text),
+                              "snapshot_ref": snapshot["snapshot_ref"],
                               "citation": {"sha256": sha, "final_url": snapshot["final_url"]}})
-    return items[:10]
+    return {"brief_items": items, "omitted_items": count - len(items),
+            "truncated": count > len(items) or any(item["truncated"] for item in items)}
 
 
-def execute_readonly_research(state: State, project_id: str, request: dict, *, allow_private=False) -> dict:
-    """Admit the complete batch before recording it or starting any network children."""
+def execute_readonly_research(state: State, project_id: str, request: dict, *, allow_private: bool = False,
+                              public_only: bool = False, hidden_identifiers: tuple[str, ...] = ()) -> dict:
+    """Resolve council policy on the host. Evidence cannot relax it or authorize follow-up requests."""
     binding = _binding(state, project_id)
-    private = allow_private or binding.get("allow_private", False)
-    policy = {**binding, "allow_private": private,
+    if type(public_only) is not bool or type(allow_private) is not bool or (public_only and allow_private):
+        raise ValueError("Conflicting or invalid public-only research policy")
+    if not isinstance(hidden_identifiers, tuple | list):
+        raise ValueError("Expected a list of hidden identifiers")
+    private = not public_only and (allow_private or binding.get("allow_private", False))
+    policy = {**binding, "allow_private": private, "public_only": public_only,
+              "deny_terms": [*binding.get("deny_terms", []), *hidden_identifiers],
               "project_terms": research_gate.project_terms(state.project(project_id))}
     audit, routes = research_gate.admit_research_request(request, policy=policy)
     search = binding["tool"] == "search-endpoint"
     run_id = uuid.uuid4().hex
     frozen = {"urls": list(routes), "timeout_seconds": audit["timeout"], "max_bytes": audit["max_bytes"],
-              "allow_private": private, "egress_via_proxy": audit["egress_via_proxy"], "audit": audit}
+              "allow_private": private, "public_only": public_only, "egress_via_proxy": audit["egress_via_proxy"], "audit": audit}
     write_immutable_record(state.root / "research-downloads" / run_id / "request.json",
                            {"project": project_id, "id": run_id, **frozen})
     document = _execute(state, project_id, frozen, _Batch(policy, routes), run_id)
     if document["status"] != "succeeded":
         raise ValueError(document.get("error", "Research cancelled"))
-    return {"execution_authorized": False, "source_trust": "untrusted_external_evidence", "run_id": run_id,
+    return {**_PROVENANCE, "run_id": run_id, "public_only": public_only,
             "egress_via_proxy": any(item["egress_via_proxy"] for item in document["results"]),
             "audit": audit, "snapshots": document["results"],
-            "brief_items": _brief(state, project_id, document["results"], search)}
+            **_brief(state, project_id, document["results"], search)}
