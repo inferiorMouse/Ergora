@@ -153,17 +153,17 @@ def _snapshot(run_dir: Path, resolved_ws: Path, request: ws_identity.CaptureRequ
 
 def _assemble(run_dir: Path, changes: _Changes, base_receipt: dict, collection: ws_drops._DropCollection, acceptance_output):
     request = changes.diffs.request
-    index = ""
-    if collection.files:
-        digest, index = ws_evidence._publish_evidence_view(run_dir, request, collection, base_receipt)
-        base_receipt["evidence_manifest_sha256"] = digest
+    pages = ws_evidence._evidence_pages(collection, base_receipt) if collection.files else ("", None)
+    index, _ = pages
+    if index:
+        base_receipt["evidence_manifest_sha256"] = "0" * 64
     receipt, inventory_paths, header_reserve = ws_report._fit_receipt_to_budget(
         request,
         base_receipt,
         changes.summary,
         dropped=collection.files,
     )
-    body_sections, inventory, diff_truncated = ws_report._build_body_sections(
+    body_sections, inventory, diff_truncated, inlined = ws_report._build_body_sections(
         body_budget=ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve - len(index.encode()) - 256,
         diffs=changes.diffs,
         dropped=collection.files,
@@ -171,6 +171,10 @@ def _assemble(run_dir: Path, changes: _Changes, base_receipt: dict, collection: 
         acceptance_output=acceptance_output,
     )
     if index:
+        receipt["evidence_manifest_sha256"] = ws_evidence._publish_evidence_view(
+            run_dir, replace(request, deadline=None) if receipt.get("acceptance_check") else request,
+            collection, pages, inlined,
+        )
         body_sections.append(f"\n## Evidence directory · workspace/evidence-{request.agent_run_id}/INDEX.md\n```text\n{index.rstrip()}\n```")
     omitted = sum(not item["included"] for item in inventory)
     if omitted:
@@ -379,8 +383,8 @@ def render_workspace_receipt_lines(
         lines.append("    Round Diff Stat: " + " | ".join(line.strip() for line in str(stat_text).splitlines()[-4:]))
     if receipt.get("evidence_manifest_sha256"):
         lines.append(
-            f"    Use workspace/evidence-{receipt['agent_run_id']}/INDEX.md to inspect individual raw files; "
-            f"this does not replace reading {receipt['artifact_uri']} contiguously from offset 0 to EOF."
+            f"    List workspace/evidence-{receipt['agent_run_id']}/ (see INDEX.md). Before approval, compaction or "
+            "trial claims, read each required_read=true file from offset 0 to EOF along with the workspace Markdown."
         )
     if files:
         file_summary = ", ".join(

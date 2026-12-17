@@ -275,7 +275,7 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
     out_text = outcome.get("stdout_text", "") if isinstance(outcome.get("stdout_text"), str) else ""
     err_text = outcome.get("stderr_text", "") if isinstance(outcome.get("stderr_text"), str) else ""
     header_reserve = len(ws_report._format_capture_header(req, recovered_receipt).encode("utf-8")) + 1 + ws_report._index_reserve(req, 0)
-    body_sections, _, _ = ws_report._build_body_sections(
+    body_sections, _, _, _ = ws_report._build_body_sections(
         body_budget=ws_identity.MAX_WORKSPACE_ARTIFACT_BYTES - header_reserve,
         diffs=ws_report.DiffSections(req, ("", False), ("", False)),
         dropped=[],

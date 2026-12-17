@@ -124,7 +124,7 @@ def _apply_native_coverage_validation(
         adapter = agent_backends.for_binding(document["binding"])
         delivered = adapter.delivered_task_mcp_read_digests(output, scope_doc)
         mcp_audit.verify_reads(scope_doc, audit_raw, delivered_output_digests=delivered)
-        return run_delivery._external_read_receipts(scope_doc, audit_raw, delivered)
+        return run_delivery.external_delivery(scope_doc, audit_raw, delivered)
     except mcp_audit.IncompleteResourceCoverageError as error:
         _record_host_validation_failure(document, failure_kind=mcp_audit.INCOMPLETE_EVIDENCE_DELIVERY,
                                         error_message=str(error), diagnostic=error.diagnostic())
@@ -375,7 +375,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             document["task_mcp"]["native"] = mcp_audit.verify_native(
                 native_audit, scope["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"])
             if mode == "task-mcp":
-                delivery["external_reads"] = _apply_native_coverage_validation(document, output, scope, native_audit)
+                delivery = _apply_native_coverage_validation(document, output, scope, native_audit)
                 delivery["workspace_artifacts"] = (saved.get("leaf_envelope") or {}).get("workspace_artifacts")
         if document["status"] == "succeeded" and post_validate is not None:
             _apply_post_validation(document, output, delivery, post_validate)

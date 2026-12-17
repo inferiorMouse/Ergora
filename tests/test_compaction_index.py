@@ -12,7 +12,7 @@ import pytest
 from fixtures.git_support import commit_files, init_git_repo
 
 from ergora.interfaces import cli
-from ergora.review import compaction_index, hygiene, topology
+from ergora.review import compaction_index, compaction_signals, hygiene, topology
 from ergora.review.compaction_index import build_compaction_index
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.git import GitMaterials
@@ -613,3 +613,11 @@ def test_near_clone_scope_includes_peers_beyond_display_limit(tmp_path):
     cluster, = result["near_clone_clusters"]
     assert result["near_clones_truncated"] and len(cluster["occurrences"]) == 32
     assert cluster["scope"] == "mixed"
+
+
+def test_tokenizer_keeps_source_warnings_out_of_audit_stderr():
+    source = r"x = '\{'"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        assert list(compaction_signals._tokens(source))
+    assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]

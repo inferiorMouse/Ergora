@@ -4,6 +4,7 @@ import ast
 import io
 import re
 import tokenize
+import warnings
 from collections import ChainMap, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -148,8 +149,11 @@ class Shape:
 
 def _sloc(text: str) -> int:
     source = text.replace("\r\n", "\n").replace("\r", "\n")
-    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-    comments = {t.start[0] for t in tokens if t.type == tokenize.COMMENT and not t.line[:t.start[1]].strip()}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        comments = {t.start[0] for t in tokens if t.type == tokenize.COMMENT and not t.line[:t.start[1]].strip()}
     return sum(bool(line.strip()) and i not in comments for i, line in enumerate(source.split("\n"), 1))
 
 

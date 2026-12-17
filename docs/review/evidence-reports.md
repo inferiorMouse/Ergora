@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/review/evidence-reports.md) · [Documentation](../README.md)
 
-The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.7`, workflow root `ergora-evidence-report@1.0.8`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
+The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.9`, workflow root `ergora-evidence-report@1.0.10`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
 
 ## Optimization reports
 
@@ -41,7 +41,7 @@ Reuse the [complete manifest and single-leaf input](../definitions/workflows/lea
 
 ```bash
 ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.8 --material
+ergora workflow show ergora-evidence-report 1.0.10 --material
 ```
 
 Save `report-grant.json` with the new root's exact read-only ceiling:
@@ -49,13 +49,13 @@ Save `report-grant.json` with the new root's exact read-only ceiling:
 ```json
 {
   "schema_version": 1,
-  "permissions": {"read": ["definitions"], "write": [], "shell": false, "network": []},
-  "limits": {"depth": 4, "instances": 8, "concurrency": 1, "material_bytes": 131072}
+  "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": false, "network": []},
+  "limits": {"depth": 4, "instances": 8, "concurrency": 1, "material_bytes": 262144}
 }
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.8 \
+ergora workflow prepare-manifest ergora-evidence-report 1.0.10 \
   --grant ./report-grant.json --directory ./report-manifest
 ergora workflow prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
@@ -65,7 +65,7 @@ ergora workflow run-input my-project ./report-input --mode text-only --timeout 3
 ergora run graph leaf my-project RUN_ID > ./report-observation.json
 ```
 
-The full Skill is self-contained and can be inlined in text-only mode, without MCP attachments or new tool grants. `max-prompt-bytes` limits the complete UTF-8 prompt; it does not promise model capacity. The bundled author defaults to `antigravity-cli` `gemini-4-neon-xhigh` with `effort: "xhigh"` (Linux or WSL2); an effort-only override may select `medium` or `high` within this family. Keep the declared minimum, or pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` when switching providers (including native Windows). Supply the operator's existing provider configuration through `--codex-config` when switching to a custom Codex provider; templates store no provider credentials. Checking admission does not call the model or establish installation/authentication. There is no automatic failure fallback or implicit resend. Retain failed/unknown/timed-out original runs and reconcile through their original owner.
+The full Skill is self-contained and can be inlined in text-only mode, without MCP attachments or new tool grants. `max-prompt-bytes` limits the complete UTF-8 prompt; it does not promise model capacity. The bundled author defaults to `antigravity-cli` `gemini-4-neon-xhigh` with `effort: "xhigh"` (Linux or WSL2). The `root/author` role is `inspector` and its minimum effort is `xhigh`. Keep the declared minimum, or pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` when switching providers (including native Windows). Supply the operator's existing provider configuration through `--codex-config` when switching to a custom Codex provider; templates store no provider credentials. Checking admission does not call the model or establish installation/authentication. There is no automatic failure fallback or implicit resend. Retain failed/unknown/timed-out original runs and reconcile through their original owner.
 
 ## Inspect the original result and export reading views
 
@@ -78,7 +78,9 @@ Inspect `run.status` plus `input.available`, `prompt.available` and `result.avai
 |`sources`|Array of objects with string fields `id/reference/identity/coverage`, recording actual reading and identity-verification coverage|
 |`limitations`|String array of missing, unread, unverified or inapplicable scope|
 
-This is a prompt convention, not an additional trusted runtime schema. A valid outer result envelope does not establish valid inner JSON, factual accuracy, agreement between views, effective CSP or checked browser layout. Inspect the original result, preserve the observation and all original machine-readable material, then explicitly export into a new directory. For example:
+Autopilot checks `evidence-report-v1` on receipt and replay. The inner JSON must contain exactly the four fields above without code fences. Nonempty HTML requires a complete document with charset, viewport and a restrictive content security policy such as `default-src 'none'; style-src 'unsafe-inline'`. Scripts, event handlers, forms, frames and external asset loads trigger `invalid_evidence_report`. Ordinary HTTPS citation links are allowed.
+
+For standalone `run-input`, check the inner JSON yourself. In both modes, verify facts, agreement between views and browser rendering. Preserve the original observation and machine-readable material. Export the reading views into a new directory.
 
 ```bash
 python - ./report-observation.json ./report-views <<'PY'

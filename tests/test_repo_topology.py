@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import warnings
 from datetime import UTC, datetime
 
 import pytest
@@ -854,3 +855,11 @@ def test_inventory_and_history_keep_escaped_path_and_raw_byte_distinct(tmp_path)
     data = topology.repo_health(repo, churn_days=1)
     assert data["counts"]["files"] == data["coverage"]["analyzed_paths"] == 2
     assert {item["path"] for item in data["churn_hotspots"]} == {r"\xff.py", r"\\xff.py"}
+
+
+def test_tokenizer_keeps_source_warnings_out_of_audit_stderr():
+    source = r"x = '\{'"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        assert module_shape._sloc(source) == 1
+    assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]

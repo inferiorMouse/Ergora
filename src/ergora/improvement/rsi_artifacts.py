@@ -214,14 +214,21 @@ def _witness(staged, script, verifier):
 
 
 def require_confinement():
-    if sys.platform != "linux" or not landlock.probe_landlock().supported:
-        raise ValueError("RSI verification requires Linux Landlock filesystem isolation")
+    ok, error = landlock.probe_acceptance_sandbox(min_abi=1)
+    if not ok:
+        raise ValueError(f"RSI verification requires Linux Landlock and seccomp-BPF isolation: {error}")
 
 
-def _command(script, candidate, mode, output):
+def _command(script, candidate, mode, output, *, policy_file: Path):
     argv = [sys.executable, "-I", "-B", str(script), str(candidate), mode]
-    policy = landlock.build_policy("landlock-workspace", workspace=output, extra_readonly_paths=[script.parent, IMPORT_ROOT])
-    return landlock.wrap_command(argv, policy, isolated_python=True, python_executable=sys.executable)
+    abi = landlock.probe_landlock().abi_version or 0
+    policy = landlock.build_acceptance_policy(
+        output, extra_readonly_paths=(script.parent, IMPORT_ROOT, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=4 if abi >= 4 else 1, restrict_tcp_network=abi >= 4,
+    )
+    _write(policy_file, canonical_json_bytes(policy.to_dict()))
+    return landlock.wrap_command(argv, policy, policy_file=policy_file, isolated_python=True,
+                                 python_executable=sys.executable, seccomp_profile="acceptance")
 
 
 def replay_phase(state, work, phase, frozen, timeout):
@@ -248,7 +255,7 @@ def replay_phase(state, work, phase, frozen, timeout):
     work.chmod(0o500)
     before = _witness(staged, script, frozen.verifier)
     mode = "control" if phase == "control" else "replay"
-    argv = _command(script, candidate, mode, output)
+    argv = _command(script, candidate, mode, output, policy_file=work.parent / f"{phase}.landlock-policy.json")
     result = processes.run(argv, output, work.parent / (phase + "-logs"), timeout,
                            env={"ERGORA_VERIFY_DEPS_DIR": str(deps), "ERGORA_VERIFY_OUTPUT_DIR": str(output)})
     if result["status"] == "timed_out":

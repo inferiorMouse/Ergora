@@ -201,9 +201,10 @@ def _decision(doc, home):
     if builder := doc.get("builder"):
         preset = {"code_repair": "dev-loop", "template_evolution": "template-forge"}[builder["builder_kind"]]
         mode = {"staged_no_advance": "--no-advance"}[builder["execution_mode"]]
-        result["builder"] = {"preset": preset, "args": [mode, "--acceptance-isolation", builder["isolation"]],
+        result["builder"] = {"preset": preset, "args": [mode],
                              "auto_accept": builder["auto_accept"], "final_accept": builder["final_accept"],
-                             "acceptance_isolation": builder["isolation"]}
+                             "acceptance_isolation": builder["isolation"], "acceptance_args_required": True,
+                             "acceptance_isolation_args": ["--acceptance-isolation", builder["isolation"]]}
     return result
 
 

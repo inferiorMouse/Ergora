@@ -99,7 +99,7 @@
         }
       }
     },
-    "response_contract": {"const": "engineering-review-v1"},
+    "response_contract": {"enum": ["engineering-review-v1", "evidence-report-v1"]},
     "description": {
       "type": "string",
       "minLength": 1,

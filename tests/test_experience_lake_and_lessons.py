@@ -599,21 +599,25 @@ def test_distinct_nodes_keep_separate_episodes_and_dismissals(lake):
     decision = experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=key)
     groups = experience.cluster_failures(lake, project=_PROJECT)["clusters"]
     assert [g["node"] for g in groups if g["dismissed"]] == ["alpha"]
-    assert experience.advisory_hint(lake, rid)["cluster_key"] != key
+    hint = experience.advisory_hint(lake, rid)
+    assert hint is not None and hint["cluster_key"] != key
     assert experience.show_run(lake, rid)["decisions"] == [decision]
     assert not experience.show_run(lake, _HOST)["decisions"]
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.5, "2"])
+def test_invalid_round_selectors_fail_before_reading_evidence(lake, value):
+    with pytest.raises(ValueError, match="round"):
+        experience.show_run(lake, _FIRST, round_number=value)
+    with pytest.raises(ValueError, match="round"):
+        experience.diff_runs(lake, _FIRST, _SECOND, round_b=value)
 
 
 def test_experiment_invalid_selectors_and_bounds(lake):
     for cursor in ("", "garbage", "z/x", "2026-02-30T15:04:05/" + _FIRST, now() + "/../other", now() + "/invalid"):
         with pytest.raises(ValueError, match="Invalid inventory cursor"):
             experience.list_runs(lake, cursor=cursor)
-    for value in (True, 0, -1, 1.5, "2"):
-        with pytest.raises(ValueError, match="round"):
-            experience.show_run(lake, _FIRST, round_number=value)
-        with pytest.raises(ValueError, match="round"):
-            experience.diff_runs(lake, _FIRST, _SECOND, round_b=value)
-    for match in ({"attempt": "absent"}, {"leaf": "missing"}):
+    for match in (experience.Selection(attempt="absent"), experience.Selection(leaf="missing")):
         with pytest.raises(ValueError, match="No evidence"):
             experience.show_run(lake, _FIRST, **match)
     with pytest.raises(ValueError, match="No evidence"):

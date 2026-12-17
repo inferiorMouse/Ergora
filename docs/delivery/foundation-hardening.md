@@ -4,6 +4,20 @@
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Step 8A
+
+Autopilot binds the [report inspector](../review/evidence-reports.md) to `evidence-report-v1`. It checks the four fields and offline HTML before accepting a reply and on replay. The first native retry test exposed a missing Task MCP reservation when the report had no attachments. These attempts now retain their original scope and audit. The inspector can receive a frozen repository, paged context and a review packet together.
+
+Workspace capture marks decisive text outside complete inline sections. The initial grant check rejected the new provenance field. It now accepts only the sealed owner and the optional true flag. Reading just the workspace Markdown fails approval when a required log is missing. Reading both passes on reviewer retry. An ordinary change request remains possible. See [workspace coverage](../operations/autopilot.md).
+
+Fork writers commit verified winners and preserve the patch before restoring the incumbent on regression or inconclusive expiry. The three compiled prompts use 5,459, 10,306 and 11,951 bytes in execution order. Review instructions cover equivalent paths and partial results. The tokenizer checks and a live Ruff repository audit produced no syntax warnings.
+
+RSI builder hints separate staging from acceptance arguments. Replay uses Landlock and the acceptance seccomp profile. The Linux ABI 1 child received `EPERM` when creating a socket. A simulated ABI 4 policy check confirmed TCP restrictions survive serialization. Tests now create restrictive cache permissions from the host because the child cannot change modes.
+
+The 23 requested suites passed 1,913 Linux tests, including 153 governance and architecture cases. Another 308 tests passed across packet analysis, HTTP, evidence and preset consumers. The Ruff repository audit read 9,359 files with empty standard error. Ruff, full Pyright, preset sync, code maps and strict MkDocs passed. These results cover local source and controlled providers.
+
+The original revision exposed 59 diagnostics under full Pyright. The test fixtures now describe their actual input types and load the optional SDK in its selected interpreter. Independent integration review remains before merge.
+
 ## Step 6 directory reorganization
 
 Review code now lives in the top-level `review` package. Runtime, Agent, Autopilot and interface modules are grouped by responsibility. The directory check separates the command entry point from root library modules and catches cycles that an acyclic module graph can hide.

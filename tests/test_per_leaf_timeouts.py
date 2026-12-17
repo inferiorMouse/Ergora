@@ -68,7 +68,7 @@ def test_preset_and_installed_root_defaults(state):
 
 def test_defaults_bind_to_actual_installed_workflow(state, tmp_path):
     agent = workflows.install_preset(state, "evidence-report")["agents"][0]
-    leaf = {**workflow_support.leaf("custom", agent), "role": "implementer"}
+    leaf = {**workflow_support.leaf("custom", agent), "role": "inspector"}
     doc = workflow_support.definition(ROOT_ID, [leaf])
     doc["version"] = "2.0.0"
     workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "custom", doc))

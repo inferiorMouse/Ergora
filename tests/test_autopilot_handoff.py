@@ -3380,6 +3380,7 @@ print(json.dumps(dict(type='result', structured_output=result, is_error=False)))
             assert len(items) == 64
             accepted = engine.decide_run(state, prior, "approve", engine.DecisionOptions(finding_adjudications=items))
             assert accepted["status"] == "completed"
+    assert prior is not None
     assert len(history["adjudications"]) == 128
     assert sum(len(item["reason"].encode()) for item in history["adjudications"]) == 1_048_576
     assert len(history["states"]) == 128 and set(history["states"].values()) == {"dismissed"}

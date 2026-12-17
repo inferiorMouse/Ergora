@@ -18,6 +18,7 @@ from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import incident_clusters, rsi_feedback
 from ergora.improvement import rsi_custody as rsi
 from ergora.interfaces import cli
+from ergora.interfaces.terminal import exp_cli
 from ergora.operations import experience
 from ergora.runtime import landlock
 from ergora.runtime.process import processes
@@ -201,7 +202,8 @@ def test_cbug5_zero_gpu_pilot(state, tmp_path, capsys, replay):
     assert staged == _cli(state, capsys, *args, "--project", "demo")
     assert staged["budget"]["tokens"] == 10 and staged["budget"]["wall_seconds"] == 5
     assert staged["triage"] == {"mode": "task-mcp", "skill": "ergora-rsi-triage", "shell": False, "write": [], "network": []}
-    assert staged["builder"] == {"preset": "dev-loop", "args": ["--no-advance", "--acceptance-isolation", "detached-worktree"],
+    assert staged["builder"] == {"preset": "dev-loop", "args": ["--no-advance"], "acceptance_args_required": True,
+                                 "acceptance_isolation_args": ["--acceptance-isolation", "detached-worktree"],
                                  "auto_accept": False, "final_accept": "human", "acceptance_isolation": "detached-worktree"}
     assert staged["status"] == "proposed" and staged["layer"] == "L4" and not staged["execution_authorized"]
     assert json.loads(get_blob(state, staged["packet_blob"])) == packet
@@ -268,8 +270,16 @@ def test_no_implicit_adoption_or_modified_receipts(state, packet, replay):
 
 
 @requires_landlock
-def test_modified_verifier_and_negative_history(state, packet, replay):
-    replay.verifier.write_text("from pathlib import Path\nPath(__file__).chmod(0o600)\n" + replay.verifier.read_text())
+def test_modified_verifier_and_negative_history(state, packet, replay, monkeypatch):
+    # The offline child cannot chmod. Simulate independent tampering before the host rechecks custody.
+    run = processes.run
+
+    def tamper(argv, output, *args, **kwargs):
+        result = run(argv, output, *args, **kwargs)
+        (output.parent / "verify.py").chmod(0o600)
+        return result
+
+    monkeypatch.setattr(processes, "run", tamper)
     staged = _stage(state, packet, replay)
     receipt = _verify(state, staged, replay)
     assert not receipt["verifier_immutable"] and _submit(state, receipt)["status"] == "rejected"
@@ -790,3 +800,26 @@ def test_feedback_capacity_preserves_replay_and_rejects_without_blob_writes(stat
         db.execute("DELETE FROM autopilot_events")
     with pytest.raises(ValueError, match="verified original receipts"):
         rsi_feedback.verified(state, _FIRST, projection)
+
+
+@pytest.mark.parametrize("kind", ["code_repair", "template_evolution"])
+def test_builder_arguments_bind_acceptance_only_with_command(state, capsys, monkeypatch, kind):
+    builder = exp_cli._decision({"builder": {
+        "builder_kind": kind, "execution_mode": "staged_no_advance", "isolation": "detached-worktree",
+        "auto_accept": False, "final_accept": "human",
+    }}, state.root)["builder"]
+    calls = []
+
+    def stage(*args, options, **kwargs):
+        calls.append(options)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(engine, "start_run", stage)
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", "config.json", *builder["args"]]
+    assert cli.main(command) == 0
+    assert not calls[-1].auto_advance and calls[-1].acceptance_command is None
+    command.extend(builder["acceptance_isolation_args"])
+    assert cli.main(command) == 2
+    assert "--acceptance-isolation and --acceptance-timeout require --acceptance-arg" in capsys.readouterr().err
+    assert cli.main([*command, "--acceptance-arg", "pytest"]) == 0
+    assert calls[-1].acceptance_command == {"argv": ["pytest"], "isolation": "detached-worktree"}

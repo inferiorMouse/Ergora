@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fixtures.autopilot_support import REPORT_RESPONSE, report_document
 from fixtures.git_support import init_git_repo
 from fixtures.workflow_support import sha
 
@@ -18,6 +19,7 @@ import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.view as mcp_view
 from ergora.agents.workflows import flow_map
+from ergora.autopilot.attempts import _evidence_report
 from ergora.autopilot.coordination import _scheduler
 from ergora.autopilot.inputs import _views
 from ergora.autopilot.state import _store
@@ -30,16 +32,16 @@ from ergora.storage.state import State
 
 _PRESETS_ROOT = workflows._PRESETS
 _PRESET_BUNDLE_DIGESTS = {
-    'engineering-review': 'e02a3fc0b2e96bb5de7f0dba87ce30d584894bcc1199c4a45cb460759f1f72b2',
-    'evidence-report': '725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c',
+    'engineering-review': '5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089',
+    'evidence-report': '7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39',
     'template-forge': 'aeafb1ad90682bf9ffe57188b7ec51f4db323259134cdedb36514ade799147c9',
-    'training-optimization-loop': 'c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca',
-    'training-optimization-fork': '81a1a15c570cc8ccfd73c58aa05ad0b997fd98d6da3c0d786d29f316492b64bd',
-    'dev-loop': '2c2abb2dc4852131718e446e6d21b51f7ddeb878550f8d041287c67a67afb5c6',
-    'troubleshoot-loop': 'e82cfcc1e3637672c42be33afe3569d33a36f5ce029e3b74452e9420ec588fb2',
+    'training-optimization-loop': '4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315',
+    'training-optimization-fork': '52a8df7a470f0e87782748a5666d12fe275ec3dc6e4570a94112e08781dd239d',
+    'dev-loop': 'f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d',
+    'troubleshoot-loop': '673673a5372f9a0735810e8bbb0c8d3941536da64c8cf668e777c895b48014f3',
 }
 _REPORT_SKILL = 'ergora-evidence-report'
-_REPORT_SKILL_DIGEST = '63938eddbec77f6fc9d9b1d758f129839a4f4bc7e575f1948bff6f0c2c012891'
+_REPORT_SKILL_DIGEST = '793ca5324d2413e757b392f0c61cea62dd5e1b4a92ffe96d47416549ac254c6f'
 _FORGE_ROOT = 'ergora-template-forge'
 _FORGE_METHOD = f'skills/{_FORGE_ROOT}/SKILL.md'
 _AUTHOR = 'author-and-pack'
@@ -221,7 +223,7 @@ def test_preset_with_embedded_skills_does_not_allocate_shared_staging(tmp_path, 
 
 
 @pytest.mark.parametrize('preset, leaf_path, role', [
-    ('evidence-report', 'root/author', 'implementer'),
+    ('evidence-report', 'root/author', 'inspector'),
 ])
 def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, leaf_path, role):
     state = State(tmp_path / 'state')
@@ -612,7 +614,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     installed = workflows.install_preset(state, 'engineering-review')
     assert workflows.install_preset(state, 'engineering-review') == installed
     assert installed['runtime'] == 'review-leaves' and installed['execution_authorized'] is False
-    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.20'
+    assert installed['root']['id'] == 'ergora-orthogonal-review' and installed['root']['version'] == '1.0.21'
 
     root = workflows.get(state, installed['root']['id'], installed['root']['version'])['definition']
     assert root['limits']['concurrency'] == 4
@@ -647,19 +649,19 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_leaves = {
         'root/architecture': (
             'ergora-architecture-reviewer',
-            '1.0.11',
+            '1.0.12',
             ('1 -> 2 -> N', 'Single write-ownership', 'verified active caller',
              'use read-only `grep` over the frozen repository view when granted', 'coverage gap'),
         ),
         'root/code-quality': (
             'ergora-code-quality-reviewer',
-            '1.0.8',
+            '1.0.9',
             ('Guard proportionality and stacked fallbacks', 'Safe subtraction (post-P0/P1)',
-             'Delegate cross-repo peer `grep` only when an `architecture` reviewer covers the run'),
+             'Check local peers and, in standalone review'),
         ),
         'root/correctness': (
             'ergora-correctness-quality-reviewer',
-            '1.0.11',
+            '1.0.12',
             ('Spec compliance and target-caller reachability', 'Fail-closed security and zero-bypass gates',
              'Domain numerical, GPU, and distributed invariants', 'terminal states cannot silently regress'),
         ),
@@ -732,7 +734,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     state = State(tmp_path / 'state')
     recipe = workflows.install_preset(state, 'dev-loop')
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.10')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-dev-loop', '1.0.11')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -765,7 +767,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_ver, expected_req, expected_min in (
         (develop, 'ergora-dev-implementer', '1.0.7', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', '1.0.8', expected_gemini, expected_gemini),
+        (review, 'ergora-dev-reviewer', '1.0.9', expected_gemini, expected_gemini),
     ):
         assert (leaf['ref']['id'], leaf['ref']['version']) == (agent_id, expected_ver)
         assert leaf['backend_request'] == expected_req
@@ -901,7 +903,7 @@ def test_preset_skill_audit_contracts_and_rubric_clauses():
     assert 'Single semantic owner' in dev_refactor
     assert 'per integrable change' not in dev_refactor
 
-    # Code-quality keeps standalone peer lookup while delegating cross-repo grep when architecture runs.
+    # Code-quality checks local peers and retains repository-wide lookup in standalone review.
     code_quality = (
         _PRESETS_ROOT / 'agents' / 'ergora-code-quality-reviewer' / 'skills' / 'ergora-code-quality-reviewer' / 'SKILL.md'
     ).read_text(encoding='utf-8')
@@ -986,7 +988,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert workflows.install_preset(state, 'training-optimization-fork') == recipe
     root = recipe['root']
     assert (recipe['runtime'], root['id'], root['version']) == (
-        'optimization-loop', 'ergora-training-optimization-fork', '1.0.11',
+        'optimization-loop', 'ergora-training-optimization-fork', '1.0.12',
     )
     assert recipe['workflows'] == [root]
 
@@ -1017,6 +1019,8 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert (review['path'], review['role'], review['review_requirement'], review['depends_on']) == (
         'root/review', 'reviewer', 'required', ['root/calibrate'],
     )
+    for actor in (propose, calibrate, review):
+        assert actor['material_bytes'] == len(actor['prompt'].encode()) <= 12_000
     assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
     assert calibrate['ref']['id'] == 'ergora-optimization-executor'
     _, cal_prompt = workflows.compile_input(checked['composition'], calibrate['path'], b'Calibrate proposal.', 190_000)
@@ -1158,7 +1162,7 @@ def test_troubleshoot_loop_freezes_three_leaf_diagnose_develop_review_and_auto_r
     recipe = workflows.install_preset(state, 'troubleshoot-loop')
     assert workflows.install_preset(state, 'troubleshoot-loop') == recipe
     root = recipe['root']
-    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.8')
+    assert (recipe['runtime'], root['id'], root['version']) == ('workspace-loop', 'ergora-troubleshoot-loop', '1.0.9')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
     assert recipe['workflows'] == [root]
 
@@ -1356,3 +1360,71 @@ def test_experiment_designer_optional_references_are_on_demand_and_validated(tmp
     assert 'exceeds 2500' in _sync_presets(*sync_args, expected=2)
     card_copy.unlink()
     assert 'missing declared optional reference' in _sync_presets(*sync_args, expected=2)
+
+
+_OFFLINE_HEAD = """<html><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>body {color: navy}</style></head><body>"""
+_OFFLINE_END = "</body></html>"
+
+
+@pytest.mark.parametrize("html", [
+    "", _OFFLINE_HEAD + '<a href="https://example.org/paper" style="color: blue">Source</a>' + _OFFLINE_END,
+])
+def test_report_accepts_markdown_and_passive_offline_citations(html):
+    source = {"id": "A", "reference": "paper", "identity": "not supplied", "coverage": "abstract"}
+    doc = report_document(html=html, sources=[source], limitations=["Abstract only"])
+    assert _evidence_report.validate_evidence_report_document(doc) == json.loads(doc["artifacts"]["response"])
+
+
+@pytest.mark.parametrize("response", [
+    None, "", "  ", "not JSON", "[]", "{}", "```json\n" + REPORT_RESPONSE + "\n```", REPORT_RESPONSE + "\n```",
+    REPORT_RESPONSE.replace('"Results"', "NaN"), REPORT_RESPONSE.replace('"Results"', "1e999"),
+    '{"markdown":"first",' + REPORT_RESPONSE[1:], "[" * 1200 + "]" * 1200, "\ud800",
+    REPORT_RESPONSE.replace("Results", r"\ud800"),
+])
+def test_report_requires_one_unfenced_bounded_json_object(response):
+    with pytest.raises(_evidence_report.InvalidEvidenceReportError, match="artifacts.response"):
+        _evidence_report.validate_evidence_report_document({"artifacts": {"response": response}})
+
+
+@pytest.mark.parametrize("updates", [
+    {"extra": True}, {"markdown": " "}, {"markdown": False}, {"html": None}, {"html": " "},
+    {"sources": {}}, {"sources": ["unknown"]}, {"sources": [{"id": "S"}]},
+    {"sources": [{"id": "S", "reference": "R", "identity": "I", "coverage": ""}]},
+    {"sources": [{"id": "S", "reference": "R", "identity": "I", "coverage": "full", "extra": True}]},
+    {"limitations": ""}, {"limitations": [" "]}, {"limitations": [1]},
+])
+def test_report_checks_each_field_and_nested_source_shape(updates):
+    with pytest.raises(_evidence_report.InvalidEvidenceReportError, match="Invalid evidence report"):
+        _evidence_report.validate_evidence_report_document(report_document(**updates))
+
+
+@pytest.mark.parametrize("insert", [
+    "<SCRIPT></SCRIPT>", "< script>", "<iframe>", "<form>", "<object>", "<embed>", "<base>",
+    '<meta http-equiv="Refresh" content="0">', "<p onClick='x'>", "<svg onload>",
+    '<img src="https://example.org">', '<video poster="//example.org">', '<p background="http://example.org">',
+    '<img srcset="local 1x, //example.org 2x">', '<link href="https://example.org">', '<use xlink:href="//example.org">',
+    '<a href="java&#x09;script:run()">', '<input formaction="vbscript:run()">', '<p srcdoc="data:text/html,test">',
+    '<style>@im/**/port "local.css"</style>', '<style>p{background:url("https://example.org")}</style>',
+    '<div style="background:u/**/rl(//example.org)">',
+])
+def test_report_denies_active_markup_and_external_assets(insert):
+    with pytest.raises(_evidence_report.InvalidEvidenceReportError, match="html"):
+        _evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+
+
+@pytest.mark.parametrize("remove", ["<html>", "</head>", "<body>", "</body>", "</html>", "charset", "viewport",
+                                    "width=device-width", "Content-Security-Policy", "default-src 'none'"])
+def test_report_requires_complete_offline_document(remove):
+    with pytest.raises(_evidence_report.InvalidEvidenceReportError, match="html"):
+        _evidence_report.validate_evidence_report_document(report_document(html=(_OFFLINE_HEAD + _OFFLINE_END).replace(remove, "")))
+
+
+@pytest.mark.parametrize("unsafe", ["*", "https://site", "//site", "'unsafe-eval'", "'unsafe-inline'", "http:", "data:"])
+def test_report_denies_unsafe_script_sources(unsafe):
+    html = _OFFLINE_HEAD.replace("style-src", f"script-src {unsafe}; style-src") + _OFFLINE_END
+    with pytest.raises(_evidence_report.InvalidEvidenceReportError, match="unsafe_csp"):
+        _evidence_report.validate_evidence_report_document(report_document(html=html))

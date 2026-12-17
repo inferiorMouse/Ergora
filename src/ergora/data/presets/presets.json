@@ -11,7 +11,7 @@
       "workflows": [
         "ergora-evidence-report"
       ],
-      "bundle_sha256": "725ab501ffb3090a8e01b8997456febb694a634aea69e32ad2b31ca83e2f586c"
+      "bundle_sha256": "7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39"
     },
     "engineering-review": {
       "description": "Readonly four-leaf engineering review covering architecture, code quality, behavioral correctness, and test quality.",
@@ -26,7 +26,7 @@
       "workflows": [
         "ergora-orthogonal-review"
       ],
-      "bundle_sha256": "e02a3fc0b2e96bb5de7f0dba87ce30d584894bcc1199c4a45cb460759f1f72b2"
+      "bundle_sha256": "5a9bf6dbb8ac01ccf101e5776b94e267b31dff7cbd904391a945fd834d26f089"
     },
     "template-forge": {
       "revise_from": "root/author-and-pack",
@@ -60,7 +60,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "c0af0d9725a544539a75c1aea94b9ea21a2489a3cf79599f4ee5cea0cc174eca"
+      "bundle_sha256": "4f46ca50de5d0eaf96923724a722143ff1d2ebd84b8e2311dbb5cda33be0a315"
     },
     "training-optimization-fork": {
       "revise_from": "root/calibrate",
@@ -80,7 +80,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "81a1a15c570cc8ccfd73c58aa05ad0b997fd98d6da3c0d786d29f316492b64bd"
+      "bundle_sha256": "52a8df7a470f0e87782748a5666d12fe275ec3dc6e4570a94112e08781dd239d"
     },
     "dev-loop": {
       "revise_from": "root/develop",
@@ -94,7 +94,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "2c2abb2dc4852131718e446e6d21b51f7ddeb878550f8d041287c67a67afb5c6"
+      "bundle_sha256": "f33a16b2143ed0014c95feb9dfe87f178e2439949af07d4afc6109c52dbda81d"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -109,7 +109,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "e82cfcc1e3637672c42be33afe3569d33a36f5ce029e3b74452e9420ec588fb2"
+      "bundle_sha256": "673673a5372f9a0735810e8bbb0c8d3941536da64c8cf668e777c895b48014f3"
     }
   }
 }

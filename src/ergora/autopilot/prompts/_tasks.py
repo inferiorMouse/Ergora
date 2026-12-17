@@ -9,7 +9,7 @@ from typing import Any
 
 import ergora.agents.mcp.audit as mcp_audit
 import ergora.definitions.workflows as workflow_definitions
-from ergora.autopilot.attempts import _agent_receipts, _routing
+from ergora.autopilot.attempts import _agent_receipts, _evidence_report, _routing
 from ergora.autopilot.inputs import _grants, _views
 from ergora.autopilot.policy import benchmark
 from ergora.autopilot.prompts import _task_context
@@ -111,7 +111,7 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
         ]
         detail = "; ".join(items) if items else reason
         text = f"previous attempt {prev_id} failed {kind}: {detail}"
-    elif kind == _agent_receipts.INVALID_TRIAL_FEEDBACK and isinstance(diag, dict):
+    elif kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, _evidence_report.INVALID_EVIDENCE_REPORT) and isinstance(diag, dict):
         parts = [f"{k}={diag[k]}" for k in ("field", "reason", "limit", "actual") if diag.get(k) is not None]
         detail = ", ".join(parts) if parts else reason
         text = f"previous attempt {prev_id} failed {kind} ({detail})"

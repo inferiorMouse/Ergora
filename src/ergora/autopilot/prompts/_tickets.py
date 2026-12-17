@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_delivery
 from ergora.agents.workflows import graph_bindings
-from ergora.autopilot.attempts import _agent_receipts, _completion, _routing, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _evidence_report, _routing, tool_nodes
 from ergora.autopilot.inputs import _provenance, _views
 from ergora.autopilot.policy import _control_flow, profiles
 from ergora.autopilot.policy._types import (
@@ -297,7 +297,7 @@ def _dispatch_ticket(
     leaf_cap = leaf_cap_is_binding(budget, remaining)
     revision = run.get("project_revision")
     external, repo, grant = None, None, None
-    if _agent_receipts.requires_mcp_receipt(run, leaf, include_optional_skills=not entry.get("used_custom_runner")) or spilled_upstream or workspace_artifacts:
+    if _agent_receipts.requires_mcp_receipt(run, leaf, native=not entry.get("used_custom_runner")) or spilled_upstream or workspace_artifacts:
         external, repo = _views.leaf_read_grants(
             run_dir,
             run,
@@ -389,6 +389,7 @@ def _dispatch_ticket(
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
         required_coverage=_agent_receipts.compaction_coverage(run, leaf),
         trial_review=is_trial_review,
+        evidence_report=_evidence_report.is_evidence_report_leaf(run, leaf),
         expected_trial_candidate=expected_trial_candidate,
         expected_trial_comparator=expected_trial_comparator,
         acceptance_command=_completion.load_admitted_acceptance_command(run_dir, run),

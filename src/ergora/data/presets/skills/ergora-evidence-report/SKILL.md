@@ -11,6 +11,8 @@ Cite source and field, section, function, or known line beside each claim. Separ
 
 For measurements give baseline/candidate, workload/config/environment, units, paired raw samples, count/window, uncertainty, and quality checks. Timing alone proves neither correctness nor causality.
 
+Recompute headline metrics from immutable originals. Withhold unsupported claims when ranks, windows, units or identities conflict. Apply audience redaction to every field (`summary`, `markdown`, `html`, `sources`, `limitations`), including paths and source IDs.
+
 ## Optional HTML
 
 Default to Markdown only: always populate `markdown` and keep `html` as `""` unless the operator explicitly requests HTML. When HTML is requested, match numbers, findings, sources, and limits across views using complete offline HTML (charset, viewport, title, inline CSS, system fonts, semantic headings, responsive printable tables, native details, text equivalents for diagrams, restrictive CSP, escaped content, zero scripts/handlers/frames/forms/external assets; redact credentials, private paths, and unrelated code in public views).

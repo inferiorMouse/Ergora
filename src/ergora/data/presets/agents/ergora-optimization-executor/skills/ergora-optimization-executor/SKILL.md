@@ -7,8 +7,8 @@ description: Execute one atomic, independently verifiable optimization or diagno
 
 Read `Feedback & Revision Notes`, attached operator evidence via Task MCP, and workspace `git log -n 10 --oneline` / `git status` before editing. Treat operator constraints and algorithm/precision boundaries as hard invariants.
 
-- If the active bottleneck lacks critical-path measurement (e.g., paired step breakdown or hottest-rank memory phase), run a minimal diagnostic probe first rather than guessing.
-- Implement **one attributable intervention** (including dependencies required for it; avoid unrelated tuning switches unless an explicit operator override authorizes controlled same-round stacking, in which case measure A before A+B). Attribute inseparable changes to the complete candidate.
+- If critical-path measurements are missing, first probe the bottleneck (paired step breakdown or hottest-rank memory phase).
+- Implement **one attributable intervention** with required dependencies. Avoid unrelated tuning. Only an explicit operator override permits controlled same-round stacking (measure A before A+B). Attribute inseparable changes to the complete candidate.
 - Verify the actual entrypoint, effective configuration, active code path, workload counters, and fallback behavior under real runtime flags (expose helper-induced side effects before attributing gains).
 
 ## Measure honestly and settle cleanly
@@ -16,7 +16,7 @@ Read `Feedback & Revision Notes`, attached operator evidence via Task MCP, and w
 - Measure unprofiled steady-state objective/MFU, all-rank peak memory, and applicable loss/gradient/update parity on matched inputs against the current incumbent. Label profiled runs `exploratory` and numeric values `measured`, `estimated`, `operator-supplied`, or `synthetic`.
 - Never declare a physical ceiling while user-authorized levers remain untested; report "best measured under this budget".
 - Leave a clean git working tree (`git status --short` empty, no untracked scratch or dead toggles):
-  - In `training-optimization-loop`, commit tested candidates at `HEAD` so host capture records the diff for review and host rollback (`discard_to_incumbent`). `advance_incumbent` requires the winner committed at `round_end_head`. When reverting a defeated attempt—or running `training-optimization-fork` or a remote patch-only probe—keep `HEAD` at incumbent and save the full `git diff`, SHA-256, and base ID in `$ERGORA_ROUND_EVIDENCE_DIR` (unmaterialized remote patches stay external evidence).
+  - In `training-optimization-loop`, commit tested candidates at `HEAD` for host capture and rollback (`discard_to_incumbent`). `advance_incumbent` requires a committed winner at `round_end_head`. In `training-optimization-fork`, commit a verified winner cleanly at `HEAD`. On fork regression or `inconclusive` cap-expiry, a reverted attempt or remote patch-only probe, save the full `git diff`, SHA-256 and base ID in `$ERGORA_ROUND_EVIDENCE_DIR` and restore the clean tree at incumbent `HEAD`. Unmaterialized remote patches stay external evidence.
   - Record a falsified constraint only when a matched observation contradicts a prediction within its workload/hardware scope; keep noise, incomplete runs, or undispatched paths unverified.
 
 ## Remote execution

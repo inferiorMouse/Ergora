@@ -273,7 +273,7 @@ def test_indexed_body_requires_verified_positive_coverage(monkeypatch):
     run = {"run_id": "review", "project": "demo", "round": 1, "admission": {"project_skill_index": index},
            "node_states": {_LEAF: {"last_run_id": "audit"}}}
     receipt = {"node": _LEAF, "scope_sha256": "scope", "agent_run_id": "audit", "input_digest": "input", "grant_sha256": "grant"}
-    delivery = {"scope_sha256": "scope"}
+    delivery: dict = {"scope_sha256": "scope"}
 
     def verify(state, project, attempt, **bindings):
         assert (project, attempt, bindings["instance"], bindings["parent_run_id"]) == ("demo", "audit", _LEAF, "review")
@@ -551,7 +551,7 @@ def _failed_refs(state, capsys, rid, aid):
 
 
 @requires_landlock
-def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsys):
+def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsys, source_task_mcp):
     state, _, folder = lab
     pair = _bundles(lab)["agent"]
     seeds = [_run(state, "Invalid reply")["run_id"] for _ in range(2)]
@@ -865,7 +865,7 @@ def test_repeated_quota_pause_preserves_unmetered_retry(lab, capsys):
 
 
 @pytest.fixture
-def writer_workflow(lab, capsys, monkeypatch):
+def writer_workflow(lab, capsys, monkeypatch, source_task_mcp):
     adoption, config = _incident_workflow(lab, capsys, writer=True)
 
     def command(self, request):
@@ -959,6 +959,7 @@ def test_contended_writer_preserves_review_exposure(writer_workflow, capsys):
     assert writer["last_run_id"] is writer["timeout_reason"] is None and writer["attempts"] == 0
     view = observer_input.read_incident_projection(state, rid)
     assert view["completeness"] == "verified" and view["dispatched_leaves"] == [_LEAF]
+    assert view["workflow_digest"] is not None
     assert not observer_input.lesson_evidence(state, "demo", rid, view["workflow_digest"])["verified"]
     assert _exp(state, capsys, "assess", "--id", adoption)["eligible_exposures"] == 1
     with state.transaction() as db:
@@ -973,7 +974,7 @@ def test_acceptance_command_alone_detects_non_convergence(writer_workflow, monke
     use_host_acceptance_abi(monkeypatch)
     ids = []
     for code in (1, 0):
-        command = {"argv": [sys.executable, "-c", f"raise SystemExit({code})"]}
+        command = {"argv": [str(Path(sys.executable).resolve()), "-I", "-S", "-c", f"raise SystemExit({code})"]}
         run = engine.start_run(state, raw_config={**config, "acceptance_command": command})
         assert run["status"] == "awaiting_acceptance", run["stop_reason"]
         check = run["node_states"]["root/second"]["workspace_receipt"]["acceptance_check"]

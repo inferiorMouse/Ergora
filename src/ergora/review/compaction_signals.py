@@ -5,6 +5,7 @@ import hashlib
 import keyword
 import re
 import tokenize
+import warnings
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterator
@@ -22,11 +23,14 @@ _SKIP = {tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.ENDMARKER, to
 
 def _tokens(source: str) -> Iterator[tuple[int, int, int]]:
     lines = iter(re.findall(r"[^\n]*\n|[^\n]+\Z", source))
-    for token in tokenize.generate_tokens(lines.__next__):
-        if token.type not in _SKIP:
-            # Token kinds collapse literals and identifiers, retaining operators and keywords.
-            code = _KEYWORDS.get(token.string, token.type) if token.type == tokenize.NAME else token.exact_type
-            yield code, token.start[0], token.end[0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for token in tokenize.generate_tokens(lines.__next__):
+            if token.type not in _SKIP:
+                # Token kinds collapse literals and identifiers, retaining operators and keywords.
+                code = _KEYWORDS.get(token.string, token.type) if token.type == tokenize.NAME else token.exact_type
+                yield code, token.start[0], token.end[0]
 
 
 @dataclass

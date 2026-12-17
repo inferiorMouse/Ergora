@@ -205,7 +205,7 @@ def test_http_omitted_mode_uses_capability_default(autopilot_console, monkeypatc
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     cfg = {"project": "demo", "workflow": "evidence-report", "goal": "Inspect",
            "routing": {"node_overrides": {"root/author": {
-               "backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}}}
+               "backend": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"}}}}
     for options, expected in (({}, "task-mcp"), ({"mode": "text-only"}, "text-only")):
         response = client.post("/api/autopilot/runs", json={"config": cfg, **options})
         assert response.status_code == 200, response.text

@@ -68,7 +68,7 @@ class DiffSections(NamedTuple):
 def _build_body_sections(
     diffs: DiffSections, body_budget: int, dropped: list[tuple[str, str, int, bool]], inventory_paths: list[str],
     acceptance_output: tuple[dict[str, Any], str, str] | None,
-) -> tuple[list[str], list[dict[str, Any]], bool]:
+) -> tuple[list[str], list[dict[str, Any]], bool, set[str]]:
     budget = max(0, body_budget)
     body_sections: list[str] = []
 
@@ -110,15 +110,17 @@ def _build_body_sections(
             _append_section(f"## Host Acceptance Command {stream.title()}", "text", output, bool(acc_receipt.get(stream + "_truncated")))
 
     inventory: list[dict[str, Any]] = []
+    inlined: set[str] = set()
     inline_remaining = _MAX_INLINE_EVIDENCE_BYTES
     for idx, (rel, body, orig_size, truncated) in enumerate(dropped):
         receipt_path = inventory_paths[idx]
         header = ws_drops._evidence_header(rel, orig_size)
         retained = len(body.encode())
         if retained <= inline_remaining and (ws_drops._file_tier(PurePosixPath(rel).name, orig_size) == 0 or len(dropped) == 1):
-            appended, _ = _append_section(header, "text", body, truncated)
-            if appended:
-                inline_remaining -= retained
+            appended, clipped = _append_section(header, "text", body, truncated)
+            inline_remaining -= retained if appended else 0
+            if appended and not clipped:
+                inlined.add(rel)
         # The sealed evidence view retains files independently of optional inline excerpts.
         included, final_trunc = bool(body) or orig_size == 0, truncated
         inventory.append({
@@ -127,7 +129,7 @@ def _build_body_sections(
             "included": included,
             "truncated": included and final_trunc,
         })
-    return body_sections, inventory, diff_truncated
+    return body_sections, inventory, diff_truncated, inlined
 
 
 def _validate_capture_request_identity(request: ws_identity.CaptureRequest) -> None:

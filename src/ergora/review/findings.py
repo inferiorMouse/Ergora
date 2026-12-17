@@ -17,7 +17,7 @@ def engineering(workflow: Any) -> bool:
 
 
 def response_binding(composition: dict) -> dict[str, str]:
-    return {"response_contract": _CONTRACT} if engineering(composition) else {}
+    return {"response_contract": composition["response_contract"]} if "response_contract" in composition else {}
 
 
 def valid_file(path: str, line: int) -> bool:

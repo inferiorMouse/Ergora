@@ -65,42 +65,56 @@ def _evidence_index(rows: list[str], receipt: dict) -> tuple[str, str | None]:
     return page + footer, full
 
 
-def _publish_evidence_view(run_dir: Path, request: ws_identity.CaptureRequest, collection: ws_drops._DropCollection, receipt: dict) -> tuple[str, str]:
-    root = run_dir / "artifacts/workspace"
-    prefix = f"evidence-{request.agent_run_id}"
-    handles = {}
+def _evidence_pages(collection: ws_drops._DropCollection, receipt: dict) -> tuple[str, str | None]:
+    """Compute the exact index reservation before deciding which files fit inline."""
     rows = []
-    store = LocalReadOnlyArtifactStore()
-
-    def publish(name, raw, media_type="text/plain"):
-        locator = f"{prefix}/{name}"
-        _publish_evidence_bytes(root, locator, raw)
-        handle = store.register(root, locator, media_type=media_type, sealed_readonly=True,
-                                provenance={"run_id": request.agent_run_id}, block_table_dir=root.parent / "blocks")
-        if handle["sha256"] != hashlib.sha256(raw).hexdigest() or handle["size_bytes"] != len(raw):
-            raise ValueError("Evidence changed before sealing")
-        handles[name] = handle
-        return handle["sha256"]
-
-    deadline = None if receipt.get("acceptance_check") else request.deadline
     for rel, body, size, clipped in collection.files:
-        ws_identity._check_capture_controls(deadline, request.stop_requested)
         raw = collection.binary.get(rel, body.encode())
         name = _evidence_name(rel)
-        digest = publish(name, raw, "application/octet-stream" if rel in collection.binary else "text/plain")
+        digest = hashlib.sha256(raw).hexdigest()
         tier = ws_drops._file_tier(PurePosixPath(rel).name, size)
         preview = " ".join(body[:96].split())[:64].replace("|", "&#124;").replace("`", "&#96;")
         label = f"{len(raw)} of {size} (clipped)" if clipped else str(len(raw))
         rows.append(f"{name.replace(chr(96), '&#96;')} | {label} | {digest} | {tier} | {preview}\n")
-    index, overflow = _evidence_index(rows, receipt)
+    return _evidence_index(rows, receipt)
+
+
+def _publish_evidence_view(
+    run_dir: Path, request: ws_identity.CaptureRequest, collection: ws_drops._DropCollection,
+    pages: tuple[str, str | None], inlined: set[str],
+) -> str:
+    root = run_dir / "artifacts/workspace"
+    prefix = f"evidence-{request.agent_run_id}"
+    handles = {}
+    store = LocalReadOnlyArtifactStore()
+
+    def publish(name, raw, media_type="text/plain", *, required=False):
+        provenance: dict = {"run_id": request.agent_run_id}
+        if required and raw and media_type == "text/plain":
+            provenance["required_read"] = True
+        locator = f"{prefix}/{name}"
+        _publish_evidence_bytes(root, locator, raw)
+        handle = store.register(root, locator, media_type=media_type, sealed_readonly=True,
+                                provenance=provenance, block_table_dir=root.parent / "blocks")
+        if handle["sha256"] != hashlib.sha256(raw).hexdigest() or handle["size_bytes"] != len(raw):
+            raise ValueError("Evidence changed before sealing")
+        handles[name] = handle
+
+    for rel, body, size, _ in collection.files:
+        ws_identity._check_capture_controls(request.deadline, request.stop_requested)
+        tier = ws_drops._file_tier(PurePosixPath(rel).name, size)
+        media = "application/octet-stream" if rel in collection.binary else "text/plain"
+        publish(_evidence_name(rel), collection.binary.get(rel, body.encode()), media,
+                required=rel not in inlined and tier in (0, 1, 2))
+    index, overflow = pages
     publish("INDEX.md", index.encode())
     if overflow:
-        publish("CONTENTS.md", overflow.encode())
+        publish("CONTENTS.md", overflow.encode(), required=True)
     manifest = canonical_json_bytes(handles)
     if len(manifest) > ws_report._MAX_RECEIPT_SIDECAR_BYTES:
         raise ValueError("Evidence manifest exceeds capture capacity")
     _publish_evidence_bytes(root, prefix + ".json", manifest)
-    return hashlib.sha256(manifest).hexdigest(), index
+    return hashlib.sha256(manifest).hexdigest()
 
 
 def evidence_handles(root: Path, receipt: dict, *, verify: bool) -> dict:

@@ -221,7 +221,7 @@ def prepare_tickets_locked(
     _projections.validate_manifest_projections(run, composition, manifest["manifest"]["root"])
     leaves = verified_leaves
     for leaf in leaves:
-        if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf, include_optional_skills=False):
+        if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf, native=False):
             raise ValueError(f"{leaf['path']}: frozen Task MCP resources require the native runner")
         if "capability" not in leaf:
             run_admission.check_restricted_permissions(leaf["permissions"], _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run))

@@ -21,6 +21,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import (
     CLEAN_REVIEW,
+    REPORT_RESPONSE,
     install_reader,
     install_training_dag,
     install_workspace_workflow,
@@ -72,6 +73,10 @@ from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
 pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
+
+
+def _report_success(summary="Report ready"):
+    return {"status": "succeeded", "result": {"summary": summary, "artifacts": {"response": REPORT_RESPONSE}}}
 
 
 _RUN_FORMAT = {
@@ -320,7 +325,7 @@ def test_mixed_autopilot_admits_text_only_with_frozen_route_order(tmp_path):
     assert run_inspection.runs(state, "demo-proj") == []
 
 
-@pytest.mark.parametrize("source", ["operator-override", "project-binding:implementer"])
+@pytest.mark.parametrize("source", ["operator-override", "project-binding:inspector"])
 def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
     state, _ = _make_project(tmp_path)
     binding = {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
@@ -328,7 +333,7 @@ def test_autopilot_preflight_reports_effective_leaf_binding(tmp_path, source):
     if source == "operator-override":
         routing.update(backend=binding["tool"], model=binding["model"], effort=binding["effort"])
     else:
-        projects.bind_roles(state, "demo-proj", {"implementer": binding}, expected_revision=1)
+        projects.bind_roles(state, "demo-proj", {"inspector": binding}, expected_revision=1)
         routing["use_project_bindings"] = True
 
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
@@ -1654,7 +1659,7 @@ def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, mon
         "import json, pathlib, sys\nsys.stdin.read()\n"
         f"pathlib.Path({str(argv)!r}).write_text(json.dumps(sys.argv))\n"
         "result = pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1])\n"
-        "result.write_text(json.dumps({'summary': 'Done', 'artifacts': {'response': 'Results'}}))\n"
+        f"result.write_text(json.dumps({{'summary': 'Done', 'artifacts': {{'response': {REPORT_RESPONSE!r}}}}}))\n"
         "print(json.dumps({'type': 'turn.completed'}))\n",
     )
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
@@ -1700,7 +1705,7 @@ def test_non_codex_workflow_ignores_ambient_provider(tmp_path, ambient_provider)
     run = engine.start_run(
         state,
         raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Trace", "auto_accept": True},
-        options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Done"}}),
+        options=engine.StartOptions(leaf_runner=lambda _: _report_success("Done")),
     )
     assert run["status"] == "completed"
     assert {row["tool"] for row in run["admission"]["routes"]} == {"antigravity-cli"}
@@ -2693,7 +2698,7 @@ elif mode == "hard_cap":
         print(json.dumps({{"type": "item.progress", "tick": idx}}), flush=True)
         time.sleep(0.2)
 out_path.write_text(
-    json.dumps({{"summary": "Continuous leaf finished", "artifacts": {{"response": "verified body"}}}}),
+    json.dumps({{"summary": "Continuous leaf finished", "artifacts": {{"response": {REPORT_RESPONSE!r}}}}}),
     encoding="utf-8",
 )
 print(json.dumps({{"type": "turn.completed"}}), flush=True)
@@ -3062,7 +3067,7 @@ def test_implicit_mode_uses_resolved_backend_and_preserves_profile(tmp_path, mon
     assert "\nmode:" not in profiles.export_profile_yaml(saved)
 
     cfg["routing"]["node_overrides"] = {
-        "root/author": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+        "root/author": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"},
     }
     run = engine.start_run(state, raw_config=cfg, options=opts)
     route, = run["admission"]["routes"]
@@ -3102,7 +3107,7 @@ def test_unavailable_task_mcp_falls_back_only_for_optional_reads(tmp_path, monke
     state, repo = _make_project(tmp_path)
     cfg = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Read the evidence",
            "routing": {"node_overrides": {"root/author": {
-               "backend": "codex", "model": "gpt-6.3-astra", "effort": "medium"}}}}
+               "backend": "codex", "model": "gpt-6.3-astra", "effort": "xhigh"}}}}
     opts = engine.StartOptions(auto_advance=False)
 
     def missing_sdk():
@@ -3237,7 +3242,7 @@ def test_task_mcp_mode_config_cli_dispatch_and_fail_closed_guard(
 
     def capture_mode_runner(req: dict[str, Any]) -> dict[str, Any]:
         seen_reqs.append(req)
-        return {"status": "succeeded", "result": {"summary": "task-mcp ok"}}
+        return _report_success("task-mcp ok")
 
     completed = engine.advance_run(state, started_cli["run_id"], leaf_runner=capture_mode_runner)
     assert completed["status"] == "awaiting_acceptance"
@@ -3364,7 +3369,7 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
     def slow_heartbeat_runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["short_path"] == "author":
             assert map_heartbeat.wait(timeout=wait_seconds), "Map leaf did not emit a heartbeat"
-        return {"status": "succeeded", "result": {"summary": "mapped with heartbeat"}}
+        return _report_success("mapped with heartbeat")
 
     run = engine.start_run(
         state,
@@ -6432,7 +6437,7 @@ def test_unencodable_optional_advisories_preserve_durable_leaf_completion(tmp_pa
 
     run = engine.start_run(
         state,
-        raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Verify original Unicode"},
+        raw_config={"project": "demo-proj", "workflow": install_reader(state, tmp_path, "author"), "goal": "Verify original Unicode"},
         options=engine.StartOptions(
             leaf_runner=lambda _: {
                 "status": "succeeded",
@@ -6610,15 +6615,15 @@ def test_node_effort_below_floor_identifies_leaf_and_role_before_dispatch(tmp_pa
     state, _ = _make_project(tmp_path)
     with pytest.raises(
         ValueError,
-        match=r"root/author.*role=implementer.*requires effort at least medium",
+        match=r"root/author.*role=inspector.*requires reasoning_effort at least xhigh",
     ):
         engine.start_run(
             state,
             raw_config={
                 "project": "demo-proj",
                 "workflow": "evidence-report",
-                "goal": "Check the performance analyst floor",
-                "routing": {"node_overrides": {"root/author": {"effort": "low"}}},
+                "goal": "Check the report inspector floor",
+                "routing": {"node_overrides": {"root/author": {"backend": "codex", "model": "gpt-6.3-astra", "effort": "high"}}},
             },
         )
     assert not (state.root / "autopilot" / "runs").exists()
@@ -6678,6 +6683,10 @@ def test_mechanical_preset_accepts_effort_only_override(tmp_path, workflow, path
                         "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
         cfg["workspace_dir"] = str(repo)
     opts = engine.StartOptions(auto_advance=False)
+    if workflow == "evidence-report":
+        with pytest.raises(ValueError, match=f"root/author.*conflicts with --effort={effort}.*--effort=xhigh"):
+            engine.start_run(state, raw_config=cfg, options=opts)
+        return
     if workflow == "template-forge" and effort == "medium":
         with pytest.raises(ValueError, match="requires reasoning_effort at least high"):
             engine.start_run(state, raw_config=cfg, options=opts)
@@ -6830,7 +6839,7 @@ def test_scoped_evidence_uses_frozen_files_and_reduces_compiled_bytes(tmp_path, 
         assert comparison["prompt_bytes"] - request["prompt_bytes"] > sum(map(len, bodies))
         record_property("inline_prompt_bytes", comparison["prompt_bytes"])
         record_property("scoped_prompt_bytes", request["prompt_bytes"])
-        return {"status": "succeeded", "result": {"summary": "Read frozen evidence"}}
+        return _report_success("Read frozen evidence")
 
     ticket, = _prepare_review_inputs(state, run)
     inspect_dispatch(vars(ticket))
@@ -8214,7 +8223,7 @@ def test_human_final_accept_wait_reason(tmp_path):
     state, _ = _make_project(tmp_path)
     run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report",
                            "goal": "Report the evidence", "auto_accept": False},
-                           options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"summary": "Report ready"}}))
+                           options=engine.StartOptions(leaf_runner=lambda _: _report_success("Report ready")))
     assert run["status"] == "awaiting_acceptance"
     waiting, = [row for row in engine.read_run_events(state, run["run_id"])["events"] if row["event"] == "checkpoint_waiting"]
     assert run["pending_decision"]["summary"] in autopilot_cli.format_stream_event_line(waiting)
@@ -8396,7 +8405,7 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
     def ok_runner(attempt):
         if attempt["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "result": {"summary": "advisory ok", "verdict": "approve"}}
-        return {"status": "succeeded", "result": {"summary": "mapped cleanly"}}
+        return _report_success("mapped cleanly")
 
     # 1. Pure read-only 0-reviewer workflow (evidence-report) auto-completes when auto_accept=True,
     # while keeping all_reviews_approved strictly False and still blocking execution handoff.
@@ -8552,12 +8561,12 @@ def test_explicit_node_overrides_and_review_backend_waive_switch_boilerplate_whi
     )
     route, = node_run["admission"]["routes"]
     assert route["tool"] == "codex" and route["model"] == "gpt-6.2-astra"
-    leaf_route = _routing.routing_for_leaf(node_run["config"]["routing"], "implementer", leaf_path="root/author")
+    leaf_route = _routing.routing_for_leaf(node_run["config"]["routing"], "inspector", leaf_path="root/author")
     assert leaf_route["allow_provider_switch"] is True
     assert leaf_route["backend_reason"] == "explicit routing.node_overrides['root/author']"
 
     # 2. invocation_minimum floor is STILL strictly enforced on explicit node_overrides.
-    with pytest.raises(ValueError, match=r"root/author.*got 'low'.*requires reasoning_effort at least medium"):
+    with pytest.raises(ValueError, match=r"root/author.*got 'low'.*requires reasoning_effort at least xhigh"):
         engine.start_run(
             state,
             raw_config={
@@ -9470,7 +9479,7 @@ def test_stop_committed_after_final_review_blocks_automatic_completion(tmp_path,
     with pytest.raises(engine.AutopilotConflictError, match="STOP"):
         engine.start_run(state, raw_config={
             "project": "demo-proj", "workflow": "evidence-report", "goal": "Summarize results", "auto_accept": True,
-        }, options=engine.StartOptions(leaf_runner=lambda _: {"status": "succeeded", "result": {"verdict": "approve"}}))
+        }, options=engine.StartOptions(leaf_runner=lambda _: _report_success()))
     summary, = engine.list_runs(state)
     assert summary["status"] == "stopped"
     assert "run_completed" not in {e["event"] for e in engine.read_run_events(state, summary["run_id"])["events"]}
@@ -9482,7 +9491,7 @@ def test_interrupted_auto_acceptance_can_publish_the_terminal_event_on_resume(tm
 
     def review(request):
         calls.append(request["leaf"]["path"])
-        return {"status": "succeeded", "result": {"verdict": "approve"}}
+        return _report_success()
 
     with state.transaction() as db:
         db.execute("""CREATE TRIGGER interrupt_completion BEFORE INSERT ON autopilot_events
@@ -10018,9 +10027,9 @@ def test_bundle_capacity_types(tmp_path, strict):
 
     tree = tmp_path / "bundle"
     (tree / "one" / "two").mkdir(parents=True)
-    for limit in ({"max_directories": 1}, {"max_depth": 1}):
+    for directories, depth in ((1, None), (None, 1)):
         with pytest.raises(BundleCapacityError, match="directory count or depth limit"):
-            inventory_tree(tree, reject_symlink_ancestors=strict, **limit)
+            inventory_tree(tree, reject_symlink_ancestors=strict, max_directories=directories, max_depth=depth)
     with (tree / "large").open("wb") as stream:
         stream.truncate(MAX_TREE_BYTES + 1)
     with pytest.raises(BundleCapacityError, match="10 MB / 500 files"):
@@ -10076,3 +10085,64 @@ def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_pa
     (worker / "isolation.json").write_bytes(raw + b" ")
     with pytest.raises(ValueError, match="Failed Job execution controls"):
         job_tool.observe(state, identity, request)
+
+
+def test_report_custom_runner_enforces_size_and_rejects_unsafe_html(tmp_path):
+    state, _ = _make_project(tmp_path)
+    limit = _agent_receipts.MAX_RESULT_BYTES
+    for doc, field in [(persistence.report_document(html="<script>"), "html"), ({"artifacts": {"response": "x" * (limit + 1)}}, "artifacts.response")]:
+        run = engine.start_run(state, raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "Report"},
+                               options=engine.StartOptions(leaf_runner=lambda _, result=doc: {"status": "succeeded", "result": result}))
+        assert run["status"] == "failed", run["stop_reason"]
+        node = run["node_states"]["root/author"]
+        assert node["failure_kind"] == "invalid_evidence_report"
+        assert node["failure_diagnostic"]["field"] == field
+        if field == "artifacts.response":
+            assert node["failure_diagnostic"] == {"field": field, "reason": "exceeds_max_bytes", "limit": limit, "actual": limit + 1}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
+def test_report_grants_repo_spilled_context_and_packet_together(tmp_path):
+    from fixtures.review_support import make_packet_source
+
+    from ergora.review import packets
+
+    repo, _, options = make_packet_source(tmp_path)
+    directory = tmp_path / "packet"
+    packets.prepare(repo, destination=directory, **options)
+    (repo / "trace").write_bytes(b"x" * 65537)
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    config = {"project": "demo", "workflow": "evidence-report", "goal": "Summarize", "mode": "task-mcp",
+              "inputs": {"repo_view": {"commit": "packet-head"}, "context_files": ["trace"]}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=directory, auto_advance=False))
+    leaf, = run["leaves"]
+    assert leaf["role"] == "inspector" and not findings.engineering(run["workflow"])
+    grants, view = _views.leaf_read_grants(_store.run_dir(state, run["run_id"]), run, leaf, verify=True)
+    assert grants and "context/0000" in grants and any(uri.startswith("packet/") for uri in grants)
+    assert view and view["commit"] == options["head"]
+    ticket, = _prepare_review_inputs(state, run)
+    assert ticket.evidence_report and ticket.mode == "task-mcp"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
+def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, monkeypatch, source_task_mcp):
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state, _ = _make_project(tmp_path)
+    responses = iter(["{}", REPORT_RESPONSE])
+
+    def command(self, request):
+        assert request.role == "inspector"
+        return persistence.workspace_reply(request, {"summary": "Reported", "artifacts": {"response": next(responses)}})
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "task-mcp", "goal": "Report", "auto_accept": True}
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed", run["stop_reason"]
+    assert run["node_states"]["root/author"]["failure_kind"] == "invalid_evidence_report"
+    assert engine.is_retry_target_eligible(state, run, "root/author")
+    done = engine.retry_failed_run(state, run["run_id"])
+    assert done["status"] == "completed", done["stop_reason"]
+    receipt = _agent_receipts.verify_agent_leaf(state, done, done["leaves"][0])
+    assert b"field=artifacts.response, reason=expected_four_fields" in receipt.task

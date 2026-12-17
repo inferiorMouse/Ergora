@@ -10,6 +10,7 @@ from typing import Any, TypedDict, Unpack
 
 from ergora.agents.attempts import run_delivery
 from ergora.agents.mcp.audit import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
+from ergora.autopilot.attempts import _evidence_report
 from ergora.autopilot.inputs import _provenance, _views
 from ergora.autopilot.inputs._receipt_inputs import (
     _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT as _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT,
@@ -131,7 +132,9 @@ def _verify_provenance(original: dict, run: dict, path: str) -> None:
 
 MAX_MEASURED_DELTA_SUMMARY_CHARS = 2048
 INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
-HOST_VALIDATION_FAILURE_KINDS = frozenset({INVALID_TRIAL_FEEDBACK, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT})
+HOST_VALIDATION_FAILURE_KINDS = frozenset({
+    INVALID_TRIAL_FEEDBACK, _evidence_report.INVALID_EVIDENCE_REPORT, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT,
+})
 VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
 _HEX_COMMIT = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
 _MAX_TRIAL_JSON_BYTES = 32_768
@@ -342,20 +345,29 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
         mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
         mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
         required_coverage=compaction_coverage(run, leaf), trial_review=reviewing,
+        evidence_report=_evidence_report.is_evidence_report_leaf(run, leaf),
         expected_trial_candidate=candidate, expected_trial_comparator=comparator,
         allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
     )
 
 
-def _trial_rejection(state: State | None, record: dict, result: dict, policy: RunVerificationPolicy) -> tuple[str, dict]:
-    if not policy.trial_review or not policy.expected_trial_candidate or not policy.expected_trial_comparator:
-        raise ValueError("Missing original trial review identities")
+def _response_rejection(state: State | None, record: dict, result: dict, policy: RunVerificationPolicy) -> tuple[str, dict]:
     if policy.mode == "task-mcp":
         if state is None or not policy.mcp_identity:
-            raise ValueError("Missing original trial review reservation")
+            raise ValueError("Missing original response reservation")
         run_delivery.verify_rejected_task_mcp_delivery(
             state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
         )
+    if record["failure_kind"] == _evidence_report.INVALID_EVIDENCE_REPORT:
+        if not policy.evidence_report:
+            raise ValueError("Missing original report contract")
+        try:
+            _evidence_report.validate_evidence_report_document(result["document"])
+        except _evidence_report.InvalidEvidenceReportError as error:
+            return str(error), error.diagnostic()
+        raise ValueError("Valid evidence report contradicts recorded failure")
+    if not policy.trial_review or not policy.expected_trial_candidate or not policy.expected_trial_comparator:
+        raise ValueError("Missing original trial review identities")
     try:
         validate_trial_review_document(result["document"], expected_candidate=policy.expected_trial_candidate,
                                        expected_comparator=policy.expected_trial_comparator)
@@ -386,8 +398,8 @@ def verify_host_validation_receipt(
         or not (observed.get("input") or {}).get("available") or not (observed.get("prompt") or {}).get("available")
     ):
         raise ValueError("Inconsistent host-validation failure receipt")
-    if kind == INVALID_TRIAL_FEEDBACK:
-        message, diagnostic = _trial_rejection(state, record, result, policy)
+    if kind in (INVALID_TRIAL_FEEDBACK, _evidence_report.INVALID_EVIDENCE_REPORT):
+        message, diagnostic = _response_rejection(state, record, result, policy)
     elif kind == external_ops.INVALID_EXTERNAL_WAIT:
         message, diagnostic = external_ops.verify_agent_external_wait_rejection(result["document"], allow_external_wait=policy.allow_external_wait)
     else:
@@ -396,8 +408,8 @@ def verify_host_validation_receipt(
         artifacts = (observed["input"].get("leaf_envelope") or {}).get("workspace_artifacts")
         receipt = run_delivery.verify_task_mcp_incomplete_delivery_receipt(
             state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
-            verify_external=lambda reads: validate_review_delivery(
-                result["document"], record["role"], policy, {"workspace_artifacts": artifacts, "external_reads": reads}))
+            verify_external=lambda delivery: validate_review_delivery(
+                result["document"], record["role"], policy, {**delivery, "workspace_artifacts": artifacts}))
         message, diagnostic = receipt["error"], {"missing_resources": receipt["missing_resources"]}
     expected_host = {"status": "failed", "provider_status": "succeeded", "failure_kind": kind, "error": message, "diagnostic": diagnostic}
     if record.get("error") != message or record.get("failure_diagnostic") != diagnostic or host != expected_host:
@@ -432,6 +444,17 @@ class _ReadRequirements(TypedDict, total=False):
     required_coverage: bool
 
 
+def _required_artifacts(workspace: list[dict], delivery: dict) -> list[dict]:
+    required = {item["uri"]: item for item in workspace}
+    attempts = {uri.removeprefix("workspace/ws-").removesuffix(".md") for uri in required
+                if uri.startswith("workspace/ws-") and uri.endswith(".md")}
+    for item in delivery.get("required_workspace_evidence") or ():
+        uri = item["uri"]
+        if not attempts or uri.removeprefix("workspace/evidence-").partition("/")[0] in attempts:
+            required.setdefault(uri, item)
+    return list(required.values())
+
+
 def verify_workspace_artifact_reads(
     verified_mcp: dict | None, workspace_artifacts: list[dict] | None, *, role: str, verdict: str | None,
     **requirements: Unpack[_ReadRequirements],
@@ -455,11 +478,10 @@ def verify_workspace_artifact_reads(
     if require_repo_view and requirements.get("repo_view_granted") is not True:
         raise ValueError(f"{subject} without an available read-only candidate repo/ snapshot")
     reads = (verified_mcp or {}).get("external_reads")
-    for item in workspace_artifacts or ():
-        if not item["uri"].startswith("workspace/evidence-"):
-            if not isinstance(reads, dict):
-                raise ValueError("Missing verified external read receipts")
-            require_external_read(reads.get(item["uri"]), item, subject)
+    for item in _required_artifacts(workspace_artifacts or [], verified_mcp or {}):
+        if not isinstance(reads, dict):
+            raise ValueError("Missing verified external read receipts")
+        require_external_read(reads.get(item["uri"]), item, subject)
 
 
 def _verify_leaf_provenance(
@@ -487,13 +509,16 @@ def _leaf_result(state: State, node: dict, leaf: dict) -> tuple[int, dict, str, 
     return size, document, summary, verdict
 
 
-def _verified_trial(run: dict, leaf: dict, document: dict) -> dict | None:
+def _verified_response(run: dict, leaf: dict, document: dict) -> dict | None:
+    """Recheck host contracts before exposing any actionable trial claims."""
     reviewing, candidate, comparator = expected_trial_review_commits(run, leaf)
-    if not reviewing:
-        return None
     try:
-        return validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
-    except InvalidTrialFeedbackError as error:
+        if _evidence_report.is_evidence_report_leaf(run, leaf):
+            _evidence_report.validate_evidence_report_document(document)
+        if reviewing:
+            return validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
+        return None
+    except (InvalidTrialFeedbackError, _evidence_report.InvalidEvidenceReportError) as error:
         raise ReceiptVerificationError(leaf["path"], str(error)) from error
 
 
@@ -534,7 +559,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
     _verify_backend_evidence(state, observed, (run_id, path))
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
     scope = {}
-    trial = _verified_trial(run, leaf, document)
+    trial = _verified_response(run, leaf, document)
     spilled_upstream = (supplied.get("leaf_envelope") or {}).get("spilled_upstream")
     workspace_artifacts = (supplied.get("leaf_envelope") or {}).get("workspace_artifacts")
     if "grant_sha256" in node or requires_mcp_receipt(run, leaf) or spilled_upstream or workspace_artifacts:

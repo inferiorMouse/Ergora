@@ -3378,6 +3378,8 @@ def test_evidence_capture_prioritizes_small_receipts_over_multimb_traces_and_sub
     index_path = f"workspace/evidence-{run_id2}/INDEX.md"
     assert grants[index_path]["handle"]["size_bytes"] <= 4096
     assert "CONTENTS.md" in (run_dir2 / "artifacts" / index_path).read_text()
+    assert grants[index_path.replace("INDEX.md", "CONTENTS.md")]["handle"]["provenance"]["required_read"] is True
+    assert "required_read" not in grants[index_path]["handle"]["provenance"]
     assert len(grants) == 67 and mcp_resources.remaining_external_slots(grants) == 31
     paths2 = {item["path"] for item in receipt2["captured_evidence_files"]}
     assert len(paths2) == ws_drops.MAX_EVIDENCE_FILES == 64
@@ -4095,8 +4097,9 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     attempt = "9" * 32
     drop, identity = ws_drops.create_round_evidence_dir(directory, 1, attempt)
     (drop / "trial").mkdir()
-    raw = b"rank\tstep\n" + b"1\t100\n" * 34000 + b"2\t999\n"
+    raw = b"rank\tstep\n" + b"1\t100\n" * 45000 + b"2\t999\n"
     (drop / "trial/steps.tsv").write_bytes(raw)
+    (drop / "empty.log").touch()
     (drop / "partial.bin").write_bytes(b"\xff\0")
     (drop / "receipt.log").write_text("small receipt")
     request = ws_identity.CaptureRequest("root/execute", attempt, 1, head, head, drop, expected_drop_identity=identity)
@@ -4109,12 +4112,13 @@ def test_evidence_directory_keeps_large_table_queryable_and_bound(tmp_path):
     assert len(markdown) < 32768 and b"small receipt" in markdown and b"trial/steps.tsv" in markdown
     assert b"2\t999" not in markdown and b"INDEX.md" in markdown
     grants = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
-    assert set(grants) == {artifact["uri"], prefix + "INDEX.md", prefix + "receipt.log", prefix + "partial.bin", uri}
+    assert set(grants) == {artifact["uri"], prefix + "INDEX.md", prefix + "receipt.log", prefix + "partial.bin", prefix + "empty.log", uri}
+    assert all("required_read" not in entry["handle"]["provenance"] for entry in grants.values())
     assert (directory / "artifacts" / prefix / "partial.bin").read_bytes() == b"\xff\0"
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
              "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
     with mcp_view.ResourceView(scope) as view:
-        assert view.read(uri, start_line=34002)["content"] == "2\t999\n"
+        assert view.read(uri, start_line=45002)["content"] == "2\t999\n"
         result = view.query(uri, "structured_filter", {"mode": "regex", "pattern": "999"})
         assert result["result"]["matches"] == ["2\t999"]
     assert receipt["captured_evidence_files"] and not receipt["truncated_evidence_files"]
@@ -4148,6 +4152,14 @@ def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdo
     assert b"## Captured Evidence File: receipt_b.json" not in markdown
     assert b"## Captured Evidence File: logs_summary.md" not in markdown and b"log line\nlog line" not in markdown
     prefix = f"workspace/evidence-{attempt}/"
+    grants = _grants.verify_workspace_artifact_grants(directory, [artifact], receipts={})
+    scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
+             "instance": "root/review", "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
+    with mcp_view.ResourceView(scope) as view:
+        listed = view.list(prefix.rstrip("/"))["files"]
+    assert {item["uri"] for item in listed if item.get("required_read")} == {
+        prefix + "receipt_b.json", prefix + "logs_summary.md",
+    }
     for name, expected in (("parity_a.json", first_body), ("receipt_b.json", second_body), ("logs_summary.md", large_body)):
         assert (directory / "artifacts" / prefix / name).read_bytes() == expected.encode("utf-8")
     assert len(receipt["captured_evidence_files"]) == 3 and not receipt["truncated_evidence_files"]

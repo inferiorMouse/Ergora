@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-reviewer",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Independently audit a workspace development commit against host-captured diffs, HEAD-stamped verification logs, untouched-file peer grep, and failure-path invariants.",
   "roles": [
     "reviewer"
@@ -27,7 +27,7 @@
       "id": "ergora-dev-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-reviewer",
-      "digest": "65dd8fc8fe8c6edba5b8284272503097ab928c03ce4f8570ea9c28cf738713e1"
+      "digest": "99d7d9292bc40a970b7b2ab333c23758cd132092190f07c118fd3e14d3ca4668"
     }
   ],
   "invocation_minimum": {

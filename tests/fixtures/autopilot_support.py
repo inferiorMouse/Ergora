@@ -13,7 +13,12 @@ from ergora.configuration import projects
 from ergora.definitions import agents, workflows
 from ergora.storage.state import State
 
+REPORT_RESPONSE = json.dumps({"markdown": "Results", "html": "", "sources": [], "limitations": []})
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
+
+
+def report_document(**updates):
+    return {"artifacts": {"response": json.dumps({**json.loads(REPORT_RESPONSE), **updates})}}
 
 
 def use_host_acceptance_abi(monkeypatch):
@@ -77,7 +82,7 @@ def install_reader(state: State, stage: Path, node: str) -> str:
     identity = "test-reader-" + node
     if not any(item["id"] == identity for item in workflows.definitions(state)):
         preset = "evidence-report" if node == "author" else "training-optimization-loop"
-        role = {"plan": "experiment-planner", "review": "reviewer", "author": "implementer"}[node]
+        role = {"plan": "experiment-planner", "review": "reviewer", "author": "inspector"}[node]
         agents = workflows.install_preset(state, preset)["agents"]
         leaf = {**workflow_support.leaf(node, agents[-1 if node == "review" else 0]), "role": role}
         doc = workflow_support.definition(identity, [leaf])
@@ -186,7 +191,7 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
     return document["id"]
 
 
-def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=None):
+def workspace_reply(request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
     init_ev: dict[str, Any] = {"event": "init", "conversation_id": cid, "init": {"cwd": str(request.cwd)}}
@@ -201,7 +206,7 @@ def workspace_reply(request, reply, *, read=True, omit_last_byte=False, usage=No
             *scope_doc.get("external_artifacts", ()),
             *(["repo/model.py"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
         ]
-    reads = [{"path": uri} for uri in req_uris]
+    reads = [{"path": uri} for uri in req_uris if not (omit_evidence and uri.startswith("workspace/evidence-"))]
     if omit_last_byte:
         for args in reads:
             if args["path"].startswith("workspace/ws-"):

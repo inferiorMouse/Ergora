@@ -144,9 +144,12 @@ class _ExternalArtifact:
         self.store.verify(self.handle, grant_root=self.root, block_table_dir=self.tables)
 
     def metadata(self) -> dict:
-        return {"kind": "external_artifact", "size": self.handle["size_bytes"], "sha256": self.handle["sha256"],
-                "media_type": self.handle["media_type"], "format_hint": self.handle["format_hint"],
-                "has_derived_index": bool(self.handle.get("derived_index")), "inlined_in_prompt": False}
+        entry = {"kind": "external_artifact", "size": self.handle["size_bytes"], "sha256": self.handle["sha256"],
+                 "media_type": self.handle["media_type"], "format_hint": self.handle["format_hint"],
+                 "has_derived_index": bool(self.handle.get("derived_index")), "inlined_in_prompt": False}
+        if self.handle["provenance"].get("required_read") is True:
+            entry["required_read"] = True
+        return entry
 
     def read(self, start: int, end: int) -> bytes:
         try:
@@ -170,10 +173,13 @@ def remaining_external_slots(grants: dict) -> int:
             continue
         handle = descriptor["handle"]
         owner = grants.get(f"workspace/ws-{match[1]}.md")
+        provenance = handle.get("provenance")
         if (not owner or owner["grant_root"] != descriptor["grant_root"]
                 or handle.get("locator") != uri.removeprefix("workspace/")
                 or handle.get("sealed_readonly") is not True
-                or handle.get("provenance") != {"run_id": match[1]}):
+                or not isinstance(provenance, dict) or provenance.get("run_id") != match[1]
+                or provenance.keys() - {"run_id", "required_read"}
+                or provenance.get("required_read", True) is not True):
             raise ValueError("Evidence directory member lacks its sealed workspace grant")
     limit = mcp_cleanup.SCOPE_SCHEMA["properties"]["external_artifacts"]["maxProperties"]
     return min(MAX_EXTERNAL_ARTIFACTS - ordinary, limit - len(grants))

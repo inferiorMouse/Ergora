@@ -237,7 +237,7 @@ def test_save_edited_graph_as_an_independent_workflow(library_console):
     draft = deepcopy(original['definition'])
     draft.update(id='independent-flow-map', version='1.0.0')
     first, = draft['nodes']
-    draft['permissions']['read'].insert(0, 'workspace')
+    assert draft['permissions']['read'] == ['workspace', 'definitions']
     draft['limits']['instances'] = 16
     gather: dict = {'id': 'gather', 'join': 'all'}
     draft['nodes'].append(gather)

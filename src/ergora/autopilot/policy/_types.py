@@ -13,6 +13,7 @@ from typing import Any
 
 from ergora.storage.state import State
 
+EVIDENCE_REPORT_CONTRACT = "evidence-report-v1"
 MAX_RUN_STATE_BYTES = 2_097_152
 MAX_CONTEXT_FILE_BYTES = 65_536
 MAX_TOTAL_CONTEXT_BYTES = 262_144
@@ -182,6 +183,7 @@ class DispatchTicket:
     required_coverage: bool = False
     result_schema: dict | None = None
     trial_review: bool = False
+    evidence_report: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None
     acceptance_command: dict[str, Any] | None = None
@@ -207,6 +209,7 @@ class RunVerificationPolicy:
     require_repo_view: bool = False
     required_coverage: bool = False
     trial_review: bool = False
+    evidence_report: bool = False
     expected_trial_candidate: str | None = None
     expected_trial_comparator: str | None = None
     allow_external_wait: bool = False

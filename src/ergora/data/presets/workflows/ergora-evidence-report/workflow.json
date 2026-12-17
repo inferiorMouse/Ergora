@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-evidence-report",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "A readonly evidence-report author; original machine records and explicit review/release remain separate.",
   "resources": [
     {
@@ -13,6 +13,7 @@
   ],
   "permissions": {
     "read": [
+      "workspace",
       "definitions"
     ],
     "write": [],
@@ -23,7 +24,7 @@
     "depth": 4,
     "instances": 8,
     "concurrency": 1,
-    "material_bytes": 131072
+    "material_bytes": 262144
   },
   "inputs": [
     "task"
@@ -40,10 +41,10 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-evidence-report-author",
-        "version": "1.0.8",
-        "digest": "f2b9f18cef7c0ca8652da1c635db7152faf066662c1a558ee4a383a314e9796b"
+        "version": "1.0.9",
+        "digest": "38aa2b577fa6e460f263b5e1af8bdcf2ed9e21ff0edf2fdfc4b7a921c92bb085"
       },
-      "role": "implementer",
+      "role": "inspector",
       "depends_on": [],
       "inputs": {
         "task": {
@@ -52,6 +53,7 @@
       },
       "permissions": {
         "read": [
+          "workspace",
           "definitions"
         ],
         "write": [],
@@ -59,5 +61,6 @@
         "network": []
       }
     }
-  ]
+  ],
+  "response_contract": "evidence-report-v1"
 }

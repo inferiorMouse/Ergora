@@ -12,6 +12,7 @@ from typing import Any, TypedDict, Unpack
 from ergora.agents import run_inspection
 from ergora.autopilot.inputs import _grants, _views
 from ergora.autopilot.policy import profiles
+from ergora.autopilot.policy._types import EVIDENCE_REPORT_CONTRACT
 from ergora.autopilot.state import _evidence, _projections
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import workflows as workflow_definitions
@@ -50,13 +51,15 @@ def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str
     return str(config["mode"])
 
 
-def requires_mcp_receipt(run: dict, leaf: dict, *, include_optional_skills: bool = True) -> bool:
+def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
     if "capability" in leaf or effective_leaf_mode(run["config"], leaf["path"], run=run) not in _MCP_MODES:
         return False
     context, admission = run["initial_context"], run.get("admission") or {}
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
-            or (include_optional_skills and leaf["path"] in admission.get("optional_skill_references", ()))
+            # Even a report without attachments must replay host rejections against its native audit.
+            or (native and ((run.get("workflow") or {}).get("response_contract") == EVIDENCE_REPORT_CONTRACT
+                            or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
             or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]) or requires_candidate_repo_view(run, leaf))
