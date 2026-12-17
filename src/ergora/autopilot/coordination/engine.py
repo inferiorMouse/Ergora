@@ -72,10 +72,14 @@ format_review_outcome = _acceptance.format_review_outcome
 AdvanceInProgress = _scheduler.AdvanceInProgress
 is_leaf_retry_eligible = _scheduler.is_leaf_retry_eligible
 resolve_checkpoint_target = _checkpoints.resolve_checkpoint_target
+DECISION_ACTIONS = _checkpoints.DECISION_ACTIONS
+CARD_ACTIONS = _checkpoints.CARD_ACTIONS
 format_event_line = _events.format_event_line
 workflow_label = tiering.workflow_label
 
 __all__ = [
+    "CARD_ACTIONS",
+    "DECISION_ACTIONS",
     "MAX_CONTEXT_FILE_BYTES",
     "MAX_RESPONSE_EXCERPT_CHARS",
     "MAX_RUN_STATE_BYTES",
@@ -714,17 +718,18 @@ def _paged_evidence_admitted(
     return bool(modes) and modes <= {"task-mcp", "workspace-task-mcp"}
 
 
-def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
-    leaves, admission_meta = leaf_spec if isinstance(leaf_spec, tuple) else (leaf_spec, None)
+def _freeze_start_context(config, project, stub_run, opts, artifacts):
+    admission_meta = stub_run.get("admission")
     if config["inputs"].get("repo_view", {}).get("commit") == "packet-head" and opts.review_packet is None:
         raise ValueError("inputs.repo_view commit packet-head requires --review-packet")
-    initial_context = _snapshots.snapshot_initial_context(
+    frozen = _snapshots.freeze_inputs(
         config,
         project,
         options=opts,
         artifact_staging=artifacts,
-        paged_evidence=lambda context: _paged_evidence_admitted(config, (leaves, admission_meta), context),
+        paged_evidence=lambda context: _paged_evidence_admitted(config, (stub_run["leaves"], admission_meta), context),
     )
+    initial_context = frozen.context
     view = config["inputs"].get("repo_view")
     if admission_meta is not None and "problem_brief" in initial_context:
         admission_meta["problem_brief_sha256"] = canonical_sha256(initial_context["problem_brief"])
@@ -732,12 +737,12 @@ def _freeze_start_context(config, project, leaf_spec, opts, artifacts):
         view["commit"] = initial_context["review_packet"]["repository"]["head"]
     if opts.preflight is not None:
         packet = initial_context.get("review_packet")
-        if not packet or not all(leaf["role"] == "reviewer" for leaf in leaves):
+        if not packet or not all(leaf["role"] == "reviewer" for leaf in stub_run["leaves"]):
             raise ValueError("--preflight requires --review-packet and a reviewer-only workflow")
         subject = view["commit"] if view else packet["packet_sha256"]
         expected = preflight.binding(packet, subject, initial_context["extra"].get("review_scope", "static-only"))
         initial_context["preflight"] = preflight.read(opts.preflight, expected)
-    return initial_context, _resource_modes(config, leaves, initial_context, opts, admission_meta=admission_meta)
+    return frozen
 
 
 def _bind_revision_target(admission, config, default_revision, leaves):
@@ -853,33 +858,38 @@ def _prepare_start_admission(
     _projections.validate_run_projections(stub_run)
     stub_run["workflow"] = {"id": root_id, "version": root_version, "preset": bundled.get("id"),
                             **findings.response_binding(previewed)}
+    needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
+    scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
+    artifacts = scratch / "artifacts" if scratch else None
+    # Select carry from the same frozen material that will be delivered and replayed.
+    initial_context = review.context
+    frozen = None
+    if opts.prior_review:
+        frozen = _freeze_start_context(config, project, stub_run, opts, artifacts)
+        initial_context.update(frozen.context)
     effective_leaves = review.active_leaves(stub_run)
     stub_run["leaves"] = effective_leaves
     _bind_revision_target(admission_meta, config, bundled.get("revise_from", slots.planner if slots else None), effective_leaves)
     _admission.validate_loop_controls(stub_run, effective_leaves)
     profiles.bind_workflow_budget(config, kind, default_concurrency=_review_concurrency(stub_run, previewed))
     benchmark_grant = config.get("loop", {}).get("benchmark")
-    needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
-    scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
-    artifacts = scratch / "artifacts" if scratch else None
     _admission.admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     _check_review_inputs(stub_run, opts)
-    # Resolve verified history before routes, and freeze evidence only after modes are known.
-    initial_context = review.context
     rotation_diags = _provenance.rotate_review_models(config, previewed, initial_context.get("prior_review"),
                                                       workflow=stub_run["workflow"], active_paths={leaf["path"] for leaf in effective_leaves})
     timeouts = profiles.resolve_timeouts(config, effective_leaves, previewed["instances"], preset_map, kind)
     options = _round_options(config, effective_leaves, opts, timeouts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
-    snapshot, repo_paths = _freeze_start_context(
-        config, project, (effective_leaves, admission_meta), opts, artifacts,
-    )
-    initial_context.update(snapshot)
+    frozen = frozen or _freeze_start_context(config, project, stub_run, opts, artifacts)
+    initial_context.update(frozen.resolve())
     _review_planning.validate_candidate(config, previewed, initial_context, review.packet_digest)
+    repo_paths = _resource_modes(config, effective_leaves, initial_context, opts, admission_meta=admission_meta)
     packet = ({"directory": str(opts.review_packet.absolute()), "packet_sha256": initial_context["review_packet"]["packet_sha256"]}
               if opts.review_packet else None)
     leaf_modes = {leaf["path"]: _agent_receipts.effective_leaf_mode(config, leaf["path"], run=stub_run)
                   for leaf in effective_leaves}
+    if initial_context.get("prior_review") and artifacts is not None and opts.leaf_runner is None:
+        _snapshots.freeze_review_history(artifacts, stub_run, initial_context, leaf_modes)
     options = replace(options, review_packet=packet, mode=config["mode"], modes=leaf_modes)
     owner_clock = _owner_receipts.admit(state.root, config, effective_leaves, opts, leaf_modes)
     root_inputs = config["inputs"]["extra"]
@@ -1001,7 +1011,7 @@ def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: di
 def _publish_read_grants(run_dir, admitted, config, project):
     artifacts = admitted["artifacts"]
     if artifacts and artifacts.exists():
-        for subdir in ("context", "evidence", "blocks"):
+        for subdir in ("context", "evidence", "review-history", "blocks"):
             target = artifacts / subdir
             if target.exists():
                 fsync_directory(target)
@@ -1613,7 +1623,7 @@ def _decide_run_locked_once(
         _, run = _store.load_run_state(ctx.state, run_id)
         _verify_decision_inputs(ctx, run, action)
         expected_id = opts.expected_decision_id
-        if opts.require_pending:
+        if opts.require_pending or action in CARD_ACTIONS:
             _require_pending_id(run, action, expected_id)
         entry = next((item for item in run["decision_history"] if item["decision_id"] == expected_id), None)
         target = entry or run.get("pending_decision")
@@ -1702,7 +1712,7 @@ def decide_run(
         ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
         preverified_captures: dict[str, Any] | None = None
         final = (snapshot.get("pending_decision") or {}).get("kind") == "final_acceptance"
-        if final and action in ("approve", "extend", "retry"):
+        if final and action in ("approve", "extend", "retry", *CARD_ACTIONS):
             preverified_captures = _preverify.preverify_round_workspace_evidence(ctx, snapshot, snapshot.get("leaves", ()))
         try:
             run, resumable = _decide_run_locked_once(ctx, run_id, request, opts, preverified_captures)
@@ -1713,7 +1723,7 @@ def decide_run(
             # A competing process may have committed this card before journal verification or write.
             # Only reload an explicit review decision. Revalidate its receipts and canonical request.
             review_retry = action == "retry" and (final or _receipts.has_review_retry(snapshot))
-            if not opts.expected_decision_id or not (request.finding_adjudications or review_retry):
+            if not opts.expected_decision_id or not (request.finding_adjudications or review_retry or action in CARD_ACTIONS):
                 raise
     if run is None or ctx is None:
         raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during decide_run")

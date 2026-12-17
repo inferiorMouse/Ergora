@@ -209,7 +209,7 @@ def required_reviewers(context: dict, owners: set[str], workflow: dict) -> set[s
     return required
 
 
-def select_targeted_re_review(context: dict, changes: dict, contract: dict, *,
+def select_targeted_re_review(context: dict, contract: dict, *,
                               forced_active_paths: set[str], re_review_mode: str = "auto") -> tuple[dict, list[dict]]:
     """Only reuse an approval for an unaffected axis from the last verified round."""
     validate_option("re_review_mode", re_review_mode)
@@ -217,8 +217,12 @@ def select_targeted_re_review(context: dict, changes: dict, contract: dict, *,
     target_owners = set(contract["reviewers"])
     last = prior_rounds[-1]
     previous = {row["reviewer_instance"]: row for row in last["reviews"]}
-    delta = ledger.remediation_paths(last["changes"], changes)
-    eligible, reason = _carry_candidates(delta, contract, previous, re_review_mode, context.get("prior_review_contract"))
+    candidate = ledger.candidate(context)
+    if candidate["premise_sha256"] != last["premise_sha256"]:
+        eligible, reason = set(), "review evidence or context changed"
+    else:
+        delta = ledger.remediation_paths(last["changes"], candidate["changes"])
+        eligible, reason = _carry_candidates(delta, contract, previous, re_review_mode, context.get("prior_review_contract"))
     required = required_reviewers(context, target_owners, contract["workflow"])
     carried = {}
     for path in sorted((eligible & target_owners) - required - forced_active_paths):

@@ -103,9 +103,12 @@ class ResourceView:
         if path in self.external:
             return self.external[path]
         if path not in self.contents and (entry := self.packet_files.get(path)):
-            self.contents[path] = mcp_resources._SnapshotResource(Path(entry["root"]), entry["git_object"], entry["size"],
-                                                    entry["sha256"], sealed=True)
+            self.contents[path] = mcp_resources.packet_resource(entry)
         return self.contents[path]
+
+    def has_repo_line(self, path: str, line: int) -> bool:
+        uri = f"repo/{path}"
+        return uri in self.repo_files and 0 < line <= mcp_resources.repo_resource(self.contents, uri).line_index.total_lines
 
     def _load_inline_files(self, document: dict, scope: Path | None) -> None:
         total = 0

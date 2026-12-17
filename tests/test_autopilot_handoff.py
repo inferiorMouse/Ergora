@@ -2333,7 +2333,7 @@ def test_owner_opening_binds_render_policy_before_dispatch(tmp_path, monkeypatch
         _store.save_run_state(run_dir, run)
 
 
-def _advance_reading_task_mcp(state, run_id, tmp_path, monkeypatch):
+def _advance_reading_task_mcp(state, run_id, tmp_path, monkeypatch, *, readback=None):
     import asyncio
     from functools import partial
 
@@ -2343,7 +2343,9 @@ def _advance_reading_task_mcp(state, run_id, tmp_path, monkeypatch):
     backend = invocation.invoke
 
     def model(*args, task_mcp, **kwargs):
-        asyncio.run(read_all(task_mcp))
+        external = asyncio.run(read_all(task_mcp))
+        if readback is not None:
+            readback.update(external)
         return backend(*args, task_mcp=task_mcp, **kwargs)
 
     monkeypatch.setattr(invocation, "invoke", model)
@@ -3807,6 +3809,98 @@ def test_engineering_review_ledger_status_missing_binding(review_ledger_candidat
     summary = capsys.readouterr().out
     assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
     assert "Reject empty batch" in summary
+
+
+def test_paged_review_history_retains_every_obligation_and_authenticates_replay(
+    review_ledger_candidates, source_task_mcp, tmp_path, monkeypatch,
+):
+    pytest.importorskip("mcp")
+    from ergora.review import ledger
+
+    state, config, _, start = review_ledger_candidates
+    config["mode"] = "task-mcp"
+    briefs, readback = {}, {}
+    prior = None
+
+    def reviewer(prompt):
+        axis = prompt.split("Target Leaf: root/")[1].split()[0]
+        response = {"findings": [], "evidence": [], "limitations": []}
+        if '"re_review":' in prompt:
+            brief, _ = json.JSONDecoder().raw_decode(prompt.split('"re_review":', 1)[1].lstrip())
+            briefs[axis] = brief
+            response["dispositions"] = [
+                {"finding_id": key, "state": "verified" if index == 7 else "open", "evidence_refs": ["src/train.py:1"]}
+                for key in brief["required_dispositions"]
+            ]
+        if index < 7 and axis in ("architecture", "correctness"):
+            blocking = axis == "correctness"
+            response["evidence"] = ["E" * 32768 if blocking else "src/train.py:1"]
+            for i in range(16 if blocking else 40):
+                item = {"axis": axis, "file": "src/train.py", "line": (index - 1) * 40 + i + 1,
+                        "severity": "P2", "summary": "X" * 320}
+                if blocking:
+                    item.update(severity="P0" if i % 2 else "P1", summary="Division by zero",
+                                trigger="Empty batch", fix="Check size")
+                    if index > 1:
+                        item.update(basis="regression", justification="New caller", evidence_refs=["src/train.py:1"],
+                                    contract_violation="Must handle empty input", material_consequence="Crash")
+                response["findings"].append(item)
+        decision = "request-changes" if axis == "correctness" and index < 7 else "approve"
+        return {"summary": "Reviewed", "decision": decision, "artifacts": {"response": json.dumps(response)}}
+
+    for index in range(1, 8):
+        readback.clear()
+        run = start(index, prior, "open", advance=False, reviewer=reviewer)
+        prior = run["run_id"]
+        with monkeypatch.context() as patch:
+            run = _advance_reading_task_mcp(state, prior, tmp_path, patch, readback=readback)
+        assert run["status"] == ("completed" if index == 7 else "awaiting_acceptance"), run.get("stop_reason")
+        assert all(node["prompt_bytes"] < profiles.DEFAULT_MAX_PROMPT_BYTES for node in run["node_states"].values())
+
+    cold = State(state.root, existing_only=True)
+    history, _ = engine.verified_review_history(cold, run)
+    rounds = history[:-1]
+    assert len(rounds) == 6 and len(readback) == 2
+    for path, node in run["node_states"].items():
+        brief = briefs[path.removeprefix("root/")]
+        scope = json.loads((state.root / "runs" / f"{node['last_run_id']}.scope.json").read_bytes())
+        assigned = ledger.assigned(rounds, path)
+        assert brief["history_sha256"] == canonical_sha256(rounds)
+        if not assigned:
+            assert "history_artifact" not in brief and not scope.get("external_artifacts")
+            continue
+        ref = brief["history_artifact"]
+        assert set(scope["external_artifacts"]) == {ref["uri"]}
+        raw = readback[ref["uri"]]
+        assert len(raw) == ref["size"] and hashlib.sha256(raw).hexdigest() == ref["sha256"]
+        archive = json.loads(raw)
+        assert archive["history_sha256"] == brief["history_sha256"] and archive["reviewer_instance"] == path
+        assert archive["prior_findings"] == list(assigned.values())
+        assert archive["original_evidence"] == {r["run_id"]: r["evidence"] for record in rounds
+                                                for r in record["reviews"] if r["reviewer_instance"] == path}
+        assert not brief["original_evidence"]
+    assert not briefs["architecture"]["prior_findings"] and len(ledger.assigned(rounds, "root/architecture")) == 240
+    blockers = ledger.assigned(rounds, "root/correctness")
+    current = briefs["correctness"]
+    assert len(blockers) == 96 and current["required_dispositions"] == sorted(blockers)
+    assert [row["finding_id"] for row in current["prior_findings"]] == list(blockers)
+    for row in current["prior_findings"]:
+        original = blockers[row["finding_id"]]
+        for field in ("severity", "file", "line", "summary", "trigger", "fix", "evidence_refs", "resolution", "state"):
+            assert row.get(field) == original.get(field)
+    assert not ledger.blocker_owners(history)
+    exported = handoff.export_execution_handoff(cold, run["run_id"], kind="development-work")
+    uri = current["history_artifact"]["uri"]
+    artifact = _store.run_dir(cold, run["run_id"]) / "artifacts" / uri
+    assert not artifact.stat().st_mode & 0o222
+    artifact.chmod(0o600)
+    artifact.write_bytes(readback[uri][:-1] + b" ")
+    artifact.chmod(0o400)
+    with pytest.raises(ValueError, match="artifact|receipt|block|digest"):
+        engine.verified_review_history(cold, run)
+    artifact.unlink()
+    with pytest.raises((ValueError, OSError)):
+        handoff.inspect_handoff(cold, run["run_id"], exported["handoff_id"])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")

@@ -33,7 +33,7 @@ from ergora.autopilot.inputs._review_rotation import (
     rotate_review_models as rotate_review_models,
 )
 from ergora.autopilot.policy import profiles
-from ergora.autopilot.state import _events, _records
+from ergora.autopilot.state import _checkpoints, _events, _records
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
@@ -59,11 +59,9 @@ def control_bindings(config: dict) -> dict:
 
 
 def _review_carry_digest(run: dict) -> str:
-    context = run["initial_context"]
+    # Cold dispatch must use the admitted bytes, including inline attachments and sealed grants.
     return canonical_sha256({"workflow": run["workflow"], "root_digest": run["admission"]["coverage"]["root_digest"],
-                             "prior_review": context.get("prior_review", []),
-                             "prior_review_contract": context.get("prior_review_contract"),
-                             "prior_adjudications": context.get("prior_adjudications", []),
+                             "initial_context": run["initial_context"],
                              "carried_review_axes": run.get("admission", {}).get("carried_review_axes", {})})
 
 
@@ -256,9 +254,11 @@ def committed_decision_events(run: dict) -> list[tuple[str, int, str, dict]]:
         raise ValueError("Missing or invalid committed decision history")
     expected = []
     seen = set()
-    for entry in history:
+    for seq, entry in enumerate(history, 1):
         if not isinstance(entry, dict) or not (key := _optional_str(entry.get("decision_id"))) or key in seen:
             raise ValueError("Invalid committed decision")
+        if entry.get("action") in _checkpoints.CARD_ACTIONS:
+            _checkpoints.verified_card(run["run_id"], seq, entry["action"], entry)
         seen.add(key)
         plan = decision_events(entry)
         _check_decision_names(entry, [name for _, _, name, _ in plan])

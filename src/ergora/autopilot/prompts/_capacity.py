@@ -121,6 +121,9 @@ def check_initial_prompt_capacity(
         try:
             _routing._check_compiled_prompt_capacity(run, composition, leaf["path"], (_tasks.build_leaf_task(run, leaf), limit))
         except workflow_definitions.PromptCapacityError as error:
+            hint = ""
+            if run["initial_context"].get("prior_review") and leaf["path"] not in run["initial_context"].get("review_history_artifacts", {}):
+                hint = " A native task-mcp reviewer can page secondary review history."
             raise ValueError(
-                f"Autopilot leaf {leaf['path']}: {error} (base_headroom_bytes={budget['base_headroom_bytes']})"
+                f"Autopilot leaf {leaf['path']}: {error} (base_headroom_bytes={budget['base_headroom_bytes']}){hint}"
             ) from error

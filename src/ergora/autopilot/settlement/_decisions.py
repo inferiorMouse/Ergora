@@ -127,11 +127,10 @@ def release_pending_checkpoint_if_unblocked(
         row["review_requirement"] == "required" and row["verdict"] == "request-changes"
         for row in report["review_verdicts"]
     )
-    reason, options = _pauses._final_acceptance_reason_and_options(
-        run, report, rejected=rejected, evidence_trust=evidence_trust
-    )
-    options = _pauses._with_rollback_option(options, run, kind="final_acceptance")
-    pending.update(summary=reason, options=options, all_reviews_approved=report["all_reviews_approved"])
+    choices = _pauses.final_choices(run, report, rejected=rejected, evidence_trust=evidence_trust)
+    if choices.get("decision_card") != pending.get("decision_card"):
+        raise ValueError("Decision card differs from verified review receipts")
+    pending.update(choices)
     return False
 
 
@@ -476,19 +475,44 @@ def _apply_quota_retry_decision(
     return event_name, details
 
 
+def _verified_review_pause(ctx: ExecContext, run: dict, leaves: Sequence[dict], preverified: dict | None) -> dict:
+    pending = run["pending_decision"]
+    if ctx.leaf_runner is not None:
+        raise ValueError("Review retry or continuation requires the native runner")
+    report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified)
+    if (run["status"] != "awaiting_acceptance" or pending["kind"] != "final_acceptance"
+            or pending["round"] != run["round"] or pending["node"] != profiles.FINAL_ACCEPT_GATE or pending["phase"] != "after"
+            or canonical_json_bytes(report) != canonical_json_bytes(run.get("acceptance_report"))):
+        raise ValueError("Review report differs from verified original receipts")
+    return report
+
+
+def _resume_review(run: dict) -> None:
+    run.update(status="running", pending_decision=None, acceptance_report=None, stop_reason=None, finished_at=None)
+    run.pop("loop_stop_reason", None)
+    _checkpoints.sync_cursor(run)
+
+
+def _continue_specialists(ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest,
+                          leaves: Sequence[dict], preverified: dict | None) -> None:
+    report = _verified_review_pause(ctx, run, leaves, preverified)
+    choices = _pauses.final_choices(run, report, rejected=True, evidence_trust=report.get("evidence_trust"))
+    if canonical_json_bytes(choices.get("decision_card")) != canonical_json_bytes(run["pending_decision"]["decision_card"]):
+        raise ValueError("Specialist continuation differs from the verified triage or remaining budget")
+    _resume_review(run)
+
+
+_CARD_HANDLERS = {"continue_specialists": _continue_specialists}
+
+
 def _apply_review_retry(ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest,
                         leaves: Sequence[dict], preverified: dict | None) -> tuple[str, dict]:
     pending = run["pending_decision"]
     if "retry" not in pending["options"] or "owner_clock" in run:
         raise ValueError("Action 'retry' is only supported on provider_quota_exhausted or retryable review contract gaps")
-    if ctx.leaf_runner is not None:
-        raise ValueError("Review contract retry requires the native runner")
     if request.fallback_backend is not None:
         raise ValueError("A review contract retry cannot change the admitted backend")
-    report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified)
-    if (pending["round"] != run["round"] or pending["node"] != profiles.FINAL_ACCEPT_GATE or pending["phase"] != "after"
-            or canonical_json_bytes(report) != canonical_json_bytes(run.get("acceptance_report"))):
-        raise ValueError("Review retry report differs from verified original receipts")
+    report = _verified_review_pause(ctx, run, leaves, preverified)
     paths = _acceptance.retryable_review_gaps(run, report)
     if not paths or not (report.get("evidence_trust") or {}).get("measured_adoption_eligible", True):
         raise ValueError("No safe review contract gap to retry")
@@ -502,9 +526,7 @@ def _apply_review_retry(ctx: ExecContext, run: dict, request: _checkpoints.Decis
         node.pop("timeout_grant", None)
         node["after_approved_round"] = 0
         node["retry_context"] = contexts[path]
-    run.update(status="running", pending_decision=None, acceptance_report=None, stop_reason=None, finished_at=None)
-    run.pop("loop_stop_reason", None)
-    _checkpoints.sync_cursor(run)
+    _resume_review(run)
     return _provenance.REVIEW_RETRY_EVENT, details
 
 
@@ -516,9 +538,17 @@ def _apply_transition(
     *,
     preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
 ) -> tuple[str, dict] | None:
-    kind = run["pending_decision"]["kind"]
+    pending = run["pending_decision"]
+    kind = pending["kind"]
     final = kind == "final_acceptance"
-    leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action in ("approve", "retry"))
+    handler = _CARD_HANDLERS.get(request.action)
+    complete = final and (handler is not None or request.action in ("approve", "retry"))
+    leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=complete)
+    if request.action in _checkpoints.CARD_ACTIONS:
+        if not handler or request.action not in pending["options"]:
+            raise ValueError(f"Action {request.action!r} is unavailable on this decision card")
+        entry["decision_card"] = _checkpoints.verified_card(run["run_id"], len(run["decision_history"]) + 1, request.action, pending)
+        return handler(ctx, run, request, leaves, preverified_captures)
     if request.action == "revise" and "benchmark" in run["config"].get("loop", {}) and (
         final or run["pending_decision"]["phase"] == "after"
     ):

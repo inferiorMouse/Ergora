@@ -12,11 +12,11 @@ from ergora.autopilot.policy import _control_flow, profiles
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _preverify
 from ergora.autopilot.state import _store
-from ergora.autopilot.state._rounds import trial_exclusion, trial_slots
+from ergora.autopilot.state._rounds import specialist_paths, trial_exclusion, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.graph.kernel import RoundPlan
-from ergora.review import findings, ledger, tiering
+from ergora.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes
 
 
@@ -212,7 +212,7 @@ def _acceptance_leaf_entry(
         return {**row, "status": "unverified", "verdict": None,
                 "summary": f"Original receipt verification failed for {path}: {error}"}, None, False
     fields = ("trial", "advisory_observations", "outcome_reason", "evidence_incomplete",
-              "review_contract_gap", "review_contract_diagnostic", "review_observation")
+              "review_contract_gap", "review_contract_diagnostic", "review_observation", "triage_grounded")
     row.update({k: receipt[k] for k in fields if k in receipt})
     if "capability" in leaf:
         return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, None, False
@@ -441,7 +441,7 @@ def build_acceptance_report(
     previous = run.get("acceptance_report") or {}
     exclusion = {}
     if triage_entry is not None or _completion.has_triage_exclusion(previous):
-        skipped = [leaf["path"] for leaf in leaves if leaf["path"] != tiering.TRIAGE_LEAF]
+        skipped = specialist_paths(leaves)
         exclusion = {"triage_short_circuited": True, "skipped_by_triage": skipped}
         evidence = exclusion if triage_entry is not None else previous
         leaves = _completion.report_leaves(run, list(leaves), report=evidence)

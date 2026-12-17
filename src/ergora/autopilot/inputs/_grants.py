@@ -89,6 +89,20 @@ def external_context(directory: Path, context: dict, *, verify: bool = False, le
             LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=tables, verify_all_blocks=True)
         resources[item["uri"]] = {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}
     resources.update(_verify_spilled_evidence_grants(directory, context, tables, verify=verify))
+    history = directory / "artifacts/review-history"
+    for owner, handle in context.get("review_history_artifacts", {}).items():
+        if leaf is not None and owner != leaf["path"]:
+            continue
+        if (not isinstance(handle, dict) or handle.get("sealed_readonly") is not True
+                or handle.get("locator") != f"{handle.get('sha256')}.json"
+                or handle.get("provenance", {}).get("reviewer_instance") != owner):
+            raise ValueError("Invalid reviewer history artifact")
+        if verify:
+            LocalReadOnlyArtifactStore().verify(handle, grant_root=history, block_table_dir=tables, verify_all_blocks=True)
+        if leaf is not None:
+            resources[f"review-history/{handle['locator']}"] = {
+                "handle": handle, "grant_root": str(history), "block_table_dir": str(tables),
+            }
     return resources
 
 

@@ -268,6 +268,7 @@ def verify_report_leaf(report_row: dict, receipt: dict) -> None:
         or report_row.get("input_digest") != receipt["input_digest"] or report_row.get("output_sha256") != receipt["result_sha256"]
         or report_row.get("verdict") != receipt["verdict"] or report_row.get("role") != receipt["role"]
         or report_row.get("review_contract_gap") is not receipt.get("review_contract_gap")
+        or report_row.get("triage_grounded") is not receipt.get("triage_grounded")
         or report_row.get("requested_effort") != receipt.get("requested_effort")
         or report_row.get("effective_effort") != receipt.get("effective_effort")
         or report_row.get("evidence_incomplete") is not receipt.get("evidence_incomplete")

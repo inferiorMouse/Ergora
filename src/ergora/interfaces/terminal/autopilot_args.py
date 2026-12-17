@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ergora.autopilot import handoff
+from ergora.autopilot.coordination import engine
 from ergora.autopilot.policy import profiles
 from ergora.review import tiering
 
@@ -203,9 +204,9 @@ def register_autopilot_parser(commands: Any) -> None:
                           help="Default %(default)s needs --workspace-dir at start.")
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
-    decide_cmd = ops.add_parser("decide", help="Approve, revise, extend, rollback, retry, or abort a paused Autopilot checkpoint")
+    decide_cmd = ops.add_parser("decide", help="Choose an action offered by a pending Autopilot checkpoint")
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
-    decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "rollback", "retry", "abort"))
+    decide_cmd.add_argument("action", choices=engine.DECISION_ACTIONS)
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
     decide_cmd.add_argument("--waive-slice-budget", metavar="REASON", help="Record an explicit slice budget waiver on final approval")
     decide_cmd.add_argument("--adjudicate", action="append", metavar="JSON",

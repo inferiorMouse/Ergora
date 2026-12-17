@@ -23,7 +23,7 @@ from ergora.autopilot.state._rounds import (
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.evidence.workspace import evidence_exclusion
-from ergora.review import ledger, tiering
+from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
 
@@ -322,9 +322,11 @@ def triage_short_circuit(ctx, run, *, preverified_captures=None):
     if result["status"] != "completed":
         return _progression._end_failed_round(ctx, run, result["summary"])
     gap = result.get("review_contract_gap")
-    if not gap and result["verdict"] == "approve":
+    if not findings.triage_rejected(result):
+        approved = result["verdict"] == "approve"
         diagnostic = tiering.diagnostic(
-            "review_triage_passed", "Proceeding to specialist review", "triage approved the candidate",
+            "review_triage_passed" if approved else "review_triage_ungrounded", "Proceeding to specialist review",
+            "triage approved the candidate" if approved else "triage objection lacks a frozen location or supporting evidence",
             "--triage-prepass off", round=run["round"], agent_run_id=result["agent_run_id"],
         )
         if diagnostic not in run["admission"]["diagnostics"]:

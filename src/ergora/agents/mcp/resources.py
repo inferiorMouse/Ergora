@@ -93,6 +93,10 @@ class _SnapshotResource:
         return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
+def packet_resource(entry: dict) -> _SnapshotResource:
+    return _SnapshotResource(Path(entry["root"]), entry["git_object"], entry["size"], entry["sha256"], sealed=True)
+
+
 class _GitBlobResource:
     """Lazy zero-copy repository file backed by a pinned Git blob OID."""
 

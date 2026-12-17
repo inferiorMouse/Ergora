@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
@@ -31,13 +31,37 @@ from ergora.storage.assets import (
 )
 
 
+def specialist_paths(leaves: Sequence[dict]) -> list[str]:
+    return [leaf["path"] for leaf in leaves if leaf["path"] != tiering.TRIAGE_LEAF]
+
+
+def triage_binding(run: dict) -> dict:
+    """The frozen work the operator can release without buying another round."""
+    budget = run["config"]["budget"]
+    return {
+        "packet_sha256": run["initial_context"]["review_packet"]["packet_sha256"],
+        "round": run["round"],
+        "triage_attempt_id": run["node_states"][tiering.TRIAGE_LEAF]["last_run_id"],
+        "skipped_leaves": specialist_paths(run["leaves"]),
+        "remaining_budget": {
+            "wall_seconds": max(0.0, budget["wall_seconds"] - run["execution_elapsed_seconds"]),
+            "rounds_after_current": budget["max_rounds"] - run["round"],
+        },
+    }
+
+
 def triage_ready(run: dict) -> bool:
     if not findings.triaged(run.get("workflow", {})):
         return False
     states = run["node_states"]
+    if any(entry.get("action") == "continue_specialists" and entry.get("round") == run["round"]
+           and entry.get("decision_card", {}).get("triage_attempt_id") == states[tiering.TRIAGE_LEAF]["last_run_id"]
+           for entry in run.get("decision_history", ())):
+        return False
     history = run["round_history"]
     previous = history[-1]["node_states"] if history else {}
     return (states[tiering.TRIAGE_LEAF]["status"] == "completed"
+            and states[tiering.TRIAGE_LEAF]["completed_round"] == run["round"]
             and all(states[path]["status"] == "pending" and states[path]["last_run_id"] is None
                     and states[path]["attempts"] == previous.get(path, {}).get("attempts", 0)
                     for path in tiering.FULL_LEAVES))
@@ -53,7 +77,7 @@ def report_leaves(run: dict, leaves: list[dict], *, report: dict | None = None) 
         report = run.get("acceptance_report") or {}
     if not has_triage_exclusion(report):
         return leaves
-    skipped = [leaf["path"] for leaf in leaves if leaf["path"] != tiering.TRIAGE_LEAF]
+    skipped = specialist_paths(leaves)
     executed = [leaf for leaf in leaves if leaf["path"] == tiering.TRIAGE_LEAF]
     if (report.get("triage_short_circuited") is not True or report.get("skipped_by_triage") != skipped
             or set(skipped) != tiering.FULL_LEAVES or len(executed) != 1 or not triage_ready(run)):

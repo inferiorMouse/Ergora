@@ -25,10 +25,10 @@ from ergora.autopilot.policy._types import (
     StartOptions,
 )
 from ergora.autopilot.state import _evidence, _projections
-from ergora.review import hygiene, tiering
+from ergora.review import hygiene, ledger, tiering
 from ergora.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
-from ergora.storage.assets import check_input_path, read_regular_bytes
+from ergora.storage.assets import check_input_path, read_regular_bytes, write_atomic_bytes
 
 
 @dataclass(frozen=True)
@@ -243,6 +243,7 @@ def _snapshot_review_packet(
         )
     metadata = {
         "packet_sha256": packet_sha,
+        "premise_sha256": review_packets.premise_sha256(packet),
         "test_hygiene": hygiene.analyze_packet(packet),
         "repository": dict(repo),
         "changed_paths": [str(item["path"]) for item in changes],
@@ -337,33 +338,51 @@ def _partition_evidence_entries(
     return inline, spilled
 
 
-def _register_spilled_evidence(entry: dict[str, Any], staging: Path, index: int) -> dict[str, Any]:
+def _seal_attachment(staging: Path, uri: str, raw: bytes, media_type: str, provenance: dict) -> dict:
     staging.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         staging.chmod(0o700)
-    root = staging / "evidence"
+    folder, locator = uri.split("/", 1)
+    root = staging / folder
     root.mkdir(mode=0o700, exist_ok=True)
     if os.name == "posix":
         root.chmod(0o700)
-    locator = f"{index:04d}"
-    target = root / locator
-    raw = entry["text"].encode("utf-8")
-    with target.open("xb") as output:
-        output.write(raw)
-        output.flush()
-        os.fsync(output.fileno())
-    target.chmod(0o400)
+    write_atomic_bytes(root / locator, raw, mode=0o400, exclusive=True)
     handle = LocalReadOnlyArtifactStore().register(
         root,
         locator,
         block_table_dir=staging / "blocks",
-        media_type="text/plain; charset=utf-8",
-        provenance={"name": entry["name"]},
+        media_type=media_type,
+        provenance=provenance,
         sealed_readonly=True,
     )
+    if handle["sha256"] != hashlib.sha256(raw).hexdigest():
+        raise ValueError("Attachment changed before sealing")
+    return handle
+
+
+def freeze_review_history(staging: Path, run: dict, context: dict, modes: dict) -> None:
+    """Grant each reviewer only the history assigned to that leaf after carry and transfer."""
+    targets = tiering.transfer_targets(run)
+    for leaf in run["leaves"]:
+        path = leaf["path"]
+        if leaf["role"] != "reviewer" or modes[path] != "task-mcp":
+            continue
+        brief, archive = ledger.prepare_brief(context, path, target_owners=targets)
+        if archive is None:
+            continue
+        uri = brief["history_artifact"]["uri"]
+        provenance = {"reviewer_instance": path, "history_sha256": brief["history_sha256"]}
+        handle = _seal_attachment(staging, uri, archive, "application/json", provenance)
+        context.setdefault("review_history_artifacts", {})[path] = handle
+
+
+def _register_spilled_evidence(entry: dict[str, Any], staging: Path, index: int) -> dict[str, Any]:
+    uri = f"evidence/{index:04d}"
+    handle = _seal_attachment(staging, uri, entry["text"].encode(), "text/plain; charset=utf-8", {"name": entry["name"]})
     spilled_entry: dict[str, Any] = {
         "name": entry["name"],
-        "uri": f"evidence/{locator}",
+        "uri": uri,
         "sha256": entry["sha256"],
         "size": entry["size"],
         "handle": handle,
@@ -455,27 +474,38 @@ def _context_file(repo: Path, source: str, remaining: int, staging: Path | None,
 
 
 @dataclass(frozen=True)
-class _EvidenceResolutionPlan:
-    packet_meta: dict[str, Any] | None
+class FrozenInputs:
+    context: dict
+    evidence: list[dict]
     base_files: int
     has_excerpts: bool
     artifact_staging: Path | None
     paged: Callable[[dict], bool]
     total_bytes: int
 
+    def resolve(self) -> dict:
+        """Choose inline or paged transport only after the active routes are known."""
+        if self.evidence:
+            inline, spilled = _resolve_evidence_snapshots(self)
+            if inline:
+                self.context["evidence_files"] = inline
+            if spilled:
+                self.context["spilled_evidence"] = spilled
+        return self.context
+
 
 def _preview_evidence_spill(
-    raw_entries: list[dict[str, Any]],
-    plan: _EvidenceResolutionPlan,
+    plan: FrozenInputs,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], ValueError | None, list[dict[str, Any]]]:
-    summary_name = f"review-packet-{plan.packet_meta['packet_sha256'][:12]}-summary.md" if plan.packet_meta else None
+    packet = plan.context.get("review_packet")
+    summary_name = f"review-packet-{packet['packet_sha256'][:12]}-summary.md" if packet else None
     inline_raw: list[dict[str, Any]] = []
     spill_raw: list[dict[str, Any]] = []
     partition_error: ValueError | None = None
     if plan.artifact_staging is not None:
         try:
             inline_raw, spill_raw = _partition_evidence_entries(
-                raw_entries, base_files=plan.base_files, summary_name=summary_name
+                plan.evidence, base_files=plan.base_files, summary_name=summary_name
             )
         except ValueError as error:
             partition_error = error
@@ -494,7 +524,7 @@ def _preview_evidence_spill(
 def _validate_expanded_inline_evidence(
     expanded: list[dict[str, Any]],
     inline_ctx: dict[str, Any],
-    plan: _EvidenceResolutionPlan,
+    plan: FrozenInputs,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if plan.paged(inline_ctx):
         _evidence.task_mcp_parts(expanded)
@@ -504,15 +534,14 @@ def _validate_expanded_inline_evidence(
 
 
 def _resolve_evidence_snapshots(
-    raw_entries: list[dict[str, Any]],
-    context: dict[str, Any],
-    plan: _EvidenceResolutionPlan,
+    plan: FrozenInputs,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    expanded = _expand_packet_diff_chunks(raw_entries, plan.packet_meta)
+    context = plan.context
+    expanded = _expand_packet_diff_chunks(plan.evidence, context.get("review_packet"))
     inline_ctx = {**context, "evidence_files": expanded}
     if not _needs_evidence_spill(expanded, base_files=plan.base_files):
         return _validate_expanded_inline_evidence(expanded, inline_ctx, plan)
-    inline_raw, spill_raw, partition_error, probe_spilled = _preview_evidence_spill(raw_entries, plan)
+    inline_raw, spill_raw, partition_error, probe_spilled = _preview_evidence_spill(plan)
     can_spill = plan.artifact_staging is not None and plan.paged({**context, "spilled_evidence": probe_spilled})
     if not can_spill:
         if plan.base_files + len(expanded) > profiles.MAX_CONTEXT_FILES:
@@ -561,14 +590,14 @@ def _snapshot_task_file(repo: Path, task_file: str | None) -> tuple[dict[str, An
     return snapshot, size
 
 
-def snapshot_initial_context(
+def freeze_inputs(
     config: dict[str, Any],
     project: dict[str, Any],
     *,
     options: StartOptions | None = None,
     artifact_staging: Path | None = None,
     paged_evidence: Callable[[dict], bool] | None = None,
-) -> dict[str, Any]:
+) -> FrozenInputs:
     repo = Path(str(project["repo"])).resolve(strict=True)
     inputs = config["inputs"]
     source_excerpt_specs: list[dict[str, Any]] = list(inputs.get("source_excerpts") or ())
@@ -623,20 +652,10 @@ def snapshot_initial_context(
     raw_ws = config.get("workspace_dir")
     ws_path = Path(raw_ws) if isinstance(raw_ws, str) and raw_ws else None
     _sources._apply_fs_sensitivity(context, repo, inputs, options.evidence_files, workspace_dir=ws_path)
-    if raw_evidence:
-        plan = _EvidenceResolutionPlan(
-            packet_meta=packet_meta,
-            base_files=base_files,
-            has_excerpts=bool(source_excerpt_specs),
-            artifact_staging=artifact_staging,
-            paged=paged,
-            total_bytes=total_bytes,
-        )
-        inline_evidence, spilled = _resolve_evidence_snapshots(raw_evidence, context, plan)
-        if inline_evidence:
-            context["evidence_files"] = inline_evidence
-        if spilled:
-            context["spilled_evidence"] = spilled
     if packet_meta is not None:
+        if options.evidence_files:
+            packet_meta["operator_evidence"] = [[item["name"], item["sha256"]] for item in raw_evidence[len(packet_entries):]]
+        if "repo_view" in inputs:
+            packet_meta["repo_view_paths"] = sorted(set(inputs["repo_view"].get("paths", ())))
         context["review_packet"] = packet_meta
-    return context
+    return FrozenInputs(context, raw_evidence, base_files, bool(source_excerpt_specs), artifact_staging, paged, total_bytes)

@@ -49,6 +49,9 @@ _RE_APPROVE = re.compile(r"^(?:approve|accept|ok|yes|同意|通过|验收通过)
 _RE_RETRY = re.compile(r"^(?:retry|重试)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_REVISE = re.compile(r"^(?:revise|changes|redo|修改|退回|重做)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_ABORT = re.compile(r"^(?:abort|cancel|取消|放弃)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_CARD_COMMANDS = {name: re.compile(rf"^{re.escape(name)}(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+                  for name in engine.CARD_ACTIONS}
+_ID_REQUIRED = {"approve", "retry", *engine.CARD_ACTIONS}
 _RE_STOP = re.compile(r"^(?:stop|halt|停止)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_NOTE = re.compile(r"^(?:note|guide|指令|备注)\s+(.+)$", re.IGNORECASE | re.DOTALL)
 _RE_STATUS = re.compile(
@@ -259,7 +262,7 @@ def sync_goal_contract(
 
 
 def _decision_summary(run, pending):
-    commands = [f"{option} {pending['decision_id']}" if option in ("approve", "retry") else option for option in pending["options"]]
+    commands = [f"{option} {pending['decision_id']}" if option in _ID_REQUIRED else option for option in pending["options"]]
     lines = [
         f"Run {run['run_id']} ({engine.workflow_label(run['workflow'])}) is waiting for your decision.",
         f"  Checkpoint : {pending['short_node']} ({pending['phase']}, round {pending['round']})",
@@ -638,7 +641,7 @@ def _handle_checkpoint_commands(
 
 
 def _decision_arguments(state, run_id, action, arguments, clock):
-    if action in ("approve", "retry"):
+    if action in _ID_REQUIRED:
         parts = (arguments or "").split(maxsplit=1)
         return (parts[0] if parts else None, parts[1] if len(parts) == 2 else None)
     current = engine.inspect_run(state, run_id, clock=clock)
@@ -669,7 +672,8 @@ def _handle_decision_commands(
         reply, _, suggested = _format_run_summary(run)
         return _turn_payload(session, "stop", reply, run, suggested=suggested)
 
-    for action, pattern in (("approve", _RE_APPROVE), ("retry", _RE_RETRY), ("revise", _RE_REVISE), ("abort", _RE_ABORT)):
+    commands = {"approve": _RE_APPROVE, "retry": _RE_RETRY, "revise": _RE_REVISE, "abort": _RE_ABORT, **_CARD_COMMANDS}
+    for action, pattern in commands.items():
         match = pattern.match(text)
         if not match:
             continue
@@ -683,7 +687,7 @@ def _handle_decision_commands(
             engine.DecisionOptions(
                 note=note,
                 expected_decision_id=expected_id,
-                require_pending=action in ("approve", "retry"),
+                require_pending=action in _ID_REQUIRED,
                 auto_advance=True,
                 leaf_runner=turn_ctx.leaf_runner,
                 clock=turn_ctx.clock,

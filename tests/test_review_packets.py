@@ -1766,7 +1766,7 @@ def test_adjudication_cli_combines_bounded_inputs_and_canonicalizes(tmp_path):
 def _brief_context(rounds, adjudications=()):
     return {"prior_review": rounds, "prior_adjudications": adjudications, "extra": {},
            "review_packet": {"repository": {"id": "repo", "base": "base", "head": "head", "diff_base": "base"},
-                             "packet_sha256": "packet", "requirements_sha256": "requirements", "head_changes": {}}}
+                             "packet_sha256": "packet", "premise_sha256": "c" * 64, "requirements_sha256": "requirements", "head_changes": {}}}
 
 
 def test_cumulative_blockers_can_all_be_verified_on_the_third_candidate():
@@ -2002,7 +2002,17 @@ def test_long_review_brief_retains_active_evidence_and_compacts_history():
     peer = ledger.brief(ctx, "root/architecture")
     assert not peer["prior_findings"] and not peer["original_evidence"]
     assert peer["history_sha256"] == brief["history_sha256"]
+    rounds[0]["reviews"][0]["evidence"] = ["trace" * 20000]
+    paged, raw = ledger.prepare_brief(ctx, _OWNER)
+    assert raw and hashlib.sha256(raw).hexdigest() == paged["history_artifact"]["sha256"]
+    archive = json.loads(raw)
+    assert archive["prior_findings"] == list(ledger.assigned(rounds, _OWNER, ctx["prior_adjudications"]).values())
+    assert archive["original_evidence"]["a"] == rounds[0]["reviews"][0]["evidence"]
+    assert [row["finding_id"] for row in paged["prior_findings"]] == paged["required_dispositions"] == ["c" * 64]
+    peer = ledger.brief(ctx, "root/architecture")
+    assert archive["history_sha256"] == paged["history_sha256"] == peer["history_sha256"]
     ctx["prior_adjudications"][0]["reason"] = "Changed outside the assigned path"
+    assert ledger.brief(ctx, _OWNER)["history_artifact"] != paged["history_artifact"]
     assert ledger.brief(ctx, "root/architecture")["history_sha256"] != peer["history_sha256"]
 
 

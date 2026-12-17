@@ -1213,6 +1213,10 @@ function renderDecisionCard(container, expectedScope, run) {
       }),
     ),
     row(
+      ...(pending.decision_card?.allowed_actions || []).filter((action) => allowed.has(action)).map((action) =>
+        button(action === "continue_specialists" ? "继续专家审查 / Continue specialists" : action,
+          () => submitDecision(action), "secondary", { disabled: viewState.busy, "data-autopilot-decide": action }),
+      ),
       button("✓ 同意通过 / Approve", () => submitDecision("approve"), "primary", {
         disabled: viewState.busy || !allowed.has("approve"),
         "data-autopilot-decide": "approve",

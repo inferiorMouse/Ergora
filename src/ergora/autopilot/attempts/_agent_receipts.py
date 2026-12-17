@@ -10,6 +10,7 @@ from typing import Any, TypedDict, Unpack
 
 from ergora.agents.attempts import run_delivery
 from ergora.agents.mcp.audit import INCOMPLETE_EVIDENCE_DELIVERY, IncompleteResourceCoverageError, require_external_read
+from ergora.agents.mcp.view import ResourceView
 from ergora.autopilot.inputs import _provenance, _views
 from ergora.autopilot.inputs._receipt_inputs import (
     _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT as _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT,
@@ -51,7 +52,7 @@ from ergora.definitions import evidence_report
 from ergora.definitions.agents import MAX_RESULT_BYTES as MAX_RESULT_BYTES
 from ergora.definitions.agents import SUMMARY_FIELDS, response_text
 from ergora.evidence.workspace import evidence_exclusion
-from ergora.review import findings, ledger
+from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import decode_record, parse_json
 from ergora.storage.state import State
 
@@ -659,6 +660,15 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
         "verified": True, **scope,
     }
     _bind_review(run, receipt, response_text(document), provenance)
+    if path == tiering.TRIAGE_LEAF and findings.triaged(run["workflow"]):
+        locations = findings.triage_locations(receipt.get("review_observation", {}))
+        if locations:
+            grounded = _views.has_packet_line(run_dir, run, leaf, locations)
+            if not grounded and "repo_view" in run["initial_context"] and "scope_sha256" in scope:
+                source = state.root / "runs" / f"{run_id}.scope.json"
+                with ResourceView.load(source, scope["scope_sha256"]) as view:
+                    grounded = any(view.has_repo_line(file, line) for file, line in locations)
+            receipt["triage_grounded"] = grounded
     if trial is not None:
         receipt["trial"] = trial
     elif (slots := trial_slots(run)) and path == slots.writer:

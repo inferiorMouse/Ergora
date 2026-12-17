@@ -342,6 +342,20 @@ def _packet_grants(directory: Path, run: dict, leaf: dict, projection: _projecti
     return grants
 
 
+def has_packet_line(directory: Path, run: dict, leaf: dict, locations: set[tuple[str, int]]) -> bool:
+    grants = _packet_grants(directory, run, leaf, _projections.effective_run_projection(run, leaf))
+    counts = {}
+    for path, line in locations:
+        for side in ("head", "diff_base", "base"):
+            if entry := grants.get(f"packet/{side}/{path}"):
+                oid = entry["git_object"]
+                if oid not in counts:
+                    counts[oid] = mcp_resources.packet_resource(entry).line_index.total_lines
+                if 0 < line <= counts[oid]:
+                    return True
+    return False
+
+
 def leaf_read_grants(
     directory: Path,
     run: dict,

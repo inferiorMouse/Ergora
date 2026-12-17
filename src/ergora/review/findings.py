@@ -30,8 +30,19 @@ def triaged(workflow: dict) -> bool:
     return tiering.bundled(workflow) and workflow["id"] == tiering.TRIAGED_WORKFLOW_ID
 
 
+def triage_locations(observation: dict) -> set[tuple[str, int]]:
+    """Only a valid objection with supporting evidence can withhold specialist coverage."""
+    if observation.get("verdict") != "request-changes" or not any(s.strip() for s in observation["evidence"]):
+        return set()
+    return {(row["file"], row["line"]) for row in observation["findings"]
+            if row["severity"] in ("P0", "P1") and row["file"] and row["line"] > 0}
+
+
 def triage_rejected(receipt: dict) -> bool:
-    return receipt["verdict"] == "request-changes" or receipt.get("review_contract_gap") is True
+    # A contract gap still needs recovery. It cannot authorize a specialist continuation.
+    return receipt.get("review_contract_gap") is True or (
+        receipt["verdict"] == "request-changes" and receipt.get("triage_grounded") is True
+    )
 
 
 def valid_file(path: str, line: int) -> bool:

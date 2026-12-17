@@ -74,7 +74,7 @@ def test_contract_metadata_never_echoes_untrusted_fields(reply, verdict, kind):
 
 
 def test_followup_error_cannot_clear_a_prior_finding():
-    packet = {"packet_sha256": "a" * 64, "requirements_sha256": "b" * 64, "head_changes": {},
+    packet = {"packet_sha256": "a" * 64, "requirements_sha256": "b" * 64, "premise_sha256": "c" * 64, "head_changes": {},
               "repository": {"id": "demo", "base": "0" * 40, "diff_base": "0" * 40, "head": "1" * 40}}
     context = {"review_packet": packet, "extra": {}}
     run = {**_run(), "manifest_digest": "c" * 64, "initial_context": context}

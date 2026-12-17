@@ -12,6 +12,7 @@ from typing import NotRequired, TypedDict, Unpack
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json, relative_path
+from ergora.identity import canonical_sha256
 from ergora.review import hygiene
 from ergora.storage.assets import is_link, publish_directory, read_regular_bytes, write_atomic_bytes
 from ergora.storage.git import GitMaterials, GitMaterialSizeError, text_blob
@@ -187,6 +188,18 @@ def _check_contents(packet: dict, source: dict) -> None:
             raise ValueError("Review document content differs from its SHA256: " + document["name"])
     if not packet["requirements"]["text"].strip():
         raise ValueError("Review requirements must contain the original request")
+
+
+def premise_sha256(packet: dict) -> str:
+    """Bind verified documents and context independently of the candidate's diff."""
+    source = packet["source"]
+    paths = set(packet["context_paths"]) | {p for p in source["scope"] if PurePosixPath(p).name == "AGENTS.md"}
+    files = {side: {path: (row["mode"], source["blobs"][row["git_object"]]["sha256"])
+                    for path, row in source[side]["files"].items() if path in paths}
+             for side in ("base", "diff_base", "head")}
+    documents = [(doc["name"], doc["sha256"]) for doc in (packet["requirements"], *packet["evidence"])]
+    return canonical_sha256({"comparison": packet["repository"]["comparison"], "coverage": packet["coverage"],
+                             "documents": documents, "context_paths": packet["context_paths"], "files": files})
 
 
 def _summary(packet: dict, sha256: str) -> dict:

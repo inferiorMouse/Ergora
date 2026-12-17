@@ -1731,7 +1731,14 @@ def project_reviewer_factual_manifest(
     if context.get("prior_review"):
         if has_attachment_exclusions(run, effective_run_projection(run, leaf)):
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
-        subject["re_review"] = ledger.brief(context, leaf["path"], target_owners=tiering.transfer_targets(run))
+        handle = context.get("review_history_artifacts", {}).get(leaf["path"])
+        brief = ledger.brief(context, leaf["path"], target_owners=tiering.transfer_targets(run), paged=handle is not None)
+        if handle is not None:
+            ref = brief.get("history_artifact")
+            if (not ref or handle.get("sha256") != ref["sha256"] or handle.get("size_bytes") != ref["size"]
+                    or handle.get("provenance") != {"reviewer_instance": leaf["path"], "history_sha256": brief["history_sha256"]}):
+                raise ValueError("Paged review history differs from the assigned ledger")
+        subject["re_review"] = brief
     if hints := reviewer_hygiene(run, leaf, ws_list):
         subject["test_hygiene"] = hints
     if bundle := reviewer_preflight(run, leaf, ws_list):

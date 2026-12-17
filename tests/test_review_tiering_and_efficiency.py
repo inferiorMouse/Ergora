@@ -1,5 +1,6 @@
 """Engineering review selection, frozen evidence, early exit and verified cross-run reuse."""
 
+import hashlib
 import json
 import shlex
 import sys
@@ -35,7 +36,7 @@ from ergora.interfaces import cli
 from ergora.interfaces.terminal import autopilot_cli
 from ergora.interfaces.tui import _tui_progress
 from ergora.interfaces.tui._tui_progress import TUI_ADMISSION_LIMITS, snapshot_from_run_and_events
-from ergora.review import findings, ledger, packets, tiering
+from ergora.review import findings, ledger, packets, preflight, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
@@ -134,7 +135,7 @@ def review(tmp_path, monkeypatch, invocations):
             return {"decision": "approve", "summary": "Checked", "artifacts": {"response": rows}}
         if isinstance(rows, str):
             rows = responses.get((path, "retry", invocations.count(path)), [])
-        data = {"findings": rows, "evidence": ["src/train.py:1"], "limitations": []}
+        data = {"findings": rows, "evidence": responses.get((path, "evidence"), ["src/train.py:1"]), "limitations": []}
         if '"re_review":' in request.prompt:
             brief, _ = json.JSONDecoder().raw_decode(request.prompt.split('"re_review":', 1)[1].lstrip())
             data["dispositions"] = [{"finding_id": fid, "state": "verified", "evidence_refs": ["src/train.py:1"]}
@@ -151,9 +152,10 @@ print('{"type":"turn.completed"}')
         return [sys.executable, "-c", script, str(request.protocol / "result.json"), json.dumps(result(request))], request.prompt
 
     monkeypatch.setattr(CodexBackend, "command", codex)
-    monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, result(request)))
+    monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, result(request), repo_path="caller.py"))
 
-    def start(prior=None, *, edit=None, evidence=None, replies=None, config=REVIEW_CONFIG, with_packet=True, **overrides):
+    def start(prior=None, *, edit=None, evidence=None, contexts=None, check=None, replies=None,
+              config=REVIEW_CONFIG, with_packet=True, **overrides):
         calls.clear()
         responses.clear()
         responses.update(replies or {})
@@ -167,8 +169,16 @@ print('{"type":"turn.completed"}')
         if evidence is not None:
             options["evidence"][0].write_text(evidence)
             packet = tmp_path / f"evidence-{canonical_sha256(evidence)}"
+        if contexts is not None:
+            options["context_paths"] = contexts
         if with_packet and not packet.exists():
             packets.prepare(repo, destination=packet, **options)
+        if check is not None:
+            report = tmp_path / "check.json"
+            report.write_text(json.dumps({"check_id": "distributed", "status": check}))
+            bundle = tmp_path / f"{packet.name}-preflight.json"
+            preflight.import_preflight(packet, bundle, sarif=[], checks=[report])
+            overrides["preflight"] = bundle
         opts = engine.StartOptions(review_packet=packet if with_packet else None, prior_review=prior, **overrides)
         return engine.start_run(state, raw_config={**config, "mode": "text-only"}, options=opts)
 
@@ -278,6 +288,41 @@ def test_triage_stops_then_graduates_to_every_responsible_owner(review):
     assert engine.verified_review_history(state, second)[0][0] == rounds[0]
 
 
+@pytest.mark.parametrize(("path", "line", "evidence"), [
+    ("absent.py", 1, ["runtime trace"]), ("src/train.py", 2, ["runtime trace"]),
+    ("src/train.py", 0, ["trace"]), ("src/train.py", 1, []), ("src/train.py", 1, [" ", "\n"]),
+])
+def test_ungrounded_triage_retains_dissent_and_dispatches_specialists(review, path, line, evidence):
+    state, start, calls = review
+    objection = {**_finding("correctness"), "file": path, "line": line}
+    hint = {**_finding("architecture"), "severity": "P2"}
+    triage = tiering.TRIAGE_LEAF
+    run = start(review_tier="full", triage_prepass="on", replies={triage: [objection, hint], (triage, "evidence"): evidence})
+    assert run["status"] == "awaiting_acceptance" and set(calls) == tiering.FULL_LEAVES | {triage}
+    assert "review_triage_ungrounded" in _codes(run)
+    assert "decision_card" not in run["pending_decision"] and "continue_specialists" not in run["pending_decision"]["options"]
+    assert not _rounds.has_triage_exclusion(run["acceptance_report"])
+    history, _ = engine.verified_review_history(State(state.root), run)
+    original, *peers = history[0]["reviews"]
+    assert original["verdict"] == "request-changes" and original["evidence"] == evidence
+    assert original["findings"][0].items() >= objection.items()
+    assert len(peers) == 4 and ledger.blocker_owners(history) == {triage}
+
+
+def test_triage_can_cite_a_frozen_repo_line_outside_the_packet(review, source_task_mcp, tmp_path):
+    pytest.importorskip("mcp")
+    state, start, calls = review
+    triage = tiering.TRIAGE_LEAF
+    config = {**REVIEW_CONFIG, "inputs": {"repo_view": {"commit": "packet-head", "paths": ["caller.py"]}}}
+    row = {**_finding("correctness"), "file": "caller.py"}
+    run = start(config=config, mode="task-mcp", contexts=[], review_tier="full", triage_prepass="on",
+                replies={triage: [row], (triage, "evidence"): ["caller.py:1"]})
+    assert run["status"] == "awaiting_acceptance" and list(calls) == [triage], run.get("stop_reason")
+    assert run["pending_decision"]["decision_card"]["kind"] == "triage_short_circuit"
+    (tmp_path / "source/caller.py").unlink()
+    assert engine.verified_review_history(State(state.root), run)[0]
+
+
 @pytest.mark.parametrize("gap", [True, False])
 def test_triage_contract_gap_blocks_and_clean_pass_dispatches(review, gap):
     state, start, calls = review
@@ -352,6 +397,73 @@ def test_followup_reuses_only_unaffected_approvals_and_rotates_active_axes(revie
         handoff.inspect_handoff(state, result["run_id"], exported["handoff_id"])
 
 
+@pytest.mark.parametrize("change", [
+    "trace", "context", "preflight", "attachment", "explicit-doc", "context-file", "instructions", "excerpt",
+])
+def test_targeted_carry_requires_same_material_on_dispatch_and_cold_replay(review, tmp_path, change):
+    state, start, calls = review
+    trace = tmp_path / "distributed.log"
+    trace.write_text("passed")
+    inputs = {"check": "passed", "evidence_files": (trace,)}
+    if change == "explicit-doc":
+        inputs["contexts"] = ["docs/contract.md"]
+    if change == "excerpt":
+        excerpt = {"path": "caller.py", "start_line": 1, "end_line": 1}
+        inputs["config"] = {**REVIEW_CONFIG, "inputs": {"source_excerpts": [excerpt]}}
+    first = start(review_tier="full", edit="docs/contract.md", **inputs)
+    docs = change in ("explicit-doc", "instructions")
+    stable = start(first["run_id"], edit="docs/guide.md" if docs else "tests/test_app.py", **inputs)
+    assert set(calls) == ({"root/architecture", "root/code-quality"} if docs else {"root/test-quality"})
+    before, after = engine.verified_review_history(State(state.root), stable)[0]
+    assert before["premise_sha256"] == after["premise_sha256"]
+    if change == "trace":
+        inputs["evidence"] = "Distributed trace: rank 3 failed"
+    elif change == "context":
+        inputs["contexts"] = ["caller.py", "config.toml", "docs/contract.md"]
+    elif change == "preflight":
+        inputs["check"] = "failed"
+    elif change == "attachment":
+        trace.write_text("rank 3 failed")
+    elif change == "context-file":
+        inputs["context_files"] = ("config.toml",)
+    elif change == "excerpt":
+        inputs["config"]["inputs"]["source_excerpts"][0]["path"] = "config.toml"
+    edit = {"explicit-doc": "docs/contract.md", "instructions": "docs/AGENTS.md"}.get(change, "tests/test_app.py")
+    changed = start(first["run_id"], edit=edit, re_review_mode="targeted", **inputs)
+    assert set(calls) == tiering.FULL_LEAVES
+    cold = State(state.root, existing_only=True)
+    trace.unlink()
+    loaded = engine.inspect_run(cold, changed["run_id"])
+    before, after = engine.verified_review_history(cold, loaded)[0]
+    assert before["premise_sha256"] != after["premise_sha256"]
+    assert not any("carried_from_round" in row for row in after["reviews"])
+    loaded["admission"]["carried_review_axes"] = stable["admission"]["carried_review_axes"]
+    with pytest.raises(ValueError, match="Carried review axes differ"):
+        engine.verified_review_history(cold, loaded)
+
+
+@pytest.mark.parametrize("source", ["packet", "operator"])
+def test_cold_carry_verifies_the_delivered_evidence_before_dispatch(review, tmp_path, source):
+    state, start, calls = review
+    trace = tmp_path / "trace.log"
+    trace.write_text("passed")
+    first = start(review_tier="full", evidence_files=(trace,))
+    queued = start(first["run_id"], edit="tests/test_app.py", evidence_files=(trace,), auto_advance=False)
+    assert queued["admission"]["carried_review_axes"]
+
+    def change_evidence(saved):
+        files = saved["initial_context"]["evidence_files"]
+        name = "check.txt" if source == "packet" else trace.name
+        entry, = [item for item in files if item["name"].endswith(name)]
+        raw = b"rank 3 failed"
+        entry.update(text=raw.decode(), size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+    mutate_run(state, queued["run_id"], change_evidence)
+    with pytest.raises(ValueError, match="admission"):
+        engine.advance_run(State(state.root, existing_only=True), queued["run_id"])
+    assert not calls
+
+
 def test_chained_reuse_preserves_findings_and_rejects_tampering(review):
     state, start, calls = review
     raw = {"summary": "Optional cleanup", "severity": "P2", "file": "src/train.py", "line": 1}
@@ -423,6 +535,172 @@ def test_followup_on_same_commit_needs_a_distinct_verified_packet(review, invoca
     with pytest.raises(ValueError, match="source_digest was already reviewed"):
         ledger.append(history, {**before, "candidate_head": "0" * 40}, [])
     assert len(invocations) == 8 and len(engine.list_runs(state)) == 2
+
+
+@pytest.mark.parametrize("interface", ["cli", "http"])
+def test_continue_specialists_replays_one_same_round_release(review, invocations, interface):
+    state, start, _ = review
+    triage = tiering.TRIAGE_LEAF
+    initial = start(review_tier="full", triage_prepass="on", replies={triage: [_finding("architecture")]},
+                    owner_receipts=interface == "http", auto_accept=False, max_rounds=1)
+    run_id, pending = initial["run_id"], initial["pending_decision"]
+    decision = pending["decision_id"]
+    action = "continue_specialists"
+    card = pending["decision_card"]
+    original = initial["acceptance_report"]["review_ledger"]["rounds"][0]
+    assert pending["kind"] == "final_acceptance" and card["kind"] == "triage_short_circuit"
+    assert action in pending["options"] and card["allowed_actions"] == [action]
+    assert card["packet_sha256"] == original["source_digest"] and card["round"] == 1
+    assert card["triage_attempt_id"] == original["reviews"][0]["run_id"]
+    assert card["skipped_leaves"] == initial["acceptance_report"]["skipped_by_triage"]
+    assert card["remaining_budget"]["wall_seconds"] == initial["config"]["budget"]["wall_seconds"] - initial["execution_elapsed_seconds"]
+    assert card["remaining_budget"]["rounds_after_current"] == 0
+    for stale in (None, "expired"):
+        with pytest.raises(engine.AutopilotConflictError):
+            engine.decide_run(state, run_id, action, engine.DecisionOptions(expected_decision_id=stale))
+    if interface == "cli":
+        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "decide", run_id, action,
+                         "--decision-id", decision, "--no-advance"]) == 0
+    else:
+        client = pytest.importorskip("fastapi.testclient")
+        from ergora.interfaces.http.web import create_app
+
+        endpoint = f"/api/autopilot/runs/{run_id}/decide"
+        body = {"action": action, "decision_id": decision}
+        with client.TestClient(create_app(state.root), base_url="http://127.0.0.1", headers={"X-Ergora-Request": "1"}) as http:
+            response = http.post(endpoint, json=body)
+            assert response.status_code == 200, response.text
+            assert http.post(endpoint, json=body).status_code == 409
+    fresh = State(state.root, existing_only=True)
+    queued = engine.inspect_run(fresh, run_id)
+    assert queued["status"] == "running" and queued["pending_decision"] is queued["acceptance_report"] is None
+    assert queued["stop_reason"] is None and not _rounds.triage_ready(queued)
+    assert queued["execution_elapsed_seconds"] == initial["execution_elapsed_seconds"]
+    entry, = queued["decision_history"]
+    assert entry["decision_card"] == card and entry["action"] == action
+    opts = engine.DecisionOptions(expected_decision_id=decision)
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.decide_run(fresh, run_id, action, opts)
+    assert invocations == [triage]
+    settled = engine.advance_run(fresh, run_id)
+    assert settled["status"] == "awaiting_acceptance" and settled["round"] == 1
+    assert len(invocations) == 5 and set(invocations[1:]) == tiering.FULL_LEAVES
+    report = settled["acceptance_report"]
+    assert not _rounds.has_triage_exclusion(report) and not report["all_reviews_approved"]
+    final = settled["pending_decision"]
+    assert final["decision_id"] != decision and "decision_card" not in final and action not in final["options"]
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.decide_run(fresh, run_id, action, opts)
+    approval = engine.DecisionOptions(expected_decision_id=final["decision_id"])
+    with pytest.raises(ValueError):
+        engine.decide_run(fresh, run_id, action, approval)
+    approved = engine.decide_run(fresh, run_id, "approve", approval)
+    history, _ = engine.verified_review_history(State(state.root), approved)
+    record, = history
+    assert len(record["reviews"]) == 5 and record["reviews"][0] == original["reviews"][0]
+    assert ledger.blocker_owners(history) == {triage}
+    with pytest.raises(ValueError, match="source_digest"):
+        start(run_id, review_tier="full")
+    exported = handoff.export_execution_handoff(fresh, run_id, kind="development-work")
+    verified = handoff.inspect_handoff(State(state.root), run_id, exported["handoff_id"])
+    assert len(verified["leaf_receipts"]) == 5 and not verified["acceptance"]["all_reviews_approved"]
+
+
+def test_specialist_continuation_survives_contract_retry_and_expires_next_round(review, invocations):
+    state, start, _ = review
+    triage, peer = tiering.TRIAGE_LEAF, "root/correctness"
+    first = start(review_tier="full", triage_prepass="on", max_rounds=2,
+                  replies={triage: [_finding("architecture")], peer: "malformed"})
+    run_id = first["run_id"]
+    release = engine.DecisionOptions(expected_decision_id=first["pending_decision"]["decision_id"])
+    broken = engine.decide_run(state, run_id, "continue_specialists", release)
+    assert "retry" in broken["pending_decision"]["options"] and "decision_card" not in broken["pending_decision"]
+    cold = State(state.root, existing_only=True)
+    repaired = engine.decide_run(cold, run_id, "retry")
+    history, _ = engine.verified_review_history(cold, repaired)
+    assert len(history[0]["reviews"]) == 5 and ledger.blocker_owners(history) == {triage}
+    assert invocations.count(triage) == 1 and invocations.count(peer) == 2
+    second = engine.decide_run(cold, run_id, "revise", engine.DecisionOptions(note="Recheck the evidence"))
+    card = second["pending_decision"]["decision_card"]
+    assert card["round"] == 2 and card["triage_attempt_id"] != first["pending_decision"]["decision_card"]["triage_attempt_id"]
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.decide_run(cold, run_id, "continue_specialists", release)
+    assert invocations.count(triage) == 2 and invocations.count(peer) == 2
+
+
+@pytest.mark.parametrize("action", ["approve", "revise"])
+def test_specialist_checkpoint_keeps_the_released_budget_and_triage_attempt(review, invocations, action):
+    state, start, _ = review
+    triage, peer = tiering.TRIAGE_LEAF, "root/architecture"
+    config = {**REVIEW_CONFIG, "checkpoints": {peer: {"mode": "human", "when": "after"}}}
+    first = start(config=config, review_tier="full", triage_prepass="on", max_rounds=2, max_concurrency=1,
+                  replies={triage: [_finding("correctness")]})
+    run_id = first["run_id"]
+    release = engine.DecisionOptions(expected_decision_id=first["pending_decision"]["decision_id"])
+    paused = engine.decide_run(state, run_id, "continue_specialists", release)
+    assert paused["pending_decision"]["node"] == peer and invocations == [triage, peer]
+    opts = engine.DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"], note="Check caller")
+    cold = State(state.root, existing_only=True)
+    if action == "approve":
+        directory = _store.run_dir(cold, run_id)
+        original = document(directory)
+        for field in ("wall_seconds", "max_rounds"):
+            saved = deepcopy(original)
+            saved["config"]["budget"][field] += 1
+            replace_document(directory, saved)
+            with pytest.raises(ValueError, match="budget"):
+                engine.decide_run(cold, run_id, action, opts)
+            assert invocations == [triage, peer]
+        replace_document(directory, original)
+    result = engine.decide_run(cold, run_id, action, opts)
+    if action == "revise":
+        assert result["round"] == 2 and result["pending_decision"]["node"] == peer
+        assert invocations == [triage, peer, peer]
+        result = engine.decide_run(cold, run_id, "approve")
+    assert result["status"] == "awaiting_acceptance" and not _rounds.has_triage_exclusion(result["acceptance_report"])
+    assert ledger.blocker_owners(engine.verified_review_history(cold, result)[0]) == {triage}
+
+
+def test_specialist_release_binds_verified_pause_before_commit_and_dispatch(review, invocations):
+    state, start, _ = review
+    triage = tiering.TRIAGE_LEAF
+    paused = start(review_tier="full", triage_prepass="on", replies={triage: [_finding("architecture")]})
+    run_id = paused["run_id"]
+    directory = _store.run_dir(state, run_id)
+    original = document(directory)
+    opts = engine.DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"], auto_advance=False)
+    for key, replacement in (("packet_sha256", "f" * 64), ("round", 2), ("triage_attempt_id", "different"),
+                             ("skipped_leaves", []), ("remaining_budget", {}), ("allowed_actions", [])):
+        saved = deepcopy(original)
+        saved["pending_decision"]["decision_card"][key] = replacement
+        replace_document(directory, saved)
+        with pytest.raises(ValueError, match="triage checkpoint|decision card"):
+            engine.decide_run(state, run_id, "continue_specialists", opts)
+        assert not document(directory)["decision_history"]
+    replace_document(directory, original)
+    result = state.root / "runs" / paused["node_states"][triage]["last_run_id"] / "result.json"
+    data = result.read_bytes()
+    result.write_bytes(data + b" ")
+    with pytest.raises(ValueError, match="verified rejection|original receipts"):
+        engine.decide_run(state, run_id, "continue_specialists", opts)
+    result.write_bytes(data)
+    engine.decide_run(state, run_id, "continue_specialists", opts)
+    queued = document(directory)
+    mutate_run(state, run_id, lambda saved: saved["config"]["budget"].update(wall_seconds=1234))
+    with pytest.raises(ValueError, match="remaining budget"):
+        engine.advance_run(State(state.root), run_id)
+    replace_document(directory, queued)
+    mutate_run(state, run_id, lambda saved: saved["decision_history"].clear())
+    with pytest.raises(ValueError, match="contradicts the event log"):
+        engine.advance_run(State(state.root), run_id)
+    replace_document(directory, queued)
+    journal = engine.read_run_events(state, run_id)["events"]
+    pause, = [event["details"] for event in journal if event["event"] == "checkpoint_waiting"]
+    pause["decision_card"]["triage_attempt_id"] = "another-attempt"
+    replace_events(directory, journal)
+    with pytest.raises(ValueError, match="triage checkpoint"):
+        engine.advance_run(State(state.root), run_id)
+    assert invocations == [triage]
 
 
 def test_manual_triage_acceptance_retains_original_rejection(review):
@@ -767,12 +1045,16 @@ def test_joint_approval_cli_history_per_axis_carry_and_replay(review, tmp_path, 
     ("approve", _store, "save_run_state"),
     ("retry", engine, "_commit_pending_decision"),
     ("retry", _store, "save_run_state"),
+    ("continue_specialists", _store, "save_run_state"),
 ])
 def test_competing_review_decisions_replay_the_winning_epoch(review, monkeypatch, action, owner, cut):
     state, start, _ = review
     if action == "approve":
         pending, _, spec = _joint_review(start)
         items = [spec]
+    elif action == "continue_specialists":
+        pending = start(review_tier="full", triage_prepass="on", replies={tiering.TRIAGE_LEAF: [_finding("architecture")]})
+        items = None
     else:
         pending = start(review_tier="small", replies={"root/correctness-and-tests": "bad"})
         items = None
@@ -789,7 +1071,12 @@ def test_competing_review_decisions_replay_the_winning_epoch(review, monkeypatch
         return original(*args, **kwargs)
 
     monkeypatch.setattr(owner, cut, interleave)
-    replay = engine.decide_run(state, run_id, action, options)
+    if action == "continue_specialists":
+        with pytest.raises(engine.AutopilotConflictError):
+            engine.decide_run(state, run_id, action, options)
+        replay = engine.inspect_run(state, run_id)
+    else:
+        replay = engine.decide_run(state, run_id, action, options)
     assert committed == [replay] and replay == engine.inspect_run(state, run_id)
     assert replay["fencing_epoch"] == pending["fencing_epoch"] + 1
     decision, = replay["decision_history"]

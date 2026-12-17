@@ -17,6 +17,17 @@ from ergora.review import ledger
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
 
+CARD_ACTIONS = {"continue_specialists": "triage_short_circuit"}
+DECISION_ACTIONS = ("approve", "revise", "extend", "rollback", "retry", "abort", *CARD_ACTIONS)
+
+
+def decision_card(kind: str, **binding: Any) -> dict:
+    """Expose only the specialized actions registered for this kind of pause."""
+    actions = [action for action, owner in CARD_ACTIONS.items() if owner == kind]
+    if not actions:
+        raise ValueError(f"Unknown decision card kind {kind!r}")
+    return {**binding, "kind": kind, "allowed_actions": actions}
+
 
 def resolve_checkpoint_target(target: str, leaves: list[dict[str, Any]]) -> str:
     """Resolve a full leaf path, unique suffix (e.g. ``kernel/assess``), or ``final_accept``."""
@@ -194,10 +205,26 @@ def checkpoint_expiry(run: dict[str, Any], clock: ClockFn | None) -> tuple[float
     return deadline, format_epoch(deadline)
 
 
-def new_decision_id(run: dict[str, Any], node: str, phase: str) -> str:
-    seq = len(run["decision_history"]) + 1
-    seed = {"run_id": run["run_id"], "seq": seq, "round": run["round"], "node": node, "phase": phase}
+def _decision_id(run_id: str, seq: int, number: int, node: str, phase: str, card: dict | None) -> str:
+    seed = {"run_id": run_id, "seq": seq, "round": number, "node": node, "phase": phase}
+    if card is not None:
+        seed["decision_card"] = card
     return canonical_sha256(seed)[:16]
+
+
+def new_decision_id(run: dict[str, Any], node: str, phase: str, *, card: dict | None = None) -> str:
+    return _decision_id(run["run_id"], len(run["decision_history"]) + 1, run["round"], node, phase, card)
+
+
+def verified_card(run_id: str, seq: int, action: str, decision: dict) -> dict:
+    """Use the same authorization and original decision identity at commit and replay."""
+    card = decision.get("decision_card")
+    if (not isinstance(card, dict) or card.get("kind") != CARD_ACTIONS[action]
+            or not isinstance(card.get("allowed_actions"), list) or action not in card["allowed_actions"]
+            or not {"round", "node", "phase"} <= decision.keys()
+            or decision.get("decision_id") != _decision_id(run_id, seq, decision["round"], decision["node"], decision["phase"], card)):
+        raise ValueError(f"Action {action!r} requires the original decision card")
+    return card
 
 
 class InvalidCheckpointExpiry(ValueError):
@@ -325,8 +352,8 @@ class DecisionRequest:
         options: DecisionOptions,
         blockers: Sequence[str] | None = None,
     ) -> DecisionRequest:
-        if action not in ("approve", "revise", "abort", "extend", "rollback", "retry"):
-            raise ValueError("Decision action must be 'approve', 'revise', 'abort', 'extend', 'rollback', or 'retry'")
+        if action not in DECISION_ACTIONS:
+            raise ValueError(f"Decision action must be one of {', '.join(DECISION_ACTIONS)}")
         norm_wall, norm_rounds = _normalize_extend_overrides(action, options.wall_seconds, options.max_rounds)
         norm_to_round = _normalize_rollback_target(action, options.to_round, blockers)
         norm_backend, norm_model = _normalize_fallback_request(

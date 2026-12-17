@@ -264,7 +264,7 @@ def install_workspace_workflow(state: State, stage: Path) -> str:
 
 def workspace_reply(
     request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None,
-    list_workspace=False, prelude: str = "",
+    list_workspace=False, prelude: str = "", repo_path: str = "model.py",
 ):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
@@ -278,7 +278,7 @@ def workspace_reply(
         req_uris = [
             *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
             *scope_doc.get("external_artifacts", ()),
-            *(["repo/model.py"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
+            *([f"repo/{repo_path}"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
         ]
     reads = [{"path": uri} for uri in req_uris if not (omit_evidence and uri.startswith("workspace/evidence-"))]
     if omit_last_byte:

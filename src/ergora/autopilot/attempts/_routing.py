@@ -113,7 +113,8 @@ def _backend_overflow_detail(
 
 def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
     context = run["initial_context"]
-    external = leaf.get("depends_on") or _grants.spilled_evidence(context) or _grants.spilled_context(context, leaf)
+    external = (leaf.get("depends_on") or _grants.spilled_evidence(context) or _grants.spilled_context(context, leaf)
+                or leaf["path"] in context.get("review_history_artifacts", {}))
     repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
     return mcp_scope.scope_tools({"query": True} if external else None, {} if repo else None)
 

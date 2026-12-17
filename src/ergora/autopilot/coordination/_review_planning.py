@@ -67,7 +67,6 @@ def validate_candidate(config: dict, graph: dict, context: dict, expected_digest
 class ReviewSelection:
     context: dict
     packet_digest: str | None
-    changes: dict
     workflow_id: str | None
     diagnostics: list[dict]
 
@@ -83,7 +82,7 @@ class ReviewSelection:
             self.diagnostics.append(tiering.diagnostic("review_targeted_full", "Running all review axes",
                                                        "custom workflow"))
             return leaves
-        plan, diagnostics = _review_rotation.targeted_plan(run, leaves, self.context, self.changes)
+        plan, diagnostics = _review_rotation.targeted_plan(run, leaves, self.context)
         self.diagnostics.extend(diagnostics)
         if carried := plan["carried_review_axes"]:
             run["admission"]["carried_review_axes"] = carried
@@ -116,7 +115,7 @@ def select(state: State, config: dict, opts: StartOptions, presets: dict, instal
     if selection is None:
         if any(routing.get(key, "auto") != "auto" for key in tiering.REVIEW_OPTIONS):
             raise ValueError("Review selection options require the bundled engineering-review preset")
-        return ReviewSelection(context, None, {}, None, [])
+        return ReviewSelection(context, None, None, [])
     material = packets.read(opts.review_packet) if opts.review_packet else {}
     packet = material.get("packet")
     plan, diagnostics = tiering.select_review_plan(
@@ -126,5 +125,4 @@ def select(state: State, config: dict, opts: StartOptions, presets: dict, instal
     if opts.prior_review is None and routing.get("re_review_mode", "auto") != "auto":
         diagnostics.append(tiering.diagnostic("review_re_review_mode_ignored", "Ignoring --re-review-mode",
                                               "no --prior-review supplied"))
-    changes = tiering.head_changes(packet) if packet else {}
-    return ReviewSelection(context, material.get("packet_sha256"), changes, plan["workflow_id"], diagnostics)
+    return ReviewSelection(context, material.get("packet_sha256"), plan["workflow_id"], diagnostics)

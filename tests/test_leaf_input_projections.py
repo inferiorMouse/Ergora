@@ -2596,6 +2596,8 @@ def test_packet_summary_and_diff_exclusions_bind_to_original_sources(
             "evidence": [{"name": "secret_check.log", "sha256": "f" * 64, "text": f"HEAD={'0' * 40}\ncheck output\n"}],
             "coverage": {"checks": "partial"},
             "source": {
+                "scope": ["model.py", "private/hidden.md"],
+                **{side: {"files": {}} for side in ("base", "diff_base", "head")},
                 "diff": (
                     "diff --git a/model.py b/model.py\n"
                     "--- a/model.py\n+++ b/model.py\n@@ -1 +1 @@\n-1\n+2\n"

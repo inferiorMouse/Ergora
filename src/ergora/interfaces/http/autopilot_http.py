@@ -64,7 +64,7 @@ class AdvanceRunPayload(AutopilotPayload):
 
 
 class DecideRunPayload(AutopilotPayload):
-    action: Literal["approve", "revise", "extend", "rollback", "retry", "abort"]
+    action: str = Field(json_schema_extra={"enum": list(engine.DECISION_ACTIONS)})
     decision_id: str = Field(min_length=1, max_length=64)
     note: str | None = Field(default=None, max_length=16_384)
     carryover_blockers: list[str] | None = None
@@ -76,6 +76,13 @@ class DecideRunPayload(AutopilotPayload):
     finding_adjudications: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=ledger.MAX_ADJUDICATIONS)
     slice_budget_waiver: str | None = Field(default=None, min_length=1, max_length=4096)
     advance: bool = False
+
+    @field_validator("action")
+    @classmethod
+    def validate_action(cls, value: str) -> str:
+        if value not in engine.DECISION_ACTIONS:
+            raise ValueError("Unknown decision action")
+        return value
 
     @field_validator("finding_adjudications")
     @classmethod

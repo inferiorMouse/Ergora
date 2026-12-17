@@ -471,7 +471,7 @@ def test_inline_context_budget_spills_whole_files_in_order(tmp_path):
     for name in files:
         (repo / name).write_bytes(b"x" * 65536)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis", "inputs": {"context_files": files}})
-    context = _snapshots.snapshot_initial_context(config, {"repo": repo}, artifact_staging=directory / "artifacts")
+    context = _snapshots.freeze_inputs(config, {"repo": repo}, artifact_staging=directory / "artifacts").resolve()
     assert [item["source"] for item in context["context_files"]] == files
     assert [len(item.get("text", "")) for item in context["context_files"]] == [65536] * 4 + [0]
     assert context["context_files"][-1]["handle"]["sha256"] == hashlib.sha256(b"x" * 65536).hexdigest()
@@ -487,8 +487,8 @@ def test_required_text_and_evidence_precede_optional_inline_context(tmp_path):
     (tmp_path / "oversized").write_bytes(b"x" * 65537)
     config = profiles.normalize_config({"project": "demo", "workflow": "analysis",
         "inputs": {"task_text": "a" * 65536, "context_files": ["large", "oversized", "large", "small"]}})
-    context = _snapshots.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(tmp_path / "large",)),
-                                               artifact_staging=tmp_path / "run/artifacts")
+    context = _snapshots.freeze_inputs(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(tmp_path / "large",)),
+                                      artifact_staging=tmp_path / "run/artifacts").resolve()
     entries = context["context_files"]
     assert ["handle" in item for item in entries] == [False, True, False, True]
     assert entries[1]["handle"]["size_bytes"] == 65537
@@ -504,7 +504,7 @@ def test_paged_evidence_accounts_for_json_escaping_in_run_state(tmp_path):
     (tmp_path / "context.txt").write_bytes(b"\x01" * (50 * 1024))
     config = profiles.normalize_config({"project": "demo", "workflow": "review", "mode": "task-mcp",
                                         "inputs": {"context_files": ["context.txt", "context.txt"]}})
-    context = _snapshots.snapshot_initial_context(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(report,)))
+    context = _snapshots.freeze_inputs(config, {"repo": tmp_path}, options=engine.StartOptions(evidence_files=(report,))).resolve()
     run["initial_context"] = context
     assert len(canonical_json_bytes(run)) > MAX_RUN_STATE_BYTES
     _evidence.publish(directory, context)

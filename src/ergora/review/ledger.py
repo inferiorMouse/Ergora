@@ -25,6 +25,8 @@ CLEARED_STATES = frozenset({"verified", "dismissed", "accepted-risk", "supersede
 _FIELDS = {"finding_id", "disposition", "reason", "evidence_ref", "actor"}
 _PROVENANCE = {"source_run_id", "decision_id", "recorded_at"}
 MAX_ADJUDICATIONS = 64
+# Leave room for the current packet and the rest of the compiled reviewer task.
+_INLINE_HISTORY_BYTES = 64 * 1024
 
 
 def _cluster_id(ids: Sequence[str]) -> str:
@@ -440,12 +442,30 @@ def append(rounds: list[dict], candidate: dict, reviews: list[dict], *,
             **({"adjudications": list(adjudications)} if adjudications else {})}
 
 
+def _premise(ctx: dict, packet: dict) -> str:
+    # Preflight is rebound to every new packet. Compare the attested facts across candidates.
+    preflight = ctx.get("preflight", {})
+    context = [(item["source"], item["handle"]["sha256"] if "handle" in item else hashlib.sha256(item["text"].encode()).hexdigest())
+               for item in ctx.get("context_files", ())]
+    return canonical_sha256({
+        "packet": packet["premise_sha256"], "evidence": packet.get("operator_evidence", []),
+        "repo_view_paths": packet.get("repo_view_paths"),
+        "preflight": {k: preflight[k] for k in ("evidence_sha256", "unavailable", "summary") if k in preflight},
+        "context": context, **{k: ctx.get(k) for k in ("goal", "task_text", "task_file", "problem_brief")},
+        "excerpts": [(row["path"], row["file_sha256"], row["start_line"], row["end_line"])
+                     for row in ctx.get("source_excerpts", ())],
+        # A declared projection already forces its own reviewer active.
+        "extra": {k: v for k, v in ctx["extra"].items() if k != "leaf_projections"},
+    })
+
+
 def candidate(ctx: dict) -> dict:
     packet = ctx["review_packet"]
     repo = packet["repository"]
     if ctx.get("repo_view", {}).get("commit", repo["head"]) != repo["head"]:
         raise ValueError("Engineering review repository view differs from packet head")
     return {"candidate_head": repo["head"], "source_digest": packet["packet_sha256"],
+            "premise_sha256": _premise(ctx, packet),
             "baseline": {"repository": repo["id"], "base": repo["base"], "diff_base": repo["diff_base"],
                          "requirements": packet["requirements_sha256"], "scope": ctx["extra"].get("review_scope", "static-only")},
             "changes": packet["head_changes"]}
@@ -475,36 +495,51 @@ def _compact_finding(item: dict) -> dict:
     return row
 
 
-def _brief_findings(rounds: list[dict], prior: dict) -> tuple[list[dict], dict]:
+def _original_evidence(rounds: list[dict], ids: set[str]) -> dict:
+    return {review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
+            if review["evidence"] and any(row["finding_id"] in ids for row in review["findings"])}
+
+
+def _brief_findings(rounds: list[dict], prior: dict, required: set[str]) -> tuple[list[dict], dict]:
     recent = {row["finding_id"] for review in rounds[-1]["reviews"] for row in review["findings"]}
-    full = {key for key, item in prior.items() if item["state"] not in CLEARED_STATES
-            and (item["severity"] != "P2" or key in recent)}
+    full = required | {key for key in recent if key in prior and prior[key]["state"] not in CLEARED_STATES}
     rows = [item if key in full else _compact_finding(item) for key, item in prior.items()]
-    evidence = {
-        review["run_id"]: review["evidence"] for record in rounds for review in record["reviews"]
-        if review["evidence"]
-        and any(row["finding_id"] in full for row in review["findings"])
-    }
-    return rows, evidence
+    return rows, _original_evidence(rounds, full)
 
 
 def remediation_paths(before: dict, after: dict) -> list[str]:
     return sorted(key for key in before.keys() | after.keys() if before.get(key, "unchanged") != after.get(key, "unchanged"))
 
 
-def brief(ctx: dict, path: str, *, target_owners: set[str] | None = None) -> dict:
+def prepare_brief(ctx: dict, path: str, *, target_owners: set[str] | None = None,
+                  paged: bool = True) -> tuple[dict, bytes | None]:
+    """Derive the inline obligations and optional reviewer-scoped archive from one verified history."""
     rounds = ctx["prior_review"]
     before, after = rounds[-1], candidate(ctx)
     adjudications = ctx.get("prior_adjudications", ())
     prior = assigned(rounds, path, adjudications, target_owners=target_owners)
     required = _required(prior)
     _check_capacity(path, len(required))
-    rows, evidence = _brief_findings(rounds, prior)
     # Bind all decisions even if the new graph no longer includes their original reviewer.
-    history = {"rounds": rounds, "adjudications": adjudications} if adjudications else rounds
+    digest = canonical_sha256({"rounds": rounds, "adjudications": adjudications} if adjudications else rounds)
+    archive, reference = None, {}
+    if paged and prior:
+        archive = canonical_json_bytes({"history_sha256": digest, "reviewer_instance": path,
+                                        "prior_findings": list(prior.values()),
+                                        "original_evidence": _original_evidence(rounds, set(prior))})
+    if archive is None or len(archive) <= _INLINE_HISTORY_BYTES:
+        archive = None
+        rows, evidence = _brief_findings(rounds, prior, required)
+    else:
+        sha = hashlib.sha256(archive).hexdigest()
+        reference["history_artifact"] = {"uri": f"review-history/{sha}.json", "sha256": sha, "size": len(archive)}
+        # Only receipt metadata moves out of active obligations. Never clip a trigger, fix or citation.
+        receipt = {"source_digest", "manifest_digest", "result_sha256", "response_span", "location_fingerprint"}
+        rows = [{k: v for k, v in row.items() if k not in receipt} for key, row in prior.items() if key in required]
+        evidence = {}
     changed = remediation_paths(before["changes"], after["changes"])
     return {"round": len(rounds) + 1, "previous_head": before["candidate_head"], "candidate_head": after["candidate_head"],
-            "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": canonical_sha256(history),
+            "baseline": after["baseline"], "remediation_paths": changed, "history_sha256": digest, **reference,
             "prior_findings": rows, "original_evidence": evidence,
             "required_dispositions": sorted(required),
             "instructions": "Return dispositions for every uncleared P0/P1: {finding_id,state,evidence_refs:[citation]}. "
@@ -514,4 +549,8 @@ def brief(ctx: dict, path: str, *, target_owners: set[str] | None = None) -> dic
             "Escalating these or P2 requires origin_id, basis=new-evidence and decisive in-scope proof. "
             "Request changes for remaining blockers. For new P0/P1 use basis=unresolved with origin_id, or "
             "basis=regression (remediation) or new-evidence with justification, evidence_refs, contract_violation "
-            "and material_consequence. Fingerprints are hints only. Preserve scope and recheck the trigger."}
+            "and material_consequence. Fingerprints are hints only. Preserve scope and recheck the trigger."}, archive
+
+
+def brief(ctx: dict, path: str, *, target_owners: set[str] | None = None, paged: bool = True) -> dict:
+    return prepare_brief(ctx, path, target_owners=target_owners, paged=paged)[0]

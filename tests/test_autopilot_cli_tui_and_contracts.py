@@ -120,14 +120,18 @@ def test_final_checkpoint_rechecks_frozen_evidence_stage(tmp_path: Path):
     assert paused["checkpoint_changes"][-1]["released_paused_checkpoint"] is False
 
     paused["initial_context"]["extra"].pop("review_stage")
+    with pytest.raises(ValueError):
+        _admission.evaluate_run_evidence_trust(paused)
     pending = paused["pending_decision"]
     pending["options"].append("approve")
     _store.save_run_state(directory, paused)
-    with pytest.raises(ValueError, match="disagree on the measured-adoption review stage"):
+    with pytest.raises(ValueError):
         engine.decide_run(
             state, run_id, "approve", engine.DecisionOptions(expected_decision_id=pending["decision_id"]),
         )
-    assert engine.inspect_run(state, run_id)["status"] == "awaiting_acceptance"
+    saved = engine.inspect_run(state, run_id)
+    assert saved["status"] == "awaiting_acceptance" and saved["pending_decision"] == pending
+    assert not saved["decision_history"]
 
 
 @pytest.mark.parametrize(
@@ -1561,7 +1565,7 @@ def test_source_excerpts_commit_blob_dirty_checkout_and_limits(tmp_path: Path):
 
 
     with pytest.raises(ValueError, match=r"large\.txt.*65,536 B full-blob cap.*fewer lines.*complete blob"):
-        _snapshots.snapshot_initial_context(
+        _snapshots.freeze_inputs(
             {**run["config"], "inputs": {**run["config"]["inputs"],
              "source_excerpts": [{"path": "large.txt", "start_line": 1, "end_line": 1}]}}, state.project("demo-proj"),
         )

@@ -2,10 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Immutable review ledger round",
   "type": "object", "additionalProperties": false,
-  "required": ["candidate_head", "source_digest", "baseline", "changes", "reviews"],
+  "required": ["candidate_head", "source_digest", "premise_sha256", "baseline", "changes", "reviews"],
   "properties": {
     "candidate_head": {"type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"},
     "source_digest": {"$ref": "#/$defs/digest"},
+    "premise_sha256": {"$ref": "#/$defs/digest"},
     "baseline": {"type": "object", "required": ["repository", "base", "diff_base", "requirements", "scope"]},
     "changes": {"type": "object"},
     "specialist_routing": {"const": true},

@@ -16,7 +16,8 @@ async def read_all(server):
             reader, writer
         ) as session:
             await session.initialize()
-            assert sorted(tool.name for tool in (await session.list_tools()).tools) == ['list', 'read']
+            tools = sorted(tool.name for tool in (await session.list_tools()).tools)
+            external = {}
             offset = 0
             while offset is not None:
                 result = await session.call_tool('list', {'offset': offset, 'max_entries': 2})
@@ -32,4 +33,8 @@ async def read_all(server):
                                        else base64.b64decode(part['content'], validate=True))
                         position = part['next_offset']
                     assert len(content) == entry['size'] and hashlib.sha256(content).hexdigest() == entry['sha256']
+                    if entry.get('kind') == 'external_artifact':
+                        external[entry['uri']] = bytes(content)
                 offset = page['next_offset']
+            assert tools == (['list', 'query', 'read'] if external else ['list', 'read'])
+            return external

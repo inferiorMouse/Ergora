@@ -177,7 +177,7 @@ def carried_verdicts(run: dict) -> list[dict]:
             for path, carry in sorted(run.get("admission", {}).get("carried_review_axes", {}).items())]
 
 
-def targeted_plan(run: dict, leaves: list[dict], context: dict, changes: dict) -> tuple[dict, list[dict]]:
+def targeted_plan(run: dict, leaves: list[dict], context: dict) -> tuple[dict, list[dict]]:
     """Use the same declared obligations and operator selections at admission and replay."""
     config = run["config"]
     contract = tiering.review_contract(run, leaves)
@@ -186,7 +186,7 @@ def targeted_plan(run: dict, leaves: list[dict], context: dict, changes: dict) -
     forced.update(loop[key] for key in ("feedback_node", "revise_from") if key in loop)
     forced.update(path for path in contract["reviewers"] if _projections.declared_projection_mode(config, path) is not None)
     return tiering.select_targeted_re_review(
-        context, changes, contract, forced_active_paths=forced,
+        context, contract, forced_active_paths=forced,
         re_review_mode=config["routing"].get("re_review_mode", "auto"),
     )
 
@@ -200,7 +200,7 @@ def active_manifest_leaves(run: dict, leaves: list[dict]) -> list[dict]:
     workflow = run["workflow"]
     if not context.get("prior_review") or not tiering.bundled(workflow) or findings.triaged(workflow):
         raise ValueError("Carried review axes require an eligible follow-up review")
-    plan, _ = targeted_plan(run, leaves, context, ledger.candidate(context)["changes"])
+    plan, _ = targeted_plan(run, leaves, context)
     if canonical_json_bytes(carried) != canonical_json_bytes(plan["carried_review_axes"]):
         raise ValueError("Carried review axes differ from verified prior approvals")
     return [leaf for leaf in leaves if leaf["path"] not in carried]

@@ -7,7 +7,7 @@ from ergora.autopilot.attempts import _agent_receipts, tool_nodes
 from ergora.autopilot.attempts._agent_receipts import ReceiptVerificationError, VerifiedLeafReceipt
 from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy import profiles
-from ergora.autopilot.state import _checkpoints, _events, _records
+from ergora.autopilot.state import _checkpoints, _events, _records, _rounds
 from ergora.evidence import agent_sources
 from ergora.review import findings, tiering
 from ergora.storage.assets import canonical_json_bytes
@@ -155,9 +155,14 @@ def verify_decision_receipts(directory: Path, run: dict, *, custom_runner: bool 
                              proposed_retry: dict | None = None) -> dict[str, dict]:
     """Verify committed decisions and derive any proposed retry contexts from the same journal snapshot."""
     events = _events._iter_events(directory, expected_epoch=run.get("fencing_epoch"))
-    if proposed_retry is None and not has_review_retry(run):
+    releases = [entry for entry in run.get("decision_history") or ()
+                if isinstance(entry, dict) and entry.get("action") == "continue_specialists"]
+    pending = run.get("pending_decision") or {}
+    if proposed_retry is None and not has_review_retry(run) and not releases and "continue_specialists" not in pending.get("options", ()):
         _provenance.verify_decision_history(run, events)
         return {}
+    if custom_runner and any(entry["round"] == run["round"] for entry in releases):
+        raise ValueError("Specialist continuation requires the native runner")
     if custom_runner and (proposed_retry is not None or has_review_retry(run, number=run["round"])):
         raise ValueError("Review contract retry requires the native runner")
     journal = list(events)
@@ -169,7 +174,7 @@ def verify_decision_receipts(directory: Path, run: dict, *, custom_runner: bool 
     counts = Counter(event["details"].get("node") for event in journal if event["event"] == "leaf_dispatched")
     if counts != Counter({path: run["node_states"][path]["attempts"] for path in leaves}):
         raise ValueError("Review retry attempt counts differ from the dispatch journal")
-    attempts = _replay_review_retries(state, run, leaves, journal)
+    attempts = _replay_review_decisions(state, run, leaves, journal)
     return _retry_contexts(state, run, leaves, proposed_retry, attempts) if proposed_retry is not None else {}
 
 
@@ -193,16 +198,41 @@ def _record_completion(attempts, path, details):
     attempts[path] = (dispatch, details)
 
 
-def _replay_review_retries(state, run, leaves, journal):
+def _verify_triage_release(run, waiting, decision, attempts):
+    """Match the original pause before any specialist dispatch, even on cold replay."""
+    card = decision.get("decision_card")
+    triage = attempts.get(tiering.TRIAGE_LEAF, ({}, {}))[1]
+    if (not findings.triaged(run["workflow"]) or not isinstance(card, dict) or card.get("kind") != "triage_short_circuit"
+            or canonical_json_bytes(card) != canonical_json_bytes(waiting.get("decision_card"))
+            or waiting.get("kind") != "final_acceptance" or "continue_specialists" not in waiting.get("options", ())
+            or any(waiting.get(key) != decision.get(key) for key in ("decision_id", "round", "node", "phase"))
+            or decision.get("node") != profiles.FINAL_ACCEPT_GATE or decision.get("phase") != "after"
+            or card.get("packet_sha256") != run["initial_context"]["review_packet"]["packet_sha256"]
+            or card.get("round") != decision["round"] or triage.get("round") != decision["round"]
+            or card.get("triage_attempt_id") != triage.get("agent_run_id") or triage.get("verdict") != "request-changes"
+            or card.get("skipped_leaves") != _rounds.specialist_paths(run["leaves"])
+            or any(attempts.get(path, ({}, {}))[0].get("round") == decision["round"] for path in tiering.FULL_LEAVES)):
+        raise ValueError("Specialist continuation differs from the original triage checkpoint")
+    return {tiering.TRIAGE_LEAF: card["triage_attempt_id"]}
+
+
+def _replay_review_decisions(state, run, leaves, journal):
     attempts, contexts, pending, preserved = {}, {}, {}, {}
+    waiting, release, extension = {}, None, None
     for event in journal:
         name, details = event["event"], event["details"]
         path = details.get("node")
-        if name == "round_started":
+        if name == "checkpoint_waiting":
+            waiting = details
+        elif name == "decision_recorded" and details.get("action") == "continue_specialists":
+            preserved = _verify_triage_release(run, waiting, details, attempts)
+            waiting, release = {}, details["decision_card"]
+        elif name == "round_started":
             for target, reopen in pending.items():
                 if not _checkpoints.archived_pending_reopen(run, target, reopen["round"], reopen, journal):
                     raise ValueError("Missing terminal dispatch after retry")
             contexts, pending, preserved = {}, {}, {}
+            release, extension = None, None
         elif name == _provenance.REVIEW_RETRY_EVENT:
             contexts = _retry_contexts(state, run, leaves, details, attempts)
             pending = {target: details for target in contexts}
@@ -216,7 +246,22 @@ def _replay_review_retries(state, run, leaves, journal):
             pending.pop(path, None)
             attempts[path] = (details if name == "leaf_dispatched" else {}, {})
         else:
+            if name == "budget_extended" and release and event.get("decision_id"):
+                extension = details["updated_budget"]
             _replay_reopen(name, details, contexts, pending)
+    checkpoint = run.get("pending_decision") or {}
+    if "continue_specialists" in checkpoint.get("options", ()):
+        _verify_triage_release(run, waiting, checkpoint, attempts)
+        release = checkpoint["decision_card"]
+    if release is not None:
+        # A specialist checkpoint may interrupt the round after some of the original grant was spent.
+        grant = attempts[tiering.TRIAGE_LEAF][0]["dispatch_budget"]
+        limits = extension or grant
+        balance = release["remaining_budget"]
+        if (run["round"] != release["round"] or grant["max_rounds"] != release["round"] + balance["rounds_after_current"]
+                or any(run["config"]["budget"][key] != limits[key] for key in ("wall_seconds", "max_rounds"))
+                or grant["wall_seconds"] - run["execution_elapsed_seconds"] > balance["wall_seconds"]):
+            raise ValueError("Specialist continuation no longer matches the released work or remaining budget")
     _verify_current_completions(run, attempts)
     pending_reviews = {path: contexts[path] for path in pending if path in contexts}
     _verify_retry_state(state, run, leaves, pending_reviews, preserved)

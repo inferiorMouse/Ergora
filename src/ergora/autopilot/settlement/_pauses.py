@@ -11,7 +11,7 @@ from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _acceptance
-from ergora.autopilot.state import _checkpoints, _store
+from ergora.autopilot.state import _checkpoints, _rounds, _store
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.storage.assets import canonical_sha256
 
@@ -190,6 +190,19 @@ def quality_facts(run, report, leaves):
             "rejected_reviewers": sorted(leaf["path"] for leaf in leaves if leaf["short_path"] in rejected)}
 
 
+def final_choices(run: dict, report: dict, *, rejected: bool, evidence_trust: dict | None) -> dict:
+    reason, options = _final_acceptance_reason_and_options(
+        run, report, rejected=rejected, evidence_trust=evidence_trust,
+    )
+    fields = {"summary": reason, "options": _with_rollback_option(options, run, kind="final_acceptance"),
+              "all_reviews_approved": report["all_reviews_approved"]}
+    if report.get("triage_short_circuited") and report["leaf_results"][0].get("triage_grounded"):
+        card = _checkpoints.decision_card("triage_short_circuit", **_rounds.triage_binding(run))
+        fields["decision_card"] = card
+        fields["options"] = [*card["allowed_actions"], *fields["options"]]
+    return fields
+
+
 def _pause_final_acceptance(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -199,12 +212,9 @@ def _pause_final_acceptance(
     evidence_trust: dict[str, Any] | None = None,
 ) -> tuple[str, dict]:
     run["status"] = "awaiting_acceptance"
-    reason, options = _final_acceptance_reason_and_options(
-        run, report, rejected=rejected, evidence_trust=evidence_trust
-    )
-    options = _with_rollback_option(options, run, kind="final_acceptance")
+    choices = final_choices(run, report, rejected=rejected, evidence_trust=evidence_trust)
     expires_epoch, expires_iso = _checkpoints.checkpoint_expiry(run, ctx.clock)
-    decision_id = _checkpoints.new_decision_id(run, profiles.FINAL_ACCEPT_GATE, "after")
+    decision_id = _checkpoints.new_decision_id(run, profiles.FINAL_ACCEPT_GATE, "after", card=choices.get("decision_card"))
     pending: dict[str, Any] = {
         "decision_id": decision_id,
         "kind": "final_acceptance",
@@ -213,12 +223,10 @@ def _pause_final_acceptance(
         "phase": "after",
         "round": run["round"],
         "role": "operator",
-        "summary": reason,
-        "all_reviews_approved": report["all_reviews_approved"],
+        **choices,
         **_acceptance.incumbent_fields(run),
         "expires_at": expires_iso,
         "expires_at_epoch": expires_epoch,
-        "options": options,
     }
     if evidence_trust is not None:
         pending["review_stage"] = evidence_trust["review_stage"]
@@ -227,8 +235,8 @@ def _pause_final_acceptance(
         pending["measured_adoption_status"] = evidence_trust["measured_adoption_status"]
     run["pending_decision"] = pending
     return "checkpoint_waiting", {
-        **{key: pending[key] for key in ("kind", "node", "short_node", "phase", "round", "decision_id",
-                                         "all_reviews_approved", "options", "summary")},
+        **{key: pending[key] for key in ("kind", "node", "short_node", "phase", "round", "decision_id")},
+        **choices,
         **_acceptance.incumbent_fields(run),
         **quality_facts(run, report, run["leaves"]),
     }

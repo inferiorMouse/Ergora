@@ -262,10 +262,10 @@ def test_large_json_operator_evidence_mixed_modes(project):
                                         "workspace_dir": str(directory / "repo"), "goal": "Analyze trace"})
     options = engine.StartOptions(auto_advance=False, evidence_files=(source,))
     with pytest.raises(ValueError, match="65536 byte limit.*observations.json.*261120.*--evidence-file"):
-        engine._freeze_start_context(config, state.project("demo"), leaves, options, None)
+        engine._freeze_start_context(config, state.project("demo"), {"leaves": leaves}, options, None).resolve()
     config["mode"] = "task-mcp"
     config["routing"]["node_overrides"] = {"root/develop": {"mode": "workspace-task-mcp"}}
-    context, _ = engine._freeze_start_context(config, state.project("demo"), leaves, options, None)
+    context = engine._freeze_start_context(config, state.project("demo"), {"leaves": leaves}, options, None).resolve()
     run = engine._admission_stub_run(config, leaves, context)
     snapshot, = run["initial_context"]["evidence_files"]
     assert snapshot["sha256"] == hashlib.sha256(raw).hexdigest()
