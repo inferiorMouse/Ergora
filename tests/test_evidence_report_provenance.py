@@ -34,6 +34,18 @@ def test_supplied_uri_path_and_record_id_resolve_against_frozen_run_inputs():
     assert evidence_report.validate_evidence_report_document(document)["sources"] == supplied
 
 
+def test_one_valid_and_one_stale_reference_leave_report_unverified():
+    valid = {"id": "A", "reference": "run/log", "identity": "a" * 64, "coverage": "tail"}
+    stale = {"id": "B", "reference": "run/config", "identity": "b" * 64, "coverage": "settings"}
+    frozen = {"run/log": "a" * 64, "run/config": "c" * 64}
+    document = report_document(sources=[valid, stale])
+    for report in (document, evidence_report.validate_evidence_report_document(document)):
+        result = evidence_report.assess_report_sources(report, frozen_sources=frozen)
+        assert result["evidentiary_status"] == "unverified"
+        assert result["resolved_sources"] == [valid]
+        assert result["unresolved_sources"] == [stale]
+
+
 def test_mismatched_digest_missing_reference_and_cross_source_substitution_are_visible():
     permitted = {"id": "A", "reference": "run/log", "identity": "a" * 64, "coverage": "tail"}
     contradicted = {**permitted, "identity": "b" * 64}
@@ -41,10 +53,10 @@ def test_mismatched_digest_missing_reference_and_cross_source_substitution_are_v
     unknown = {**permitted, "reference": "run/unpinned"}
     frozen = {"run/log": "a" * 64, "run/control": "b" * 64, "run/unpinned": {}}
     unresolved = [contradicted, missing, unknown]
-    for good, status in (([], "unverified"), ([permitted], "partial_refs")):
+    for good in ([], [permitted]):
         report = evidence_report.validate_evidence_report_document(report_document(sources=[*good, *unresolved]))
         result = evidence_report.assess_report_sources(report, frozen_sources=frozen)
-        assert result == {"resolved_sources": good, "unresolved_sources": unresolved, "evidentiary_status": status}
+        assert result == {"resolved_sources": good, "unresolved_sources": unresolved, "evidentiary_status": "unverified"}
     result = evidence_report.assess_report_sources({"sources": [missing]}, frozen_sources=[permitted])
     assert result["evidentiary_status"] == "unverified"
 
@@ -55,7 +67,7 @@ def test_every_supplied_locator_and_digest_must_belong_to_one_record(field):
     other = {"id": "config", "uri": "evidence/config", "path": "config.json", "sha256": "b" * 64}
     mixed = {**source, field: other[field]}
     result = evidence_report.assess_report_sources({"sources": [source, mixed]}, frozen_sources=[source, other])
-    assert result == {"resolved_sources": [source], "unresolved_sources": [mixed], "evidentiary_status": "partial_refs"}
+    assert result == {"resolved_sources": [source], "unresolved_sources": [mixed], "evidentiary_status": "unverified"}
 
 
 def test_ambiguous_source_alias_needs_a_matching_revision():
@@ -64,7 +76,14 @@ def test_ambiguous_source_alias_needs_a_matching_revision():
     pinned = {**ambiguous, "identity": versions[0]["sha256"]}
     document = report_document(sources=[ambiguous, pinned])
     result = evidence_report.assess_report_sources(document, frozen_sources=versions)
-    assert result == {"resolved_sources": [pinned], "unresolved_sources": [ambiguous], "evidentiary_status": "partial_refs"}
+    assert result == {"resolved_sources": [pinned], "unresolved_sources": [ambiguous], "evidentiary_status": "unverified"}
+
+
+def test_shared_digest_does_not_disambiguate_distinct_frozen_inputs():
+    frozen = [{"id": name, "path": "run/log", "sha256": "a" * 64} for name in ("first", "second")]
+    source = {"id": "A", "reference": "run/log", "identity": "a" * 64, "coverage": "tail"}
+    result = evidence_report.assess_report_sources(report_document(sources=[source]), frozen_sources=frozen)
+    assert result == {"resolved_sources": [], "unresolved_sources": [source], "evidentiary_status": "unverified"}
 
 
 def test_generic_reference_can_name_an_id_or_uri_but_explicit_paths_cannot_name_ids():

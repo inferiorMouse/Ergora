@@ -506,10 +506,10 @@ def assess_report_sources(
                 matches.append(ids)
         candidates = set.intersection(*matches) if matches else set()
         claimed = _source_pin(source)
-        versions = {pins[i] for i in candidates if pins[i] is not None and claimed in ("", pins[i])}
-        if len(versions) == 1:
+        matching_records = {i for i in candidates if pins[i] is not None and claimed in ("", pins[i])}
+        if len(matching_records) == 1:
             resolved.append(source)
         else:
             unresolved.append(source)
-    status = "unverified" if not resolved else "partial_refs" if unresolved else "verified_refs"
+    status = "verified_refs" if resolved and not unresolved else "unverified"
     return {"resolved_sources": resolved, "unresolved_sources": unresolved, "evidentiary_status": status}
