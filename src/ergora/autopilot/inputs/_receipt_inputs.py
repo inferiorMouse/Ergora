@@ -12,17 +12,17 @@ from typing import Any, TypedDict, Unpack
 from ergora.agents import run_inspection
 from ergora.autopilot.inputs import _grants, _views
 from ergora.autopilot.policy import profiles
-from ergora.autopilot.policy._types import EVIDENCE_REPORT_CONTRACT
 from ergora.autopilot.state import _evidence, _projections
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import evidence_report
 from ergora.definitions import workflows as workflow_definitions
+from ergora.definitions.agents import MAX_RESULT_BYTES, response_text
 from ergora.evidence import agent_sources
 from ergora.storage.assets import parse_json, read_regular_bytes
 from ergora.storage.state import State
 
 _AGENT_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
-MAX_RESULT_BYTES = 8_388_608
 _MCP_MODES = frozenset({"task-mcp", "workspace-task-mcp"})
 
 
@@ -33,12 +33,6 @@ class ReceiptVerificationError(ValueError):
         self.leaf_path = leaf_path
         self.reason = reason
         super().__init__(f"Leaf {leaf_path} {reason}")
-
-
-def response_text(document: dict[str, Any]) -> str | None:
-    artifacts = document.get("artifacts")
-    response = artifacts.get("response") if isinstance(artifacts, dict) else None
-    return response if isinstance(response, str) and response.strip() not in ("", "null") else None
 
 
 def effective_leaf_mode(config: dict[str, Any], leaf_path: str, *, run: dict[str, Any] | None = None) -> str:
@@ -58,7 +52,7 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
             # Even a report without attachments must replay host rejections against its native audit.
-            or (native and ((run.get("workflow") or {}).get("response_contract") == EVIDENCE_REPORT_CONTRACT
+            or (native and (evidence_report.is_evidence_report_leaf(run, leaf)
                             or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
@@ -134,6 +128,7 @@ def requires_leaf_envelope(
 ) -> bool:
     return (
         "owner_clock" in run
+        or evidence_report.is_evidence_report_leaf(run, leaf)
         or requires_mcp_receipt(run, leaf)
         or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None
     )
@@ -267,6 +262,13 @@ def task_header(
     if len(run["leaves"]) > 1:
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
     lines.extend([run_line, f"Projection Policy: {run['projection_policy']}"])
+    if evidence_report.is_evidence_report_leaf(run, leaf):
+        # Preserve structured task semantics when embedding JSON in a larger text packet.
+        context = run["initial_context"]
+        task = context.get("task_text") or (context.get("task_file") or {}).get("text") or context.get("goal")
+        if task and task.lstrip().startswith("{"):
+            public = evidence_report.public_audience_from_task(task, inputs_extra=context.get("extra"))
+            lines.append("Audience: public" if public else "Audience: internal")
     return lines
 
 
@@ -368,6 +370,7 @@ def _verified_input(observed: dict, run: dict, leaf: dict, node: dict) -> dict:
         or original.get("result_sha256") != node["output_sha256"] or observed["result"]["sha256"] != node["output_sha256"]
         or request.get("instance") != path or request.get("preview_sha256") != run["preview_sha256"]
         or instance.get("kind") != "agent" or instance.get("ref") != leaf["ref"]
+        or instance.get("response_contract") != leaf.get("response_contract")
     ):
         raise ReceiptVerificationError(path, f"failed independent agent_runs.inspect_run verification ({node['last_run_id']})")
     return supplied

@@ -32,7 +32,7 @@ def library_console(tmp_path):
         yield client, state
 
 
-def test_empty_global_library_imports_all_presets_and_shares_exact_cli_versions(library_console):
+def test_empty_global_library_imports_all_presets_and_shares_exact_cli_versions(library_console, source_interpreter):
     client, state = library_console
     assert client.get('/api/agent-definitions').json() == []
     assert client.get('/api/workflow-definitions').json() == []
@@ -53,7 +53,7 @@ def test_empty_global_library_imports_all_presets_and_shares_exact_cli_versions(
         detail = client.get(f"/api/workflow-definitions/{root['id']}/{root['version']}").json()
         assert detail == workflows.get(state, root['id'], root['version'], material=True)
         assert detail['digest'] == root['digest']
-    command = [sys.executable, '-I', '-m', 'ergora', '--home', str(state.root), 'workflow', 'list']
+    command = [str(source_interpreter), '-I', '-m', 'ergora', '--home', str(state.root), 'workflow', 'list']
     result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
     assert client.get('/api/workflow-definitions').json() == json.loads(result.stdout)
     agent = client.get('/api/agent-definitions').json()[0]

@@ -14,9 +14,10 @@ import ergora.agents.mcp.audit as mcp_audit
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
-from ergora.autopilot.attempts import _agent_receipts, _evidence_report, _routing
+from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS, DispatchTicket, LeafOutcome, RunVerificationPolicy
 from ergora.autopilot.state import external_ops
+from ergora.definitions import evidence_report
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
@@ -64,11 +65,6 @@ def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, An
 
 def _leaf_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | None]:
     def validate(result: dict, delivery: dict) -> dict | None:
-        if ticket.evidence_report:
-            try:
-                _evidence_report.validate_evidence_report_document(result)
-            except _evidence_report.InvalidEvidenceReportError as error:
-                return {"failure_kind": _evidence_report.INVALID_EVIDENCE_REPORT, "error": str(error), "diagnostic": error.diagnostic()}
         if ticket.trial_review or ticket.mode == "task-mcp":
             try:
                 _agent_receipts.validate_review_delivery(result, ticket.leaf["role"], ticket, delivery)
@@ -321,8 +317,11 @@ def _verify_succeeded_with_mcp_reads(
         trial_review = bool(target.policy and target.policy.trial_review)
         if target.policy and target.policy.evidence_report:
             try:
-                _evidence_report.validate_evidence_report_document(observed["result"]["document"])
-            except _evidence_report.InvalidEvidenceReportError as error:
+                _agent_receipts.verify_report_audience(observed["input"], target.policy)
+                evidence_report.validate_evidence_report_document(
+                    observed["result"]["document"], public_audience=target.policy.public_audience,
+                )
+            except ValueError as error:
                 return _reconciliation_outcome("needs_reconciliation", str(error))
         if ws_artifacts or require_repo_view or trial_review or (verified_mcp or {}).get("required_workspace_evidence"):
             caps = ((observed.get("run") or {}).get("policy") or {}).get("capabilities") or {}

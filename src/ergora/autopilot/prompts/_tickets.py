@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_delivery
 from ergora.agents.workflows import graph_bindings
-from ergora.autopilot.attempts import _agent_receipts, _completion, _evidence_report, _routing, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _routing, tool_nodes
 from ergora.autopilot.inputs import _provenance, _views
 from ergora.autopilot.policy import _control_flow, profiles
 from ergora.autopilot.policy._types import (
@@ -26,6 +26,7 @@ from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as worktree
 from ergora.configuration import catalog
+from ergora.definitions import evidence_report
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import now
 
@@ -352,6 +353,7 @@ def _dispatch_ticket(
                 workspace_baseline_head=baseline_head,
             )
     is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
+    report = evidence_report.is_evidence_report_leaf(run, leaf)
     return DispatchTicket(
         result_schema=_control_flow.route_schema(run, leaf),
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
@@ -389,7 +391,8 @@ def _dispatch_ticket(
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
         required_coverage=_agent_receipts.compaction_coverage(run, leaf),
         trial_review=is_trial_review,
-        evidence_report=_evidence_report.is_evidence_report_leaf(run, leaf),
+        evidence_report=report,
+        public_audience=report and evidence_report.public_audience_from_task(task, inputs_extra=run["initial_context"].get("extra")),
         expected_trial_candidate=expected_trial_candidate,
         expected_trial_comparator=expected_trial_comparator,
         acceptance_command=_completion.load_admitted_acceptance_command(run_dir, run),
@@ -522,6 +525,8 @@ def _book_prepared_tickets(
         ticket = _dispatch_ticket(
             run, leaf, entry, (task_obj.content, spilled_upstream, ws_artifacts, ctx.workspace_snapshot), bindings[leaf["path"]],
         )
+        if ticket.evidence_report:
+            entry["public_audience"] = ticket.public_audience
         if ticket.grant_sha256:
             entry["grant_sha256"] = ticket.grant_sha256
         ticket, grant = _reserve_deadline(ticket, run, booked_at, epoch)
@@ -569,6 +574,7 @@ def _authorize_dispatch(ctx: ExecContext, run: dict, tickets: list[DispatchTicke
                 "input_digest": ticket.input_digest,
                 "grant_sha256": ticket.grant_sha256,
                 "mode": ticket.mode,
+                **({"public_audience": ticket.public_audience} if ticket.evidence_report else {}),
                 "hard_timeout_seconds": ticket.hard_timeout_seconds,
                 "timeout_grant": run["node_states"][ticket.leaf["path"]].get("timeout_grant"),
                 "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,

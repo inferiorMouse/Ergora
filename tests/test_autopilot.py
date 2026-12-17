@@ -10123,21 +10123,34 @@ def test_report_grants_repo_spilled_context_and_packet_together(tmp_path):
     assert view and view["commit"] == options["head"]
     ticket, = _prepare_review_inputs(state, run)
     assert ticket.evidence_report and ticket.mode == "task-mcp"
+    with pytest.raises(ValueError, match="Missing original report audience"):
+        _agent_receipts.host_verification_policy(run, leaf, {"round": 1})
+    wrong = _agent_receipts.host_verification_policy(run, leaf, {"round": 1, "public_audience": True})
+    supplied = workflow_definitions.inspect_input(ticket.input_dir, material=True)
+    with pytest.raises(ValueError, match="audience differs from the frozen input"):
+        _agent_receipts.verify_report_audience(supplied, wrong)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux")
-def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, monkeypatch, source_task_mcp):
+@pytest.mark.parametrize("inputs,summary,response,diagnostic", [
+    ({}, "Reported", "{}", b"field=artifacts.response, reason=expected_four_fields"),
+    ({"extra": {"audience": "external"}}, "/home/alice/private.py", REPORT_RESPONSE, b"field=summary, reason=private_path_in_public_report"),
+    ({"task_text": '{"inputs": {"public": true}}'}, "Reported", REPORT_RESPONSE.replace("Results", "file:///Users/bob/data"),
+     b"field=markdown, reason=private_path_in_public_report"),
+])
+def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, monkeypatch, source_task_mcp, inputs, summary, response, diagnostic):
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 
     state, _ = _make_project(tmp_path)
-    responses = iter(["{}", REPORT_RESPONSE])
+    responses = iter([(summary, response), ("Reported", REPORT_RESPONSE)])
 
     def command(self, request):
         assert request.role == "inspector"
-        return persistence.workspace_reply(request, {"summary": "Reported", "artifacts": {"response": next(responses)}})
+        message, text = next(responses)
+        return persistence.workspace_reply(request, {"summary": message, "artifacts": {"response": text}})
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
-    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "task-mcp", "goal": "Report", "auto_accept": True}
+    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "task-mcp", "goal": "Report", "auto_accept": True, "inputs": inputs}
     run = engine.start_run(state, raw_config=config)
     assert run["status"] == "failed", run["stop_reason"]
     assert run["node_states"]["root/author"]["failure_kind"] == "invalid_evidence_report"
@@ -10145,4 +10158,28 @@ def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, m
     done = engine.retry_failed_run(state, run["run_id"])
     assert done["status"] == "completed", done["stop_reason"]
     receipt = _agent_receipts.verify_agent_leaf(state, done, done["leaves"][0])
-    assert b"field=artifacts.response, reason=expected_four_fields" in receipt.task
+    assert diagnostic in receipt.task
+
+
+@pytest.mark.parametrize("inputs,blocked", [
+    ({"task_text": "Audience: public"}, True),
+    ({"task_text": "Audience: internal"}, False),
+    ({"task_text": '{"audience":"private","note":"public report"}'}, False),
+    ({"task_text": "External report", "extra": {"public": False}}, False),
+    ({"extra": {"public": True}}, True),
+    ({}, False),
+])
+def test_custom_report_uses_frozen_audience_and_preserves_rejected_excerpt(tmp_path, inputs, blocked):
+    state, _ = _make_project(tmp_path)
+    doc = {"summary": "Report /home/alice/secret.py", **persistence.report_document()}
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "inputs": inputs}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    ticket, = _prepare_review_inputs(state, run)
+    ctx = _types.ExecContext(state, _store.run_dir(state, run["run_id"]), leaf_runner=lambda _: {"status": "succeeded", "result": doc})
+    outcome = _invocation._invoke_custom_runner(ctx, ticket, lambda: False)
+    assert outcome.response_excerpt == doc["artifacts"]["response"]
+    if blocked:
+        assert outcome.failure_kind == "invalid_evidence_report"
+        assert outcome.failure_diagnostic == {"field": "summary", "reason": "private_path_in_public_report"}
+    else:
+        assert outcome.status == "succeeded", outcome.error

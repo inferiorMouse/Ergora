@@ -105,24 +105,33 @@ def review_manifest(tmp_path: Path):
 
 
 @pytest.fixture
-def source_task_mcp(tmp_path, monkeypatch):
+def source_interpreter(tmp_path) -> Path:
+    """Stage this checkout for isolated Python commands that ignore PYTHONPATH."""
+    import os
     import shutil
     import site
     import sys
+    import sysconfig
     import venv
 
     from ergora._paths import IMPORT_ROOT
 
-    # Exercise canonical -I -m startup with this checkout and the invoking interpreter's SDK.
     interpreter = tmp_path / "interpreter"
-    venv.EnvBuilder(with_pip=False, symlinks=True).create(interpreter)
-    packages, = interpreter.glob("lib/python*/site-packages")
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(interpreter)
+    packages = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(interpreter)}))
     shutil.copytree(IMPORT_ROOT / "ergora", packages / "ergora", ignore=shutil.ignore_patterns("__pycache__"))
     # A worktree venv can itself load the SDK from another site-packages via a .pth file.
     dependencies = dict.fromkeys([*site.getsitepackages(), *(p for p in sys.path if Path(p).name == "site-packages")])
     (packages / "dependencies.pth").write_text("\n".join(dependencies) + "\n", encoding="utf-8", newline="\n")
-    monkeypatch.setattr(sys, "executable", str(interpreter / "bin/python"))
-    return interpreter
+    return interpreter / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+@pytest.fixture
+def source_task_mcp(source_interpreter: Path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "executable", str(source_interpreter))
+    return source_interpreter.parent.parent
 
 
 @pytest.fixture

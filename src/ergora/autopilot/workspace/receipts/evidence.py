@@ -65,22 +65,27 @@ def _evidence_index(rows: list[str], receipt: dict) -> tuple[str, str | None]:
     return page + footer, full
 
 
-def _evidence_pages(collection: ws_drops._DropCollection, receipt: dict) -> tuple[str, str | None]:
+def _prepare_evidence_view(
+    collection: ws_drops._DropCollection, receipt: dict,
+) -> tuple[list[ws_report.EvidenceFile], tuple[str, str | None]]:
     """Compute the exact index reservation before deciding which files fit inline."""
-    rows = []
+    rows, records = [], []
     for rel, body, size, clipped in collection.files:
-        raw = collection.binary.get(rel, body.encode())
+        binary = collection.binary.get(rel)
+        raw = binary if binary is not None else body.encode()
+        media = "application/octet-stream" if binary is not None else "text/plain"
         name = _evidence_name(rel)
         digest = hashlib.sha256(raw).hexdigest()
         tier = ws_drops._file_tier(PurePosixPath(rel).name, size)
+        records.append(ws_report.EvidenceFile(rel, name, raw, media, tier, body, size, clipped))
         preview = " ".join(body[:96].split())[:64].replace("|", "&#124;").replace("`", "&#96;")
         label = f"{len(raw)} of {size} (clipped)" if clipped else str(len(raw))
         rows.append(f"{name.replace(chr(96), '&#96;')} | {label} | {digest} | {tier} | {preview}\n")
-    return _evidence_index(rows, receipt)
+    return records, _evidence_index(rows, receipt) if records else ("", None)
 
 
 def _publish_evidence_view(
-    run_dir: Path, request: ws_identity.CaptureRequest, collection: ws_drops._DropCollection,
+    run_dir: Path, request: ws_identity.CaptureRequest, records: list[ws_report.EvidenceFile],
     pages: tuple[str, str | None], inlined: set[str],
 ) -> str:
     root = run_dir / "artifacts/workspace"
@@ -100,12 +105,9 @@ def _publish_evidence_view(
             raise ValueError("Evidence changed before sealing")
         handles[name] = handle
 
-    for rel, body, size, _ in collection.files:
+    for item in records:
         ws_identity._check_capture_controls(request.deadline, request.stop_requested)
-        tier = ws_drops._file_tier(PurePosixPath(rel).name, size)
-        media = "application/octet-stream" if rel in collection.binary else "text/plain"
-        publish(_evidence_name(rel), collection.binary.get(rel, body.encode()), media,
-                required=rel not in inlined and tier in (0, 1, 2))
+        publish(item.name, item.raw, item.media_type, required=item.rel not in inlined and item.tier in (0, 1, 2))
     index, overflow = pages
     publish("INDEX.md", index.encode())
     if overflow:

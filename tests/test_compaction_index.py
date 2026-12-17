@@ -619,5 +619,8 @@ def test_tokenizer_keeps_source_warnings_out_of_audit_stderr():
     source = r"x = '\{'"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", SyntaxWarning)
-        assert list(compaction_signals._tokens(source))
+        filters = list(warnings.filters)
+        stream = iter(compaction_signals._tokens(source))
+        assert next(stream)[1:] == (1, 1)
+        assert warnings.filters == filters
     assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]

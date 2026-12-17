@@ -570,6 +570,12 @@ def test_scoped_decisive_members_and_explicit_index_require_complete_delivery():
     verify(delivery, workspace, role="reviewer", verdict="request-changes")
     with pytest.raises(mcp_audit.IncompleteResourceCoverageError, match=log["uri"]):
         verify(delivery, workspace, role="reviewer", verdict="approve")
+    with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as failure:
+        verify(delivery, [item, index], role="reviewer", verdict="approve")
+    assert [row["uri"] for row in failure.value.missing] == [index["uri"], log["uri"]]
+    delivery["external_reads"][log["uri"]] = {**delivery["external_reads"][item["uri"]], "size": 99}
+    with pytest.raises(ValueError, match="differs from sealed artifact"):
+        verify(delivery, [item, index], role="reviewer", verdict="approve")
     delivery["external_reads"][log["uri"]] = delivery["external_reads"][item["uri"]]
     verify(delivery, workspace, role="reviewer", verdict="approve")
     with pytest.raises(mcp_audit.IncompleteResourceCoverageError, match=other["uri"]):
@@ -591,8 +597,9 @@ def test_native_approval_requires_spilled_log_and_retries_only_reviewer(tmp_path
             return workspace_reply(request, reply, omit_evidence=len(calls) == 2)
         commit(repo, **{"new.py": b"pass\n"})
         argv, stdin = workspace_reply(request, reply)
-        argv[2] = ("import os, pathlib; (pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']) / 'check.log')"
-                   ".write_bytes(b'check passed\\n' * 400); " + argv[2])
+        argv[2] = ("import os, pathlib; drop = pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR']); "
+                   "(drop / 'check.log').write_bytes(b'check passed\\n' * 400); "
+                   "(drop / 'parity.tsv').write_bytes(b'a\\tb\\n0\\t\\n'); " + argv[2])
         return argv, stdin
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
@@ -604,15 +611,23 @@ def test_native_approval_requires_spilled_log_and_retries_only_reviewer(tmp_path
         return
     assert run["status"] == "failed", run["stop_reason"]
     writer = run["node_states"]["root/develop"]["last_run_id"]
-    missing_uri = f"workspace/evidence-{writer}/check.log"
+    prefix = f"workspace/evidence-{writer}/"
+    required = {prefix + "check.log", prefix + "parity.tsv"}
+    directory = _store.run_dir(state, run["run_id"]) / "artifacts"
+    assert (directory / prefix / "parity.tsv").read_bytes() == b"a\tb\n0\t\n"
+    manifest = json.loads((directory / f"workspace/evidence-{writer}.json").read_bytes())
+    assert manifest["parity.tsv"]["provenance"]["required_read"] is True
+    markdown = (directory / run["node_states"]["root/develop"]["workspace_artifact"]["uri"]).read_bytes()
+    assert b"a\tb\n0\n" in markdown and b"a\tb\n0\t\n" not in markdown
     node = run["node_states"]["root/review"]
     assert node["failure_kind"] == "incomplete_evidence_delivery"
-    missing, = node["failure_diagnostic"]["missing_resources"]
-    assert missing["uri"] == missing_uri and missing["covered_bytes"] == 0
+    missing = node["failure_diagnostic"]["missing_resources"]
+    assert {row["uri"] for row in missing} == required
+    assert all(row["covered_bytes"] == 0 for row in missing)
     assert engine.is_retry_target_eligible(state, run, "root/review")
     accepted = engine.retry_failed_run(state, run["run_id"])
     assert accepted["status"] == "completed", accepted["stop_reason"]
     assert calls == ["implementer", "reviewer", "reviewer"]
     review = next(leaf for leaf in accepted["leaves"] if leaf["role"] == "reviewer")
     receipt = _agent_receipts.verify_agent_leaf(state, accepted, review)
-    assert missing_uri.encode() in receipt.task
+    assert all(uri.encode() in receipt.task for uri in required)

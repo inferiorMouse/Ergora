@@ -76,9 +76,13 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 |`sources`|包含 `id`/`reference`/`identity`/`coverage` 字符串字段的对象数组，记录实际读取与身份核验覆盖|
 |`limitations`|缺失、未读、未验证或不适用范围的字符串数组|
 
-自动驾驶在接收和复核结果时执行 `evidence-report-v1`。内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。非空 HTML 必须包含完整文档结构、字符集、视口和限制性内容安全策略（例如 `default-src 'none'; style-src 'unsafe-inline'`）。脚本、事件处理器、表单、框架和外部资源加载会触发 `invalid_evidence_report`。引用可使用普通 HTTPS 链接。
+独立 `workflow run-input` 和自动驾驶在主机记录成功前都执行 `evidence-report-v1`。自动驾驶在回放时再次校验。嵌套报告工作流的作者叶子也受该契约约束。校验失败会记录 `invalid_evidence_report`，并保留提供方的原始结果和遥测数据。
 
-单独调用 `run-input` 时需自行核对内层 JSON。两种调用方式都需要核实事实、双视图一致性及浏览器呈现。保留原始观察记录和机器可读材料，将阅读视图导出到新目录。
+内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。非空 HTML 必须包含完整文档结构、字符集、视口和离线内容安全策略，例如 `default-src 'none'; style-src 'unsafe-inline'; img-src data:`。资源只能使用文档内片段或允许的内联位图和字体。脚本、事件处理器、表单、框架、相对路径资源及外部加载均禁止。引用可以使用普通 HTTP、HTTPS 和页内链接。
+
+主机检查摘要和全部报告字段中明显的凭据。公开或对外报告还必须移除私有本地路径。在任务中写明 `audience: public` 或 `audience: internal`。结构化受众参数优先，未指定时按内部报告处理。
+
+两种调用方式都需要核实事实、双视图一致性及浏览器呈现。保留原始观察记录和机器可读材料，将阅读视图导出到新目录。
 
 ```bash
 python - ./report-observation.json ./report-views <<'PY'

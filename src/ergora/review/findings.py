@@ -5,19 +5,16 @@ import re
 from typing import Any
 
 from ergora.configuration import validation
+from ergora.definitions.graph_contracts import ENGINEERING_REVIEW_CONTRACT
+from ergora.definitions.graph_contracts import response_binding as response_binding
 from ergora.review import ledger
 from ergora.storage.assets import parse_json, relative_path
 
-_CONTRACT = "engineering-review-v1"
 _OPAQUE = re.compile(r"operator-evidence/[0-9]+(?:/[0-9a-fA-F]{64}(?:\.[^/\s]+)?)?$")
 
 
 def engineering(workflow: Any) -> bool:
-    return isinstance(workflow, dict) and workflow.get("response_contract") == _CONTRACT
-
-
-def response_binding(composition: dict) -> dict[str, str]:
-    return {"response_contract": composition["response_contract"]} if "response_contract" in composition else {}
+    return isinstance(workflow, dict) and workflow.get("response_contract") == ENGINEERING_REVIEW_CONTRACT
 
 
 def valid_file(path: str, line: int) -> bool:

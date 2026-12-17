@@ -21,7 +21,8 @@ _KEYWORDS = {name: i for i, name in enumerate(keyword.kwlist, 128)}
 _SKIP = {tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.ENDMARKER, tokenize.INDENT, tokenize.DEDENT}
 
 
-def _tokens(source: str) -> Iterator[tuple[int, int, int]]:
+def _tokens(source: str, remaining: int = _MAX_TOKENS) -> list[tuple[int, int, int]]:
+    tokens = []
     lines = iter(re.findall(r"[^\n]*\n|[^\n]+\Z", source))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
@@ -30,7 +31,10 @@ def _tokens(source: str) -> Iterator[tuple[int, int, int]]:
             if token.type not in _SKIP:
                 # Token kinds collapse literals and identifiers, retaining operators and keywords.
                 code = _KEYWORDS.get(token.string, token.type) if token.type == tokenize.NAME else token.exact_type
-                yield code, token.start[0], token.end[0]
+                tokens.append((code, token.start[0], token.end[0]))
+                if len(tokens) > remaining:
+                    break
+    return tokens
 
 
 @dataclass
@@ -59,7 +63,7 @@ class NearClones:
 
     def add(self, path: str, owner: str, source: str, definitions: list[tuple[int, int, str]]) -> None:
         codes, starts, ends = bytearray(), array("I"), array("I")
-        for code, start, end in _tokens(source):
+        for code, start, end in _tokens(source, self.remaining):
             if not self.remaining:
                 self.truncated = True
                 break

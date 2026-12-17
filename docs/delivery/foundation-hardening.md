@@ -6,17 +6,13 @@ This record describes the implementations and checks at the revisions cited belo
 
 ## Step 8A
 
-Autopilot binds the [report inspector](../review/evidence-reports.md) to `evidence-report-v1`. It checks the four fields and offline HTML before accepting a reply and on replay. The first native retry test exposed a missing Task MCP reservation when the report had no attachments. These attempts now retain their original scope and audit. The inspector can receive a frozen repository, paged context and a review packet together.
+Standalone `workflow run-input` and Autopilot enforce `evidence-report-v1` on the host before recording success. They check the four [report](../review/evidence-reports.md) fields and offline HTML. Nested workflows bind their contract to their own Agent leaves. The host checks the summary and all report text for credentials and uses frozen task instructions and structured parameters to reject private paths in public reports. Autopilot rechecks the original result and rejection reason on replay. Report leaves in Task MCP mode retain their grant and audit even without attachments. The inspector can receive a frozen repository, paged context and a review packet together.
 
-Workspace capture marks decisive text outside complete inline sections. The initial grant check rejected the new provenance field. It now accepts only the sealed owner and the optional true flag. Reading just the workspace Markdown fails approval when a required log is missing. Reading both passes on reviewer retry. An ordinary change request remains possible. See [workspace coverage](../operations/autopilot.md).
+[Workspace capture](../operations/autopilot.md) prepares the index and sealed files in one pass. Approval requires full Task MCP reads of decisive text that Markdown cannot reproduce losslessly. Retry diagnostics collect missing reads together. Identity mismatches stop verification immediately. Reviewers can still request changes.
 
-Fork writers commit verified winners and preserve the patch before restoring the incumbent on regression or inconclusive expiry. The three compiled prompts use 5,459, 10,306 and 11,951 bytes in execution order. Review instructions cover equivalent paths and partial results. The tokenizer checks and a live Ruff repository audit produced no syntax warnings.
+Fork writers commit verified winners and preserve the patch before restoring the incumbent on regression or inconclusive expiry. The example calibration and review tasks each have a 12,000-byte compiled prompt limit. Review instructions cover equivalent paths and partial results. The tokenizer restores warning filters before returning.
 
-RSI builder hints separate staging from acceptance arguments. Replay uses Landlock and the acceptance seccomp profile. The Linux ABI 1 child received `EPERM` when creating a socket. A simulated ABI 4 policy check confirmed TCP restrictions survive serialization. Tests now create restrictive cache permissions from the host because the child cannot change modes.
-
-The 23 requested suites passed 1,913 Linux tests, including 153 governance and architecture cases. Another 308 tests passed across packet analysis, HTTP, evidence and preset consumers. The Ruff repository audit read 9,359 files with empty standard error. Ruff, full Pyright, preset sync, code maps and strict MkDocs passed. These results cover local source and controlled providers.
-
-The original revision exposed 59 diagnostics under full Pyright. The test fixtures now describe their actual input types and load the optional SDK in its selected interpreter. Independent integration review remains before merge.
+RSI builder hints separate staging from acceptance arguments. Offline replay uses Landlock and the acceptance seccomp profile. Cache file mode checks apply only on POSIX. Independent integration review remains before merge.
 
 ## Step 6 directory reorganization
 

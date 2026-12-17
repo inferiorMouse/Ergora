@@ -80,7 +80,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "52a8df7a470f0e87782748a5666d12fe275ec3dc6e4570a94112e08781dd239d"
+      "bundle_sha256": "101bb3cb74e1aa7e2045143fd0e0c7ae34d40ea8eabf03c3beee970dacb7c899"
     },
     "dev-loop": {
       "revise_from": "root/develop",

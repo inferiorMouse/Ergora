@@ -6,7 +6,7 @@ Read the root [cooperation rules](../AGENTS.md), this page and the active delive
 
 ## Active delivery
 
-[Step 8A](delivery/foundation-hardening.md#step-8a) adds report validation, decisive file reads, offline replay, fork retention alignment, peer review updates and warning-free audits (2,221 tests passed). Integration review precedes merge.
+[Step 8A](delivery/foundation-hardening.md#step-8a) unifies standalone and Autopilot report checks, enforces audience redaction and complete evidence reads, and bounds fork prompts. Integration review precedes merge.
 
 [Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
 

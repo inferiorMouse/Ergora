@@ -884,12 +884,12 @@ class _Compilation:
         instance = {"path": path, "parent": path.rpartition("/")[0] or None, "kind": "workflow", "ref": reference,
                     "permissions": permissions, "inputs": inputs, "outputs": definition["outputs"], "depends_on": dependencies,
                     "levels": [[f"{path}/{name}" for name in level] for level in levels], "limits": definition["limits"]}
+        if contract := definition.get("response_contract"):
+            instance["response_contract"] = contract
         if "completion" in definition:
             completion = definition["completion"]
-            instance["completion"] = {
-                "continue_after_failure": [f"{path}/{name}" for name in completion["continue_after_failure"]],
-                "optional_outputs": completion["optional_outputs"],
-            }
+            instance["completion"] = {**completion, "continue_after_failure": [
+                f"{path}/{name}" for name in completion["continue_after_failure"]]}
         self.instances.append(instance)
         nodes = {node["id"]: node for node in definition["nodes"]}
         context = _Inheritance(materials, permissions, scopes, (*lineage, identity), project)
@@ -915,11 +915,12 @@ class _Compilation:
                     nested = context._replace(project=project and not self._replaces(node["ref"], project))
                     self._workflow(child, child_path, nested, node["inputs"], dependencies)
                 else:
-                    self._agent(node, child_path, context, dependencies, route_choices)
+                    self._agent(node, child_path, context, dependencies, route_choices, response_contract=contract)
         instance["usage"] = {key: scope[key] for key in ("instances", "material_bytes")}
         scope["complete"] = True
 
-    def _agent(self, node: dict, child_path: str, context: _Inheritance, dependencies: list[str], route_choices: dict) -> None:
+    def _agent(self, node: dict, child_path: str, context: _Inheritance, dependencies: list[str],
+               route_choices: dict, *, response_contract: str | None) -> None:
         path, name, scopes = child_path.rsplit("/", 1)[0], node["id"], context.scopes
         self._count(scopes, child_path)
         child = self._resolve(node["ref"], child_path)
@@ -936,6 +937,7 @@ class _Compilation:
                 raise _MaterialLimitExceeded({"path": child_path, "ref": node["ref"],
                     "resources": selected, "material_bytes": size}, active)
         self.instances.append({"path": child_path, "parent": path, "kind": "agent", "ref": node["ref"],
+                               **({"response_contract": response_contract} if response_contract else {}),
                                "role": node["role"], "backend_request": child["definition"]["backend"],
                                **({"invocation_minimum": child["definition"]["invocation_minimum"]}
                                   if "invocation_minimum" in child["definition"] else {}),
@@ -960,8 +962,7 @@ class _Compilation:
                   "usage": {key: self.total[key] for key in ("instances", "material_bytes")},
                   "pending": ["project admission and approved manifest", "backend permission and resource enforcement",
                               "runtime port values, complete input capacity and durable execution"]}
-        if contract := document["definition"].get("response_contract"):
-            result["response_contract"] = contract
+        result.update(graph_contracts.response_binding(document["definition"]))
         if self.attached:
             unknown = self.attached.keys() - {item["path"] for item in self.instances if item["kind"] == "agent"}
             if unknown:
@@ -2065,19 +2066,19 @@ def _bundle_member(source: Path, name: str, files: dict) -> bytes:
 
 
 def _recompile_input(source: Path, request: dict, composition: dict, files: dict, required: set[str],
-                     inventory_root: Path | None = None) -> tuple[dict, bytes]:
+                     inventory_root: Path | None = None) -> tuple[dict, bytes, bytes]:
     evidence = (_claimed_evidence(inventory_root, request["attachment_inventory"], request) if inventory_root is not None else
                 _sealed_evidence(source, request.get("operator_evidence", []), files, required))
     inlined_entries = request.get("inlined_evidence", [])
-    inlined = (
-        verify_inlined_evidence_proofs(_bundle_member(source, "prompt.txt", files), inlined_entries)
-        if inlined_entries
-        else ()
+    inlined = (verify_inlined_evidence_proofs(_bundle_member(source, "prompt.txt", files), inlined_entries)
+               if inlined_entries else ())
+    task = _bundle_member(source, "task.txt", files)
+    expected, prompt = compile_input(
+        composition, request["instance"], task, request["max_prompt_bytes"], input_origin=request["input_origin"],
+        shared_task_bytes=request.get("shared_task_bytes"), compact_sources=request.get("compact_sources", False),
+        operator_evidence=evidence, inlined_evidence=inlined,
     )
-    return compile_input(composition, request["instance"], _bundle_member(source, "task.txt", files),
-                         request["max_prompt_bytes"], input_origin=request["input_origin"],
-                         shared_task_bytes=request.get("shared_task_bytes"), compact_sources=request.get("compact_sources", False),
-                         operator_evidence=evidence, inlined_evidence=inlined)
+    return expected, prompt, task
 
 
 def _verify_snapshot_assets(source: Path, composition: dict, files: dict, required: set[str]) -> None:
@@ -2139,8 +2140,7 @@ def _inspect_snapshot(source: Path, *, leaf_input: bool, material: bool,
                       expected_owner: str | None = None) -> dict:
     """One complete-tree verifier for a static graph and its prepared leaf inputs."""
     source = source.expanduser().absolute()
-    if before is None:
-        before = _bundle_inventory(source)
+    before = before or _bundle_inventory(source)
     digest, files, directories = before
     filename = "request.json" if leaf_input else "manifest.json"
     required = {filename, *(["task.txt", "prompt.txt"] if leaf_input else [])}
@@ -2161,14 +2161,14 @@ def _inspect_snapshot(source: Path, *, leaf_input: bool, material: bool,
         composition = manifest["composition"]
         if _encoded(_attachment_files(manifest, request)) != _encoded(inventory["files"]):
             raise ValueError("Attachment handles differ from the original leaf and manifest")
-        expected, prompt = _recompile_input(source, request, composition, files, required, inventory_root)
+        expected, prompt, task = _recompile_input(source, request, composition, files, required, inventory_root)
         expected["attachment_inventory"] = inventory
         if set(files) != required or directories:
             raise ValueError("Referenced composition input contains undeclared files or directories")
     else:
         composition = _snapshot_composition(source, request, files, required)
-        expected, prompt = (_recompile_input(source, request, composition, files, required)
-                            if leaf_input else (_manifest_fields(composition), None))
+        expected, prompt, task = (_recompile_input(source, request, composition, files, required)
+                                  if leaf_input else (_manifest_fields(composition), None, None))
         _verify_snapshot_assets(source, composition, files, required)
     if (_encoded(request) != _encoded(expected) or
             (leaf_input and _bundle_member(source, "prompt.txt", files) != prompt)):
@@ -2183,7 +2183,7 @@ def _inspect_snapshot(source: Path, *, leaf_input: bool, material: bool,
             **({"inventory_root": str(inventory_root)} if inventory is not None else {}),
             **({"owner_run_id": owner_run_id} if owner_run_id is not None else {}),
             **({"leaf_envelope": envelope} if material and envelope is not None else {}),
-            **({"prompt": prompt.decode("utf-8")} if material and leaf_input and prompt is not None else {})}
+            **({"prompt": prompt.decode(), "task": task.decode()} if material and prompt is not None and task is not None else {})}
 
 
 def inspect_input(source: Path, *, material: bool = False, expected_digest: str | None = None,

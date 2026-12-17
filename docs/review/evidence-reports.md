@@ -78,9 +78,13 @@ Inspect `run.status` plus `input.available`, `prompt.available` and `result.avai
 |`sources`|Array of objects with string fields `id/reference/identity/coverage`, recording actual reading and identity-verification coverage|
 |`limitations`|String array of missing, unread, unverified or inapplicable scope|
 
-Autopilot checks `evidence-report-v1` on receipt and replay. The inner JSON must contain exactly the four fields above without code fences. Nonempty HTML requires a complete document with charset, viewport and a restrictive content security policy such as `default-src 'none'; style-src 'unsafe-inline'`. Scripts, event handlers, forms, frames and external asset loads trigger `invalid_evidence_report`. Ordinary HTTPS citation links are allowed.
+Standalone `workflow run-input` and Autopilot both enforce `evidence-report-v1` on the host before recording success. Autopilot repeats the check on replay. The contract also applies to authors in nested report workflows. Rejection records `invalid_evidence_report` and preserves the original provider result and telemetry.
 
-For standalone `run-input`, check the inner JSON yourself. In both modes, verify facts, agreement between views and browser rendering. Preserve the original observation and machine-readable material. Export the reading views into a new directory.
+The inner JSON must contain exactly the four fields above without code fences. Nonempty HTML requires a complete document with charset, viewport and an offline content security policy such as `default-src 'none'; style-src 'unsafe-inline'; img-src data:`. Assets must use same-document fragments or permitted inline bitmap and font data. Scripts, event handlers, forms, frames, relative assets and external loads are forbidden. Citations may use ordinary HTTP, HTTPS and fragment links.
+
+The host checks the summary and every report field for recognizable credentials. Public and external reports must also omit private local paths. Specify `audience: public` or `audience: internal` in the task. Structured audience parameters take precedence. Unspecified reports default to internal use.
+
+In both modes, verify facts, agreement between views and browser rendering. Preserve the original observation and machine-readable material. Export the reading views into a new directory.
 
 ```bash
 python - ./report-observation.json ./report-views <<'PY'

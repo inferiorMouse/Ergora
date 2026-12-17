@@ -26,6 +26,7 @@ from ergora.agents.attempts import run_admission, run_delivery, run_records
 from ergora.agents.backend_adapters.base import ProgressEvent
 from ergora.agents.sessions import session_dispatch
 from ergora.configuration import validation as contracts
+from ergora.definitions import evidence_report
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import mcp_cleanup
 from ergora.runtime.process import process_identity, process_tree
@@ -133,16 +134,33 @@ def _apply_native_coverage_validation(
 
 def _apply_post_validation(
     document: dict[str, Any], output: Path, delivery: dict,
-    post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
+    post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None, saved: dict,
 ) -> None:
-    """Run host-owned validation before persisting native success, preserving provider artifacts/telemetry."""
+    """Validate the original result once before persisting success or invoking caller checks."""
+    composition = saved["composition"]
+    leaf = next(item for item in composition["instances"] if item["path"] == saved["request"]["instance"])
+    report = evidence_report.is_evidence_report_leaf({"workflow": composition}, leaf)
+    if not report and post_validate is None:
+        return
     expected_sha = document.get("result_sha256")
-    raw = agent_sources.artifact(output, "result.json", 8_388_608)
+    raw = agent_sources.artifact(output, "result.json", agent_definitions.MAX_RESULT_BYTES)
     if not isinstance(expected_sha, str) or hashlib.sha256(raw).hexdigest() != expected_sha:
         raise ValueError("Completed native result.json digest differs from recorded result_sha256")
     parsed = parse_json(raw.decode("utf-8"), "Agent result", finite=True, bounded=True)
     if not isinstance(parsed, dict):
         raise ValueError("Completed native result.json must decode to a JSON object")
+    if report:
+        public = evidence_report.public_audience_from_task(
+            saved["task"], inputs_extra=(saved.get("leaf_envelope") or {}).get("inputs_extra"),
+        )
+        try:
+            evidence_report.validate_evidence_report_document(parsed, public_audience=public)
+        except evidence_report.InvalidEvidenceReportError as error:
+            _record_host_validation_failure(document, failure_kind=evidence_report.INVALID_EVIDENCE_REPORT,
+                                            error_message=str(error), diagnostic=error.diagnostic())
+            return
+    if post_validate is None:
+        return
     failure = post_validate(parsed, delivery)
     if failure is None:
         return
@@ -377,8 +395,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             if mode == "task-mcp":
                 delivery = _apply_native_coverage_validation(document, output, scope, native_audit)
                 delivery["workspace_artifacts"] = (saved.get("leaf_envelope") or {}).get("workspace_artifacts")
-        if document["status"] == "succeeded" and post_validate is not None:
-            _apply_post_validation(document, output, delivery, post_validate)
+        if document["status"] == "succeeded":
+            _apply_post_validation(document, output, delivery, post_validate, saved)
         if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
             active()
     except _NativeWallExpired as error:

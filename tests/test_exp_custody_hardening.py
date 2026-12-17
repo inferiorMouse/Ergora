@@ -630,7 +630,8 @@ def test_replay_preserves_network_policy_on_newer_landlock(tmp_path, monkeypatch
     path = tmp_path / "policy.json"
     argv = rsi_artifacts._command(work / "verify.py", work / "candidate", "replay", output, policy_file=path)
     policy = json.loads(path.read_bytes())
-    assert path.stat().st_mode & 0o777 == 0o400
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o400
     assert policy["restrict_tcp_network"] is True and policy["min_abi"] == 4
     assert argv[argv.index("--policy-json") + 1] == str(path)
     assert argv[argv.index("--seccomp-profile") + 1] == "acceptance"

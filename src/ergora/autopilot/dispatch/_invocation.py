@@ -19,7 +19,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters.base import ProgressEvent
 from ergora.agents.workflows import graph_bindings
-from ergora.autopilot.attempts import _agent_receipts, _evidence_report, _outcomes, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _outcomes, tool_nodes
 from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.policy._types import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -34,6 +34,7 @@ from ergora.autopilot.state import _events, _owner_receipts, _store
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import capture as ws_capture
+from ergora.definitions import evidence_report
 
 
 def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
@@ -124,10 +125,11 @@ def _custom_result_doc(raw_payload: Any) -> dict[str, Any]:
 def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, document: dict) -> LeafOutcome:
     if ticket.evidence_report:
         try:
-            _evidence_report.validate_evidence_report_document(document)
-        except _evidence_report.InvalidEvidenceReportError as error:
-            return LeafOutcome(status="failed", summary=str(error), error=str(error),
-                               failure_kind=_evidence_report.INVALID_EVIDENCE_REPORT, failure_diagnostic=error.diagnostic())
+            evidence_report.validate_evidence_report_document(document, public_audience=ticket.public_audience)
+        except evidence_report.InvalidEvidenceReportError as error:
+            msg = str(error)[:MAX_SUMMARY_CHARS]
+            return LeafOutcome(status="failed", summary=msg, error=msg, response_excerpt=outcome.response_excerpt,
+                               failure_kind=evidence_report.INVALID_EVIDENCE_REPORT, failure_diagnostic=error.diagnostic())
     if ticket.trial_review:
         if outcome.verdict is not None and "decision" not in document and "verdict" not in document:
             document["decision"] = outcome.verdict
@@ -262,7 +264,7 @@ def _invoke_agent_backend(
                     run_env["ERGORA_ROUND_EVIDENCE_DIR"] = str(ticket.round_evidence_dir)
             post_validate = (
                 _outcomes._leaf_validator(ticket)
-                if ticket.trial_review or ticket.evidence_report or ticket.mode == "task-mcp" or ticket.workspace_dir is not None
+                if ticket.trial_review or ticket.mode == "task-mcp" or ticket.workspace_dir is not None
                 else None
             )
             result_doc = agent_runs.run_input(
@@ -351,6 +353,7 @@ def _invoke_agent_backend(
                 required_coverage=ticket.required_coverage,
                 trial_review=ticket.trial_review,
                 evidence_report=ticket.evidence_report,
+                public_audience=ticket.public_audience,
                 expected_trial_candidate=ticket.expected_trial_candidate,
                 expected_trial_comparator=ticket.expected_trial_comparator,
                 allow_external_wait=ticket.workspace_dir is not None,

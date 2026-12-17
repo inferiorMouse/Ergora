@@ -6,8 +6,16 @@ import re
 from graphlib import TopologicalSorter
 from typing import Any, NamedTuple
 
+ENGINEERING_REVIEW_CONTRACT = "engineering-review-v1"
+EVIDENCE_REPORT_CONTRACT = "evidence-report-v1"
+RESPONSE_CONTRACTS = frozenset({ENGINEERING_REVIEW_CONTRACT, EVIDENCE_REPORT_CONTRACT})
+
 _PRESET_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PRESET_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+
+def response_binding(composition: dict) -> dict[str, str]:
+    return {"response_contract": composition["response_contract"]} if "response_contract" in composition else {}
 
 
 def preset_id(value: object, label: str) -> str:

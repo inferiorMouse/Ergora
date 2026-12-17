@@ -216,7 +216,7 @@
   ],
   "uncaptured_bare_raises": {
     "test_agent_definitions.py": 10,
-    "test_agents.py": 5,
+    "test_agents.py": 4,
     "test_artifact_query.py": 2,
     "test_autopilot.py": 6,
     "test_autopilot_handoff.py": 5,
