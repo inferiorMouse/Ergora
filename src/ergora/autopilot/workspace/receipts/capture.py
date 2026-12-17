@@ -272,7 +272,7 @@ def capture_round_evidence(
     ):
         raise ws_identity.NoSurvivingWork
     metrics = slice_metrics.change_metrics(
-        lambda args: ws_identity._run_git_bytes(resolved_ws, args, controls=(request.deadline, request.stop_requested)),
+        lambda args: ws_identity.run_git_bytes(resolved_ws, args, controls=(request.deadline, request.stop_requested)),
         start=request.round_start_head or changes.empty_tree, baseline=request.baseline_head or changes.empty_tree,
         head=end_head, policy=request.slice_policy, instance=request.instance,
         read_tests=partial(_read_tests, resolved_ws, (request.deadline, request.stop_requested)),

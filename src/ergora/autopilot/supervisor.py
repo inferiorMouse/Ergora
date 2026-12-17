@@ -46,6 +46,7 @@ _RE_PAUSE = re.compile(
 _RE_PAUSE_ZH = re.compile(r"^在\s*([A-Za-z0-9_./-]+)\s*(前|后)?\s*(?:暂停|加检查点|人工检查)(?:\s+([0-9a-f]{16}))?$")
 _RE_AUTO_NODE = re.compile(r"^(?:auto|unpause|自动|取消暂停)\s+([A-Za-z0-9_./-]+)(?:\s+([0-9a-f]{16}))?$", re.IGNORECASE)
 _RE_APPROVE = re.compile(r"^(?:approve|accept|ok|yes|同意|通过|验收通过)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_RE_RETRY = re.compile(r"^(?:retry|重试)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_REVISE = re.compile(r"^(?:revise|changes|redo|修改|退回|重做)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_ABORT = re.compile(r"^(?:abort|cancel|取消|放弃)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _RE_STOP = re.compile(r"^(?:stop|halt|停止)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -258,7 +259,7 @@ def sync_goal_contract(
 
 
 def _decision_summary(run, pending):
-    commands = [f"approve {pending['decision_id']}" if option == "approve" else option for option in pending["options"]]
+    commands = [f"{option} {pending['decision_id']}" if option in ("approve", "retry") else option for option in pending["options"]]
     lines = [
         f"Run {run['run_id']} ({engine.workflow_label(run['workflow'])}) is waiting for your decision.",
         f"  Checkpoint : {pending['short_node']} ({pending['phase']}, round {pending['round']})",
@@ -284,13 +285,16 @@ def _format_run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
 def _run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
     status = run["status"]
     pending = run.get("pending_decision")
+    review = engine.format_review_outcome(engine.summarize_review_outcome(run))
     if status in ("awaiting_decision", "awaiting_acceptance") and isinstance(pending, dict):
-        return _decision_summary(run, pending)
+        text, waiting, commands = _decision_summary(run, pending)
+        return (f"{text}\n  Review   : {review}" if review else text), waiting, commands
     lines = [
         f"Run {run['run_id']} status={status} (round {run['round']}/{run['config']['budget']['max_rounds']})",
         f"  Project  : {run['project']}",
         f"  Workflow : {engine.workflow_label(run['workflow'])}@{run['workflow']['version']}",
         f"  Progress : {sum(1 for s in run['node_states'].values() if s['status'] == 'completed')}/{len(run['leaves'])} leaves completed",
+        *([f"  Review   : {review}"] if review else []),
     ]
     active = run.get("in_flight_leaves")
     if isinstance(active, list) and active:
@@ -299,11 +303,8 @@ def _run_summary(run: dict[str, Any]) -> tuple[str, bool, list[str]]:
             lines.append(f"  Active   : {names}")
     if run.get("stop_reason"):
         lines.append(f"  Reason   : {run['stop_reason']}")
-    reconciliation = run.get("reconciliation")
-    if status == "needs_reconciliation" and isinstance(reconciliation, dict):
-        lines.append(
-            f"  Inspect  : node={reconciliation.get('node')} agent_run_id={reconciliation.get('agent_run_id')}"
-        )
+    if status == "needs_reconciliation" and isinstance(rec := run.get("reconciliation"), dict):
+        lines.append(f"  Inspect  : node={rec.get('node')} agent_run_id={rec.get('agent_run_id')}")
     suggested = {
         "running": ["advance", "status"],
         "waiting_external": ["advance", "status", "stop"],
@@ -341,6 +342,7 @@ def _help_text() -> str:
         "  auto <node> / 自动 <节点>           - return a node to automatic progression\n"
         "  Append the displayed decision_id to a checkpoint edit that releases a pending card.\n"
         "  approve <decision_id> [note] / 同意 <decision_id> [备注]        - approve pending checkpoint or final acceptance\n"
+        "  retry <decision_id> [note] / 重试 <decision_id> [备注]          - retry the attempts on the pending card\n"
         "  revise <note> / 修改 <意见>         - request targeted revision and resume automatically\n"
         "  note <text> / 指令 <内容>           - append non-blocking operator guidance to the active run\n"
         "  stop [reason] / 停止 [原因]         - stop active run immediately\n"
@@ -356,23 +358,21 @@ def _turn_payload(
     *,
     suggested: list[str] | None = None,
 ) -> dict[str, Any]:
-    pending = run.get("pending_decision") if isinstance(run, dict) else None
-    needs_decision = bool(
-        isinstance(run, dict)
-        and run.get("status") in ("awaiting_decision", "awaiting_acceptance")
-        and isinstance(pending, dict)
-    )
+    current = run or {}
+    pending = current.get("pending_decision")
+    needs_decision = current.get("status") in ("awaiting_decision", "awaiting_acceptance") and isinstance(pending, dict)
     return {
         "session_id": session["session_id"],
         "intent": intent,
         "reply": reply,
         "needs_human_decision": needs_decision,
         "pending_decision": pending,
-        "run_id": run["run_id"] if isinstance(run, dict) else session.get("active_run_id"),
-        "run_status": run["status"] if isinstance(run, dict) else None,
+        "run_id": current.get("run_id", session.get("active_run_id")),
+        "run_status": current.get("status"),
         "profile_name": session.get("profile_name"),
         "suggested_actions": suggested or [],
-        "acceptance_report": run.get("acceptance_report") if isinstance(run, dict) else None,
+        "acceptance_report": current.get("acceptance_report"),
+        **(engine.summarize_review_outcome(current) if current.get("acceptance_report") else {}),
     }
 
 
@@ -638,7 +638,7 @@ def _handle_checkpoint_commands(
 
 
 def _decision_arguments(state, run_id, action, arguments, clock):
-    if action == "approve":
+    if action in ("approve", "retry"):
         parts = (arguments or "").split(maxsplit=1)
         return (parts[0] if parts else None, parts[1] if len(parts) == 2 else None)
     current = engine.inspect_run(state, run_id, clock=clock)
@@ -669,7 +669,7 @@ def _handle_decision_commands(
         reply, _, suggested = _format_run_summary(run)
         return _turn_payload(session, "stop", reply, run, suggested=suggested)
 
-    for action, pattern in (("approve", _RE_APPROVE), ("revise", _RE_REVISE), ("abort", _RE_ABORT)):
+    for action, pattern in (("approve", _RE_APPROVE), ("retry", _RE_RETRY), ("revise", _RE_REVISE), ("abort", _RE_ABORT)):
         match = pattern.match(text)
         if not match:
             continue
@@ -683,7 +683,7 @@ def _handle_decision_commands(
             engine.DecisionOptions(
                 note=note,
                 expected_decision_id=expected_id,
-                require_pending=action == "approve",
+                require_pending=action in ("approve", "retry"),
                 auto_advance=True,
                 leaf_runner=turn_ctx.leaf_runner,
                 clock=turn_ctx.clock,

@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -24,6 +24,18 @@ ADJUDICATION_DISPOSITIONS = frozenset({"dismissed", "accepted-risk"})
 CLEARED_STATES = frozenset({"verified", "dismissed", "accepted-risk", "superseded"})
 _FIELDS = {"finding_id", "disposition", "reason", "evidence_ref", "actor"}
 _PROVENANCE = {"source_run_id", "decision_id", "recorded_at"}
+MAX_ADJUDICATIONS = 64
+
+
+def _cluster_id(ids: Sequence[str]) -> str:
+    digest = canonical_sha256({"kind": "review-colocated-blockers-v1", "finding_ids": sorted(ids)})
+    return f"rc-{digest[:16]}"
+
+
+def _finding_id(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise ValueError("Invalid review finding_id, expected 64 lowercase hex characters")
+    return value
 
 
 def _text(item: dict, field: str, limit: int) -> str:
@@ -34,25 +46,61 @@ def _text(item: dict, field: str, limit: int) -> str:
     return value.strip()
 
 
+def _terms(item: dict) -> dict[str, str]:
+    disposition = item.get("disposition")
+    if not isinstance(disposition, str) or disposition not in ADJUDICATION_DISPOSITIONS:
+        raise ValueError("Finding disposition must be dismissed or accepted-risk")
+    return {"disposition": disposition, "reason": _text(item, "reason", 2048),
+            "evidence_ref": _text(item, "evidence_ref", 512), "actor": _text(item, "actor", 128)}
+
+
 def _adjudication(item: dict, *, allow_provenance: bool) -> dict[str, str]:
     if not isinstance(item, dict):
         raise ValueError("Each finding adjudication must be a JSON object")
     allowed = _FIELDS | _PROVENANCE if allow_provenance else _FIELDS
     if item.keys() - allowed:
         raise ValueError("Unknown finding adjudication fields")
-    fid, disposition = item.get("finding_id"), item.get("disposition")
-    if not isinstance(fid, str) or not re.fullmatch(r"[a-f0-9]{64}", fid):
-        raise ValueError("Invalid review finding_id, expected 64 lowercase hex characters")
-    if not isinstance(disposition, str) or disposition not in ADJUDICATION_DISPOSITIONS:
-        raise ValueError("Finding disposition must be dismissed or accepted-risk")
-    return {"finding_id": fid, "disposition": disposition, "reason": _text(item, "reason", 2048),
-            "evidence_ref": _text(item, "evidence_ref", 512), "actor": _text(item, "actor", 128),
+    return {"finding_id": _finding_id(item.get("finding_id")), **_terms(item),
             **{key: _text(item, key, 128) for key in _PROVENANCE & item.keys()}}
+
+
+def _group_selector(item: dict) -> dict:
+    if "finding_id" in item or item.keys() - (_FIELDS | {"finding_ids", "cluster_id"}):
+        raise ValueError("Use finding_id or finding_ids exclusively, without unknown fields")
+    raw = item["finding_ids"]
+    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_ADJUDICATIONS:
+        raise ValueError("Expected 2 to 64 unique finding_ids")
+    ids = sorted(_finding_id(fid) for fid in raw)
+    if "cluster_id" in item and item["cluster_id"] != _cluster_id(ids):
+        raise ValueError("cluster_id does not match the explicit finding_ids")
+    return {"finding_ids": ids, **_terms(item), **({"cluster_id": item["cluster_id"]} if "cluster_id" in item else {})}
+
+
+def adjudication_selectors(items: Sequence[dict]) -> tuple[dict, ...]:
+    """Validate explicit membership without creating decisions before receipt verification."""
+    if not isinstance(items, Sequence) or not 1 <= len(items) <= MAX_ADJUDICATIONS:
+        raise ValueError("Expected 1 to 64 finding adjudications")
+    selectors = []
+    seen = set()
+    for item in items:
+        if isinstance(item, dict) and "finding_ids" in item:
+            selector = _group_selector(item)
+            ids = selector["finding_ids"]
+        else:
+            selector = _adjudication(item, allow_provenance=False)
+            ids = [selector["finding_id"]]
+        if seen.intersection(ids) or len(ids) != len(set(ids)):
+            raise ValueError("Duplicate finding_id in adjudications")
+        seen.update(ids)
+        if len(seen) > MAX_ADJUDICATIONS:
+            raise ValueError("Expected 1 to 64 expanded finding adjudications")
+        selectors.append(selector)
+    return tuple(sorted(selectors, key=lambda row: row.get("finding_id") or row["finding_ids"][0]))
 
 
 def normalize_adjudications(items: Sequence[dict]) -> tuple[dict[str, str], ...]:
     """Canonicalize one operator decision. A review chain may contain many such decisions."""
-    if not isinstance(items, Sequence) or not 1 <= len(items) <= 64:
+    if not isinstance(items, Sequence) or not 1 <= len(items) <= MAX_ADJUDICATIONS:
         raise ValueError("Expected 1 to 64 finding adjudications")
     rows = [_adjudication(item, allow_provenance=False) for item in items]
     if len({row["finding_id"] for row in rows}) != len(rows):
@@ -60,7 +108,7 @@ def normalize_adjudications(items: Sequence[dict]) -> tuple[dict[str, str], ...]
     return tuple(sorted(rows, key=lambda row: row["finding_id"]))
 
 
-def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path | None) -> list[dict[str, str]] | None:
+def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path | None) -> list[dict] | None:
     if not raw_specs and file_path is None:
         return None
     try:
@@ -72,7 +120,7 @@ def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path
             items.extend(data)
     except RecursionError as error:
         raise ValueError("Finding adjudication JSON exceeds nesting limit") from error
-    return list(normalize_adjudications(items))
+    return list(adjudication_selectors(items))
 
 
 def _check_target(states: dict[str, dict], fid: str) -> None:
@@ -117,7 +165,16 @@ def _take(text: str, pos: int, delimiter: str) -> int:
     return _start(text, pos + 1)
 
 
-def _finding_spans(text: str) -> tuple[dict, list[list[int]]]:
+def with_default_axis(document: dict, allowed: frozenset[str] | None) -> dict:
+    """Bind omitted axes only for a single assigned lens. Keep raw response bytes intact."""
+    rows = document.get("findings")
+    if not allowed or len(allowed) != 1 or not isinstance(rows, list):
+        return document
+    axis, = allowed
+    return {**document, "findings": [{"axis": axis, **row} if isinstance(row, dict) else row for row in rows]}
+
+
+def _finding_spans(text: str, allowed: frozenset[str] | None) -> tuple[dict, list[list[int]]]:
     """Decode each value once and retain byte offsets even for identical finding rows."""
     decoder = json.JSONDecoder()
     document: dict = {}
@@ -153,17 +210,50 @@ def _finding_spans(text: str) -> tuple[dict, list[list[int]]]:
         pos = _take(text, pos, ",")
     if _take(text, pos, "}") != len(text):
         raise ValueError("Trailing review response data")
+    document = with_default_axis(document, allowed)
     validation.validate(document, RESPONSE_SCHEMA, "Engineering review")
     return document, spans
+
+
+def _normalized_anchor(row: dict) -> str:
+    anchor = row["anchor"].strip()
+    if row["anchor_kind"] == "hunk":
+        anchor = " ".join(anchor.split())
+    return anchor
 
 
 def location_fingerprint(row: dict) -> str | None:
     if not row.get("file") or not row.get("anchor"):
         return None
-    anchor = row["anchor"].strip()
-    if row["anchor_kind"] == "hunk":
-        anchor = " ".join(anchor.split())
-    return canonical_sha256({"path": row["file"], "axis": row["axis"], "anchor_kind": row["anchor_kind"], "anchor": anchor})
+    return canonical_sha256({"path": row["file"], "axis": row["axis"], "anchor_kind": row["anchor_kind"],
+                             "anchor": _normalized_anchor(row)})
+
+
+def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dict] = ()) -> list[dict]:
+    """Exact location hints, never a source of implicit adjudication targets."""
+    states = latest(list(rounds), adjudications)
+    buckets: dict[tuple, list[str]] = defaultdict(list)
+    symbols: dict[tuple, set[str]] = defaultdict(set)
+    for fid in sorted(_required(states)):
+        row = states[fid]
+        file, line = row["file"], row["line"]
+        if not file:
+            continue
+        if row.get("anchor"):
+            kind, anchor = row["anchor_kind"], _normalized_anchor(row)
+            buckets[file, kind, anchor].append(fid)
+            if kind == "symbol":
+                symbols[file, line].add(anchor)
+        elif line > 0:
+            buckets[file, "line", line].append(fid)
+    groups = []
+    for (file, kind, location), ids in sorted(buckets.items()):
+        if len(ids) < 2 or (kind == "line" and len(symbols[file, location]) > 1):
+            continue
+        address = {"line": location} if kind == "line" else {"anchor_kind": kind, "anchor": location}
+        groups.append({"file": file, **address, "cluster_id": _cluster_id(ids), "finding_ids": ids,
+                       "members": [states[fid] for fid in ids]})
+    return groups
 
 
 def _can_replace(previous: dict | None, finding: dict) -> bool:
@@ -291,6 +381,12 @@ def _required(prior: dict) -> set[str]:
     return {key for key, item in prior.items() if item["severity"] != "P2" and item["state"] not in CLEARED_STATES}
 
 
+def unresolved_blocker_count(history: dict, decisions: Sequence[dict]) -> int:
+    """Count blockers after carried and current decisions without rewriting the sealed ledger."""
+    items = [*history.get("adjudications", ()), *decisions]
+    return len(_required(latest(history["rounds"], items)))
+
+
 def validate_followup(document: dict, prior: dict, verdict: str) -> bool:
     items = document.get("dispositions", [])
     dispositions = {item["finding_id"]: item for item in items}
@@ -308,8 +404,8 @@ def validate_followup(document: dict, prior: dict, verdict: str) -> bool:
     return verdict == ("request-changes" if blocking else "approve")
 
 
-def observation(response: str, identity: dict, verdict: str) -> dict:
-    document, spans = _finding_spans(response)
+def observation(response: str, identity: dict, verdict: str, *, allowed_axes: frozenset[str] | None = None) -> dict:
+    document, spans = _finding_spans(response, allowed_axes)
     observations = []
     for row, span in zip(document["findings"], spans, strict=True):
         source = {**identity, "response_span": span}
@@ -321,12 +417,17 @@ def observation(response: str, identity: dict, verdict: str) -> dict:
             "evidence": document["evidence"] if observations else []}
 
 
+def validate_candidate(rounds: Sequence[dict], candidate: dict) -> None:
+    """A packet may supply new evidence for an unchanged candidate commit."""
+    if rounds and rounds[0]["baseline"] != candidate["baseline"]:
+        raise ValueError("Re-review requires an unchanged baseline and requirements including review scope")
+    if any(record["source_digest"] == candidate["source_digest"] for record in rounds):
+        raise ValueError("Re-review requires a new packet. This source_digest was already reviewed")
+
+
 def append(rounds: list[dict], candidate: dict, reviews: list[dict], *,
            bundled: bool = False, adjudications: Sequence[dict] = ()) -> dict:
-    if any(r["candidate_head"] == candidate["candidate_head"] for r in rounds):
-        raise ValueError("A review follow-up requires a new candidate")
-    if rounds and rounds[0]["baseline"] != candidate["baseline"]:
-        raise ValueError("Review baseline or original requirements changed")
+    validate_candidate(rounds, candidate)
     validate_carried(rounds, adjudications)
     record = {**candidate, "reviews": reviews}
     # Only histories with a bundled triage or paired reviewer need transfer authority on replay.

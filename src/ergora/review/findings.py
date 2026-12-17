@@ -17,18 +17,13 @@ def engineering(workflow: Any) -> bool:
     return isinstance(workflow, dict) and workflow.get("response_contract") == ENGINEERING_REVIEW_CONTRACT
 
 
+def is_engineering_review_leaf(leaf: dict[str, Any]) -> bool:
+    return "capability" not in leaf and leaf.get("response_contract") == ENGINEERING_REVIEW_CONTRACT
+
+
 def engineering_leaf(run: dict, path: str) -> bool:
-    """Use the selected leaf's contract when the run carries per-leaf bindings."""
-    leaves = run.get("leaves", ())
-    leaf = next((item for item in leaves if item["path"] == path), None)
-    if leaf is not None:
-        if "capability" in leaf:
-            return False
-        if "response_contract" in leaf:
-            return leaf["response_contract"] == ENGINEERING_REVIEW_CONTRACT
-        if any("response_contract" in item for item in leaves):
-            return False
-    return engineering(run.get("workflow"))
+    leaf = next((item for item in run.get("leaves", ()) if item.get("path") == path), None)
+    return leaf is not None and is_engineering_review_leaf(leaf)
 
 
 def triaged(workflow: dict) -> bool:
@@ -55,79 +50,222 @@ def displayable(row: Any) -> bool:
     if not isinstance(row, dict) or type(row.get("line")) is not int or row["line"] < 0:
         return False
     for key in ("severity", "file", "summary", "fix", "trigger", "axis"):
-        value = row.get(key, "" if key in ("trigger", "axis") else None)
+        optional = key in ("trigger", "axis") or (key == "fix" and row.get("severity") == "P2")
+        value = row.get(key, "" if optional else None)
         if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
             return False
     return bool(row["summary"].strip())
 
 
-def _axis_gap(visible: list[dict], axis: str, allowed: frozenset[str] | None) -> bool:
-    allowed = allowed or frozenset({axis})
-    gap = False
-    for row in visible:
-        if not isinstance(row.get("axis"), str) or row["axis"] not in allowed or not valid_file(row["file"], row["line"]):
-            gap = True
-        if len(allowed) == 1:
-            row["axis"] = axis
-    return gap
+PREVIEW_LABEL = "[recovered preview — malformed JSON; non-authorizing]"
+_PREVIEW_TEXT_FIELDS = frozenset({
+    "summary", "fix", "trigger", "justification", "contract_violation", "material_consequence",
+    "evidence", "limitations",
+})
+_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", re.DOTALL | re.IGNORECASE)
+_HEX_BYTE = re.compile(r"[a-fA-F0-9]{2}")
+_KEY_END = re.compile(r"[ \n\r\t]*:")
+
+
+def _decode_diagnostic(error: json.JSONDecodeError) -> dict:
+    diagnostic = {"kind": "json_decode_error", "reason": error.msg[:160],
+                  "line": error.lineno, "col": error.colno, "char_offset": error.pos, "excerpt": ""}
+    # Count escaped characters and the complete serialized record, including JSON quoting.
+    left = right = ""
+    for distance in range(40):
+        for index in (error.pos + distance, error.pos - distance - 1):
+            if not 0 <= index < len(error.doc):
+                continue
+            char = error.doc[index]
+            token = char if char.isprintable() else ascii(char)[1:-1]
+            if index < error.pos:
+                left = token + left
+            else:
+                right += token
+            if len(left + right) > 40 or len(json.dumps({**diagnostic, "excerpt": left + right})) > 256:
+                return diagnostic
+            diagnostic["excerpt"] = left + right
+    return diagnostic
+
+
+def _parse(response: str | None) -> tuple[dict | None, dict | None]:
+    if not isinstance(response, str) or not response.strip():
+        return None, {"kind": "not_json_object"}
+    try:
+        document = parse_json(response, "Review response", finite=True, bounded=True)
+    except json.JSONDecodeError as error:
+        return None, _decode_diagnostic(error)
+    except (ValueError, RecursionError):
+        # Duplicate keys, non-finite numbers and tree bounds have no trusted source position.
+        return None, {"kind": "schema_violation", "schema_path": "/"}
+    if not isinstance(document, dict):
+        return None, {"kind": "not_json_object"}
+    return document, None
+
+
+def _schema_issue(document: dict, allowed: frozenset[str]) -> dict | None:
+    error = next(validation.StrictValidator(ledger.RESPONSE_SCHEMA).iter_errors(document), None)
+    if error is not None:
+        return {"kind": "schema_violation", "schema_path": "/" + "/".join(map(str, error.absolute_schema_path))}
+    try:
+        json.dumps(document, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return {"kind": "schema_violation", "schema_path": "/"}
+    for index, row in enumerate(document["findings"]):
+        if row["axis"] not in allowed:
+            return {"kind": "schema_violation", "schema_path": f"/findings/{index}/axis"}
+        if not valid_file(row["file"], row["line"]):
+            return {"kind": "invalid_file_path", "schema_path": f"/findings/{index}/file"}
+    return None
+
+
+def _verdict_issue(document: dict, prior: dict | None, verdict: str | None) -> dict | None:
+    rows = document["findings"]
+    blocking = sum(row["severity"] in ("P0", "P1") for row in rows)
+    if prior is not None:
+        if not ledger.validate_followup(document, prior, verdict or "unknown"):
+            return {"kind": "followup_violation", "blocking_count": blocking}
+        return None
+    if document.get("dispositions") or any("origin_id" in row or "basis" in row for row in rows):
+        return {"kind": "followup_violation", "blocking_count": blocking}
+    expected = "request-changes" if blocking else "approve"
+    if verdict is not None and verdict != expected:
+        actual = verdict if verdict in ("approve", "request-changes") else "unknown"
+        return {"kind": "verdict_mismatch", "expected_verdict": expected, "actual_verdict": actual, "blocking_count": blocking}
+    return None
+
+
+def _analyze(response: str | None, allowed: frozenset[str] | None, verdict: str | None,
+             prior: dict | None) -> tuple[list[dict], dict | None]:
+    if allowed is None and (not isinstance(response, str) or not response.lstrip().startswith("{")):
+        return [], None
+    document, issue = _parse(response)
+    if document is None:
+        return [], issue
+    document = ledger.with_default_axis(document, allowed)
+    rows = document.get("findings", [])
+    visible = [row for row in rows if displayable(row)] if isinstance(rows, list) else []
+    if allowed is None:
+        if not isinstance(rows, list) or len(rows) != len(visible):
+            issue = {"kind": "schema_violation", "schema_path": "/findings"}
+    else:
+        issue = _schema_issue(document, allowed) or _verdict_issue(document, prior, verdict)
+    return visible, issue
 
 
 def interpret(response: str | None, *, axis: str | None, verdict: str | None = None,
               prior: dict | None = None, allowed_axes: frozenset[str] | None = None) -> tuple[list[dict], bool]:
     """Return display rows and a contract gap. Only engineering reviews require structured output."""
-    if not response or not response.lstrip().startswith("{"):
-        return [], axis is not None
-    try:
-        document = parse_json(response, "Review response", finite=True, bounded=True)
-    except (ValueError, RecursionError):
-        return [], True
-    rows = document.get("findings")
-    if not isinstance(rows, list):
-        return [], axis is not None or "findings" in document
-    visible = [row for row in rows if displayable(row)]
-    gap = len(visible) != len(rows)
-    if axis is None:
-        return visible, gap
-    try:
-        validation.validate(document, ledger.RESPONSE_SCHEMA, "Engineering review")
-        json.dumps(document, ensure_ascii=False).encode()
-    except (ValueError, RecursionError):
-        gap = True
-    gap = _axis_gap(visible, axis, allowed_axes) or gap
-    if prior is not None:
-        return visible, gap or not ledger.validate_followup(document, prior, verdict or "unknown")
-    if document.get("dispositions") or any("origin_id" in row or "basis" in row for row in visible):
-        gap = True
-    blocking = any(row["severity"] in ("P0", "P1") for row in visible)
-    expected = "request-changes" if blocking else "approve"
-    return visible, gap or (verdict is not None and verdict != expected)
+    allowed = allowed_axes if allowed_axes is not None else (frozenset({axis}) if axis is not None else None)
+    rows, issue = _analyze(response, allowed, verdict, prior)
+    return rows, issue is not None
+
+
+def leaf_axes(run: dict, path: str) -> frozenset[str] | None:
+    if not engineering_leaf(run, path):
+        return None
+    axis = path.rsplit("/", 1)[-1]
+    if tiering.bundled(run.get("workflow")) and axis in tiering.ALLOWED_AXES_BY_LEAF_ID:
+        return tiering.ALLOWED_AXES_BY_LEAF_ID[axis]
+    return frozenset({axis})
+
+
+def inspect_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> tuple[list[dict], dict | None]:
+    """Inspect the original reply once, retaining displayable siblings on a contract failure."""
+    context = run.get("initial_context") or {}
+    history = context.get("prior_review")
+    allowed = leaf_axes(run, path)
+    prior = ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ()),
+                            target_owners=tiering.transfer_targets(run)) if history and allowed else None
+    return _analyze(response, allowed, verdict, prior)
 
 
 def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> tuple[list[dict], bool]:
-    context = run.get("initial_context", {})
-    history = context.get("prior_review")
-    axis = path.rsplit("/", 1)[-1] if engineering_leaf(run, path) else None
-    prior = ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ()),
-                            target_owners=tiering.transfer_targets(run)) if history else None
-    allowed = tiering.ALLOWED_AXES_BY_LEAF_ID.get(axis) if axis and tiering.bundled(run.get("workflow", {})) else None
-    return interpret(response, axis=axis, verdict=verdict, prior=prior, allowed_axes=allowed)
+    rows, issue = inspect_leaf(run, path, response, verdict)
+    return rows, issue is not None
+
+
+def diagnose_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> dict | None:
+    """Receipt extraction marks missing reviewer decisions unknown. Other roles have no vote."""
+    if not engineering_leaf(run, path):
+        return None
+    return inspect_leaf(run, path, response, verdict)[1]
 
 
 def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:
-    if not engineering_leaf(run, path):
-        return {}
-    _, gap = interpret_leaf(run, path, response, verdict or "unknown")
-    return {"review_contract_gap": True} if gap else {}
+    issue = diagnose_leaf(run, path, response, verdict)
+    return {"review_contract_gap": True, "review_contract_diagnostic": issue} if issue else {}
 
 
-def approved(reviews) -> bool:
-    required = [item for item in reviews if item.get("review_requirement", "required") == "required"]
-    return bool(required) and all(item["verdict"] == "approve" and not item.get("review_contract_gap") for item in required)
+def _escape_text_bytes(text: str) -> str | None:
+    """Scan quotes and escape pairs. Only prose values may contain a literal backslash-x byte."""
+    parts = []
+    start = None
+    key = None
+    consumed = 0
+    # Consuming an escape pair at a time keeps escaped quotes and even backslash runs intact.
+    for match in re.finditer(r'\\.|"', text):
+        if match[0] == '"':
+            if start is None:
+                start = match.start()
+                continue
+            if _KEY_END.match(text, match.end()):
+                if consumed > start:  # An edit occurred in a key.
+                    return None
+                key = json.loads(text[start:match.end()])
+            start = None
+        elif match[0] == r"\x":
+            if start is None or key not in _PREVIEW_TEXT_FIELDS or not _HEX_BYTE.match(text, match.end()):
+                return None
+            parts.append(text[consumed:match.start()] + "\\")
+            consumed = match.start()
+    if start is not None:
+        return None
+    return "".join([*parts, text[consumed:]])
+
+
+def recover_preview(run: dict, path: str, response: str | None) -> list[dict]:
+    """Read-only inspection of recoverable prose. Never produce verdicts, dispositions or spans."""
+    allowed = leaf_axes(run, path)
+    if not allowed or not isinstance(response, str):
+        return []
+    text = response.strip(" \t\r\n")
+    fenced = _FENCE.fullmatch(text)
+    if fenced:
+        text = fenced[1]
+    try:
+        candidate = _escape_text_bytes(text)
+    except ValueError:
+        return []
+    if candidate is None or (not fenced and candidate == text):
+        return []
+    document, _ = _parse(candidate)
+    if document is None:
+        return []
+    document = ledger.with_default_axis(document, allowed)
+    return [] if _schema_issue(document, allowed) else document["findings"]
+
+
+def contract_gap(row: dict) -> bool:
+    return bool(row.get("review_contract_gap")) or "review_contract_diagnostic" in row
+
+
+def approved(reviews, *, leaf_results=()) -> bool:
+    """Every required reviewer and contracted non-reviewer Agent must satisfy its contract."""
+    if any(row.get("role") != "reviewer" and contract_gap(row) for row in leaf_results):
+        return False
+    required = False
+    for item in reviews:
+        if item.get("review_requirement", "required") == "required":
+            required = True
+            if contract_gap(item) or item["verdict"] != "approve":
+                return False
+    return required
 
 
 def review_row(receipt: dict, leaf: dict) -> dict[str, Any]:
     return {
-        **({"review_contract_gap": True} if receipt.get("review_contract_gap") else {}),
+        **{key: receipt[key] for key in ("review_contract_gap", "review_contract_diagnostic") if key in receipt},
         "node": receipt["short_node"], "verdict": receipt["verdict"],
         "review_requirement": leaf.get("review_requirement", "required"),
     }

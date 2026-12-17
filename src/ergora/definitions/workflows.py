@@ -886,6 +886,8 @@ class _Compilation:
                     "permissions": permissions, "inputs": inputs, "outputs": definition["outputs"], "depends_on": dependencies,
                     "levels": [[f"{path}/{name}" for name in level] for level in levels], "limits": definition["limits"]}
         if contract := definition.get("response_contract"):
+            if not any(node.get("ref", {}).get("kind") == "agent" for node in definition["nodes"]):
+                raise ValueError(f"response_contract requires a direct Agent at {path}")
             instance["response_contract"] = contract
         if "completion" in definition:
             completion = definition["completion"]

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from ergora.autopilot.attempts import _receipts
 from ergora.autopilot.inputs import _admission, _provenance, _views
 from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.autopilot.state import _events, _projections, _records, _rounds
@@ -272,6 +273,8 @@ def verify_report_leaf(report_row: dict, receipt: dict) -> None:
         or report_row.get("evidence_incomplete") is not receipt.get("evidence_incomplete")
         or report_row.get("outcome_reason") != receipt.get("outcome_reason")
         or canonical_json_bytes(report_row.get("trial")) != canonical_json_bytes(receipt.get("trial"))
+        or ("review_contract_diagnostic" in report_row) != ("review_contract_diagnostic" in receipt)
+        or canonical_json_bytes(report_row.get("review_contract_diagnostic")) != canonical_json_bytes(receipt.get("review_contract_diagnostic"))
     ):
         raise ValueError(f"Leaf {receipt['node']} acceptance_report receipt differs from run node state")
 
@@ -289,7 +292,7 @@ def _verify_review_rows(report: dict, receipts: list[dict]) -> None:
 def _executed_reviewers(run: dict, report: dict, specs: dict, receipts: list[dict]) -> set[str]:
     reviewers = {path for path, inst in specs.items() if inst.get("role") == "reviewer"}
     excluded = has_triage_exclusion(report)
-    if excluded or report.get("review_ledger") or receipts or "leaf_results" in report:
+    if excluded or report.get("review_ledger") or receipts or "leaf_results" in report or any(findings.is_engineering_review_leaf(leaf) for leaf in specs.values()):
         _verify_review_rows(report, receipts)
     if excluded:
         report_leaves(run, run["leaves"], report=report)
@@ -326,13 +329,15 @@ def review_outcome(reviews: Sequence[dict], leaves: Sequence[dict] = ()) -> Revi
     for leaf in leaves:
         if leaf.get("status") != "completed":
             return ReviewOutcome(False, leaf.get("summary") or "Incomplete leaf receipt")
+        if leaf.get("role") != "reviewer" and findings.contract_gap(leaf):
+            return ReviewOutcome(False, "Incomplete or contradictory engineering review response")
     for row in reviews:
         if row.get("review_requirement", "required") == "required":
-            if row.get("review_contract_gap"):
+            if findings.contract_gap(row):
                 return ReviewOutcome(False, "Incomplete or contradictory engineering review response")
             if row.get("verdict") not in ("approve", "request-changes"):
                 return ReviewOutcome(False, "Missing required reviewer verdict")
-    return ReviewOutcome(findings.approved(reviews), None)
+    return ReviewOutcome(findings.approved(reviews, leaf_results=leaves), None)
 
 
 def verify_report_reviewer_verdicts(
@@ -352,6 +357,9 @@ def verify_report_reviewer_verdicts(
     expected_report_rows = review_verdicts(run, leaf_specs, reviewer_receipts)
     recorded_reviews = report.get("review_verdicts")
     expected_all_approved, failure = review_outcome(expected_report_rows)
+    if any(row.get("role") != "reviewer" and findings.contract_gap(row) for row in verified_receipts):
+        expected_all_approved = False
+        failure = failure or "Incomplete or contradictory engineering review response"
     recorded_all_approved = report.get("all_reviews_approved")
     if type(recorded_all_approved) is not bool or recorded_all_approved is not expected_all_approved:
         raise ValueError(
@@ -375,7 +383,7 @@ def review_report(run: dict) -> dict:
     return report
 
 
-def _final_approvals(run: dict) -> list[dict]:
+def final_approvals(run: dict) -> list[dict]:
     number = _records.run_round(run)
     decisions = run.get("decision_history")
     if not isinstance(decisions, list):
@@ -397,7 +405,7 @@ def _final_approvals(run: dict) -> list[dict]:
 
 def _has_human_final_approval(run: dict[str, Any], *, require_waiver: bool = False) -> bool:
     return any(not require_waiver or (isinstance(item.get("slice_budget_waiver"), str) and item["slice_budget_waiver"].strip())
-               for item in _final_approvals(run))
+               for item in final_approvals(run))
 
 
 def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> list[dict]:
@@ -405,8 +413,8 @@ def carried_adjudications(directory: Path, prior: dict, rounds: list[dict]) -> l
     context = prior["initial_context"]
     combined = list(context.get("prior_adjudications", ()))
     ledger.validate_carried(context.get("prior_review", []), combined)
-    _provenance.verify_decision_history(prior, _events._iter_events(directory))
-    for entry in _final_approvals(prior):
+    _receipts.verify_decision_receipts(directory, prior)
+    for entry in final_approvals(prior):
         if prior["status"] != "completed" or not entry.get("decision_id") or not entry.get("recorded_at"):
             raise ValueError("Missing completed approval for finding adjudications")
         approval_for_run(prior, directory.name)
@@ -425,7 +433,7 @@ def is_readonly_reviewless_auto_eligible(
     run: dict[str, Any],
     report: dict[str, Any],
     *,
-    leaves: list[dict[str, Any]],
+    leaves: Sequence[dict[str, Any]],
 ) -> bool:
     """Shared predicate for reviewless read-only auto-acceptance (observer, handoff, checkpoint parity)."""
     has_reviewers = any(leaf.get("role") == "reviewer" for leaf in leaves)

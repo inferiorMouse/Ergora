@@ -111,6 +111,7 @@ def snapshot_from_run_and_events(
         "workflow": autopilot_engine.workflow_label(run["workflow"]),
         "status": run["status"],
         "phase": run["status"],
+        **autopilot_engine.summarize_review_outcome(run),
         "round": run["round"],
         "max_rounds": run["config"]["budget"]["max_rounds"],
         "mode": run["config"].get("mode", "text-only"),
@@ -191,23 +192,17 @@ def format_autopilot_hud_badge(snapshot: dict[str, Any] | None) -> str:
         return ""
     if "error" in snapshot:
         return f"autopilot error: {snapshot['error']}"
+    marker = {"completed_unapproved": "[UNAPPROVED]", "contract_gap": "[CONTRACT GAP]",
+              "changes_requested": "[CHANGES REQUESTED]"}.get(snapshot.get("review_outcome") or "", "")
+    prefix = f"autopilot={snapshot['phase']}{marker} r{snapshot['round']}/{snapshot['max_rounds']}"
     cp = snapshot.get("pending_checkpoint")
     if isinstance(cp, dict):
-        return (
-            f"autopilot={snapshot['phase']} r{snapshot['round']}/{snapshot['max_rounds']} "
-            f"[CHECKPOINT:{cp['short_node']}:{cp['phase']}] {snapshot['elapsed_seconds']:.1f}s"
-        )
+        return f"{prefix} [CHECKPOINT:{cp['short_node']}:{cp['phase']}] {snapshot['elapsed_seconds']:.1f}s"
     active = snapshot.get("active_leaves") or []
     if active:
         names = ",".join(f"{item['short_node']}({item['elapsed_seconds']:.1f}s)" for item in active)
-        return (
-            f"autopilot={snapshot['phase']} r{snapshot['round']}/{snapshot['max_rounds']} "
-            f"active={len(active)}[{names}] {snapshot['elapsed_seconds']:.1f}s"
-        )
-    return (
-        f"autopilot={snapshot['phase']} r{snapshot['round']}/{snapshot['max_rounds']} "
-        f"{snapshot['completed_leaves']}/{snapshot['total_leaves']} {snapshot['elapsed_seconds']:.1f}s"
-    )
+        return f"{prefix} active={len(active)}[{names}] {snapshot['elapsed_seconds']:.1f}s"
+    return f"{prefix} {snapshot['completed_leaves']}/{snapshot['total_leaves']} {snapshot['elapsed_seconds']:.1f}s"
 
 
 def format_autopilot_panel_text(snapshot: dict[str, Any] | None, *, events_limit: int = 8) -> str:
@@ -222,6 +217,8 @@ def format_autopilot_panel_text(snapshot: dict[str, Any] | None, *, events_limit
         f"  Progress   : {snapshot['completed_leaves']}/{snapshot['total_leaves']} leaves completed | "
         f"elapsed={snapshot['elapsed_seconds']:.1f}s",
     ]
+    if review := autopilot_engine.format_review_outcome(snapshot):
+        lines.append(f"  Review     : {review}")
     active = snapshot.get("active_leaves") or []
     if active:
         active_desc = ", ".join(f"{item['short_node']} ({item['elapsed_seconds']:.1f}s)" for item in active)

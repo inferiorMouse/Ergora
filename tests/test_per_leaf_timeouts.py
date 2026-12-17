@@ -133,7 +133,10 @@ def test_defaults_bind_to_actual_installed_workflow(state, tmp_path):
     doc["version"] = "2.0.0"
     workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "custom", doc))
     options = engine.StartOptions(auto_advance=False)
-    bundled = engine.start_run(state, raw_config=_config(ROOT_ID), options=options)
+    unpinned = engine.start_run(state, raw_config=_config(ROOT_ID), options=options)
+    assert unpinned["workflow"]["version"] == "2.0.0"
+    assert unpinned["workflow"]["preset"] is None
+    bundled = engine.start_run(state, raw_config=_config(REVIEW), options=options)
     assert bundled["workflow"]["preset"] == REVIEW
     run = engine.start_run(state, raw_config=_config(ROOT_ID, workflow_version=doc["version"]), options=options)
     assert run["workflow"]["version"] == "2.0.0"

@@ -2017,6 +2017,11 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 
+.autopilot-inline-badges .badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .autopilot-meta {
   font-size: 11.5px;
   color: var(--muted);

@@ -32,6 +32,7 @@ from ergora.autopilot.inputs._review_rotation import (
 from ergora.autopilot.inputs._review_rotation import (
     rotate_review_models as rotate_review_models,
 )
+from ergora.autopilot.policy import profiles
 from ergora.autopilot.state import _events, _records
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
@@ -41,6 +42,8 @@ QUOTA_PAUSE_EVENT = "run_quota_paused"
 QUOTA_RETRY_EVENT = "quota_retry_approved"
 FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
+REVIEW_RETRY_EVENT = "review_contract_retried"
+REOPEN_EVENTS = QUOTA_REOPEN_EVENTS | {REVIEW_RETRY_EVENT}
 
 
 def control_bindings(config: dict) -> dict:
@@ -219,17 +222,35 @@ def decision_events(entry: dict[str, Any]) -> list[tuple[str, int, str, dict[str
     return expected
 
 
+def _check_review_retry(entry: dict, names: list[str]) -> None:
+    if (entry.get("action") != "retry" or entry.get("node") != profiles.FINAL_ACCEPT_GATE
+            or entry.get("phase") != "after" or names != [REVIEW_RETRY_EVENT, "decision_recorded"]):
+        raise ValueError("Invalid review contract retry event plan")
+    details = entry["planned_events"][0]["details"]
+    paths, attempts = details.get("reopened_leaves"), details.get("previous_attempts")
+    preserved = details.get("preserved_attempts")
+    if (type(details.get("round")) is not int or details["round"] != entry.get("round")
+            or not isinstance(paths, list) or not paths or not all(_optional_str(path) for path in paths)
+            or not isinstance(attempts, dict) or len(paths) != len(attempts) or set(paths) != attempts.keys()
+            or not isinstance(preserved, dict) or preserved.keys() & attempts.keys()
+            or not all(_optional_str(attempt) for attempt in (*attempts.values(), *preserved.values()))):
+        raise ValueError("Invalid review contract retry attempts")
+
+
 def _check_decision_names(entry: dict, names: list[str]) -> None:
     if names.count("decision_recorded") != 1:
         raise ValueError("Committed decision planned_events requires exactly one decision_recorded")
+    if REVIEW_RETRY_EVENT in names or (entry.get("action") == "retry" and entry.get("node") == profiles.FINAL_ACCEPT_GATE):
+        _check_review_retry(entry, names)
+        return
     if entry.get("action") == "retry":
         required = FALLBACK_APPROVED_EVENT if entry.get("effective_binding") is not None else QUOTA_RETRY_EVENT
         if required not in names:
             raise ValueError(f"Retry decision planned_events lacks {required}")
 
 
-def verify_decision_history(run: dict, events: Iterable[dict]) -> None:
-    """Match every committed plan to the ordered journal, including non-final checkpoints."""
+def committed_decision_events(run: dict) -> list[tuple[str, int, str, dict]]:
+    """Validate saved plans before using their attempt identities or comparing them with the journal."""
     history = run.get("decision_history")
     if not isinstance(history, list):
         raise ValueError("Missing or invalid committed decision history")
@@ -242,9 +263,15 @@ def verify_decision_history(run: dict, events: Iterable[dict]) -> None:
         plan = decision_events(entry)
         _check_decision_names(entry, [name for _, _, name, _ in plan])
         expected.extend(plan)
+    return expected
+
+
+def verify_decision_history(run: dict, events: Iterable[dict]) -> None:
+    """Match every committed plan to the ordered journal, including non-final checkpoints."""
+    expected = committed_decision_events(run)
     observed = []
     for event in events:
-        if "decision_id" not in event and "event_slot" not in event and event.get("event") != "decision_recorded":
+        if "decision_id" not in event and "event_slot" not in event and event.get("event") not in ("decision_recorded", REVIEW_RETRY_EVENT):
             continue
         if event.get("run_id") != run["run_id"]:
             raise ValueError("Foreign checkpoint event in the event log")
@@ -253,7 +280,11 @@ def verify_decision_history(run: dict, events: Iterable[dict]) -> None:
             raise ValueError("Raw checkpoint event has invalid non-integer event_slot")
         observed.append((event.get("decision_id"), slot, event.get("event"), event.get("details")))
     if canonical_json_bytes(observed) != canonical_json_bytes(expected):
-        raise ValueError("Committed decision history contradicts the event log")
+        message = "Committed decision history contradicts the event log"
+        seen = {key for key, *_ in expected}
+        if missing := next((key for key, *_ in observed if isinstance(key, str) and key not in seen), None):
+            message += f". Logged decision {missing!r} is absent from Autopilot run state"
+        raise ValueError(message)
 
 
 def _resolve_effective_round(run: dict[str, Any], target_round: object) -> int | None:
@@ -460,12 +491,61 @@ def build_leaf_provenance_entry(
     pin = read_admitted_leaf_bindings(run_dir, run).get(path)
     if not isinstance(pin, dict) or not isinstance(pin.get("binding"), dict):
         raise ValueError(f"Leaf {path} lacks its admitted backend binding")
+    fallback = verified_leaf_fallback_decision(run, path, target_round=target_round, run_dir=run_dir)
+    return _checked_provenance(path, pin, effective, fallback)
+
+
+def replaced_review_provenance(
+    run_dir: Path,
+    run: dict[str, Any],
+    path: str,
+    effective: LeafIdentity,
+    *,
+    target_round: int,
+) -> dict[str, Any]:
+    """A later quota approval in this round cannot change an earlier reviewer's binding."""
+    pin = read_admitted_leaf_bindings(run_dir, run).get(path)
+    if not isinstance(pin, dict) or not isinstance(pin.get("binding"), dict):
+        raise ValueError(f"Leaf {path} lacks its admitted backend binding")
+    attempt = run["node_states"][path]["last_run_id"]
+    events = list(_events._iter_events(run_dir))
+    positions = [i for i, event in enumerate(events) if event["event"] == "leaf_dispatched"
+                 and event["details"].get("agent_run_id") == attempt]
+    if len(positions) != 1:
+        raise ValueError(f"Missing or duplicate original review dispatch for {path}")
+    dispatch = events[positions[0]]
+    if (dispatch["run_id"], dispatch["details"]["node"], dispatch["details"]["round"]) != (run["run_id"], path, target_round):
+        raise ValueError(f"Original review dispatch differs from the verified attempt for {path}")
+    # Verify the complete decision prefix, including both events of every fallback.
+    before = events[:positions[0]]
+    history = run["decision_history"][:sum(e["event"] == "decision_recorded" for e in before)]
+    verify_decision_history({**run, "decision_history": history}, before)
+    latest = None
+    for event in before:
+        if event["event"] == FALLBACK_APPROVED_EVENT:
+            node, number, key = _validate_fallback_log_event(event, path)
+            if (node, number) == (path, target_round):
+                latest = key
+    fallback = None
+    if latest is not None:
+        entry = next(item for item in history if item["decision_id"] == latest)
+        if not _is_matching_fallback_decision(entry, path, target_round=target_round, decision_id=latest):
+            raise ValueError(f"Invalid operator fallback before the original dispatch for {path}")
+        fallback = _normalize_fallback_from_decision(entry)
+    return _checked_provenance(path, pin, effective, fallback)
+
+
+def _checked_provenance(
+    path: str,
+    pin: dict[str, Any],
+    effective: LeafIdentity,
+    fallback: dict[str, Any] | None,
+) -> dict[str, Any]:
     declared = binding_identity(pin["binding"])
     declared_backend, declared_model, declared_effort = declared
     effective_backend, effective_model, effective_effort = effective
     if effective_backend is None:
         raise ValueError(f"Leaf {path} completed receipt is missing effective backend identity")
-    fallback = verified_leaf_fallback_decision(run, path, target_round=target_round, run_dir=run_dir)
     substituted = effective != declared
     if fallback is not None and binding_identity(fallback["binding"]) != effective:
         raise ValueError(f"Leaf {path} executed with {effective!r}, which differs from authorized operator fallback "

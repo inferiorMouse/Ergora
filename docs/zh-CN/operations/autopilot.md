@@ -353,11 +353,22 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 设置叶节点覆盖前，请先核对[审查档位](../review/invoke-and-aggregate.md#选择工程审查档位)。设置 `budget.max_concurrency: 2` 后，完整四轴工作流先派发 `architecture` 与 `correctness`，让两个默认提供方都能预热缓存，再派发 `code-quality` 与 `test-quality`。四项审查均为必需且相互独立。
 
-每个审查者在 `artifacts.response` 字符串中返回含 `findings`、`evidence` 和 `limitations` 的 JSON 对象。`findings[].file` 使用不含 `repo/` 前缀的规范仓库相对路径（不得使用不透明的 `operator-evidence/...` URI），仅对非仓库材料包条目使用逻辑附件文件名或 `""`（行号为 `0`，显示在 `(general)` 下）。命令行的可读输出仅合并文件、行号、严重程度、摘要和修复建议完全相同的问题，列出所有报告该问题的叶路径和运行 ID，并对格式错误的问题给出警告。每份原始裁决和摘要均独立保留。
+每个审查者在 `artifacts.response` 字符串中返回含 `findings`、`evidence` 和 `limitations` 的 JSON 对象。`findings[].file` 使用不含 `repo/` 前缀的规范仓库相对路径（不得使用不透明的 `operator-evidence/...` URI），仅对非仓库材料包条目使用逻辑附件文件名或 `""`（行号为 `0`，显示在 `(general)` 下）。命令行的可读输出仅合并文件、行号、严重程度、摘要、修复建议和触发条件完全相同的问题，列出所有报告该问题的叶路径和运行 ID，并对格式错误的问题给出警告。每份原始裁决和摘要均独立保留。
 
 在 `routing.node_overrides` 中按编译后的叶路径设置覆盖项。例如 `root/review: {backend: codex, model: YOUR_MODEL_ID}` 指定该叶的后端与模型。路径取自展开后的工作流，所选后端须支持该模型。
 
 对于运行类型为 `review-leaves` 的预设，默认运行时限为 3,600 秒，空闲超时为 1,200 秒，轮数上限为一轮。使用 `ergora workflow autopilot start CONFIG --review-packet DIR`，其中目录须包含 `packet.json`。它是 `ergora run review prepare` 的输出目录，或 `ergora run review collect` 输出下的 `material/` 子目录。自动驾驶核验材料包摘要，并按上述证据容量限制冻结需求、证据与差异。系统还冻结每个选定的未改动上下文文件的正文，并在索引中记录路径、修订、SHA-256 和附件名。要冻结材料包 head 对应的本地 Git 提交，请在 `CONFIG --review-packet DIR` 之后附加 `--repo-view`。若放在 `CONFIG` 之前，请用 `--repo-view=packet-head` 显式指定选项值。配置文件可用 `inputs: {repo_view: {commit: packet-head}}` 请求相同视图。也可用 `--repo-view COMMIT` 直接指定本地提交的完整 OID。在 PR 审查中，只要已提交的普通文件树在仓库视图上限内（至多 4,096 个文件、128 MiB，不含符号链接与子模块），请保持省略 `inputs.repo_view.paths`；若超出上限，请在该上限内将 `paths` 设得足够宽以涵盖相关的源码、配置和脚本目录，不要仅将 `repo_view` 限缩到差异相邻目录，以便只读审查者通过 `grep` 检索跨目录同类实现与协议字面量。
+
+审查者可能已完成调用，但回复未通过校验。最终验收时若出现 `review_contract_gap`，请查看 `review_contract_diagnostic`。JSON 语法错误会给出行号、列号、字符偏移和转义后的摘录。若回复仅包了一层代码围栏，或正文使用了字面量 `\xHH`，可读状态和独立报告可能显示 `[recovered preview — malformed JSON; non-authorizing]`。预览不提供问题 ID，不能批准审查，也不能清除已有阻断项。
+
+决策卡提供 `retry` 时，使用卡片上的决策 ID。系统重新核对原始回执，只在本轮重试相关只读审查者。已完成的同级节点保留原回执，运行继续使用剩余预算。每个已完成的节点都要有可持久核验的原生回执。由所有者管理时钟、存在其他完整性错误，或已保留的下游节点依赖这份回复时，无法采用此方式重试。
+
+若重试遇到服务商配额耗尽，可用新的决策卡授权切换后端。再次派发时保留原诊断。回放会按每次派发时生效的授权逐一核验后端。
+
+```sh
+ergora workflow autopilot status RUN_ID --format human
+ergora workflow autopilot decide RUN_ID retry --decision-id DECISION_ID
+```
 
 只读 Agent 叶节点失败后，使用 `ergora workflow autopilot advance RUN_ID --retry-failed` 为符合条件的叶节点重新分配超时窗口。新窗口以剩余运行时间为上限，已完成的同级节点保留原回执。部分完成的审查仍为未完成。 审计完整且能确认工作区必读内容存在缺口时，宿主记录 `incomplete_evidence_delivery`。审计缺失或被篡改时，运行进入 `needs_reconciliation`。
 

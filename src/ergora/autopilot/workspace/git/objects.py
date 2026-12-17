@@ -65,7 +65,7 @@ def _fetch_verified_git_objects(
 ) -> tuple[bool, dict[str, bytes], str]:
     """Fetch Git objects via cat-file --batch and cryptographically verify each raw object against its OID."""
     requests = ("\n".join(oids) + "\n").encode("ascii")
-    ok, raw, err = ws_identity._run_git_bytes(
+    ok, raw, err = ws_identity.run_git_bytes(
         repo,
         ["cat-file", "--batch"],
         input_bytes=requests,
@@ -194,7 +194,7 @@ def _tree_entries(repo: Path, root_tree_oid: str, controls: Controls) -> list[tu
 def _blob_sizes(repo: Path, unique_oids: list[str], controls: Controls, *,
                 allow_missing: bool = False) -> tuple[bool, dict[str, int], str]:
     requests = ("\n".join(unique_oids) + "\n").encode("ascii")
-    ok, sizes_raw, err = ws_identity._run_git_bytes(
+    ok, sizes_raw, err = ws_identity.run_git_bytes(
         repo, ["cat-file", "--batch-check"],
         input_bytes=requests,
         max_bytes=len(unique_oids) * 128 + 4096,

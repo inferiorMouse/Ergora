@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -859,6 +860,62 @@ def test_retry_meter_marks_missing_historical_measurements_unavailable(tmp_path)
     meter = _store.resource_summary(run, directory)
     assert meter["total_leaf_wall_ms"] == 500
     assert meter["attempt_total_leaf_wall_ms"] is None
+
+
+@pytest.mark.parametrize("binary", [True, False])
+@pytest.mark.parametrize("guarded", [True, False])
+def test_autopilot_stdout_completes_partial_utf8_json_ndjson_and_text(tmp_path, monkeypatch, binary, guarded):
+    state = State(tmp_path)
+    run_id = "0123456789abcdef"
+    run_dir = state.root / "autopilot" / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    persistence.seed_run(run_dir, RUN_FORMAT)
+    entries = [_events.append_event(run_dir, "leaf_completed", {"summary": "核验🙂" * 20}) for _ in range(3)]
+    profile = profiles.save_profile(state, "demo", {**REVIEW_CONFIG, "goal": "检查结果🧪"})
+    output = bytearray()
+
+    class ShortStream:
+        def write(self, data):
+            part = data[:3]
+            output.extend(part if binary else part.encode("utf-8"))
+            if len(output) == 3:
+                raise BlockingIOError(errno.EAGAIN, "partial write", len(part))
+            return len(part)
+
+        def flush(self):
+            pass
+
+    stream: Any = ShortStream()
+    if binary:
+        stream.buffer = stream
+
+    def invoke(*args):
+        output.clear()
+        argv = ["--home", str(tmp_path), "workflow", "autopilot", *args]
+        with monkeypatch.context() as capture:
+            capture.setattr(sys, "stdout", stream)
+            status = cli.main(argv) if guarded else autopilot_cli.handle_autopilot(cli.parser().parse_args(argv))
+        assert status == 0 and output.endswith(b"\n")
+        return output.decode("utf-8")
+
+    assert json.loads(invoke("events", run_id))["events"] == entries
+    assert [json.loads(line) for line in invoke("events", run_id, "--ndjson").splitlines()] == entries
+    assert invoke("profile", "show", "demo", "--yaml") == profiles.export_profile_yaml(profile)
+
+
+@pytest.mark.parametrize("written", [None, 0, -1, 500_000])
+def test_autopilot_stdout_refuses_unusable_write_count(monkeypatch, capsys, written):
+    class BadStream:
+        def write(self, data):
+            return written
+
+        def flush(self):
+            pass
+
+    with monkeypatch.context() as capture:
+        capture.setattr(sys, "stdout", BadStream())
+        assert cli.main(["workflow", "autopilot", "init"]) == 2
+    assert "writing to stdout" in capsys.readouterr().err
 
 
 def test_event_page_preserves_recorded_sequences_and_journal_order(tmp_path: Path, capsys):
@@ -2408,7 +2465,7 @@ def test_review_finding_ids_stay_bound_to_their_sources_after_grouping():
                                       '{"findings": [false]}', {"omitted": True}, None])
 def test_malformed_review_findings_visible_only_for_expected_json(response):
     run = {"workflow": {"response_contract": "engineering-review-v1"},
-           "leaves": [{"path": CORRECTNESS, "role": "reviewer"}],
+           "leaves": [{"path": CORRECTNESS, "role": "reviewer", "response_contract": "engineering-review-v1"}],
            "node_states": {CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": response}}}
     assert "malformed JSON findings from root/correctness (r1)" in autopilot_cli.format_run_human(run)
 
@@ -2419,7 +2476,7 @@ def test_surrogate_axis_cannot_break_human_review_status():
     payload = json.dumps({"findings": [bad, {**_FINDING, "axis": "architecture"}], "evidence": [], "limitations": []})
     run = {"workflow": {"preset": "engineering-review", "id": "ergora-orthogonal-review-compact",
                         "response_contract": "engineering-review-v1"},
-           "leaves": [{"path": leaf, "role": "reviewer"}],
+           "leaves": [{"path": leaf, "role": "reviewer", "response_contract": "engineering-review-v1"}],
            "node_states": {leaf: {"status": "completed", "last_run_id": "r1", "response_excerpt": payload}}}
     rendered = autopilot_cli.format_run_human(run).encode("utf-8")
     assert b"malformed JSON findings" in rendered and b"Invalid axis" not in rendered
@@ -2431,7 +2488,8 @@ def test_surrogate_axis_cannot_break_human_review_status():
 def test_other_workflows_allow_reviewer_markdown_but_surface_broken_json():
     node = {"status": "completed", "last_run_id": "r1", "response_excerpt": "## Review"}
     run = {"workflow": {"preset": "dev-loop"}, "leaves": [{"path": "root/review", "role": "reviewer"}],
-           "node_states": {"root/review": node}}
+           "node_states": {"root/review": node}, "round": 1,
+           "acceptance_report": {"round": 1, "leaf_results": [{"node": "root/review", "agent_run_id": "r1"}]}}
     assert "Review findings:" not in autopilot_cli.format_run_human(run)
     node["response_excerpt"] = "{broken"
     assert "malformed JSON findings from root/review (r1)" in autopilot_cli.format_run_human(run)
@@ -2447,7 +2505,7 @@ def test_orthogonal_review_flags_opaque_or_invalid_finding_file_paths(bad_file, 
     payload = json.dumps({"findings": [{**_FINDING, "axis": "correctness", "file": bad_file, "line": line}],
                           "evidence": [], "limitations": []})
     run = {"workflow": {"response_contract": "engineering-review-v1"},
-           "leaves": [{"path": CORRECTNESS, "role": "reviewer"}],
+           "leaves": [{"path": CORRECTNESS, "role": "reviewer", "response_contract": "engineering-review-v1"}],
            "node_states": {CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": payload}}}
     rendered = autopilot_cli.format_run_human(run)
     assert "malformed JSON findings from root/correctness (r1)" in rendered
@@ -2463,7 +2521,8 @@ def test_orthogonal_review_accepts_canonical_repo_packet_and_general_finding_pat
     test_quality = json.dumps({"findings": [{**packet_finding, "axis": "test-quality"}],
                                "evidence": [], "limitations": []})
     run = {"workflow": {"response_contract": "engineering-review-v1"},
-           "leaves": [{"path": CORRECTNESS, "role": "reviewer"}, {"path": "root/test-quality", "role": "reviewer"}],
+           "leaves": [{"path": path, "role": "reviewer", "response_contract": "engineering-review-v1"}
+                      for path in (CORRECTNESS, "root/test-quality")],
            "node_states": {
                CORRECTNESS: {"status": "completed", "last_run_id": "r1", "response_excerpt": correctness},
                "root/test-quality": {"status": "completed", "last_run_id": "r2", "response_excerpt": test_quality},
@@ -3378,6 +3437,8 @@ def test_same_id_prose_review_has_no_structured_contract(tmp_path):
 
     state, _ = _make_project(tmp_path)
     name = install_review_fork(state, tmp_path / "fork", name="ergora-orthogonal-review", structured=False)
+    with pytest.raises(ValueError, match="Multiple versions installed"):
+        engine.start_run(state, raw_config={**REVIEW_CONFIG, "workflow": name}, options=engine.StartOptions(auto_advance=False))
     config = {**REVIEW_CONFIG, "workflow": name, "workflow_version": "2.0.0"}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=lambda _: {
         "status": "succeeded", "result": {"decision": "approve", "summary": "OK", "artifacts": {"response": "Looks good"}}}))
@@ -3622,11 +3683,16 @@ def test_engineering_root_does_not_apply_to_plain_siblings_or_tools():
     plain = {"path": "root/plain"}
     tool = {"path": "root/check", "capability": "job.local"}
     run = {"workflow": workflow, "leaves": [plain, tool]}
-    assert findings.engineering_leaf(run, plain["path"])
-    assert not findings.engineering_leaf(run, tool["path"])
-    run["leaves"].append({"path": "root/review", **workflow})
     assert not findings.engineering_leaf(run, plain["path"])
-    assert findings.engineering_leaf(run, "root/absent")
+    assert not findings.engineering_leaf(run, tool["path"])
+    assert not findings.engineering_leaf(run, "root/absent")
+    run["leaves"].append({"path": "root/review", **workflow})
+    tool.update(workflow)
+    assert not findings.engineering_leaf(run, tool["path"])
+    assert not findings.engineering_leaf(run, plain["path"])
+    assert not findings.engineering_leaf(run, "root/absent")
+    assert findings.engineering_leaf(run, "root/review")
+    assert findings.contract_fields(run, "root/absent", None, "approve") == {}
 
 
 @pytest.mark.parametrize("task,goal", [("Audience: public", "Report"), ('{"topic":"q3"}', "Audience: public Q3 summary")])

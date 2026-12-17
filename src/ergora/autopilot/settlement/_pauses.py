@@ -153,6 +153,8 @@ def _final_acceptance_reason_and_options(
         return (f"{failure}. {reason}" if failure else reason), _with_extend_option(base, run, at_max=at_max)
     if failure is not None:
         base = ["abort"] if at_max else ["revise", "abort"]
+        if _acceptance.retryable_review_gaps(run, report):
+            base.insert(0, "retry")
         return failure, _with_extend_option(base, run, at_max=at_max)
     if evidence_trust is not None and not report["all_reviews_approved"]:
         base = ["abort"] if at_max else ["revise", "abort"]

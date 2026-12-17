@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
+import shlex
 import sys
 import threading
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ from ergora.definitions.workflows import presets_by_id
 from ergora.interfaces.terminal.exp_cli import maybe_emit_advisory
 from ergora.review import findings as review_findings
 from ergora.review import ledger, tiering
+from ergora.stdio import emit_json, emit_utf8
 from ergora.storage.assets import parse_json, read_raw, without_publication_recovery, write_atomic_text
 from ergora.storage.state import State, resolve_home
 
@@ -312,26 +313,30 @@ def format_admission_lines(admission: Any, *, indent: str = "  ", limits: Admiss
 
 
 def _format_run_overview_lines(run: dict[str, Any]) -> list[str]:
-    raw_workflow = run.get("workflow")
-    workflow: dict[str, Any] = raw_workflow if isinstance(raw_workflow, dict) else {}
+    workflow = run["workflow"] if isinstance(run.get("workflow"), dict) else {}
     workflow_name = _clean_inline(engine.workflow_label(workflow)) or "unknown"
     workflow_ver = _clean_inline(workflow.get("version"))
     workflow_label = f"{workflow_name}@{workflow_ver}" if workflow_ver else workflow_name
-    raw_config = run.get("config")
-    config: dict[str, Any] = raw_config if isinstance(raw_config, dict) else {}
-    raw_budget = config.get("budget")
-    budget: dict[str, Any] = raw_budget if isinstance(raw_budget, dict) else {}
+    config = run["config"] if isinstance(run.get("config"), dict) else {}
+    budget = config["budget"] if isinstance(config.get("budget"), dict) else {}
     max_rounds = budget.get("max_rounds", 1)
     raw_node_states = run.get("node_states")
     node_states: dict[str, Any] = raw_node_states if isinstance(raw_node_states, dict) else {}
     completed = sum(1 for item in node_states.values() if isinstance(item, dict) and item.get("status") == "completed")
     raw_leaves = run.get("leaves")
     leaves: list[Any] = raw_leaves if isinstance(raw_leaves, list) else []
+    summary = engine.summarize_review_outcome(run)
+    review = engine.format_review_outcome(summary)
+    tag = ""
+    if summary["review_outcome"] == "completed_unapproved":
+        manual = " — manual acceptance" if summary["acceptance_source"] == "human_final_accept" else ""
+        tag = f" [reviews NOT approved{manual}]"
     return [
-        f"Run {run.get('run_id', '?')} status={run.get('status', '?')} (round {run.get('round', 0)}/{max_rounds})",
+        f"Run {run.get('run_id', '?')} status={run.get('status', '?')} (round {run.get('round', 0)}/{max_rounds}){tag}",
         f"  Project  : {_clean_inline(run.get('project')) or 'unknown'}",
         f"  Workflow : {workflow_label}",
         f"  Progress : {completed}/{len(leaves)} leaves completed",
+        *([f"  Review   : {review}"] if review else []),
     ]
 
 
@@ -380,7 +385,7 @@ def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]
             continue
         key = None
         if review_findings.displayable(item):
-            key = (item["file"], item["line"], item["severity"], item["summary"], item["fix"], item.get("trigger"))
+            key = (item["file"], item["line"], item["severity"], item["summary"], item.get("fix"), item.get("trigger"))
         entry = exact.get(key) if key is not None else None
         if entry is None:
             entry = {**item, "axes": [], "leaves": [], "leaf_labels": [], "agent_run_ids": [], "finding_sources": {}}
@@ -411,7 +416,7 @@ def group_review_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 def _display_clusters(rows: list[dict]) -> list[list[dict]]:
-    """Anchor each span at its first line, independent of severity ordering."""
+    """Visual nearby hints only. Anchor each span at its first line, never chain ranges."""
     clusters: list[list[dict]] = []
     anchor = None
     for row in sorted(rows, key=lambda item: item["line"]):
@@ -427,11 +432,33 @@ def _display_clusters(rows: list[dict]) -> list[list[dict]]:
     return clusters
 
 
+def _colocated_lines(run: dict, rounds: list[dict], adjudications: list[dict]) -> list[str]:
+    pending = run.get("pending_decision") or {}
+    lines = []
+    for group in ledger.colocated_blocker_groups(rounds, adjudications):
+        location = (f"line {group['line']}" if "line" in group
+                    else f"{group['anchor_kind']} {_clean_inline(group['anchor'])}")
+        lines.append(f"  Co-located blockers {group['cluster_id']} at {_clean_inline(group['file'])} {location}")
+        for item in group["members"]:
+            lines.append(f"    {_clean_inline(item['axis'])} {item['severity']} line {item['line']} "
+                         f"{_clean_inline(item['summary'])} | finding_id={item['finding_id']}")
+        if pending.get("kind") != "final_acceptance" or "approve" not in pending.get("options", ()):
+            continue
+        if len(group["finding_ids"]) > ledger.MAX_ADJUDICATIONS:
+            lines.append("    Select explicit finding_ids for at most 64 blockers in one approval.")
+            continue
+        spec = {"finding_ids": group["finding_ids"], "cluster_id": group["cluster_id"],
+                "disposition": "dismissed", "reason": "<reason>", "evidence_ref": "<evidence>"}
+        lines.append("    Check each finding and edit the disposition, reason and evidence before approval.")
+        lines.append(f"    --decision-id {shlex.quote(pending['decision_id'])} --adjudicate {shlex.quote(json.dumps(spec))}")
+    return lines
+
+
 @without_publication_recovery()
 def _review_response(run: dict, node: dict, state: State | None) -> str:
     if not isinstance(excerpt := node.get("response_excerpt"), str):
         return ""
-    truncated = excerpt.startswith("{") and "\n[Response excerpt. Original length " in excerpt
+    truncated = "\n[Response excerpt. Original length " in excerpt
     run_id, output_sha, input_digest = node.get("last_run_id", ""), node.get("output_sha256"), node.get("last_input_digest")
     if (state is None or not (truncated or (run.get("acceptance_report") or {}).get("review_ledger"))
             or not all(isinstance(value, str) and value for value in (run_id, output_sha, input_digest))):
@@ -447,6 +474,30 @@ def _review_response(run: dict, node: dict, state: State | None) -> str:
     return excerpt
 
 
+def _inspect_review_reply(run: dict, path: str, node: dict, state: State | None) -> tuple[list[dict], list[str]]:
+    response = _review_response(run, node, state)
+    report = run.get("acceptance_report") or {}
+    run_id = node.get("last_run_id")
+    recorded = next((row for row in report.get("leaf_results", ()) if row.get("node") == path
+                     and row.get("agent_run_id") == run_id and report.get("round") == run.get("round")), {})
+    # A missing or unverified ledger cannot supply history or finding identities for display.
+    rows, issue = review_findings.inspect_leaf({**run, "initial_context": {}}, path, response, node.get("verdict"))
+    if recorded and review_findings.engineering_leaf(run, path):
+        if isinstance(diagnostic := recorded.get("review_contract_diagnostic"), dict):
+            issue = diagnostic
+        elif not recorded.get("review_contract_gap"):
+            issue = None
+    lines = []
+    if issue:
+        detail = json.dumps(issue, sort_keys=True, separators=(",", ":"))
+        lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}")
+        if issue.get("kind") == "json_decode_error":
+            for item in review_findings.recover_preview(run, path, response):
+                preview = {**item, "leaf": path, "agent_run_id": run_id}
+                lines.extend(f"  {review_findings.PREVIEW_LABEL} {line.strip()}" for line in _finding_lines([preview], {}))
+    return [{k: v for k, v in row.items() if k != "finding_id"} for row in rows], lines
+
+
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
     findings, lines = [], []
     reviews, decisions, origins = {}, {}, {}
@@ -454,7 +505,9 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
         try:
             if state is None:
                 raise ValueError("Original receipts unavailable")
-            reviews, decisions, origins = ledger.display_sources(*engine.verified_review_history(state, run))
+            rounds, adjudications = engine.verified_review_history(state, run)
+            reviews, decisions, origins = ledger.display_sources(rounds, adjudications)
+            lines.extend(_colocated_lines(run, rounds, adjudications))
         except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
             reviews = None
     reviewers = [leaf for leaf in run.get("leaves") or () if isinstance(leaf, dict) and leaf.get("role") == "reviewer"]
@@ -465,12 +518,8 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
             if (review := (reviews or {}).get((path, run_id))) is None:
                 if reviews is None and not lines:
                     lines.append("  Warning: unverified review ledger, finding IDs omitted")
-                response = _review_response(run, node, state)
-                rows, malformed = (review_findings.interpret(response, axis=None) if reviews is None
-                                   else review_findings.interpret_leaf(run, path, response, node.get("verdict")))
-                if malformed:
-                    lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)})")
-                rows = [{**row, "finding_id": None} for row in rows]
+                rows, warnings = _inspect_review_reply(run, path, node, state)
+                lines.extend(warnings)
             else:
                 rows = review["findings"]
                 source = f"({_clean_inline(path)} | {_clean_inline(run_id)})"
@@ -494,10 +543,11 @@ def _finding_lines(findings: list[dict], decisions: dict) -> list[str]:
             if len(cluster) > 1:
                 lines.append(f"    Line {cluster[0]['line']}" if cluster[0]["line"] == cluster[-1]["line"] else f"    Lines {cluster[0]['line']}-{cluster[-1]['line']}")
             for row in cluster:
-                severity, summary, fix = (_clean_inline(row[key]) for key in ("severity", "summary", "fix"))
+                severity, summary, fix = (_clean_inline(row.get(key)) for key in ("severity", "summary", "fix"))
                 leaves = ", ".join(row["leaf_labels"])
                 attempts = ", ".join(map(_clean_inline, row["agent_run_ids"]))
-                lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary} | Fix: {fix}")
+                repair = f" | Fix: {fix}" if fix else ""
+                lines.append(f"    {severity} line {row['line']} ({leaves} | {attempts}): {summary}{repair}")
                 for fid, (leaf, run_id) in row["finding_sources"].items():
                     lines.append(f"      ({leaf} | {run_id}) finding_id={fid} {_clean_inline(decisions.get(fid))}".rstrip())
                 if row.get("trigger"):
@@ -669,8 +719,12 @@ def _execution_exit_code(run: dict[str, Any]) -> int:
     return 1 if run.get("status") in _TERMINAL_FAILURE_STATUSES else 0
 
 
+def _write_stdout(text: str, *, end: str = "\n") -> None:
+    emit_utf8((text + end).encode("utf-8", errors="backslashreplace"))
+
+
 def _emit_json(payload: Any, code: int = 0) -> int:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    emit_json(payload)
     return code
 
 
@@ -720,7 +774,7 @@ def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
 def _emit_run(args: Any, run: dict[str, Any], code: int = 0) -> int:
     if getattr(args, "output_format", "json") == "human":
         state = State(getattr(args, "home", None), read_only=True)
-        print(format_run_human(run, state=state))
+        _write_stdout(format_run_human(run, state=state))
         if getattr(args, "operation", None) in {"start", "advance", "decide", "status"}:
             maybe_emit_advisory(state, run)
         return code
@@ -756,269 +810,13 @@ def _build_stream_callback(enabled: bool, stream_format: str) -> engine.EventCal
     return _emit_progress
 
 
-def _register_profile_parser(ops: Any) -> None:
-    prof = ops.add_parser("profile", help="Save, list, inspect, or delete reusable Autopilot profiles")
-    prof_ops = prof.add_subparsers(dest="profile_op", required=True)
-
-    save_cmd = prof_ops.add_parser("save", help="Validate and save a YAML/TOML/JSON config as a reusable profile")
-    save_cmd.add_argument("name", help="Profile name (e.g. train-opt)")
-    save_cmd.add_argument("config", type=Path, help="Path to .yaml, .yml, .toml, or .json Autopilot config")
-    save_cmd.add_argument("--no-overwrite", action="store_true", help="Fail if the profile already exists")
-
-    prof_ops.add_parser("list", help="List saved Autopilot profiles")
-
-    show_cmd = prof_ops.add_parser("show", help="Show a saved Autopilot profile")
-    show_cmd.add_argument("name", help="Profile name")
-    show_cmd.add_argument("--yaml", action="store_true", dest="as_yaml", help="Render profile as YAML")
-
-    del_cmd = prof_ops.add_parser("delete", help="Delete a saved Autopilot profile")
-    del_cmd.add_argument("name", help="Profile name")
-
-
-def _register_handoff_parser(ops: Any) -> None:
-    group = ops.add_parser("handoff", help="Export proposal handoffs and record operator-attested evidence")
-    commands = group.add_subparsers(dest="handoff_op", required=True)
-
-    export = commands.add_parser("export", help="Export a non-authorizing handoff from an accepted run")
-    export.add_argument("run_id", help="Autopilot run ID")
-    export.add_argument("--kind", choices=sorted(handoff.HANDOFF_KINDS), required=True)
-    export.add_argument("--output-dir", type=Path, help="Also write a copy as handoff.json in this directory")
-    export.add_argument("--notes", default="", help="Operator notes for the handoff")
-
-    listing = commands.add_parser("list", help="List recorded handoffs for one run")
-    listing.add_argument("run_id", help="Autopilot run ID")
-
-    inspect = commands.add_parser("inspect", help="Read and validate a recorded handoff")
-    inspect.add_argument("run_id", help="Autopilot run ID")
-    inspect.add_argument("handoff_id", help="Recorded handoff ID")
-
-    attach = commands.add_parser("attach-evidence", help="Attach evidence files with an explicit operator attestation")
-    attach.add_argument("run_id", help="Autopilot run ID")
-    attach.add_argument("handoff_id", help="Recorded handoff ID")
-    attach.add_argument("--evidence-file", type=Path, action="append", required=True, help="Evidence file (repeatable)")
-    attach.add_argument("--correctness", choices=("passed", "failed"), required=True, help="Operator-attested outcome")
-    attach.add_argument("--metrics", type=Path, metavar="FILE", help="UTF-8 JSON object of operator-supplied metrics")
-    attach.add_argument("--summary", default="", help="Operator summary of the evidence")
-
-    verify = commands.add_parser("verify", help="Verify an operator-attested Autopilot JSON evidence packet and its referenced files")
-    verify.add_argument("packet", type=Path, help="Path to the attested Autopilot JSON evidence packet")
-
-    for parser in (export, listing, inspect, attach, verify):
-        _add_output_format_argument(parser)
-
-
-def _add_stream_arguments(parser: Any) -> None:
-    parser.add_argument(
-        "--stream",
-        action="store_true",
-        help="Stream live structured progress events to stderr while stdout stays clean JSON",
-    )
-    parser.add_argument(
-        "--stream-format",
-        choices=("human", "ndjson"),
-        default="human",
-        help="Format for --stream stderr progress output (default: human)",
-    )
-
-
-def _add_output_format_argument(parser: Any, *, default: str = "json") -> None:
-    parser.add_argument(
-        "--format", choices=("json", "human"), default=default, dest="output_format",
-        help=f"Output format: json or human-readable summary (default: {default})",
-    )
-
-
-def _add_run_output_arguments(parser: Any) -> None:
-    _add_output_format_argument(parser)
-    parser.add_argument("--compact", action="store_true", help="Omit large inline text from JSON run output")
-
-
-def _register_start_parser(ops: Any) -> None:
-    start_cmd = ops.add_parser("start", help="Launch an Autopilot run from a config file or saved profile")
-    start_cmd.add_argument("config", nargs="?", type=Path, help="Optional YAML/TOML/JSON config file")
-    start_cmd.add_argument("--profile", help="Saved Autopilot profile name")
-    start_cmd.add_argument("--json", action="store_true", help="Write JSON and use NDJSON for requested progress events")
-    start_cmd.add_argument(
-        "--codex-config", metavar="PATH",
-        help="Inference settings only. Restricted Codex leaves pass --ignore-user-config and require an explicit "
-             "config for a custom provider. Native tool and permission settings are ignored.",
-    )
-    start_cmd.add_argument("--project-skills", action=argparse.BooleanOptionalAction, default=None,
-                           help="Enable or disable automatic project Skills while retaining explicit --leaf-skill selections")
-    start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",
-                           help="Attach a bundled <skill-id> or project:<name>@<sha256> to a full Agent leaf path (repeatable)")
-    start_cmd.add_argument("--review-tier", choices=sorted(tiering.VALID_REVIEW_TIERS), help="Pair lenses on small packets or run all four axes")
-    start_cmd.add_argument("--triage-prepass", choices=sorted(tiering.VALID_TRIAGE_MODES), help="Screen full reviews for blockers before specialist dispatch")
-    start_cmd.add_argument("--re-review-mode", choices=sorted(tiering.VALID_RE_REVIEW_MODES), help="Reuse unaffected prior approvals or repeat all axes")
-    start_cmd.add_argument("--prior-review", help="For a follow-up structured engineering-review run, supply a settled prior run ID and a new --review-packet")
-    start_cmd.add_argument("--preflight", type=Path, help="Freeze a review preflight bundle alongside --review-packet")
-    start_cmd.add_argument("--swap-review-models", action=argparse.BooleanOptionalAction, default=None,
-                           help="Force or disable rotation among eligible reviewer families (automatic with --prior-review)")
-    start_cmd.add_argument("--goal", help="Override or supply the run objective")
-    start_cmd.add_argument("--context-file", action="append", metavar="PATH",
-                           help="Add a repository-relative UTF-8 context file (repeatable, up to 8 MiB each)")
-    start_cmd.add_argument("--evidence-file", type=Path, action="append", metavar="PATH",
-                           help="Freeze a local UTF-8 evidence file for this run (repeatable)")
-    start_cmd.add_argument("--review-packet", type=Path, metavar="DIR",
-                           help="Verify and freeze a local review packet directory (created by ergora run review prepare/collect)")
-    start_cmd.add_argument("--repo-view", nargs="?", const="packet-head", metavar="COMMIT",
-                           help="Freeze a repository view at a full commit OID (defaults to the review packet head)")
-    start_cmd.add_argument("--workspace-dir", type=Path, metavar="DIR",
-                           help="Explicit isolated workspace directory authorizing controlled local write/shell leaves")
-    start_cmd.add_argument("--acceptance-arg", action="append", metavar="ARG",
-                           help="Immutable host acceptance command argv token (repeatable, requires --workspace-dir; "
-                                "use --acceptance-arg=--flag for dash-prefixed tokens)")
-    start_cmd.add_argument("--acceptance-isolation", choices=sorted(profiles.VALID_ACCEPTANCE_ISOLATIONS),
-                           help="Isolation mode for host acceptance_command (workspace or detached-worktree)")
-    start_cmd.add_argument("--acceptance-timeout", type=int, help="Timeout in seconds for host acceptance_command (1-3600)")
-    start_cmd.add_argument("--mode", choices=sorted(profiles.VALID_MODES),
-                           help="Override leaf execution mode (text-only or task-mcp)")
-    start_cmd.add_argument("--human-gate", action="append", default=[], metavar="NODE",
-                           help="Insert a manual checkpoint on a DAG node path/suffix (repeatable)")
-    start_cmd.add_argument("--auto-accept", action="store_true", help="Auto-accept eligible results. A request-changes review verdict still pauses at awaiting_acceptance")
-    start_cmd.add_argument("--wall-seconds", type=int, help="Override execution wall_seconds budget")
-    start_cmd.add_argument("--inactivity-timeout", type=int, help="Override leaf idle inactivity timeout in seconds")
-    start_cmd.add_argument("--max-concurrency", type=int, help="Override max concurrent independent DAG leaves (1-8)")
-    start_cmd.add_argument("--allow-tool", action="append", default=[], help="Authorize a frozen tool capability")
-    start_cmd.add_argument("--max-rounds", type=int, help="Override max proposal/review revision rounds")
-    start_cmd.add_argument("--checkpoint-ttl", type=int, help="Optional checkpoint expiration window in seconds")
-    start_cmd.add_argument("--no-advance", action="store_true", help="Freeze manifest and stop before advancing leaves")
-    start_cmd.add_argument(
-        "--owner-receipts", action="store_true",
-        help="Record original owner receipts on Linux for text-only or audited Task MCP leaves and manual final acceptance",
-    )
-    _add_run_output_arguments(start_cmd)
-    _add_stream_arguments(start_cmd)
-
-
-def _register_run_parsers(ops: Any) -> None:
-    _register_start_parser(ops)
-    distill_cmd = ops.add_parser("distill", help="Inspect verified terminal evidence for one local lesson")
-    distill_cmd.add_argument("run_id", help="Autopilot run ID")
-    distill_cmd.add_argument("--backend", help="Opt-in backend for synthesizing an ambiguous terminal signal")
-    distill_cmd.add_argument("--model", help="Optional model when --backend is set")
-    distill_cmd.add_argument(
-        "--effort",
-        choices=sorted(profiles.VALID_EFFORTS),
-        help="Optional reasoning effort when --backend is set",
-    )
-    distill_cmd.add_argument("--codex-config", help="Optional Codex config.toml path when --backend is codex")
-
-    status_cmd = ops.add_parser("status", help="Inspect full state and pending decision card for an Autopilot run")
-    status_cmd.add_argument("run_id", help="Autopilot run ID")
-    status_cmd.add_argument("--events", action="store_true", help="Include recent structured progress events")
-    status_cmd.add_argument("--events-limit", type=int, default=50, help="Max recent events when --events is set")
-    _add_run_output_arguments(status_cmd)
-    status_cmd.add_argument("--json", action="store_const", const="json", dest="output_format")
-
-    events_cmd = ops.add_parser("events", help="Read structured progress events for an Autopilot run")
-    events_cmd.add_argument("run_id", help="Autopilot run ID")
-    events_cmd.add_argument("--after", type=int, default=0, help="Return events with seq strictly greater than SEQ")
-    events_cmd.add_argument("--limit", type=int, default=200, help="Maximum number of events to return (1-1000)")
-    events_cmd.add_argument("--ndjson", action="store_true", help="Emit one JSON event per line instead of an envelope")
-
-    advance_cmd = ops.add_parser("advance", help="Continue a runnable (--no-advance) Autopilot run")
-    advance_cmd.add_argument("run_id", help="Autopilot run ID")
-    advance_cmd.add_argument(
-        "--retry-failed",
-        action="store_true",
-        help="Retry failed read-only Agent leaves in a failed run while reusing verified completed siblings",
-    )
-    _add_run_output_arguments(advance_cmd)
-    _add_stream_arguments(advance_cmd)
-
-    runs_cmd = ops.add_parser("runs", help="List recorded Autopilot runs")
-    runs_cmd.add_argument("--project", help="Filter runs by project ID")
-    _add_output_format_argument(runs_cmd)
-
-
-def register_autopilot_parser(commands: Any) -> None:
-    """Register the ``ergora workflow autopilot`` single-command entry point."""
-    ap = commands.add_parser(
-        "autopilot",
-        help="Run config-driven workflows automatically with pluggable checkpoints and Supervisor chat",
-    )
-    ap.set_defaults(command="autopilot")
-    ops = ap.add_subparsers(dest="operation", required=True)
-
-    _register_profile_parser(ops)
-    _register_handoff_parser(ops)
-    _register_run_parsers(ops)
-
-    init_cmd = ops.add_parser("init", help="Write a starter Autopilot YAML config")
-    init_cmd.add_argument("--workflow", default="training-optimization-loop",
-                          help="Default %(default)s needs --workspace-dir at start.")
-    init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
-
-    decide_cmd = ops.add_parser("decide", help="Approve, revise, extend, rollback, retry, or abort a paused Autopilot checkpoint")
-    decide_cmd.add_argument("run_id", help="Autopilot run ID")
-    decide_cmd.add_argument("action", choices=("approve", "revise", "extend", "rollback", "retry", "abort"))
-    decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
-    decide_cmd.add_argument("--waive-slice-budget", metavar="REASON", help="Record an explicit slice budget waiver on final approval")
-    decide_cmd.add_argument("--adjudicate", action="append", metavar="JSON",
-                            help="Final P0/P1 approval with finding_id, disposition (dismissed or accepted-risk), "
-                                 "reason, evidence_ref and optional actor (repeatable)")
-    decide_cmd.add_argument("--adjudicate-file", type=Path, help="JSON array of finding adjudications for final approval")
-    decide_cmd.add_argument("--decision-id", help="Expected pending decision_id to prevent duplicate approvals")
-    decide_cmd.add_argument("--wall-seconds", type=int, help="New total budget.wall_seconds ceiling for action=extend")
-    decide_cmd.add_argument("--max-rounds", type=int, help="New total budget.max_rounds ceiling for action=extend")
-    decide_cmd.add_argument("--to-round", type=int, help="Historical round number to roll back to for action=rollback")
-    decide_cmd.add_argument(
-        "--fallback-backend",
-        help="Explicit operator-approved fallback backend for action=retry on provider_quota_exhausted pauses",
-    )
-    decide_cmd.add_argument(
-        "--fallback-model",
-        help="Optional explicit model for --fallback-backend on provider_quota_exhausted pauses",
-    )
-
-    note_cmd = ops.add_parser("note", help="Append non-blocking operator guidance to an active or paused Autopilot run")
-    note_cmd.add_argument("run_id", help="Autopilot run ID")
-    note_cmd.add_argument("--note", help="Operator guidance text")
-    note_cmd.add_argument("--note-file", type=Path, metavar="PATH", help="Read UTF-8 operator guidance from a file")
-    note_cmd.add_argument("--source", default="operator-guidance", help="Guidance source label")
-    _add_run_output_arguments(note_cmd)
-    decide_cmd.add_argument(
-        "--carryover-blocker",
-        action="append",
-        default=None,
-        metavar="ID",
-        help="Explicitly carry an advisory blocker handoff ID into the next revision round (repeatable)",
-    )
-    decide_cmd.add_argument("--no-advance", action="store_true", help="Record decision without auto-resuming")
-    _add_run_output_arguments(decide_cmd)
-    _add_stream_arguments(decide_cmd)
-
-    stop_cmd = ops.add_parser("stop", help="Stop an active or paused Autopilot run immediately")
-    stop_cmd.add_argument("run_id", help="Autopilot run ID")
-    stop_cmd.add_argument("--reason", help="Explicit operator stop reason")
-    _add_output_format_argument(stop_cmd)
-
-    cp_cmd = ops.add_parser("checkpoint", help="Add or remove a human checkpoint on any DAG node of a run")
-    cp_cmd.add_argument("run_id", help="Autopilot run ID")
-    cp_cmd.add_argument("node", help="DAG node path, unique suffix (e.g. kernel/assess), or final_accept")
-    cp_cmd.add_argument("--mode", choices=("human", "auto"), required=True)
-    cp_cmd.add_argument("--when", choices=("before", "after", "both"), help="Pause timing relative to node execution")
-
-    chat_cmd = ops.add_parser("chat", help="Converse with the persistent Template Supervisor")
-    chat_cmd.add_argument("--session", dest="session_id", help="Resume or name a Supervisor session ID")
-    chat_cmd.add_argument("--profile", help="Bind a saved Autopilot profile")
-    chat_cmd.add_argument("--config", type=Path, help="Bind a YAML/TOML/JSON config file")
-    chat_cmd.add_argument("--run", dest="run_id", help="Attach to an existing Autopilot run ID")
-    chat_cmd.add_argument("-m", "--message", help="Send a single non-interactive Supervisor message")
-    _add_output_format_argument(chat_cmd, default="human")
-    chat_cmd.add_argument(
-        "--json", action="store_const", const="json", dest="output_format", help="Alias for --format json",
-    )
-
-
 def _handle_init(args: Any) -> int:
     presets = presets_by_id()
     if args.workflow not in presets:
         raise ValueError(f"Unknown workflow preset {args.workflow!r}. Available presets: {', '.join(sorted(presets))}")
     config = f"project: demo\nworkflow: {args.workflow}\ngoal: Describe the outcome to achieve\n"
     if args.out is None:
-        print(config, end="")
+        _write_stdout(config, end="")
     else:
         try:
             write_atomic_text(args.out, config, exclusive=True)
@@ -1038,7 +836,7 @@ def _handle_profile(state: State, args: Any) -> int:
     if op == "show":
         record = profiles.load_profile(state, args.name)
         if args.as_yaml:
-            print(profiles.export_profile_yaml(record), end="")
+            _write_stdout(profiles.export_profile_yaml(record), end="")
             return 0
         return _emit_json(record)
     if op == "delete":
@@ -1062,12 +860,20 @@ def _attach_evidence(state: State, args: Any) -> dict[str, Any]:
     return handoff.attach_execution_evidence(state, args.run_id, args.handoff_id, submission)
 
 
+def _reviews_suffix(row: dict) -> str:
+    outcome = row.get("review_outcome")
+    if outcome is None:
+        return "  reviews=UNVERIFIED" if row.get("acceptance_verified") is False else ""
+    label = {"all_approved": "approved", "completed_unapproved": "NOT_APPROVED"}.get(outcome, outcome)
+    return f"  reviews={label}"
+
+
 def _format_handoff_result(op: str, result: dict[str, Any]) -> str:
     if op == "list":
         entries = result["handoffs"]
         return "\n".join([
             f"Recorded handoffs: {len(entries)}",
-            *(f"  {_clean_inline(item['handoff_id'])} ({_clean_inline(item['handoff_kind'])})" for item in entries),
+            *(f"  {_clean_inline(item['handoff_id'])} ({_clean_inline(item['handoff_kind'])}){_reviews_suffix(item)}" for item in entries),
         ])
     if op == "verify":
         summary = (
@@ -1082,15 +888,17 @@ def _format_handoff_result(op: str, result: dict[str, Any]) -> str:
             f"\n  {_clean_inline(result['path'])}"
         )
     path = result.get("exported_path", result["path"])
+    review = engine.format_review_outcome(engine.summarize_review_outcome(result))
     return (
         f"Handoff {_clean_inline(result['handoff_id'])} ({_clean_inline(result['handoff_kind'])})"
         f"\n  {_clean_inline(path)}"
+        + (f"\n  Review   : {review}" if review else "")
     )
 
 
 def _emit_handoff(args: Any, result: dict[str, Any], code: int = 0) -> int:
     if getattr(args, "output_format", "json") == "human":
-        print(_format_handoff_result(args.handoff_op, result))
+        _write_stdout(_format_handoff_result(args.handoff_op, result))
         return code
     return _emit_json(result, code)
 
@@ -1132,14 +940,14 @@ def _handle_chat(state: State, args: Any) -> int:
         turn = supervisor.handle_message(state, session_id, args.message)
         if as_json:
             return _emit_json(turn)
-        print(turn["reply"])
+        _write_stdout(turn["reply"])
         return 0
     if as_json:
         return _emit_json(session)
-    print(f"Supervisor session {session_id} ready. Type 'help' for commands or 'exit' to leave.")
+    _write_stdout(f"Supervisor session {session_id} ready. Type 'help' for commands or 'exit' to leave.")
     while True:
         if sys.stdin.isatty():
-            sys.stdout.write("supervisor> ")
+            _write_stdout("supervisor> ", end="")
             sys.stdout.flush()
         raw = sys.stdin.readline()
         if raw == "":
@@ -1151,9 +959,9 @@ def _handle_chat(state: State, args: Any) -> int:
             return 0
         try:
             turn = supervisor.handle_message(state, session_id, line)
-            print(turn["reply"])
+            _write_stdout(turn["reply"])
         except (ValueError, OSError) as error:
-            print(f"Error: {error}")
+            _write_stdout(f"Error: {error}")
 
 
 def _parse_leaf_skills(values: list[str]) -> dict[str, str | list[str]]:
@@ -1216,7 +1024,7 @@ def _handle_status(state: State, args: Any) -> int:
     if getattr(args, "events", False):
         events_doc = engine.read_run_events(state, args.run_id, after_seq=0, limit=int(args.events_limit))
         if human:
-            print(format_run_human(run, state=state, events=events_doc["events"], latest_event_seq=events_doc["latest_seq"]))
+            _write_stdout(format_run_human(run, state=state, events=events_doc["events"], latest_event_seq=events_doc["latest_seq"]))
             maybe_emit_advisory(state, run)
             return 0
         run = {**run, "events": events_doc["events"], "latest_event_seq": events_doc["latest_seq"]}
@@ -1227,7 +1035,7 @@ def _handle_events(state: State, args: Any) -> int:
     doc = engine.read_run_events(state, args.run_id, after_seq=int(args.after), limit=int(args.limit))
     if getattr(args, "ndjson", False):
         for entry in doc["events"]:
-            print(json.dumps(entry, ensure_ascii=False, sort_keys=True))
+            _write_stdout(json.dumps(entry, ensure_ascii=False, sort_keys=True))
         return 0
     return _emit_json(doc)
 
@@ -1296,15 +1104,14 @@ def _handle_runs(state: State, args: Any) -> int:
     rows = engine.list_runs(state, project_id=args.project)
     if getattr(args, "output_format", "json") == "human":
         if not rows:
-            print("(no autopilot runs)")
-            return 0
+            _write_stdout("(no autopilot runs)")
         for row in rows:
             run_id = _clean_inline(row.get("run_id")) or "?"
             status = _clean_inline(row.get("status")) or "?"
             workflow = _clean_inline(row.get("workflow")) or "?"
             rnd = row.get("round")
             project = _clean_inline(row.get("project")) or "?"
-            print(f"{run_id}  {status}  workflow={workflow}  round={rnd}  project={project}")
+            _write_stdout(f"{run_id}  {status}  workflow={workflow}  round={rnd}  project={project}{_reviews_suffix(row)}")
         return 0
     return _emit_json({"schema_version": 1, "runs": rows})
 

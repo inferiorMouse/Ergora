@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from ergora.autopilot.attempts import _agent_receipts, _completion, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, tool_nodes
 from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
@@ -14,6 +14,7 @@ from ergora.autopilot.policy._types import AutopilotConflictError, CheckpointOpt
 from ergora.autopilot.settlement import _acceptance, _pauses, _progression, _rollback, _settlement
 from ergora.autopilot.state import _checkpoints
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
+from ergora.identity import canonical_json_bytes
 from ergora.review import ledger
 from ergora.storage.state import now
 
@@ -99,14 +100,17 @@ def release_pending_checkpoint_if_unblocked(
             f"Pending rollback intent exists for decision {pending['decision_id']!r}; "
             "retry the interrupted 'rollback' decision or 'abort' the run"
         )
-    def require_release_id():
+
+    def verify_release():
         if edit.require_release_id and edit.expected_decision_id != pending["decision_id"]:
             raise AutopilotConflictError(
                 f"Review the current decision card and append its decision_id {pending['decision_id']} to the edit"
             )
+        if _receipts.requires_review_journal(run):
+            _receipts.verify_decision_receipts(ctx.run_dir, run)
 
     if pending["kind"] == "node_checkpoint":
-        require_release_id()
+        verify_release()
         _approve_node_checkpoint(ctx, run)
         return True
     report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=ctx.preverified_captures)
@@ -115,7 +119,7 @@ def release_pending_checkpoint_if_unblocked(
     adoption_blocked = evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]
     exhausted = run.get("loop_stop_reason") in ("max_rounds", "recurring_stall")
     if _settlement._can_auto_accept(run, leaves, report, evidence_trust) and not adoption_blocked and not exhausted:
-        require_release_id()
+        verify_release()
         run["pending_decision"] = None
         run["status"] = "running"
         return True
@@ -140,6 +144,8 @@ def apply_final_decision(
     preverified_captures: dict[str, tuple[str, tuple[dict[str, Any], dict[str, Any]] | None, str | None]] | None = None,
 ) -> tuple[str, dict]:
     action, note = request.action, request.note
+    if action == "retry":
+        return _apply_review_retry(ctx, run, request, leaves, preverified_captures)
     if action == "approve":
         report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified_captures)
         evidence_trust = report.get("evidence_trust")
@@ -157,10 +163,8 @@ def apply_final_decision(
         if evidence_trust is not None and not _completion.review_outcome(report["review_verdicts"], report["leaf_results"]).approved:
             raise ValueError("Cannot approve measured-adoption acceptance without independent reviewer approval")
         if request.finding_adjudications:
+            # The decision is already canonical. Reject any receipt change since selector binding.
             ledger.verify_report_ledger(run.get("acceptance_report") or {}, report.get("review_ledger"))
-            ledger.validate_adjudications(report.get("review_ledger", {}).get("rounds", []),
-                                          run.get("initial_context", {}).get("prior_adjudications", ()),
-                                          request.finding_adjudications)
         if slice_metrics.budget_exceeded(run) and not request.slice_budget_waiver:
             raise ValueError("Binding slice budget exceeded or unavailable. Approval requires --waive-slice-budget REASON")
         _completion.verify_settled_incumbent(run, report)
@@ -291,7 +295,7 @@ def _apply_wall_budget_extension(
             nstate["status"] == "failed" and nstate.get("timeout_reason") == "wall_timeout"
         ):
             prior_wait_ctx = nstate.get("retry_context")
-            _admission.reset_node_outcome(nstate)
+            _admission.reset_node_outcome(nstate, retry_round=run["round"])
             _external_wait.restore_wait_context_after_reset(run, nstate, prior_wait_ctx)
             nstate.pop("timeout_grant", None)
             reopened_leaves.append(leaf["path"])
@@ -391,7 +395,7 @@ def _reopen_quota_paused_leaves(
         nstate = run["node_states"][path]
         if path == target_path or nstate["status"] == "cancelled":
             prior_wait_ctx = nstate.get("retry_context")
-            _admission.reset_node_outcome(nstate)
+            _admission.reset_node_outcome(nstate, retry_round=run["round"])
             _external_wait.restore_wait_context_after_reset(run, nstate, prior_wait_ctx)
             nstate.pop("timeout_grant", None)
             reopened.append(path)
@@ -472,6 +476,38 @@ def _apply_quota_retry_decision(
     return event_name, details
 
 
+def _apply_review_retry(ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest,
+                        leaves: Sequence[dict], preverified: dict | None) -> tuple[str, dict]:
+    pending = run["pending_decision"]
+    if "retry" not in pending["options"] or "owner_clock" in run:
+        raise ValueError("Action 'retry' is only supported on provider_quota_exhausted or retryable review contract gaps")
+    if ctx.leaf_runner is not None:
+        raise ValueError("Review contract retry requires the native runner")
+    if request.fallback_backend is not None:
+        raise ValueError("A review contract retry cannot change the admitted backend")
+    report = _acceptance.build_acceptance_report(ctx, run, leaves, preverified_captures=preverified)
+    if (pending["round"] != run["round"] or pending["node"] != profiles.FINAL_ACCEPT_GATE or pending["phase"] != "after"
+            or canonical_json_bytes(report) != canonical_json_bytes(run.get("acceptance_report"))):
+        raise ValueError("Review retry report differs from verified original receipts")
+    paths = _acceptance.retryable_review_gaps(run, report)
+    if not paths or not (report.get("evidence_trust") or {}).get("measured_adoption_eligible", True):
+        raise ValueError("No safe review contract gap to retry")
+    previous = {path: run["node_states"][path]["last_run_id"] for path in paths}
+    preserved = {row["node"]: row["agent_run_id"] for row in report["leaf_results"] if row["node"] not in previous}
+    details = {"round": run["round"], "reopened_leaves": paths, "previous_attempts": previous, "preserved_attempts": preserved}
+    contexts = _receipts.verify_decision_receipts(ctx.run_dir, run, proposed_retry=details)
+    for path in paths:
+        node = run["node_states"][path]
+        _admission.reset_node_outcome(node)
+        node.pop("timeout_grant", None)
+        node["after_approved_round"] = 0
+        node["retry_context"] = contexts[path]
+    run.update(status="running", pending_decision=None, acceptance_report=None, stop_reason=None, finished_at=None)
+    run.pop("loop_stop_reason", None)
+    _checkpoints.sync_cursor(run)
+    return _provenance.REVIEW_RETRY_EVENT, details
+
+
 def _apply_transition(
     ctx: ExecContext,
     run: dict,
@@ -482,7 +518,7 @@ def _apply_transition(
 ) -> tuple[str, dict] | None:
     kind = run["pending_decision"]["kind"]
     final = kind == "final_acceptance"
-    leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action == "approve")
+    leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=final and request.action in ("approve", "retry"))
     if request.action == "revise" and "benchmark" in run["config"].get("loop", {}) and (
         final or run["pending_decision"]["phase"] == "after"
     ):
@@ -493,7 +529,7 @@ def _apply_transition(
         run["pending_decision"] = None
         run["finished_at"] = now()
         return "run_aborted", {"reason": run["stop_reason"], "round": run["round"]}
-    if request.action == "retry":
+    if request.action == "retry" and not final:
         return _apply_quota_retry_decision(ctx, run, request, leaves, entry)
     if kind == _provenance.QUOTA_DECISION_KIND:
         raise ValueError(
@@ -527,9 +563,11 @@ def _build_decision_entry(pending: dict[str, Any], run: dict[str, Any], request:
         if value is not None:
             entry[field] = value
     if request.finding_adjudications:
-        entry["finding_adjudications"] = [dict(item) for item in request.finding_adjudications]
+        entry["finding_adjudications"] = list(ledger.normalize_adjudications(request.finding_adjudications))
     if "action_sha256" in pending:
         entry["action_sha256"] = pending["action_sha256"]
+    if pending["kind"] == "node_checkpoint" and pending["phase"] == "after" and request.action == "approve":
+        entry["agent_run_id"] = run["node_states"][pending["node"]]["last_run_id"]
     return entry
 
 

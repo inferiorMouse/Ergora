@@ -578,7 +578,9 @@ def test_zero_review_handoff_cannot_claim_approval(tmp_path: Path, monkeypatch: 
     for historical_projection in (old_handoff_review, incorrect_verdicts, forged_summary):
         _resign_handoff(handoff_path, original_handoff, historical_projection)
         old_handoff_bytes = handoff_path.read_bytes()
-        assert [item["handoff_id"] for item in handoff.list_handoffs(state, run_id)] == [exported["handoff_id"]]
+        listed, = handoff.list_handoffs(state, run_id)
+        assert listed["handoff_id"] == exported["handoff_id"]
+        assert listed["acceptance_verified"] is False and listed["all_reviews_approved"] is listed["review_outcome"] is None
         with pytest.raises(ValueError, match="verified acceptance"):
             handoff.inspect_handoff(state, run_id, exported["handoff_id"])
         assert handoff_path.read_bytes() == old_handoff_bytes
@@ -3359,6 +3361,10 @@ def test_engineering_review_ledger_persists_contract_gap(review_ledger_candidate
     rows = report["leaf_results"]
     assert len(rows) == 4 and all("review_observation" not in row and row["status"] == "completed" for row in rows)
     assert [row["node"] for row in rows if row.get("review_contract_gap")] == ["root/correctness"]
+    issue, = [row["review_contract_diagnostic"] for row in rows if row.get("review_contract_gap")]
+    assert issue["kind"] == ("json_decode_error" if case == "mixed" else "ledger_entry_invalid")
+    assert [row.get("review_contract_diagnostic") for row in report["review_verdicts"] if row.get("review_contract_gap")] == [issue]
+    assert issue["kind"] in run["pending_decision"]["summary"] and "retry" in run["pending_decision"]["options"]
     if case == "tree":
         result = state.root / "runs" / run["node_states"]["root/correctness"]["last_run_id"] / "result.json"
         raw = json.loads(json.loads(result.read_bytes())["artifacts"]["response"])
@@ -3587,8 +3593,15 @@ def test_engineering_review_ledger_large_followup_adjudications(review_ledger_ca
             items = [{"finding_id": fid, "disposition": "dismissed", "reason": reason, "evidence_ref": "x"}
                      for fid, status in history["states"].items() if status == "open"]
             assert len(items) == 64
-            accepted = engine.decide_run(state, prior, "approve", engine.DecisionOptions(finding_adjudications=items))
+            if index == 2:
+                ids = [item["finding_id"] for item in items]
+                selected = [{"finding_ids": ids, "disposition": "dismissed", "reason": reason, "evidence_ref": "x"}]
+                options = engine.DecisionOptions(finding_adjudications=selected, expected_decision_id=run["pending_decision"]["decision_id"])
+            else:
+                options = engine.DecisionOptions(finding_adjudications=items)
+            accepted = engine.decide_run(state, prior, "approve", options)
             assert accepted["status"] == "completed"
+            assert len(accepted["decision_history"][-1]["finding_adjudications"]) == 64
     assert prior is not None
     assert len(history["adjudications"]) == 128
     assert sum(len(item["reason"].encode()) for item in history["adjudications"]) == 1_048_576
@@ -3797,6 +3810,41 @@ def test_engineering_review_ledger_status_missing_binding(review_ledger_candidat
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")
+def test_review_retry_replays_original_task_mcp_grant_and_reads(
+    review_ledger_candidates, source_task_mcp, tmp_path, monkeypatch,
+):
+    pytest.importorskip("mcp")
+    state, config, _, start = review_ledger_candidates
+    config["mode"] = "task-mcp"
+    path = "root/correctness"
+
+    def review(prompt):
+        raw = json.dumps({"findings": [], "evidence": [], "limitations": []})
+        if f"Target Leaf: {path} " in prompt and "review_contract_gap" not in prompt:
+            raw = "bad JSON"
+        return {"decision": "approve", "summary": "Reviewed", "artifacts": {"response": raw}}
+
+    run_id = start(1, None, "open", advance=False, reviewer=review)["run_id"]
+    with monkeypatch.context() as initial:
+        broken = _advance_reading_task_mcp(state, run_id, tmp_path, initial)
+    assert "retry" in broken["pending_decision"]["options"]
+    node = broken["node_states"][path]
+    assert node["grant_sha256"]
+    decision = engine.DecisionOptions(expected_decision_id=broken["pending_decision"]["decision_id"], auto_advance=False)
+    engine.decide_run(state, run_id, "retry", decision)
+    done = _advance_reading_task_mcp(state, run_id, tmp_path, monkeypatch)
+    assert done["status"] == "completed", done.get("stop_reason")
+    assert done["node_states"][path]["grant_sha256"] == node["grant_sha256"]
+    assert done["node_states"][path]["last_run_id"] != node["last_run_id"]
+    observed = observer_input.read_incident_projection(state, run_id)
+    assert observed["completeness"] == "verified" and len(observed["attempts"]) == 5
+    original = state.root / "runs" / f"{node['last_run_id']}.scope.json"
+    original.write_bytes(original.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="scope|receipt|digest"):
+        observer_input.read_incident_projection(state, run_id)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux or WSL2")
 def test_engineering_review_ledger_status_preserves_linked_scope(
     review_ledger_candidates, source_task_mcp, capsys, tmp_path, monkeypatch,
 ):
@@ -3861,8 +3909,8 @@ def test_engineering_review_ledger_rejects_first_round_prior_adjudications(revie
         doc["acceptance_report"]["review_ledger"].update(adjudications=forged, states={fid: "dismissed"})
 
     current, = first["acceptance_report"]["review_ledger"]["rounds"]
-    earlier = {**current, "candidate_head": "0" * 40, "reviews": [
-        review for review in current["reviews"] if not review["findings"]
+    earlier = {**current, "candidate_head": "0" * 40, "source_digest": "0" * 64, "reviews": [
+        {**review, "source_digest": "0" * 64} for review in current["reviews"] if not review["findings"]
     ]}
     candidate = {key: value for key, value in current.items() if key != "reviews"}
     with pytest.raises(ValueError, match="Unknown review finding_id"):
@@ -3916,6 +3964,31 @@ def test_engineering_review_ledger_plain_approval_retains_blocker(review_ledger_
     second = start(2, first["run_id"], "disputed")
     assert second["status"] == "awaiting_acceptance"
     assert list(second["acceptance_report"]["review_ledger"]["states"].values()) == ["disputed"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")
+def test_joint_approval_rejects_superseded_and_cleared_peers_atomically(review_ledger_candidates):
+    state, _, _, start = review_ledger_candidates
+    first = start(1, None, "open", dispute=True)
+    rows = [row for review in first["acceptance_report"]["review_ledger"]["rounds"][0]["reviews"] for row in review["findings"]]
+    original, dismissed = [row["finding_id"] for row in rows]
+    terms = {"disposition": "dismissed", "reason": "Caller checks sign", "evidence_ref": "caller.py:1"}
+    decision = engine.DecisionOptions(finding_adjudications=[{"finding_id": dismissed, **terms}])
+    engine.decide_run(state, first["run_id"], "approve", decision)
+    successor = {"file": "src/train.py", "line": 2, "severity": "P1", "trigger": "Empty batch underflows",
+                 "summary": "Still unchecked", "fix": "Validate size", "basis": "unresolved", "origin_id": original}
+    second = start(2, first["run_id"], "open", dispute=True, followup_findings=[successor])
+    history = second["acceptance_report"]["review_ledger"]
+    active, = [key for key, value in history["states"].items() if value == "open"]
+    run_id = second["run_id"]
+    for stale, error in ((original, "superseded"), (dismissed, "already cleared")):
+        group = {"finding_ids": [active, stale], **terms}
+        opts = engine.DecisionOptions(expected_decision_id=second["pending_decision"]["decision_id"], finding_adjudications=[group])
+        with pytest.raises(ValueError, match=error):
+            engine.decide_run(state, run_id, "approve", opts)
+        after = engine.inspect_run(state, run_id)
+        assert not after["decision_history"] and after["pending_decision"] == second["pending_decision"]
+        assert after["acceptance_report"] == second["acceptance_report"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux review receipt replay")

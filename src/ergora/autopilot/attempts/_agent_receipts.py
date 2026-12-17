@@ -518,10 +518,17 @@ def verify_workspace_artifact_reads(
 
 
 def _verify_leaf_provenance(
-    run_dir: Path, run: dict[str, Any], path: str, binding: dict[str, Any], dispatch_round: int,
+    run_dir: Path,
+    run: dict[str, Any],
+    path: str,
+    binding: dict[str, Any],
+    dispatch_round: int,
+    *,
+    replaced_review: bool = False,
 ) -> dict:
+    verify = _provenance.replaced_review_provenance if replaced_review else _provenance.build_leaf_provenance_entry
     try:
-        return _provenance.build_leaf_provenance_entry(
+        return verify(
             run_dir, run, path, _provenance.binding_identity(binding), target_round=dispatch_round,
         )
     except (OSError, ValueError) as error:
@@ -564,18 +571,25 @@ def _bind_review(run: dict, receipt: dict, response: str | None, provenance: dic
         observation = ledger.observation(response, {
             "source_digest": packet["packet_sha256"], "manifest_digest": run["manifest_digest"],
             "reviewer_instance": path, "run_id": receipt["agent_run_id"], "result_sha256": receipt["result_sha256"],
-        }, verdict)
+        }, verdict, allowed_axes=findings.leaf_axes(run, path))
         observation["effort"] = provenance["effective_effort"]
         observation["provenance"] = _provenance.review_route(run, provenance)
         try:
             check_review_entry(observation)
         except ValueError:
-            receipt["review_contract_gap"] = True
+            receipt.update(review_contract_gap=True, review_contract_diagnostic={"kind": "ledger_entry_invalid"})
         else:
             receipt["review_observation"] = observation
 
 
-def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceipt:
+def _receipt_control(state: State, original: dict, supplied: dict) -> Path:
+    # Absolute receipts bind to the control directory that issued them.
+    if Path(original.get("inventory_root") or "").is_absolute():
+        return Path(original.get("input_path") or supplied["path"]).parent.parent
+    return state.root
+
+
+def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: bool = False) -> VerifiedLeafReceipt:
     path = leaf["path"]
     if "capability" in leaf:
         raise ReceiptVerificationError(path, "declares a tool capability where an Agent receipt is required")
@@ -585,10 +599,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
     observed = _inspect_original(state, run["project"], run_id, path)
     supplied = _verified_input(observed, run, leaf, node)
     _verify_provenance(observed["run"], run, path)
-    control = state.root
-    if Path(observed["run"].get("inventory_root") or "").is_absolute():
-        # Absolute receipts bind to the control directory that issued them.
-        control = Path(observed["run"].get("input_path") or supplied["path"]).parent.parent
+    control = _receipt_control(state, observed["run"], supplied)
     run_dir = control / "autopilot" / "runs" / run["run_id"]
     _verify_backend_evidence(state, observed, (run_id, path))
     dispatch_round, task = read_bound_leaf_task(supplied, run, leaf, node.get("completed_round"), run_dir)
@@ -635,7 +646,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict) -> VerifiedLeafReceip
         if reads := verified["coverage"].get("optional_references_read"):
             scope["optional_references_read"] = reads
     binding = observed["run"].get("binding") or {}
-    provenance = _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round)
+    provenance = _verify_leaf_provenance(run_dir, run, path, binding, dispatch_round, replaced_review=replaced_review)
     if any(key not in observed["run"] or observed["run"][key] != provenance[key]
            for key in ("requested_effort", "effective_effort")):
         raise ReceiptVerificationError(path, "Native effort differs from the admitted leaf binding")

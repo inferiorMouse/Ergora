@@ -20,7 +20,7 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
-from ergora.autopilot.attempts import _agent_receipts, _routing, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _receipts, _routing, tool_nodes
 from ergora.autopilot.coordination import _review_planning, _scheduler, observer_input
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _snapshots, _sources, _views
 from ergora.autopilot.policy import _isolation_hints, benchmark, profiles, slice_metrics
@@ -44,7 +44,7 @@ from ergora.autopilot.policy._types import (
     StartOptions,
 )
 from ergora.autopilot.prompts import _capacity, _feedback, _project_skills
-from ergora.autopilot.settlement import _decisions, _preverify, _progression
+from ergora.autopilot.settlement import _acceptance, _decisions, _preverify, _progression
 from ergora.autopilot.state import _checkpoints, _events, _evidence, _owner_receipts, _projections, _records, _store
 from ergora.autopilot.state._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
@@ -67,6 +67,8 @@ from ergora.storage.assets import (
 from ergora.storage.state import State, now
 
 verified_review_history = _review_planning.verified_review_history
+summarize_review_outcome = _acceptance.summarize_review_outcome
+format_review_outcome = _acceptance.format_review_outcome
 AdvanceInProgress = _scheduler.AdvanceInProgress
 is_leaf_retry_eligible = _scheduler.is_leaf_retry_eligible
 resolve_checkpoint_target = _checkpoints.resolve_checkpoint_target
@@ -230,7 +232,7 @@ def _apply_runtime_checkpoint_overrides(
 
 
 def _resolve_workflow(
-    state: State, config: dict, preset_map: dict[str, dict], workflow_id: str | None,
+    state: State, config: dict, preset_map: dict[str, dict], workflow_id: str | None, installed: list[dict],
 ) -> tuple[str, str, str | None]:
     workflow_name = tiering.ENGINEERING_PRESET if workflow_id else config["workflow"]
     workflow_version = config["workflow_version"]
@@ -242,12 +244,11 @@ def _resolve_workflow(
         if workflow_version is not None and (requested_id, workflow_version) != (root_id, root_version):
             raise ValueError(f"workflow_version pins {requested_id}@{workflow_version}, "
                              f"but preset {workflow_name!r} selected {root_id}@{root_version}")
-        installed = {(item["id"], item["version"]) for item in workflow_definitions.definitions(state)}
-        if (root_id, root_version) not in installed:
+        if not any((item["id"], item["version"]) == (root_id, root_version) for item in installed):
             workflow_definitions.install_preset(state, workflow_name)
         return root_id, root_version, workflow_name
 
-    matches = [item for item in workflow_definitions.definitions(state) if item["id"] == workflow_name]
+    matches = [item for item in installed if item["id"] == workflow_name]
     if workflow_version is not None:
         exact = [item for item in matches if item["version"] == workflow_version]
         if not exact:
@@ -658,7 +659,7 @@ def _admit_slice_policy(admission: dict, config: dict, project: dict, context: d
             workspace = admission.get("workspace_dir")
             ws_rollback.verify_commit_exists(Path(workspace or project["repo"]), base, label="review_base")
             if workspace and (advisory := slice_metrics.preflight_advisory(
-                lambda args: ws_identity._run_git_bytes(Path(workspace), args), policy=policy,
+                lambda args: ws_identity.run_git_bytes(Path(workspace), args), policy=policy,
                 head=context.get("workspace_baseline_head"),
                 instance=next((leaf["path"] for leaf in leaves if graph_contracts.is_workspace_writer_leaf(leaf)), None),
             )):
@@ -829,8 +830,9 @@ def _prepare_start_admission(
     state: State, config: dict[str, Any], project: dict[str, Any], opts: StartOptions, staging: ExitStack,
 ) -> dict[str, Any]:
     preset_map = workflow_definitions.presets_by_id()
-    review = _review_planning.select(state, config, opts, preset_map)
-    root_id, root_version, preset_id = _resolve_workflow(state, config, preset_map, review.workflow_id)
+    installed = workflow_definitions.definitions(state)
+    review = _review_planning.select(state, config, opts, preset_map, installed)
+    root_id, root_version, preset_id = _resolve_workflow(state, config, preset_map, review.workflow_id, installed)
     root_doc = workflow_definitions.get(state, root_id, root_version, material=True)
     definition = root_doc["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
@@ -1324,10 +1326,6 @@ def _prepare_advance_context(
         raise ValueError("Owner-backed dispatch requires the native runner")
     _grants.external_context(run_dir, run["initial_context"], verify=True)
     _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
-    if run["status"] == "running" and any(
-        entry["phase"] == "after" and entry["action"] == "approve" for entry in run["decision_history"]
-    ):
-        _provenance.verify_decision_history(run, _events._iter_events(run_dir))
     _progression.verify_benchmark_history(state, run_dir, run)
     return ExecContext(state, run_dir, leaf_runner, clock, on_event)
 
@@ -1592,6 +1590,17 @@ def append_note(
         return _store.save_run_state(directory, run, changes=[("operator_note_added", details)], on_event=on_event)
 
 
+def _verify_decision_inputs(ctx: ExecContext, run: dict, action: str) -> None:
+    if "owner_clock" in run and ctx.leaf_runner is not None:
+        raise ValueError("Owner-backed decisions require the native runner")
+    if action != "abort":
+        if _receipts.requires_review_journal(run):
+            _receipts.verify_decision_receipts(ctx.run_dir, run, custom_runner=ctx.leaf_runner is not None)
+        _grants.external_context(ctx.run_dir, run["initial_context"], verify=True)
+        _progression.verify_benchmark_history(ctx.state, ctx.run_dir, run)
+    _checkpoints.require_checkpoint_clock(run, ctx.clock)
+
+
 def _decide_run_locked_once(
     ctx: ExecContext,
     run_id: str,
@@ -1602,16 +1611,22 @@ def _decide_run_locked_once(
     action = request.action
     with _store.state_lock(ctx.run_dir):
         _, run = _store.load_run_state(ctx.state, run_id)
-        if "owner_clock" in run and opts.leaf_runner is not None:
-            raise ValueError("Owner-backed decisions require the native runner")
-        if action != "abort":
-            _grants.external_context(ctx.run_dir, run["initial_context"], verify=True)
-            _progression.verify_benchmark_history(ctx.state, ctx.run_dir, run)
-        _checkpoints.require_checkpoint_clock(run, opts.clock)
+        _verify_decision_inputs(ctx, run, action)
         expected_id = opts.expected_decision_id
         if opts.require_pending:
             _require_pending_id(run, action, expected_id)
         entry = next((item for item in run["decision_history"] if item["decision_id"] == expected_id), None)
+        target = entry or run.get("pending_decision")
+        # Let the normal pending and replay checks report conflicts before looking up a ledger.
+        if request.finding_adjudications and target is not None and (entry is None or entry.get("action") == "approve"):
+            if expected_id is not None and expected_id != target.get("decision_id"):
+                raise AutopilotConflictError(f"Stale or duplicate decision_id {expected_id!r}")
+            if target.get("node") != profiles.FINAL_ACCEPT_GATE or target.get("phase") != "after":
+                raise ValueError("Only final approval can record finding adjudications")
+            # History verifies the ledger against native results and the ordered decision journal.
+            # Replays must check targets against the state immediately before this final decision.
+            rounds, _ = verified_review_history(ctx.state, run)
+            request = request.bind_adjudications(rounds, run["initial_context"].get("prior_adjudications", ()))
         if entry is None:
             run, entry = _commit_pending_decision(
                 ctx, run, request, expected_id, preverified_captures=preverified_captures,
@@ -1686,17 +1701,20 @@ def decide_run(
         directory, snapshot = _store.load_run_state(state, run_id)
         ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds)
         preverified_captures: dict[str, Any] | None = None
-        if (
-            action in ("approve", "extend")
-            and isinstance(snapshot.get("pending_decision"), dict)
-            and snapshot["pending_decision"].get("kind") == "final_acceptance"
-        ):
+        final = (snapshot.get("pending_decision") or {}).get("kind") == "final_acceptance"
+        if final and action in ("approve", "extend", "retry"):
             preverified_captures = _preverify.preverify_round_workspace_evidence(ctx, snapshot, snapshot.get("leaves", ()))
         try:
             run, resumable = _decide_run_locked_once(ctx, run_id, request, opts, preverified_captures)
             break
         except _preverify.PreverifyStaleError:
             continue
+        except _records.StaleEpochError:
+            # A competing process may have committed this card before journal verification or write.
+            # Only reload an explicit review decision. Revalidate its receipts and canonical request.
+            review_retry = action == "retry" and (final or _receipts.has_review_retry(snapshot))
+            if not opts.expected_decision_id or not (request.finding_adjudications or review_retry):
+                raise
     if run is None or ctx is None:
         raise AutopilotConflictError(f"Autopilot run {run_id} evidence changed concurrently during decide_run")
     if resumable and opts.auto_advance:
@@ -1745,12 +1763,15 @@ def list_runs(state: State, *, project_id: str | None = None) -> list[dict[str, 
     """List valid recorded Autopilot runs, newest first, skipping corrupted entries safely."""
     rows: list[dict[str, Any]] = []
     for run in _store.list_runs(state, project_id):
+        summary = summarize_review_outcome(run)
         rows.append({
             "run_id": run["run_id"],
             "project": run["project"],
             "profile_name": run["profile_name"],
             "workflow": workflow_label(run["workflow"]),
             "status": run["status"],
+            "all_reviews_approved": summary["all_reviews_approved"],
+            "review_outcome": summary["review_outcome"],
             "round": run["round"],
             "pending_node": run["pending_decision"]["short_node"] if run["pending_decision"] else None,
             "created_at": run["created_at"],

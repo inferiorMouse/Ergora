@@ -261,6 +261,8 @@ def _verify_live_run_for_handoff(
 ) -> tuple[_handoff_acceptance._VerifiedRunAcceptance, list[dict[str, Any]], str]:
     safe_run_id = run_dir.name
     _grants.external_context(run_dir, run["initial_context"], verify=True)
+    if _receipts.requires_review_journal(run):
+        _receipts.verify_decision_receipts(run_dir, run)
     approval = _handoff_acceptance.handoff_approval(run, safe_run_id)
     report = approval.report
     trust = _handoff_acceptance._verify_evidence_trust_for_handoff(run, report, safe_run_id)

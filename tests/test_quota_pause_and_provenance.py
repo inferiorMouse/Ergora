@@ -1840,16 +1840,14 @@ class TestAdversarialReviewRegressions:
         ctx = ExecContext(state, run_dir)
 
         gen_before = _preverify._native_agent_row_generation(ctx, "p2-gen", review_run_id)
-        assert gen_before is not None
-        assert "binding" in gen_before
-        assert "telemetry_sha256" in gen_before
-        assert gen_before["binding"]["tool"] == "codex"
-        assert isinstance(gen_before["telemetry_sha256"], str) and len(gen_before["telemetry_sha256"]) == 64
 
         with state.connect() as db:
             row = db.execute("SELECT document FROM agent_runs WHERE id=?", (review_run_id,)).fetchone()
             assert row is not None
             orig = json.loads(row[0])
+            assert gen_before == canonical_sha256(orig)
+            assert orig["binding"]["tool"] == "codex"
+            assert isinstance(orig["telemetry_sha256"], str) and len(orig["telemetry_sha256"]) == 64
             mutated = {**orig, "telemetry_sha256": "0" * 64}
             db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(mutated), review_run_id))
             db.commit()

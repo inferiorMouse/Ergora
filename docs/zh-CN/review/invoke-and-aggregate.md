@@ -65,11 +65,11 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
   --prior-review PREVIOUS_RUN_ID
 ```
 
-在同一项目选择新候选，保持原始需求、比较基线和验证范围不变。提供上轮自动驾驶运行 ID。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。
+提供上轮自动驾驶运行 ID 和同一项目的新材料包，保持原始需求、比较基线和验证范围不变。补充证据后，只要材料包的 `source_digest` 改变，即使候选 HEAD 未变也可复核。系统拒绝本次审查链已使用的摘要。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。
 
-内置工程审查工作流直接在根定义中声明 `"response_contract": "engineering-review-v1"`，将结构化响应合同冻结进每次运行的清单，不受后续目录升级影响。自定义工作流可在根定义中声明同一字段。复核保留每个未解决 P0/P1 的负责节点。内置工作流从初筛或配对审查转为专家复核时，各维度的专家接收对应问题。命令行同时显示维度、原审查者、运行和问题 ID。自定义工作流保留自己的审查者身份。自动验收要求每个历史阻断问题均经审查者核实，或由操作人在先前运行的最终批准中裁决。
+内置工程审查工作流声明 `"response_contract": "engineering-review-v1"`。声明响应合同的工作流至少要有一个直属 Agent。编译时，合同绑定到每个直属 Agent 叶节点。嵌套工作流各自声明合同。工具和未绑定的 Agent 无需遵循工程审查合同。复核保留每个未解决 P0/P1 的负责节点。内置工作流从初筛或配对审查转为专家复核时，各维度的专家接收对应问题。命令行同时显示维度、原审查者、运行和问题 ID。自定义工作流保留自己的审查者身份。自动验收要求每个历史阻断问题均经审查者核实，或由操作人在先前运行的最终批准中裁决。
 
-用 `ergora workflow autopilot status RUN_ID --format human` 查看准确标识。在最终批准时，用 `dismissed` 排除误报，或用 `accepted-risk` 接受已知风险。此操作会批准本次运行，保留原始审查结论，未列出的阻断问题留待下一候选复核。测量采纳仍要求合格证据和独立批准。
+用 `ergora workflow autopilot status RUN_ID --format human` 查看准确标识。在最终批准时，用 `dismissed` 排除误报，或用 `accepted-risk` 接受已知风险。此操作会批准本次运行，保留原始审查结论，未列出的阻断问题留待后续复核。即使操作人已裁决全部阻断问题，人工验收的运行仍可同时显示 `completed` 和 `all_reviews_approved=false`。使用结果前请核对审查结论和各条裁决。测量采纳仍要求合格证据和独立批准。
 
 ```sh
 ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
@@ -78,7 +78,16 @@ ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
 
 把 `FINDING_ID` 换成完整小写摘要。可重复使用 `--adjudicate`，也可用 `--adjudicate-file PATH` 传入不超过 65,536 字节的 JSON 数组。每次批准最多裁决 64 个不同的 P0/P1。可选的 `actor` 默认为 `operator`。下一轮核对决策日志并保留来源运行、决策标识和时间。简报只为仍有阻断问题或本轮未清 P2 的审查保留原始证据。
 
-上报 P0/P1 前，先根据保护条件和调用方尝试反证。每个阻断问题都需写明非空白的 `trigger`，P2 可省略。精确展示分组保留不同触发条件。响应有误时保留异议和可用条目，并阻止验收。
+联合裁决前请逐条核对。可读状态会提示同一文件中规范化后符号或补丁块完全相同的问题。没有锚点时，文件和行号必须相同，存在冲突符号时取消该行提示。相邻行仅供浏览。复制建议中的标识，并将示例理由和证据替换为实际内容。
+
+```sh
+ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+  --adjudicate '{"finding_ids":["FIRST_ID","SECOND_ID"],"disposition":"dismissed","reason":"两个调用方都拒绝空输入","evidence_ref":"caller.py:12-24"}'
+```
+
+每项使用一个 `finding_id` 或含 2 至 64 个不同标识的 `finding_ids`。联合裁决必须提供当前显示的决策 ID。可选的 `cluster_id` 会校验整组标识，改动成员后请移除此校验值。整次提交合计最多 64 个标识。任一重复、过期、已被替代、已清除或非阻断的目标都会导致整次提交被拒绝。系统逐条记录裁决，保留原审查者和维度。HTTP 最终批准请求可通过 `finding_adjudications` 传入相同数组，并可用 `slice_budget_waiver` 说明豁免理由。
+
+上报 P0/P1 前，先根据保护条件和调用方尝试反证。每个阻断问题都需写明非空白的 `trigger` 和 `fix`，P2 可省略两项。单维度审查可省略 `axis`，配对审查和初筛必须为每项填写规范维度。精确展示分组保留不同触发条件。响应有误会阻止验收。检查和重试方法见[审查恢复](../operations/autopilot.md#路由与恢复审查叶节点)。
 
 在 `artifacts.response` 的 `dispositions` 中逐一回应分派的未解决阻断问题，每项提供 `finding_id`、`state` 和非空的 `evidence_refs`。审查者只能通过 `verified` 解除阻断。不得对已裁决的问题再次提交处置。如需升级，须提交新问题，提供 `origin_id`、`basis: new-evidence` 和范围内的决定性证据。已声称修复但未核实时用 `fixed`，其余 `open`、`disputed`、`deferred` 也保持阻断。再次上报未解决的阻断问题时，用 `basis: unresolved` 和当前 `origin_id`，同一来源仅可使用一次。新问题取代原问题。核实或裁决时，沿 `superseded_by` 找到当前标识，不得对 `superseded` 问题返回处置。修复引起的回归或范围内的新决定性证据分别用 `regression` 或 `new-evidence`，并填写 `justification`、`contract_violation`、`material_consequence` 和 `evidence_refs`。关联的 P2 升级必须有新证据。审查者不执行修复命令。
 

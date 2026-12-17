@@ -524,6 +524,27 @@ function statusBadge(value) {
   return badge(String(value || "unknown"), autopilotStatusTone(value));
 }
 
+function reviewBadge(run, compact = false) {
+  switch (run.review_outcome) {
+    case "completed_unapproved": {
+      const manual = run.acceptance_source === "human_final_accept" ? " (manual acceptance)" : "";
+      return badge(compact ? "UNAPPROVED" : "审查未通过 / reviews NOT approved" + manual, "amber");
+    }
+    case "contract_gap":
+      return badge(compact ? "CONTRACT GAP" : "审查回复不完整 / Review contract gap", "amber");
+    case "changes_requested":
+      return badge(compact ? "CHANGES" : "要求修改 / Changes requested", "amber");
+    case "all_approved":
+      return badge(compact ? "APPROVED" : "必需审查已通过 / Required reviews approved", "green");
+    case "advisory_only":
+      return badge(compact ? "ADVISORY" : "仅建议 / Advisory reviews only", "gray");
+    case "no_reviewers":
+      return badge(compact ? "NO REVIEWS" : "无审查者 / No reviewers", "gray");
+    default:
+      return null;
+  }
+}
+
 function syncCheckpointDefaults(run) {
   if (!run) return;
   const targets = [...(run.leaves || []).map((leaf) => leaf.short_path), "final_accept"];
@@ -1123,12 +1144,9 @@ function renderDecisionCard(container, expectedScope, run) {
           node(
             "div",
             { className: "autopilot-inline-badges" },
-            badge(
-              run.acceptance_report.all_reviews_approved
-                ? "所有独立审查已通过 / All Reviews Approved"
-                : "存在未通过或未明确结论的审查 / Review Attention Needed",
-              run.acceptance_report.all_reviews_approved ? "green" : "amber",
-            ),
+            reviewBadge(run) ?? (!run.acceptance_report.all_reviews_approved || pending.all_reviews_approved === false
+              ? badge("审查需关注 / Review needs attention", "amber")
+              : null),
             badge(`Manifest ${short(run.acceptance_report.manifest_digest)}`, "gray"),
             cleanText(run.acceptance_report.evidence_trust_level)
               ? badge(
@@ -1203,6 +1221,12 @@ function renderDecisionCard(container, expectedScope, run) {
         disabled: viewState.busy || !allowed.has("revise"),
         "data-autopilot-decide": "revise",
       }),
+      allowed.has("retry")
+        ? button("重试 / Retry", () => submitDecision("retry"), "secondary", {
+            disabled: viewState.busy,
+            "data-autopilot-decide": "retry",
+          })
+        : null,
       button("✕ 中止运行 / Abort", () => submitDecision("abort"), "secondary danger", {
         disabled: viewState.busy || !allowed.has("abort"),
         "data-autopilot-decide": "abort",
@@ -1508,7 +1532,7 @@ function renderRunDetail(container, expectedScope, run) {
           `${run.project} · ${workflowLabel}@${run.workflow?.version || ""} · Goal: ${run.initial_context?.goal || "—"}`,
         ),
       ),
-      statusBadge(run.status),
+      node("div", { className: "autopilot-inline-badges" }, statusBadge(run.status), reviewBadge(run)),
     ),
     run.stop_reason ? node("div", { className: "info-bar" }, `原因 / Reason: ${run.stop_reason}`) : null,
     metrics,
@@ -1589,7 +1613,7 @@ function renderRunsDashboardSection(container, expectedScope) {
               "div",
               { className: "autopilot-card-head" },
               node("strong", { className: "mono" }, item.run_id),
-              statusBadge(item.status),
+              node("div", { className: "autopilot-inline-badges" }, statusBadge(item.status), reviewBadge(item, true)),
             ),
             node(
               "div",

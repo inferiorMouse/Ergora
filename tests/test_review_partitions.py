@@ -185,7 +185,7 @@ def test_oversized_binary_probe_preserves_plan_and_peer_metrics(tmp_path, monkey
     monkeypatch.setattr(GitMaterials, "read", bounded)
     data = _plan(repo, base, head, tmp_path / "plan")
     assert {c["new_path"]: c["category"] for c in data["changes"]} == {"large.bin": "binary", "main.py": "prod_code"}
-    row = slice_metrics.change_metrics(lambda args: ws_identity._run_git_bytes(repo, args, max_bytes=65536),
+    row = slice_metrics.change_metrics(lambda args: ws_identity.run_git_bytes(repo, args, max_bytes=65536),
                                        start=base, baseline=base, head=head)["round"]
     assert (row["status"], row["files"], row["binary_files"], row["prod_changed"]) == ("ok", 2, 1, 1)
     assert row["limitations"] == ["binary_line_counts_unavailable"]

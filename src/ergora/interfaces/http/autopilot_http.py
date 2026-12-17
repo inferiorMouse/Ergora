@@ -10,13 +10,13 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from ergora.autopilot import supervisor
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.policy import profiles
 from ergora.interfaces.http.http_models import Payload
-from ergora.review import packets
+from ergora.review import ledger, packets
 from ergora.storage.state import State
 
 
@@ -73,7 +73,14 @@ class DecideRunPayload(AutopilotPayload):
     to_round: int | None = None
     fallback_backend: str | None = Field(default=None, min_length=1, max_length=64)
     fallback_model: str | None = Field(default=None, min_length=1, max_length=256)
+    finding_adjudications: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=ledger.MAX_ADJUDICATIONS)
+    slice_budget_waiver: str | None = Field(default=None, min_length=1, max_length=4096)
     advance: bool = False
+
+    @field_validator("finding_adjudications")
+    @classmethod
+    def validate_selectors(cls, value: list[dict] | None) -> list[dict] | None:
+        return list(ledger.adjudication_selectors(value)) if value is not None else None
 
 
 class CheckpointPayload(AutopilotPayload):
@@ -120,6 +127,7 @@ def _parse_inline_content(content: str, fmt: str) -> dict[str, Any]:
 def _run_payload(state: State, run: dict[str, Any], *, event_limit: int = 100) -> dict[str, Any]:
     return {
         **run,
+        **(engine.summarize_review_outcome(run) if run.get("acceptance_report") else {}),
         "events": engine.read_recent_run_events(state, str(run["run_id"]), limit=event_limit),
     }
 
@@ -251,6 +259,8 @@ def _register_run_routes(router: APIRouter, state: State) -> None:
                         to_round=body.to_round,
                         fallback_backend=body.fallback_backend,
                         fallback_model=body.fallback_model,
+                        finding_adjudications=body.finding_adjudications,
+                        slice_budget_waiver=body.slice_budget_waiver,
                     ),
                     carryover_blockers=body.carryover_blockers,
                 ),

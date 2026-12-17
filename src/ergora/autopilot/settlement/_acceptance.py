@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from typing import Any
 
 from ergora.autopilot.attempts import _agent_receipts, _completion, _routing
 from ergora.autopilot.inputs import _admission, _provenance
-from ergora.autopilot.policy import _control_flow
+from ergora.autopilot.policy import _control_flow, profiles
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _preverify
 from ergora.autopilot.state import _store
@@ -15,7 +16,167 @@ from ergora.autopilot.state._rounds import trial_exclusion, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.graph.kernel import RoundPlan
-from ergora.review import findings, tiering
+from ergora.review import findings, ledger, tiering
+from ergora.storage.assets import canonical_json_bytes
+
+
+def _current_review_report(run: dict) -> dict | None:
+    if run.get("kind") == "autopilot-execution-handoff":
+        acceptance = run.get("acceptance")
+        return acceptance if isinstance(acceptance, dict) and acceptance.get("verdict") == "accepted" else None
+    report = run.get("acceptance_report")
+    if not isinstance(report, dict) or type(run.get("round")) is not int or type(report.get("round")) is not int:
+        return None
+    if run["round"] < 1 or run["round"] != report["round"]:
+        return None
+    version = report.get("schema_version", 1)
+    if type(version) is not int or version != 1 or report.get("verdict", "accepted") != "accepted":
+        return None
+    if any(report.get(key) != run.get(key) for key in ("run_id", "project", "manifest_digest")):
+        return None
+    return report
+
+
+def _review_acceptance(run: dict, report: dict) -> tuple[str | None, list[dict]]:
+    if run.get("kind") == "autopilot-execution-handoff":
+        source = report.get("source")
+        return (source if source in ("human_final_accept", "auto_accept") else None), []
+    if run.get("status") != "completed":
+        return None, []
+    approvals = _completion.final_approvals(run) if run.get("decision_history") else []
+    if approvals:
+        return "human_final_accept", [item for entry in approvals for item in entry.get("finding_adjudications", ())]
+    gate = run.get("checkpoints", {}).get(profiles.FINAL_ACCEPT_GATE, {})
+    if gate.get("mode") == "auto" and (report["all_reviews_approved"] or not report["review_verdicts"]):
+        return "auto_accept", []
+    return None, []
+
+
+def _review_decision_counts(run: dict, report: dict) -> tuple[str | None, int | None]:
+    try:
+        source, decisions = _review_acceptance(run, report)
+        history = report.get("review_ledger")
+        if history:
+            return source, ledger.unresolved_blocker_count(history, decisions)
+        # A handoff or incomplete review may expose dissent without a countable ledger.
+        unknown = any(item.get("review_contract_gap") or item.get("verdict") != "approve" for item in report["review_verdicts"])
+        return source, None if unknown else 0
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # A broken journal cannot establish blocker clearance. Keep recorded dissent visible.
+        return None, None
+
+
+def _ledger_reviews_match(run: dict, rows: list[dict], history: dict) -> bool:
+    expected = [(row["node"], row["agent_run_id"], row["output_sha256"], row["verdict"]) for row in rows]
+    carried = run["admission"].get("carried_review_axes", {})
+    for path, carry in sorted(carried.items()):
+        source = carry["prior_observation"]
+        expected.append((path, source["run_id"], source["result_sha256"], source["verdict"]))
+    observed = [(item["reviewer_instance"], item["run_id"], item["result_sha256"], item["verdict"])
+                for item in history["rounds"][-1]["reviews"]]
+    return observed == expected
+
+
+def _contract_rows(report: dict) -> list[dict]:
+    # Handoff summaries carry verified reviewer votes without the original leaf results.
+    return report.get("leaf_results", report.get("review_verdicts", []))
+
+
+def _blocking_contract_rows(report: dict) -> list[dict]:
+    required = [row for row in report.get("review_verdicts", ()) if row.get("review_requirement", "required") == "required"]
+    non_reviewers = [row for row in report.get("leaf_results", ()) if row.get("role") != "reviewer"]
+    return [*required, *non_reviewers]
+
+
+def _review_evidence_matches(run: dict, report: dict) -> bool:
+    """Check the report against available in-memory attempt identities without reopening files."""
+    pending = run.get("pending_decision")
+    if isinstance(pending, dict) and pending.get("node") == profiles.FINAL_ACCEPT_GATE and (
+        pending.get("round") != run["round"] or pending.get("all_reviews_approved") is not report["all_reviews_approved"]
+    ):
+        return False
+    try:
+        if any("review_contract_diagnostic" in row and (
+            row.get("review_contract_gap") is not True or not isinstance(row["review_contract_diagnostic"], dict)
+        ) for row in _contract_rows(report)):
+            return False
+        if "leaf_results" not in report and "node_states" not in run and "leaves" not in run:
+            return True
+        leaves = _completion.report_leaves(run, run["leaves"], report=report)
+        rows = report["leaf_results"]
+        for leaf, row in zip(leaves, rows, strict=True):
+            node = run["node_states"][leaf["path"]]
+            if (row["node"] != leaf["path"] or row["short_node"] != leaf["short_path"] or row["role"] != leaf["role"]
+                    or row["status"] != "completed" or node["status"] != "completed"
+                    or row["agent_run_id"] != node["last_run_id"] or row["input_digest"] != node["last_input_digest"]
+                    or row["output_sha256"] != node["output_sha256"] or row["verdict"] != node["verdict"]):
+                return False
+        expected = _completion.review_verdicts(run, {leaf["path"]: leaf for leaf in leaves}, rows)
+        return (report["all_reviews_approved"] is _completion.review_outcome(expected, rows).approved
+                and canonical_json_bytes(report["review_verdicts"]) == canonical_json_bytes(expected)
+                and ("review_ledger" not in report or _ledger_reviews_match(run, rows, report["review_ledger"])))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return False
+
+
+def summarize_review_outcome(run: dict) -> dict[str, Any]:
+    """Project current report evidence for display only, including verified handoff acceptance."""
+    summary: dict[str, Any] = {
+        "review_outcome": None, "all_reviews_approved": None, "acceptance_source": None,
+        "required_approve": 0, "required_request_changes": 0, "advisory_request_changes": 0,
+        "contract_gap": 0, "unresolved_blockers": 0,
+    }
+    report = _current_review_report(run)
+    if report is None or type(report.get("all_reviews_approved")) is not bool:
+        return summary
+    reviews = report.get("review_verdicts")
+    if not isinstance(reviews, list) or not all(isinstance(item, dict) for item in reviews) or not _review_evidence_matches(run, report):
+        return summary
+    required = [item for item in reviews if item.get("review_requirement", "required") == "required"]
+    blocking_gaps = sum(findings.contract_gap(row) for row in _blocking_contract_rows(report))
+    gaps = sum(findings.contract_gap(row) for row in _contract_rows(report))
+    approved = report["all_reviews_approved"]
+    if approved and (blocking_gaps or not required or any(item.get("verdict") != "approve" for item in required)):
+        return summary
+    summary.update(
+        all_reviews_approved=approved, contract_gap=gaps,
+        required_approve=sum(item.get("verdict") == "approve" and not item.get("review_contract_gap") for item in required),
+        required_request_changes=sum(item.get("verdict") == "request-changes" for item in required),
+        advisory_request_changes=sum(item.get("review_requirement") == "advisory" and item.get("verdict") == "request-changes"
+                                     for item in reviews),
+    )
+    if blocking_gaps:
+        return {**summary, "review_outcome": "contract_gap", "unresolved_blockers": None}
+    summary["acceptance_source"], summary["unresolved_blockers"] = _review_decision_counts(run, report)
+    if not reviews:
+        outcome = "no_reviewers"
+    elif not required:
+        outcome = "advisory_only"
+    elif approved:
+        outcome = "all_approved"
+    elif run.get("status") == "completed" or run.get("kind") == "autopilot-execution-handoff":
+        outcome = "completed_unapproved"
+    else:
+        outcome = "changes_requested" if summary["required_request_changes"] else None
+    return {**summary, "review_outcome": outcome}
+
+
+def format_review_outcome(summary: dict) -> str:
+    """Shared text for the CLI, Supervisor and TUI."""
+    label = {
+        "completed_unapproved": "NOT APPROVED", "changes_requested": "changes requested",
+        "contract_gap": "contract gap", "no_reviewers": "no reviewers", "advisory_only": "advisory only",
+        "all_approved": "approved",
+    }.get(summary.get("review_outcome") or "")
+    if label is None:
+        return ""
+    details = [f"all_reviews_approved={str(summary['all_reviews_approved']).lower()}"]
+    if source := summary.get("acceptance_source"):
+        details.append("manual acceptance" if source == "human_final_accept" else "automatic acceptance")
+    for key in ("required_approve", "required_request_changes", "advisory_request_changes", "contract_gap", "unresolved_blockers"):
+        if summary.get(key):
+            details.append(f"{key}={summary[key]}")
+    return f"{label} ({'; '.join(details)})"
 
 
 def _acceptance_leaf_entry(
@@ -50,7 +211,8 @@ def _acceptance_leaf_entry(
     if receipt is None or error is not None:
         return {**row, "status": "unverified", "verdict": None,
                 "summary": f"Original receipt verification failed for {path}: {error}"}, None, False
-    fields = ("trial", "advisory_observations", "outcome_reason", "evidence_incomplete", "review_contract_gap", "review_observation")
+    fields = ("trial", "advisory_observations", "outcome_reason", "evidence_incomplete",
+              "review_contract_gap", "review_contract_diagnostic", "review_observation")
     row.update({k: receipt[k] for k in fields if k in receipt})
     if "capability" in leaf:
         return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, None, False
@@ -70,13 +232,53 @@ def _acceptance_leaf_row(
     return row
 
 
-def _receipt_failure(report: dict) -> str | None:
-    if failure := _completion.review_outcome(report.get("review_verdicts", ()), report["leaf_results"]).failure:
-        return failure
+def _integrity_failure(report: dict) -> str | None:
+    leaf_failure = next((row["summary"] for row in report["leaf_results"] if row["status"] != "completed"), None)
+    if leaf_failure is not None:
+        return leaf_failure
+    for row in report.get("review_verdicts", ()):
+        if (row.get("review_requirement", "required") == "required"
+                and not findings.contract_gap(row)
+                and row.get("verdict") not in ("approve", "request-changes")):
+            return "Missing required reviewer verdict"
     acc = report.get("acceptance_command")
     if isinstance(acc, dict) and acc.get("integrity_errors"):
         return f"Host acceptance_command evidence could not be verified: {'; '.join(acc['integrity_errors'])}"
     return report.get("host_check_failure")
+
+
+def _receipt_failure(report: dict) -> str | None:
+    for row in _blocking_contract_rows(report):
+        if findings.contract_gap(row):
+            detail = json.dumps(row.get("review_contract_diagnostic", {}), sort_keys=True, separators=(",", ":"))
+            return f"Incomplete or contradictory engineering review response at {row['node']} {detail}"
+    return _integrity_failure(report)
+
+
+def retryable_review_gaps(run: dict, report: dict) -> list[str]:
+    """Select an entire safe retry set. A completed consumer cannot keep a replaced input."""
+    if ("owner_clock" in run or run.get("reconciliation") is not None or _store.active_in_flight_list(run)
+            or "settlement" in run or _integrity_failure(report) is not None):
+        return []
+    gaps = {row["node"] for row in report["review_verdicts"] if row.get("review_contract_gap")}
+    targets = [leaf for leaf in run["leaves"] if leaf["short_path"] in gaps]
+    if not gaps or len(targets) != len(gaps) or not all(
+        leaf.get("readonly_safe") is True and leaf["role"] == "reviewer" and findings.is_engineering_review_leaf(leaf)
+        for leaf in targets
+    ):
+        return []
+    paths = [leaf["path"] for leaf in targets]
+    completed = {row["node"] for row in report["leaf_results"]}
+    # A callback result only exists in the invoking process. Every retained and
+    # replaced attempt must remain independently verifiable after a restart.
+    if any(run["node_states"][path].get("used_custom_runner") is not False for path in completed):
+        return []
+    if set(paths) != {row["node"] for row in report["leaf_results"] if row.get("review_contract_gap")}:
+        return []
+    retained = completed - set(paths)
+    if any(leaf["path"] in retained and not retained.issuperset(leaf.get("depends_on", ())) for leaf in run["leaves"]):
+        return []
+    return paths
 
 
 def _retained_rejections(start: str | None, leaves: Sequence[dict], verdicts: list[dict]) -> list[str]:

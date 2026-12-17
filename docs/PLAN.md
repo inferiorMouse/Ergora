@@ -12,7 +12,7 @@ English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
 [Step 8B R4](delivery/bundled-presets.md#step-8b) verifies handoff dependencies against the frozen graph. Every required host check binds to the captured writer attempt. Partial reruns refresh required host reviews. Live model quality and transfer remain open.
 
-[Tiered engineering review](delivery/graph-execution.md#tiered-engineering-review) passed all 1,282 tests across nine suites after R3 fixes for standalone reports, loop admission, checkpoint recovery and CLI output. Live measurements remain open.
+[Review fault tolerance](delivery/graph-execution.md#review-fault-tolerance) covers selective retry and joint adjudication. Every contracted reply must be valid. Only reviewers vote. Replay checks retained attempts and interrupted retries.
 
 [Step 6](delivery/foundation-hardening.md#step-6-directory-reorganization) moves review code to `review` and adds a directory cycle check alongside the module and package checks. The six Linux source groups passed 5,415 cases and skipped 146.
 

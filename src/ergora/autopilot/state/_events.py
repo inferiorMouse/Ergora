@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -72,11 +73,15 @@ def _latest(db: sqlite3.Connection, run_id: str) -> int:
     return db.execute("SELECT coalesce(max(seq),0) FROM autopilot_events WHERE run_id=?", (run_id,)).fetchone()[0]
 
 
-def generation(directory: Path) -> tuple[int, int]:
-    return tuple(_records.database(directory).read_query(
-        lambda db: db.execute("SELECT count(*), coalesce(max(seq),0) FROM autopilot_events WHERE run_id=?",
-                              (directory.name,)).fetchone()
-    ))
+def generation(directory: Path) -> str:
+    """Hash the ordered journal in one SQLite snapshot, including in-place edits."""
+    def digest(db: sqlite3.Connection) -> str:
+        checksum = hashlib.sha256()
+        for seq, document in db.execute("SELECT seq, document FROM autopilot_events WHERE run_id=? ORDER BY seq", (directory.name,)):
+            checksum.update(canonical_json_bytes([seq, json.loads(document)]))
+        return checksum.hexdigest()
+
+    return _records.database(directory).read_query(digest)
 
 
 def insert(db: sqlite3.Connection, run_id: str, event: str, details: dict, **extra) -> dict:
@@ -120,10 +125,6 @@ def _append(run_dir: Path, event_type: str, details: dict, on_event: EventCallba
     return entry
 
 
-def append_leaf_completed_event(run_dir: Path, details: dict, *, on_event: EventCallback | None = None) -> dict:
-    return append_event(run_dir, "leaf_completed", details, on_event=on_event)
-
-
 def append_retry_event(run_dir: Path, details: dict, *, retry_id: str, on_event: EventCallback | None = None) -> dict:
     return _append(run_dir, "failed_leaves_retried", details, on_event, retry_id=retry_id)
 
@@ -135,8 +136,8 @@ def first_event(directory: Path) -> dict[str, Any] | None:
     return json.loads(row[0]) if row else None
 
 
-def _iter_events(directory: Path) -> Iterator[dict[str, Any]]:
-    """Pin the append-only sequence once, releasing each read before yielding."""
+def _iter_events(directory: Path, *, expected_epoch: int | None = None) -> Iterator[dict[str, Any]]:
+    """Pin the append-only sequence and optional run epoch in the same read transaction."""
     state = _records.database(directory)
     page_size = 256
     after_seq = 0
@@ -144,6 +145,10 @@ def _iter_events(directory: Path) -> Iterator[dict[str, Any]]:
 
     def page(db: sqlite3.Connection) -> tuple[int, list[sqlite3.Row]]:
         db.execute("BEGIN")
+        if snapshot_seq is None and expected_epoch is not None:
+            row = db.execute("SELECT fencing_epoch FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
+            if row is None or row[0] != expected_epoch:
+                raise _records.StaleEpochError()
         end = _latest(db, directory.name) if snapshot_seq is None else snapshot_seq
         rows = db.execute(
             "SELECT seq, document FROM autopilot_events WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq ASC LIMIT ?",

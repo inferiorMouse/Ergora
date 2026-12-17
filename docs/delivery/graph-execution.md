@@ -4,6 +4,26 @@ English · [简体中文](../zh-CN/delivery/graph-execution.md) · [Current plan
 
 This record describes the implementations and checks at the revisions cited below. For the current Job and graph interfaces, see the [module map](../architecture/module-map.md).
 
+## Review fault tolerance
+
+The [review guide](../review/invoke-and-aggregate.md#recheck-earlier-objections) covers packet identity, reviewer ownership and joint decisions. Compilation binds each contract to the declaring workflow’s direct Agents. Single-axis replies can omit the axis and P2 findings can omit a fix. A new packet can provide more evidence for the same commit.
+
+The [recovery guide](../operations/autopilot.md#route-and-recover-review-leaves) distinguishes a malformed reply from a failed attempt. The CLI and standalone report can preview a fenced response or an invalid byte escape in prose. Only original, valid replies can produce ledger observations with source spans. A same-round retry keeps healthy siblings, audited decisions and the remaining time budget. Replay checks each replaced attempt, including attempts retained across a selective revision.
+
+Exact location hints list active blockers. The decision names each finding explicitly. Receipt verification precedes expansion into individual records. Approval preserves the independent verdicts. The CLI, run list, Supervisor, TUI, web console and handoff views show review results separately from run status. The sealed handoff and acceptance report carry no new outcome fields.
+
+Before a retry clears the decision card, the coordinator checks dispatch counts, original dispatch and completion pairs, and retained attempt IDs against the journal at the saved run epoch. A driver that observes a newer epoch rechecks the running state before dispatch. Only the native runner can replace a review in that round.
+
+Quota, budget and transport interruptions preserve the pending review diagnostic. Retrying a failed replacement supersedes that diagnostic. Completing the leaf clears it.
+
+After a driver exits, recovery commits the completed node, removes its in-flight reservation and records the completion event in one transaction. Before automatic acceptance, the scheduler replays the review journal. When it reacquires the lock, it checks canonical SHA-256 digests of the ordered events and complete native Agent records, including discarded attempts.
+
+Incident views account for replaced attempts at a human checkpoint and after an abort. Replay matches a retained attempt’s dispatch and completion to its original round, input, output and verdict. If a revision or rollback interrupts a retry, the coordinator, incident and handoff readers check the pending node in the partial archive against the checkpoint and the decision that opened the next round.
+
+The coordinator checks the engineering review journal before a decision other than abort or a checkpoint edit that releases a pending card. It checks even when the saved history lists no retries. Handoff export, inspection and listing verify the journal and reopen discarded review receipts, including Task MCP scope evidence. Automatic and manual acceptance, receipt replay and status views check every contracted Agent’s reply. Only reviewers vote. A contradictory pending decision prevents status views from showing approval.
+
+Linux source checks passed 987 tests across 11 suites and 251 additional tests covering review packets, provenance and recovery. Regressions cover mixed roles, interrupted recovery and publication, changes to native records and same-length journal edits after verification, and revision or rollback between replacements. Provider commands use local substitutes. Live model quality and platform qualification remain separate.
+
 ## Tiered engineering review
 
 The [review selection guide](../review/invoke-and-aggregate.md#choose-the-engineering-review-tier) describes the three controls. The seven-preset catalog retains the full root. The compact and triaged workflows share the engineering response contract. Triage uses the fixed high-effort Gemini variant. Its invocation minimum permits escalation to xhigh. The implementer records a pre-handoff self-check. The frozen packet precedes the reviewer manifest.

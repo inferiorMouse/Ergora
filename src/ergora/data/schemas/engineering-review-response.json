@@ -5,7 +5,7 @@
   "properties": {
     "findings": {"type": "array", "maxItems": 256, "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["axis", "severity", "file", "line", "summary", "fix"],
+      "required": ["axis", "severity", "file", "line", "summary"],
       "dependentRequired": {"anchor": ["anchor_kind"], "anchor_kind": ["anchor"]},
       "properties": {
         "anchor": {"type": "string", "pattern": "\\S"},
@@ -25,7 +25,7 @@
         "trigger": {"type": "string", "pattern": "\\S"}
       },
       "if": {"properties": {"severity": {"enum": ["P0", "P1"]}}},
-      "then": {"required": ["trigger"]}
+      "then": {"required": ["trigger", "fix"]}
     }},
     "evidence": {"type": "array", "maxItems": 512, "items": {"type": "string"}},
     "dispositions": {"type": "array", "maxItems": 2048, "items": {

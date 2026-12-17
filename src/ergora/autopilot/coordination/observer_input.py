@@ -600,37 +600,6 @@ def _completed_sibling(ctx, node, events, original):
     return original.receipt
 
 
-def _record_budget_extension(history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]], details: dict[str, Any]) -> None:
-    round_num, explicit = details["round"], details.get("reopened_leaves")
-    if isinstance(explicit, list):
-        for path in explicit:
-            history.setdefault((round_num, path), []).append(("budget_extended", details))
-        return
-    for (rnum, _path), steps in history.items():
-        if rnum == round_num and steps and steps[-1][0] == "leaf_failed" and (
-            steps[-1][1].get("status") == "cancelled" or steps[-1][1].get("timeout_reason") == "wall_timeout"
-        ):
-            steps.append(("budget_extended", details))
-
-
-def _collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str], list[tuple[str, dict[str, Any]]]]:
-    history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]] = {}
-    wait_ops: dict[str, tuple[int, str]] = {}
-    for event in events:
-        name, details = event["event"], event["details"]
-        if name == "failed_leaves_retried" or name in _provenance.QUOTA_REOPEN_EVENTS:
-            key = "retried_leaves" if name == "failed_leaves_retried" else "reopened_leaves"
-            for path in details.get(key) or ():
-                history.setdefault((details["round"], path), []).append((name, details))
-        elif name == "budget_extended":
-            _record_budget_extension(history, details)
-        elif _external_wait.record_observer_wait_event(history, wait_ops, name, details):
-            continue
-        elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "transport_retry"}:
-            history.setdefault((details["round"], details["node"]), []).append((name, details))
-    return history
-
-
 def _is_pre_launch_nonlaunch_failure(state, attempt: str, end: dict[str, Any]) -> bool:
     status = end.get("status")
     timed_out = status == "timed_out" and end.get("timeout_reason") in ("wall_timeout", "leaf_timeout")
@@ -704,7 +673,7 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     failed_attempts: dict[str, dict] = {}
     costs: dict[str, int | None] = {}
     metered = True
-    history = _collect_retry_history(events)
+    history = _incident_projection.collect_retry_history(events)
     for path, node in run["node_states"].items():
         if _incident_projection.pre_dispatch_failure(node) and (run["round"], path) not in history:
             raise ValueError("Missing pre-dispatch failure event")
@@ -714,13 +683,35 @@ def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int |
     return costs, metered, failed_attempts
 
 
+def _verify_review_retry(ctx, steps, offset, costs):
+    """Reopen the overwritten successful native attempt and account for its original usage."""
+    dispatch, end, retry = (details for _, details in steps[offset:offset + 3])
+    attempt = dispatch["agent_run_id"]
+    if attempt in costs or (offset + 3 < len(steps) and steps[offset + 3][1].get("agent_run_id") == attempt):
+        raise ValueError("Review retry differs from the original read-only Agent attempt")
+    view, verified = _receipts.verify_replaced_review(ctx.state, ctx.run, ctx.leaf, retry, (dispatch, end))
+    item, count = _completed_leaf(ctx.state, view, ctx.leaf, view["node_states"][ctx.leaf["path"]], verified)
+    costs[attempt] = count
+    ctx.failures[attempt] = {key: item[key] for key in ("node", "round", "elapsed_seconds", "usage", "input_digest", "output_sha256")}
+    ctx.failures[attempt].update(status="review_contract_gap", tokens=count)
+    return count is not None
+
+
 def _verify_retry_steps(ctx, steps, costs, events):
     metered = True
     reopen_events = _incident_projection.REOPEN_EVENTS
     prefix_end = _incident_projection.retry_prefix_end(ctx.run, ctx.leaf["path"], steps, events)
     offset = 0
+    if steps[0][0] == _provenance.REVIEW_RETRY_EVENT:
+        # The original dispatch belongs to an archived round and is metered there.
+        _receipts.verify_replaced_review(ctx.state, ctx.run, ctx.leaf, steps[0][1])
+        offset = 1
     while offset < prefix_end:
         name = steps[offset][0]
+        if [key for key, _ in steps[offset:offset + 3]] == ["leaf_dispatched", "leaf_completed", _provenance.REVIEW_RETRY_EVENT]:
+            metered = _verify_review_retry(ctx, steps, offset, costs) and metered
+            offset += 3
+            continue
         if name == "leaf_failed" and offset + 1 < prefix_end and steps[offset + 1][0] in reopen_events - {"transport_retry"}:
             end = steps[offset][1]
             if not _incident_projection.refused_dispatch(end):

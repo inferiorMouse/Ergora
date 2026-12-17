@@ -292,10 +292,11 @@ def _porcelain_status_lines(
     return True, [line[:256] for line in out.splitlines() if line.strip()], ""
 
 
-def _run_git_bytes(
+def run_git_bytes(
     workspace: Path, args: list[str], *, input_bytes: bytes | None = None,
     max_bytes: int = _MAX_MATERIALIZED_BYTES, controls: tuple[float | None, Callable[[], bool] | None] = (None, None),
 ) -> tuple[bool, bytes, str]:
+    """Read bounded raw Git output under the same isolation and controls as workspace capture."""
     check = partial(_check_capture_controls, *controls)
     try:
         result = _observe(workspace, args, git.GitLimits(max_bytes, check(), check=check), input_bytes)

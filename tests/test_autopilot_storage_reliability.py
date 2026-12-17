@@ -2075,14 +2075,30 @@ def utf8_repo(tmp_path: Path) -> tuple[Path, str]:
 
 
 def test_utf8_branch_ignores_workspace_git_on_path(tmp_path, utf8_repo, monkeypatch):
-    repo, _ = utf8_repo
+    repo, head = utf8_repo
     fake_git = repo / ".venv" / "bin" / "git"
     monkeypatch.setenv("PATH", str(fake_git.parent), prepend=os.pathsep)
     cmd, _ = offline_git_command(repo, "status", "--short")
     assert Path(cmd[0]).resolve() != fake_git.resolve()
     with isolated_git_context(repo) as (iso_git, _, _, _):
         assert Path(iso_git).resolve() != fake_git.resolve()
+    ok, revision, _ = ws_identity.run_git_bytes(repo, ["rev-parse", "HEAD"])
+    assert ok and revision == (head + "\n").encode()
     assert not (tmp_path / "git-hijacked").exists()
+
+
+def test_workspace_git_bytes_keeps_opaque_input_limits_and_capture_controls(utf8_repo):
+    repo, _ = utf8_repo
+    raw = bytes(range(256))
+    object_id = subprocess.check_output(["git", "hash-object", "--stdin"], cwd=repo, input=raw)
+    ok, output, _ = ws_identity.run_git_bytes(repo, ["hash-object", "--stdin"], input_bytes=raw)
+    assert ok and output == object_id
+    ok, output, failure = ws_identity.run_git_bytes(repo, ["rev-parse", "HEAD"], max_bytes=3)
+    assert not ok and not output and "exceeded byte limit" in failure
+    with pytest.raises(ws_identity.CaptureStoppedError, match="Stopped during"):
+        ws_identity.run_git_bytes(repo, ["rev-parse", "HEAD"], controls=(None, lambda: True))
+    with pytest.raises(ws_identity.CaptureTimeoutError, match="budget expired"):
+        ws_identity.run_git_bytes(repo, ["rev-parse", "HEAD"], controls=(0, None))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Git config FIFO requires POSIX")
@@ -2215,8 +2231,8 @@ def test_duplicate_leaf_completion_is_idempotent_until_conflicting_failure(tmp_p
     persistence.seed_run(run_dir)
     details = {"round": 1, "node": "root/a", "agent_run_id": "run1"}
     _events.append_event(run_dir, "leaf_dispatched", details)
-    first = _events.append_leaf_completed_event(run_dir, {**details, "elapsed_seconds": 5.0})
-    replay = _events.append_leaf_completed_event(run_dir, {**details, "elapsed_seconds": 9.0})
+    first = _events.append_event(run_dir, "leaf_completed", {**details, "elapsed_seconds": 5.0})
+    replay = _events.append_event(run_dir, "leaf_completed", {**details, "elapsed_seconds": 9.0})
     assert first["seq"] == replay["seq"]
     _events.append_event(run_dir, "leaf_failed", details)
     _, _, _, conflict = _scheduler._current_round_leaf_tail(run_dir, 1, "root/a")

@@ -812,6 +812,7 @@ async function mount({ runs, sessions = [], profiles = [], mutate }) {
         runs: runs.map(run => ({
           run_id: run.run_id, project: run.project, workflow: run.workflow.preset,
           status: run.status, round: run.round, pending_node: run.pending_decision?.short_node ?? null,
+          review_outcome: run.review_outcome, all_reviews_approved: run.all_reviews_approved,
         })),
       });
     }
@@ -1393,6 +1394,81 @@ def test_http_run_rotation_and_project_skill_overrides(autopilot_console):
     run = response.json()
     assert run["config"]["project_skills"] is False and run["config"]["routing"]["swap_review_models"] is True
     assert {"review_rotation_active", "project_skills_disabled"} <= {d["code"] for d in run["admission"]["diagnostics"]}
+
+
+def test_console_completed_manual_acceptance_has_two_independent_amber_indicators():
+    run_console(_AUTOPILOT, _DASHBOARD, """
+    const run = makeRun('aaaabbbbccccdddd', 'Review', {
+      path: 'root/correctness', short_path: 'correctness', role: 'reviewer', readonly_safe: true,
+    });
+    run.status = 'completed';
+    run.review_outcome = 'completed_unapproved';
+    run.all_reviews_approved = false;
+    run.acceptance_source = 'human_final_accept';
+    run.acceptance_report = {
+      round: 1, all_reviews_approved: false,
+      review_verdicts: [{node: 'correctness', verdict: 'request-changes'}],
+    };
+    const clean = {...run, run_id: '0000111122223333', review_outcome: 'all_approved', all_reviews_approved: true};
+    await mount({ runs: [run, clean] });
+    const detail = get('run-detail');
+    const header = detail.querySelector('.autopilot-card-head');
+    assert.ok(header.textContent.includes('completed'));
+    assert.ok(header.querySelector('.badge.amber').textContent.includes('reviews NOT approved (manual acceptance)'));
+    assert.ok(detail.textContent.includes('correctness=request-changes'));
+    assert.deepEqual(get('run-list').querySelectorAll('.badge.amber').map(item => item.textContent), ['UNAPPROVED']);
+    assert.ok(get('run-list').querySelectorAll('.badge.green').some(item => item.textContent === 'APPROVED'));
+    assert.equal(get('decision-card'), null);
+    """)
+
+
+def test_console_marks_missing_required_approval_on_the_decision_card():
+    run_console(_AUTOPILOT, _DASHBOARD, """
+    const run = makeRun('aaaabbbbccccdddd', 'Review', {
+      path: 'root/reviewer', short_path: 'reviewer', role: 'reviewer', readonly_safe: true,
+    });
+    run.status = 'awaiting_acceptance';
+    run.review_outcome = null;
+    run.all_reviews_approved = false;
+    run.pending_decision = {
+      kind: 'final_acceptance', short_node: 'final_accept', phase: 'after', all_reviews_approved: false,
+      decision_id: '12345678abcdef00', options: ['approve', 'abort'],
+    };
+    run.acceptance_report = {
+      round: 1, all_reviews_approved: false,
+      review_verdicts: [{node: 'reviewer', review_requirement: 'required', verdict: 'unknown'}],
+    };
+    await mount({ runs: [run] });
+    const summary = get('decision-card').querySelector('.autopilot-acceptance-summary');
+    assert.ok(summary.querySelector('.badge.amber'));
+    assert.equal(summary.querySelector('.badge.green'), null);
+    """)
+
+
+def test_console_offers_review_retry_only_for_the_displayed_decision():
+    run_console(_AUTOPILOT, _DASHBOARD, """
+    const run = makeRun('aaaabbbbccccdddd', 'Review', {
+      path: 'root/correctness', short_path: 'correctness', role: 'reviewer', readonly_safe: true,
+    });
+    run.status = 'awaiting_acceptance';
+    run.review_outcome = 'contract_gap';
+    run.pending_decision = {
+      kind: 'final_acceptance', short_node: 'final_accept', phase: 'after',
+      decision_id: '12345678abcdef00', options: ['retry', 'abort'],
+    };
+    run.acceptance_report = {round: 1, all_reviews_approved: false, review_verdicts: []};
+    let posted;
+    await mount({ runs: [run], mutate(method, path, body) {
+      posted = {method, path, body};
+      return ok({...run, status: 'running', pending_decision: null});
+    } });
+    assert.ok(get('decision-card').textContent.includes('Review contract gap'));
+    assert.ok(main.querySelector('[data-autopilot-decide="approve"]').disabled);
+    await main.querySelector('[data-autopilot-decide="retry"]').dispatch('click');
+    assert.deepEqual(posted, {method: 'POST', path: 'runs/' + run.run_id + '/decide', body: {
+      action: 'retry', decision_id: run.pending_decision.decision_id, advance: false, note: null,
+    }});
+    """)
 
 
 def test_console_review_variant_and_verdict_sources():

@@ -206,13 +206,9 @@ def _can_auto_accept(
     outcome = _completion.review_outcome(report["review_verdicts"], report["leaf_results"])
     if outcome.failure or report.get("all_reviews_approved") is not outcome.approved:
         return False
-    if outcome.approved:
-        return True
-    if not leaves or report["review_verdicts"] or evidence_trust is not None or "benchmark" in run["config"].get("loop", {}):
-        return False
-    return (
-        all(row["status"] == "completed" for row in report["leaf_results"])
-        and all("capability" not in leaf and bool(leaf.get("readonly_safe")) for leaf in leaves)
+    return outcome.approved or (
+        not report["review_verdicts"] and evidence_trust is None
+        and _completion.is_readonly_reviewless_auto_eligible(run, report, leaves=leaves)
     )
 
 

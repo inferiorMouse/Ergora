@@ -524,7 +524,7 @@ def initial_node_states(leaves: list[dict[str, Any]]) -> dict[str, dict[str, Any
     }
 
 
-def reset_node_outcome(nstate: dict[str, Any]) -> None:
+def reset_node_outcome(nstate: dict[str, Any], *, retry_round: int | None = None) -> None:
     nstate["status"] = "pending"
     nstate["last_run_id"] = None
     nstate["last_input_digest"] = None
@@ -544,7 +544,10 @@ def reset_node_outcome(nstate: dict[str, Any]) -> None:
     nstate.pop("workspace_artifact", None)
     nstate.pop("last_input_dir", None)
     nstate.pop("last_round_start_head", None)
-    nstate.pop("retry_context", None)
+    # A quota, budget or transport interruption hasn't produced a replacement review.
+    prior = nstate.get("retry_context") or {}
+    if retry_round is None or prior.get("round") != retry_round or prior.get("failure_kind") != "review_contract_gap":
+        nstate.pop("retry_context", None)
     nstate.pop("retry_origin", None)
     nstate.pop("dispatch_budget", None)
     nstate.pop("campaign_time", None)

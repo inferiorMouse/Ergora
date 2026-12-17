@@ -522,6 +522,8 @@ def reconcile_external_wait(
 
 def expected_retried_events(failed_entry: dict[str, Any] | None) -> list[str]:
     """Return the expected durable event pair for an overwritten attempt in failed-lesson audits."""
+    if isinstance(failed_entry, dict) and failed_entry.get("status") == "review_contract_gap":
+        return ["leaf_dispatched", "leaf_completed"]
     if isinstance(failed_entry, dict) and failed_entry.get("status") == external_ops.WAITING:
         return ["leaf_dispatched", "external_wait_recorded"]
     return ["leaf_dispatched", "leaf_failed"]

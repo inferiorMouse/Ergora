@@ -572,6 +572,8 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
                    "trigger": "Empty batch reaches division", "summary": "Zero divisor", "fix": "Guard empty batch"}
             rows = [row] if path in axes and decision != "approve" else []
             response = json.dumps({"findings": rows, "evidence": [response], "limitations": []}, ensure_ascii=False, indent=2)
+            if path in axes and malformed:
+                response = response.replace("Zero divisor", r"Quote \x27")
         result = {"summary": path, "artifacts": {"response": response},
                   "decision": decision if path in axes or path == "root/domain/review" else "approve"}
         return _write_native_result(argv, output, result)
@@ -579,9 +581,11 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
     monkeypatch.setattr(processes, "run", native)
     decision = "request-changes"
     axes = {"root/correctness": "correctness"}
+    malformed = False
 
-    def build(domain="pretraining", domain_decision="request-changes", *, manifest=None, review_axes=None):
-        nonlocal decision, axes
+    def build(domain="pretraining", domain_decision="request-changes", *, manifest=None, review_axes=None, invalid_escape=False):
+        nonlocal decision, axes, malformed
+        malformed = invalid_escape
         axes = review_axes or {"root/correctness": "correctness"}
         decision = domain_decision
         packet = tmp_path / "report-packet"
@@ -604,6 +608,24 @@ def reviewed_source(source, review_manifest, tmp_path, monkeypatch):
             "manifest": Path(manifest["path"]), "manifest_digest": manifest["digest"], "runs": selections}
 
     return build
+
+
+def test_standalone_preview_keeps_original_unapproved_and_read_only(reviewed_source, monkeypatch):
+    state, packet, options = reviewed_source("engineering", invalid_escape=True)
+    with _readonly_reports(state, monkeypatch, packet, options["manifest"]):
+        report = review_requests.report(state, "demo", packet, **options)
+        assert not report["coverage"]["complete"] and report["decision"] == "incomplete"
+        assert not report["formal_execution_authorized"] and "review_ledger" not in report
+        branch, = [item for item in report["branches"] if not item["completed"]]
+        assert branch["review_contract_gap"] and branch["verified"] and branch["findings"] == []
+        assert branch["review_contract_diagnostic"]["kind"] == "json_decode_error"
+        preview = branch["recovered_preview"]
+        assert preview["label"] == "[recovered preview — malformed JSON; non-authorizing]"
+        row, = preview["findings"]
+        assert row["summary"] == r"Quote \x27" and not {"finding_id", "response_span"} & row.keys()
+        rendered = review_requests.markdown(report)
+        assert preview["label"] in rendered and "json_decode_error" in rendered
+        assert _markdown_document(rendered) == report
 
 
 @pytest.mark.parametrize(("fork", "paired_names"), [(False, False), (False, True), (True, False)])
@@ -1821,6 +1843,77 @@ def _unresolved(key, origin):
     followup = _observed_round(key, dispositions=[{"finding_id": origin * 64, "state": "open", "evidence_refs": ["lib.py:5"]}])
     followup["reviews"][0]["findings"][0].update(basis="unresolved", origin_id=origin * 64)
     return followup
+
+
+def test_colocation_uses_exact_axis_independent_locations_and_active_ids():
+    rounds = [_observed_round("a"), _unresolved("b", "a"), _observed_round("c", "P0"),
+              _observed_round("d", "P2"), _observed_round("e"), _observed_round("f")]
+    rows = [record["reviews"][0]["findings"][0] for record in rounds]
+    rows[2].update(axis="architecture", summary="Length is unchecked")
+    rows[4].update(line=6)
+    rows[5].update(line=8)
+    snapshot = json.dumps(rounds, sort_keys=True)
+    group, = ledger.colocated_blocker_groups(rounds, [])
+    ids = ["b" * 64, "c" * 64]
+    data = json.dumps({"kind": "review-colocated-blockers-v1", "finding_ids": ids}, sort_keys=True, separators=(",", ":"))
+    assert group["cluster_id"] == "rc-" + hashlib.sha256(data.encode()).hexdigest()[:16]
+    assert group["finding_ids"] == ids and group["line"] == 5
+    assert [member["axis"] for member in group["members"]] == ["correctness", "architecture"]
+    assert not ledger.colocated_blocker_groups(rounds, [{**_ADJ, "finding_id": ids[0]}])
+    assert json.dumps(rounds, sort_keys=True) == snapshot
+    for file in ("review-packet-reader.py", "operator-evidence/parser.py", "lib.py"):
+        rows[1]["file"] = rows[2]["file"] = file
+        exact, = ledger.colocated_blocker_groups(rounds)
+        assert exact["file"] == file and exact["finding_ids"] == ids
+    rows[4].update(line=5, anchor="first", anchor_kind="symbol")
+    rows[5].update(line=5, anchor="second", anchor_kind="symbol")
+    assert not ledger.colocated_blocker_groups(rounds)
+    rows[5].update(anchor=" first ", line=80)
+    rows[1].update(anchor_kind="hunk", anchor="if\n   not\tbatch:")
+    rows[2].update(anchor_kind="hunk", anchor="if not batch:", line=4)
+    hunk, symbol = ledger.colocated_blocker_groups(rounds)
+    assert hunk["anchor"] == "if not batch:" and hunk["cluster_id"] == group["cluster_id"]
+    assert symbol["anchor"] == "first" and symbol["finding_ids"] == ["e" * 64, "f" * 64]
+    rows[2].update(anchor_kind="symbol")
+    rows[5].update(file="other.py")
+    assert not ledger.colocated_blocker_groups(rounds)
+    for row in rows:
+        row.pop("anchor", None)
+        row.pop("anchor_kind", None)
+        row.update(line=0)
+    assert not ledger.colocated_blocker_groups(rounds)
+
+
+@pytest.mark.parametrize(("updates", "error"), [
+    ({"finding_id": "c" * 64}, "exclusively"), ({"finding_ids": "a" * 64}, "2 to 64"),
+    ({"finding_ids": ["a" * 64]}, "2 to 64"), ({"finding_ids": ["a" * 64] * 65}, "2 to 64"),
+    ({"finding_ids": ["a" * 64] * 2}, "Duplicate"), ({"finding_ids": ["a" * 64, True]}, "64 lowercase"),
+    ({"finding_ids": ["a" * 64, "b" * 63]}, "64 lowercase"), ({"finding_ids": ["a" * 64, "B" * 64]}, "64 lowercase"),
+    ({"cluster_id": "rc-" + "0" * 16}, "cluster_id"), ({"cluster_id": None}, "cluster_id"),
+    ({"disposition": "verified"}, "disposition"), ({"actor": ""}, "actor"),
+    ({"adjudication_group_id": "forged"}, "unknown fields"),
+])
+def test_group_selector_cli_rejects_ambiguous_membership(updates, error):
+    spec = {"disposition": "dismissed", "reason": "Caller checks input", "evidence_ref": "caller.py:3",
+            "finding_ids": ["a" * 64, "b" * 64]}
+    with pytest.raises(ValueError, match=error):
+        ledger.parse_adjudication_cli_args([json.dumps({**spec, **updates})], None)
+
+
+def test_selector_limit_includes_every_expanded_target(tmp_path):
+    names = [f"{number:064x}" for number in range(64)]
+    group = {"finding_ids": names[::-1], "disposition": "accepted-risk", "reason": "Bounded", "evidence_ref": "test"}
+    file = tmp_path / "groups.json"
+    file.write_text(json.dumps([group]))
+    assert ledger.parse_adjudication_cli_args(None, file) == [{**group, "finding_ids": names, "actor": "operator"}]
+    with pytest.raises(ValueError, match="64 expanded"):
+        ledger.parse_adjudication_cli_args([json.dumps(_ADJ)], file)
+    with pytest.raises(ValueError, match="Duplicate"):
+        ledger.parse_adjudication_cli_args([json.dumps({**group, "finding_ids": names[:2]})], file)
+    with pytest.raises(ValueError, match="Unknown"):
+        ledger.adjudication_selectors([{**_ADJ, "cluster_id": "rc-" + "0" * 16}])
+    with pytest.raises(ValueError, match="Unknown"):
+        ledger.normalize_adjudications([group])
 
 
 def test_unresolved_chain_has_one_active_successor_and_one_adjudication():

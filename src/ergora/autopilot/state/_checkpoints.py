@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -106,9 +106,71 @@ def needs_after_checkpoint(run: dict[str, Any], path: str) -> bool:
         return False
     return nstate.get("after_approved_round") != completed_round or not any(
         entry["node"] == path and completed_round <= entry["round"] <= run["round"]
-        and entry["phase"] == "after" and entry["action"] == "approve"
+        and entry["phase"] == "after" and entry["action"] == "approve" and entry.get("agent_run_id") == nstate["last_run_id"]
         for entry in reversed(run["decision_history"])
     )
+
+
+def _matches_archived_revision(run, archive, following):
+    """The checkpoint following the reopen must match the decision that started the next round."""
+    waiting = {}
+    for start in following:
+        if start["event"] == "checkpoint_waiting":
+            waiting = start["details"]
+        elif start["event"] == "round_started":
+            break
+    else:
+        return False
+    decision = next((d for d in run["decision_history"] if d["decision_id"] == start.get("decision_id")), None)
+    number = archive["round"]
+    if (not decision or waiting.get("kind") != "node_checkpoint" or decision["round"] != number
+            or any(waiting.get(key) != decision[key] for key in ("decision_id", "node", "short_node", "round", "phase"))
+            or start["details"]["round"] != number + 1):
+        return False
+    target, short = decision["node"], decision["short_node"]
+    if not any(leaf["path"] == target and leaf["short_path"] == short for leaf in run["leaves"]):
+        return False
+    status = archive["node_states"][target]["status"]
+    plan = [item["event"] for item in decision["planned_events"]]
+    source = start["details"].get("source")
+    if decision["action"] == "rollback":
+        if plan != ["run_rolled_back", "round_started", "decision_recorded"] or source != "operator-rollback":
+            return False
+        rollback = decision["planned_events"][0]["details"]
+        record = {**rollback, "decision_id": decision["decision_id"], "recorded_at": decision["recorded_at"]}
+        return ((decision["phase"], status) in {("before", "pending"), ("after", "completed")}
+                and rollback["from_round"] == number and rollback["new_round"] == number + 1
+                and rollback["to_round"] == decision["to_round"] and record in run.get("rollback_history", ()))
+    return (decision["action"] == "revise" and decision["phase"] == "after" and status == "completed"
+            and plan == ["round_started", "decision_recorded"] and archive.get("revised_node") == short
+            and source == f"operator-revise:{short}")
+
+
+def archived_pending_reopen(run: dict, path: str, number: int, reopen: dict, events: list[dict]) -> bool:
+    """Bind the last reopen to a pending archive and the checkpoint that ended its round."""
+    if type(number) is not int or not 1 <= number < run["round"] or number > len(run["round_history"]):
+        return False
+    archive = run["round_history"][number - 1]
+    node = archive["node_states"].get(path, {})
+    if archive["round"] != number or not archive.get("partial") or node.get("status") != "pending" or node["last_run_id"] is not None:
+        return False
+    # A quota, budget or transport retry preserves the original review context.
+    following = iter(events)
+    previous = None
+    for event in following:
+        details = event["details"]
+        if details.get("round") == number:
+            if event["event"] == "failed_leaves_retried" and path in details["retried_leaves"]:
+                previous = None
+            elif event["event"] == "review_contract_retried":
+                previous = details["previous_attempts"].get(path)
+        if details is reopen:
+            break
+    context = node.get("retry_context")
+    if previous and (not isinstance(context, dict) or context.get("failure_kind") != "review_contract_gap"
+                     or context.get("round") != number or context.get("previous_run_id") != previous):
+        return False
+    return _matches_archived_revision(run, archive, following)
 
 
 def sync_cursor(run: dict[str, Any]) -> int:
@@ -254,7 +316,7 @@ class DecisionRequest:
     fallback_backend: str | None = None
     fallback_model: str | None = None
     slice_budget_waiver: str | None = None
-    finding_adjudications: tuple[dict[str, str], ...] = ()
+    finding_adjudications: tuple[dict, ...] = ()
 
     @classmethod
     def from_options(
@@ -285,8 +347,23 @@ class DecisionRequest:
         if options.finding_adjudications is not None:
             if action != "approve":
                 raise ValueError("Finding adjudications require action='approve'")
-            adjudications = ledger.normalize_adjudications(options.finding_adjudications)
+            adjudications = ledger.adjudication_selectors(options.finding_adjudications)
+            decision_id = options.expected_decision_id
+            if any("finding_ids" in item for item in adjudications) and not (isinstance(decision_id, str) and decision_id.strip()):
+                raise ValueError("Grouped adjudications require an explicit decision_id (--decision-id)")
         return cls(action, cleaned, ids, norm_wall, norm_rounds, norm_to_round, norm_backend, norm_model, waiver, adjudications)
+
+    def bind_adjudications(self, rounds: list[dict], prior: Sequence[dict]) -> DecisionRequest:
+        """Expand explicit selections only after verifying the original ledger under the run lock."""
+        expanded = []
+        for item in self.finding_adjudications:
+            if "finding_id" in item:
+                expanded.append(item)
+            else:
+                terms = {key: value for key, value in item.items() if key not in ("finding_ids", "cluster_id")}
+                expanded.extend({"finding_id": fid, **terms} for fid in item["finding_ids"])
+        rows = ledger.validate_adjudications(rounds, prior, expanded)
+        return replace(self, finding_adjudications=tuple(rows))
 
     def require_match(self, entry: dict) -> None:
         conflict = f"Conflicting request for committed decision_id {entry['decision_id']!r}"

@@ -427,10 +427,14 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             result = _bound_result(observed, composition, path, task_sha256, review=True)
             branch.update(verified=True, completed=observed["run"].get("status") == "succeeded", decision=result["decision"])
             if findings.engineering_leaf(review_run, path):
-                rows, gap = findings.interpret_leaf(review_run, path, result["artifacts"]["response"], result["decision"])
+                response = result["artifacts"]["response"]
+                rows, issue = findings.inspect_leaf(review_run, path, response, result["decision"])
                 branch["findings"] = rows
-                if gap:
-                    branch.update(completed=False, error="Engineering review response contradicts its contract or verdict")
+                if issue:
+                    branch.update(completed=False, review_contract_gap=True, review_contract_diagnostic=issue,
+                                  error="Engineering review response contradicts its contract or verdict")
+                    if issue["kind"] == "json_decode_error" and (preview := findings.recover_preview(review_run, path, response)):
+                        branch["recovered_preview"] = {"label": findings.PREVIEW_LABEL, "findings": preview}
         except (OSError, ValueError, RecursionError) as error:
             branch["error"] = str(error)
     complete = all(branch["completed"] for branch in branches)
@@ -468,6 +472,10 @@ def markdown(document: dict) -> str:
                       "Completed: " + str(branch["completed"]).lower()])
         if branch.get("error"):
             lines.extend(["", "Observation error:", "", *_literal_lines(branch["error"])])
+        if issue := branch.get("review_contract_diagnostic"):
+            lines.extend(["", *_literal_lines(json.dumps(issue, sort_keys=True))])
+        if preview := branch.get("recovered_preview"):
+            lines.extend(["", preview["label"], "", *_literal_lines(json.dumps(preview["findings"], ensure_ascii=False))])
         if branch["verified"]:
             response = branch["observation"]["result"]["document"]["artifacts"]["response"]
             lines.extend(["", "Original reply:", "", *_literal_lines(response)])

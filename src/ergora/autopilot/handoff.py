@@ -231,6 +231,18 @@ def _verify_handoff_matches_run(
     _handoff_payloads._require_compatible_kind(record["handoff_kind"], owner_head_sha256, record["leaf_receipts"])
 
 
+def _acceptance_matches(record: dict, acceptance: _handoff_acceptance._VerifiedRunAcceptance) -> bool:
+    recorded = record.get("acceptance")
+    return (
+        isinstance(recorded, dict)
+        and recorded.get("verdict") == "accepted"
+        and recorded.get("source") == acceptance.acceptance_source
+        and _review_fields_match(record, acceptance)
+        and canonical_json_bytes(recorded.get("review_provenance")) == canonical_json_bytes(list(acceptance.verified_review_provenance))
+        and recorded.get("report_sha256") == canonical_sha256(acceptance.report)
+    )
+
+
 def _review_fields_match(record: dict, acceptance: _handoff_acceptance._VerifiedRunAcceptance) -> bool:
     section = "scope" if record["handoff_kind"] == "development-work" else "proposed_candidate_summary"
     summary = record["payload"].get(section)
@@ -250,14 +262,7 @@ def inspect_handoff(state: State, run_id: str, handoff_id: str) -> dict[str, Any
     record = _read_handoff_record(path, run_id, safe_hid)
     acceptance, _, verified_receipts_sha256 = _handoff_receipts._verify_live_run_for_handoff(state, run, run_dir, owner_history)
     _verify_handoff_matches_run(record, run, verified_receipts_sha256, acceptance.owner_head_sha256)
-    recorded = record.get("acceptance")
-    if (
-        not isinstance(recorded, dict)
-        or recorded.get("source") != acceptance.acceptance_source
-        or not _review_fields_match(record, acceptance)
-        or canonical_json_bytes(recorded.get("review_provenance")) != canonical_json_bytes(list(acceptance.verified_review_provenance))
-        or recorded.get("report_sha256") != canonical_sha256(acceptance.report)
-    ):
+    if not _acceptance_matches(record, acceptance):
         raise ValueError(f"Autopilot handoff {safe_hid} contradicts verified acceptance; export a fresh handoff")
     return record
 
@@ -270,17 +275,18 @@ def list_handoffs(state: State, run_id: str) -> list[dict[str, Any]]:
     if not directory.exists():
         return []
     entries: list[dict[str, Any]] = []
-    verified_receipts_sha256: str | None = None
-    owner_head_sha256 = None
+    verified = None
     for path in sorted(directory.iterdir()):
         if path.name.startswith(".") or path.name.startswith("evidence-") or path.suffix != ".json":
             continue
         handoff_id = _handoff_files._validate_handoff_id(path.stem)
         record = _read_handoff_record(path, run_id, handoff_id)
-        if verified_receipts_sha256 is None:
-            acceptance, _, verified_receipts_sha256 = _handoff_receipts._verify_live_run_for_handoff(state, run, run_dir, owner_history)
-            owner_head_sha256 = acceptance.owner_head_sha256
-        _verify_handoff_matches_run(record, run, verified_receipts_sha256, owner_head_sha256)
+        if verified is None:
+            verified = _handoff_receipts._verify_live_run_for_handoff(state, run, run_dir, owner_history)
+        acceptance, _, verified_receipts_sha256 = verified
+        _verify_handoff_matches_run(record, run, verified_receipts_sha256, acceptance.owner_head_sha256)
+        # Keep the inventory discoverable without displaying a contradicted approval.
+        matches = _acceptance_matches(record, acceptance)
         entries.append(
             {
                 "handoff_id": record["handoff_id"],
@@ -293,6 +299,8 @@ def list_handoffs(state: State, run_id: str) -> list[dict[str, Any]]:
                 "handoff_sha256": record["handoff_sha256"],
                 "receipts_sha256": record["receipts_sha256"],
                 "leaf_count": len(record["leaf_receipts"]),
+                "acceptance_verified": matches,
+                **_acceptance.summarize_review_outcome(run if matches else {}),
                 "path": record["path"],
             }
         )

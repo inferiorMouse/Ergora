@@ -3,14 +3,15 @@
 import os
 from collections import Counter
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from ergora.agents.attempts import run_delivery
 from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts
 from ergora.autopilot.coordination import _scheduler
+from ergora.autopilot.dispatch import _external_wait
 from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.settlement import _pauses, _resolution_signals
-from ergora.autopilot.state import _events, _owner_receipts, _records, _rounds, _store, external_ops
+from ergora.autopilot.state import _checkpoints, _events, _owner_receipts, _records, _rounds, _store, external_ops
 from ergora.autopilot.workspace.git import identity
 from ergora.autopilot.workspace.receipts import seal
 from ergora.definitions import graph_contracts, workflows
@@ -240,6 +241,8 @@ def _interrupted_reads(state, run, dispatch, event):
 def interrupted_reads(state, run, events):
     """Authenticate individual reads independently of the lesson's token and coverage requirements."""
     index = run["admission"].get("project_skill_index", {})
+    replaced = {(path, attempt) for event in events if event["event"] == _provenance.REVIEW_RETRY_EVENT
+                for path, attempt in event["details"]["previous_attempts"].items()}
     dispatched, reads = {}, {}
     for event in events:
         row = event["details"]
@@ -248,10 +251,12 @@ def interrupted_reads(state, run, events):
             continue
         if event["event"] == "leaf_dispatched":
             dispatched[attempt] = row
-        elif event["event"] in ("leaf_failed", "external_wait_recorded"):
+        elif event["event"] in ("leaf_failed", "external_wait_recorded") or (
+            event["event"] == "leaf_completed" and (path, attempt) in replaced
+        ):
             dispatch = dispatched.pop(attempt)
             if dispatch["node"] != path or dispatch["round"] != row["round"]:
-                raise ValueError("Failed Skill read differs from its dispatch")
+                raise ValueError("Interrupted Skill read differs from its dispatch")
             if dispatch["mode"] in ("task-mcp", "workspace-task-mcp"):
                 optional = _interrupted_reads(state, run, dispatch, event["event"])
                 reads[attempt] = {"node": path, "optional_references_read": optional}
@@ -370,7 +375,10 @@ def _verify_attempts(state, directory, run, result, readers):
         except _INVALID:
             result["workflow_digest"] = None
             raise
-    if run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
+    replay_reviews = completed is None and _receipts.has_review_retry(run)
+    if replay_reviews:
+        _receipts.verify_decision_receipts(directory, run)
+    if replay_reviews or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
         failures = readers[1](state, directory, run, leaves, verified)
     if not _verify_writer_captures(directory, run, result, failures, absent):
         return
@@ -378,7 +386,8 @@ def _verify_attempts(state, directory, run, result, readers):
     _attempts(result, receipts, failures)
     for row in result["skill_digests"].values():
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
-    if result["attempts"] and all(item.get("verified") for item in result["attempts"]):
+    if (result["attempts"] and len(result["attempts"]) == sum(node["attempts"] for node in run["node_states"].values())
+            and all(item.get("verified") for item in result["attempts"])):
         _outcome(directory, run, leaves, receipts, result)
         result["completeness"] = "verified"
 
@@ -492,6 +501,7 @@ def verify_completion_events(events, attempts, retried):
             if any(details.get(k) != original[k] for k in keys):
                 raise ValueError(f"{name} event differs from original receipt")
             if name == "leaf_completed" and (details.get("output_sha256") != original["output_sha256"]
+                    or details.get("verdict") != original["receipt"]["verdict"]
                     or details.get("elapsed_seconds") != original["elapsed_seconds"]
                     or details.get("resource_meter", {}).get("prompt_bytes") != original["prompt_bytes"]):
                 raise ValueError("Completion event differs from original result or resource measurements")
@@ -546,6 +556,10 @@ def _matches_pause(run, details):
     if not matches or any(details[key] != decision[key] for key in ("decision_id", "node", "round", "phase")):
         return False
     target = run["node_states"][details["node"]]
+    if details["kind"] == "node_checkpoint":
+        gate = _checkpoints.gate_for_leaf(run, details["node"])
+        return (gate["mode"] == "human" and gate["when"] in (details["phase"], "both")
+                and (details["phase"], target["status"]) in {("before", "pending"), ("after", "completed")})
     if details["kind"] == _provenance.QUOTA_DECISION_KIND:
         return target.get("failure_kind") == _provenance.QUOTA_DECISION_KIND
     if details["kind"] != "budget_exhausted":
@@ -566,15 +580,23 @@ def _failed_sibling(run, details):
     return node["status"] == "failed" and node["last_run_id"] == details["agent_run_id"]
 
 
-def _pending_reopen(run, node, steps, events):
-    """A stop must follow this reopen. Earlier checkpoints cannot explain a missing dispatch."""
-    if (run["status"] not in {"awaiting_decision", "aborted", "failed"} or steps[0][1]["round"] != run["round"]
-            or node["status"] != "pending" or node["last_run_id"] is not None):
+def _pending_reopen(run, path, steps, events):
+    """Only a boundary after this reopen can explain a missing dispatch."""
+    name, reopen = steps[-1]
+    number = steps[0][1]["round"]
+    if number != run["round"]:
+        return _checkpoints.archived_pending_reopen(run, path, number, reopen, events)
+    node = run["node_states"][path]
+    if (node["status"] != "pending" or node["last_run_id"] is not None
+            or run["status"] not in {"running", "stopped", "awaiting_decision", "aborted", "failed"}):
         return False
+    if run["status"] in {"running", "stopped"}:
+        stopped = events[-1]["event"] == "run_stopped" and events[-1]["details"].get("round") == run["round"]
+        return name == _provenance.REVIEW_RETRY_EVENT and (run["status"] == "running" or stopped)
     stop = "leaf_failed" if run["status"] == "failed" else "checkpoint_waiting"
     for event in reversed(events):
         details = event["details"]
-        if details is steps[-1][1]:
+        if details is reopen:
             break
         if event["event"] == stop and details.get("round") == run["round"]:
             if stop == "checkpoint_waiting":
@@ -601,16 +623,47 @@ def check_transport_deadlines(dispatch, replacement, seconds):
         raise ValueError("Transport retry extended original deadline")
 
 
+def _record_budget_extension(history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]], details: dict[str, Any]) -> None:
+    round_num, explicit = details["round"], details.get("reopened_leaves")
+    if isinstance(explicit, list):
+        for path in explicit:
+            history.setdefault((round_num, path), []).append(("budget_extended", details))
+        return
+    for (rnum, _path), steps in history.items():
+        if rnum == round_num and steps and steps[-1][0] == "leaf_failed" and (
+            steps[-1][1].get("status") == "cancelled" or steps[-1][1].get("timeout_reason") == "wall_timeout"
+        ):
+            steps.append(("budget_extended", details))
+
+
+def collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str], list[tuple[str, dict[str, Any]]]]:
+    history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]] = {}
+    wait_ops: dict[str, tuple[int, str]] = {}
+    for event in events:
+        name, details = event["event"], event["details"]
+        if name == "failed_leaves_retried" or name in _provenance.REOPEN_EVENTS:
+            key = "retried_leaves" if name == "failed_leaves_retried" else "reopened_leaves"
+            for path in details.get(key) or ():
+                history.setdefault((details["round"], path), []).append((name, details))
+        elif name == "budget_extended":
+            _record_budget_extension(history, details)
+        elif _external_wait.record_observer_wait_event(history, wait_ops, name, details):
+            continue
+        elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "transport_retry"}:
+            history.setdefault((details["round"], details["node"]), []).append((name, details))
+    return history
+
+
 def retry_prefix_end(run, path, steps, events):
     """Verify the terminal boundary before replaying every overwritten attempt."""
     tail = [name for name, _ in steps[-2:]]
     if tail in (["leaf_dispatched", "leaf_completed"], ["leaf_dispatched", "leaf_failed"]):
         return len(steps) - 2
     name, end = steps[-1]
-    boundaries = REOPEN_EVENTS | {"external_operation_resolved"}
+    boundaries = REOPEN_EVENTS | {"external_operation_resolved", _provenance.REVIEW_RETRY_EVENT}
     if name == "leaf_failed" and (len(steps) == 1 or tail[0] in boundaries) and _matches_refusal(run, path, end):
         return len(steps) - 1
-    if name in boundaries and _pending_reopen(run, run["node_states"][path], steps, events):
+    if name in boundaries and _pending_reopen(run, path, steps, events):
         return len(steps)
     raise ValueError("Missing terminal dispatch after retry")
 

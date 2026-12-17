@@ -341,6 +341,26 @@ def test_examples_expand_serial_and_parallel_all_join_without_dependency_inherit
         "root/structure": "required", "root/test-value": "advisory"}
 
 
+@pytest.mark.parametrize("contract", ["engineering-review-v1", "evidence-report-v1"])
+def test_response_contract_requires_direct_agents_in_root_and_nested_workflows(base, contract):
+    state, agent, _ = base
+    inner = imported(base, definition("inner", [leaf("plain", agent)]))
+    middle = imported(base, definition("middle", [child("child", ref(inner, "workflow"))]))
+    outer = imported(base, {**definition("outer", [child("middle", ref(middle, "workflow")), leaf("direct", agent)]),
+                            "response_contract": contract})
+    graph = workflows.preview(state.root, "outer", "1.0.0", grant())
+    assert {item["path"]: item.get("response_contract") for item in graph["instances"] if item["kind"] == "agent"} == {
+        "root/direct": contract, "root/middle/child/plain": None,
+    }
+    revision = {**middle["definition"], "version": "1.0.1", "response_contract": contract}
+    with pytest.raises(ValueError, match="response_contract requires a direct Agent at root"):
+        workflows.revise(state, "middle", "1.0.0", middle["digest"], revision)
+    result = workflows.revision_impact(state.root, "middle", "1.0.0", middle["digest"], revision,
+        selection={"schema_version": 1, "roots": [{"ref": ref(outer, "workflow"), "grant": grant()}]})["impact"]
+    assert result["candidate"]["standalone"]["blocker"]["path"] == "root"
+    assert result["roots"][0]["projection"]["blocker"]["path"] == "root/middle"
+
+
 @pytest.mark.parametrize("publish", [False, True])
 def test_revision_uses_complete_current_compilation_before_publication(base, publish):
     state, agent, _ = base

@@ -11,6 +11,7 @@ from typing import Any
 
 from ergora.agents.attempts import run_records
 from ergora.autopilot.attempts import _completion, _receipts
+from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.state import _events, _store
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
@@ -152,25 +153,11 @@ def _prepared_input_generations(runs_dir: Path, agent_run_id: str, input_dir_raw
     return gens
 
 
-def _native_agent_row_generation(ctx: ExecContext, project: Any, agent_run_id: str) -> dict[str, Any] | None:
+def _native_agent_row_generation(ctx: ExecContext, project: Any, agent_run_id: str) -> str | None:
     if not isinstance(project, str) or not project:
         return None
     row = agent_sources.find_run(ctx.state, project, agent_run_id)
-    if row is None:
-        return None
-    return {
-        "id": row.get("id"),
-        "kind": row.get("kind"),
-        "status": row.get("status"),
-        "binding": row.get("binding"),
-        **{key: row[key] for key in ("requested_effort", "effective_effort") if key in row},
-        "input_digest": row.get("input_digest"),
-        "result_sha256": row.get("result_sha256"),
-        "stage_timing_sha256": row.get("stage_timing_sha256"),
-        "telemetry_sha256": row.get("telemetry_sha256"),
-        "finished": row.get("finished"),
-        "error": row.get("error"),
-    }
+    return canonical_sha256(row) if row is not None else None
 
 
 def _tool_leaf_evidence_generations(ctx: ExecContext, node: dict[str, Any], agent_run_id: str) -> dict[str, Any] | None:
@@ -191,11 +178,42 @@ def _tool_leaf_evidence_generations(ctx: ExecContext, node: dict[str, Any], agen
     }
 
 
+def _native_receipt_generations(ctx: ExecContext, project, attempt: str, input_dir=None) -> dict | None:
+    paths = run_records.attempt_artifact_paths(ctx.state, attempt)
+    runs_dir = ctx.state.root / "runs"
+    inputs = _prepared_input_generations(runs_dir, attempt, input_dir)
+    protocol = _tree_generations(runs_dir / f"{attempt}.protocol")
+    if inputs is None or protocol is None:
+        return None
+    files = ("meta.json", "result.json", "output.md", "stage-timing.json", "stdout.txt")
+    return {
+        "native_row": _native_agent_row_generation(ctx, project, attempt),
+        "native_artifacts": {p.name: _file_generation(p) for p in paths},
+        "run_files": {name: _file_generation(runs_dir / attempt / name) for name in files},
+        "protocol_tree": protocol,
+        "input_gens": inputs,
+    }
+
+
+def round_state_key(ctx: ExecContext, run: dict) -> tuple[int, str | None]:
+    """Fence journal replay against changes to the run and its discarded native reviews."""
+    if not _receipts.has_review_retry(run):
+        return run["fencing_epoch"], None
+    discarded = {}
+    for _, _, name, details in _provenance.committed_decision_events(run):
+        if name != _provenance.REVIEW_RETRY_EVENT:
+            continue
+        for attempt in details["previous_attempts"].values():
+            generation = _native_receipt_generations(ctx, run["project"], attempt)
+            if generation is None:
+                raise ValueError(f"Cannot verify discarded review artifacts for {attempt}")
+            discarded[attempt] = generation
+    return run["fencing_epoch"], canonical_sha256([_events.generation(ctx.run_dir), run["decision_history"], discarded])
+
+
 def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[str, Any]) -> str | None:
     node = run["node_states"].get(leaf["path"], {})
     agent_run_id = node.get("last_run_id")
-    runs_dir = ctx.state.root / "runs"
-    has_id = isinstance(agent_run_id, str) and bool(agent_run_id)
     dep_ws: dict[str, str] = {}
     for dep in ancestors_map(run.get("leaves", [leaf]))[leaf["path"]]:
         if isinstance(run["node_states"].get(dep), dict) and run["node_states"][dep].get("workspace_artifact") is not None:
@@ -215,20 +233,14 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
             "tool_gens": tool_gens,
             "dep_ws": dep_ws,
         })
-    run_root = runs_dir / agent_run_id if has_id else None
-    protocol_dir = runs_dir / f"{agent_run_id}.protocol" if has_id else None
-    input_gens = _prepared_input_generations(runs_dir, str(agent_run_id), node.get("last_input_dir")) if has_id else None
-    protocol_tree = _tree_generations(protocol_dir) if protocol_dir is not None else None
+    native = None
+    if isinstance(agent_run_id, str) and agent_run_id:
+        native = _native_receipt_generations(ctx, run.get("project"), agent_run_id, node.get("last_input_dir"))
+        if native is None:
+            return None
     raw_overrides = run.get("leaf_backend_overrides")
-    if (has_id and (input_gens is None or protocol_tree is None)) or (
-        raw_overrides is not None and not isinstance(raw_overrides, dict)
-    ):
+    if raw_overrides is not None and not isinstance(raw_overrides, dict):
         return None
-    native_artifacts = (
-        {p.name: _file_generation(p) for p in run_records.attempt_artifact_paths(ctx.state, str(agent_run_id))}
-        if has_id
-        else None
-    )
     leaf_override = raw_overrides.get(leaf["path"]) if isinstance(raw_overrides, dict) else None
     return canonical_sha256({
         "last_run_id": agent_run_id,
@@ -237,16 +249,7 @@ def _leaf_receipt_state_key(ctx: ExecContext, run: dict[str, Any], leaf: dict[st
         "completed_round": node.get("completed_round"),
         "dispatch_budget": node.get("dispatch_budget"),
         "budget": run["config"].get("budget"),
-        "native_row": _native_agent_row_generation(ctx, run.get("project"), str(agent_run_id)) if has_id else None,
-        "native_artifacts": native_artifacts,
-        "meta_gen": _file_generation(run_root / "meta.json") if run_root is not None else None,
-        "result_gen": _file_generation(run_root / "result.json") if run_root is not None else None,
-        "out_gen": _file_generation(run_root / "output.md") if run_root is not None else None,
-        "stage_timing_gen": _file_generation(run_root / "stage-timing.json") if run_root is not None else None,
-        "stdout_gen": _file_generation(run_root / "stdout.txt") if run_root is not None else None,
-        "prompt_gen": _file_generation(protocol_dir / "prompt.txt") if protocol_dir is not None else None,
-        "protocol_tree": protocol_tree,
-        "input_gens": input_gens,
+        "native": native,
         "dep_ws": dep_ws,
         "fencing_epoch": run.get("fencing_epoch"), "events_gen": _events.generation(ctx.run_dir),
         "leaf_override": leaf_override,

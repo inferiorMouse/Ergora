@@ -60,11 +60,7 @@ def validate_candidate(config: dict, graph: dict, context: dict, expected_digest
     if not findings.engineering(graph) or "review_packet" not in context:
         return
     current = ledger.candidate({**context, "repo_view": config["inputs"].get("repo_view", {})})
-    if not (rounds := context.get("prior_review")):
-        return
-    if (current["baseline"] != rounds[0]["baseline"]
-            or any(record["candidate_head"] == current["candidate_head"] for record in rounds)):
-        raise ValueError("Re-review requires an unchanged baseline and requirements with a new candidate")
+    ledger.validate_candidate(context.get("prior_review", ()), current)
 
 
 @dataclass
@@ -94,13 +90,17 @@ class ReviewSelection:
         return [leaf for leaf in leaves if leaf["path"] in plan["active_paths"]]
 
 
-def _bundled_options(config: dict, presets: dict) -> tuple[str, str] | None:
+def _bundled_options(config: dict, presets: dict, installed: list[dict]) -> tuple[str, str] | None:
     name, version, routing = config["workflow"], config["workflow_version"], config["routing"]
     preset = presets.get(tiering.ENGINEERING_PRESET, {})
     tier, triage = routing.get("review_tier", "auto"), routing.get("triage_prepass", "auto")
     if name == tiering.ENGINEERING_PRESET:
         return tier, triage
-    if not any(name == ref["id"] and version in (None, ref["version"]) for ref in preset.get("workflows", ())):
+    ref = next((item for item in preset.get("workflows", ()) if item["id"] == name), None)
+    if ref is None or version not in (None, ref["version"]):
+        return None
+    # An unpinned installed ID must resolve to its actual version or report ambiguity.
+    if version is None and any(item["id"] == name and item["version"] != ref["version"] for item in installed):
         return None
     if tier == "auto":
         tier = "small" if name == tiering.COMPACT_WORKFLOW_ID else "full"
@@ -109,10 +109,10 @@ def _bundled_options(config: dict, presets: dict) -> tuple[str, str] | None:
     return tier, triage
 
 
-def select(state: State, config: dict, opts: StartOptions, presets: dict) -> ReviewSelection:
+def select(state: State, config: dict, opts: StartOptions, presets: dict, installed: list[dict]) -> ReviewSelection:
     context = _prior_context(state, opts, config)
     routing = config["routing"]
-    selection = _bundled_options(config, presets)
+    selection = _bundled_options(config, presets, installed)
     if selection is None:
         if any(routing.get(key, "auto") != "auto" for key in tiering.REVIEW_OPTIONS):
             raise ValueError("Review selection options require the bundled engineering-review preset")

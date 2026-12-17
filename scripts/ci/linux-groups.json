@@ -45,6 +45,7 @@
       "tests/test_quota_pause_and_provenance.py",
       "tests/test_readiness.py",
       "tests/test_review_partitions.py",
+      "tests/test_review_response_contract.py",
       "tests/test_rsi_bundle_custody_and_quality.py",
       "tests/test_rsi_custody_and_triage.py",
       "tests/test_services.py",

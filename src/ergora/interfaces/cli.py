@@ -28,6 +28,7 @@ import ergora.improvement.memory as memory
 import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
 import ergora.interfaces.presentation.command_completion as completion
+import ergora.interfaces.terminal.autopilot_args as autopilot_args
 import ergora.interfaces.terminal.autopilot_cli as autopilot_cli
 import ergora.interfaces.terminal.cluster_cli as cluster_cli
 import ergora.interfaces.terminal.exp_cli as exp_cli
@@ -371,7 +372,7 @@ def _register_composition_parser(commands) -> None:
     workflow = commands.add_parser("workflow", help="Manage templates and start workflows")
     workflow.set_defaults(command="workflow")
     operations = workflow.add_subparsers(dest="operation", required=True, metavar="ACTION")
-    autopilot_cli.register_autopilot_parser(operations)
+    autopilot_args.register_autopilot_parser(operations)
     _register_agent_definition_parsers(operations)
     _definition_edit_parsers(operations, workflow=True)
     revision_plan = operations.add_parser("plan-revisions", help="Prepare exact parent drafts from published replacements")
