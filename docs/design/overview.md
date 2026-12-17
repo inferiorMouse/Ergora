@@ -15,5 +15,6 @@ Preview expands an immutable workflow under a grant. Freeze the accepted manifes
 |How do ready nodes, jobs and bounded rounds run?|[Execution and data](execution-and-data-plane.md)|
 |What authorizes work after a lost response?|[Evidence and recovery](authority-evidence-and-handoff.md)|
 |Which component owns a change?|[Source boundaries and improvement](interfaces-governance-and-rsi.md)|
+|When to isolate multi-agent graphs vs. keep persistent sprints, and how far to parallelize?|[Two-mode coordination and harness principles (ADR 0011)](../architecture/decisions/0011-two-mode-coordination-and-harness-principles.md)|
 
 The [framework tour](../architecture/framework-tour.md) traces a frozen workflow through the shared execution kernel.
