@@ -3802,3 +3802,42 @@ def test_standalone_report_rejects_contradictory_leaf_audience(tmp_path, monkeyp
     with pytest.raises(ValueError, match="public_audience"):
         workflows.prepare_input_from_manifest(manifest, "root/author", b"Report", tmp_path / "bad", 100_000,
                                               leaf_envelope=conflicting)
+
+
+@pytest.mark.parametrize("task", [b'{"audience":"external"}', b'{"inputs":{"public":true}}'])
+def test_standalone_report_checks_task_audience_before_launch(tmp_path, monkeypatch, task):
+    from fixtures import workflow_support
+    from fixtures.autopilot_support import REPORT_RESPONSE, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.definitions import workflows
+
+    state, _ = project(tmp_path)
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], workflow_support.grant(), manifest)
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        return workspace_reply(request, {"summary": summary, "artifacts": {"response": REPORT_RESPONSE}})
+
+    def prepare(public):
+        source = tmp_path / str(public)
+        envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                    "inputs_extra": {}, "upstream": [], "public_audience": public}
+        workflows.prepare_input_from_manifest(manifest, "root/author", task, source, 100_000, leaf_envelope=envelope)
+        return source
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    summary = "Done"
+    conflicting = prepare(False)
+    with pytest.raises(ValueError, match="Invalid frozen leaf envelope: public_audience"):
+        agent_runs.run_input(state, "demo", conflicting, mode="text-only")
+    assert not calls
+    matching = prepare(True)
+    assert agent_runs.run_input(state, "demo", matching, mode="text-only")["status"] == "succeeded"
+    summary = "/home/alice/private.py"
+    rejected = agent_runs.run_input(state, "demo", matching, mode="text-only")
+    assert rejected["failure_kind"] == "invalid_evidence_report"
+    assert rejected["failure_diagnostic"] == {"field": "summary", "reason": "private_path_in_public_report"}

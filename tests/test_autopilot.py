@@ -10214,6 +10214,53 @@ def test_autopilot_report_root_keeps_nested_engineering_review_contract(tmp_path
         _agent_receipts.read_bound_leaf_task(supplied, run, review.leaf, 1, ctx.run_dir)
 
 
+@pytest.mark.parametrize("artifacts,gap", [
+    pytest.param(CLEAN_REVIEW, False, id="clean"),
+    pytest.param({"response": json.dumps({"findings": [{**_FINDING, "axis": "architecture"}],
+                                         "evidence": [], "limitations": []})}, True, id="contradictory"),
+    pytest.param({"response": "LGTM"}, True, id="malformed"),
+])
+def test_nested_review_approval_at_acceptance_and_replay(tmp_path, monkeypatch, artifacts, gap):
+    from fixtures.workflow_support import install_report_with_nested_review
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state, _ = _make_project(tmp_path)
+    name = install_report_with_nested_review(state, tmp_path)
+
+    def command(self, request):
+        reply = ({"summary": "Reviewed", "decision": "approve", "artifacts": artifacts}
+                 if request.role == "reviewer" else {"summary": "Reported", **persistence.report_document()})
+        return persistence.workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": name, "workflow_version": "1.0.0", "goal": "Review",
+              "mode": "text-only", "auto_accept": True}
+    run = engine.start_run(state, raw_config=config)
+    leaf = next(item for item in run["leaves"] if item["path"] == "root/review/architecture")
+    receipt = _agent_receipts.verify_agent_leaf(state, run, leaf).receipt
+    report = run["acceptance_report"]
+    verdict, = report["review_verdicts"]
+    assert receipt["verdict"] == verdict["verdict"] == "approve"
+    assert receipt.get("review_contract_gap", False) is gap
+    assert verdict.get("review_contract_gap", False) is gap
+    assert findings.approved([findings.review_row(receipt, leaf)]) is (not gap)
+    assert report["all_reviews_approved"] is (not gap)
+    assert run["status"] == ("awaiting_acceptance" if gap else "completed")
+
+
+def test_engineering_root_does_not_apply_to_plain_siblings_or_tools():
+    workflow = {"response_contract": "engineering-review-v1"}
+    plain = {"path": "root/plain"}
+    tool = {"path": "root/check", "capability": "job.local"}
+    run = {"workflow": workflow, "leaves": [plain, tool]}
+    assert findings.engineering_leaf(run, plain["path"])
+    assert not findings.engineering_leaf(run, tool["path"])
+    run["leaves"].append({"path": "root/review", **workflow})
+    assert not findings.engineering_leaf(run, plain["path"])
+    assert findings.engineering_leaf(run, "root/absent")
+
+
 @pytest.mark.parametrize("task,goal", [("Audience: public", "Report"), ('{"topic":"q3"}', "Audience: public Q3 summary")])
 def test_report_binds_operator_audience_despite_inline_material(tmp_path, task, goal):
     state, repo = _make_project(tmp_path, notes="Audience: internal\nContext only")

@@ -409,6 +409,7 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             raise ValueError("Review Agent definition differs from its frozen manifest reference")
         selected[path] = agent["definition"]
     task_sha256 = hashlib.sha256(_task(material, source_kind, source_sha256, manifest_digest)).hexdigest()
+    review_run = {"workflow": composition, "leaves": members.values()}
     branches = []
     for path in sorted(members):
         branch = {"instance": path, "agent": selected[path], "run_id": runs.get(path),
@@ -422,9 +423,8 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             branch["observation"] = observed
             result = _bound_result(observed, composition, path, task_sha256, review=True)
             branch.update(verified=True, completed=observed["run"].get("status") == "succeeded", decision=result["decision"])
-            if findings.engineering(composition):
-                rows, gap = findings.interpret(result["artifacts"]["response"], axis=path.rsplit("/", 1)[-1],
-                                               verdict=result["decision"])
+            if findings.engineering_leaf(review_run, path):
+                rows, gap = findings.interpret_leaf(review_run, path, result["artifacts"]["response"], result["decision"])
                 branch["findings"] = rows
                 if gap:
                     branch.update(completed=False, error="Engineering review response contradicts its contract or verdict")

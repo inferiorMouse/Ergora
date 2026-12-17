@@ -358,7 +358,7 @@ def verify_report_audience(supplied: dict, policy: RunVerificationPolicy) -> Non
     """A dispatch flag cannot change the audience of its authenticated input."""
     if not isinstance(supplied.get("task"), str):
         raise ValueError("Missing frozen report task")
-    public = evidence_report.public_audience_from_input(supplied["task"], supplied.get("leaf_envelope"))
+    public = evidence_report.public_audience_from_input(supplied["task"], supplied.get("leaf_envelope"), trusted_envelope=True)
     if public is not policy.public_audience:
         raise ValueError("Report audience differs from the frozen input")
 
@@ -537,7 +537,7 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
     reviewing, candidate, comparator = expected_trial_review_commits(run, leaf)
     try:
         if evidence_report.is_evidence_report_leaf(leaf):
-            public = evidence_report.public_audience_from_input(task, envelope)
+            public = evidence_report.public_audience_from_input(task, envelope, trusted_envelope=True)
             evidence_report.validate_evidence_report_document(document, public_audience=public)
         if reviewing:
             return validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
@@ -549,7 +549,7 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
 def _bind_review(run: dict, receipt: dict, response: str | None, binding: dict, provenance: dict) -> None:
     path, verdict = receipt["node"], receipt["verdict"]
     receipt.update(findings.contract_fields(run, path, response, verdict))
-    if (response and verdict and findings.engineering(run.get("workflow")) and not receipt.get("review_contract_gap")
+    if (response and verdict and findings.engineering_leaf(run, path) and not receipt.get("review_contract_gap")
             and (packet := run["initial_context"].get("review_packet"))):
         observation = ledger.observation(response, {
             "source_digest": packet["packet_sha256"], "manifest_digest": run["manifest_digest"],

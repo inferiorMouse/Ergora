@@ -132,15 +132,23 @@ def _apply_native_coverage_validation(
         return {}
 
 
+def _report_audience(prepared: dict, *, trusted_envelope: bool) -> bool | None:
+    leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
+    if not evidence_report.is_evidence_report_leaf(leaf):
+        return None
+    return evidence_report.public_audience_from_input(
+        prepared["task"], prepared.get("leaf_envelope"), trusted_envelope=trusted_envelope,
+    )
+
+
 def _apply_post_validation(
     document: dict[str, Any], output: Path, delivery: dict,
     post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None, saved: dict,
+    *, _trusted_report_envelope: bool,
 ) -> None:
     """Validate the original result once before persisting success or invoking caller checks."""
-    composition = saved["composition"]
-    leaf = next(item for item in composition["instances"] if item["path"] == saved["request"]["instance"])
-    report = evidence_report.is_evidence_report_leaf(leaf)
-    if not report and post_validate is None:
+    public = _report_audience(saved, trusted_envelope=_trusted_report_envelope)
+    if public is None and post_validate is None:
         return
     expected_sha = document.get("result_sha256")
     raw = agent_sources.artifact(output, "result.json", agent_definitions.MAX_RESULT_BYTES)
@@ -149,8 +157,7 @@ def _apply_post_validation(
     parsed = parse_json(raw.decode("utf-8"), "Agent result", finite=True, bounded=True)
     if not isinstance(parsed, dict):
         raise ValueError("Completed native result.json must decode to a JSON object")
-    if report:
-        public = evidence_report.public_audience_from_input(saved["task"], saved.get("leaf_envelope"))
+    if public is not None:
         try:
             evidence_report.validate_evidence_report_document(parsed, public_audience=public)
         except evidence_report.InvalidEvidenceReportError as error:
@@ -182,7 +189,8 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               workspace_identity: dict[str, Any] | None = None,
               workspace_lock_fd: int | None = None,
               post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None = None,
-              _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False) -> dict:
+              _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False,
+              _trusted_report_envelope: bool = False) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
     external_artifacts, repo_view = copy.deepcopy((external_artifacts, repo_view))
@@ -201,6 +209,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
                                       allow_provider_switch=allow_provider_switch,
                                       binding_override=binding_override, input_digest=input_digest,
                                       _fixed_check_proof=_fixed_check_proof)
+    _report_audience(prepared, trusted_envelope=_trusted_report_envelope)
     if resolved_workspace is not None:
         document["workspace_dir"] = str(resolved_workspace)
         document["workspace_identity"] = verified_ws_identity
@@ -232,7 +241,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
         observe_direct_child_start=observe_direct_child_start, inactivity_timeout=inactivity_timeout,
         on_progress=on_progress,
         external_artifacts=external_artifacts, repo_view=repo_view,
-        post_validate=post_validate,
+        post_validate=post_validate, _trusted_report_envelope=_trusted_report_envelope,
         **({'allow_omitted_response': True} if _allow_omitted_response else {}))
 
 
@@ -269,7 +278,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                   codex_bin, supervised, workspace=None, workspace_lock_fd=None, stop_requested=None, remaining=None,
                   record_lifecycle=False, deadline=None, cancel_before_launch=False, observe_direct_child_start=False,
                   allow_omitted_response=False, inactivity_timeout=None, on_progress=None,
-                  external_artifacts=None, repo_view=None, post_validate=None):
+                  external_artifacts=None, repo_view=None, post_validate=None, _trusted_report_envelope=False):
     """One immutable snapshot, MCP lifecycle and native invocation evidence owner."""
     run_id = document.get("id") or uuid.uuid4().hex
     output = state.root / "runs" / run_id
@@ -394,7 +403,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                 delivery = _apply_native_coverage_validation(document, output, scope, native_audit)
                 delivery["workspace_artifacts"] = (saved.get("leaf_envelope") or {}).get("workspace_artifacts")
         if document["status"] == "succeeded":
-            _apply_post_validation(document, output, delivery, post_validate, saved)
+            _apply_post_validation(document, output, delivery, post_validate, saved,
+                                   _trusted_report_envelope=_trusted_report_envelope)
         if document['status'] not in ('timed_out', 'cancelled') or (deadline is None and document['returncode'] is None):
             active()
     except _NativeWallExpired as error:

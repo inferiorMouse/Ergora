@@ -1554,10 +1554,25 @@ def test_report_frozen_audience_must_agree_with_structured_inputs(extra, public)
     audience = evidence_report.public_audience_from_input
     envelope = {"inputs_extra": extra, "public_audience": public}
     assert audience("Report", envelope) is public
+    assert audience(json.dumps({"public": not public}), envelope) is public
     with pytest.raises(ValueError, match="public_audience"):
         audience("Report", {**envelope, "public_audience": not public})
     with pytest.raises(ValueError, match="public_audience"):
         audience("Report", {**envelope, "public_audience": int(public)})
+
+
+@pytest.mark.parametrize("task,public", [
+    (b'{"audience":"external"}', True), (b'{"inputs":{"public":true}}', True),
+    ("Audience: public", True), ('{"audience":"internal"}', False),
+])
+def test_standalone_report_envelope_must_agree_with_task(task, public):
+    audience = evidence_report.public_audience_from_input
+    envelope = {"inputs_extra": {}, "public_audience": not public}
+    with pytest.raises(ValueError, match="Invalid frozen leaf envelope: public_audience"):
+        audience(task, envelope)
+    assert audience(task, envelope, trusted_envelope=True) is (not public)
+    assert audience(task, {**envelope, "public_audience": public}) is public
+    assert audience("Report", envelope) is (not public)
 
 
 @pytest.mark.parametrize("field", ["summary", "response", "message", "conclusion", "report", "extra", "named"])

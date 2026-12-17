@@ -102,9 +102,13 @@ def check_envelope_audience(envelope: dict[str, Any]) -> bool | None:
     return public
 
 
-def public_audience_from_input(task: str | bytes, envelope: dict[str, Any] | None) -> bool:
-    """Use the verified envelope when present. Standalone tasks carry their own instructions."""
+def public_audience_from_input(task: str | bytes, envelope: dict[str, Any] | None, *, trusted_envelope: bool = False) -> bool:
+    """Only authenticated envelopes can distinguish operator instructions from inline attachments."""
     if envelope is not None and (public := check_envelope_audience(envelope)) is not None:
+        if not trusted_envelope and _structured_audience(envelope.get("inputs_extra")) is None:
+            task_choice = _task_audience(task)
+            if task_choice is not None and task_choice is not public:
+                raise ValueError("Invalid frozen leaf envelope: public_audience")
         return public
     return public_audience_from_task(task, inputs_extra=(envelope or {}).get("inputs_extra"))
 
