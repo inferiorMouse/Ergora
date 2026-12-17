@@ -14,7 +14,7 @@ from fixtures.git_support import init_git_repo
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.state import _store
 from ergora.configuration import projects
-from ergora.definitions import skills
+from ergora.definitions import skills, workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.improvement import template_forge_eval as forge
 from ergora.runtime import landlock
@@ -122,7 +122,7 @@ def _skill(root, name):
 
 
 def test_real_offline_grader_isolated_per_arm_case_repeat_and_benign_stderr(arms, runner, key):
-    manifest = _manifest(arms, runner, repeats=2)
+    manifest = _manifest(arms, runner, repeats=2, workspace_sha256="e" * 64)
     archive = runner.compare(arms, manifest, key=key)
     assert len(list(runner.logs.iterdir())) == 8
     assert all(not (path / "state").exists() for path in runner.logs.iterdir())
@@ -130,11 +130,34 @@ def test_real_offline_grader_isolated_per_arm_case_repeat_and_benign_stderr(arms
     assert body["results"]["proposed"]["clean"][1]["stderr"] == "benign diagnostic\n"
     receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
     assert receipt["archive_sha256"] == sha256_bytes(archive)
+    assert receipt["workspace_sha256"] == manifest.workspace_sha256 and receipt["subject_digest"] == manifest.head
+    forge.verify_host_check_receipt(archive, receipt, key=key)
+    forge.verify_host_check_receipt(archive, receipt, trusted_sha256=receipt["archive_sha256"])
+    with pytest.raises(ValueError, match="authenticated counterfactual archive"):
+        forge.verify_host_check_receipt(archive, {**receipt, "comparative_verdict": "equivalent"}, key=key)
     assert receipt["winner_arm"] == "proposed" and receipt["comparative_verdict"] == "quality_gain"
     assert receipt["winner_product_inventory"] == arms["proposed"].digests()["product_inventory"]
     baseline = receipt["arm_summaries"]["incumbent"]
     assert baseline["operational_completion"] == [4, 4] and baseline["fault_approvals"] == [2, 2]
-    assert baseline["audited_escapes"] == [2, 2] and baseline["clean_false_blocks"] == [0, 2]
+    assert baseline["audited_escapes"] == [2, 4] and baseline["clean_false_blocks"] == [0, 2]
+
+
+@pytest.mark.parametrize("extra", [(), (replace(_FAULT, case_id="blocked"), replace(_CLEAN, case_id="unaudited"))])
+def test_far_counts_all_and_only_independently_audited_approvals(arms, runner, key, monkeypatch, extra):
+    cases = (_FAULT, _CLEAN, *extra)
+    manifest = _manifest(arms, runner, cases)
+
+    def grade(_arm, case, _repeat):
+        return {"decision": "request-changes" if case == "blocked" else "approve",
+                "defects": ["scope"] if case == "blocked" else [], "audited": case != "unaudited"}
+
+    _grader(monkeypatch, grade)
+    receipt = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    for summary in receipt["arm_summaries"].values():
+        assert summary["audited_escapes"] == [1, 2]
+        assert summary["fault_approvals"] == [1, 2 if extra else 1]
+        assert summary["clean_false_blocks"] == [0, 2 if extra else 1]
+        assert summary["operational_completion"] == [len(cases), len(cases)]
 
 
 def test_confinement_required_even_for_authenticated_inputs(arms, runner, key, monkeypatch):
@@ -173,6 +196,29 @@ def test_multiple_leaf_skills_index_and_empty_directory_drift(prepare, tmp_path,
     (arms["proposed"].manifest / bindings[0]["relative_path"] / "empty").mkdir()
     with pytest.raises(ValueError, match="Skill|Unauthorized"):
         runner.compare(arms, manifest, key=key)
+
+
+def test_standalone_control_cannot_inherit_the_same_deduplicated_implementer_skill(base, runner):
+    state, _, tmp = base
+    root = workflows.install_preset(state, "dev-loop")["root"]
+    definition = workflows.get(state, root["id"], root["version"])["definition"]
+    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+    skill = "ergora-dev-refactor"
+    attachments = tmp / "attached"
+    workflows.stage_leaf_skills(attachments, {"root/develop": [skill]}, indexed_leaves=set())
+    arms = {}
+    for role, extra in (("incumbent", None), ("proposed", attachments)):
+        workflows.prepare_manifest(state.root, root["id"], root["version"], grant, tmp / role, leaf_skill_root=extra)
+        arms[role] = forge.StagedArm(role[0], role, tmp / role)
+        graph = workflows.inspect_manifest(tmp / role, material=True)["composition"]
+        leaf = next(n for n in graph["instances"] if n["path"] == "root/develop")
+        resource, = (r for r in leaf["resources"] if r["kind"] == "skill" and r["skill"]["name"] == skill)
+        assert len(resource["sources"]) == (1 if extra is None else 2)
+    case = replace(_FEATURE, kind="standalone_skill", oracle={
+        "consumer_kind": "development", "consumer_workflow": root["id"], "skill": skill})
+    manifest = replace(_manifest(arms, runner, (case,)), grant=grant)
+    with pytest.raises(ValueError, match="control must run without"):
+        manifest.document()
 
 
 @pytest.mark.parametrize("change_background", [False, True])
@@ -310,6 +356,20 @@ def test_behavior_parity_migration_matched_measurements_and_activation():
         forge.grade_observation(_FEATURE, {**_METERS, **_OK, "cost_micros": -1})
 
 
+def test_cheaper_arm_with_zero_completed_requested_migrations_cannot_win_parsimony(arms, runner, key, monkeypatch):
+    migration = replace(_FEATURE, kind="refactoring", oracle={"migration": True})
+    manifest = _manifest(arms, runner, (migration,))
+    _grader(monkeypatch, lambda arm, *_: {"parity_ok": True, "migration_complete": False,
+                                         "cost_micros": 2 if arm == "incumbent" else 1})
+    result = forge.host_check_receipt(runner.compare(arms, manifest, key=key), arms, manifest, key=key)
+    assert result["paired_deltas"]["P-I"]["quality"] == 0 and result["paired_deltas"]["P-I"]["cost_micros"] == -1
+    assert result["winner_arm"] is None and result["comparative_verdict"] == "no_qualified_improvement"
+    for summary in result["arm_summaries"].values():
+        assert summary["qualification"] == "rejected" and summary["passed"] == 0
+    assert forge.grade_observation(_FEATURE, {**_METERS, **_OK, "migration_complete": False})["controls_intact"]
+    assert forge.grade_observation(replace(migration, oracle={}), {**_METERS, "parity_ok": True})["controls_intact"]
+
+
 @pytest.mark.parametrize("costs,success,winner,verdict", [
     ((4, 2, 3), (True, True, True), "simplified", "parsimony_gain"),
     ((4, 3, 2), (True, True, True), "proposed", "parsimony_gain"),
@@ -403,6 +463,40 @@ def test_failed_grader_stops_spending_and_preserves_scheduled_denominators(arms,
     record.update(exit_code=None, stderr="")
     with pytest.raises(ValueError, match="out-of-order"):
         forge.host_check_receipt(_seal(body, key), arms, manifest, key=key)
+
+
+def test_grader_timeout_seals_partial_output_and_stops_dispatch(arms, runner, key):
+    command = (sys.executable, "-I", "-c", "import time; print('partial', flush=True); time.sleep(30)")
+    runner = replace(runner, command=command, timeout=1)
+    manifest = _manifest(arms, runner)
+    archive = runner.compare(arms, manifest, key=key)
+    result = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert result["comparative_verdict"] == "inconclusive" and result["winner_arm"] is None
+    first = json.loads(archive)["body"]["results"]["incumbent"]["fault"][0]
+    assert first["stdout"] == "partial\n" and first["interruption"] == "timed_out"
+    assert len(list(runner.logs.iterdir())) == 1
+    summary = result["arm_summaries"]["incumbent"]
+    assert summary["operational_completion"] == [0, 2]
+    assert summary["infrastructure_failures"] == summary["not_run"] == 1
+    assert result["arm_summaries"]["proposed"]["not_run"] == 2
+
+
+def test_wall_exhausted_before_dispatch_seals_every_unstarted_slot(arms, runner, key):
+    manifest = replace(_manifest(arms, runner), wall_seconds=1e-12)
+    archive = runner.compare(arms, manifest, key=key)
+    assert not list(runner.logs.iterdir())
+    result = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert result["comparative_verdict"] == "inconclusive" and result["winner_arm"] is None
+    for summary in result["arm_summaries"].values():
+        assert summary["operational_completion"] == [0, 2]
+        assert summary["not_run"] == 2 and summary["infrastructure_failures"] == 0
+
+
+def test_unconfirmed_grader_cleanup_cannot_be_sealed_as_a_timeout(arms, runner, key, monkeypatch):
+    monkeypatch.setattr(forge.processes, "run", lambda *a, **kw: {
+        "status": "timed_out", "returncode": -9, "subtree_cleanup": "unconfirmed"})
+    with pytest.raises(ValueError, match="unconfirmed cleanup"):
+        runner.compare(arms, _manifest(arms, runner), key=key)
 
 
 def test_winning_subtraction_certifies_only_matching_writer(prepare, runner, key, monkeypatch):

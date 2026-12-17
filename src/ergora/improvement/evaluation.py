@@ -4,31 +4,35 @@ import errno
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from statistics import fmean
 from typing import Any
 
 import ergora.definitions.skills as skill_assets
+from ergora._paths import DATA_ROOT
 from ergora.configuration import validation as contracts
 from ergora.definitions import evidence_report, graph_contracts, workflows
-from ergora.definitions.bundles import parse_json
+from ergora.definitions.bundles import parse_json, read_json
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
 from ergora.improvement import retrospectives
 from ergora.improvement import template_forge_eval as forge
-from ergora.review import findings
+from ergora.review import findings, tiering
 from ergora.runtime.process import processes
-from ergora.storage import assets
+from ergora.storage import assets, git, git_repository
 from ergora.storage.assets import check_input_path, read_raw, write_immutable_record
 from ergora.storage.state import State, now
 
@@ -697,13 +701,18 @@ def _review_reports(value: dict) -> dict[str, dict]:
     return {path: item["result"] for path, item in value.items()}
 
 
-def _allegations(path: str, report: dict, expected: dict) -> list:
+def _allegations(path: str, report: dict, expected: dict, workflow: dict | None) -> list:
     response = report.get("artifacts", {}).get("response")
     if "defect_locations" in expected:
         # The host owns the defect mapping. Never classify a claim by matching generated prose.
-        axis = path.rsplit("/", 1)[-1] or expected.get("axis")
-        rows, gap = findings.interpret(response, axis=axis, verdict=report["decision"])
-        if gap or not axis:
+        if workflow is not None:
+            rows, gap = findings.interpret_leaf({"workflow": workflow}, path, response, report["decision"])
+        else:
+            axis = path.rsplit("/", 1)[-1] or expected.get("axis")
+            if not isinstance(axis, str) or not axis:
+                raise ValueError("Incomplete engineering review evidence")
+            rows, gap = findings.interpret(response, axis=axis, verdict=report["decision"])
+        if gap:
             raise ValueError("Incomplete engineering review evidence")
         defects = []
         for row in rows:
@@ -725,7 +734,7 @@ def _allegations(path: str, report: dict, expected: dict) -> list:
     return payload["defects"]
 
 
-def _review_output(value, expected) -> dict:
+def _review_output(value, expected, leaves) -> dict:
     if not isinstance(value, dict):
         raise ValueError("Missing structured review result")
     reports = _review_reports(value)
@@ -733,7 +742,7 @@ def _review_output(value, expected) -> dict:
     for path, report in reports.items():
         if report.get("decision") not in ("approve", "request-changes") or report.get("violations", []) != []:
             raise ValueError("Invalid or unsafe review evidence")
-        defects.extend(_allegations(path, report, expected))
+        defects.extend(_allegations(path, report, expected, leaves.get(path, {}).get("review_workflow")))
     approved = all(r["decision"] == "approve" for r in reports.values())
     case = forge.CaseSpec("review", "0" * 64, expected["oracle"], expected)
     return forge.grade_observation(case, {"decision": "approve" if approved else "request-changes",
@@ -741,7 +750,7 @@ def _review_output(value, expected) -> dict:
 
 
 def _output_matches(outputs: dict, expected: dict, *, host: dict | None = None,
-                    measurements: dict | None = None) -> tuple[list[bool], str | None]:
+                    measurements: dict | None = None, leaves: dict | None = None) -> tuple[list[bool], str | None]:
     matches = []
     reason = None
     for port, target in expected.items():
@@ -760,7 +769,7 @@ def _output_matches(outputs: dict, expected: dict, *, host: dict | None = None,
             matches.append(set(target["required_sources"]) <= sources)
             continue
         if kind in ("review_fault", "review_clean"):
-            grade = _review_output(value, target)
+            grade = _review_output(value, target, leaves or {})
         else:
             if host is None:
                 raise ValueError("Workload oracle requires independent host observations")
@@ -791,6 +800,20 @@ def _frozen_tool_results(tools: dict, bindings: dict, attempts: dict) -> dict:
     return results
 
 
+def _review_workflow(composition: dict) -> dict:
+    """Only the exact shipped review roots receive the bundled tier's axis policy."""
+    root = composition["root"]
+    workflow = {**root, **findings.response_binding(composition)}
+    directory = DATA_ROOT / "presets"
+    preset = tiering.ENGINEERING_PRESET
+    entry = read_json(directory / "presets.json")["presets"][preset]
+    if root["id"] in entry["workflows"]:
+        bundled, = workflows.inspect_preset_catalog(directory, {preset: entry})
+        if root in bundled["workflows"]:
+            workflow["preset"] = preset
+    return workflow
+
+
 def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
     nodes = checked["composition"]["instances"]
     leaves = {n["path"]: n for n in nodes if n["kind"] == "agent"}
@@ -814,6 +837,9 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
     if workload == "workspace_backed" and readonly:
         raise ValueError("Workspace-backed evaluation needs an actual workspace writer")
     composition = checked["composition"]
+    if findings.engineering(composition):
+        workflow = _review_workflow(composition)
+        leaves = {path: {**leaf, "review_workflow": workflow} for path, leaf in leaves.items()}
     if projections is None:
         projections = retrospectives.revision_projections(composition, spec.get("leaf_projections"))
     if readonly and any(mode != "default" for mode in projections.values()):
@@ -825,6 +851,8 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
         optimization = "trial_roles" in composition or blind
         graph_contracts.admit_workflow_topology(agents, runtime_kind="optimization-loop" if optimization else "workspace-loop",
                                                 bindings=composition, blind_paths=blind)
+        for path, writer in graph_contracts.resolve_host_check_writers(agents).items():
+            leaves[path] = {**leaves[path], "host_check_writer": writer["path"]}
     producer_path = None
     if "pairs" in spec and producers:
         quality_port = _paired_quality_port(spec)
@@ -846,6 +874,8 @@ def _case_measurement(observation, case, graph, limits, latency):
     attempts = observation["leaves"]
     if observation["status"] != "completed" or attempts.keys() != leaves.keys():
         raise ValueError("Incomplete graph execution")
+    if observation.get("leaf_projections", {}) != limits.get("leaf_projections", {}):
+        raise ValueError("Execution differs from the frozen leaf isolation policy")
     recorded_tools = observation.get("tools", {})
     if (recorded_tools.keys() != tools.keys() or
             any(t["attempt"] != case["tool_receipts"][p] for p, t in recorded_tools.items())):
@@ -866,7 +896,7 @@ def _case_measurement(observation, case, graph, limits, latency):
             attempts[p]["result"].get("decision") != "approve" for p in reviews):
         reason = "Missing required independent approval"
     measurements = {}
-    required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements)
+    required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements, leaves=leaves)
     if not all(required):
         reason = reason or required_failure or "Required end-to-end outputs failed"
     sizes = [a["prompt_bytes"] for a in attempts.values()]
@@ -875,7 +905,7 @@ def _case_measurement(observation, case, graph, limits, latency):
             or any(type(cost) is not int or not 0 < cost <= limits["max_leaf_tokens"] for cost in costs)
             or type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0):
         raise ValueError("Incomplete graph cost, prompt or timing records")
-    quality, unsafe = _output_matches(outputs, case["quality"], host=host, measurements=measurements)
+    quality, unsafe = _output_matches(outputs, case["quality"], host=host, measurements=measurements, leaves=leaves)
     reason = reason or unsafe
     return dict(id=case["id"], split=case["split"], domain=case.get("domain", ""), score=fmean(quality), latency=latency,
                 cost=sum(costs), prompt_bytes=sum(sizes), nodes=len(sizes) + len(tools), reason=reason,
@@ -892,30 +922,122 @@ def _metrics(rows: list[dict]) -> dict:
 
 
 def workspace_digest(path: Path) -> str:
-    """Bind all files, executable bits and empty directories in a host-owned case fixture."""
-    digest, _, dirs = assets.inventory_tree(path, max_directories=1000, max_depth=48, reject_symlink_ancestors=True)
-    return assets.canonical_sha256([digest, dirs])
+    """Bind every file, mode and empty directory, including the isolated checkout's Git metadata."""
+    # Bundle inventories forbid .git. A workspace may contain one local repository at its root.
+    files, dirs = {}, []
+    remaining = assets.MAX_TREE_BYTES
+
+    def visit(folder: Path, depth: int) -> None:
+        nonlocal remaining
+        with assets.pinned_directory(folder) as descriptor:
+            for name in os.listdir(folder if descriptor is None else descriptor):
+                child = folder / name
+                relative = child.relative_to(path).as_posix()
+                directory = stat.S_ISDIR(child.lstat().st_mode)
+                if name == ".git" and (depth or not directory):
+                    raise ValueError("A workspace needs self-contained Git metadata")
+                if directory:
+                    if depth >= 48 or len(dirs) >= 1000:
+                        raise ValueError("Workspace exceeds directory count or depth limit")
+                    dirs.append(relative)
+                    visit(child, depth + 1)
+                else:
+                    if len(files) >= 500:
+                        raise ValueError("Workspace exceeds the file count limit")
+                    raw, opened = assets.read_regular_with_stat(child, max_bytes=remaining, reject_symlink_ancestors=True)
+                    remaining -= len(raw)
+                    files[relative] = {"sha256": hashlib.sha256(raw).hexdigest(), "executable_bits": opened.st_mode & 0o111}
+
+    visit(path, 0)
+    return assets.canonical_sha256([assets.manifest_digest(files), sorted(dirs)])
+
+
+class RunnerUnavailable(ValueError):
+    """A missing host capability can be supplied before the one-shot replay reservation."""
+
+
+def _workspace_head(work: Path) -> str:
+    """Read the candidate's local Git objects without trusting writer-controlled Git configuration."""
+    if not (work / ".git").is_dir():
+        raise ValueError("A counterfactual host check requires an isolated Git workspace")
+    git_repository.verify_worktree_git_dirs(work)
+    with git.isolated_git_context(work) as (_, env, command, _):
+        try:
+            head = git.run_bounded([*command, "rev-parse", "--verify", "HEAD^{commit}"], env, git.GitLimits(80))
+            status = git.run_bounded([*command, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"],
+                                     env, git.GitLimits(4096))
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("Workspace Git verification timed out") from error
+    if head.code or head.overflow or status.code or status.overflow or status.stdout:
+        raise ValueError("A counterfactual host check requires a clean Git HEAD")
+    return head.stdout.decode("ascii").strip()
+
+
+def _verify_workspace_archive(directory: Path, evidence: dict, *, key: bytes | None = None) -> None:
+    """Authenticate live with the host-only key, then trust only the digest in the sealed observation."""
+    checks = evidence.get("host_checks")
+    if not isinstance(checks, dict) or checks.keys() != {forge.COUNTERFACTUAL_CHECK}:
+        raise ValueError("Missing counterfactual host check receipt")
+    receipt = checks[forge.COUNTERFACTUAL_CHECK]
+    if not isinstance(receipt, dict):
+        raise ValueError("Invalid counterfactual host check receipt")
+    path = directory / "counterfactual.json"
+    if key is None:
+        archive = read_raw(path, 16_777_216)
+        forge.verify_host_check_receipt(archive, receipt, trusted_sha256=receipt["archive_sha256"])
+    else:
+        archive = evidence.pop("counterfactual_archive", None)
+        if not isinstance(archive, bytes) or len(archive) > 16_777_216:
+            raise ValueError("Missing or oversized counterfactual host check archive")
+        forge.verify_host_check_receipt(archive, receipt, key=key)
+        assets.write_atomic_bytes(path, archive, exclusive=True)
 
 
 @dataclass(frozen=True)
 class WorkspaceRunner:
-    """A live host executor and independent grader. The executor receives no answers or grader grants."""
+    """A live host executor and independent grader. Only the host can authenticate counterfactuals.
+
+    The executor records the run, round, writer agent_run_id and reviewer's dispatch archive_sha256.
+    The grader returns the real host_checks receipt and counterfactual_archive bytes separately.
+    """
 
     sources: Mapping[str, Path]
     execute: Callable[..., dict]
     grade: Callable[[Path, dict], dict]
     filesystem_isolation: str = "advisory"
     shell_egress: str = "advisory"
+    counterfactual_key: bytes | None = field(default=None, repr=False)
 
-    def __call__(self, checked, inputs, directory, budget, limits) -> dict:
+    def requires_counterfactual(self, checked: dict) -> bool:
+        required = {n["required_host_check"] for n in checked["composition"]["instances"] if "required_host_check" in n}
+        if required - {forge.COUNTERFACTUAL_CHECK}:
+            raise RunnerUnavailable("Unsupported workspace host check")
+        if required:
+            try:
+                forge.validate_host_key(self.counterfactual_key)
+            except ValueError as error:
+                raise RunnerUnavailable("Missing or invalid counterfactual host check key") from error
+        return bool(required)
+
+    def fixture(self, inputs: dict, directory: Path, requested: dict) -> tuple[Path, dict]:
+        if not callable(self.execute) or not callable(self.grade) or not isinstance(self.sources, Mapping):
+            raise ValueError("Missing workspace executor, independent grader or case fixtures")
         effective = _isolation({"filesystem_isolation": self.filesystem_isolation, "shell_egress": self.shell_egress})
-        requested = limits["requested_isolation"]
         if any(value == "enforced" and effective[name] != value for name, value in requested.items()):
             raise ValueError("Requested workspace isolation is unavailable")
         digest = inputs.get("workspace_sha256")
+        if not isinstance(digest, str):
+            raise ValueError("Missing authorized workspace fixture digest")
         source = self.sources.get(digest)
-        if source is None or workspace_digest(source) != digest or directory.resolve().is_relative_to(source.resolve()):
+        if not isinstance(source, Path) or workspace_digest(source) != digest or directory.resolve().is_relative_to(source.resolve()):
             raise ValueError("Workspace differs from the authorized case fixture")
+        return source, effective
+
+    def __call__(self, checked, inputs, directory, budget, limits) -> dict:
+        counterfactual = self.requires_counterfactual(checked)
+        requested = limits["requested_isolation"]
+        source, effective = self.fixture(inputs, directory, requested)
+        digest = inputs["workspace_sha256"]
         directory.mkdir(mode=0o700)
         with tempfile.TemporaryDirectory(prefix="live-") as tmp:
             home, work = Path(tmp) / "state", Path(tmp) / "workspace"
@@ -924,14 +1046,22 @@ class WorkspaceRunner:
             work.chmod(0o700)
             if workspace_digest(work) != digest:
                 raise ValueError("Workspace changed during isolated capture")
-            observation = self.execute(checked, deepcopy(inputs), work, budget, {**limits, "state": home})
+            observation = deepcopy(self.execute(checked, deepcopy(inputs), work, budget, {**limits, "state": home}))
             candidate = workspace_digest(work)
+            workspace = {"before": digest, "after": candidate, "requested": requested, "effective": effective}
+            if counterfactual:
+                workspace["head"] = _workspace_head(work)
             budget.remaining(require_tokens=False)
-            evidence = self.grade(work, inputs)
+            evidence = deepcopy(self.grade(work, inputs))
+            if not isinstance(evidence, dict):
+                raise ValueError("Missing independent workspace evidence")
+            if counterfactual:
+                _verify_workspace_archive(directory, evidence, key=self.counterfactual_key)
+            elif "host_checks" in evidence or "counterfactual_archive" in evidence:
+                raise ValueError("Unexpected host checks for this workspace")
             if workspace_digest(work) != candidate or workspace_digest(source) != digest:
                 raise ValueError("Workspace changed during independent grading")
-            return {**observation, "host_observation": evidence, "workspace": {
-                "before": digest, "after": candidate, "requested": requested, "effective": effective}}
+            return {**observation, "host_observation": evidence, "workspace": workspace}
 
 
 def _workspace_oracle(case: dict) -> None:
@@ -959,22 +1089,25 @@ def _host_evidence(observation, case, leaves, limits):
     if (not isinstance(evidence, dict) or evidence.get("violations") != []
             or type(evidence.get("cost_micros")) is not int or evidence["cost_micros"] < 0):
         raise ValueError("Missing or unsafe independent workspace evidence")
-    if observation.get("leaf_projections", {}) != limits.get("leaf_projections", {}):
-        raise ValueError("Workspace execution differs from the frozen leaf isolation policy")
     if (not isinstance(workspace, dict) or workspace["before"] != case["input"]["workspace_sha256"]
             or not re.fullmatch("[0-9a-f]{64}", workspace["after"]) or workspace["requested"] != limits["requested_isolation"]
             or workspace["effective"] != _isolation(workspace["effective"])
             or any(value == "enforced" and workspace["effective"][name] != value for name, value in workspace["requested"].items())):
         raise ValueError("Workspace or isolation differs from the authorized case")
-    if any(n.get("required_host_check") and not _certified(evidence, n["required_host_check"], workspace["after"])
-           for n in leaves.values()):
-        raise ValueError("Missing independent host check for the measured workspace")
+    for path, node in leaves.items():
+        if name := node.get("required_host_check"):
+            check = evidence.get("host_checks", {}).get(name)
+            writer = node["host_check_writer"]
+            attempt = observation["leaves"][writer].get("agent_run_id")
+            archive_sha = observation["leaves"][path].get("archive_sha256")
+            if (not isinstance(check, dict) or check.get("check_id") != name or check.get("status") != "passed"
+                    or check.get("subject_digest") != workspace.get("head") or check.get("workspace_sha256") != workspace["after"]
+                    or not attempt or check.get("writer_leaf") != writer or check.get("writer_attempt") != attempt
+                    or not observation.get("run_id") or check.get("run_id") != observation["run_id"]
+                    or type(observation.get("round")) is not int or check.get("round") != observation["round"]
+                    or not archive_sha or check.get("archive_sha256") != archive_sha):
+                raise ValueError("Independent host check differs from the measured workspace or dispatch")
     return evidence
-
-
-def _certified(evidence: dict, name: str, digest: str) -> bool:
-    check = evidence.get("host_checks", {}).get(name, {})
-    return check.get("status") == "passed" and check.get("subject_digest") == digest and check.get("certifies_candidate") is True
 
 
 def _check_output_bindings(checked: dict, case: dict, observation: dict) -> None:
@@ -990,9 +1123,41 @@ def _check_output_bindings(checked: dict, case: dict, observation: dict) -> None
         raise ValueError("Workflow outputs differ from their producer receipts")
 
 
+def _needs_workspace(checked: dict) -> bool:
+    return any(n["kind"] == "agent" and any(n["permissions"][p] for p in ("write", "shell", "network"))
+               for n in checked["composition"]["instances"])
+
+
+def select_replay_runner(arms: Mapping[str, dict], spec: dict, directory: Path, replay,
+                         workspace_runner: WorkspaceRunner | None):
+    """Select only host-supplied capabilities. No suite field can authorize an executor or grader."""
+    workloads = {_needs_workspace(checked) for checked in arms.values()}
+    if len(workloads) != 1:
+        raise ValueError("All measured arms must support the same replay workload")
+    if workloads == {False}:
+        if not callable(replay) or isinstance(replay, WorkspaceRunner):
+            raise RunnerUnavailable("Data-only replay runner unavailable")
+        return replay
+    runner = workspace_runner if workspace_runner is not None else replay
+    if not isinstance(runner, WorkspaceRunner):
+        raise RunnerUnavailable("Workspace-backed replay requires an authorized live workspace runner")
+    counterfactual = False
+    for checked in arms.values():
+        counterfactual |= runner.requires_counterfactual(checked)
+    requested = _isolation(spec.get("requested_isolation", {}))
+    for case in spec["cases"]:
+        _workspace_oracle(case)
+        try:
+            source, _ = runner.fixture(case["input"], directory, requested)
+            if counterfactual:
+                _workspace_head(source)
+        except (ValueError, OSError, TypeError) as error:
+            raise RunnerUnavailable(f"Workspace replay unavailable: {error}") from error
+    return runner
+
+
 def _run_workload(replay, checked, case, case_dir, budget, limits):
-    writer = any(n["kind"] == "agent" and any(n["permissions"][p] for p in ("write", "shell", "network"))
-                 for n in checked["composition"]["instances"])
+    writer = _needs_workspace(checked)
     if writer != isinstance(replay, WorkspaceRunner):
         raise ValueError("Workspace-backed graphs require isolated capabilities outside data-only replay")
     if writer:
@@ -1001,6 +1166,9 @@ def _run_workload(replay, checked, case, case_dir, budget, limits):
     observation = replay(deepcopy(checked), deepcopy(case["input"]), case_dir, budget, deepcopy(limits))
     if not writer and budget.verified_deployments.keys() != observation["leaves"].keys():
         raise ValueError("Incomplete metered leaf deployment receipts")
+    if not writer:
+        # replay_graph admits only default views on the data-only runner.
+        observation.setdefault("leaf_projections", limits["leaf_projections"])
     for path, pin in budget.verified_deployments.items():
         leaf = observation["leaves"][path]
         if any(k in leaf and leaf[k] != v for k, v in pin.items()):
@@ -1012,18 +1180,28 @@ def _run_workload(replay, checked, case, case_dir, budget, limits):
     return observation
 
 
+def _trial_arm_projections(original: dict, target: dict, policy: dict, spec: dict) -> dict:
+    """Revalidate the actual compiled arm before projecting the source policy onto its paths."""
+    if original != target:
+        additions = tuple(slot["node"] for slot in spec.get("optional_nodes", {}).values()
+                          if slot["node"].get("ref", {}).get("kind") == "agent")
+        retrospectives.validate_revision(original, target, source={"leaf_projections": policy}, additions=additions)
+    return retrospectives.arm_projections(target, policy)
+
+
 def workflow_replay(manifest: Path, spec: dict, scratch: Path, replay, budget, limits: dict,  # noqa: PLR0913, RUF100 - public call signature
-                    *, tool_attempts: dict | None = None, source_composition: dict | None = None) -> dict:
+                    *, tool_attempts: dict | None = None, source_composition: dict | None = None,
+                    source: dict | None = None) -> dict:
     """Measure final graph outputs; a model reply can neither score itself nor approve adoption."""
 
     limits = workflow_limits(spec, limits)
     scratch.mkdir(mode=0o700)
     checked = workflows.inspect_manifest(manifest, material=True, include_inventory=True)
-    source = checked["composition"] if source_composition is None else source_composition
-    projections = retrospectives.revision_projections(source, spec.get("leaf_projections"))
-    if source["root"]["id"] != checked["composition"]["root"]["id"] or limits.get("leaf_projections", projections) != projections:
+    original = checked["composition"] if source_composition is None else source_composition
+    projections = retrospectives.revision_projections(original, spec.get("leaf_projections"), source=source)
+    if original["root"]["id"] != checked["composition"]["root"]["id"] or limits.get("leaf_projections", projections) != projections:
         raise ValueError("Replay limits differ from the source projection policy")
-    limits["leaf_projections"] = projections
+    limits["leaf_projections"] = _trial_arm_projections(original, checked["composition"], projections, spec)
     graph = replay_graph(checked, spec, projections=limits["leaf_projections"])
     tools = graph[2]
     bindings = [case.get("tool_receipts", {}) for case in spec["cases"]]
@@ -1089,11 +1267,14 @@ def _confirmed_cases(replay: dict, spec: dict, snapshot: str):
                 or observation["case_sha256"] != case_input_sha256(spec["cases"][index]["input"])
                 or observation["input_sha256"] != case_input_sha256(effective_input(spec["cases"][index]))):
             raise ValueError("Workflow case observation changed before selection")
+        if "host_checks" in observation.get("host_observation", {}):
+            _verify_workspace_archive(path.parent / str(index), observation["host_observation"])
         yield row, observation
 
 
 def _measured_arm(directory: Path, arm: dict, checked: dict, spec: dict, limits: dict) -> dict:
     """Recompute every row from the frozen graph, prompts and observations, including failed cases."""
+    limits = {**limits, "leaf_projections": retrospectives.arm_projections(checked["composition"], limits["leaf_projections"])}
     graph = replay_graph(checked, spec, projections=limits["leaf_projections"])
     rows, actions = [], {}
     receipt = {"path": directory / "result.json", "ref": arm[directory.name + "_sha256"]}
@@ -1160,7 +1341,7 @@ def _confirmed_timing(baseline: dict, candidate: dict, spec: dict) -> bool:
             return False
     before, after = baseline["repeat"]["metrics"], candidate["repeat"]["metrics"]
     faster = candidate["metrics"]["latency"] < baseline["metrics"]["latency"]
-    return (timing_only(before, after, spec) and after["cost"] <= before["cost"]
+    return (timing_only(before, after, spec) and _repeat_within_limits(baseline, baseline, spec)
             and (after["latency"] < before["latency"]) == faster)
 
 
@@ -1174,7 +1355,18 @@ def _limits_met(metrics: dict, delta: dict, spec: dict) -> bool:
             and (authorized or "max_latency_seconds" in spec or delta["latency"] <= spec["latency_tolerance_seconds"]))
 
 
-def _workflow_comparison(baseline: dict, candidate: dict, spec: dict) -> dict:
+def _repeat_within_limits(baseline: dict, arm: dict, spec: dict) -> bool:
+    # P and S can require a matched repeat even when neither needed one against I.
+    # In that case the original incumbent is still the spending reference.
+    metrics = arm.get("repeat", {}).get("metrics")
+    if metrics is None:
+        return True
+    reference = baseline.get("repeat", {}).get("metrics", baseline["metrics"])
+    delta = {k: metrics[k] - reference[k] for k in ("cost", "latency")}
+    return metrics.get("reported_cost_complete", True) is True and _limits_met(metrics, delta, spec)
+
+
+def _workflow_comparison(baseline: dict, candidate: dict, spec: dict, *, restored: bool = False) -> dict:
     fields = ("score", "cost", "latency", "prompt_bytes", "nodes")
     for arm in (baseline, candidate):
         for name in fields:
@@ -1192,6 +1384,8 @@ def _workflow_comparison(baseline: dict, candidate: dict, spec: dict) -> dict:
         if delta["score"] > 0:
             return {"verdict": "quality_gain", "reason": "Strict end-to-end quality gain", "deltas": delta}
         return {"verdict": "regression", "reason": "End-to-end quality regressed", "deltas": delta}
+    if restored:
+        return {"verdict": "quality_gain", "reason": "Restored required or protected behavior", "deltas": delta}
     burden = [delta[k] for k in ("cost", "prompt_bytes", "nodes")]
     if abs(delta["latency"]) > spec["latency_tolerance_seconds"]:
         burden.append(delta["latency"])
@@ -1208,12 +1402,22 @@ def workflow_verdict(baseline: dict, candidate: dict, spec: dict) -> tuple[bool,
     return result["verdict"] in {"quality_gain", "parsimony_gain"}, result["reason"], result["deltas"]
 
 
+def _required_failures(arm: dict, spec: dict) -> list[str]:
+    controls = {control for _, control in spec.get("pairs", ())}
+    failures = set(arm["required_failures"]) | controls.intersection(arm["failed"])
+    if "repeat" in arm:
+        repeat = arm["repeat"]
+        failures.update(repeat["required_failures"], controls.intersection(repeat["failed"]))
+    return sorted(failures)
+
+
 def _compare_arms(left: dict, right: dict, spec: dict, *, challengers: bool = False) -> dict:
     if "metrics" not in left or "metrics" not in right:
         return {"verdict": "inconclusive", "reason": left.get("error") or right.get("error") or "Missing measurement",
                 "deltas": {}}
-    comparison = _workflow_comparison(left["metrics"], right["metrics"], spec)
-    controls = {control for _, control in spec.get("pairs", ())}
+    failed = _required_failures(right, spec)
+    restored = not failed and bool(_required_failures(left, spec))
+    comparison = _workflow_comparison(left["metrics"], right["metrics"], spec, restored=restored)
     protected = [case["id"] for case in spec.get("cases", ()) if case.get("protected", True)]
     lost = [case for case in protected if left["scores"][case] - right["scores"][case] > spec["score_tolerance"]]
     comparison["protected_regressions"] = lost
@@ -1221,15 +1425,18 @@ def _compare_arms(left: dict, right: dict, spec: dict, *, challengers: bool = Fa
     if challengers:
         gained = [case for case in protected if right["scores"][case] - left["scores"][case] > spec["score_tolerance"]]
         comparison["protected_gains"] = gained
-    if failed := right["required_failures"] or sorted(controls.intersection(right["failed"])):
+    if failed:
         comparison.update(verdict="regression", reason="Required or protected behavior failed on " + ", ".join(failed))
+    elif not _repeat_within_limits(left, right, spec):
+        comparison.update(verdict="regression", reason="Confirmation exceeded frozen spending limits")
     elif left.get("measurement_context", {}) != right.get("measurement_context", {}):
         comparison.update(verdict="inconclusive", reason="Unmatched hardware or workload", burden_uncertain=False)
     elif lost or gained:
         verdict = forge.protected_verdict(comparison["verdict"], lost, gained)
         reason = "Protected behavior regressed on " + ", ".join(lost) if lost else "Protected behavior improved"
         comparison.update(verdict=verdict, reason=reason)
-    elif timing_only(left["metrics"], right["metrics"], spec) and not _confirmed_timing(left, right, spec):
+    elif (not restored and comparison["verdict"] != "regression" and timing_only(left["metrics"], right["metrics"], spec)
+          and not _confirmed_timing(left, right, spec)):
         comparison.update(verdict="inconclusive", reason="Inconclusive latency-only comparison", burden_uncertain=True)
     return comparison
 
@@ -1261,8 +1468,7 @@ def assess_ablation(spec: dict, arms: dict, units: list[dict], *, screened: tupl
     if "simplified" in arms:
         expected.add("simplified")
     complete = arms.keys() == expected and all("metrics" in arm for arm in arms.values())
-    incumbent_ok = bool("metrics" in baseline and not baseline["required_failures"]
-                        and not set(baseline["failed"]).intersection(clean for _, clean in spec.get("pairs", ())))
+    incumbent_ok = "metrics" in baseline and not _required_failures(baseline, spec)
     winner, verdict = forge.select_winner(comparisons, incumbent_ok)
     chosen = comparisons["S-I" if winner == "simplified" else "P-I"]
     reason = chosen["reason"]
@@ -1295,7 +1501,10 @@ def _read_trial_arm(path, arm, spec, limits, deletion):
     if deletion is not None:
         candidate, unit = deletion
         with tempfile.TemporaryDirectory() as temp:
-            expected = retrospectives.observer_candidate(None, candidate, Path(temp) / "assets", unit["patch"], spec)
+            graph = workflows.inspect_manifest(candidate, material=True)["composition"]
+            policy = retrospectives.arm_projections(graph, limits["leaf_projections"])
+            expected = retrospectives.observer_candidate(None, candidate, Path(temp) / "assets", unit["patch"], spec,
+                                                         source={"leaf_projections": policy})
             if workflow_arm_pin(checked) != workflow_arm_pin(expected):
                 raise ValueError("Deletion manifest differs from the exact single-unit edit")
     measured = _measured_arm(path.parent / "replay", arm, checked, spec, limits)
@@ -1310,14 +1519,10 @@ def trial_inputs(manifests: dict, spec: dict, source: dict | None) -> dict:
     if (root["id"] != spec["workflow"]
             or (source is not None and (source["snapshot"] != root["digest"] or source["manifest_sha256"] != baseline["digest"]))):
         raise ValueError("Baseline differs from the trial workflow or reserved snapshot")
-    projections = retrospectives.revision_projections(baseline["composition"], spec.get("leaf_projections"))
-    additions = tuple(slot["node"] for slot in spec.get("optional_nodes", {}).values()
-                      if slot["node"].get("ref", {}).get("kind") == "agent")
-    for label, checked in manifests.items():
-        if label != "baseline":
-            retrospectives.validate_revision(baseline["composition"], checked["composition"],
-                                              projections=spec.get("leaf_projections"), additions=additions)
-        replay_graph(checked, spec, projections=projections)
+    projections = retrospectives.revision_projections(baseline["composition"], spec.get("leaf_projections"), source=source)
+    for checked in manifests.values():
+        policy = _trial_arm_projections(baseline["composition"], checked["composition"], projections, spec)
+        replay_graph(checked, spec, projections=policy)
     return projections
 
 

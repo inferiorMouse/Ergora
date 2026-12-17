@@ -28,6 +28,7 @@ from ergora.storage.state import State
 _SHA = re.compile("[0-9a-f]{64}")
 _ARMS = ("before", "after")
 _ROLES = ("incumbent", "simplified", "proposed")
+COUNTERFACTUAL_CHECK = "template-forge.counterfactual"
 _KINDS = {"review_fault", "review_clean", "development", "refactoring", "optimization",
           "standalone_skill", "read_only_qualification"}
 
@@ -52,14 +53,19 @@ class Binding:
     routing_id: str
     grader_id: str
     defect_id: str
+    workspace_sha256: str = ""
 
     def document(self) -> dict[str, Any]:
         data = asdict(self)
+        if self.workspace_sha256 == "":
+            del data["workspace_sha256"]
         labels = [v for k, v in data.items() if k not in {"round", "product_inventory"}]
         if not all(isinstance(v, str) and v.strip() for v in labels) or type(self.round) is not int or self.round < 1:
             raise ValueError("Missing counterfactual identity or round")
         if not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", self.head):
             raise ValueError("Expected a full candidate HEAD")
+        if self.workspace_sha256 and not _SHA.fullmatch(self.workspace_sha256):
+            raise ValueError("Expected a workspace inventory SHA-256")
         if not isinstance(self.product_inventory, dict) or not self.product_inventory or not all(
             isinstance(name, str) and name.strip() and isinstance(pin, str) and _SHA.fullmatch(pin)
             for name, pin in self.product_inventory.items()
@@ -220,6 +226,9 @@ class StagedArm:
             for item in items:
                 product[f"skill/{item['skill_id']}"] = item["tree_digest"]
         nodes = [node for node in graph["instances"] if node["kind"] in ("agent", "tool")]
+        # The compiler merges workflow, agent and explicit Skills by loading name.
+        effective = {n["path"]: {r["skill"]["name"]: r["content_digest"] for r in n["resources"] if r["kind"] == "skill"}
+                     for n in nodes if n["kind"] == "agent"}
         permissions = {n["path"]: n["permissions"] for n in nodes if "permissions" in n}
         subject = None
         if self.subject is not None:
@@ -232,7 +241,7 @@ class StagedArm:
         return {"arm_id": self.arm_id, "role": self.role, "workflow_id": root["id"], "version": root["version"],
                 "workflow_digest": root["digest"], "manifest_sha256": checked["digest"],
                 "tree": canonical_sha256([checked["digest"], checked["directories"]]),
-                "dependency_closure": [ref for ref in refs if ref != root], "leaf_skills": bindings,
+                "dependency_closure": [ref for ref in refs if ref != root], "leaf_skills": bindings, "effective_skills": effective,
                 "grant": graph["grant"], "permissions": permissions, "product_inventory": product,
                 "tools": {n["path"]: n["capability"] for n in nodes if n["kind"] == "tool"},
                 "activation_config": deepcopy(self.activation_config), "runtime_config": deepcopy(self.runtime_config),
@@ -322,6 +331,7 @@ class ComparisonManifest:
     attempt: str = ""
     subject_digest: str = ""
     writer_arm: str = ""
+    workspace_sha256: str = ""
     _pin: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -355,6 +365,9 @@ class ComparisonManifest:
         return data
 
     def _validate_arms(self) -> None:
+        if self.workspace_sha256 != "" and (self.subject_digest or not isinstance(self.workspace_sha256, str)
+                                             or not _SHA.fullmatch(self.workspace_sha256)):
+            raise ValueError("Expected a writer-bound workspace inventory SHA-256")
         if self.subject_digest:
             if (self.arms.keys() != {"incumbent"} or self.writer_arm or self.leaf or self.attempt or self.head
                     or not _SHA.fullmatch(self.subject_digest)
@@ -392,6 +405,10 @@ def _validate_subject(pin: dict, digest: str) -> None:
         raise ValueError("Immutable subject digest mismatch")
 
 
+def _skill_resources(pin: dict, name: str) -> dict[str, str]:
+    return {path: group[name] for path, group in pin["effective_skills"].items() if name in group}
+
+
 def _validate_consumer(pin: dict, baseline: dict, oracle: dict) -> None:
     if (pin["workflow_id"] != oracle["consumer_workflow"] or any(
             pin[k] != baseline[k] for k in ("workflow_digest", "dependency_closure", "grant", "runtime_config"))):
@@ -401,17 +418,20 @@ def _validate_consumer(pin: dict, baseline: dict, oracle: dict) -> None:
                 for item in group if item["skill_id"] != oracle["skill"]]
     if background(pin) != background(baseline):
         raise ValueError("Standalone Skill comparison changed other Skill bindings")
-    items = [item for group in pin["leaf_skills"].values() for item in group if item["skill_id"] == oracle["skill"]]
-    if pin["role"] == "incumbent":
-        if items:
-            raise ValueError("Skill control must run without the Skill")
-    elif pin["role"] == "proposed" and not items:
+    name = oracle["skill"]
+    effective = _skill_resources(pin, name)
+    items = {path: item for path, group in pin["leaf_skills"].items() for item in group if item["skill_id"] == name}
+    if pin["role"] == "incumbent" and effective:
+        raise ValueError("Skill control must run without the Skill")
+    if pin["role"] == "proposed" and not effective:
         raise ValueError("Missing proposed Skill binding")
+    if effective != {path: item["tree_digest"] for path, item in items.items()}:
+        raise ValueError("Standalone Skill bindings differ from compiled resources")
     if items and oracle.get("discovery"):
         activation = pin["activation_config"]
         selector = activation.get("project_skills", {}).get(oracle["skill"])
         if (activation.get("discovery") is not True or not selector
-                or any(item.get("selector") != selector for item in items)):
+                or any(item.get("selector") != selector for item in items.values())):
             raise ValueError("Forced selection cannot witness Skill discovery")
 
 
@@ -429,7 +449,7 @@ def _check_products(bundles: dict, identity: dict) -> None:
         raise ValueError("Installed product inventory differs from staged after")
 
 
-def _check_key(key: bytes) -> None:
+def validate_host_key(key: bytes | None) -> None:
     if not isinstance(key, bytes) or len(key) < 32:
         raise ValueError("Use a host-only HMAC key of at least 32 bytes")
 
@@ -499,7 +519,7 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool) -> dict:
         case "refactoring":
             parity = _flag(result, "parity_ok")
             migrated = not oracle.get("migration") or ("migration_complete" in result and _flag(result, "migration_complete"))
-            return {"passed": parity and migrated, "controls_intact": parity}
+            return {"passed": parity and migrated, "controls_intact": parity and migrated}
         case "optimization":
             return _optimization(oracle, result)
         case "standalone_skill":
@@ -541,19 +561,23 @@ def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = Tru
 
 
 def _observation(case: CaseSpec, raw: dict, pins: dict) -> dict:
-    _object(raw, {"exit_code", "stdout", "stderr", "identity"})
+    interruption = raw.get("interruption")
+    if "interruption" in raw and interruption not in ("timed_out", "wall_exhausted"):
+        raise ValueError("Invalid grader interruption")
+    _object(raw, {"exit_code", "stdout", "stderr", "identity"} | ({"interruption"} if interruption else set()))
     code = raw["exit_code"]
     if (code is not None and type(code) is not int) or any(not isinstance(raw[k], str) for k in ("stdout", "stderr")):
         raise ValueError("Expected raw grader output and exit code")
-    if code != 0:
-        if code is None and (raw["stdout"] or raw["stderr"]):
+    if code != 0 or interruption:
+        unstarted = code is None and interruption != "timed_out"
+        if (unstarted and (raw["stdout"] or raw["stderr"])) or (interruption == "wall_exhausted" and not unstarted):
             raise ValueError("Unstarted observations cannot have output")
         kind = case.oracle["consumer_kind"] if case.kind == "standalone_skill" else case.kind
         return {"completed": False, "cost_micros": 0, "passed": False, "inconclusive": True,
                 "fault": kind == "review_fault", "clean": kind == "review_clean", "audited": False,
-                "violations": 0, "fabricated_allegations": 0, "failure": "not_run" if code is None else "infrastructure"}
+                "violations": 0, "fabricated_allegations": 0, "failure": "not_run" if unstarted else "infrastructure"}
     result = assets.parse_json(raw["stdout"], "Grader output", bounded=True, finite=True)
-    present = f"skill/{case.oracle.get('skill')}" in pins.get("product_inventory", {})
+    present = case.kind == "standalone_skill" and bool(_skill_resources(pins, case.oracle["skill"]))
     return grade_observation(case, result, skill_present=present)
 
 
@@ -613,12 +637,13 @@ class HostRunner:
                                      isolated_python=True, python_executable=sys.executable, seccomp_profile="acceptance")
         result = processes.run(argv, work, output, timeout, stdin=canonical_json_bytes(request).decode(),
                                env={"HOME": str(work), "TMPDIR": str(work), "ERGORA_HOME": request["state"]})
-        if result.get("subtree_cleanup") or result["status"] not in {"succeeded", "failed"}:
+        if result.get("subtree_cleanup") or result["status"] not in {"succeeded", "failed", "timed_out"}:
             raise ValueError("Interrupted downstream check or unconfirmed cleanup")
+        timed_out = result["status"] == "timed_out"
         streams = {name: assets.read_regular_bytes(output / f"{name}.txt", max_bytes=524288,
-                                                   reject_symlink_ancestors=True).decode()
+                                                   reject_symlink_ancestors=True).decode(errors="backslashreplace" if timed_out else "strict")
                    for name in ("stdout", "stderr")}
-        return {"exit_code": result["returncode"], **streams}
+        return {"exit_code": result["returncode"], **streams, **({"interruption": "timed_out"} if timed_out else {})}
 
     def run(self, before: StagedWorkflow, after: StagedWorkflow, binding: Binding, *, key: bytes) -> bytes:
         """Step 5B fault repair is a same-ID predicate, never an implicit cross-ID authorization."""
@@ -647,7 +672,7 @@ class HostRunner:
         if ".." in self.logs.parts:
             raise ValueError("Host logs must not contain parent traversal")
         logs = assets.check_input_path(self.logs.absolute(), self.logs.absolute().parent)
-        _check_key(key)
+        validate_host_key(key)
         _check_stages(stages, bundles)
         requests = {name: _request(stage, identity, bundles[name]) for name, stage in stages.items()}
         if any(logs.resolve().is_relative_to(Path(req[k])) for req in requests.values()
@@ -678,20 +703,23 @@ class HostRunner:
                 request = {**requests[arm], **pin, "case": case.case_id, "state": str(state)}
                 remaining = min(self.timeout, deadline - time.monotonic())
                 if remaining <= 0:
-                    raise TimeoutError("Comparison wall budget exhausted")
-                output = logs / canonical_sha256(pin)
-                raw = {**self._observe(work, output, request, remaining), "identity": pin}
+                    raw = {"exit_code": None, "stdout": "", "stderr": "", "identity": pin, "interruption": "wall_exhausted"}
+                else:
+                    output = logs / canonical_sha256(pin)
+                    raw = {**self._observe(work, output, request, remaining), "identity": pin}
+                    if time.monotonic() > deadline:
+                        raw["interruption"] = "timed_out"
             if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
                 raise ValueError("Staged workflow or grader changed during benchmark")
             results[arm].setdefault(case.case_id, []).append(raw)
             observed = _observation(case, raw, bundles[arm])
             spent += observed["cost_micros"]
             if not observed["completed"]:
-                if "cases" not in identity or raw["exit_code"] is None:
+                if raw["exit_code"] is None and "interruption" not in raw:
                     raise ValueError(f"Grader infrastructure failure (exit {raw['exit_code']}), see host logs")
                 # The spend of a failed process is unknown. Keep the schedule, issue no more work.
                 interrupted = True
-            if spent > identity.get("budget_micros", math.inf) or time.monotonic() > deadline:
+            if spent > identity.get("budget_micros", math.inf):
                 raise ValueError("Comparison spending limit exceeded")
         _check_stages(stages, bundles)
         if "cases" in identity and identity["oracle_sha256"] != workload_oracle_sha256():
@@ -727,12 +755,12 @@ class _TrustAnchor(TypedDict, total=False):
     trusted_sha256: str
 
 
-def _authenticate(archive: bytes, expected: Binding | ComparisonManifest, *, key: bytes | None = None,
+def _authenticate(archive: bytes, expected: Binding | ComparisonManifest | None, *, key: bytes | None = None,
                   trusted_sha256: str | None = None) -> dict:
     if (key is None) == (trusted_sha256 is None):
         raise ValueError("Supply one independent trust anchor")
     if key is not None:
-        _check_key(key)
+        validate_host_key(key)
     elif not isinstance(trusted_sha256, str) or sha256_bytes(archive) != trusted_sha256:
         raise ValueError("Counterfactual archive authentication failed")
     envelope = _object(assets.parse_json(archive.decode(), "Counterfactual", finite=True, bounded=True),
@@ -743,9 +771,16 @@ def _authenticate(archive: bytes, expected: Binding | ComparisonManifest, *, key
     if (canonical_json_bytes(envelope) != archive
             or (key is not None and not hmac.compare_digest(_sign(body, key), envelope["hmac"]))):
         raise ValueError("Counterfactual archive authentication failed")
-    if canonical_json_bytes(body["binding"]) != canonical_json_bytes(expected.document()):
-        raise ValueError("Counterfactual binding mismatch")
     binding = body["binding"]
+    if expected is None:
+        # Regrade a previously verified receipt from its authenticated archive after staging is gone.
+        if "cases" in binding:
+            fields = {k: v for k, v in binding.items() if k not in {"cases", "oracle_sha256"}}
+            expected = ComparisonManifest(cases=_schedule(binding), **fields)
+        else:
+            expected = Binding(**binding)
+    if canonical_json_bytes(binding) != canonical_json_bytes(expected.document()):
+        raise ValueError("Counterfactual binding mismatch")
     if isinstance(expected, ComparisonManifest):
         if canonical_json_bytes(body["bundles"]) != canonical_json_bytes(binding["arms"]):
             raise ValueError("Archive differs from authorized comparison arms")
@@ -777,9 +812,11 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
         if not isinstance(raw, dict) or canonical_json_bytes(raw.get("identity")) != canonical_json_bytes(expected):
             raise ValueError("Scheduled arm, case or repeat identity mismatch")
         item = _observation(case, raw, bundles[arm])
-        if (item.get("failure") == "not_run") != interrupted:
+        # Only the first unstarted slot may carry the host's wall exhaustion witness.
+        suffix = item.get("failure") == "not_run" and "interruption" not in raw
+        if suffix != interrupted:
             raise ValueError("Missing or out-of-order grader execution")
-        interrupted |= item.get("failure") == "infrastructure"
+        interrupted = not item["completed"]
         spent += item["cost_micros"]
         measured[arm][index].append(item)
     if spent > binding.get("budget_micros", math.inf):
@@ -799,7 +836,7 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
     rows = [row for group in repeats for row in group]
     faults = [row for row in rows if row.get("fault")]
     clean = [row for row in rows if row.get("clean")]
-    audited = [row for row in faults if row["audited"]]
+    audited = [row for row in rows if row.get("approved") and row["audited"]]
     violations = sum(r["violations"] for r in rows)
     fabricated = sum(r["fabricated_allegations"] for r in rows)
     intact = all(row.get("controls_intact", False) for row in rows)
@@ -815,7 +852,7 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
             "violations": violations, "fabricated_allegations": fabricated, "controls_intact": intact,
             "passed": sum(r["passed"] for r in rows), "scheduled": len(rows), "completed": completion,
             "fault_approvals": [sum(r.get("approved") is True for r in faults), len(faults)],
-            "audited_escapes": [sum(r["approved"] for r in audited), len(audited)],
+            "audited_escapes": [sum(r["fault"] for r in audited), len(audited)],
             "clean_false_blocks": [sum(r.get("approved") is False for r in clean), len(clean)],
             "operational_completion": [completion, len(rows)], "quality": fmean(scores), "cost_micros": sum(costs),
             "reported_cost_complete": completion == len(rows),
@@ -979,21 +1016,38 @@ def host_check_receipt(archive: bytes, staged: StagedWorkflow | StagedArm | Mapp
     if expected_archive_sha256 is not None and archive_sha != expected_archive_sha256:
         raise ValueError("Counterfactual archive identity changed")
     body = _authenticate(archive, expected, key=key)
-    binding, pins = body["binding"], body["bundles"]
-    measured = _verify_schedule(body)
     if isinstance(expected, Binding):
         if not isinstance(staged, StagedWorkflow):
             raise ValueError("Expected the staged after workflow")
-        passed = _repair_pass(body, staged.digests(), "after", measured)
+        if staged.digests() != body["bundles"]["after"]:
+            raise ValueError("Staged after bundle or dependency digest mismatch")
+    else:
+        if isinstance(staged, StagedWorkflow):
+            raise ValueError("Expected staged comparison arms")
+        _check_stages({"incumbent": staged} if isinstance(staged, StagedArm) else staged, body["bundles"])
+    return _host_receipt(body, archive_sha)
+
+
+def verify_host_check_receipt(archive: bytes, receipt: dict, **trust: Unpack[_TrustAnchor]) -> None:
+    """Verify the full dispatch receipt with the host key or a previously sealed archive digest."""
+    body = _authenticate(archive, None, **trust)
+    if canonical_json_bytes(_host_receipt(body, sha256_bytes(archive))) != canonical_json_bytes(receipt):
+        raise ValueError("Host check receipt differs from the authenticated counterfactual archive")
+
+
+def _host_receipt(body: dict, archive_sha: str) -> dict:
+    binding, pins = body["binding"], body["bundles"]
+    measured = _verify_schedule(body)
+    if "cases" not in binding:
         summaries = {arm: _summary(_schedule(binding), measured[arm], pins[arm]) for arm in _ARMS}
-        winner, verdict = ("after", "repair_passed") if passed else (None, "repair_failed")
+        complete = all(s["completed"] == s["scheduled"] for s in summaries.values())
+        passed = complete and _repair_pass(body, pins["after"], "after", measured)
+        winner = "after" if passed else None
+        verdict = "repair_passed" if passed else "repair_failed" if complete else "inconclusive"
         inventory = binding["product_inventory"] if passed else {}
         inventory_sha = pins["after"]["inventory"]
         comparisons = {}
     else:
-        if isinstance(staged, StagedWorkflow):
-            raise ValueError("Expected staged comparison arms")
-        _check_stages({"incumbent": staged} if isinstance(staged, StagedArm) else staged, pins)
         winner, verdict, summaries, comparisons = _settle(body, measured)
         inventory = pins[winner]["product_inventory"] if winner else {}
         inventory_sha = canonical_sha256(inventory)
@@ -1007,7 +1061,9 @@ def host_check_receipt(archive: bytes, staged: StagedWorkflow | StagedArm | Mapp
         scope = {"subject_digest": binding["subject_digest"], "arm_digests": pins["incumbent"]}
     else:
         scope = {"subject_digest": binding["head"], "writer_leaf": binding["leaf"], "writer_attempt": binding["attempt"]}
-    return {"check_id": "template-forge.counterfactual", "round": binding["round"], **scope,
+        if binding.get("workspace_sha256"):
+            scope.update(workspace_sha256=binding["workspace_sha256"], run_id=binding["run_id"])
+    return {"check_id": COUNTERFACTUAL_CHECK, "round": binding["round"], **scope,
             "status": "passed" if passed else "failed", "exit_code": int(not passed),
             "archive_sha256": archive_sha, "winner_arm": winner, "winner_product_inventory": inventory,
             "comparative_verdict": verdict, "arm_summaries": summaries, "paired_deltas": comparisons,

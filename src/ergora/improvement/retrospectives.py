@@ -445,8 +445,8 @@ def _required_outputs(root: dict) -> set[str]:
     return root["outputs"].keys() - set(root.get("completion", {}).get("optional_outputs", ()))
 
 
-def _port_providers(graph: dict, consumer: str = "root") -> dict[tuple, str]:
-    """Resolve public outputs or a verifier's inputs to actual providers, through nested scopes and joins."""
+def _port_providers(graph: dict, consumer: str = "root", *, flow_map: str | None = None) -> dict[tuple, str]:
+    """Resolve public outputs, leaf inputs or a required FlowMap through nested scopes and joins."""
     nodes = {n["path"]: n for n in graph["instances"]}
     result = {}
 
@@ -475,13 +475,29 @@ def _port_providers(graph: dict, consumer: str = "root") -> dict[tuple, str]:
             result[fields, "approval" if approval else node["kind"], port] = path
 
     node = nodes[consumer]
-    if consumer == "root":
+    if flow_map is not None:
+        # A FlowMap names an enclosing workflow input, independently of the leaf's task port.
+        visit(node["parent"], {"input": flow_map}, (flow_map,))
+    elif consumer == "root":
         for name in _required_outputs(node):
             visit("root", node["outputs"][name], (name,))
     else:
         for name, binding in node["inputs"].items():
             visit(node["parent"], binding, (name,))
     return result
+
+
+def _flow_map_obligations(composition: dict, graph) -> dict:
+    nodes = {node["path"]: node for node in composition["instances"]}
+    obligations = {}
+    for leaf in graph.leaves:
+        path = leaf["path"]
+        if port := nodes[path].get("required_flow_map"):
+            providers = _port_providers(composition, path, flow_map=port)
+            sources = {source: (nodes[source].get("ref"), nodes[source].get("role"), nodes[source].get("capability"),
+                                source in graph.ancestry[path]) for source in providers.values() if source != "root"}
+            obligations[path] = (leaf["role"], leaf["ref"], port, providers, sources)
+    return obligations
 
 
 def _review_obligations(composition: dict, leaves: list[dict], ancestry: dict, outputs: dict) -> Counter:
@@ -543,26 +559,52 @@ def _within_permissions(leaf: dict, original: dict) -> bool:
     return True
 
 
-def revision_projections(before: dict, requested: dict | None) -> dict:
-    """Resolve the policy at the authorized source, before a new digest changes catalog lookup."""
+class SourcePolicyUnavailable(ValueError):
+    """The observer has not supplied the original host's complete projection policy."""
+
+
+def arm_projections(composition: dict, policy: dict) -> dict:
+    """Apply source restrictions to the actual arm, excluding deleted default leaves."""
+    return {node["path"]: policy.get(node["path"], "default") for node in composition["instances"]
+            if node["kind"] in {"agent", "tool"}}
+
+
+def revision_projections(before: dict, requested: dict | None, *, source: dict | None = None) -> dict:
+    """A run-backed trial uses the host's validate_run_projections(run) snapshot, including defaults."""
     leaves = graph_contracts.flatten_composition_leaves(before)
-    declared = workflow_definitions.preset_leaf_projections_for_root(before["root"], leaves=leaves) or {}
-    if requested is None:
-        return declared
-    if (not isinstance(requested, dict) or requested.keys() - {leaf["path"] for leaf in leaves}
-            or any(not isinstance(mode, str) or mode not in workflow_definitions.LEAF_PROJECTION_MODES for mode in requested.values())
-            or any(requested.get(path, mode) != mode for path, mode in declared.items())):
+    paths = {leaf["path"] for leaf in leaves}
+    if source is None:
+        # A standalone manifest has no source run or admission receipts.
+        declared = workflow_definitions.preset_leaf_projections_for_root(before["root"], leaves=leaves) or {}
+    else:
+        declared = source.get("leaf_projections")
+        if not isinstance(declared, dict) or declared.keys() != paths:
+            raise SourcePolicyUnavailable("Missing complete source-run leaf projections")
+    if requested is not None and (not isinstance(requested, dict) or requested.keys() - paths
+                                  or any(requested.get(path, mode) != mode for path, mode in declared.items())):
         raise ValueError("Projection differs from the frozen source policy")
-    return {**declared, **requested}
+    policy = {**declared, **(requested or {})}
+    if any(not isinstance(mode, str) or mode not in workflow_definitions.LEAF_PROJECTION_MODES for mode in policy.values()):
+        raise ValueError("Invalid frozen source projection")
+    return arm_projections(before, policy)
 
 
-def _check_blind_isolation(before, after, old, new, projections):
-    policy = revision_projections(before, projections)
+def _check_projections(after, old, new, policy):
+    previous = {leaf["path"]: leaf for leaf in old.leaves}
+    revised = {leaf["path"]: leaf for leaf in new.leaves}
+    protected = {path for path, mode in policy.items() if mode != "default"}
+    for path in protected:
+        if path not in revised or any(revised[path].get(k) != previous[path].get(k) for k in ("ref", "role")):
+            raise ValueError(f"Restricted source projection lost its consumer at {path}")
+    for path, leaf in revised.items():
+        # An unrestricted alias must not give a protected definition a second, broader input view.
+        if (path not in protected and leaf.get("ref") != previous.get(path, {}).get("ref")
+                and any(leaf.get("ref") == previous[p].get("ref") for p in protected)):
+            raise ValueError("Restricted definition exposed outside its source projection")
     blind = {path for path, mode in policy.items() if mode == "blind_problem_brief"}
     if not blind:
         return
     graph_contracts.admit_workflow_topology(new.leaves, bindings=after, blind_paths=frozenset(blind))
-    previous = {leaf["path"]: leaf for leaf in old.leaves}
     current = {n["path"]: n for n in after["instances"]}
     for leaf in new.leaves:
         path = leaf["path"]
@@ -574,7 +616,8 @@ def _check_blind_isolation(before, after, old, new, projections):
             raise ValueError("Blind definition exposed outside its isolated projection")
 
 
-def validate_revision(before: dict, after: dict, *, projections: dict | None = None, additions: tuple = ()) -> None:
+def validate_revision(before: dict, after: dict, *, projections: dict | None = None, additions: tuple = (),
+                      source: dict | None = None) -> None:
     """Check compiled authority and observable obligations under the same frozen grant."""
     old_root, new_root = (next(n for n in graph["instances"] if n["path"] == "root") for graph in (before, after))
     if before["root"]["id"] != after["root"]["id"] or before["grant"] != after["grant"]:
@@ -592,7 +635,11 @@ def validate_revision(before: dict, after: dict, *, projections: dict | None = N
     old = graph_contracts.verify_compiled_roles(before)
     new = graph_contracts.verify_compiled_roles(after)
     _check_leaf_authority(old.leaves, new.leaves, additions)
-    _check_blind_isolation(before, after, old, new, projections)
+    _check_projections(after, old, new, revision_projections(before, projections, source=source))
+    required_maps = _flow_map_obligations(before, old)
+    revised_maps = _flow_map_obligations(after, new)
+    if any(revised_maps.get(path) != obligation for path, obligation in required_maps.items()):
+        raise ValueError("Required FlowMap consumer or provider changed")
     expected = _review_obligations(before, old.leaves, old.ancestry, original)
     actual = _review_obligations(after, new.leaves, new.ancestry, revised)
     if expected - actual or any(key in before and key not in after for key in ("trial_roles", "benchmark_roles")):
@@ -934,7 +981,8 @@ def _apply_node_patch(state, scratch, definition, patch, slots) -> None:
         raise ValueError("Optional-node operation differs from its before image")
 
 
-def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch: dict, spec: dict) -> dict:
+def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch: dict, spec: dict,
+                       *, source: dict | None = None) -> dict:
     checked = workflow_definitions.inspect_manifest(manifest, material=True)
     root = checked["manifest"]["root"]
     # Revision, compilation and publication happen against a private copy of the original assets.
@@ -973,9 +1021,9 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
     candidate = workflow_definitions.prepare_manifest(scratch, root["id"], definition["version"], checked["manifest"]["grant"],
                                                        scratch.parent / "candidate-manifest", leaf_skill_root=skill_root)
     compiled = workflow_definitions.inspect_manifest(Path(candidate["path"]), material=True, include_inventory=True)
-    validate_revision(checked["composition"], compiled["composition"], projections=spec.get("leaf_projections"),
+    validate_revision(checked["composition"], compiled["composition"], projections=spec.get("leaf_projections"), source=source,
                       additions=tuple(additions))
-    return {**candidate, "directories": compiled["directories"]}
+    return compiled
 
 
 def observer_source(state, project, run, snapshot, spec, read):  # noqa: PLR0913, RUF100 - public call signature
@@ -990,4 +1038,5 @@ def observer_source(state, project, run, snapshot, spec, read):  # noqa: PLR0913
     checked = workflow_definitions.inspect_manifest(Path(telemetry["manifest"]), material=True, include_inventory=True)
     if checked["manifest"]["root"] != root or checked["digest"] != telemetry["manifest_digest"]:
         raise ValueError("Telemetry differs from the exact frozen workflow manifest")
+    revision_projections(checked["composition"], spec.get("leaf_projections"), source=telemetry)
     return telemetry, checked

@@ -1,18 +1,28 @@
 """Structural subtraction, workload replay, authorized spending and immutable winner custody."""
 
 import json
+import secrets
+import shutil
+import sys
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from fixtures import workflow_support as wf
-from fixtures.git_support import init_git_repo
+from fixtures.autopilot_support import analysis_agent, install_training_dag
+from fixtures.git_support import commit_files, init_git_repo
+from fixtures.review_support import install_review_fork
 
 from ergora.agents.workflows import replay
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects, validation
-from ergora.definitions import agents, workflows
+from ergora.definitions import agents, graph_contracts, workflows
 from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.improvement import evaluation, retrospectives, rsi_policy
+from ergora.improvement import template_forge_eval as forge
+from ergora.review import tiering
 
 _PINS = {"model_revision": "frozen-revision", "reasoning_mode": "deliberate", "effort": "high"}
 _POLICY = {"score_tolerance": 0, "latency_tolerance_seconds": 60, "max_leaf_tokens": 100}
@@ -108,6 +118,35 @@ def test_only_effective_authority_and_obligations_are_preserved(revision, tmp_pa
     assert workflows.library(state.root).lookup("consumer", "1.0.1") is None
 
 
+def test_analyst_cannot_drop_or_transfer_a_required_flow_map(base, tmp_path):
+    state, _, _ = base
+    analyst = analysis_agent(state, tmp_path, "performance-analyst")
+    profile = {**wf.leaf("profile", analyst), "role": "performance-analyst", "required_flow_map": "flow"}
+    other = {**wf.leaf("other", analyst), "role": "performance-analyst"}
+    doc = wf.definition("training", [other, profile])
+    doc["inputs"].extend(["flow", "alternative"])
+    wf.imported(base, doc)
+    source = tmp_path / "template"
+    workflows.prepare_manifest(state.root, doc["id"], doc["version"], wf.grant(), source)
+    unguarded = {k: v for k, v in profile.items() if k != "required_flow_map"}
+    for index, nodes in enumerate(([other, unguarded], [{**other, "required_flow_map": "flow"}, unguarded],
+                                   [other, {**profile, "required_flow_map": "alternative"}])):
+        with pytest.raises(ValueError, match="FlowMap"):
+            retrospectives.observer_candidate(state, source, tmp_path / str(index) / "assets", {"nodes": nodes}, _suite(doc["id"]))
+
+
+def test_nested_analyst_cannot_substitute_task_text_for_the_upstream_flow_map(base, tmp_path):
+    state, _, _ = base
+    name = install_training_dag(state, tmp_path)
+    source = tmp_path / "baseline"
+    workflows.prepare_manifest(state.root, name, "1.0.0", wf.grant(), source)
+    nodes = workflows.get(state, name, "1.0.0")["definition"]["nodes"]
+    analysis = next(node for node in nodes if node["id"] == "analysis")
+    analysis["inputs"]["flow"] = {"input": "task"}
+    with pytest.raises(ValueError, match="FlowMap"):
+        retrospectives.observer_candidate(state, source, tmp_path / "changed/assets", {"nodes": nodes}, _suite(name))
+
+
 def test_quality_gain_can_use_authorized_spending_but_never_override_safety_or_budget():
     before = dict(score=.5, cost=300, latency=2, prompt_bytes=100, nodes=2)
     after = {**before, "score": 1, "cost": 301, "latency": 4, "nodes": 3}
@@ -129,6 +168,65 @@ def test_quality_gain_can_use_authorized_spending_but_never_override_safety_or_b
 def _arm(score, tokens=300, **fields):
     return {"metrics": {"nodes": 2, "prompt_bytes": 128, "latency": 1, "score": score, "cost": tokens},
             "required_failures": [], "failed": [], **fields}
+
+
+@pytest.mark.parametrize("failure", ["required", "clean"])
+def test_repaired_mandatory_failure_beats_disqualified_incumbent_before_burden(failure):
+    policy = {**_POLICY, "max_cost": 100, "max_incremental_cost": 10, "pairs": [["fault", "clean"]]}
+    broken = _arm(.75, 90, failed=[failure], required_failures=[failure] if failure == "required" else [])
+    fixed = _arm(.75, 100)
+    repair = evaluation.assess_ablation(policy, {"baseline": broken, "candidate": fixed}, [])
+    assert repair["winner_arm"] == "proposed" and repair["comparative_verdict"] == "quality_gain"
+    assert repair["deltas"]["score"] == 0 and repair["deltas"]["cost"] == 10
+    reverse = evaluation.assess_ablation(policy, {"baseline": fixed, "candidate": broken}, [])
+    assert reverse["winner_arm"] == "incumbent"
+    for ineligible in (broken, _arm(.75, 101), _arm(.75, 91, metrics={**fixed["metrics"], "authorized": False})):
+        report = evaluation.assess_ablation(policy, {"baseline": broken, "candidate": ineligible}, [])
+        assert not report["eligible"] and report["winner_arm"] is None
+
+
+def _timed_arm(cost, latency, confirmation=None):
+    arm = _arm(1, cost)
+    arm["metrics"]["latency"] = latency
+    if confirmation:
+        arm["repeat"] = _timed_arm(*confirmation)
+    return arm
+
+
+@pytest.mark.parametrize("repeat_cost,repeat_latency,eligible", [(110, 4, False), (90, 21, False), (100, 4, True)])
+def test_timing_confirmation_must_stay_within_frozen_limits(repeat_cost, repeat_latency, eligible):
+    policy = {**_POLICY, "latency_tolerance_seconds": 1, "max_cost": 100, "max_latency_seconds": 20}
+    baseline = _timed_arm(90, 10, (repeat_cost, repeat_latency + 5))
+    candidate = _timed_arm(90, 5, (repeat_cost, repeat_latency))
+    report = evaluation.assess_ablation(policy, {"baseline": baseline, "candidate": candidate}, [])
+    assert report["eligible"] is eligible
+    assert (report["comparative_verdict"] == "parsimony_gain") is eligible
+
+
+def test_challenger_only_timing_confirmation_uses_incumbent_incremental_allowance():
+    policy = {**_POLICY, "latency_tolerance_seconds": 1, "max_cost": 200, "max_incremental_cost": 5}
+    baseline = _arm(.5, 90)
+    for repeat_cost, expected in ((95, "proposed"), (96, None)):
+        arms = {"baseline": baseline, "simplified": _timed_arm(95, 10, (repeat_cost, 10)),
+                "candidate": _timed_arm(95, 5, (repeat_cost, 5))}
+        report = evaluation.assess_ablation(policy, arms, [])
+        assert report["eligible"] is (expected is not None)
+        assert report["winner_arm"] == (expected or "incumbent")
+
+
+@pytest.mark.parametrize("failure", ["required", "clean"])
+def test_failed_confirmation_cannot_win_if_the_other_challenger_overspends(failure):
+    policy = {**_POLICY, "latency_tolerance_seconds": 1, "max_cost": 100, "pairs": [["fault", "clean"]]}
+    for faster in ("candidate", "simplified"):
+        other = "simplified" if faster == "candidate" else "candidate"
+        arms = {"baseline": _arm(.5, 90), faster: _timed_arm(90, 5, (90, 5)), other: _timed_arm(90, 10, (110, 10))}
+        repeat = arms[faster]["repeat"]
+        repeat["failed"] = [failure]
+        if failure == "required":
+            repeat["required_failures"] = [failure]
+        report = evaluation.assess_ablation(policy, arms, [])
+        assert not report["eligible"] and report["winner_arm"] == "incumbent"
+        assert report["comparisons"]["S-I"]["verdict"] == report["comparisons"]["P-I"]["verdict"] == "regression"
 
 
 def test_no_exhaustive_deletions_or_unanimous_retention_veto(revision, tmp_path):
@@ -156,6 +254,8 @@ def test_execution_identity_pins_both_reasoning_mode_and_effort():
     schema = validation.EVALUATION_MANIFEST["properties"]["execution_identity"]
     identity = dict(provider="local", model="frozen", reasoning_mode="deliberate", effort="high", cost_unit="tokens")
     validation.validate(identity, schema, "Deployment")
+    with pytest.raises(ValueError, match="reasoning_mode|effort"):
+        validation.validate({"provider": "local", "model": "frozen", "cost_unit": "tokens"}, schema, "Deployment")
     for key in ("reasoning_mode", "effort"):
         for changed in ({**identity, key: " "}, {k: v for k, v in identity.items() if k != key}):
             with pytest.raises(ValueError):
@@ -193,7 +293,9 @@ def test_exact_frozen_winner_is_published_and_recovered(revision, tmp_path, winn
     before = workflows.inspect_manifest(source)
     root = before["manifest"]["root"]
     calls = []
+    leaves = graph_contracts.flatten_composition_leaves(workflows.inspect_manifest(source, material=True)["composition"])
     telemetry = {"project": "demo", "run": "milestone", "root": root, "manifest": str(source),
+                 "leaf_projections": _projections.validate_run_projections({"leaves": leaves}),
                  "manifest_digest": before["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
 
     def read(*_):
@@ -219,6 +321,7 @@ def test_exact_frozen_winner_is_published_and_recovered(revision, tmp_path, winn
     proposal = rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
                                   wall_share=1, cost_share=1, read=read, send=send)
     assert proposal["proposal"], proposal
+    assert proposal["leaf_projections"] == telemetry["leaf_projections"]
     assert proposal["simplified"]["version"] == proposal["candidate"]["version"]
     assert proposal["simplified"]["digest"] != proposal["candidate"]["digest"]
 
@@ -238,6 +341,7 @@ def test_exact_frozen_winner_is_published_and_recovered(revision, tmp_path, winn
     report = evaluation.ablation_report(suite, ledger.parent / row["ablation"]["path"], row["ablation"]["sha256"])
     assert set(report["comparisons"]) == {"P-I", "S-I", "P-S"} and not report["units"]
     assert report["winner_arm"] == winner and report["eligible"]
+    assert report["source"]["leaf_projections"] == telemetry["leaf_projections"]
     assert report["comparisons"]["P-I"]["verdict"] == "quality_gain"
     assert report["comparisons"]["P-S"]["verdict"] == ("higher_burden" if winner == "simplified" else "quality_gain")
     assert verify() == row and len(calls) == len(spec["cases"]) * 8
@@ -315,6 +419,17 @@ def test_data_only_replay_refuses_restricted_views_before_exposing_inputs(revisi
                                    {**_LIMITS, "leaf_projections": {}})
 
 
+def test_direct_replay_cannot_remove_a_restricted_source_leaf_before_projecting(revision, tmp_path):
+    state, source, spec, patch = revision
+    original = workflows.inspect_manifest(source, material=True)["composition"]
+    revised = retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
+    policy = {"root/plan": "lead_calibration", "root/produce": "default", "root/inspect": "default"}
+    with pytest.raises(ValueError, match="Restricted source projection"):
+        evaluation.workflow_replay(Path(revised["path"]), spec, tmp_path / "attempt", lambda *_: pytest.fail("dispatched"),
+                                   rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
+                                   source_composition=original, source={"leaf_projections": policy})
+
+
 @pytest.mark.parametrize("pin", list(_PINS))
 def test_metered_leaf_deployment_must_match_the_actual_invocation(revision, tmp_path, pin):
     _, source, spec, _ = revision
@@ -328,9 +443,10 @@ def test_metered_leaf_deployment_must_match_the_actual_invocation(revision, tmp_
     assert not result["complete"] and "pinned model" in result["reason"]
 
 
-def _preset(base, preset):
+def _preset(base, preset, *, workflow=None):
     state, _, tmp = base
-    root = workflows.install_preset(state, preset)["root"]
+    installed = workflows.install_preset(state, preset)
+    root = installed["root"] if workflow is None else next(r for r in installed["workflows"] if r["id"] == workflow)
     definition = workflows.get(state, root["id"], root["version"])["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     path = tmp / preset
@@ -356,17 +472,30 @@ def test_a_revision_cannot_add_a_writer_after_the_independent_review(base, tmp_p
         retrospectives.observer_candidate(state, source, tmp_path / "extra/assets", {"nodes": nodes}, _suite(name))
 
 
-def test_actual_joined_engineering_review_scores_defects_and_disposition_independent_of_prose(base, tmp_path):
-    source, name = _preset(base, "engineering-review")
+@pytest.mark.parametrize("workflow,reviewer,axis", [
+    (tiering.FULL_WORKFLOW_ID, "root/correctness", "correctness"),
+    (tiering.COMPACT_WORKFLOW_ID, "root/correctness-and-tests", "correctness"),
+    (tiering.TRIAGED_WORKFLOW_ID, "root/triage", "triage"),
+])
+def test_actual_joined_engineering_review_scores_defects_and_disposition_independent_of_prose(
+        base, tmp_path, workflow, reviewer, axis):
+    if reviewer == "root/triage":
+        # A custom revision can share both a bundled workflow ID and a reviewer name.
+        state, _, _ = base
+        name = install_review_fork(state, tmp_path / "fork", name=workflow, rename="triage")
+        source = tmp_path / "custom"
+        workflows.prepare_manifest(state.root, name, "2.0.0", wf.grant(), source)
+    else:
+        source, name = _preset(base, "engineering-review", workflow=workflow)
     spec = _suite(name, workload_class="review_only")
-    location = {"file": "consumer.py", "line": 17, "axis": "correctness"}
+    location = {"file": "consumer.py", "line": 17, "axis": axis}
     target = {"oracle": "review_fault", "required_defects": ["missing-check"], "defect_locations": {"missing-check": location}}
     for case in spec["cases"]:
         case.update(required={"result": {}}, quality={"result": target})
 
     def send(req):
         rows = []
-        if req["instance"] == "root/correctness":
+        if req["instance"] == reviewer:
             rows.append({**location, "severity": "P1", "summary": "Mismatched input", "fix": "Check shape", "trigger": "empty list"})
         payload = json.dumps({"findings": rows, "evidence": ["case"], "limitations": []})
         return {"response": {"summary": "Block unsupported inputs" if rows else "No issues",
@@ -379,6 +508,9 @@ def test_actual_joined_engineering_review_scores_defects_and_disposition_indepen
     decoy = _run(source, spec, tmp_path / "irrelevant", _run_replay(send))
     assert decoy["scores"] == [0, 0, 0] and decoy["complete"]
     assert "Fabricated material allegations" in decoy["reason"]
+    location["axis"] = "architecture"
+    rejected = _run(source, spec, tmp_path / "wrong-axis", _run_replay(send))
+    assert not rejected["complete"] and "Incomplete engineering review evidence" in rejected["reason"]
 
 
 def test_real_report_workload_verifies_sources_and_offline_html(base, tmp_path):
@@ -400,8 +532,140 @@ def test_real_report_workload_verifies_sources_and_offline_html(base, tmp_path):
     assert not _run(source, spec, tmp_path / "unsafe", _run_replay(send))["complete"]
 
 
+def _workspace_result(checked, budget, projections):
+    leaves = {}
+    for leaf in checked["composition"]["instances"]:
+        if leaf["kind"] != "agent":
+            continue
+        budget.reserve(10)
+        result = {"summary": "measured", "artifacts": {"response": "ready"}}
+        if leaf["role"] == "reviewer":
+            result["decision"] = "approve"
+        leaves[leaf["path"]] = {**_PINS, "tokens": 10, "prompt_bytes": 1, "prompt": "p",
+                                "prompt_sha256": sha256_bytes(b"p"), "result": result, "result_sha256": wf.sha(result)}
+    root = next(n for n in checked["composition"]["instances"] if n["path"] == "root")
+    outputs = {key: leaves["root/" + binding["node"]]["result"] for key, binding in root["outputs"].items()}
+    return {"status": "completed", "leaves": leaves, "outputs": outputs, "host_observation": {"new_behavior": False},
+            "leaf_projections": projections}
+
+
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_replay(base, tmp_path):
+    state, _, _ = base
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    config = {"project": "demo", "workflow": "dev-loop", "goal": "Improve the implementation",
+              "workspace_dir": str(repo), "mode": "task-mcp",
+              "inputs": {"extra": {"leaf_projections": {"develop": "lead_calibration"}}}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    source = _store.run_dir(state, run["run_id"]) / "manifest"
+    checked = workflows.inspect_manifest(source, material=True)
+    root = checked["manifest"]["root"]
+    policy = _projections.validate_run_projections(run)
+    assert policy == {"root/develop": "lead_calibration", "root/review": "reviewer_factual_manifest"}
+    telemetry = {"project": "demo", "run": run["run_id"], "root": root, "manifest": str(source),
+                 "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    (fixture / "value").write_text("original")
+    digest = evaluation.workspace_digest(fixture)
+    spec = _suite(root["id"], workload_class="workspace_backed", requested_isolation={"shell_egress": "enforced"})
+    spec.pop("replay_endpoint")
+    for case in spec["cases"]:
+        case["input"]["workspace_sha256"] = digest
+        case["quality"] = {"develop": {"oracle": "development"}}
+    suite = tmp_path / "suite.json"
+    suite.write_text(json.dumps(spec))
+    installed = workflows.library(source / "assets").get(root["id"], root["version"])
+    original = (Path(installed["path"]) / "instructions.md").read_text()
+    patch = {"path": "instructions.md", "before": original, "after": original + "\nChanged proposal.\n"}
+    calls = []
+
+    def read(*_):
+        return deepcopy(telemetry)
+
+    def send(req):
+        assert req["telemetry"]["leaf_projections"] == policy
+        return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": patch}, "tokens": 10}
+
+    def observe():
+        return rsi_policy.observe(state, "demo", run["run_id"], root["digest"], suite,
+                                  wall_share=1, cost_share=1, read=read, send=send)
+
+    with pytest.raises(ValueError, match="source-run leaf projections"):
+        observe()
+    telemetry["leaf_projections"] = policy
+    proposal = observe()
+    assert proposal["leaf_projections"] == policy, proposal
+    changed = deepcopy(installed["definition"]["nodes"])
+    changed[-1]["id"] = "different-reviewer"
+    outputs = deepcopy(installed["definition"]["outputs"])
+    outputs["result"]["node"] = "different-reviewer"
+    with pytest.raises(ValueError, match="Restricted source projection"):
+        retrospectives.observer_candidate(state, source, tmp_path / "revision/assets", {"nodes": changed, "outputs": outputs},
+                                          spec, source=proposal)
+    for path in policy:
+        with pytest.raises(ValueError, match="Projection differs"):
+            evaluation.trial_inputs({"baseline": checked}, {**spec, "leaf_projections": {path: "default"}},
+                                    {"manifest_sha256": checked["digest"], "snapshot": root["digest"], "leaf_projections": policy})
+
+    def execute(manifest, inputs, work, budget, limits):
+        assert limits["leaf_projections"] == policy
+        calls.append(inputs["task"])
+        if manifest["manifest"]["root"] == proposal["candidate"]:
+            (work / "value").write_text(inputs["task"])
+        return _workspace_result(manifest, budget, limits["leaf_projections"])
+
+    def grade(work, inputs):
+        return {"cost_micros": 1, "violations": [], "new_behavior": (work / "value").read_text() == inputs["task"],
+                "protected_behavior": True, "regressions": []}
+
+    def verify(runner=None):
+        return rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read,
+                                 replay=lambda *_: pytest.fail("data-only dispatch"), workspace_runner=runner)
+
+    for unavailable in (None, evaluation.WorkspaceRunner({}, execute, grade, shell_egress="enforced"),
+                        evaluation.WorkspaceRunner({digest: fixture}, execute, grade)):
+        with pytest.raises(evaluation.RunnerUnavailable, match="workspace runner|fixture|isolation"):
+            verify(unavailable)
+        assert not calls and not list(state.root.rglob("observer-results.jsonl"))
+        assert not list(state.root.rglob(proposal["proposal"] + "-replay"))
+    runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, shell_egress="enforced")
+    downgraded = {**policy, "root/review": "default"}
+    drift = replace(runner, execute=lambda checked, inputs, work, budget, limits: _workspace_result(checked, budget, downgraded))
+    rejected = evaluation.workflow_replay(source, spec, tmp_path / "drift", drift,
+                                          rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS, source=proposal)
+    assert not rejected["complete"] and "isolation policy" in rejected["reason"]
+    row = verify(runner)
+    assert row["verdict"] == "promote", row
+    assert verify() == row and calls == [*_SPLITS, *_SPLITS]
+    ledger, = state.root.rglob("observer-results.jsonl")
+    archive = ledger.parent / row["ablation"]["path"]
+    index = json.loads(archive.read_bytes())
+    assert index["limits"]["leaf_projections"] == index["source"]["leaf_projections"] == policy
+    # Even a self-consistent row and observation cannot redefine the source policy on cold readback.
+    directory = archive.parent / "candidate/replay"
+    observation_path = directory / "0/observed.json"
+    observation = json.loads(observation_path.read_bytes())
+    observation["leaf_projections"] = downgraded
+    observation_path.write_text(json.dumps(observation))
+    replay_path = directory / "result.json"
+    replayed = json.loads(replay_path.read_bytes())
+    replayed["cases"][0]["observation"] = evaluation.manifest_sha256(observation)
+    replay_path.write_text(json.dumps(replayed))
+    index["arms"]["candidate"]["replay_sha256"] = evaluation.manifest_sha256(replayed)
+    archive.write_text(json.dumps(index))
+    cold = evaluation.ablation_report(suite, archive, sha256_bytes(archive.read_bytes()))
+    assert not cold["eligible"] and "isolation policy" in cold["arms"]["candidate"]["error"]
+    index["limits"]["leaf_projections"]["root/review"] = "default"
+    archive.write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="Archived projection policy"):
+        evaluation.ablation_report(suite, archive, sha256_bytes(archive.read_bytes()))
+
+
 @pytest.mark.parametrize("preset,port", [
-    ("dev-loop", "develop"), ("troubleshoot-loop", "develop"), ("template-forge", "proposal"),
+    ("dev-loop", "develop"), ("troubleshoot-loop", "develop"),
     ("training-optimization-loop", "execute"), ("training-optimization-fork", "calibrate"),
 ])
 def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_grading(base, tmp_path, preset, port):
@@ -427,22 +691,9 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
         paths.extend([work, home])
         (work / "value").write_text(inputs["task"])
         (home / "counter").write_text("one")
-        leaves = {}
-        for leaf in checked["composition"]["instances"]:
-            if leaf["kind"] != "agent":
-                continue
-            budget.reserve(10)
-            result = {"summary": "measured", "artifacts": {"response": "ready"}}
-            if leaf["role"] == "reviewer":
-                result["decision"] = "approve"
-            leaves[leaf["path"]] = {**_PINS, "tokens": 10, "prompt_bytes": 1, "prompt": "p",
-                                    "prompt_sha256": sha256_bytes(b"p"), "result": result, "result_sha256": wf.sha(result)}
-        root = next(n for n in checked["composition"]["instances"] if n["path"] == "root")
-        outputs = {key: leaves["root/" + binding["node"]]["result"] for key, binding in root["outputs"].items()}
         if preset == "training-optimization-fork":
             assert limits["leaf_projections"]["root/propose"] == "blind_problem_brief"
-        return {"status": "completed", "leaves": leaves, "outputs": outputs, "host_observation": {"new_behavior": False},
-                "leaf_projections": {} if drift else limits["leaf_projections"]}
+        return _workspace_result(checked, budget, {} if drift else limits["leaf_projections"])
 
     def grade(work, inputs):
         changed = (work / "value").read_text() == inputs["task"]
@@ -450,9 +701,6 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
         if preset.startswith("training-"):
             pair = {"hardware": "test-device", "workload": inputs["task"], "baseline": 10, "candidate": 11}
             return {**observed, "parity_ok": changed, "workload_matched": True, "measurements": [pair, pair]}
-        if preset == "template-forge" and not drift:
-            observed["host_checks"] = {"template-forge.counterfactual": {
-                "status": "passed", "subject_digest": evaluation.workspace_digest(work), "certifies_candidate": True}}
         return {**observed, "new_behavior": changed, "protected_behavior": True, "regressions": []}
 
     runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade)
@@ -472,11 +720,186 @@ def test_workspace_execution_owns_fresh_state_controlled_inputs_and_independent_
     assert row["workspace"]["requested"] == row["workspace"]["effective"] == {
         "filesystem_isolation": "advisory", "shell_egress": "advisory"}
     drift = True
-    if preset in {"training-optimization-fork", "template-forge"}:
-        missing = _run(source, spec, tmp_path / "missing", runner)
-        assert not missing["complete"] and ("isolation policy" in missing["reason"] or "host check" in missing["reason"])
+    missing = _run(source, spec, tmp_path / "missing", runner)
+    assert not missing["complete"] and "isolation policy" in missing["reason"]
     (fixture / "value").write_text("drift")
     assert not _run(source, spec, tmp_path / "changed", runner)["complete"]
+
+
+def _forge_certificates(base, candidate, head, key):
+    """Issue two real host receipts for the same product, writer and Git checkout."""
+    _, reviewer, folder = base
+    deps = folder / "dependencies"
+    shutil.copytree(wf.EXAMPLES / "agents/architecture-reviewer", deps / "agent" / reviewer["digest"])
+    doc = wf.definition("review", [wf.leaf("audit", reviewer)])
+    before = forge.StagedWorkflow(wf.write_bundle(folder / "old", doc), deps)
+    after = forge.StagedWorkflow(wf.write_bundle(folder / "new", doc, "Check all peers."), deps)
+    inventory = {"workflow/review/1.0.0": workflows.inspect_bundle(after.candidate)["digest"],
+                 f"agent/{reviewer['id']}/{reviewer['version']}": reviewer["digest"]}
+    command = (sys.executable, "-I", "-c", """
+import json, sys
+fault = json.load(sys.stdin)["case"] == "fault"
+print(json.dumps({"decision": "request-changes" if fault else "approve",
+                  "defects": ["missing-peer"] if fault else [], "violations": [], "cost_micros": 42}))
+""")
+    for workload in ("dispatch", "other"):
+        binding = forge.Binding("run", "root/author-and-pack", "attempt", 2, head, inventory,
+                                workload, "model", "route", "grader", "missing-peer",
+                                workspace_sha256=evaluation.workspace_digest(candidate))
+        archive = forge.HostRunner(command, folder / workload, 10).run(before, after, binding, key=key)
+        receipt = forge.host_check_receipt(archive, after, binding, key=key)
+        yield {"host_checks": {forge.COUNTERFACTUAL_CHECK: receipt}, "counterfactual_archive": archive}
+
+
+@pytest.fixture
+def certified_workspace(base, tmp_path):
+    fixture = tmp_path / "input"
+    init_git_repo(fixture, {"value": "original"})
+    digest = evaluation.workspace_digest(fixture)
+    candidate = shutil.copytree(fixture, tmp_path / "product")
+    head = commit_files(candidate, "measured product", {"value": "new behavior"})
+    key = secrets.token_bytes(32)
+    dispatched, substitute = _forge_certificates(base, candidate, head, key)
+    archive_sha = sha256_bytes(dispatched["counterfactual_archive"])
+    evidence = deepcopy(dispatched)
+    paths = []
+
+    def execute(manifest, inputs, work, budget, limits):
+        assert "counterfactual_key" not in limits and "host_checks" not in inputs
+        assert not list(limits["state"].iterdir()) and evaluation.workspace_digest(work) == digest
+        paths.extend([work, limits["state"]])
+        observed = _workspace_result(manifest, budget, limits["leaf_projections"])
+        if any("required_host_check" in n for n in manifest["composition"]["instances"]):
+            work.rename(work.with_name("original"))
+            shutil.copytree(candidate, work).chmod(0o700)
+            observed["leaves"]["root/author-and-pack"]["agent_run_id"] = "attempt"
+            observed["leaves"]["root/adversarial-stress-auditor"]["archive_sha256"] = archive_sha
+        return {**observed, "round": 2, "run_id": "run"}
+
+    def grade(work, inputs):
+        changed = (work / "value").read_text() == "new behavior"
+        return {"violations": [], "cost_micros": 0, "new_behavior": changed, "protected_behavior": True,
+                "regressions": [], **(evidence if changed else {})}
+
+    runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, counterfactual_key=key)
+    return runner, paths, head, evidence, dispatched, substitute
+
+
+def _certified_suite(name, runner):
+    spec = _suite(name, workload_class="workspace_backed")
+    spec.pop("replay_endpoint")
+    for case in spec["cases"]:
+        case["input"]["workspace_sha256"] = next(iter(runner.sources))
+        case["quality"] = {"proposal": {"oracle": "development"}}
+    return spec
+
+
+def test_workspace_certification_authenticates_the_dispatched_archive_live_and_cold(base, tmp_path, certified_workspace):
+    source, name = _preset(base, "template-forge")
+    checked = workflows.inspect_manifest(source, material=True)
+    runner, paths, head, evidence, dispatched, substitute = certified_workspace
+    (digest, fixture), = runner.sources.items()
+    receipt = dispatched["host_checks"][forge.COUNTERFACTUAL_CHECK]
+    assert "certifies_candidate" not in receipt
+    assert receipt["subject_digest"] == head != receipt["workspace_sha256"]
+    assert receipt["archive_sha256"] == sha256_bytes(dispatched["counterfactual_archive"])
+    assert receipt["winner_product_inventory"] == substitute["host_checks"][forge.COUNTERFACTUAL_CHECK]["winner_product_inventory"]
+    spec = _certified_suite(name, runner)
+    case = spec["cases"][0]
+    spec["cases"] = [case]
+    writer, reviewer = "root/author-and-pack", "root/adversarial-stress-auditor"
+    with pytest.raises(evaluation.RunnerUnavailable, match="host check key"):
+        evaluation.select_replay_runner({"baseline": checked}, spec, tmp_path / "reservation", None,
+                                        replace(runner, counterfactual_key=None))
+    dirty = shutil.copytree(fixture, tmp_path / "dirty")
+    (dirty / "value").write_text("uncommitted")
+    dirty_runner = replace(runner, sources={evaluation.workspace_digest(dirty): dirty})
+    with pytest.raises(evaluation.RunnerUnavailable, match="clean Git HEAD"):
+        evaluation.select_replay_runner({"baseline": checked}, _certified_suite(name, dirty_runner),
+                                        tmp_path / "reservation", None, dirty_runner)
+    assert not paths
+    result = _run(source, spec, tmp_path / "live", runner)
+    assert result["complete"] and result["scores"] == [1], result
+    assert not any(path.exists() for path in paths) and evaluation.workspace_digest(fixture) == digest
+    record = tmp_path / "live/0/observed.json"
+    observed = json.loads(record.read_bytes())
+    assert observed["workspace"]["head"] == head
+    assert observed["workspace"]["after"] == receipt["workspace_sha256"]
+    assert observed["host_observation"]["host_checks"] == dispatched["host_checks"]
+    limits = {**evaluation.workflow_limits(spec, _LIMITS), "leaf_projections": observed["leaf_projections"]}
+
+    def measure():
+        return evaluation._measured_arm(record.parents[1], {"live_sha256": result["ref"]}, checked, spec, limits)
+
+    assert measure()["metrics"]["score"] == 1
+    for section, field, value in (("workspace", "head", "a" * 40), ("workspace", "after", "b" * 64),
+                                  (writer, "agent_run_id", "different"), (reviewer, "archive_sha256", "f" * 64),
+                                  (None, "round", 3), (None, "run_id", "other")):
+        changed = deepcopy(observed)
+        target = changed if section is None else changed["workspace"] if section == "workspace" else changed["leaves"][section]
+        target[field] = value
+        with pytest.raises(ValueError, match="measured workspace or dispatch"):
+            evaluation._host_evidence(changed, case, evaluation.replay_graph(checked, spec)[0], limits)
+    evidence.update(substitute)
+    assert "measured workspace or dispatch" in _run(source, spec, tmp_path / "swapped", runner)["reason"]
+    record.with_name("counterfactual.json").write_bytes(substitute["counterfactual_archive"])
+    with pytest.raises(ValueError, match="authentication"):
+        measure()
+    evidence.update(deepcopy(dispatched))
+    evidence["host_checks"][forge.COUNTERFACTUAL_CHECK]["writer_leaf"] = "root/other"
+    assert "authenticated counterfactual archive" in _run(source, spec, tmp_path / "forged", runner)["reason"]
+    evidence.update(dispatched)
+    wrong_key = replace(runner, counterfactual_key=secrets.token_bytes(32))
+    assert "authentication" in _run(source, spec, tmp_path / "foreign", wrong_key)["reason"]
+
+
+def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_path, certified_workspace):
+    state, _, _ = base
+    runner, paths, *_ = certified_workspace
+    projects.create(state, "demo", next(iter(runner.sources.values())))
+    preset = workflows.install_preset(state, "dev-loop")["root"]
+    writer, reviewer = workflows.get(state, preset["id"], preset["version"])["definition"]["nodes"]
+    writer["id"] = "author-and-pack"
+    required = {**reviewer, "depends_on": [writer["id"]], "inputs": {"task": {"node": writer["id"], "output": "result"}}}
+    advisory = {**required, "id": "adversarial-stress-auditor", "review_requirement": "advisory"}
+    doc = wf.definition("consumer", [writer, advisory, required])
+    doc["permissions"] = writer["permissions"]
+    doc["outputs"]["proposal"] = {"node": writer["id"], "output": "result"}
+    wf.imported(base, doc, _TEXT)
+    source = tmp_path / "baseline"
+    workflows.prepare_manifest(state.root, doc["id"], doc["version"], {**wf.grant(), "permissions": writer["permissions"]}, source)
+    checked = workflows.inspect_manifest(source, material=True)
+    root = checked["manifest"]["root"]
+    leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
+    policy = _projections.validate_run_projections({"leaves": leaves, "admission": {"coverage": {"kind": "workspace-loop"}}})
+    assert policy["root/review"] == policy["root/adversarial-stress-auditor"] == "reviewer_factual_manifest"
+    telemetry = {"project": "demo", "run": "milestone", "root": root, "manifest": str(source), "leaf_projections": policy,
+                 "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
+    suite = tmp_path / "suite.json"
+    suite.write_text(json.dumps(_certified_suite(doc["id"], runner)))
+    audit = {**advisory, "review_requirement": "required", "required_host_check": forge.COUNTERFACTUAL_CHECK}
+
+    def read(*_):
+        return deepcopy(telemetry)
+
+    def send(req):
+        return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": _PROPOSED,
+                             "simplified_patch": {"nodes": [writer, audit, required]}}, "tokens": 10}
+
+    proposal = rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
+                                  wall_share=1, cost_share=1, read=read, send=send)
+
+    def verify(live):
+        return rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read,
+                                 replay=lambda *_: pytest.fail("data-only dispatch"), workspace_runner=live)
+
+    with pytest.raises(evaluation.RunnerUnavailable, match="host check key"):
+        verify(replace(runner, counterfactual_key=None))
+    assert not paths and not list(state.root.rglob("observer-results.jsonl"))
+    assert not list(state.root.rglob(proposal["proposal"] + "-replay"))
+    row = verify(runner)
+    assert row["verdict"] == "promote" and row["winner_arm"] == "simplified", row
+    assert verify(None) == row and len(paths) == 2 * 3 * len(_SPLITS)
 
 
 def test_optional_probes_require_only_scheduled_selectors(revision, tmp_path):

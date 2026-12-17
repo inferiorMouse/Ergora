@@ -25,8 +25,7 @@
         "effort": {"type": "string", "maxLength": 64, "pattern": "\\S"},
         "cost_unit": {"type": "string", "maxLength": 32, "pattern": "\\S"}
       },
-      "required": ["provider", "model", "cost_unit"],
-      "dependentRequired": {"reasoning_mode": ["effort"], "effort": ["reasoning_mode"]},
+      "required": ["provider", "model", "reasoning_mode", "effort", "cost_unit"],
       "additionalProperties": false
     },
     "cases": {

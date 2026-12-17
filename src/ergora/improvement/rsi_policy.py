@@ -264,7 +264,8 @@ _WINNER_LABEL = {"proposed": "candidate", "simplified": "simplified"}
 
 def _source_pin(document, proposal) -> dict:
     return {"project": document["project"], "run": document["run"], "proposal": proposal,
-            "snapshot": document["snapshot"], "manifest_sha256": document["baseline_sha256"]}
+            "snapshot": document["snapshot"], "manifest_sha256": document["baseline_sha256"],
+            "leaf_projections": document["leaf_projections"]}
 
 
 def _check_trial(document: dict, proposal: str, report: dict) -> None:
@@ -405,7 +406,7 @@ def _observer_patches(response, run, snapshot, budget) -> dict:
 def _check_observer_admission(row, telemetry, checked, spec, rows) -> None:
     if row["selected_digest"] != row["snapshot"]:
         raise ValueError("Stale selected workflow head")
-    evaluation.replay_graph(checked, spec)
+    evaluation.replay_graph(checked, spec, projections=telemetry["leaf_projections"])
     admission = check_milestone_rsi_admission(row["run"], completed_milestones=[telemetry["run"]], recorded_reviews=rows)
     if not admission["admitted"]:
         raise ValueError(admission["reason"])
@@ -440,6 +441,8 @@ def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *,
             budget.deadline = started + telemetry["wall_seconds"] * wall_share
             budget.remaining()
             source = Path(telemetry["manifest"])
+            source_sha = canonical_sha256(telemetry)
+            source_policy = dict(telemetry["leaf_projections"])
             files = retrospectives.read_baseline_files(source, checked["inventory"])
             request = {"operation": "observe", "run": run, "snapshot": snapshot, "telemetry": {
                        k: v for k, v in telemetry.items() if k != "manifest"}, "files": files, "history": rows,
@@ -461,12 +464,14 @@ def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *,
             response = budget.invoke(send, request)
             patches = _observer_patches(response, run, snapshot, budget)
             document = {"project": project, "run": run, "snapshot": snapshot, "suite": suite_digest,
+                        "leaf_projections": source_policy,
                         "oracle_sha256": template_forge_eval.workload_oracle_sha256(),
                         "baseline_sha256": checked["digest"], "baseline_tree_sha256": evaluation.workflow_arm_pin(checked)["tree_sha256"],
-                        "telemetry": canonical_sha256(telemetry), "tokens": budget.tokens}
+                        "telemetry": source_sha, "tokens": budget.tokens}
             for label, patch in patches.items():
                 with tempfile.TemporaryDirectory(dir=attempt) as temp:
-                    candidate = retrospectives.observer_candidate(state, source, Path(temp) / "assets", patch, spec)
+                    candidate = retrospectives.observer_candidate(state, source, Path(temp) / "assets", patch, spec,
+                                                                  source=document)
                 document["patch" if label == "candidate" else "simplified_patch"] = patch
                 document[label] = candidate["manifest"]["root"]
                 document[label + "_sha256"] = candidate["digest"]
@@ -480,6 +485,8 @@ def observe(state: State, project: str, run: str, snapshot: str, suite: Path, *,
             sha = hashlib.sha256(canonical_json_bytes(document)).hexdigest()
             result = {"proposal": sha, **document}
             write_immutable_record(proposal_file, result)
+        except retrospectives.SourcePolicyUnavailable:
+            raise
         except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
             return _record(state, owner, {**row, "reason": str(error)})
         write_immutable_record(owner / (sha + ".json"), result)
@@ -545,6 +552,7 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
     manifests = _freeze_trial_inputs(directory, inputs, budget)
     limits["leaf_projections"] = evaluation.trial_inputs(manifests, spec, source)
     candidate = Path(manifests["candidate"]["path"])
+    candidate_policy = retrospectives.arm_projections(manifests["candidate"]["composition"], limits["leaf_projections"])
     units = retrospectives.scheduled_probes(Path(manifests["baseline"]["path"]), candidate, spec, simplified=simplified is not None)
     arms = {label: evaluation.workflow_arm_pin(checked) for label, checked in manifests.items()}
     for i, unit in enumerate(units):
@@ -552,7 +560,8 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
         try:
             budget.remaining()
             with tempfile.TemporaryDirectory(dir=directory) as temp:
-                deletion = retrospectives.observer_candidate(state, candidate, Path(temp) / "assets", unit["patch"], spec)
+                deletion = retrospectives.observer_candidate(state, candidate, Path(temp) / "assets", unit["patch"], spec,
+                                                             source={"leaf_projections": candidate_policy})
                 frozen = directory / label / "manifest"
                 shutil.copytree(deletion["path"], frozen, symlinks=True)
             manifests[label] = {**deletion, "path": str(frozen)}
@@ -564,7 +573,7 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
         evaluation.workflow_suite(suite, suite_sha)
         result = evaluation.workflow_replay(Path(manifests[label]["path"]), spec, directory / label / sample,
                                             replay, budget, limits, tool_attempts=tool_attempts,
-                                            source_composition=manifests["baseline"]["composition"])
+                                            source_composition=manifests["baseline"]["composition"], source=source)
         arms[label][sample + "_sha256"] = result["ref"]
         return result
 
@@ -581,16 +590,17 @@ def measure_template_trial(state: State, baseline: Path, candidate: Path, suite:
 
 
 def _prepare_arms(state, source, scratch, document, spec) -> dict:
-    paths = {}
+    arms = {}
     for label, field_name in (("candidate", "patch"), ("simplified", "simplified_patch")):
         if field_name not in document:
             continue
-        candidate = retrospectives.observer_candidate(state, source, scratch / label / "assets", document[field_name], spec)
+        candidate = retrospectives.observer_candidate(state, source, scratch / label / "assets", document[field_name], spec,
+                                                      source=document)
         if (candidate["manifest"]["root"] != document[label] or candidate["digest"] != document[label + "_sha256"]
                 or evaluation.workflow_arm_pin(candidate)["tree_sha256"] != document[label + "_tree_sha256"]):
             raise ValueError("Candidate differs from the original reserved change set")
-        paths[label] = Path(candidate["path"])
-    return paths
+        arms[label] = candidate
+    return arms
 
 
 def _record_trial(row, document, archive, report):
@@ -669,12 +679,13 @@ def _verification_inputs(state, suite, row, document, read):
     telemetry, checked = retrospectives.observer_source(state, project, run, snapshot, spec, read)
     if evaluation.workflow_arm_pin(checked)["tree_sha256"] != document["baseline_tree_sha256"]:
         raise ValueError("Original workflow tree changed after observation")
-    if canonical_sha256(telemetry) != document["telemetry"]:
+    if canonical_sha256(telemetry) != document["telemetry"] or telemetry["leaf_projections"] != document["leaf_projections"]:
         raise ValueError("Original run telemetry changed after observation")
-    return spec, telemetry
+    return spec, telemetry, checked
 
 
-def verify(state: State, project: str, proposal: str, suite: Path, expected_best: str | None = None, *, read, replay) -> dict:  # noqa: PLR0913, RUF100 - public call signature
+def verify(state: State, project: str, proposal: str, suite: Path, expected_best: str | None = None,  # noqa: PLR0913, RUF100 - public call signature
+           *, read, replay, workspace_runner: evaluation.WorkspaceRunner | None = None) -> dict:
     if not re.fullmatch("[a-f0-9]{64}", proposal):
         raise ValueError("Invalid observer proposal digest")
     owner = _owner(state, project)
@@ -699,21 +710,25 @@ def verify(state: State, project: str, proposal: str, suite: Path, expected_best
         scratch = owner / (proposal + "-replay")
         budget = ObserverBudget(time.monotonic() + document["seconds"], document["tokens"])
         try:
-            spec, telemetry = _verification_inputs(state, suite, row, document, read)
+            spec, telemetry, checked = _verification_inputs(state, suite, row, document, read)
             if scratch.exists():
                 raise ValueError("Original replay reservation ended without a committed selection")
-            scratch.mkdir(mode=0o700)
-            fsync_directory(owner)
-            frozen_suite = scratch / "suite.json"
-            frozen_suite.write_bytes(read_raw(suite, 1_048_576))
-            evaluation.workflow_suite(frozen_suite, document["suite"])
             source = Path(telemetry["manifest"])
-            paths = _prepare_arms(state, source, scratch, document, spec)
-            limits = {"max_prompt_bytes": telemetry["max_prompt_bytes"], "max_concurrency": telemetry["max_concurrency"],
-                      "max_leaf_tokens": spec["max_leaf_tokens"], "endpoint": spec.get("replay_endpoint")}
-            sealed = measure_template_trial(state, source, paths["candidate"], frozen_suite, scratch / "trial", replay,
-                                            budget, limits, tool_attempts=telemetry["attempts"], suite_sha256=row["suite"],
-                                            source=_source_pin(document, proposal), simplified=paths.get("simplified"))
+            # A challenger can add a host check. Recompile all reserved arms before spending the one-shot replay.
+            with tempfile.TemporaryDirectory(dir=owner) as temp:
+                arms = _prepare_arms(state, source, Path(temp), document, spec)
+                runner = evaluation.select_replay_runner({"baseline": checked, **arms}, spec, scratch, replay, workspace_runner)
+                paths = {label: Path(arm["path"]) for label, arm in arms.items()}
+                scratch.mkdir(mode=0o700)
+                fsync_directory(owner)
+                frozen_suite = scratch / "suite.json"
+                frozen_suite.write_bytes(read_raw(suite, 1_048_576))
+                evaluation.workflow_suite(frozen_suite, document["suite"])
+                limits = {"max_prompt_bytes": telemetry["max_prompt_bytes"], "max_concurrency": telemetry["max_concurrency"],
+                          "max_leaf_tokens": spec["max_leaf_tokens"], "endpoint": spec.get("replay_endpoint")}
+                sealed = measure_template_trial(state, source, paths["candidate"], frozen_suite, scratch / "trial", runner,
+                                                budget, limits, tool_attempts=telemetry["attempts"], suite_sha256=row["suite"],
+                                                source=_source_pin(document, proposal), simplified=paths.get("simplified"))
             archive = Path(sealed["path"])
             report = evaluation.ablation_report(frozen_suite, archive, sealed["sha256"])
             _record_trial(row, document, archive, report)
@@ -725,6 +740,8 @@ def verify(state: State, project: str, proposal: str, suite: Path, expected_best
                 row.update(verdict="promote", selected_digest=ref["digest"], version=ref["version"],
                            patch=canonical_sha256(document["simplified_patch" if label == "simplified" else "patch"]),
                            replay_selection=_selection_receipt(owner, archive, label, report))
+        except (retrospectives.SourcePolicyUnavailable, evaluation.RunnerUnavailable):
+            raise
         except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
             row.update(reason=str(error))
         return _record(state, owner, row, budget)

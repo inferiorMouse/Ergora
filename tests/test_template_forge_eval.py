@@ -94,6 +94,19 @@ def test_paired_host_receipt_and_offline_predicate(paired):
         verify_counterfactual_archive(noncanonical, after, binding, expected_role="after", trusted_sha256=sha256_bytes(noncanonical))
 
 
+def test_interrupted_repair_is_archived_but_cannot_count_as_a_repair_witness(paired, tmp_path):
+    before, after, binding, key, _ = paired
+    command = (sys.executable, "-I", "-c", "import time; time.sleep(30)")
+    archive = HostRunner(command, tmp_path / "timeout", .5).run(before, after, binding, key=key)
+    receipt = host_check_receipt(archive, after, binding, key=key)
+    assert receipt["comparative_verdict"] == "inconclusive" and receipt["status"] == "failed"
+    assert receipt["winner_arm"] is None and receipt["winner_product_inventory"] == {}
+    assert receipt["arm_summaries"]["before"]["operational_completion"] == [0, 2]
+    assert receipt["arm_summaries"]["after"]["not_run"] == 2
+    with pytest.raises(ValueError, match="Invalid execution evidence"):
+        verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
+
+
 def test_receipt_uses_authenticated_binding_despite_mutation_during_verification(paired):
     _, after, binding, key, archive = paired
     verified = sha256_bytes(canonical_json_bytes(binding.product_inventory))
