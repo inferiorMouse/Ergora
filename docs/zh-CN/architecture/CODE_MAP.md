@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`293` 个文件（`109,969` 行）
+- **追踪 Python 模块**：`293` 个文件（`109,974` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，75 行）
@@ -130,12 +130,12 @@
 - **`src/ergora/agents/tools/workflow_tools.py`**（120 行）
   - 公开符号：`operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `agents/workflows`（12 个文件，3,254 行）
+## `agents/workflows`（12 个文件，3,258 行）
 
 - **`src/ergora/agents/workflows/flow_map.py`**（78 行）
   - 公开符号：`class FlowMapBlocked` (L20), `flow_map_producers()` (L28), `validate_flow_map_payload()` (L57)
-- **`src/ergora/agents/workflows/graph_bindings.py`**（379 行）
-  - 公开符号：`class RoundOptions` (L63), `select_graph_leaf_binding()` (L115), `class BoundRoundOptions` (L332), `bind_round_options()` (L343)
+- **`src/ergora/agents/workflows/graph_bindings.py`**（383 行）
+  - 公开符号：`class RoundOptions` (L63), `select_graph_leaf_binding()` (L115), `class BoundRoundOptions` (L336), `bind_round_options()` (L347)
 - **`src/ergora/agents/workflows/graph_execution.py`**（511 行）
 - **`src/ergora/agents/workflows/graph_followup.py`**（186 行）
 - **`src/ergora/agents/workflows/graph_inputs.py`**（409 行）
@@ -162,11 +162,11 @@
 - **`src/ergora/autopilot/supervisor.py`**（763 行）
   - 公开符号：`class OpenSessionOptions` (L64), `class TurnContext` (L75), `validate_session_id()` (L83), `load_session()` (L143), `list_sessions()` (L152), `open_session()` (L186)，…（另 4 项）
 
-## `autopilot/attempts`（7 个文件，2,535 行）
+## `autopilot/attempts`（7 个文件，2,536 行）
 
 - **`src/ergora/autopilot/attempts/_agent_receipts.py`**（669 行）
   - 公开符号：`class VerifiedLeafReceipt` (L60), `classify_verdict_token()` (L68), `extract_dict_fields()` (L79), `extract_structured_fields()` (L102), `matches_policy()` (L116), `class InvalidTrialFeedbackError` (L145)，…（另 13 项）
-- **`src/ergora/autopilot/attempts/_completion.py`**（564 行）
+- **`src/ergora/autopilot/attempts/_completion.py`**（565 行）
   - 公开符号：`verify_completed_workspace_leaf()` (L30), `load_admitted_acceptance_command()` (L120), `acceptance_report_matches()` (L143), `producer_acceptance_passed()` (L148), `acceptance_check_row()` (L179), `requires_workspace_verification()` (L197)，…（另 15 项）
 - **`src/ergora/autopilot/attempts/_outcomes.py`**（385 行）
   - 公开符号：`class LeafVerificationTarget` (L26), `apply_external_wait()` (L89), `outcome_from_custom_runner()` (L107), `transport_drop()` (L245), `native_transport_drop()` (L249), `inspect_verified_leaf_outcome()` (L357)

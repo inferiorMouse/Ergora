@@ -315,7 +315,8 @@ def _verify_review_rows(report: dict, receipts: list[dict]) -> None:
 def _executed_reviewers(run: dict, report: dict, specs: dict, receipts: list[dict]) -> set[str]:
     reviewers = {path for path, inst in specs.items() if inst.get("role") == "reviewer"}
     excluded = has_triage_exclusion(report)
-    _verify_review_rows(report, receipts)
+    if excluded or report.get("review_ledger") or receipts or "leaf_results" in report:
+        _verify_review_rows(report, receipts)
     if excluded:
         report_leaves(run, run["leaves"], report=report)
         if (len(receipts) != 1 or receipts[0]["node"] != tiering.TRIAGE_LEAF

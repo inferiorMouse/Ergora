@@ -142,9 +142,13 @@ def _resolve_graph_leaf_bindings(composition, project, routing: RoundOptions):
         mode = binding.pop('mode', None)
         selected = any(selector in overrides for selector in (path, f"role:{leaf['role']}", '*'))
         requested = components.binding_effort(binding) if selected else None
+        try:
+            effective = backends.effective_leaf_binding(binding, routing.codex_config, mode or routing.mode)
+        except (OSError, ValueError) as error:
+            raise RouteBlocked(path, str(error)) from error
         resolved[path] = {
             **({'mode': mode} if mode is not None else {}),
-            'binding': backends.effective_leaf_binding(binding, routing.codex_config, mode or routing.mode),
+            'binding': effective,
             'requested_effort': requested,
             'reason': reason or source,
             'allow_provider_switch': bool(routing.allow_provider_switch),

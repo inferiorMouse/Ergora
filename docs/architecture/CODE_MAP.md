@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `293` files (`109,969` lines)
+- **Tracked Python modules**: `293` files (`109,974` lines)
 - **Packages**: `(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)` (5 files, 75 lines)
@@ -130,12 +130,12 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/tools/workflow_tools.py`** (120 lines) — Installed tool operations shared by standalone graph execution and its catalog.
   - Public: `operation_identity()` (L17), `resolve()` (L46), `is_read_only_analyzer()` (L53), `catalog_nodes()` (L59), `admit_tools()` (L92)
 
-## `agents/workflows` (12 files, 3,254 lines)
+## `agents/workflows` (12 files, 3,258 lines)
 
 - **`src/ergora/agents/workflows/flow_map.py`** (78 lines) — Resolve and verify the original FlowMap producer for a workflow input.
   - Public: `class FlowMapBlocked` (L20), `flow_map_producers()` (L28), `validate_flow_map_payload()` (L57)
-- **`src/ergora/agents/workflows/graph_bindings.py`** (379 lines) — Resolve standalone and Autopilot bindings and preflight the selected leaves.
-  - Public: `class RoundOptions` (L63), `select_graph_leaf_binding()` (L115), `class BoundRoundOptions` (L332), `bind_round_options()` (L343)
+- **`src/ergora/agents/workflows/graph_bindings.py`** (383 lines) — Resolve standalone and Autopilot bindings and preflight the selected leaves.
+  - Public: `class RoundOptions` (L63), `select_graph_leaf_binding()` (L115), `class BoundRoundOptions` (L336), `bind_round_options()` (L347)
 - **`src/ergora/agents/workflows/graph_execution.py`** (511 lines) — Reserve and settle standalone nodes with the shared round coordinator.
 - **`src/ergora/agents/workflows/graph_followup.py`** (186 lines) — Corroborate fixed follow-up and packaging consultation results from original runs.
 - **`src/ergora/agents/workflows/graph_inputs.py`** (409 lines) — Compile and reconstruct frozen leaf inputs, route records and reservation identities.
@@ -162,11 +162,11 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/autopilot/supervisor.py`** (763 lines) — Conversational template Supervisor backed by persistent Autopilot state.
   - Public: `class OpenSessionOptions` (L64), `class TurnContext` (L75), `validate_session_id()` (L83), `load_session()` (L143), `list_sessions()` (L152), `open_session()` (L186), ... (+4 more)
 
-## `autopilot/attempts` (7 files, 2,535 lines)
+## `autopilot/attempts` (7 files, 2,536 lines)
 
 - **`src/ergora/autopilot/attempts/_agent_receipts.py`** (669 lines) — Read original Agent receipts and derive verdicts bound to the frozen leaf input.
   - Public: `class VerifiedLeafReceipt` (L60), `classify_verdict_token()` (L68), `extract_dict_fields()` (L79), `extract_structured_fields()` (L102), `matches_policy()` (L116), `class InvalidTrialFeedbackError` (L145), ... (+13 more)
-- **`src/ergora/autopilot/attempts/_completion.py`** (564 lines) — Verify completed work, independent acceptance and final approval against admission.
+- **`src/ergora/autopilot/attempts/_completion.py`** (565 lines) — Verify completed work, independent acceptance and final approval against admission.
   - Public: `verify_completed_workspace_leaf()` (L30), `load_admitted_acceptance_command()` (L120), `acceptance_report_matches()` (L143), `producer_acceptance_passed()` (L148), `acceptance_check_row()` (L179), `requires_workspace_verification()` (L197), ... (+15 more)
 - **`src/ergora/autopilot/attempts/_outcomes.py`** (385 lines) — Verify native results and classify timeouts, transport failures and custom outcomes.
   - Public: `class LeafVerificationTarget` (L26), `apply_external_wait()` (L89), `outcome_from_custom_runner()` (L107), `transport_drop()` (L245), `native_transport_drop()` (L249), `inspect_verified_leaf_outcome()` (L357)
