@@ -22,7 +22,9 @@ Forge 和[结构化 RSI](../improvement/retrospectives.md#评估故障用例与�
 
 1. 启动时配置可信的 `acceptance_command`，使用 `isolation: detached-worktree`，在作者的干净提交上核验实际包、依赖、锁定信息和有效权限。成功后向标准输出写入未截断的 JSON 对象，包含 `product_inventory`（已安装产品的固定版本与摘要映射）或其规范摘要 `product_inventory_sha256`。
 2. 通过自动驾驶 `StartOptions` 或推进、决策、重试接口提供可信的 Python `counterfactual_provider(scope)`。宿主传入 `run_id`、`round`、写入叶 `leaf`、`attempt`、`head`、`workspace_sha256` 和 `product_inventory_sha256`。依据这些身份及独立暂存的各实验组、冻结用例、授权、运行配置、评分器和预算构造 [`ComparisonManifest`](../../../src/ergora/improvement/template_forge_eval.py)。返回 `HostComparison(manifest, stages, key, runner=runner)`，也可用 `archive=original_bytes` 提供对应执行的认证归档。密钥、隐藏对照和评分器始终留在 Agent 授权范围之外。[宿主测试夹具](../../../tests/fixtures/autopilot_support.py)用合成负载演示该接口。
-3. 调度器在预订审计票据和冻结审计输入之前核验独立工作树的证据与当前干净 HEAD，执行比较前先持久化请求。中断后须用原归档对账。命令行运行缺少宿主提供方和匹配的已封存检查时，会停在 `host_check_required`。通过宿主接口补充检查。比较失败后需要修订或中止，普通人工批准不能替代 `template-forge.counterfactual`。
+3. 调度器在预订审计票据和冻结审计输入之前核验独立工作树的证据与当前干净 HEAD，执行比较前先持久化请求并预留运行时间。命令行运行缺少宿主提供方和匹配的已封存检查时，会停在 `host_check_required`。通过宿主接口补充检查。比较失败后需要修订或中止，普通人工批准不能替代 `template-forge.counterfactual`。
+
+结算前请保留原评分器日志。恢复时仅扣除一次未结算的预留时间，并重新核验已封存的原归档。若无法确认评分器进程树已清理，即使收到 STOP，运行也会保持在 `needs_reconciliation`。恢复需要原始清理回执和比较证据。调度器不会重复派发已记录的比较请求。
 
 审计者核对包、复用证据、对照以及 `certifies_candidate=true` 的匹配 `host_verified` 回执。结算、冷读和交接均根据原始归档、比较清单、裁决、获胜实验组、产品清单及摘要，核对派发时和当前最新的回执。即使清单一致也不能更换归档，同一范围后续失败或同一 HEAD 的前次尝试都无法认证当前尝试。RSI 发布与重试必须绑定同一获胜产品。是否采纳仍由人另行决定。
 
@@ -38,7 +40,7 @@ ergora workflow autopilot start forge.yaml --with-design-council
 ergora workflow autopilot start forge.yaml --evidence-file ./design-dossier.json --no-advance
 ```
 
-预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。缺少所需模型家族或评议失败时，组合停止。
+预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件，并通过 `--evidence-file` 导入。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。调研或派发前，宿主会拒绝通过任务或上下文传入的完整档案和不可信调研文档。缺少所需模型家族或评议失败时，组合停止。
 
 两名只读检查者使用不同模型家族。宿主在技能选择、过滤、溢出与提示词适配后，按实际简报、仓库提交、授权清单、权限和中性卡片摘要核对 `common_premise_digest`。检查者看不到对方的回答，默认不接收历史经验。`--council-neutral-lessons` 仅允许相同的事实卡片。自建基础设施前，先比较删除、复用仓库助手、已装工具与成熟软件包的可行性，记录官方来源与版本、适用性、维护成本、许可和离线可用性。
 

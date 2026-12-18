@@ -45,7 +45,7 @@ from ergora.autopilot.policy._types import (
     MeasurementProvider,
     StartOptions,
 )
-from ergora.autopilot.prompts import _capacity, _feedback, _premise, _project_skills
+from ergora.autopilot.prompts import _capacity, _feedback, _premise, _project_skills, _tasks
 from ergora.autopilot.settlement import _acceptance, _decisions, _preverify, _progression
 from ergora.autopilot.state import (
     _checkpoints,
@@ -1817,6 +1817,52 @@ def decide_run(
     return _after_transition(state, run)
 
 
+def _inspect_host_checks(state: State, directory: Path, run: dict) -> None:
+    """Reopen the factual task that actually carried each certified archive to its auditor."""
+    report = run.get("acceptance_report") or {}
+    if not (run.get("host_check_receipts") or report.get("host_checks") or report.get("writer_handoff")
+            or any(leaf.get("required_host_check") for leaf in run.get("leaves", ()))
+            or (_records.admission(directory) or {}).get("design_sha256")):
+        return
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
+    _completion.verify_completed_acceptance_command(directory, run, leaves=leaves)
+    _completion.verify_report_host_checks(directory, run, leaves, report)
+    if report.get("host_checks"):
+        specs = {leaf["path"]: leaf for leaf in leaves}
+        results = report["leaf_results"]
+        if [row.get("node") for row in results] != list(specs):
+            raise ValueError("Host check report differs from the executed leaves")
+        verdicts = _completion.review_verdicts(run, specs, results)
+        if (report.get("review_verdicts") != verdicts
+                or report.get("all_reviews_approved") is not _completion.review_outcome(verdicts, results).approved):
+            raise ValueError("Host check report contradicts the reviewed verdicts")
+    for leaf in leaves:
+        if leaf.get("required_host_check") != _counterfactual.CHECK:
+            continue
+        path = leaf["path"]
+        node = run["node_states"][path]
+        row = next(row for row in report["leaf_results"] if row["node"] == path)
+        if row.get("short_node") != leaf["short_path"]:
+            raise ValueError("Host check reviewer differs from the original leaf")
+        if node.get("used_custom_runner") is True:
+            if (row["status"], row["role"], row["agent_run_id"], row["input_digest"], row["output_sha256"], row["verdict"]) != (
+                "completed", leaf["role"], node["last_run_id"], node["last_input_digest"], node["output_sha256"], node["verdict"],
+            ):
+                raise ValueError(f"Reviewer {path} differs from the original host runner attempt")
+            prepared = workflow_definitions.inspect_input(Path(node["last_input_dir"]), material=True,
+                expected_digest=node["last_input_digest"], expected_owner=str(directory))
+            _, task = _agent_receipts.read_bound_leaf_task(prepared, run, leaf, node["completed_round"], directory)
+        else:
+            original = _receipts.verify_leaf(state, run, leaf)
+            _completion.verify_report_leaf(row, original.receipt)
+            prepared, task = original.supplied_input, original.task
+        request = prepared["request"]
+        if request["task_sha256"] != node["last_task_sha256"]:
+            raise ValueError(f"Auditor {path} task differs from the original dispatch")
+        attempt = _tasks.OpeningAttempt(node["completed_round"], node["last_run_id"])
+        _tasks.verify_opening_rendering(task, run, leaf, attempt, request)
+
+
 @without_publication_recovery()
 def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> dict[str, Any]:
     """Read the verified run and flag an overdue decision against its stored deadline."""
@@ -1824,11 +1870,8 @@ def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> d
     if run["status"] == "completed" and "council_round" in run.get("admission", {}):
         run["design_dossier"] = _dossier.inspect(state, run)
     _completion.verify_evidence_reports(state, directory, run)
-    if run["status"] == "completed" and (run.get("host_check_receipts") or any(
-            leaf.get("required_host_check") for leaf in run.get("leaves", ()))):
-        leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
-        _completion.verify_completed_acceptance_command(directory, run, leaves=leaves)
-        _completion.verify_report_host_checks(directory, run, leaves, run["acceptance_report"])
+    if run["status"] == "completed":
+        _inspect_host_checks(state, directory, run)
     if (committed := _progression.verify_benchmark_history(state, directory, run)) is not None:
         run["committed_loop_round"] = committed
     if advisory := slice_metrics.status_advisory(run):

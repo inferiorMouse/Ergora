@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures import autopilot_support
 from fixtures import workflow_support as wf
 from fixtures.autopilot_support import (
     codex_workspace_reply,
@@ -1905,16 +1906,19 @@ def test_forge_stop_requires_original_grader_cleanup(workspace_project, forge_ho
     rid = run["run_id"]
     assert observed and not run.get("host_check_receipts") and not run.get("dispatched_host_checks_by_attempt")
     if cleanup == "unconfirmed":
+        def reject_resend(_):
+            pytest.fail("An unresolved grader must not be sent again")
+
         assert run["status"] == "needs_reconciliation" and run.get("pending_decision") is None
         assert run["execution_elapsed_seconds"] >= run["pending_counterfactual"]["wall_seconds"]
-        reopened = engine.advance_run(state, rid, leaf_runner=writer, counterfactual_provider=pytest.fail)
+        reopened = engine.advance_run(state, rid, leaf_runner=writer, counterfactual_provider=reject_resend)
         assert reopened["status"] == "needs_reconciliation" and reopened["execution_elapsed_seconds"] == run["execution_elapsed_seconds"]
         output = observed["output"]
         original = json.loads((output / "delayed").read_bytes())
         (output / "process-exited.json").write_text(json.dumps({**original, "leader": {}}))
         assert engine.stop_run(state, rid)["status"] == "needs_reconciliation"
         (output / "delayed").replace(output / "process-exited.json")
-        run = engine.advance_run(state, rid, leaf_runner=writer, counterfactual_provider=pytest.fail)
+        run = engine.advance_run(state, rid, leaf_runner=writer, counterfactual_provider=reject_resend)
     assert run["status"] == "stopped" and "pending_counterfactual" not in run
 
 
@@ -1951,6 +1955,28 @@ def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(w
     assert run["status"] == "completed" and reviewed
     receipt = run["host_check_receipts"][-1]
     assert receipt["archive_sha256"] == hashlib.sha256(archive).hexdigest()
+    auditor = "root/adversarial-stress-auditor"
+    directory = _store.run_dir(state, rid)
+    original = autopilot_support.document(directory)
+    cold = State(state.root, read_only=True)
+    assert engine.inspect_run(cold, rid)["acceptance_report"]["host_checks"][auditor]["archive_sha256"] == receipt["archive_sha256"]
+
+    def discard_live_checks(doc):
+        doc.pop("host_check_receipts")
+        next(leaf for leaf in doc["leaves"] if leaf["path"] == auditor).pop("required_host_check")
+
+    def change_row(doc):
+        row = next(row for row in doc["acceptance_report"]["leaf_results"] if row["node"] == auditor)
+        row["agent_run_id"] = receipt["writer_attempt"]
+
+    for change in (discard_live_checks, change_row,
+                   lambda doc: doc["node_states"][auditor].update(last_input_digest="f" * 64),
+                   lambda doc: doc["acceptance_report"].update(all_reviews_approved=False),
+                   lambda doc: doc["node_states"][auditor].update(used_custom_runner=False)):
+        mutate_run(state, rid, change)
+        with pytest.raises(ValueError):
+            engine.inspect_run(cold, rid)
+        autopilot_support.replace_document(directory, original)
     substitute = {**receipt, "archive_sha256": "e" * 64}
     mutate_run(state, rid, lambda doc: doc["host_check_receipts"].append(substitute))
     with pytest.raises(ValueError):

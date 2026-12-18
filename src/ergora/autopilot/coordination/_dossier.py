@@ -8,7 +8,7 @@ from pathlib import Path
 from ergora.autopilot.attempts import _receipts
 from ergora.autopilot.inputs import _admission, _grants, _provenance
 from ergora.autopilot.prompts import _premise, _tasks
-from ergora.autopilot.state import _events, _store
+from ergora.autopilot.state import _store
 from ergora.configuration.routing import model_family
 from ergora.definitions import agents, workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, nonblank_text, sha256_bytes
@@ -61,15 +61,12 @@ def _round(state: State, directory: Path, run: dict) -> dict:
     premise = admission["common_premise"]
     if lessons.common_premise_digest(premise) != admission["common_premise_digest"]:
         raise ValueError("Invalid common council premise")
-    completions = {e["details"]["node"]: e["details"] for e in _events._iter_events(directory)
-                   if e["event"] == "leaf_completed"}
+    _receipts.verify_journaled_attempts(directory, run, {leaf["path"] for leaf in leaves})
     proposals = []
     for leaf in leaves:
-        path = leaf["path"]
-        _receipts._verify_completion(path, run["node_states"][path], completions.get(path, {}))
         task = _tasks._fit_leaf_task(run, checked["composition"], leaf, ([], {}, None), run_dir=directory)
         _premise.verify(run, directory, checked["composition"], leaf, task)
-        proposals.append(_proposal(state, run, leaf, families[path], native=admission["council_round"]["native"]))
+        proposals.append(_proposal(state, run, leaf, families[leaf["path"]], native=admission["council_round"]["native"]))
     return {"run_id": run["run_id"], "manifest_digest": checked["digest"],
             "repo_oid": premise["repo_oid"], "common_premise_digest": admission["common_premise_digest"],
             "proposals": proposals}

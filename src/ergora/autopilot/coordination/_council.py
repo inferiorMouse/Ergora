@@ -52,6 +52,7 @@ def _disputes(state: State, prior: dict, items: tuple[dict, ...], paths: list[st
     refs = {row["snapshot_ref"] for row in prior.get("research", {}).get("snapshots", ())}
     refs.update(p["receipt"]["output_sha256"] for p in prior["rounds"][0]["proposals"])
     for item in items:
+        _dossier.require_ordinary_inputs(item)
         if (not isinstance(item, dict) or item.keys() != {"category", "claim", "references"}
                 or item["category"] not in ("authority", "correctness", "capability", "cost")
                 or not nonblank_text(item["claim"]) or not isinstance(item["references"], list) or not item["references"]

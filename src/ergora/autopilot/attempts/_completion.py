@@ -198,6 +198,9 @@ def verify_required_host_checks(run_dir: Path, run: dict, leaves: Sequence[dict]
     """Compare the reviewer's attested product with the active check on the sealed writer HEAD."""
     verified = {}
     writers = graph_contracts.resolve_host_check_writers(leaves)
+    _receipts.verify_journaled_attempts(run_dir, run, {
+        leaf["path"] for leaf in leaves if leaf.get("required_host_check") == _counterfactual.CHECK
+    })
     for reviewer in leaves:
         if "required_host_check" not in reviewer:
             continue
@@ -324,8 +327,9 @@ def verify_evidence_reports(state: State, directory: Path, run: dict) -> None:
         return
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
     _provenance.read_admitted_leaf_bindings(directory, run)
-    completed = {e["details"]["node"]: e["details"] for e in _events._iter_events(directory)
-                 if e["event"] == "leaf_completed"}
+    _receipts.verify_journaled_attempts(directory, run, {
+        leaf["path"] for leaf in leaves if evidence_report.is_evidence_report_leaf(leaf)
+    })
     for leaf, row in zip(leaves, rows, strict=True):
         path = leaf["path"]
         if not evidence_report.is_evidence_report_leaf(leaf):
@@ -333,7 +337,6 @@ def verify_evidence_reports(state: State, directory: Path, run: dict) -> None:
                 raise ValueError("Unexpected report assessment on a non-report leaf")
             continue
         node = run["node_states"][path]
-        _receipts._verify_completion(path, node, completed.get(path, {}))
         if node.get("used_custom_runner") is True:
             metadata = runner_report(state, run, leaf)
             if (row["node"], row["agent_run_id"], row["input_digest"], row["output_sha256"]) != (

@@ -253,6 +253,12 @@ def test_composed_council_seals_disputes_and_pauses_only_before_advisory_writer(
             assert "PROPOSAL_FROM_" not in prompt + "".join(items.values())
     cold = engine.inspect_run(State(state.root, read_only=True), run["run_id"])
     assert cold["acceptance_report"]["writer_handoff"] == handoff == run["decision_history"][0]["writer_handoff"]
+    auditor = cold["node_states"]["root/adversarial-stress-auditor"]["last_run_id"]
+    result = state.root / "runs" / auditor / "result.json"
+    result.chmod(0o600)
+    result.write_bytes(b"{}")
+    with pytest.raises(ValueError):
+        engine.inspect_run(State(state.root, read_only=True), run["run_id"])
 
 
 def _proposal(request):
@@ -474,6 +480,10 @@ def test_focus_rejects_changed_oid_and_fresh_research_before_dispatch(council_pr
 
     with pytest.raises(ValueError):
         focus(council_research={"urls": ["https://docs.invalid/"]})
+    dispute["claim"] = Path(opening["design_dossier"]["path"]).read_text()
+    with pytest.raises(ValueError):
+        focus()
+    dispute["claim"] = "Compare alternative"
     commit_files(Path(state.project("example")["repo"]), "Changed", {"README.md": "Different premise"})
     with pytest.raises(ValueError):
         focus()

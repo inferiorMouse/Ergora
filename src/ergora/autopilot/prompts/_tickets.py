@@ -623,6 +623,8 @@ def _authorize_dispatch(ctx: ExecContext, run: dict, tickets: list[DispatchTicke
     active_short = [entry["short_node"] for entry in run["in_flight_leaves"]]
     details = []
     for ticket in tickets:
+        node = run["node_states"][ticket.leaf["path"]]
+        checks = run.get("dispatched_host_checks_by_attempt", {}).get(ticket.agent_run_id)
         details.append({
                 "node": ticket.leaf["path"],
                 "short_node": ticket.leaf["short_path"],
@@ -630,15 +632,18 @@ def _authorize_dispatch(ctx: ExecContext, run: dict, tickets: list[DispatchTicke
                 "role": ticket.leaf["role"],
                 "agent_run_id": ticket.agent_run_id,
                 "input_digest": ticket.input_digest,
+                "task_sha256": node["last_task_sha256"],
+                "used_custom_runner": node["used_custom_runner"],
+                **({"host_checks_sha256": checks} if ticket.leaf.get("required_host_check") else {}),
                 "grant_sha256": ticket.grant_sha256,
                 "mode": ticket.mode,
                 **({"public_audience": ticket.public_audience} if ticket.evidence_report else {}),
                 "hard_timeout_seconds": ticket.hard_timeout_seconds,
-                "timeout_grant": run["node_states"][ticket.leaf["path"]].get("timeout_grant"),
+                "timeout_grant": node.get("timeout_grant"),
                 "inactivity_timeout_seconds": ticket.inactivity_timeout if "capability" not in ticket.leaf else None,
                 "timeout_sources": ticket.timeout_sources,
                 "batch_size": len(tickets),
                 "active_leaves": active_short,
-                "dispatch_budget": dict(run["node_states"][ticket.leaf["path"]]["dispatch_budget"]),
+                "dispatch_budget": dict(node["dispatch_budget"]),
             })
     _store.save_run_state(ctx.run_dir, run, changes=[("leaf_dispatched", row) for row in details], on_event=ctx.on_event)

@@ -93,6 +93,30 @@ def _verify_completion(path: str, node: dict, end: dict) -> None:
         raise ValueError(f"Review retry does not match the latest completed attempt for {path}")
 
 
+def verify_journaled_attempts(directory: Path, run: dict, paths: set[str]) -> None:
+    """Match each current receipt and host-check snapshot to the actual send and completion."""
+    if not paths:
+        return
+    records = {}
+    for event in _events._iter_events(directory, expected_epoch=run.get("fencing_epoch")):
+        details = event["details"]
+        if event["event"] in {"leaf_dispatched", "leaf_completed"} and details.get("node") in paths:
+            records[details["node"], event["event"]] = details
+    for path in paths:
+        node = run["node_states"][path]
+        dispatch = records.get((path, "leaf_dispatched"), {})
+        end = records.get((path, "leaf_completed"), {})
+        _verify_attempt_pair(path, dispatch, end)
+        _verify_completion(path, node, end)
+        if (dispatch.get("task_sha256") != node.get("last_task_sha256")
+                or dispatch.get("used_custom_runner") is not node.get("used_custom_runner")):
+            raise ValueError(f"Completed leaf {path} differs from its original task or runner")
+        if "host_checks_sha256" in dispatch and (
+            dispatch["host_checks_sha256"] != run.get("dispatched_host_checks_by_attempt", {}).get(node["last_run_id"])
+        ):
+            raise ValueError(f"Completed leaf {path} differs from its original host check snapshot")
+
+
 def _retry_contexts(state, run, leaves, details, attempts):
     previous, preserved = details["previous_attempts"], details["preserved_attempts"]
     executed = previous.keys() | preserved.keys()
