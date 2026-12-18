@@ -32,10 +32,10 @@ def _common(run: dict, directory: Path, composition: dict, leaf: dict, task: _ro
         raise ValueError(f"{path} lacks the frozen council repository grant")
     grant = run_delivery.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
     items = _agent_receipts.scoped_evidence(run, path)
-    if expected := run["admission"]["council_round"].get("attachment_sha256"):
-        if not any(item["sha256"] == expected and _projections.attachment_entry_visible_for_leaf(run, leaf, item)
-                   for key in ("evidence_files", "spilled_evidence") for item in context.get(key, ())):
-            raise ValueError(f"{path} lacks the admitted council attachment")
+    expected = run["admission"]["council_round"].get("attachment_sha256")
+    if expected and not any(item["sha256"] == expected and _projections.attachment_entry_visible_for_leaf(run, leaf, item)
+                            for key in ("evidence_files", "spilled_evidence") for item in context.get(key, ())):
+        raise ValueError(f"{path} lacks the admitted council attachment")
     skills = [{k: v for k, v in item.items() if k != "relative_path"}
               for item in composition.get("leaf_skills", {}).get(path, [])]
     node = next(n for n in composition["instances"] if n["path"] == path)

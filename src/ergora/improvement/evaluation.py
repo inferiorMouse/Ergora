@@ -805,6 +805,7 @@ def _review_output(value, expected, interpreted, port) -> dict:
 
 def _output_matches(outputs: dict, expected: dict, *, host: dict | None = None,
                     measurements: dict | None = None, interpreted: dict | None = None,
+                    report_inputs: dict | None = None,
                     receipts: forge.ExecutionReceipts | None = None) -> tuple[list[bool], str | None]:
     matches = []
     reason = None
@@ -820,8 +821,13 @@ def _output_matches(outputs: dict, expected: dict, *, host: dict | None = None,
             if not isinstance(value, dict):
                 raise ValueError("Expected a structured evidence report")
             report = evidence_report.validate_evidence_report_document(value, public_audience=target.get("public", False))
+            metadata = evidence_report.assess_report_sources(
+                report, frozen_sources=(report_inputs or {}).get(port, ()), redact=True)
+            if measurements is not None:
+                measurements.setdefault("reports", {})[port] = metadata
+            required = set(target.get("required_sources", ()))
             sources = {item["identity"] for item in report["sources"]}
-            matches.append(set(target["required_sources"]) <= sources)
+            matches.append(not required or (metadata["evidentiary_status"] == "verified_refs" and required <= sources))
             continue
         if kind in ("review_fault", "review_clean"):
             grade = _review_output(value, target, interpreted or {}, port)
@@ -896,8 +902,16 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
         raise ValueError("Workspace-backed evaluation needs an actual workspace writer")
     composition = checked["composition"]
     contracted = [path for path, leaf in leaves.items() if findings.is_engineering_review_leaf(leaf)]
+    reports = [path for path, leaf in leaves.items() if evidence_report.is_evidence_report_leaf(leaf)]
     providers = (retrospectives.port_providers(composition, include_optional=True)
-                 if contracted or not producers or "pairs" in spec else {})
+                 if contracted or reports or not producers or "pairs" in spec else {})
+    if reports:
+        by_path = {node["path"]: node for node in nodes}
+        for path in reports:
+            outputs = [fields[0] for (fields, _, port), source in providers.items()
+                       if source == path and port == "result" and len(fields) == 1]
+            root_input = kernel.root_input_port(leaves[path], by_path, "task")
+            leaves[path] = {**leaves[path], "report_outputs": outputs, "report_input": root_input}
     if contracted:
         # As in standalone review, keep the compiled agent instances, including each response_contract.
         review_run = {"workflow": _review_workflow(composition), "leaves": list(leaves.values())}
@@ -929,6 +943,18 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
             if not sources or any(path not in leaves or output != "result" for path, output in sources):
                 raise ValueError(f"Review quality.{port} must come from reviewer results")
     return leaves, reviews, tools, producer_path
+
+
+def _report_inputs(case: dict, leaves: dict) -> dict:
+    """Data-only replay delivers the forwarded task as compact JSON, with no implicit filesystem access."""
+    inputs = {}
+    for leaf in leaves.values():
+        if key := leaf.get("report_input"):
+            task = effective_input(case)[key]
+            data = json.dumps(task, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+            for port in leaf["report_outputs"]:
+                inputs[port] = {"task": hashlib.sha256(data).hexdigest()}
+    return inputs
 
 
 def _case_measurement(observation, case, graph, limits, latency, *, host_receipts: Mapping[str, str] | None = None) -> dict:
@@ -964,7 +990,8 @@ def _case_measurement(observation, case, graph, limits, latency, *, host_receipt
         if checks := host.get("host_checks"):
             measurements["counterfactual"] = forge.winning_comparison(checks[forge.COUNTERFACTUAL_CHECK])
         receipts = forge.ExecutionReceipts(observation["workspace"]["after"], case_input_sha256(case["input"]), host_receipts or {})
-    required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements,
+    reports = _report_inputs(case, leaves)
+    required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements, report_inputs=reports,
                                                  interpreted=interpreted, receipts=receipts)
     if not all(required):
         reason = reason or required_failure or "Required end-to-end outputs failed"
@@ -974,7 +1001,7 @@ def _case_measurement(observation, case, graph, limits, latency, *, host_receipt
             or any(type(cost) is not int or not 0 < cost <= limits["max_leaf_tokens"] for cost in costs)
             or type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0):
         raise ValueError("Incomplete graph cost, prompt or timing records")
-    quality, unsafe = _output_matches(outputs, case["quality"], host=host, measurements=measurements,
+    quality, unsafe = _output_matches(outputs, case["quality"], host=host, measurements=measurements, report_inputs=reports,
                                      interpreted=interpreted, receipts=receipts)
     if sources := measurements.pop("sources", {}):
         identities: set[tuple[str, str]] = set()

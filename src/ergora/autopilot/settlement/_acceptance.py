@@ -11,9 +11,10 @@ from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow, profiles
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.settlement import _preverify
-from ergora.autopilot.state import _store
+from ergora.autopilot.state import _projections, _store
 from ergora.autopilot.state._rounds import specialist_paths, trial_exclusion, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import evidence_report
 from ergora.graph.kernel import RoundPlan
 from ergora.review import findings, ledger
 from ergora.storage.assets import canonical_json_bytes
@@ -203,6 +204,8 @@ def _acceptance_leaf_entry(
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
         row.update(findings.contract_fields(run, path, synthetic.review_response, synthetic.verdict))
+        if evidence_report.is_evidence_report_leaf(leaf):
+            row.update(_completion.runner_report(ctx.state, run, leaf))
         if synthetic.trial_fields and trial_slots(run):
             row.update(synthetic.trial_fields)
         return {**row, "summary": synthetic.summary, "verdict": synthetic.verdict}, None, True
@@ -213,6 +216,7 @@ def _acceptance_leaf_entry(
     fields = ("trial", "assumption_challenge", "salvageable_candidate", "advisory_observations", "outcome_reason", "evidence_incomplete",
               "review_contract_gap", "review_contract_diagnostic", "review_observation", "triage_grounded")
     row.update({k: receipt[k] for k in fields if k in receipt})
+    row.update(_projections.report_projection(leaf, receipt))
     if "capability" in leaf:
         return {**row, "summary": receipt["summary"], "verdict": receipt["verdict"]}, None, False
     row.update(requested_effort=receipt["requested_effort"], effective_effort=receipt["effective_effort"])

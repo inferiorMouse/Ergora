@@ -14,7 +14,7 @@ from ergora.autopilot.state import _counterfactual, _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report
 from ergora.definitions import workflows as workflow_definitions
-from ergora.identity import canonical_sha256
+from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.review import ledger, preflight, tiering
 from ergora.storage.assets import parse_json
 
@@ -913,6 +913,41 @@ def validate_manifest_projections(
 def effective_run_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafProjection:
     require_projection_policy(run)
     return resolve_leaf_projection(run, leaf)
+
+
+def visible_source_excerpts(run: dict, leaf: dict, projection: LeafProjection) -> list[dict]:
+    if projection.strip_source_excerpts:
+        return []
+    return [item for item in run["initial_context"].get("source_excerpts", ())
+            if attachment_visible_for_leaf(run, leaf, item["path"], projection=projection)]
+
+
+def report_inline_sources(run: dict, leaf: dict, *, inline_evidence: bool) -> list[dict]:
+    """Identify the text delivered by the host, excluding MCP resources and undisclosed file tails."""
+    projection = effective_run_projection(run, leaf)
+    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        return []
+    context = run["initial_context"]
+    entries = [context["task_file"]] if context.get("task_file") else []
+    if not projection.strip_context_files:
+        entries.extend(item for item in context["context_files"] if "handle" not in item)
+    if inline_evidence and not projection.strip_operator_evidence:
+        entries.extend(context.get("evidence_files", ()))
+    records = []
+    for item in entries:
+        if attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
+            name = item.get("source") or item["name"]
+            records.append({"aliases": [name], "sha256": sha256_bytes(item["text"].encode())})
+    for item in visible_source_excerpts(run, leaf, projection):
+        path = item["path"]
+        lines = f"L{item['start_line']}-L{item['end_line']}"
+        aliases = [f"{path} {lines}", f"{path}#{lines}", f"{item['source_commit']}:{path}#{lines}"]
+        records.append({"aliases": aliases, "sha256": sha256_bytes(item["text"].encode())})
+    return records
+
+
+def report_projection(leaf: dict, receipt: dict) -> dict:
+    return evidence_report.provenance(receipt) if evidence_report.is_evidence_report_leaf(leaf) else {}
 
 
 def opening_council_critic(run: dict, leaf: dict) -> bool:

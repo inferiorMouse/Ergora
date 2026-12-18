@@ -9,7 +9,7 @@ from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _receipts, _routing, tool_nodes
-from ergora.autopilot.inputs import _continuations
+from ergora.autopilot.inputs import _continuations, _receipt_inputs
 from ergora.autopilot.policy import _control_flow, benchmark, profiles
 from ergora.autopilot.policy._types import ExecContext, current_epoch, measure_tick
 from ergora.autopilot.prompts import _premise, _task_context, _tasks, _tickets, _upstream
@@ -18,7 +18,7 @@ from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.definitions import evidence_report, graph_contracts
+from ergora.definitions import graph_contracts
 
 
 def _sample_campaign_time(run: dict, ctx: ExecContext, leaf: dict, policy: dict, window_started: float | None) -> None:
@@ -148,8 +148,7 @@ def _compile_leaf_tasks(
                 "dispatch_round": run["round"],
                 "inputs_extra": run["initial_context"]["extra"],
                 "upstream": references,
-                **({"public_audience": evidence_report.public_audience_from_initial_context(run["initial_context"])}
-                   if evidence_report.is_evidence_report_leaf(leaf) else {}),
+                **_receipt_inputs.report_envelope(run, leaf),
                 **({"spilled_upstream": spilled_upstream} if spilled_upstream else {}),
                 **({"workspace_artifacts": workspace_artifacts} if workspace_artifacts else {}),
             }

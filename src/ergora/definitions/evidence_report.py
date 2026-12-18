@@ -10,9 +10,11 @@ from typing import Any
 
 from ergora.definitions.agents import MAX_RESULT_BYTES, SUMMARY_FIELDS, response_text
 from ergora.definitions.graph_contracts import EVIDENCE_REPORT_CONTRACT
+from ergora.identity import git_oid, nonblank_text, sha256
 from ergora.storage.assets import parse_json
 
 INVALID_EVIDENCE_REPORT = "invalid_evidence_report"
+PROVENANCE_FIELDS = ("evidentiary_status", "resolved_sources", "unresolved_sources")
 _FORBIDDEN = {"script", "iframe", "form", "object", "embed", "base"}
 _RAW_TAG = re.compile(r"<\s*(?:script|iframe|form|object|embed|base)\b", re.I)
 _ASSETS = {"link", "script", "style", "img", "image", "use", "source", "audio", "video", "track",
@@ -439,7 +441,22 @@ def validate_evidence_report_document(
 
 
 def _source_locations(source: Mapping[str, Any]) -> set[str]:
-    return {source[key] for key in ("uri", "path", "reference") if _nonempty(source.get(key))}
+    locations = {source[key] for key in ("uri", "path", "reference", "name") if _nonempty(source.get(key))}
+    if isinstance(source.get("aliases"), list | tuple):
+        locations.update(value for value in source["aliases"] if _nonempty(value))
+    if git_oid(source.get("commit")) and _nonempty(source.get("path")):
+        locations.add(f"{source['commit']}:{source['path']}")
+    return locations
+
+
+def check_inline_sources(envelope: dict) -> None:
+    """Inline aliases come from the host's fitted task, outside operator-controlled parameters."""
+    records = envelope.get("report_sources", [])
+    if (not isinstance(records, list) or ("report_sources" in envelope and "public_audience" not in envelope)
+            or any(not isinstance(row, dict) or row.keys() != {"aliases", "sha256"} or not sha256(row["sha256"])
+                   or not isinstance(row["aliases"], list) or not row["aliases"]
+                   or not all(map(nonblank_text, row["aliases"])) for row in records)):
+        raise ValueError("Invalid frozen report source inventory")
 
 
 def _source_pin(source: Mapping[str, Any]) -> str | None:
@@ -471,16 +488,20 @@ def _frozen_records(
 
 def assess_report_sources(
     document: dict[str, Any], *, frozen_sources: Iterable[Mapping[str, Any] | str] | Mapping[str, Any],
+    redact: bool = False,
 ) -> dict[str, Any]:
-    """Resolve references in a response envelope or decoded report without fetching or grading claims."""
+    """Match only authorized originals. Public diagnostics identify citations by zero-based index."""
     report = validate_evidence_report_document(document) if "artifacts" in document else document
     by_location: dict[str, set[int]] = {}
     by_id: dict[str, set[int]] = {}
     id_only = set()
     pins = []
     for index, (reference, record) in enumerate(_frozen_records(frozen_sources)):
-        pins.append(_source_pin(record))
+        pin = _source_pin(record)
+        pins.append(pin)
         locations = _source_locations(record)
+        if sha256(pin):
+            locations.update((str(pin), f"sha256:{pin}"))
         if reference:
             locations.add(reference)
         for location in locations:
@@ -491,7 +512,7 @@ def assess_report_sources(
                 id_only.add(index)
 
     resolved, unresolved = [], []
-    for source in report["sources"]:
+    for position, source in enumerate(report["sources"]):
         # A report-local citation label need not be a run ID. Bound locators must agree on one record.
         matches = [by_location.get(source[key], set()) for key in ("uri", "path") if key in source]
         if "reference" in source:
@@ -508,8 +529,16 @@ def assess_report_sources(
         claimed = _source_pin(source)
         matching_records = {i for i in candidates if pins[i] is not None and claimed in ("", pins[i])}
         if len(matching_records) == 1:
-            resolved.append(source)
+            resolved.append({"index": position} if redact else source)
         else:
-            unresolved.append(source)
+            reason = ("ambiguous" if matching_records else "identity_mismatch" if candidates else "not_in_scope")
+            unresolved.append({"index": position, "reason": reason} if redact else source)
     status = "verified_refs" if resolved and not unresolved else "unverified"
     return {"resolved_sources": resolved, "unresolved_sources": unresolved, "evidentiary_status": status}
+
+
+def provenance(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Select only host-derived metadata, preserving the four-field model response."""
+    if record.get("evidentiary_status") not in ("verified_refs", "unverified"):
+        raise ValueError("Missing report provenance assessment")
+    return {key: record[key] for key in PROVENANCE_FIELDS}

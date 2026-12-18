@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from ergora.autopilot.attempts import _receipts
-from ergora.autopilot.inputs import _admission, _provenance, _views
+from ergora.autopilot.inputs import _admission, _provenance, _receipt_inputs, _views
 from ergora.autopilot.policy import profiles, slice_metrics, trial_custody
 from ergora.autopilot.state import _counterfactual, _events, _projections, _records, _rounds
 from ergora.autopilot.state._rounds import (
@@ -24,10 +24,12 @@ from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import seal as ws_seal
-from ergora.definitions import graph_contracts
+from ergora.definitions import evidence_report, graph_contracts
 from ergora.evidence.workspace import evidence_exclusion
 from ergora.review import findings, ledger, tiering
+from ergora.storage import blobs
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
+from ergora.storage.state import State
 
 
 def verify_completed_workspace_leaf(
@@ -299,9 +301,57 @@ def verify_completed_acceptance_command(
     return all_passed
 
 
+def runner_report(state: State, run: dict, leaf: dict) -> dict:
+    """Embedded runners receive inline inputs only. Their blobs never establish a native receipt."""
+    path = leaf["path"]
+    node = _receipt_inputs.completed_node(run, path)
+    if not node.get("used_custom_runner") or _receipt_inputs.requires_mcp_receipt(run, leaf, native=False):
+        raise ValueError("Report needs original native Agent evidence")
+    document = decode_record(blobs.get_blob(state, node["output_sha256"]))
+    envelope = _receipt_inputs.report_envelope(run, leaf)
+    report = evidence_report.validate_evidence_report_document(document, public_audience=envelope["public_audience"])
+    return evidence_report.assess_report_sources(report, frozen_sources=envelope["report_sources"], redact=True)
+
+
+def verify_evidence_reports(state: State, directory: Path, run: dict) -> None:
+    """Cold inspection derives each assessment from the completed attempt, never the saved status."""
+    report = run.get("acceptance_report")
+    if not report or run["status"] not in ("completed", "awaiting_acceptance"):
+        return
+    rows = report["leaf_results"]
+    if not (any(map(evidence_report.is_evidence_report_leaf, run["leaves"]))
+            or any("evidentiary_status" in row for row in rows)):
+        return
+    leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
+    _provenance.read_admitted_leaf_bindings(directory, run)
+    completed = {e["details"]["node"]: e["details"] for e in _events._iter_events(directory)
+                 if e["event"] == "leaf_completed"}
+    for leaf, row in zip(leaves, rows, strict=True):
+        path = leaf["path"]
+        if not evidence_report.is_evidence_report_leaf(leaf):
+            if any(key in row for key in evidence_report.PROVENANCE_FIELDS):
+                raise ValueError("Unexpected report assessment on a non-report leaf")
+            continue
+        node = run["node_states"][path]
+        _receipts._verify_completion(path, node, completed.get(path, {}))
+        if node.get("used_custom_runner") is True:
+            metadata = runner_report(state, run, leaf)
+            if (row["node"], row["agent_run_id"], row["input_digest"], row["output_sha256"]) != (
+                    path, node["last_run_id"], node["last_input_digest"], node["output_sha256"]):
+                raise ValueError("Report does not belong to the original host runner attempt")
+        else:
+            receipt = _receipts.verify_leaf(state, run, leaf).receipt
+            verify_report_leaf(row, receipt)
+            metadata = _projections.report_projection(leaf, receipt)
+        if evidence_report.provenance(row) != metadata:
+            raise ValueError("Report assessment differs from the original input")
+
+
 def verify_report_leaf(report_row: dict, receipt: dict) -> None:
     if (
         report_row.get("status") != "completed" or report_row.get("agent_run_id") != receipt["agent_run_id"]
+        or report_row.get("node") != receipt["node"]
+        or any(report_row.get(key) != receipt.get(key) for key in evidence_report.PROVENANCE_FIELDS)
         or report_row.get("input_digest") != receipt["input_digest"] or report_row.get("output_sha256") != receipt["result_sha256"]
         or report_row.get("verdict") != receipt["verdict"] or report_row.get("role") != receipt["role"]
         or report_row.get("review_contract_gap") is not receipt.get("review_contract_gap")

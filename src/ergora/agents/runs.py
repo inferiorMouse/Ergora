@@ -22,7 +22,7 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
 from ergora.agents import run_inspection
-from ergora.agents.attempts import run_admission, run_delivery, run_records
+from ergora.agents.attempts import report_sources, run_admission, run_delivery, run_records
 from ergora.agents.backend_adapters.base import ProgressEvent
 from ergora.agents.sessions import session_dispatch
 from ergora.configuration import catalog as components
@@ -147,7 +147,7 @@ def _report_audience(prepared: dict, *, trusted_envelope: bool) -> bool | None:
 
 
 def _apply_post_validation(
-    document: dict[str, Any], output: Path, delivery: dict,
+    state: State, document: dict[str, Any], output: Path, delivery: dict,
     post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None, saved: dict,
     *, _trusted_report_envelope: bool,
 ) -> None:
@@ -164,7 +164,10 @@ def _apply_post_validation(
         raise ValueError("Completed native result.json must decode to a JSON object")
     if public is not None:
         try:
-            evidence_report.validate_evidence_report_document(parsed, public_audience=public)
+            payload = evidence_report.validate_evidence_report_document(parsed, public_audience=public)
+            document.update(report_sources.assess(state, document, saved, payload,
+                                                  trusted_envelope=_trusted_report_envelope))
+            document["trusted_report_envelope"] = _trusted_report_envelope
         except evidence_report.InvalidEvidenceReportError as error:
             _record_host_validation_failure(document, failure_kind=evidence_report.INVALID_EVIDENCE_REPORT,
                                             error_message=str(error), diagnostic=error.diagnostic())
@@ -423,7 +426,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                 delivery = _apply_native_coverage_validation(document, output, scope, native_audit)
                 delivery["workspace_artifacts"] = (saved.get("leaf_envelope") or {}).get("workspace_artifacts")
         if document["status"] == "succeeded":
-            _apply_post_validation(document, output, delivery, post_validate, saved,
+            _apply_post_validation(state, document, output, delivery, post_validate, saved,
                                    _trusted_report_envelope=_trusted_report_envelope)
         # A default wall does not change how the caller owns a STOP before native spawn.
         stopped_before_spawn = document["status"] == "cancelled" and document.get("returncode") is None

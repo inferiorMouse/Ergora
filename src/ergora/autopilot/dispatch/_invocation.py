@@ -207,8 +207,8 @@ def _invoke_custom_runner(
     if ticket.leaf["role"] == "reviewer":
         outcome = replace(outcome, review_response=_agent_receipts.response_text(document))
     outcome = _validate_custom_response(ticket, outcome, document, result_doc=result_doc)
-    if outcome.status == "succeeded" and ticket.council_critic:
-        # An embedded runner has no native Agent record. Preserve the full proposal,
+    if outcome.status == "succeeded" and (ticket.council_critic or ticket.evidence_report):
+        # An embedded runner has no native Agent record. Preserve the full result,
         # separately identified as host supplied, instead of relying on an excerpt.
         digest = blobs.put_blob(ctx.state, canonical_json_bytes(document), "application/json")
         outcome = replace(outcome, output_sha256=digest)

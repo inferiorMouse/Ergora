@@ -634,6 +634,10 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
         "requested_effort": provenance["requested_effort"], "effective_effort": provenance["effective_effort"],
         "verified": True, **scope,
     }
+    if evidence_report.is_evidence_report_leaf(leaf):
+        if observed["run"].get("trusted_report_envelope") is not True:
+            raise ReceiptVerificationError(path, "report was not bound to the host projection")
+        receipt.update(evidence_report.provenance(observed["result"]))
     _bind_review(run, receipt, response_text(document), provenance)
     if path == tiering.TRIAGE_LEAF and findings.triaged(run["workflow"]):
         locations = findings.triage_locations(receipt.get("review_observation", {}))

@@ -47,24 +47,12 @@ class _Dispatch(TypedDict):
     grant_sha256: NotRequired[str | None]
 
 
-def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expected_status: str,
-                            allowed_modes: tuple[str, ...]) -> dict[str, Any]:
+def verified_input_scope(state: State, run: dict, prepared: dict, grant_sha256: str | None) -> tuple[Path, dict, str]:
+    """Authenticate the run's Task MCP inventory before serving any evidence from it."""
     run_id = agent_sources.session_id(run["id"], "Agent run ID")
-    instance, input_digest = identity["instance"], identity["input_digest"]
-    dispatch_round, grant_sha256 = identity.get("dispatch_round"), identity.get("grant_sha256")
-    parent_run_id = identity.get("parent_run_id")
     directory = state.root / "runs"
-    prepared = workflow_definitions.inspect_input(directory / (run_id + ".input"), material=True,
-        expected_digest=input_digest, expected_owner=run.get("inventory_root"))
-    envelope = prepared.get("leaf_envelope", {})
-    policy = run.get("policy")
-    if (run.get("status") != expected_status
-            or run.get("kind") != "composition-agent-run" or run.get("formal_execution_authorized") is not False
-            or not isinstance(policy, dict) or policy.get("mode") not in allowed_modes or prepared["request"]["instance"] != instance
-            or run.get("input_request") != prepared["request"] or run.get("input_digest") != input_digest
-            or envelope.get("parent_run_id") != parent_run_id or envelope.get("dispatch_round") != dispatch_round
-            or (dispatch_round is not None and type(dispatch_round) is not int)):
-        raise ValueError("Task MCP attempt differs from the original run, round or leaf input")
+    instance, input_digest = prepared["request"]["instance"], prepared["digest"]
+    policy = run["policy"]
     native = run.get("task_mcp")
     if not isinstance(native, dict) or not all(isinstance(native.get(k), dict) for k in ("scope", "preflight", "native")):
         raise ValueError("Original Task MCP receipt is incomplete")
@@ -90,6 +78,30 @@ def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expect
             or native["preflight"].get("tools") != scope["tools"] or native["preflight"].get("initialized") is not True):
         raise ValueError("Task MCP scope differs from the reserved input or frozen grant")
     mcp_scope.verify_input_inventory(prepared, scope, path)
+    return path, scope, grant
+
+
+def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expected_status: str,
+                            allowed_modes: tuple[str, ...]) -> dict[str, Any]:
+    run_id = agent_sources.session_id(run["id"], "Agent run ID")
+    instance, input_digest = identity["instance"], identity["input_digest"]
+    dispatch_round, grant_sha256 = identity.get("dispatch_round"), identity.get("grant_sha256")
+    parent_run_id = identity.get("parent_run_id")
+    directory = state.root / "runs"
+    prepared = workflow_definitions.inspect_input(directory / (run_id + ".input"), material=True,
+        expected_digest=input_digest, expected_owner=run.get("inventory_root"))
+    envelope = prepared.get("leaf_envelope", {})
+    policy = run.get("policy")
+    if (run.get("status") != expected_status
+            or run.get("kind") != "composition-agent-run" or run.get("formal_execution_authorized") is not False
+            or not isinstance(policy, dict) or policy.get("mode") not in allowed_modes or prepared["request"]["instance"] != instance
+            or run.get("input_request") != prepared["request"] or run.get("input_digest") != input_digest
+            or envelope.get("parent_run_id") != parent_run_id or envelope.get("dispatch_round") != dispatch_round
+            or (dispatch_round is not None and type(dispatch_round) is not int)):
+        raise ValueError("Task MCP attempt differs from the original run, round or leaf input")
+    path, scope, grant = verified_input_scope(state, run, prepared, grant_sha256)
+    native = run["task_mcp"]
+    digest = native["scope"]["sha256"]
     binding = run.get("binding")
     if not isinstance(binding, dict):
         raise ValueError("Invalid run binding")

@@ -35,7 +35,7 @@ from ergora.autopilot.inputs._review_rotation import (
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.state import _checkpoints, _events, _records
 from ergora.configuration.routing import model_family
-from ergora.definitions import graph_contracts
+from ergora.definitions import evidence_report, graph_contracts
 from ergora.improvement.template_forge_eval import COUNTERFACTUAL_CHECK
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
@@ -135,7 +135,7 @@ def _design_digest(run: dict) -> str | None:
 
 def bind_context(bindings: dict, run: dict) -> None:
     """Pin inherited findings and decisions even when the first review has neither."""
-    if "owner_clock" in run:
+    if "owner_clock" in run or any(map(evidence_report.is_evidence_report_leaf, run["leaves"])):
         bindings["context_sha256"] = canonical_sha256(run["initial_context"])
     if findings.engineering(run["workflow"]):
         bindings["review_carry_sha256"] = _review_carry_digest(run)
@@ -158,7 +158,9 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
         or record.get("controls", {}) != control_bindings(run.get("config", {}))
     ):
         raise ValueError("Autopilot leaf bindings differ from the original admission")
-    if verify_context and "owner_clock" in run and record.get("context_sha256") != canonical_sha256(run["initial_context"]):
+    report = any(map(evidence_report.is_evidence_report_leaf, run.get("leaves", ())))
+    if ((report or (verify_context and "owner_clock" in run))
+            and record.get("context_sha256") != canonical_sha256(run["initial_context"])):
         raise ValueError("Autopilot owner task context differs from the original admission")
     if record.get("design_sha256") != _design_digest(run):
         raise ValueError("Council premise, dossier or isolation policy differs from the original admission")

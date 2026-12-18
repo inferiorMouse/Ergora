@@ -270,13 +270,23 @@ def task_header(
     return lines
 
 
+def report_envelope(run: dict, leaf: dict) -> dict:
+    if not evidence_report.is_evidence_report_leaf(leaf):
+        return {}
+    path = leaf["path"]
+    inline = not (scoped_evidence(run, path) or inlined_packet_diff(run, path))
+    return {"public_audience": evidence_report.public_audience_from_initial_context(run["initial_context"]),
+            "report_sources": _projections.report_inline_sources(run, leaf, inline_evidence=inline)}
+
+
 def _verify_task_envelope(envelope: object, run: dict, leaf: dict, dispatch_round: int, eff_budget: dict) -> None:
     path = leaf["path"]
-    if evidence_report.is_evidence_report_leaf(leaf):
-        public = evidence_report.public_audience_from_initial_context(run["initial_context"])
-        if not isinstance(envelope, dict) or envelope.get("public_audience") is not public:
+    if report := report_envelope(run, leaf):
+        if not isinstance(envelope, dict) or envelope.get("public_audience") is not report["public_audience"]:
             raise ReceiptVerificationError(path, "report audience differs from frozen operator inputs")
-    elif isinstance(envelope, dict) and "public_audience" in envelope:
+        if envelope.get("report_sources") != report["report_sources"]:
+            raise ReceiptVerificationError(path, "report sources differ from the delivered projection")
+    elif isinstance(envelope, dict) and ("public_audience" in envelope or "report_sources" in envelope):
         raise ReceiptVerificationError(path, "unexpected report audience on a non-report leaf")
     spilled_upstream = envelope.get("spilled_upstream") if isinstance(envelope, dict) else None
     workspace_artifacts = envelope.get("workspace_artifacts") if isinstance(envelope, dict) else None

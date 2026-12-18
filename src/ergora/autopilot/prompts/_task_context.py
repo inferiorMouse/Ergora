@@ -308,15 +308,7 @@ def _projected_tail_context_lines(
     ctx = run["initial_context"]
     projection = _projections.effective_run_projection(run, leaf)
     lines: list[str] = []
-    if not projection.strip_source_excerpts:
-        visible_excerpts = [
-            item for item in (ctx.get("source_excerpts") or ())
-            if isinstance(item, dict)
-            and _projections.attachment_visible_for_leaf(
-                run, leaf, str(item.get("path") or item.get("source") or ""), projection=projection,
-            )
-        ]
-        lines.extend(_render_source_excerpt_lines(visible_excerpts))
+    lines.extend(_render_source_excerpt_lines(_projections.visible_source_excerpts(run, leaf, projection)))
     if leaf.get("role") == "reviewer" and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL:
         ws_receipts = _settled_workspace_receipts_for_leaf(run, leaf, dispatch_round=dispatch_round)
         if hints := _projections.reviewer_hygiene(run, leaf, ws_receipts):

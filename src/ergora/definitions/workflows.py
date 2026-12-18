@@ -1739,7 +1739,8 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     keys = set(envelope) if isinstance(envelope, dict) else set()
     if (
         not isinstance(envelope, dict)
-        or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {"spilled_upstream", "workspace_artifacts", "public_audience"}
+        or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {
+            "spilled_upstream", "workspace_artifacts", "public_audience", "report_sources"}
         or not isinstance(envelope["parent_run_id"], str)
         or re.fullmatch(r"[a-f0-9]{12,64}", envelope["parent_run_id"]) is None
         or envelope["instance"] != request["instance"]
@@ -1751,6 +1752,7 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     ):
         raise ValueError("Invalid frozen leaf envelope")
     evidence_report.check_envelope_audience(envelope)
+    evidence_report.check_inline_sources(envelope)
     instance_pattern = contracts.COMPOSITION_INPUT["properties"]["instance"]["pattern"]
     seen = {request["instance"]}
     upstream_by_instance: dict[str, dict[str, str]] = {}

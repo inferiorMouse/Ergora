@@ -836,18 +836,30 @@ def test_review_quality_must_come_from_an_actual_reviewer(base, joined):
 def test_real_report_workload_verifies_sources_and_offline_html(base, tmp_path):
     source, name = _preset(base, "evidence-report")
     spec = _suite(name, workload_class="report_only")
-    target = {"oracle": "report", "required_sources": ["case-1"], "public": True}
     for case in spec["cases"]:
+        target = {"oracle": "report", "required_sources": [canonical_sha256(case["input"]["task"])], "public": True}
         case.update(required={"result": {}}, quality={"result": target})
     doc = {"markdown": "Evidence for the conclusion", "html": "", "limitations": [],
-           "sources": [{"id": "one", "reference": "data.txt", "identity": "case-1", "coverage": "full"}]}
+           "sources": [{"id": "one", "reference": "task", "coverage": "full"}]}
 
-    def send(_):
+    def send(request):
+        if doc["sources"]:
+            task, = (case["input"]["task"] for case in spec["cases"] if json.dumps(case["input"]["task"]) in request["prompt"])
+            doc["sources"][0]["identity"] = canonical_sha256(task)
         return {"response": {"summary": "Report", "artifacts": {"response": json.dumps(doc)}}, "tokens": 3, **_PINS}
 
-    assert _run(source, spec, tmp_path / "report", _run_replay(send))["scores"] == [1, 1, 1]
+    measured = _run(source, spec, tmp_path / "report", _run_replay(send))
+    assert measured["complete"] and all(measured["scores"])
+    assert all(case["reports"]["result"]["evidentiary_status"] == "verified_refs"
+               for case in json.loads(Path(measured["path"]).read_bytes())["cases"])
+    doc["sources"][0]["reference"] = "ungranted.txt"
+    mismatched = _run(source, spec, tmp_path / "misattributed", _run_replay(send))
+    assert mismatched["complete"] and not any(mismatched["scores"])
+    assert all(case["reports"]["result"]["evidentiary_status"] == "unverified"
+               for case in json.loads(Path(mismatched["path"]).read_bytes())["cases"])
     doc["sources"] = []
-    assert _run(source, spec, tmp_path / "unsourced", _run_replay(send))["scores"] == [0, 0, 0]
+    missing = _run(source, spec, tmp_path / "unsourced", _run_replay(send))
+    assert missing["complete"] and not any(missing["scores"])
     doc["html"] = '<script src="https://untrusted.invalid/a.js"></script>'
     assert not _run(source, spec, tmp_path / "unsafe", _run_replay(send))["complete"]
 

@@ -13,7 +13,7 @@ import ergora.agents.attempts.invocation as agents
 import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
-from ergora.agents.attempts import run_admission
+from ergora.agents.attempts import report_sources, run_admission
 from ergora.agents.backend_adapters.base import TerminationReason
 from ergora.agents.sessions import continuations, session_records
 from ergora.configuration import catalog as components
@@ -271,6 +271,7 @@ def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes:
                                   "document": parse_json(raw.decode("utf-8"), "Agent result", finite=True, bounded=True)}
         except (OSError, ValueError, RecursionError) as error:
             observed["result"] = {"available": False, **agent_sources.observation_failure(error)}
+    report_sources.project_observation(state, observed)
     telemetry = _observe_telemetry(document, storage, run_id)
     if telemetry is not None:
         observed["telemetry"] = telemetry

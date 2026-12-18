@@ -1820,6 +1820,7 @@ def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> d
     directory, run = _store.load_run_state(state, run_id)
     if run["status"] == "completed" and "council_round" in run.get("admission", {}):
         run["design_dossier"] = _dossier.inspect(state, run)
+    _completion.verify_evidence_reports(state, directory, run)
     if run["status"] == "completed" and (run.get("host_check_receipts") or any(
             leaf.get("required_host_check") for leaf in run.get("leaves", ()))):
         leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)

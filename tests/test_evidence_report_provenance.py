@@ -1,11 +1,23 @@
 """Resolving citations is independent of the evidence-report-v1 acceptance contract."""
 
+import json
 from copy import deepcopy
 
 import pytest
-from fixtures.autopilot_support import report_document
+from fixtures.autopilot_support import mutate_run, report_document, workspace_reply
+from fixtures.git_support import commit_files, init_git_repo
 
+from ergora.agents import run_inspection
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.policy import _types
+from ergora.configuration import projects
 from ergora.definitions import evidence_report, workflows
+from ergora.evidence import agent_sources
+from ergora.identity import sha256_bytes
+from ergora.storage.state import State
 
 
 def test_unsupported_rank_claim_is_structurally_valid_and_unverified():
@@ -97,3 +109,127 @@ def test_generic_reference_can_name_an_id_or_uri_but_explicit_paths_cannot_name_
     explicit = [{"uri": "log"}, {"path": "log"}, {"uri": "shared", "sha256": "b" * 64}]
     result = evidence_report.assess_report_sources({"sources": explicit}, frozen_sources=frozen)
     assert result["unresolved_sources"] == explicit
+
+
+def _citation(location, identity="not supplied"):
+    return {"id": "A", "reference": location, "identity": identity, "coverage": "observation"}
+
+
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+@pytest.mark.parametrize("case", ["valid", "mixed", "empty", "ungranted"])
+def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypatch, case):
+    repo = tmp_path / "subject"
+    code = "a = 1\nb = 2\n"
+    commit = init_git_repo(repo, {"model.py": code, "other.py": "other"})
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    log = tmp_path / "confidential.log"
+    log.write_text("operator supplement")
+    evidence = workflows.OperatorEvidence(log.name, log.read_bytes()).entry(1)
+    trace = repo / "trace"
+    trace.write_text("trace\n" * (_types.MAX_CONTEXT_FILE_BYTES // 6 + 1))
+    supplied = [_citation(evidence["uri"], evidence["sha256"]), _citation("operator-evidence/0001"),
+                _citation("sha256:" + evidence["sha256"]), _citation(log.name),
+                _citation(f"{commit}:model.py", sha256_bytes(code.encode())),
+                _citation("repo/model.py", sha256_bytes(code.encode())),
+                _citation("context/0000", sha256_bytes(trace.read_bytes()))]
+    if case == "mixed":
+        supplied = [supplied[0], _citation(log.name, sha256_bytes(b"stale"))]
+    if case == "empty":
+        supplied = []
+    if case == "ungranted":
+        supplied = [_citation(f"{commit}:other.py"), _citation("repo/other.py"), _citation("https://docs.invalid/")]
+    status = "verified_refs" if case == "valid" else "unverified"
+    reply = {"summary": "Observations", **report_document(sources=supplied)}
+    calls = []
+
+    def command(self, request):
+        assert not calls
+        calls.append(request.role)
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo", "workflow": "evidence-report", "goal": "Report", "mode": "task-mcp",
+              "auto_accept": case != "valid", "inputs": {"repo_view": {"commit": commit, "paths": ["model.py"]},
+                                             "context_files": ["trace"]}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(evidence_files=(log,)))
+    if case == "valid":
+        assert run["status"] == "awaiting_acceptance"
+        pending = engine.inspect_run(state, run["run_id"])
+        assert pending["acceptance_report"]["leaf_results"][0]["evidentiary_status"] == status
+        run = engine.decide_run(state, run["run_id"], "approve", engine.DecisionOptions(
+            expected_decision_id=run["pending_decision"]["decision_id"]))
+    assert run["status"] == "completed", run.get("stop_reason")
+    row, = run["acceptance_report"]["leaf_results"]
+    live = agent_sources.record(state, "demo", row["agent_run_id"])
+    assessment = evidence_report.provenance(live)
+    assert assessment["evidentiary_status"] == status and evidence_report.provenance(row) == assessment
+    assert all(private not in json.dumps(assessment) for private in (log.name, "other.py", "docs.invalid"))
+    if case == "mixed":
+        assert assessment["resolved_sources"] == [{"index": 0}]
+        assert assessment["unresolved_sources"] == [{"index": 1, "reason": "identity_mismatch"}]
+    if case == "ungranted":
+        assert not assessment["resolved_sources"]
+    commit_files(repo, "Move HEAD", {"model.py": "a = 3\n"})
+    trace.unlink()
+    log.unlink()
+    cold = State(state.root, read_only=True)
+    inspected = run_inspection.inspect_run(cold, "demo", row["agent_run_id"])
+    assert inspected["result"]["document"] == reply
+    receipt = _agent_receipts.verify_agent_leaf(cold, run, run["leaves"][0]).receipt
+    replay = engine.inspect_run(cold, run["run_id"])
+    for record in (inspected["result"], inspected["run"], receipt, *replay["acceptance_report"]["leaf_results"]):
+        assert evidence_report.provenance(record) == assessment
+    if case == "valid":
+        exported = handoff.export_execution_handoff(state, run["run_id"], kind="development-work")
+        verified = handoff.inspect_handoff(cold, run["run_id"], exported["handoff_id"])
+        assert verified["execution_authorized"] is False
+        assert evidence_report.provenance(verified["leaf_receipts"][0]) == assessment
+        scope = state.root / "runs" / f"{row['agent_run_id']}.scope.json"
+        scope.write_bytes(b"{}")
+        assert not run_inspection.inspect_run(cold, "demo", row["agent_run_id"])["result"]["available"]
+        with pytest.raises(ValueError):
+            engine.inspect_run(cold, run["run_id"])
+    if case == "mixed":
+        false = {**live, "evidentiary_status": "verified_refs", "unresolved_sources": []}
+        monkeypatch.setattr(agent_sources, "record", lambda *_: deepcopy(false))
+        rebuilt = run_inspection.inspect_run(cold, "demo", row["agent_run_id"])
+        assert evidence_report.provenance(rebuilt["run"]) == assessment
+        mutate_run(state, run["run_id"], lambda doc: doc["acceptance_report"]["leaf_results"][0].update(
+            evidentiary_status="verified_refs"))
+        with pytest.raises(ValueError):
+            engine.inspect_run(cold, run["run_id"])
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+@pytest.mark.parametrize("native", [True, False])
+def test_report_distinguishes_excerpt_from_whole_file_and_declared_aliases(tmp_path, monkeypatch, native):
+    repo = tmp_path / "subject"
+    contents = "unseen\nvisible\n"
+    oid = init_git_repo(repo, {"code.txt": contents, "notes": "note"})
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    log = tmp_path / "proof"
+    log.write_bytes(b"supplement")
+    excerpt = f"{oid}:code.txt#L2-L2"
+    refs = [_citation(excerpt, sha256_bytes(b"visible")), _citation("notes", sha256_bytes(b"note")),
+            _citation("proof", sha256_bytes(log.read_bytes())), _citation(excerpt, sha256_bytes(contents.encode())),
+            _citation("fake"), _citation(f"{oid}:code.txt")]
+    reply = {"summary": "Results", **report_document(sources=refs)}
+    monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, reply))
+    inputs = {"extra": {"report_sources": [{"aliases": ["fake"], "sha256": "a" * 64}]},
+              "context_files": ["notes"], "source_excerpts": [{"path": "code.txt", "start_line": 2, "end_line": 2}]}
+    config = {"project": "demo", "workflow": "evidence-report", "goal": "Report", "auto_accept": True,
+              "inputs": inputs, "mode": "text-only"}
+    options = engine.StartOptions(evidence_files=(log,), leaf_runner=None if native else lambda _: {"status": "succeeded", "result": reply})
+    run = engine.start_run(state, raw_config=config, options=options)
+    assert run["status"] == "completed", run.get("stop_reason")
+    live, = run["acceptance_report"]["leaf_results"]
+    cold, = engine.inspect_run(State(state.root, read_only=True), run["run_id"])["acceptance_report"]["leaf_results"]
+    assert evidence_report.provenance(live) == evidence_report.provenance(cold)
+    assert cold["evidentiary_status"] == "unverified"
+    assert [item["index"] for item in cold["resolved_sources"]] == [0, 1, 2]
+    assert [item["index"] for item in cold["unresolved_sources"]] == [3, 4, 5]
+    mutate_run(state, run["run_id"], lambda doc: doc["initial_context"]["source_excerpts"][0].update(text=contents))
+    with pytest.raises(ValueError):
+        engine.inspect_run(state, run["run_id"])
