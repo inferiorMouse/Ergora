@@ -420,6 +420,7 @@ class ReviewSelection:
 
     plan: dict
     eligible: bool = True
+    contract_gap: bool = False
     attempts: dict[str, str] = field(default_factory=dict)
     _prefixes: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
@@ -459,7 +460,7 @@ def verified_run(state, project, rid, read_projection, *, since=None, review=Non
     if since and _stamp(snap["created_at"]) <= _stamp(since):
         raise ValueError("Run predates prospective registration")
     projection = read_projection(state, rid, project=project, review=review)
-    if review is not None and not review.eligible:
+    if review is not None and (not review.eligible or (since is None and review.contract_gap and snap["status"] == "awaiting_acceptance")):
         return snap, None
     _check_projection(snap, projection)
     return snap, projection

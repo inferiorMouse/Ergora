@@ -293,7 +293,14 @@ def _outcome(directory, run, leaves, receipts, result, review):
         outcome.update(verdicts=verdicts or None)
         return
     if run["status"] != "completed":
-        _completion.verify_report_reviewer_verdicts(run, report, specs, final)
+        try:
+            _completion.verify_report_reviewer_verdicts(run, report, specs, final)
+        except _completion.ReviewContractGapError:
+            _provenance.verify_report_review_provenance(directory, run, report, final)
+            _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
+            if review is not None and run["status"] == "awaiting_acceptance":
+                review.contract_gap = True
+            raise
         _provenance.verify_report_review_provenance(directory, run, report, final)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
     facts = _pauses.quality_facts(run, report, leaves)

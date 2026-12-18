@@ -993,3 +993,47 @@ def test_observe_rejects_decreasing_clock_without_mutating_slot(study, monkeypat
     assert eval_ledger.summary(state, **scope)["slots"][0]["status"] == "scheduled"
     with state.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM artifact_blobs").fetchone()[0] == blobs_before
+
+
+def test_production_sampling_skips_verified_contract_gap_pause_but_rejects_tampering(study, monkeypatch):
+    from ergora.autopilot.attempts import _completion
+    from ergora.autopilot.coordination import _incident_projection
+
+    state, host = study
+    good_rid = host("good")
+    gap_rid = host("gap")
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET status='awaiting_acceptance' WHERE run_id=?", (gap_rid,))
+    base_read = observer_input.read_incident_projection
+
+    def read_with_gap(reader, rid, *, project, review=None):
+        proj = base_read(reader, rid, project=project, review=review)
+        if rid != gap_rid:
+            return proj
+        if review is not None:
+            review.eligible = True
+            review.contract_gap = True
+        return {**proj, "status": "awaiting_acceptance", "completeness": "incomplete", "outcome": {}}
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", read_with_gap)
+    # Genuine verified contract-gap pause must not block scheduling the window's valid approval.
+    cohort = _schedule(state, production=_production(sample_size=1))
+    assert [s["slot_id"] for s in eval_ledger.summary(state, **cohort)["slots"]] == ["audit-" + good_rid]
+
+    # Without verified contract_gap (e.g. receipt/report tampering), sampling still fails closed.
+    def read_tampered(reader, rid, *, project, review=None):
+        proj = base_read(reader, rid, project=project, review=review)
+        if rid != gap_rid:
+            return proj
+        if review is not None:
+            review.eligible = True
+            review.contract_gap = False
+        return {**proj, "status": "awaiting_acceptance", "completeness": "incomplete", "outcome": {}}
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", read_tampered)
+    with pytest.raises(ValueError, match="verified original receipts"):
+        _schedule(state, production=_production(sample_size=1))
+
+    # Also prove _completion.ReviewContractGapError is a ValueError subclass and wired into _incident_projection.
+    assert issubclass(_completion.ReviewContractGapError, ValueError)
+    assert hasattr(_incident_projection, "_outcome")

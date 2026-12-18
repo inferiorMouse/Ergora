@@ -450,6 +450,10 @@ def review_outcome(reviews: Sequence[dict], leaves: Sequence[dict] = ()) -> Revi
     return ReviewOutcome(findings.approved(reviews, leaf_results=leaves), None)
 
 
+class ReviewContractGapError(ValueError):
+    """Raised when reopened reviewer receipts match the report but contain a genuine contract gap."""
+
+
 def verify_report_reviewer_verdicts(
     run: dict,
     report: dict[str, Any],
@@ -480,7 +484,7 @@ def verify_report_reviewer_verdicts(
             f"Autopilot run {label_id} acceptance_report.review_verdicts contradicts verified leaf verdicts"
         )
     if failure:
-        raise ValueError(failure)
+        raise ReviewContractGapError(failure)
     return tuple(expected_report_rows), expected_all_approved
 
 
