@@ -51,7 +51,8 @@ def test_cli_readonly_native_substitute_full_preview_and_exact_application(proje
     bin_dir.mkdir()
     fake = bin_dir / 'codex'
     fake.write_text(f'#!{sys.executable}\n' + '''import json,pathlib,sys
-prompt=sys.stdin.read()
+prompt,marker,clock=sys.stdin.read().rpartition("\\n\\nClock at invocation after preparation\\n")
+assert marker and "deadline_utc=" in clock
 task=json.loads(prompt.rsplit("Operator supplied task:\\n",1)[1])
 replacement=task['baseline']['file']['text'].replace('Temporary assumption.','Verify the current contract before changing it.')
 proposal={'schema_version':1,'request_sha256':task['request_sha256'],'candidate':{'lesson':'Verify current contracts.','applicability':'This project only.','replacement_text':replacement}}

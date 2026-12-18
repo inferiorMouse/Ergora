@@ -794,7 +794,9 @@ def finding_report(request, review_manifest, tmp_path, monkeypatch, capsys):
     calls, citation = [], 3
 
     def native(argv, cwd, output, timeout, stdin, env, **kwargs):
-        task = json.loads(stdin.rsplit("Operator supplied task:\n", 1)[1])
+        compiled, marker, clock = stdin.rpartition("\n\nClock at invocation after preparation\n")
+        assert marker and "deadline_utc=" in clock
+        task = json.loads(compiled.rsplit("Operator supplied task:\n", 1)[1])
         calls.append(task["kind"])
         if task["kind"] == "source-bound-advisory-review":
             result = {"summary": "Original review", "decision": "request-changes", "artifacts": {"response": original_reply}}
