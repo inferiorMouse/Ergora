@@ -25,6 +25,7 @@ from dataclasses import replace
 from json import dumps, loads
 from pathlib import Path
 
+import jsonschema
 import pytest
 from fixtures.task_mcp_support import (
     READ,
@@ -1846,19 +1847,30 @@ def test_external_scope_slice_query_and_audit_over_stdio(prepared, tmp_path, sou
         db.execute("CREATE TABLE durations(us INTEGER)")
         db.executemany("INSERT INTO durations VALUES (?)", [(3,), (21,)])
         db.commit()
+    (root / "samples").write_text('{"ms":3}\n{"ms":21}\n')
     tables = tmp_path / "tables"
     grants = {}
-    for name, media in (("profile", "application/vnd.sqlite3"), ("large", "text/plain")):
+    for name, media in (("profile", "application/vnd.sqlite3"), ("large", "text/plain"), ("samples", "application/x-ndjson")):
         grants["external/" + name] = external_grant(root, tables, name, media)
     path = tmp_path / "external.scope.json"
     scope = freeze_scope(prepared, "b" * 32, path, external_artifacts=grants)
     document = _read_json(path)
     config = launch_server(scope, tmp_path / "audit")
-    sql = "SELECT max(us) AS slowest FROM durations"
+    sql = "SELECT max(us) AS slowest FROM durations WHERE us > :minimum"
 
     async def exercise(stderr):
         async with stdio_session(config, stderr) as session:
             assert sorted(session.tools) == ["list", "query", "read"]
+            schema = session.tools["query"].input_schema
+            assert set(schema["properties"]["adapter"]["enum"]) == {"sqlite_ro", "structured_filter"}
+            validator = jsonschema.Draft202012Validator(schema)
+            args_sql = {"uri": "external/profile", "adapter": "sqlite_ro", "query": sql, "params": {"minimum": 3}}
+            args_filter = {"uri": "external/samples", "adapter": "structured_filter",
+                           "query": {"mode": "ndjson_filter", "filter": {"key": "ms", "op": "gt", "value": 5}}}
+            for example in (args_sql, args_filter, {**args_filter, "target": "raw"}, {**args_sql, "target": "derived_index"}):
+                validator.validate(example)
+            for invalid in ({"adapter": "sql"}, {"target": "file"}, {"query": []}):
+                assert not validator.is_valid({**args_sql, **invalid})
 
             listing = await session.call("list", path="external")
             assert listing["files"][0] == {"uri": "external/large", "kind": "external_artifact", "size": size,
@@ -1869,12 +1881,16 @@ def test_external_scope_slice_query_and_audit_over_stdio(prepared, tmp_path, sou
             args = {"path": "external/large", "offset": width - 3, "max_bytes": 6}
             page = await session.call("read", **args)
             _assert_fields(page, content='across', next_offset=width + 3)
-            result = await session.call("query", uri="external/profile", adapter="sqlite_ro", query=sql)
+            result = await session.call("query", **args_sql)
             assert result["result"] == {"columns": ["slowest"], "rows": [[21]], "truncated": False}
+            filtered = await session.call("query", **args_filter)
+            assert filtered["result"]["matches"] == [{"ms": 21}]
+            assert filtered["receipt"]["query_sha256"] == _json_digest(args_filter["query"])
             receipt = result["receipt"]
             _assert_fields(
                 receipt,
                 query_sha256=_json_digest(sql),
+                params_sha256=_json_digest(args_sql["params"]),
                 output_sha256=_json_digest(result['result']),
                 artifact_sha256=grants['external/profile']['handle']['sha256'],
             )
@@ -1885,15 +1901,15 @@ def test_external_scope_slice_query_and_audit_over_stdio(prepared, tmp_path, sou
             for row in await session.files():
                 if row["uri"] in document["files"] and not row["inlined_in_prompt"]:
                     await session.read(row["uri"])
-            return receipt
+            return receipt, filtered["receipt"]
 
-    receipt = run_client(exercise, tmp_path / "sdk.stderr")
+    receipt, filtered_receipt = run_client(exercise, tmp_path / "sdk.stderr")
     raw = (tmp_path / "audit").read_bytes()
     events = parse_audit_events(raw, "Task MCP audit")
     delivery, = [e["read"] for e in events if e.get("read", {}).get("kind") == "external_artifact"]
     _assert_fields(delivery, offset=width - 3, bytes=6, slice_sha256=_sha256(b'across'))
-    recorded, = [e for e in events if e.get("tool") == "query"]
-    assert recorded["receipt"] == receipt
+    recorded, filter_event = [e for e in events if e.get("tool") == "query"]
+    assert recorded["receipt"] == receipt and filter_event["receipt"] == filtered_receipt
     with raises(ValueError, match="tools/list"):
         verify_native(tmp_path / "audit", scope["sha256"])
     native = verify_native(tmp_path / "audit", scope["sha256"], expected_tools=document["tools"])

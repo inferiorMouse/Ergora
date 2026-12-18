@@ -105,9 +105,13 @@ def test_bundled_manifests_isolate_read_only_leaves(tmp_path):
                     assert 'ergora-workspace-navigation' not in skill_names
 
 
-def _sync_presets(mode, *args, expected=0):
+def _run_sync_presets(mode, *args, stderr=subprocess.PIPE):
     script = Path(__file__).resolve().parents[1] / 'scripts' / 'dev' / 'sync_presets.py'
-    result = subprocess.run([sys.executable, script, mode, *args], capture_output=True, text=True, check=False)
+    return subprocess.run([sys.executable, script, mode, *args], stdout=subprocess.PIPE, stderr=stderr, text=True, check=False)
+
+
+def _sync_presets(mode, *args, expected=0):
+    result = _run_sync_presets(mode, *args)
     assert result.returncode == expected, result.stdout + result.stderr
     return result.stdout + result.stderr
 
@@ -117,14 +121,35 @@ def _preset_bytes(root):
 
 
 def test_preset_sync_checks_the_shipped_tree():
-    assert _sync_presets('--check') == '0 preset file(s) out of sync.\n'
+    _sync_presets('--check')
+
+
+@pytest.mark.parametrize('body', [
+    pytest.param(b'Keep the original evidence.\n\n' * 2, id='repeated-paragraph'),
+    pytest.param(b'One long paragraph. ' * 700 + b'\n', id='large-skill'),
+])
+def test_skill_advisories_do_not_fail_sync_check(preset_copy, body):
+    skill = Path('skills/ergora-evidence-report/SKILL.md')
+    path = preset_copy / skill
+    path.write_bytes(path.read_bytes() + b'\n' + body)
+    args = ('--root', preset_copy, '--baseline', _PRESETS_ROOT)
+    _sync_presets('--write', *args)
+    synced = _preset_bytes(preset_copy)
+    result = _run_sync_presets('--check', *args)
+    assert result.returncode == 0
+    assert '[ADVISORY]' in result.stderr and str(skill) in result.stderr and '[ADVISORY]' not in result.stdout
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, 'wb') as broken:
+        assert _run_sync_presets('--check', *args, stderr=broken.fileno()).returncode == 0
+    assert _preset_bytes(preset_copy) == synced
 
 
 def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(tmp_path, monkeypatch):
     tree = Path(shutil.copytree(_PRESETS_ROOT, tmp_path / 'presets'))
     args = ('--root', tree, '--baseline', _PRESETS_ROOT)
     shipped = _preset_bytes(tree)
-    assert _sync_presets('--write', *args) == '0 preset file(s) updated.\n'
+    _sync_presets('--write', *args)
     assert _preset_bytes(tree) == shipped
 
     state = State(tmp_path / 'state')
@@ -147,7 +172,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     synced = _preset_bytes(tree)
     assert {path for path in synced if synced[path] != dirty[path]} == affected
     _sync_presets('--check', *args)
-    assert _sync_presets('--write', *args) == '0 preset file(s) updated.\n'
+    _sync_presets('--write', *args)
     assert _preset_bytes(tree) == synced
 
     monkeypatch.setattr(workflows, '_PRESETS', tree)

@@ -1466,7 +1466,7 @@ class _RoundWindow:
         self.ctx = ctx
         self.run_id = opening["run_id"]
         self._opening_config = opening["config"]
-        self._acceptance_command = opening["admission"].get("acceptance_command")
+        self._opening_admission = opening["admission"]
         self._trial = trial_slots(opening)
         self._opening_context = opening["initial_context"]
         self._expected_head = _expected_trial_head(opening, self._trial.writer) if self._trial else None
@@ -1504,7 +1504,7 @@ class _RoundWindow:
                 ws_stack.close()
                 return None, None, None, error, None, False
         try:
-            skip = ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, self._acceptance_command)
+            skip = ws_sandbox.should_skip_candidate_git_for_admission(ws_dir, self._opening_admission)
             if self._trial:
                 if skip or not self._expected_head:
                     raise ValueError("Cannot verify the admitted optimization workspace")
@@ -1699,14 +1699,16 @@ class _RoundWindow:
             if run.get("pending_counterfactual"):
                 if not settle_grader_locked(ctx, run, window=window):
                     return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
-            else:
+            elif not fenced:
                 _charge_window(run, window.elapsed())
                 _store.save_run_state(ctx.run_dir, run)
+            if fenced:
+                # A fresh reservation can reopen the seal. Even batch selection can publish a checkpoint.
+                return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
             run, batch, early = self._select_batch_locked(ready)
             if early is not None:
                 return early
-            if fenced or batch != [auditor]:
-                # Do not overwrite a concurrent failure or decision. The immutable seal can be reopened.
+            if batch != [auditor]:
                 return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
             changes = []
             if check is not None:
@@ -1827,7 +1829,7 @@ def _verify_retryable_workspace_access_unlocked(
     ws_stack = ExitStack()
     try:
         lock_fd = ws_stack.enter_context(ws_identity.workspace_lock(ws_dir))
-        if ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["admission"].get("acceptance_command")):
+        if ws_sandbox.should_skip_candidate_git_for_admission(ws_dir, run["admission"]):
             ws_ident = ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
             curr_head = None
         else:
@@ -2106,9 +2108,7 @@ def is_run_retry_eligible_readonly(state: State, run_dir: Path, run: dict[str, A
         if any(ws_identity.workspace_authorized(run["config"], leaf) for leaf in retryable):
             ws_dir = Path(run["config"]["workspace_dir"])
             expected_ident = (run.get("initial_context") or {}).get("workspace_identity")
-            check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
-                ws_dir, run["admission"].get("acceptance_command"),
-            )
+            check_git = not ws_sandbox.should_skip_candidate_git_for_admission(ws_dir, run["admission"])
             ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=check_git)
     except (OSError, ValueError, KeyError):
         return False

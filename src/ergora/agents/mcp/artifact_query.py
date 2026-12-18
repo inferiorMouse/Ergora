@@ -11,7 +11,7 @@ from typing import Any, TypedDict, Unpack
 
 from ergora._paths import IMPORT_ROOT
 from ergora.runtime.process.windows_job import Job
-from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS, bounded_integer
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS, QUERY_ADAPTERS, bounded_integer
 from ergora.storage.assets import observation_bytes, parse_json
 
 
@@ -43,7 +43,7 @@ def query_artifact(handle: dict[str, Any], *, grant_root: Path, block_table_dir:
                    query: str | dict, **options: Unpack[QueryOptions]) -> dict[str, Any]:
     """Query a declared handle. The worker deadline also covers verification and regex backtracking."""
     start = time.monotonic()
-    if adapter not in ("sqlite_ro", "structured_filter") or options.keys() - QueryOptions.__annotations__.keys():
+    if adapter not in QUERY_ADAPTERS or options.keys() - QueryOptions.__annotations__.keys():
         raise ValueError("Unsupported artifact adapter or query option")
     timeout = options.get("timeout_seconds", 10)
     if type(timeout) not in (float, int) or not 0 < timeout <= MAX_SECONDS:

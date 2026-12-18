@@ -210,7 +210,7 @@ def _acceptance_base_receipt(spec: dict[str, Any], end_head: str | None) -> dict
         "executed": False,
         "passed": False,
         "sandboxed": False,
-        "requested_isolation": ws_sandbox.acceptance_profile(spec, measurement_inputs=bool(spec.get("verifier_inputs"))),
+        "requested_isolation": ws_sandbox.acceptance_profile(spec),
         "effective_isolation": None,
         "reason": "",
         "exit_code": None,

@@ -10,6 +10,7 @@ from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.state import _checkpoints, _events, _records, _rounds
 from ergora.evidence import agent_sources
+from ergora.identity import sha256
 from ergora.review import findings, tiering
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import State
@@ -156,6 +157,7 @@ def verify_journaled_attempts(directory: Path, run: dict, paths: set[str]) -> No
     if not paths:
         return
     records = _journaled_attempts(directory, run, paths)
+    required_checks = {leaf["path"] for leaf in run["leaves"] if leaf.get("required_host_check")}
     for path in paths:
         node = run["node_states"][path]
         dispatch = records.get((path, "leaf_dispatched"), {})
@@ -165,10 +167,10 @@ def verify_journaled_attempts(directory: Path, run: dict, paths: set[str]) -> No
         if (dispatch.get("task_sha256") != node.get("last_task_sha256")
                 or dispatch.get("used_custom_runner") is not node.get("used_custom_runner")):
             raise ValueError(f"Completed leaf {path} differs from its original task or runner")
-        if "host_checks_sha256" in dispatch and (
-            dispatch["host_checks_sha256"] != run.get("dispatched_host_checks_by_attempt", {}).get(node["last_run_id"])
-        ):
-            raise ValueError(f"Completed leaf {path} differs from its original host check snapshot")
+        if path in required_checks or "host_checks_sha256" in dispatch:
+            digest = dispatch.get("host_checks_sha256")
+            if not sha256(digest) or digest != run.get("dispatched_host_checks_by_attempt", {}).get(node["last_run_id"]):
+                raise ValueError(f"Completed leaf {path} differs from its original host check snapshot")
 
 
 def _retry_contexts(state, run, leaves, details, attempts):

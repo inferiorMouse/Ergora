@@ -19,4 +19,8 @@ Default to Markdown only: always populate `markdown` and keep `html` as `""` unl
 
 ## Response
 
-Give answer and coverage in `summary`. Encode an unfenced JSON object as a string in `artifacts.response` with `markdown`, `html` (`""` by default), `sources` (objects with string fields `id`, `reference`, `identity` or `"not supplied"`, and `coverage`), and `limitations` (strings naming gaps or exact scope). On decode failure retain originals for retry. This report grants no execution, publication, adoption, or approval authority.
+Give answer and coverage in `summary`. Encode an unfenced JSON object as a string in `artifacts.response` with `markdown`, `html` (`""` by default), `sources` (objects with string fields `id`, `reference`, `identity`, and `coverage`), and `limitations` (strings naming gaps or exact scope).
+
+Copy the granted URI verbatim into `reference`, put the bare lowercase hex SHA-256 or OID (or `"not supplied"`) in `identity`, and put slices and notes in `coverage`. Keep prose concise and avoid repeating decisions or evidence across sections.
+
+On decode failure retain originals for retry. This report grants no execution, publication, adoption, or approval authority.

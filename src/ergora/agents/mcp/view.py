@@ -19,7 +19,7 @@ from ergora.agents.mcp.artifact_query import QueryOptions, query_artifact
 from ergora.agents.repository import git_blobs, git_object_store, git_proxy, repo_views
 from ergora.configuration import validation as contracts
 from ergora.evidence import mcp_cleanup
-from ergora.storage.artifact_query import MAX_SECONDS, bounded_integer
+from ergora.storage.artifact_query import MAX_SECONDS, QUERY_ADAPTERS, bounded_integer
 from ergora.storage.assets import fixed_directory, fsync_directory
 
 _MAX_RESOURCE_BYTES = 10_000_000
@@ -634,7 +634,7 @@ class ResourceView:
     def query(self, uri: str, adapter: str, query: str | dict, **options: Unpack[QueryOptions]) -> dict:
         if uri == "experiments" or uri not in self._external_grants:
             raise ValueError("Unknown external artifact")
-        if adapter not in ("sqlite_ro", "structured_filter"):
+        if adapter not in QUERY_ADAPTERS:
             raise ValueError("Unsupported artifact adapter")
         requested_output = bounded_integer(options.get("max_output_bytes", git_blobs._PAGE_BYTES), "max_output_bytes", 1, git_blobs._PAGE_BYTES)
         timeout = options.get("timeout_seconds", 10)

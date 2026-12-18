@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-evidence-report-author",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Readonly source-linked evidence reports with Markdown and optional self-contained HTML views.",
   "roles": [
     "inspector"
@@ -27,7 +27,7 @@
       "id": "ergora-evidence-report-skill",
       "kind": "skill",
       "path": "skills/ergora-evidence-report",
-      "digest": "793ca5324d2413e757b392f0c61cea62dd5e1b4a92ffe96d47416549ac254c6f"
+      "digest": "8b527910a9e2211e7944ee6ff5e88d510b806a2c070951550347908666198edf"
     }
   ],
   "invocation_minimum": {

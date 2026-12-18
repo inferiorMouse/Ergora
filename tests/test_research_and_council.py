@@ -9,13 +9,16 @@ from fixtures.git_support import commit_files, init_git_repo
 
 from ergora._paths import DATA_ROOT
 from ergora.agents.repository import repo_views
+from ergora.autopilot.attempts import _routing
 from ergora.autopilot.coordination import engine
-from ergora.autopilot.inputs import _receipt_inputs, _views
+from ergora.autopilot.inputs import _grants, _receipt_inputs, _views
+from ergora.autopilot.policy import _types
+from ergora.autopilot.prompts import _premise
 from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects
 from ergora.definitions import agents, graph_contracts, workflows
 from ergora.identity import sha256_bytes
-from ergora.improvement import research, research_gate
+from ergora.improvement import lessons, research, research_gate
 from ergora.storage.state import State
 
 
@@ -122,7 +125,11 @@ def test_council_admits_two_independent_read_only_task_mcp_families(council_proj
             published = agents.import_bundle(state, presets / "agents" / ref["id"])
             assert published["digest"] == ref["digest"]
     workflows.import_bundle(state, source)
+    private = {key: f"PRIVATE_{key}" for key in ("hardware", "shared_library", "recalled_lessons",
+                                                 "sibling_pointers", "neutral_premise_cards")}
+    facts = {"nested": {**private, "limit": "public limit"}, "hard_constraints": [[{**private, "unit": "ms"}]]}
     config = {"project": "example", "workflow": definition["id"], "workflow_version": definition["version"],
+              "inputs": {"extra": {**private, **facts}},
               "goal": "Check the design against the same immutable evidence", "mode": "task-mcp"}
     repo = Path(state.project("example")["repo"])
     head = commit_files(repo, "Select case", {"model.py": "VALUE = 1\n"})
@@ -154,8 +161,14 @@ def test_council_admits_two_independent_read_only_task_mcp_families(council_proj
         commits.add(repo_view["commit"])
         prompt = (ticket.input_dir / "prompt.txt").read_text()
         assert config["goal"] in prompt and "Changed after admission" not in prompt
+        assert "PRIVATE_" not in prompt and "public limit" in prompt
+        envelope = json.loads((ticket.input_dir / "leaf-envelope.json").read_bytes())
+        assert envelope["inputs_extra"] == {"nested": {"limit": "public limit"}, "hard_constraints": [[{"unit": "ms"}]]}
         prepared = workflows.inspect_input(ticket.input_dir, material=True)
         request = prepared["request"]
+        task = _routing.LeafTask(ticket.task_text.encode(), request["shared_task_bytes"])
+        premise = _premise._common(run, manifest.parent, graph, ticket.leaf, task)
+        assert lessons.common_premise_digest(premise) == run["admission"]["common_premise_digest"]
         item, = request["operator_evidence"]
         handle = request["attachment_inventory"]["files"][item["uri"]]
         assert workflows.read_attachment(Path(prepared["inventory_root"]), handle) == original
@@ -265,6 +278,33 @@ def _proposal(request):
     return {"status": "succeeded", "result": {"summary": "A proposal", "artifacts": {"response": request["leaf"]["path"]}}}
 
 
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+def test_forge_preview_and_start_authenticate_the_same_spilled_dossier(council_project, tmp_path):
+    state = council_project
+
+    def large_proposal(request):
+        proposal = _proposal(request)
+        proposal["result"]["artifacts"]["response"] += "x" * (_types.MAX_EVIDENCE_FILE_BYTES // 2)
+        return proposal
+
+    config = {"project": "example", "workflow": "ergora-design-council", "goal": "Check", "auto_accept": True}
+    council = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=large_proposal))
+    path = Path(council["design_dossier"]["path"])
+    assert path.stat().st_size > _types.MAX_EVIDENCE_FILE_BYTES
+    opts = engine.StartOptions(evidence_files=(path,), auto_advance=False)
+    preview = engine.preview_start(state, raw_config=_forge(state), options=opts)
+    admitted = engine.start_run(state, raw_config=_forge(state), options=opts)
+    assert admitted["initial_context"]["spilled_evidence"]
+    for key in ("dossier_sha256", "file_sha256", "run_id", "repo_oid"):
+        assert preview["design_dossier"][key] == admitted["admission"]["writer_handoff"][key]
+    oversized = tmp_path / "oversized.json"
+    with oversized.open("wb") as stream:
+        stream.truncate(_grants.MAX_SPILLED_EVIDENCE_BYTES + 1)
+    for action in (engine.preview_start, engine.start_run):
+        with pytest.raises(ValueError, match="byte limit"):
+            action(state, raw_config=_forge(state), options=engine.StartOptions(evidence_files=(oversized,), auto_advance=False))
+
+
 @pytest.mark.usefixtures("supported_headless_preflight")
 def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project):
     state = council_project
@@ -305,8 +345,6 @@ def test_common_premise_is_checked_after_selection_and_before_each_dispatch(coun
     from fixtures.autopilot_support import mutate_run
 
     from ergora.identity import canonical_sha256
-    from ergora.improvement import lessons
-
     state = council_project
     calls = {}
 

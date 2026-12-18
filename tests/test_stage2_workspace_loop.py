@@ -1825,6 +1825,30 @@ def test_forge_grader_cannot_restart_a_spent_wall_budget(workspace_project, forg
 
 
 @_LINUX_WORKSPACE
+def test_forge_stop_before_grader_reservation_keeps_fenced_budget(workspace_project, forge_host):
+    state, repo, _ = workspace_project
+    clock = [time.time()]
+    stopped = {}
+
+    def writer(request):
+        assert not request["leaf"].get("required_host_check")
+        return {"status": "succeeded", "summary": "Package ready"}
+
+    def provide(subject):
+        stopped.update(engine.stop_run(state, subject["run_id"]))
+        clock[0] += 30
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Check package",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=writer, clock=lambda: clock[0], acceptance_command=forge_host.command,
+                                   counterfactual_provider=provide))
+    assert run["status"] == "stopped" and not run.get("pending_counterfactual")
+    assert run["execution_elapsed_seconds"] == stopped["execution_elapsed_seconds"]
+    assert not run.get("host_check_receipts") and not run.get("dispatched_host_checks_by_attempt")
+
+
+@_LINUX_WORKSPACE
 @pytest.mark.parametrize("interrupt", ["crash", "fence", "stop_after_crash"])
 def test_forge_recovers_original_grant_and_seal_once(workspace_project, forge_host, monkeypatch, interrupt):
     state, repo, _ = workspace_project
@@ -1969,6 +1993,7 @@ def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(w
     original = autopilot_support.document(directory)
     cold = State(state.root, read_only=True)
     assert engine.inspect_run(cold, rid)["acceptance_report"]["host_checks"][auditor]["archive_sha256"] == receipt["archive_sha256"]
+    _assert_dispatch_binds_host_checks(cold, rid, auditor)
 
     def discard_live_checks(doc):
         doc.pop("host_check_receipts")
@@ -1990,6 +2015,44 @@ def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(w
     mutate_run(state, rid, lambda doc: doc["host_check_receipts"].append(substitute))
     with pytest.raises(ValueError):
         engine.inspect_run(state, rid)
+
+
+def _assert_dispatch_binds_host_checks(cold, rid, reviewer):
+    directory = _store.run_dir(cold, rid)
+    journal = autopilot_support.events(directory)
+    dispatch, = [row["details"] for row in journal if row["event"] == "leaf_dispatched" and row["details"]["node"] == reviewer]
+    digest = dispatch.pop("host_checks_sha256")
+    autopilot_support.replace_events(directory, journal)
+    with pytest.raises(ValueError, match="host check snapshot"):
+        engine.inspect_run(cold, rid)
+    dispatch["host_checks_sha256"] = digest
+    autopilot_support.replace_events(directory, journal)
+    assert engine.inspect_run(cold, rid)["status"] == "completed"
+
+
+@_LINUX_WORKSPACE
+def test_custom_required_host_check_binds_dispatch_snapshot(workspace_project, tmp_path):
+    state, repo, head = workspace_project
+    root = workflow_definitions.install_preset(state, "dev-loop")["root"]
+    writer, reviewer = workflow_definitions.get(state, root["id"], root["version"])["definition"]["nodes"]
+    reviewer["required_host_check"] = "package.integrity"
+    workflow = _install_composition(state, tmp_path, [writer, reviewer])
+
+    def runner(request):
+        if request["leaf"].get("required_host_check"):
+            return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
+        engine.record_host_check_receipt(state, request["run_id"], {
+            "check_id": "package.integrity", "status": "passed", "round": 1, "subject_digest": head,
+            "writer_leaf": request["leaf"]["path"], "writer_attempt": request["agent_run_id"], "product_inventory_sha256": "a" * 64,
+        })
+        return {"status": "succeeded", "summary": "Verified package"}
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": workflow, "goal": "Check package",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("stop_reason")
+    _assert_dispatch_binds_host_checks(State(state.root, read_only=True), run["run_id"], "root/review")
 
 
 def test_composed_forge_rejects_two_transitive_writers(workspace_project, tmp_path):

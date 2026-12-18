@@ -105,7 +105,10 @@ def pinned_offline_verifier(command: dict) -> bool:
             and len(argv) >= 4 and argv[:3] == [sys.executable, "-I", "-B"])
 
 
-def acceptance_profile(command: dict, *, measurement_inputs: bool) -> str:
+def acceptance_profile(command: dict, *, measurement_inputs: bool | None = None) -> str:
+    """Use staged inputs at capture. Earlier probes must supply the admitted contract state."""
+    if measurement_inputs is None:
+        measurement_inputs = bool(command.get("verifier_inputs"))
     if measurement_inputs and pinned_offline_verifier(command):
         return "pinned_offline_verifier"
     return "strict_acceptance"
@@ -162,7 +165,7 @@ class AcceptanceLaunch:
 
     def offline(self, argv: list[str]) -> bool:
         spec = self.request.acceptance_command or {}
-        if not pinned_offline_verifier(spec) or self.measurement_contract is None:
+        if acceptance_profile(spec, measurement_inputs=self.measurement_contract is not None) != "pinned_offline_verifier":
             return False
         script = self.policy_dir / "verifier.py"
         if self.verifier != script or argv != [*spec["argv"][:3], str(script), *spec["argv"][4:]]:
@@ -351,12 +354,21 @@ def probe_acceptance_host_sandbox(workspace: Path, *, offline: bool = False) -> 
     )
 
 
-def should_skip_candidate_git_for_acceptance(workspace: Path, acceptance_command: Any) -> bool:
+def should_skip_candidate_git_for_acceptance(
+    workspace: Path, acceptance_command: dict | None, *, measurement_inputs: bool | None = None,
+) -> bool:
     """Return True when acceptance_command is configured on a host unable to enforce the acceptance sandbox."""
     if acceptance_command is None:
         return False
-    ok, _ = probe_acceptance_host_sandbox(workspace, offline=pinned_offline_verifier(acceptance_command))
+    profile = acceptance_profile(acceptance_command, measurement_inputs=measurement_inputs)
+    ok, _ = probe_acceptance_host_sandbox(workspace, offline=profile == "pinned_offline_verifier")
     return not ok
+
+
+def should_skip_candidate_git_for_admission(workspace: Path, admission: dict) -> bool:
+    return should_skip_candidate_git_for_acceptance(
+        workspace, admission.get("acceptance_command"), measurement_inputs="measurement_contract" in admission,
+    )
 
 
 @dataclass

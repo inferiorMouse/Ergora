@@ -11,7 +11,7 @@
       "workflows": [
         "ergora-evidence-report"
       ],
-      "bundle_sha256": "7b84de37f7be840edb0b8c694cccb4728357efac88445f79f6a9adc654a9db39"
+      "bundle_sha256": "5dff2053729b0b578278e096fb2389f16a581d92ee2b11ff98b4227a7de15159"
     },
     "engineering-review": {
       "description": "Read-only engineering review with paired or independent axes and an optional blocker triage pass.",
@@ -46,7 +46,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "639107586535e35dd761f2716a0ddf5c35c5180338d6de7c6ca98b4101f41457"
+      "bundle_sha256": "2e06f793207c7c0436a4b7c33fc783ede35111f08cef79f2423b866bcb78e6c2"
     },
     "training-optimization-loop": {
       "revise_from": "root/execute",

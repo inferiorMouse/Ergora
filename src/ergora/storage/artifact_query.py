@@ -14,7 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.stdio import emit_utf8
@@ -24,6 +24,9 @@ from ergora.storage.assets import parse_json
 MAX_OUTPUT_BYTES = 65_536
 MAX_ROWS = 1000
 MAX_SECONDS = 30
+QueryAdapter = Literal["sqlite_ro", "structured_filter"]
+QueryTarget = Literal["raw", "derived_index"]
+QUERY_ADAPTERS = get_args(QueryAdapter)
 _MAX_LINE_BYTES = 65_536
 _STORE = LocalReadOnlyArtifactStore()
 _PRAGMAS = {"table_info", "table_xinfo", "table_list", "index_list"}
@@ -232,7 +235,7 @@ def select_query_target(handle: dict, adapter: str, target: str | None) -> tuple
     index = (handle.get("derived_index") or {}).get("index_handle")
     if target is None:
         target = "derived_index" if index and _index_matches(index, adapter) else "raw"
-    if target not in ("raw", "derived_index") or (target == "derived_index" and not (index and _index_matches(index, adapter))):
+    if target not in get_args(QueryTarget) or (target == "derived_index" and not (index and _index_matches(index, adapter))):
         raise ValueError("Unsupported artifact query target for adapter")
     return target, handle if target == "raw" else handle["derived_index"]["index_handle"]
 

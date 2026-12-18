@@ -83,7 +83,7 @@ def _refresh_workspace_retry_context(
         ws_ident, curr_head = workspace_snapshot
         ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
         ws_identity.verify_workspace_identity(ws_dir, ws_ident, check_git_root=False)
-    elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["admission"].get("acceptance_command")):
+    elif ws_sandbox.should_skip_candidate_git_for_admission(ws_dir, run["admission"]):
         ws_identity.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
         curr_head = None
     else:

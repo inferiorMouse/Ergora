@@ -367,7 +367,7 @@ def _dispatch_ticket(
                 snap_ident, round_start_head = workspace_snapshot
                 ws_identity = worktree.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
                 worktree.verify_workspace_identity(ws_dir, snap_ident, check_git_root=False)
-            elif ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, run["admission"].get("acceptance_command")):
+            elif ws_sandbox.should_skip_candidate_git_for_admission(ws_dir, run["admission"]):
                 ws_identity = worktree.verify_workspace_identity(ws_dir, expected_ident, check_git_root=False)
                 round_start_head = None
             else:

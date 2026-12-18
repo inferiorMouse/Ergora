@@ -18,7 +18,7 @@ from ergora.definitions import workflows
 from ergora.evidence import git_commands
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.runtime.process import process_identity
-from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_SECONDS
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_SECONDS, QUERY_ADAPTERS
 from ergora.storage.assets import (
     fixed_file,
     inventory_tree,
@@ -103,7 +103,7 @@ def _valid_query(receipt: dict) -> bool:
     target, index = receipt.get("target"), receipt.get("derived_index_sha256")
     return (receipt.keys() == {"tool", "uri", "artifact_sha256", "derived_index_sha256", "target", "adapter",
                                "query_sha256", "params_sha256", "output_sha256", "output_bytes", "truncated", "wall_ms"}
-            and receipt["tool"] == "artifact_query" and receipt["adapter"] in ("sqlite_ro", "structured_filter")
+            and receipt["tool"] == "artifact_query" and receipt["adapter"] in QUERY_ADAPTERS
             and ((target == "raw" and index is None) or (target == "derived_index" and _digest(index)))
             and all(_digest(receipt[key]) for key in ("artifact_sha256", "query_sha256", "params_sha256", "output_sha256"))
             and _bounded_int(receipt["output_bytes"], MAX_OUTPUT_BYTES) and receipt["output_bytes"] > 0

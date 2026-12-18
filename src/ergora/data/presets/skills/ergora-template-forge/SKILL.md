@@ -26,6 +26,8 @@ For new workflows or consequential topology, authority, isolation or verificatio
 
 ## Package and audit
 
+For generic Skills, describe evidence and blockers and leave disposition names and response schemas to each consumer. When targeting one consumer explicitly, use its exact active schema.
+
 Use references/packaging.md for the selected target. Deliver the clean commit, product inventory, dependency and consumer pins, or unchanged HEAD with reuse proof. Keep machine identity pins such as `incumbent` and `incumbent_digest` when the consumer requires them. If supplied, `$ERGORA_ROUND_EVIDENCE_DIR/claims.json` carries pins only. Keep rationale under `$ERGORA_ROUND_EVIDENCE_DIR/notes/`. Author smoke tests are exploratory.
 
 The auditor checks frozen source, effective permissions, closure, consumer bindings, reuse evidence and relevant controls against host observations. Inspect selected raw writer submissions only for specific unresolved questions. Require detached acceptance and a current `host_verified` `template-forge.counterfactual` receipt with `certifies_candidate=true`. Match the run, round, writer attempt, HEAD, workspace, product inventory, comparison manifest, winning arm and archive digest. A different winning product cannot qualify the writer. Keep incomplete evidence inconclusive. Human adoption remains separate.

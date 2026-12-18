@@ -42,9 +42,12 @@ def cancelled_external_wait(outcome: LeafOutcome) -> LeafOutcome:
 
 def suspend_live(
     workspace_dir: Path, expected_identity: Any, acceptance_command: dict[str, Any] | None, outcome: LeafOutcome,
+    *, measurement_inputs: bool,
 ) -> LeafOutcome:
     """Verify workspace identity and capture pinned Git HEAD under the caller's workspace_lock before pausing."""
-    if ws_sandbox.should_skip_candidate_git_for_acceptance(workspace_dir, acceptance_command):
+    if ws_sandbox.should_skip_candidate_git_for_acceptance(
+        workspace_dir, acceptance_command, measurement_inputs=measurement_inputs,
+    ):
         msg = "Cannot register external_wait without verified Git workspace inspection"
         return LeafOutcome(status="failed", summary=msg, needs_reconciliation=True, error=msg)
     try:
@@ -61,10 +64,12 @@ def suspend_live(
 
 def suspend_on_recovery(
     workspace_dir: Path, expected_identity: Any, round_start_head: str | None,
-    acceptance_command: dict[str, Any] | None, outcome: LeafOutcome, *, trial_context: dict | None,
+    acceptance_command: dict[str, Any] | None, outcome: LeafOutcome, *, trial_context: dict | None, measurement_inputs: bool,
 ) -> LeafOutcome:
     """Recover an unregistered external_wait only when the workspace is provably clean and unchanged from round start."""
-    if ws_sandbox.should_skip_candidate_git_for_acceptance(workspace_dir, acceptance_command):
+    if ws_sandbox.should_skip_candidate_git_for_acceptance(
+        workspace_dir, acceptance_command, measurement_inputs=measurement_inputs,
+    ):
         msg = "Cannot recover external_wait without verified Git workspace inspection"
         return LeafOutcome(status="needs_reconciliation", summary=msg, needs_reconciliation=True, error=msg)
     try:
@@ -97,6 +102,7 @@ def suspend_entry_on_recovery(run_dir: Path, run: dict[str, Any], entry: dict[st
         entry.get("round_start_head"),
         _completion.load_admitted_acceptance_command(run_dir, run),
         outcome, trial_context=run["initial_context"] if _rounds.trial_slots(run) else None,
+        measurement_inputs="measurement_contract" in run["admission"],
     )
 
 
@@ -447,7 +453,10 @@ def _verify_resolved_wait_workspace(
     ws_dir = Path(run["config"]["workspace_dir"])
     run_dir = _store.run_dir(state, run["run_id"])
     expected_identity = entry.get("workspace_identity") or (run.get("initial_context") or {}).get("workspace_identity")
-    skip = ws_sandbox.should_skip_candidate_git_for_acceptance(ws_dir, _completion.load_admitted_acceptance_command(run_dir, run))
+    skip = ws_sandbox.should_skip_candidate_git_for_acceptance(
+        ws_dir, _completion.load_admitted_acceptance_command(run_dir, run),
+        measurement_inputs="measurement_contract" in run["admission"],
+    )
     try:
         with ws_identity.workspace_lock(ws_dir):
             if _rounds.trial_slots(run):

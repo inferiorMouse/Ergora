@@ -521,6 +521,7 @@ def _dispatch_leaf_body(
     if current_ticket.workspace_dir is not None:
         check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
             current_ticket.workspace_dir, current_ticket.acceptance_command,
+            measurement_inputs=current_ticket.measurement_enabled,
         )
         try:
             ws_identity.verify_workspace_identity(
@@ -554,6 +555,7 @@ def _dispatch_leaf_body(
     if outcome.external_wait_handoff is not None and capture_ticket.workspace_dir is not None:
         suspended = _external_wait.suspend_live(
             capture_ticket.workspace_dir, capture_ticket.workspace_identity, capture_ticket.acceptance_command, outcome,
+            measurement_inputs=capture_ticket.measurement_enabled,
         )
         left = capture_ticket.hard_timeout_seconds - max(0, measure_tick(ctx.clock) - started)
         try:

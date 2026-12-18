@@ -16,6 +16,7 @@ from ergora.autopilot.state import (
     _events,
     _measurement_history,
     _owner_receipts,
+    _projections,
     _records,
     _rounds,
     _store,
@@ -315,14 +316,16 @@ def _outcome(directory, run, leaves, receipts, result):
         outcome["finding_counts"] = dict(Counter(i["severity"] for i in items))
 
 
-def _attempts(result, receipts, failures):
+def _attempts(result, receipts, failures, leaves):
     attempts = {a["attempt"]: a for a in result["attempts"]}
+    specs = {leaf["path"]: leaf for leaf in leaves}
     for aid, failed in failures.items():
         item = attempts.setdefault(aid, {"attempt": aid})
         item.update({k: v for k, v in failed.items() if k != "usage"}, verified=True)
     for aid, receipt in receipts.items():
         item = attempts[aid]
         item["verified"] = True
+        item.update(_projections.report_projection(specs[item["node"]], receipt))
         if receipt.get("result_relpath"):
             item.update(result_sha256=receipt["result_sha256"], result_name="result.json")
     result["attempts"] = list(attempts.values())
@@ -362,7 +365,7 @@ def _verify_attempts(state, directory, run, result, readers):
     if not _verify_writer_captures(directory, run, result, failures, absent):
         return
     result["settlements"] = _rounds.verified_trial_settlements(run, receipts)
-    _attempts(result, receipts, failures)
+    _attempts(result, receipts, failures, leaves)
     for row in result["skill_digests"].values():
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
     if (result["attempts"] and len(result["attempts"]) == sum(node["attempts"] for node in run["node_states"].values())

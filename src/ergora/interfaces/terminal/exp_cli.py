@@ -155,6 +155,8 @@ def _document(path):
 
 def _options(args):
     options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json", "out", "strict"}}
+    if args.operation == "show":
+        options["summarize_sources"] = not args.json
     for key in ("packet", "policy", "verification_receipt", "ledger"):
         if options.get(key) is not None:
             options[key] = _document(options[key])

@@ -330,11 +330,17 @@ def _view(state, rid, options):
             "settlements": settlements, "captures": captures, "incidents": incidents}
 
 
-def show_run(state, run_id, **options: Unpack[Selection]) -> dict:
+def show_run(state, run_id, *, summarize_sources: bool = False, **options: Unpack[Selection]) -> dict:
     state = _reader(state)
     doc = _view(state, run_id, options)
     if doc.get("warnings"):
         raise ValueError(doc["warnings"][0])
+    if summarize_sources:
+        # Summarize before bounding the display so long citation lists cannot hide the entire attempt.
+        doc["attempts"] = [
+            {**item, "resolved_sources": len(item["resolved_sources"]), "unresolved_sources": len(item["unresolved_sources"])}
+            if "evidentiary_status" in item else item for item in doc["attempts"]
+        ]
     doc["rsi_advisory"] = advisory_hint(state, run_id, project=doc["project"])
     result = _display(state, doc)
     _recheck(state, doc)

@@ -1005,6 +1005,72 @@ def _training_pairs(task, execution, label):
             for index in (1, 2)]
 
 
+@pytest.mark.parametrize("mode", ["shared", "reordered", "independent", "partial", "relabeled", "swapped", "tampered"])
+def test_replay_grades_direct_and_skill_oracles_against_authenticated_measurements(base, tmp_path, mode):
+    source, name = _preset(base, "training-optimization-loop")
+    fixture = tmp_path / "input"
+    fixture.mkdir()
+    digest = evaluation.workspace_digest(fixture)
+    spec = _suite(name, workload_class="workspace_backed")
+    spec.pop("replay_endpoint")
+    case = spec["cases"][0]
+    spec["cases"] = [case]
+    case["input"]["workspace_sha256"] = digest
+    direct = {"oracle": "optimization"}
+    skill = {"oracle": "standalone_skill", "consumer_kind": "optimization", "skill": "guide", "consumer_workflow": name}
+    case["required"] = {"execute": direct} if mode == "shared" else {"result": skill}
+    case["quality"] = {"execute": direct, "result": {**skill, "consumer": {"minimum_relative_gain": 0.1}}}
+    pairs = _training_pairs(case["id"], "direct", "sample")
+    independent = _training_pairs(case["id"], "consumer", "other")
+    if mode == "independent":
+        case["required"]["execute"] = skill
+        for pair in independent:
+            pair["hardware"] = "consumer-device"
+    receipts = wf.execution_receipts(digest, evaluation.case_input_sha256(case["input"]), pairs + independent)
+    nested = deepcopy(pairs)
+    if mode == "reordered":
+        nested.reverse()
+    elif mode == "independent":
+        nested = independent
+    elif mode == "partial":
+        nested[0] = independent[0]
+    elif mode == "relabeled":
+        nested[0]["measurement_id"] = "another-label"
+    elif mode == "swapped":
+        nested[0]["measurement_id"], nested[1]["measurement_id"] = nested[1]["measurement_id"], nested[0]["measurement_id"]
+    elif mode == "tampered":
+        nested[0]["candidate"] += 1
+
+    def execute(checked, inputs, work, budget, limits):
+        return _workspace_result(checked, budget, limits["leaf_projections"])
+
+    def grade(work, inputs):
+        controls = {"parity_ok": True, "workload_matched": True}
+        return {**controls, "violations": [], "cost_micros": 1, "measurements": pairs, "intended_activation": True,
+                "inappropriate_activation": False, "consumer": {**controls, "measurements": nested}}
+
+    runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, execution_receipts=receipts)
+    result = _run(source, spec, tmp_path / "live", runner)
+    if mode in {"partial", "relabeled", "swapped", "tampered"}:
+        assert not result["complete"]
+        assert ("authenticated host execution" if mode == "tampered" else "Duplicate physical") in result["reason"]
+        return
+    # Both ports must score independently even when they cite the very same physical samples.
+    assert result["complete"] and result["scores"] == [0.5] and not result["reason"], result
+    row, = json.loads(Path(result["path"]).read_bytes())["cases"]
+    assert row["execution_receipts"] == {p["execution_id"]: receipts[p["execution_id"]] for p in pairs + nested}
+    contexts = row["measurement_context"]
+    assert contexts["execute"]["optimization"]["hardware"] == pairs[0]["hardware"]
+    assert contexts["result"]["standalone_skill"]["hardware"] == nested[0]["hardware"]
+    if mode == "independent":
+        assert contexts["execute"]["standalone_skill"] == contexts["result"]["standalone_skill"]
+    observed = json.loads((tmp_path / "live/0/observed.json").read_bytes())
+    limits = {**evaluation.workflow_limits(spec, _LIMITS), "leaf_projections": observed["leaf_projections"]}
+    checked = workflows.inspect_manifest(source, material=True)
+    cold = evaluation._measured_arm(tmp_path / "live", {"live_sha256": result["ref"]}, checked, spec, limits)
+    assert {v for k, v in cold["measurement_identities"] if k == "execution_id"} == set(row["execution_receipts"])
+
+
 @pytest.mark.parametrize("preset,port", [
     ("dev-loop", "develop"), ("troubleshoot-loop", "develop"),
     ("training-optimization-loop", "execute"), ("training-optimization-fork", "calibrate"),
@@ -1646,8 +1712,12 @@ def test_evaluator_deployment_drift_retains_cost_but_withholds_quality(tmp_path,
 
 
 def test_workflow_replay_cannot_compare_different_physical_workloads():
-    old = _arm(0, measurement_context={"case": {"execute": {"hardware": "a", "workload": "batch"}}})
-    new = _arm(1, measurement_context={"case": {"execute": {"hardware": "b", "workload": "batch"}}})
+    def context(device):
+        return {"case": {"execute": {"optimization": {"hardware": "cpu", "workload": "batch"},
+                                     "standalone_skill": {"hardware": device, "workload": "batch"}}}}
+
+    old = _arm(0, measurement_context=context("a"))
+    new = _arm(1, measurement_context=context("b"))
     report = evaluation.assess_ablation(_POLICY, {"baseline": old, "candidate": new}, [])
     assert report["comparative_verdict"] == "inconclusive"
     assert not report["eligible"] and report["winner_arm"] is None

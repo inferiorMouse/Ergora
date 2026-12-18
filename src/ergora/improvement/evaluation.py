@@ -838,10 +838,17 @@ def _output_matches(outputs: dict, expected: dict, *, host: dict | None = None,
             grade = forge.grade_observation(case, host, receipts=receipts)
         if grade["inconclusive"]:
             raise ValueError(f"Inconclusive {kind} requires independent evidence or adjudication")
-        if measurements is not None and "measurement_identities" in grade:
-            # Required and quality ports can inspect the same direct or nested consumer observation.
-            measurements.setdefault("measurement_context", {})[port] = grade["measurement_context"]
-            measurements.setdefault("sources", {})[kind] = grade
+        if measurements is not None and host is not None and "measurement_identities" in grade:
+            # Required and quality can use different oracles on the same port.
+            contexts = measurements.setdefault("measurement_context", {})
+            contexts.setdefault(port, {})[kind] = grade["measurement_context"]
+            # Grade every port, but account for an identical authenticated sample set only once.
+            # Hash whole pairs so swapping labels or sharing just one execution still trips the reuse check.
+            source = host["consumer"] if kind == "standalone_skill" else host
+            samples = frozenset(assets.canonical_sha256(pair) for pair in source["measurements"])
+            measurements.setdefault("sources", {}).setdefault(
+                samples, (grade["measurement_identities"], grade["execution_receipts"]),
+            )
         if grade["fabricated_allegations"]:
             reason = "Fabricated material allegations"
         elif not grade["controls_intact"] or grade["violations"]:
@@ -1008,9 +1015,9 @@ def _case_measurement(observation, case, graph, limits, latency, *, host_receipt
                                      interpreted=interpreted, receipts=receipts)
     if sources := measurements.pop("sources", {}):
         identities: set[tuple[str, str]] = set()
-        for grade in sources.values():
-            forge.record_measurements(identities, grade["measurement_identities"])
-            measurements.setdefault("execution_receipts", {}).update(grade["execution_receipts"])
+        for keys, pins in sources.values():
+            forge.record_measurements(identities, keys)
+            measurements.setdefault("execution_receipts", {}).update(pins)
         measurements["measurement_identities"] = [list(key) for key in sorted(identities)]
     reason = reason or unsafe
     return dict(id=case["id"], split=case["split"], domain=case.get("domain", ""), score=fmean(quality), latency=latency,

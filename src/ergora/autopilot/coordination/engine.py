@@ -1111,7 +1111,9 @@ def preview_start(state: State, *, profile_name: str | None = None, config_path:
     opts = options or StartOptions()
     config = _apply_start_overrides(_load_base_config(state, profile_name, config_path, raw_config), opts)
     project = state.project(config["project"])
-    evidence = _snapshots._collect_evidence_snapshots([], opts.evidence_files, enforce_inline_total=False)
+    evidence = _snapshots._collect_evidence_snapshots(
+        [], opts.evidence_files, max_file_bytes=_grants.MAX_SPILLED_EVIDENCE_BYTES, enforce_inline_total=False,
+    )
     dossier = _dossier.import_evidence(state, config["project"], evidence)
     task = None
     if source := config["inputs"]["task_file"]:

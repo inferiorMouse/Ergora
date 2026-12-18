@@ -58,8 +58,9 @@ _FACTUAL_EXTRA_KEYS = frozenset({
 })
 
 _ADVICE_KEYS = frozenset({"recalled_lessons", "sibling_pointers", "neutral_premise_cards", "shared_library"})
+_MODE_A_EXCLUDED_KEYS = _ADVICE_KEYS | {"hardware"}
 
-_AUTHOR_NARRATIVE_KEYS = _ADVICE_KEYS | frozenset({
+_AUTHOR_NARRATIVE_KEYS = frozenset({
     "advisory_observations",
     "advisory_blocker_handoffs",
     "author_confidence",
@@ -83,7 +84,7 @@ _RESERVED_CHECK_FIELD_KEYS = frozenset({
     "provenance",
 })
 
-_REVIEWER_FORBIDDEN_NESTED_KEYS = _AUTHOR_NARRATIVE_KEYS | _RESERVED_CHECK_FIELD_KEYS
+_REVIEWER_FORBIDDEN_NESTED_KEYS = _MODE_A_EXCLUDED_KEYS | _AUTHOR_NARRATIVE_KEYS | _RESERVED_CHECK_FIELD_KEYS
 
 _BLIND_FORBIDDEN_KEYS = frozenset({
     "candidate_subject",
@@ -1892,8 +1893,7 @@ def leaf_inputs_extra(run: dict, leaf: dict) -> dict:
     extra = run["initial_context"]["extra"]
     if mode_b_actor(run, leaf):
         return extra
-    return {key: _strip_keys(value, _ADVICE_KEYS) for key, value in extra.items()
-            if key not in _ADVICE_KEYS and key != "hardware"}
+    return _strip_keys(extra, _MODE_A_EXCLUDED_KEYS)
 
 
 def sanitized_structured_extra(

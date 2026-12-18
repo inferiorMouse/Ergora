@@ -5,6 +5,7 @@ import subprocess
 from copy import deepcopy
 
 import pytest
+import yaml
 from fixtures.autopilot_support import events, make_project, mutate_run, report_document, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.workflow_support import grant
@@ -21,6 +22,7 @@ from ergora.definitions import evidence_report, workflows
 from ergora.evidence import agent_sources
 from ergora.identity import sha256_bytes
 from ergora.interfaces import cli
+from ergora.operations import experience
 from ergora.storage.state import State
 
 
@@ -76,6 +78,9 @@ def test_malformed_report_retries_with_coordinates_and_replays_rejected_delivery
     projection = observer_input.read_incident_projection(cold, run["run_id"])
     assert projection["completeness"] == "verified"
     assert {item["attempt"]: item["status"] for item in projection["attempts"]} == {accepted: "completed", rejected: "failed"}
+    attempts = {item["attempt"]: item for item in projection["attempts"]}
+    assert evidence_report.provenance(attempts[accepted]) == evidence_report.provenance(receipt.receipt)
+    assert not attempts[rejected].keys() & set(evidence_report.PROVENANCE_FIELDS)
     second["timeout_grant"]["deadline_epoch"] += 1
     with pytest.raises(ValueError, match="extended original deadline"):
         observer_input._retry_costs(cold, directory, run, run["leaves"], journal)
@@ -285,7 +290,7 @@ def test_standalone_cli_only_credits_original_task_and_ignores_untrusted_envelop
 
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
 @pytest.mark.parametrize("case", ["valid", "mixed", "empty", "ungranted", "digest", "ambiguous"])
-def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypatch, case):
+def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypatch, case, capsys):
     repo = tmp_path / "subject"
     code = "a = 1\nb = 2\n"
     commit = init_git_repo(repo, {"model.py": code, "other.py": code})
@@ -333,6 +338,8 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
         assert run["status"] == "awaiting_acceptance"
         pending = engine.inspect_run(state, run["run_id"])
         assert pending["acceptance_report"]["leaf_results"][0]["evidentiary_status"] == status
+        pending_attempt, = experience.show_run(state, run["run_id"])["attempts"]
+        assert pending_attempt["evidentiary_status"] == status
         run = engine.decide_run(state, run["run_id"], "approve", engine.DecisionOptions(
             expected_decision_id=run["pending_decision"]["decision_id"]))
     assert run["status"] == "completed", run.get("stop_reason")
@@ -359,6 +366,23 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
     replay = engine.inspect_run(cold, run["run_id"])
     for record in (inspected["result"], inspected["run"], receipt, *replay["acceptance_report"]["leaf_results"]):
         assert evidence_report.provenance(record) == assessment
+    projected, = observer_input.read_incident_projection(cold, run["run_id"])["attempts"]
+    assert evidence_report.provenance(projected) == assessment
+    if case in ("valid", "mixed"):
+        show = ["--home", str(state.root), "exp", "show", run["run_id"]]
+        for selection in ([], ["--leaf", row["node"], "--attempt", row["agent_run_id"], "--round", "1"]):
+            assert cli.main([*show, *selection, "--json"]) == 0
+            output = capsys.readouterr().out
+            attempt, = json.loads(output)["attempts"]
+            assert attempt["verified"] and evidence_report.provenance(attempt) == assessment
+            assert log.name not in output and "operator supplement" not in output
+        assert cli.main(show) == 0
+        human = capsys.readouterr().out
+        summary, = yaml.safe_load(human)["attempts"]
+        assert summary["evidentiary_status"] == status
+        for key in ("resolved_sources", "unresolved_sources"):
+            assert summary[key] == len(assessment[key])
+        assert log.name not in human and "operator supplement" not in human
     if case == "valid":
         exported = handoff.export_execution_handoff(state, run["run_id"], kind="development-work")
         verified = handoff.inspect_handoff(cold, run["run_id"], exported["handoff_id"])
@@ -378,6 +402,31 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
             evidentiary_status="verified_refs"))
         with pytest.raises(ValueError):
             engine.inspect_run(cold, run["run_id"])
+    if case in ("valid", "mixed"):
+        damaged = experience.show_run(cold, run["run_id"])
+        assert damaged["completeness"] == "incomplete"
+        assert all(not item.keys() & set(evidence_report.PROVENANCE_FIELDS) for item in damaged["attempts"])
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+def test_human_show_summarizes_report_sources_before_bounding_attempts(tmp_path, monkeypatch, capsys):
+    state, _ = make_project(tmp_path)
+    sources = [_citation("ungranted")] * 2000
+    reply = {"summary": "Report", **report_document(sources=sources)}
+
+    def command(self, request):
+        # Feed the fixture over stdin so a large result does not exceed the OS argument limit.
+        argv, _ = workspace_reply(request, {}, prelude="import sys; sys.argv[5] = sys.stdin.read(); ")
+        return argv, json.dumps(reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "mode": "text-only", "auto_accept": True}
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert cli.main(["--home", str(state.root), "exp", "show", run["run_id"]]) == 0
+    attempt, = yaml.safe_load(capsys.readouterr().out)["attempts"]
+    assert attempt["verified"] and attempt["evidentiary_status"] == "unverified"
+    assert attempt["unresolved_sources"] == len(sources) and not attempt["resolved_sources"]
 
 
 @pytest.mark.usefixtures("supported_headless_preflight")

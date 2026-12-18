@@ -197,15 +197,13 @@ def requires_workspace_verification(run: dict) -> bool:
 def verify_required_host_checks(run_dir: Path, run: dict, leaves: Sequence[dict]) -> dict[str, dict]:
     """Compare the reviewer's attested product with the active check on the sealed writer HEAD."""
     verified = {}
-    writers = graph_contracts.resolve_host_check_writers(leaves)
-    _receipts.verify_journaled_attempts(run_dir, run, {
-        leaf["path"] for leaf in leaves if leaf.get("required_host_check") == _counterfactual.CHECK
-    })
+    writers_by_reviewer = graph_contracts.resolve_host_check_writers(leaves)
+    _receipts.verify_journaled_attempts(run_dir, run, set(writers_by_reviewer))
     for reviewer in leaves:
         if "required_host_check" not in reviewer:
             continue
         check_id = reviewer["required_host_check"]
-        writer = writers[reviewer["path"]]
+        writer = writers_by_reviewer[reviewer["path"]]
         if not ws_identity.workspace_authorized(run["config"], writer):
             raise ValueError(f"Required host check {check_id} lacks an authorized workspace writer")
         node = run["node_states"][writer["path"]]

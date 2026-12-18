@@ -95,6 +95,7 @@ print(json.dumps({{"measurement_ref": digest}}))
                 "authenticated_receipts": {shot["op_id"]: canonical_sha256(observed)}}
     refs = acceptance.seal_verifier_inputs(directory, admitted_contract=contract, host_receipt=observed)
     spec = {"argv": argv, "verifier_sha256": pin, "timeout_seconds": 15, "verifier_inputs": refs, "expose_output": True}
+    assert not sandbox.should_skip_candidate_git_for_acceptance(repo, spec)
     capture_request = identity.CaptureRequest("root/execute", "b" * 32, 1, base, base, None, acceptance_command=spec)
     receipt, artifact = capture.capture_round_evidence(directory, repo, capture_request)
     check = receipt["acceptance_check"]
@@ -163,7 +164,7 @@ print(json.dumps(shot))
     (4, "landlock-v4+seccomp"), (6, "landlock-v4+seccomp"),
 ])
 def test_startup_reports_admitted_offline_verifier(sprint, monkeypatch, abi, expected):
-    state, _, _, config = sprint
+    state, repo, _, config = sprint
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, abi, "linux", "", 0, ""))
     monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (offline, None))
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
@@ -172,6 +173,12 @@ def test_startup_reports_admitted_offline_verifier(sprint, monkeypatch, abi, exp
     assert rows["pinned_offline_verifier"]["effective"] == expected
     assert "strict_acceptance" not in rows
     assert all(item["code"] != "isolation_degraded" for item in admission["diagnostics"])
+    assert not sandbox.should_skip_candidate_git_for_admission(repo, admission)
+    # The contract is available before the verifier inputs are staged.
+    command = admission["acceptance_command"]
+    assert sandbox.should_skip_candidate_git_for_acceptance(repo, command)
+    assert not sandbox.should_skip_candidate_git_for_acceptance(repo, None)
+    assert sandbox.should_skip_candidate_git_for_acceptance(repo, {"argv": command["argv"]}, measurement_inputs=True)
 
 
 @pytest.mark.parametrize("pinned_script", [False, True])
@@ -189,6 +196,10 @@ def test_startup_keeps_strict_warning_without_measurement_contract(sprint, monke
     assert admission["execution_capabilities"]["strict_acceptance"]["effective"] == "unavailable"
     warning, = (item for item in admission["diagnostics"] if item["code"] == "isolation_degraded")
     assert "strict_acceptance" in warning["message"] and "network isolation lost" in warning["message"]
+    # Losing strict isolation must block trial Git inspection even for a pinned script.
+    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (offline, None))
+    stopped = engine.advance_run(state, run["run_id"], leaf_runner=lambda req: pytest.fail("Writer dispatched"))
+    assert stopped["status"] == "needs_reconciliation", stopped.get("stop_reason")
 
 
 def _writer(candidate, purpose="milestone", label="matched"):

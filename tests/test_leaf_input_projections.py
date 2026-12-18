@@ -460,6 +460,8 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
         return workspace_reply(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", stub_agy_cmd)
+    extra = _factual_extras("1" * 40)
+    extra["measurement"]["samples"] = [{"hardware": "writer-device", "value": 9}]
     admitted = engine.start_run(
         state,
         raw_config={
@@ -478,9 +480,10 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
             },
             "inputs": {
                 "extra": {
-                    **_factual_extras("1" * 40),
+                    **extra,
                     "shared_library": str(tmp_path / "writer-cases"),
                     "hardware": "writer-device",
+                    "nested": [[{"hardware": "writer-device", "units": "ms"}]],
                     # Keep one check receipt with stale digest to confirm round_end_head wins as candidate_digest.
                     "check_receipts": [
                         {
@@ -516,10 +519,13 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
         assert extra["acceptance_ref"] == "spec/acceptance.md#section-2"
         if leaf["role"] == "reviewer":
             assert "shared_library" not in extra and "hardware" not in extra
+            assert extra["nested"] == [[{"units": "ms"}]]
+            assert extra["measurement"]["samples"] == [{"value": 9}]
             assert "writer-cases" not in review_prompt and "writer-device" not in review_prompt
         else:
             assert extra["shared_library"] == str(tmp_path / "writer-cases")
             assert extra["hardware"] == "writer-device"
+            assert extra["nested"][0][0]["hardware"] == "writer-device"
 
     # Upstream develop author rationale & confidence MUST be stripped from review prompt and task-mcp scope!
     assert SENTINEL_AUTHOR_RATIONALE not in review_prompt
@@ -783,6 +789,7 @@ def test_short_path_blind_policy_agreement_and_nested_blind_scrubbing(tmp_path: 
                             SENTINEL_HARD_CONSTRAINT,
                             {"incumbent": {"flags": [SENTINEL_OPT_KNOB]}, "launch_script": SENTINEL_OPT_KNOB},
                             {"limits": {"flags": [SENTINEL_OPT_KNOB], "prior_review": SENTINEL_AUTHOR_RATIONALE}},
+                            [{"hardware": "writer-device", "shared_library": "writer-cases"}],
                         ],
                         "measured_target": "step_time_ms < 80",
                         "relevant_physics_summary": {
@@ -807,6 +814,7 @@ def test_short_path_blind_policy_agreement_and_nested_blind_scrubbing(tmp_path: 
     assert _views.leaf_read_grants(run_dir, run, blind_leaf) == (None, None)
     blind_task = _tasks.build_leaf_task(run, blind_leaf).content.decode("utf-8")
     assert "HBM bandwidth" in blind_task and "prior-run-17" not in blind_task
+    assert "writer-device" not in blind_task and "writer-cases" not in blind_task
     assert SENTINEL_OPT_KNOB not in blind_task
     assert SENTINEL_AUTHOR_RATIONALE not in blind_task
     assert SENTINEL_HARD_CONSTRAINT in blind_task

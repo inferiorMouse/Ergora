@@ -20,6 +20,7 @@ import ergora.agents.mcp.view as mcp_view
 from ergora.agents.repository import git_blobs, git_proxy
 from ergora.evidence import mcp_cleanup
 from ergora.identity import canonical_sha256
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, QueryAdapter, QueryTarget
 
 
 def launch(scope: dict, audit: Path) -> dict:
@@ -27,10 +28,11 @@ def launch(scope: dict, audit: Path) -> dict:
 
 
 _LIST_TOOL_DESCRIPTION = (
-    "List this call's read-only resources. Entries with inlined_in_prompt=true are already in the prompt. "
+    "List read-only resources. Omit path for all or supply a virtual directory. "
+    "Entries with inlined_in_prompt=true are already in the prompt. "
     "Entries with optional_reference=true are on-demand Skill reference cards; read only those relevant to the task. "
     "When attached, list experiments/ by round and measurement for authorized evidence. "
-    "Paginate with next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
+    "Use max_entries=1–100 and offset=next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
 )
 _READ_TOOL_DESCRIPTION = (
     "Read a scoped resource by virtual URI or exact operator-evidence selector "
@@ -77,14 +79,21 @@ class _GrepArguments:
 
 @dataclass(kw_only=True)
 class _QueryArguments:
-    """Flat input schema advertised to MCP clients."""
+    """Query a listed external artifact by uri.
+    For sqlite_ro, query is one read-only SQL string with optional params (array or object).
+    For structured_filter, query is a JSON object with inline values and no params.
+    Use {"mode":"lines"}, {"mode":"regex","pattern":"..."} or
+    {"mode":"ndjson_filter","filter":{"key":"ms","op":"gt","value":5}}.
+    All filter modes accept max_matches and zero-based start_line. NDJSON supports fields (array of names),
+    order_by (numeric field, descending) and operators eq, contains, gt, gte, lt, lte.
+    """
     uri: str
-    adapter: str
+    adapter: QueryAdapter
     query: str | dict
     params: dict | list | None = None
-    target: str | None = None
+    target: QueryTarget | None = None
     max_rows: int | None = None
-    max_output_bytes: int = 65_536
+    max_output_bytes: int = MAX_OUTPUT_BYTES
     timeout_seconds: float = 10
 
 
@@ -123,7 +132,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
 
     description = _read_tool_description(view.max_response_bytes)
     if symbol_roots:
-        description += f" Use symbol for Python files under {', '.join(symbol_roots)} with absolute lines or a byte offset."
+        description += f" Use symbol (e.g. Class.method) for Python files under {', '.join(symbol_roots)} with absolute lines or a byte offset."
         if has_repo:
             description += " Find repo/ symbols with outline."
         description += " Repeat symbol with next_line or next_offset while truncated=true. eof refers to the entire file."
@@ -131,7 +140,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
     if has_repo:
         server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations,
-                        description="Page frozen repo/ declarations with qualified names and line spans. "
+                        description="Pass a frozen repo/ file path to page declarations with qualified names and line spans. "
                                     "Lexical results cover one line. Continue with offset=next_offset. No delivery credit.")
 
         @wraps(_GrepArguments)
@@ -139,10 +148,10 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
             return view.grep(**arguments)
 
         server.add_tool(_client_errors(grep_resource), name="grep", annotations=annotations, structured_output=False,
-                        description="Search a UTF-8 literal in pinned repository files. Optional path restricts search to "
+                        description="Search a UTF-8 literal (1–1024 bytes) in pinned repository files. Optional path restricts search to "
                                     "a repo file or directory prefix (e.g. 'repo/src' or 'repo/src/app.py'); omit or pass '' "
                                     "for all repo/ files. Optional ASCII case folding. Resume the same search with "
-                                    "next_cursor. Each hit returns uri, byte offset, 1-based line number, and a bounded "
+                                    "cursor=next_cursor. Each hit returns uri, byte offset, 1-based line number, and a bounded "
                                     "single-line preview. Files with NUL in the first 64 KiB are listed in skipped_files.")
 
     if view.external:
@@ -154,7 +163,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
             return view.query(**arguments)
 
         server.add_tool(_client_errors(query_resource), name="query", annotations=annotations, structured_output=False,
-                        description="Run bounded read-only SQL or a structured line filter on a declared external artifact.")
+                        description=_QueryArguments.__doc__)
 
     return server
 

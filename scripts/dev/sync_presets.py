@@ -4,6 +4,7 @@ import argparse
 import difflib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -12,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 from collections import Counter
+from contextlib import suppress
 from graphlib import TopologicalSorter
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -50,6 +52,19 @@ def _read_skill_text(path: Path) -> str:
     return raw.decode('utf-8')
 
 
+def _diagnostic(message: str) -> None:
+    if sys.stderr is None:
+        return
+    # A buffered write to a closed pipe can be retried at interpreter shutdown and change the exit code.
+    with suppress(OSError, ValueError):
+        try:
+            fd = sys.stderr.fileno()
+        except (AttributeError, io.UnsupportedOperation):
+            print(message, file=sys.stderr)
+        else:
+            os.write(fd, (message + '\n').encode('utf-8', errors='backslashreplace'))
+
+
 def check_skills(root: Path, *, diagnostics: bool) -> None:
     paragraphs: Counter[str] = Counter()
     total_bytes = 0
@@ -62,14 +77,19 @@ def check_skills(root: Path, *, diagnostics: bool) -> None:
             _read_skill_text(path.parent / rel)
         body = text.split('\n---\n', 1)[1]
         check_skill_files(path.parent, body)
+        size = len(text.encode())
+        counts = Counter(p.strip() for p in re.split(r'\n[ \t]*\n', body) if p.strip())
+        repeats = counts.total() - len(counts)
+        if size > 10 * 1024 or repeats:
+            _diagnostic(f'[ADVISORY] {path.relative_to(root)} bytes={size} repeated_paragraphs={repeats}')
         if diagnostics:
-            total_bytes += len(text.encode())
-            paragraphs.update(p.strip() for p in re.split(r'\n[ \t]*\n', body) if p.strip())
+            total_bytes += size
+            paragraphs.update(counts)
     if diagnostics:
-        print(json.dumps({
+        _diagnostic(json.dumps({
             'skill_bytes': total_bytes,
             'repeated_paragraph_bytes': sum((count - 1) * len(p.encode()) for p, count in paragraphs.items()),
-        }), file=sys.stderr)
+        }))
 
 
 def committed_presets(destination: Path, ref: str = 'HEAD') -> Path:
