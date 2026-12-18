@@ -4421,8 +4421,9 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
     output = json.loads((tool_root / original_id / "output.json").read_bytes())
     assert native_tool.get("result_sha256") == sha(output), (native_tool, standalone.get("error"))
     fixture = {"result": output, "request_sha256": canonical_sha256(inputs["request"]), "attempt": original_id}
+    deployment = {"model_revision": "frozen-model", "reasoning_mode": "deliberate", "effort": "high"}
     limits = {"max_prompt_bytes": 65536, "max_concurrency": 4, "tool_results": {"root/measure": fixture},
-              "max_leaf_tokens": 32, "model_revision": "frozen-model"}
+              "max_leaf_tokens": 32, **deployment}
     route = "replay"
     monkeypatch.setattr(job_tool, "_runner", lambda *_: pytest.fail("Replay dispatched a Job"))
 
@@ -4430,9 +4431,11 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
         if request["instance"] == "root/review":
             assert output["handle"]["uid"] in request["prompt"]
         model_result = {} if fail_review and request["instance"] == "root/review" else result
-        return {"response": model_result, "model_revision": request["model_revision"], "tokens": 3}
+        assert all(request[key] == value for key, value in deployment.items())
+        return {"response": model_result, **deployment, "tokens": 3}
 
     budget = ObserverBudget(time.monotonic() + 60, 256)
+    budget.pin_deployment(deployment)
     checked = workflows.inspect_manifest(manifest, material=True)
     replay_request = replay.ReplayRequest(budget, limits)
     if fail_review:

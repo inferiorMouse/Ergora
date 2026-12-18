@@ -7,6 +7,7 @@ import re
 import secrets
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1358,7 +1359,9 @@ def test_cli_and_http_bind_the_same_present_start_overrides(autopilot_console, m
     values = {"profile": "demo", "mode": "text-only", "max_concurrency": 3, "inactivity_timeout_seconds": 17,
               "leaf_skills": {"root/review": ["evidence"]}, "human_gates": ["final_accept"]}
     assert client.post("/api/autopilot/runs", json={**values, "advance": True}).status_code == 200
-    assert bound[0] == bound[1] and bound[0].auto_advance
+    # Only the terminal streams pre-dispatch advice to stderr.
+    assert callable(bound[0].on_event) and bound[1].on_event is None
+    assert replace(bound[0], on_event=None) == bound[1] and bound[0].auto_advance
     assert client.post("/api/autopilot/runs", json={**values, "auto_accept": False}).status_code == 200
     assert bound[-1].auto_accept is False and bound[-1].auto_advance is False
     assert bound[0].auto_accept is None

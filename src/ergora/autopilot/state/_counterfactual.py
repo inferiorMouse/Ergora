@@ -21,6 +21,10 @@ _FIELDS = ("check_id", "subject_digest", "round", "status", "exit_code", "writer
            "product_inventory_sha256", *IDENTITY)
 
 
+class CheckFailed(ValueError):
+    """A negative result on this writer attempt can only be repaired by revision."""
+
+
 def scope(run: dict, writer: dict, command: dict | None) -> dict:
     """Use only the verified capture of this attempt and the admitted detached verifier."""
     path = writer["path"]
@@ -35,7 +39,9 @@ def scope(run: dict, writer: dict, command: dict | None) -> dict:
     if not command or command["isolation"] != "detached-worktree":
         raise ValueError("A detached-worktree packaging check is required")
     if not acceptance.producer_acceptance_passed(capture, command, path):
-        raise ValueError("Detached package acceptance failed")
+        if check.get("executed") is True:
+            raise CheckFailed("Detached package acceptance failed")
+        raise ValueError("Detached package acceptance was unavailable")
     if not sha256(check.get("workspace_sha256")) or not sha256(check.get("product_inventory_sha256")):
         raise ValueError("Detached acceptance lacks a workspace or product inventory digest")
     return {"run_id": run["run_id"], "round": run["round"], "leaf": path, "attempt": node["last_run_id"],

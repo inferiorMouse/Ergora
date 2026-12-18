@@ -923,7 +923,7 @@ def test_duplicate_terminal_notifications_preserve_all_local_revisions(memories)
 
 
 @pytest.mark.parametrize("outcome", ["claim", "unsupported", "abstain", "uncited", "timeout", "over-budget", "drift", "source-replaced"])
-def test_one_metered_reflection_with_both_passes(memories, outcome):
+def test_metered_reflection_selects_only_the_verified_fact_or_abstains(memories, outcome):
     from ergora.improvement import lessons
     from ergora.improvement.rsi_policy import ObserverBudget
 
@@ -945,9 +945,12 @@ def test_one_metered_reflection_with_both_passes(memories, outcome):
                              "selected_fact": None if outcome == "abstain" else request["signal"]["category"]}}
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda _: lessons.distill_lessons(memories, evidence, budget=budget, send=send, recheck=recheck), range(2)))
-    assert len(calls) == 1
-    assert len(calls[0]["passes"]) == 2 and calls[0]["mode"] == "read-only"
-    assert 0 < calls[0]["timeout_seconds"] <= 120 and calls[0]["max_total_tokens"] == 100
+    request, = calls
+    assert request["mode"] == "read-only" and request["snapshot"] == evidence["snapshot"]
+    assert request["signal"]["source"] == evidence["signals"][0]["source"]
+    assert request["response_contract"] == {"evidence_sha256": evidence["evidence_sha256"],
+                                            "selected_fact": [evidence["signals"][0]["category"], None]}
+    assert 0 < request["timeout_seconds"] <= 120 and request["max_total_tokens"] == 100
     assert sum(row["status"] == "recorded" for row in results) == (outcome == "claim")
     if outcome in {"abstain", "uncited", "unsupported", "timeout", "over-budget"}:
         assert all(row["reason"] == "synthesis-unconfirmed" for row in results)

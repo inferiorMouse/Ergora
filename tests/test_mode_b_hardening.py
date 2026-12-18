@@ -1733,6 +1733,8 @@ def test_workspace_writer_reservation_arithmetic(remaining, hard, downstream, co
 def test_workspace_writer_budget_reaches_prompt_ticket_and_invocation(campaign, monkeypatch, workflow, done, verification):
     state, workspace, config = campaign
     config.update(workflow=workflow, budget={"wall_seconds": 2400, "leaf_timeout_seconds": 60})
+    if workflow == "template-forge":
+        config.pop("routing")  # Preserve the preset's independent writer and auditor families.
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     directory = _store.run_dir(state, run["run_id"])
     now = 10.0
@@ -1968,6 +1970,7 @@ def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_st
 
     options = engine.StartOptions(leaf_runner=runner)
     if workflow == "template-forge":
+        config.pop("routing")
         options = replace(options, acceptance_command=forge_host.command, counterfactual_provider=forge_host)
     finished = engine.start_run(state, raw_config=config, options=options)
     directory, run = _store.load_run_state(State(state.root), finished["run_id"])

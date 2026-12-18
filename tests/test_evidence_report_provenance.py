@@ -1,6 +1,7 @@
 """Resolving citations is independent of the evidence-report-v1 acceptance contract."""
 
 import json
+import subprocess
 from copy import deepcopy
 
 import pytest
@@ -149,11 +150,12 @@ def test_standalone_cli_only_credits_original_task_and_ignores_untrusted_envelop
 
 
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
-@pytest.mark.parametrize("case", ["valid", "mixed", "empty", "ungranted"])
+@pytest.mark.parametrize("case", ["valid", "mixed", "empty", "ungranted", "digest", "ambiguous"])
 def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypatch, case):
     repo = tmp_path / "subject"
     code = "a = 1\nb = 2\n"
-    commit = init_git_repo(repo, {"model.py": code, "other.py": "other"})
+    commit = init_git_repo(repo, {"model.py": code, "other.py": code})
+    blob_oid = subprocess.check_output(["git", "rev-parse", f"{commit}:model.py"], cwd=repo, text=True).strip()
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)
     log = tmp_path / "confidential.log"
@@ -164,15 +166,22 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
     supplied = [_citation(evidence["uri"], evidence["sha256"]), _citation("operator-evidence/0001"),
                 _citation("sha256:" + evidence["sha256"]), _citation(log.name),
                 _citation(f"{commit}:model.py", sha256_bytes(code.encode())),
+                _citation("model.py", blob_oid),
                 _citation("repo/model.py", sha256_bytes(code.encode())),
                 _citation("context/0000", sha256_bytes(trace.read_bytes()))]
+    paths = ["model.py"]
     if case == "mixed":
         supplied = [supplied[0], _citation(log.name, sha256_bytes(b"stale"))]
     if case == "empty":
         supplied = []
     if case == "ungranted":
         supplied = [_citation(f"{commit}:other.py"), _citation("repo/other.py"), _citation("https://docs.invalid/")]
-    status = "verified_refs" if case == "valid" else "unverified"
+    if case == "digest":
+        supplied = [_citation(sha256_bytes(code.encode()))]
+    if case == "ambiguous":
+        paths.append("other.py")
+        supplied = [_citation("sha256:" + sha256_bytes(code.encode())), _citation("repo/model.py", blob_oid)]
+    status = "verified_refs" if case in ("valid", "digest") else "unverified"
     reply = {"summary": "Observations", **report_document(sources=supplied)}
     calls = []
 
@@ -183,7 +192,7 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     config = {"project": "demo", "workflow": "evidence-report", "goal": "Report", "mode": "task-mcp",
-              "auto_accept": case != "valid", "inputs": {"repo_view": {"commit": commit, "paths": ["model.py"]},
+              "auto_accept": case != "valid", "inputs": {"repo_view": {"commit": commit, "paths": paths},
                                              "context_files": ["trace"]}}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(evidence_files=(log,)))
     if case == "valid":
@@ -203,6 +212,9 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
         assert assessment["unresolved_sources"] == [{"index": 1, "reason": "identity_mismatch"}]
     if case == "ungranted":
         assert not assessment["resolved_sources"]
+    if case == "ambiguous":
+        assert assessment["resolved_sources"] == [{"index": 1}]
+        assert assessment["unresolved_sources"] == [{"index": 0, "reason": "ambiguous"}]
     commit_files(repo, "Move HEAD", {"model.py": "a = 3\n"})
     trace.unlink()
     log.unlink()
@@ -247,10 +259,16 @@ def test_report_distinguishes_excerpt_from_whole_file_and_declared_aliases(tmp_p
     excerpt = f"{oid}:code.txt#L2-L2"
     refs = [_citation(excerpt, sha256_bytes(b"visible")), _citation("notes", sha256_bytes(b"note")),
             _citation("proof", sha256_bytes(log.read_bytes())), _citation(excerpt, sha256_bytes(contents.encode())),
-            _citation("fake"), _citation(f"{oid}:code.txt")]
+            _citation("fake"), _citation(f"{oid}:code.txt"), _citation("task", sha256_bytes(b"Read notes")),
+            _citation("goal", sha256_bytes(b"Report"))]
     reply = {"summary": "Results", **report_document(sources=refs)}
-    monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, reply))
-    inputs = {"extra": {"report_sources": [{"aliases": ["fake"], "sha256": "a" * 64}]},
+
+    def command(self, request):
+        assert sha256_bytes(b"visible") in request.prompt and sha256_bytes(contents.encode()) in request.prompt
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    inputs = {"task_text": "Read notes", "extra": {"report_sources": [{"aliases": ["fake"], "sha256": "a" * 64}]},
               "context_files": ["notes"], "source_excerpts": [{"path": "code.txt", "start_line": 2, "end_line": 2}]}
     config = {"project": "demo", "workflow": "evidence-report", "goal": "Report", "auto_accept": True,
               "inputs": inputs, "mode": "text-only"}
@@ -261,7 +279,7 @@ def test_report_distinguishes_excerpt_from_whole_file_and_declared_aliases(tmp_p
     cold, = engine.inspect_run(State(state.root, read_only=True), run["run_id"])["acceptance_report"]["leaf_results"]
     assert evidence_report.provenance(live) == evidence_report.provenance(cold)
     assert cold["evidentiary_status"] == "unverified"
-    assert [item["index"] for item in cold["resolved_sources"]] == [0, 1, 2]
+    assert [item["index"] for item in cold["resolved_sources"]] == [0, 1, 2, 6, 7]
     assert [item["index"] for item in cold["unresolved_sources"]] == [3, 4, 5]
     mutate_run(state, run["run_id"], lambda doc: doc["initial_context"]["source_excerpts"][0].update(text=contents))
     with pytest.raises(ValueError):

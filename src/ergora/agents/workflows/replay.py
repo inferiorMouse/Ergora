@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ergora.agents.workflows import graph_bindings, graph_inputs
-from ergora.definitions import agents
+from ergora.definitions import agents, workflows
 from ergora.graph import kernel
 from ergora.storage.assets import canonical_sha256
 
@@ -81,8 +81,7 @@ class _Replay:
         if self.frame.active and self.budget.tokens < self.limits["max_leaf_tokens"]:
             # Settlement returns the unspent part of each active reservation to this budget.
             return kernel.Reservation()
-        evidence = {dep: self.frame.completed[dep]["result"] for dep in self.deps[path] if dep in self.fixtures}
-        task = {"task": ports["task"], "tool_results": evidence} if evidence else ports["task"]
+        task = workflows.replay_task(ports, self.deps[path], self.frame.completed, self.fixtures)
         task_bytes = graph_inputs.bounded_json(task, self.prompt_limit)
         request, prompt = self.compiler.compile(path, task_bytes)
         payload = {"operation": "replay-leaf", "agent": node["ref"], "instance": path, "prompt": prompt.decode(),

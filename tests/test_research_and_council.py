@@ -8,6 +8,7 @@ from fixtures.autopilot_support import prepare_review_inputs
 from fixtures.git_support import commit_files, init_git_repo
 
 from ergora._paths import DATA_ROOT
+from ergora.agents.repository import repo_views
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.inputs import _receipt_inputs, _views
 from ergora.autopilot.state import _projections, _store
@@ -278,6 +279,9 @@ def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project)
         engine.start_run(state, raw_config={"project": "example", "goal": "Check", "workflow": "ergora-design-council",
                                           "routing": routing}, options=engine.StartOptions(leaf_runner=fail))
     assert not calls and "gemini" in str(error.value)
+    with pytest.raises(ValueError) as error:
+        engine.start_run(state, raw_config=_forge(state, routing=routing), options=engine.StartOptions(leaf_runner=fail))
+    assert not calls and "gemini" in str(error.value)
 
 
 @pytest.mark.usefixtures("supported_headless_preflight")
@@ -459,8 +463,11 @@ def test_forge_recommendation_is_visible_before_spend_and_silent_on_minor_edits(
     preview = json.loads(capsys.readouterr().out)
     assert preview["public_research"] and preview["with_design_council"] and not preview["diagnostics"]
     assert not research.listing(state, "example")["runs"]
-    assert not engine.preview_start(state, raw_config=_forge(state, goal="Fix a typo in the new workflow"))["diagnostics"]
-    for goal in ("Change topology to use a join", "Redesign authorization and isolation", "重新设计验证与验收"):
+    for goal in ("Fix a typo in the new workflow", "Change wording about verification", "Add a workflow README",
+                 "修改验证文案"):
+        assert not engine.preview_start(state, raw_config=_forge(state, goal=goal))["diagnostics"]
+    for goal in ("Change topology to use a join", "Redesign authorization and isolation", "重新设计验证与验收",
+                 "Add a verification stage", "Change the writer permissions"):
         assert engine.preview_start(state, raw_config=_forge(state, goal=goal))["diagnostics"] == advice
 
 
@@ -479,14 +486,30 @@ def test_identical_skills_are_allowed_but_different_critic_grants_are_rejected_b
 @pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")
 def test_web_free_composition_revises_without_rerunning_discovery(council_project, monkeypatch, forge_host):
     state = council_project
+    repo = Path(state.project("example")["repo"])
+    oid = commit_files(repo, "Another file", {"ungranted.txt": "Private context"})
+    view = {"commit": oid, "paths": ["README.md"]}
     dispatches = _native_proposals(monkeypatch)
     opts = engine.StartOptions(with_design_council=True, acceptance_command=forge_host.command,
                                counterfactual_provider=forge_host)
-    run = engine.start_run(state, raw_config=_forge(state, auto_accept=False), options=opts)
+    with pytest.raises(ValueError):
+        stale = {**view, "commit": "0" * len(oid)}
+        engine.start_run(state, raw_config=_forge(state, inputs={"repo_view": stale}), options=opts)
+    assert not dispatches
+    run = engine.start_run(state, raw_config=_forge(state, inputs={"repo_view": view}, auto_accept=False), options=opts)
     assert run["pending_decision"]["kind"] == "final_acceptance"
     handoff = run["admission"]["writer_handoff"]
     assert not handoff["web_material_used"] and not handoff["requires_inspection"]
+    opening = engine.inspect_run(state, handoff["run_id"])
+    for critic in opening["leaves"]:
+        _, grant = _views.leaf_read_grants(_store.run_dir(state, opening["run_id"]), opening, critic, verify=True)
+        assert grant and grant["commit"] == oid and repo_views.repo_view_inventory_paths(grant) == view["paths"]
     dispatches.clear()
+    dispute = {"category": "correctness", "claim": "Check scope", "references": ["ungranted.txt#L1"]}
+    with pytest.raises(ValueError):
+        engine.start_run(state, raw_config=_forge(state, inputs={"repo_view": view}), options=engine.StartOptions(
+            with_design_council=True, council_round_one=Path(opening["design_dossier"]["path"]), council_disputes=(dispute,)))
+    assert not dispatches
     run = engine.decide_run(state, run["run_id"], "revise", engine.DecisionOptions(
         note="Recheck the same package", expected_decision_id=run["pending_decision"]["decision_id"],
         counterfactual_provider=forge_host))

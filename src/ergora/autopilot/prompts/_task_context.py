@@ -18,6 +18,7 @@ from ergora.autopilot.state import _projections, _records
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
+from ergora.definitions import evidence_report
 from ergora.definitions.graph_contracts import has_workspace_writer_ancestor
 from ergora.improvement import lessons, shared_cases
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -55,7 +56,7 @@ def _transitive_workspace_ancestors(
     return ordered
 
 
-def _render_source_excerpt_lines(excerpts: list[dict[str, Any]]) -> list[str]:
+def _render_source_excerpt_lines(excerpts: list[dict[str, Any]], *, report: bool = False) -> list[str]:
     lines: list[str] = []
     for item in excerpts:
         start = int(item["start_line"])
@@ -66,6 +67,7 @@ def _render_source_excerpt_lines(excerpts: list[dict[str, Any]]) -> list[str]:
             f"Source Excerpt ({item['path']} L{start}-L{end}):",
             f"Source-Commit: {item['source_commit']}",
             f"File-SHA-256: {item['file_sha256']}",
+            *([f"Excerpt-SHA-256: {hashlib.sha256(item['text'].encode()).hexdigest()}"] if report else []),
             *numbered,
             "End Source Excerpt",
         ])
@@ -308,7 +310,8 @@ def _projected_tail_context_lines(
     ctx = run["initial_context"]
     projection = _projections.effective_run_projection(run, leaf)
     lines: list[str] = []
-    lines.extend(_render_source_excerpt_lines(_projections.visible_source_excerpts(run, leaf, projection)))
+    lines.extend(_render_source_excerpt_lines(_projections.visible_source_excerpts(run, leaf, projection),
+                                              report=evidence_report.is_evidence_report_leaf(leaf)))
     if leaf.get("role") == "reviewer" and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL:
         ws_receipts = _settled_workspace_receipts_for_leaf(run, leaf, dispatch_round=dispatch_round)
         if hints := _projections.reviewer_hygiene(run, leaf, ws_receipts):
@@ -360,7 +363,8 @@ def diagnostic_evidence_refs(run: dict, leaf: dict, original: _agent_receipts.Ve
                 refs.update((name, hashlib.sha256(item["text"].encode()).hexdigest()))
     for item in ctx.get("source_excerpts", ()):
         if (not projection.strip_source_excerpts and _projections.attachment_visible_for_leaf(run, leaf, item["path"], projection=projection)
-                and _task_bytes(_render_source_excerpt_lines([item])) in original.task):
+                and _task_bytes(_render_source_excerpt_lines([item], report=evidence_report.is_evidence_report_leaf(leaf)))
+                in original.task):
             refs.add(f"{item['path']} L{item['start_line']}-L{item['end_line']}")
     return refs
 

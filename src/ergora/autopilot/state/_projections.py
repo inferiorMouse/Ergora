@@ -933,7 +933,8 @@ def report_inline_sources(run: dict, leaf: dict, *, inline_evidence: bool) -> li
         entries.extend(item for item in context["context_files"] if "handle" not in item)
     if inline_evidence and not projection.strip_operator_evidence:
         entries.extend(context.get("evidence_files", ()))
-    records = []
+    records = [{"aliases": aliases, "sha256": sha256_bytes(context[key].encode())}
+               for key, aliases in (("goal", ["goal"]), ("task_text", ["task", "task_text"])) if context.get(key)]
     for item in entries:
         if attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
             name = item.get("source") or item["name"]

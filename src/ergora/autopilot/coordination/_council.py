@@ -23,10 +23,14 @@ from ergora.storage.state import State
 RECOMMENDATION = "design_council_recommended"
 _NEW_WORK = re.compile(
     r"(?:^\s*new\b|\b(?:create|build|design|add|introduce)\b)\s+(?:[\w-]+\s+){0,3}workflows?\b"
+    r"(?!\s+(?:docs?|documentation|README|description|example|comments?|wording)\b)"
     r"|\b(?:change|redesign|rework|replace|restructure|revise|split|merge|parallelize|add|remove)\b"
-    r"[^.\n]*?\b(?:topology|authority|permissions?|isolation|verification|verifier|approval|stages?|leaves|DAG)\b"
-    r"|\b(?:authority|permissions?|isolation|verification|topology)\s+(?:redesign|changes?|migration|overhaul)\b"
-    r"|(?:新增|新建|设计|创建).{0,12}工作流|(?:调整|修改|重构|重新设计|变更).{0,12}(?:拓扑|权限|隔离|验证|验收)",
+    r"\s+(?:(?:the|a|an|new|workflow|writer|agent|review|reviewer|host|execution|and|or)\s+)*"
+    r"(?:topology|authority|authorization|permissions?|isolation|verification|verifier|approval|stages?|leaves|leaf|DAG)\b"
+    r"(?!\s+(?:docs?|documentation|README|description|example|comments?|wording|label|message)\b)"
+    r"|\b(?:authority|authorization|permissions?|isolation|verification|topology)\s+(?:redesign|changes?|migration|overhaul)\b"
+    r"|(?:新增|新建|设计|创建).{0,12}工作流(?!文案|文档|说明)"
+    r"|(?:调整|修改|重构|重新设计|变更)(?:工作流|作者|审查者|执行|的)*(?:拓扑|权限|隔离|验证|验收)(?!文案|文档|说明)",
     re.IGNORECASE,
 )
 
@@ -41,7 +45,7 @@ def recommendation(config: dict, *, dossier: bool = False, task_file: dict | Non
              "message": "Consider --with-design-council for independent proposals before authoring this workflow change."}]
 
 
-def _disputes(state: State, prior: dict, items: tuple[dict, ...]) -> list[dict]:
+def _disputes(state: State, prior: dict, items: tuple[dict, ...], paths: list[str] | None) -> list[dict]:
     """An exchange can quote disputed claims and cite sources, never forward whole peer responses."""
     if not items:
         raise ValueError("A second council round requires disputed claims")
@@ -58,7 +62,10 @@ def _disputes(state: State, prior: dict, items: tuple[dict, ...]) -> list[dict]:
             if ref in refs:
                 continue
             path, _, anchor = ref.partition("#L")
-            text, _ = _sources._read_committed_blob(repo, prior["repo_oid"], assets.relative_input_path(path))
+            path = assets.relative_input_path(path)
+            if paths is not None and not any(path == p or path.startswith(p + "/") for p in paths):
+                raise ValueError("Disputed claim reference is outside the council repository grant")
+            text, _ = _sources._read_committed_blob(repo, prior["repo_oid"], path)
             if anchor and (not anchor.isdecimal() or not 1 <= int(anchor) <= len(text.splitlines())):
                 raise ValueError("Disputed claim reference is outside the frozen source")
     return list(items)
@@ -76,7 +83,7 @@ def _prepare_round(state, stub, opts, staging):
     attachment = None
     if prior_file := opts.council_round_one:
         prior = _dossier.read_opening(state, config["project"], prior_file)
-        disputes = _disputes(state, prior, opts.council_disputes)
+        disputes = _disputes(state, prior, opts.council_disputes, config["inputs"].get("repo_view", {}).get("paths"))
         ref = {k: prior[k] for k in ("run_id", "dossier_sha256", "repo_oid")}
         meta.update(prior=ref, disputed_claims=disputes)
         attachment = {"round": 2, "disputed_claims": disputes, "source_trust": prior["source_trust"],
@@ -100,7 +107,7 @@ def _critic_config(config, remaining, council):
     """Inherit facts, constraints and routing ceilings, excluding the writer's authority and controls."""
     routing = {k: v for k, v in config["routing"].items() if k in ("allowed_backends", "codex_config", "backend_configs")}
     inputs = {k: v for k, v in config["inputs"].items()
-              if k in ("task_text", "task_file", "context_files", "source_excerpts", "extra", "problem_brief")}
+              if k in ("task_text", "task_file", "context_files", "source_excerpts", "extra", "problem_brief", "repo_view")}
     budget = profiles.declared_budget(config["budget"])
     budget.update(wall_seconds=remaining, max_rounds=1)
     if budget.get("leaf_timeout_seconds"):
@@ -121,6 +128,8 @@ def _compose(state, config, opts, launch, council):
     prior = opts.council_round_one
     repo = Path(config.get("workspace_dir") or state.project(config["project"])["repo"])
     oid = worktree.git_head(repo)
+    if config["inputs"].get("repo_view", {}).get("commit", oid) != oid:
+        raise ValueError("The council repository grant differs from the Forge workspace baseline")
     remaining = config["budget"]["wall_seconds"]
     while True:
         options = StartOptions(

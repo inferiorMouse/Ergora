@@ -902,16 +902,8 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
         raise ValueError("Workspace-backed evaluation needs an actual workspace writer")
     composition = checked["composition"]
     contracted = [path for path, leaf in leaves.items() if findings.is_engineering_review_leaf(leaf)]
-    reports = [path for path, leaf in leaves.items() if evidence_report.is_evidence_report_leaf(leaf)]
     providers = (retrospectives.port_providers(composition, include_optional=True)
-                 if contracted or reports or not producers or "pairs" in spec else {})
-    if reports:
-        by_path = {node["path"]: node for node in nodes}
-        for path in reports:
-            outputs = [fields[0] for (fields, _, port), source in providers.items()
-                       if source == path and port == "result" and len(fields) == 1]
-            root_input = kernel.root_input_port(leaves[path], by_path, "task")
-            leaves[path] = {**leaves[path], "report_outputs": outputs, "report_input": root_input}
+                 if contracted or not producers or "pairs" in spec else {})
     if contracted:
         # As in standalone review, keep the compiled agent instances, including each response_contract.
         review_run = {"workflow": _review_workflow(composition), "leaves": list(leaves.values())}
@@ -945,19 +937,31 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
     return leaves, reviews, tools, producer_path
 
 
-def _report_inputs(case: dict, leaves: dict) -> dict:
-    """Data-only replay delivers the forwarded task as compact JSON, with no implicit filesystem access."""
+def _report_inputs(composition: dict, plan: kernel.RoundPlan, frame: kernel.RoundFrame, tools: dict) -> dict:
+    """Rebuild the actual compact JSON task from checked ports, including nested scopes and tool results."""
+    reports = {p for p, node in plan.nodes.items() if node["kind"] == "agent" and evidence_report.is_evidence_report_leaf(node)}
+    if not reports:
+        return {}
+
+    def ports(path: str) -> dict:
+        if path == "root":
+            return frame.inputs
+        node = plan.nodes[path]
+        parent = node["parent"]
+        return kernel.resolve_ports(parent, ports(parent), node["inputs"], frame.completed)
+
     inputs = {}
-    for leaf in leaves.values():
-        if key := leaf.get("report_input"):
-            task = effective_input(case)[key]
+    dependencies = plan.leaf_dependencies()
+    for (fields, _, port), path in retrospectives.port_providers(composition, include_optional=True).items():
+        if path in reports and port == "result" and len(fields) == 1:
+            task = workflows.replay_task(ports(path), dependencies[path], frame.completed, tools)
             data = json.dumps(task, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-            for port in leaf["report_outputs"]:
-                inputs[port] = {"task": hashlib.sha256(data).hexdigest()}
+            inputs[fields[0]] = {"task": hashlib.sha256(data).hexdigest()}
     return inputs
 
 
-def _case_measurement(observation, case, graph, limits, latency, *, host_receipts: Mapping[str, str] | None = None) -> dict:
+def _case_measurement(observation, case, graph, limits, latency, *, host_receipts: Mapping[str, str] | None = None,
+                      report_inputs: dict | None = None) -> dict:
     leaves, reviews, tools, producer_path = graph
     attempts = observation["leaves"]
     if observation["status"] != "completed" or attempts.keys() != leaves.keys():
@@ -990,8 +994,7 @@ def _case_measurement(observation, case, graph, limits, latency, *, host_receipt
         if checks := host.get("host_checks"):
             measurements["counterfactual"] = forge.winning_comparison(checks[forge.COUNTERFACTUAL_CHECK])
         receipts = forge.ExecutionReceipts(observation["workspace"]["after"], case_input_sha256(case["input"]), host_receipts or {})
-    reports = _report_inputs(case, leaves)
-    required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements, report_inputs=reports,
+    required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements, report_inputs=report_inputs,
                                                  interpreted=interpreted, receipts=receipts)
     if not all(required):
         reason = reason or required_failure or "Required end-to-end outputs failed"
@@ -1001,7 +1004,7 @@ def _case_measurement(observation, case, graph, limits, latency, *, host_receipt
             or any(type(cost) is not int or not 0 < cost <= limits["max_leaf_tokens"] for cost in costs)
             or type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0):
         raise ValueError("Incomplete graph cost, prompt or timing records")
-    quality, unsafe = _output_matches(outputs, case["quality"], host=host, measurements=measurements, report_inputs=reports,
+    quality, unsafe = _output_matches(outputs, case["quality"], host=host, measurements=measurements, report_inputs=report_inputs,
                                      interpreted=interpreted, receipts=receipts)
     if sources := measurements.pop("sources", {}):
         identities: set[tuple[str, str]] = set()
@@ -1026,6 +1029,11 @@ def _metrics(rows: list[dict]) -> dict:
 
 def workspace_digest(path: Path) -> str:
     """Bind every file, mode and empty directory, including the isolated checkout's Git metadata."""
+    return _workspace_digests(path)[0]
+
+
+def _workspace_digests(path: Path) -> tuple[str, str]:
+    """Bind the physical checkout and the files seen by detached acceptance in one walk."""
     # Bundle inventories forbid .git. A workspace may contain one local repository at its root.
     files, dirs = {}, []
     remaining = assets.MAX_TREE_BYTES
@@ -1052,7 +1060,12 @@ def workspace_digest(path: Path) -> str:
                     files[relative] = {"sha256": hashlib.sha256(raw).hexdigest(), "executable_bits": opened.st_mode & 0o111}
 
     visit(path, 0)
-    return assets.canonical_sha256([assets.manifest_digest(files), sorted(dirs)])
+    checkout = assets.canonical_sha256([assets.manifest_digest(files), sorted(dirs)])
+    # Detached materialization contains only Git paths, modes and blob bytes. The full
+    # checkout digest above still detects changes to the index, configuration and empty dirs.
+    detached = {name: ("100755" if item["executable_bits"] else "100644", item["sha256"])
+                for name, item in files.items() if not name.startswith(".git/")}
+    return checkout, assets.canonical_sha256(detached)
 
 
 class RunnerUnavailable(ValueError):
@@ -1152,10 +1165,11 @@ class WorkspaceRunner:
             if workspace_digest(work) != digest:
                 raise ValueError("Workspace changed during isolated capture")
             observation = deepcopy(self.execute(checked, deepcopy(inputs), work, budget, {**limits, "state": home}))
-            candidate = workspace_digest(work)
+            candidate, detached = _workspace_digests(work)
             workspace = {"before": digest, "after": candidate, "requested": requested, "effective": effective}
             if counterfactual:
                 workspace["head"] = _workspace_head(work)
+                workspace["detached_sha256"] = detached
             budget.remaining(require_tokens=False)
             evidence = deepcopy(self.grade(work, inputs))
             if not isinstance(evidence, dict):
@@ -1207,7 +1221,8 @@ def _host_evidence(observation, case, leaves, limits):
             product = observation["leaves"][writer].get("product_inventory_sha256")
             archive_sha = observation["leaves"][path].get("archive_sha256")
             if (not isinstance(check, dict) or check.get("check_id") != name or check.get("status") != "passed"
-                    or check.get("subject_digest") != workspace.get("head") or check.get("workspace_sha256") != workspace["after"]
+                    or check.get("subject_digest") != workspace.get("head")
+                    or not check.get("workspace_sha256") or check["workspace_sha256"] != workspace.get("detached_sha256")
                     or not attempt or check.get("writer_leaf") != writer or check.get("writer_attempt") != attempt
                     or not product or check.get("writer_product_inventory_sha256") != product
                     or not observation.get("run_id") or check.get("run_id") != observation["run_id"]
@@ -1217,7 +1232,7 @@ def _host_evidence(observation, case, leaves, limits):
     return evidence
 
 
-def _check_output_bindings(checked: dict, case: dict, observation: dict) -> None:
+def _check_output_bindings(checked: dict, case: dict, observation: dict) -> dict:
     """Rebuild public ports from the recorded leaves using the execution kernel's join semantics."""
     completed = {path: {"result": leaf["result"]} for path, leaf in observation["leaves"].items()}
     for path, tool in observation.get("tools", {}).items():
@@ -1225,9 +1240,11 @@ def _check_output_bindings(checked: dict, case: dict, observation: dict) -> None
             raise ValueError("Frozen tool result differs from its receipt")
         completed[path] = {"result": tool["result"]}
     frame = kernel.RoundFrame(effective_input(case), 1, completed)
-    frame.progress(kernel.RoundPlan(checked["composition"]["instances"]))
+    plan = kernel.RoundPlan(checked["composition"]["instances"])
+    frame.progress(plan)
     if assets.canonical_sha256(frame.completed["root"]) != assets.canonical_sha256(observation["outputs"]):
         raise ValueError("Workflow outputs differ from their producer receipts")
+    return _report_inputs(checked["composition"], plan, frame, observation.get("tools", {}))
 
 
 def _needs_workspace(checked: dict) -> bool:
@@ -1334,11 +1351,11 @@ def workflow_replay(manifest: Path, spec: dict, scratch: Path, replay, budget, l
                 raise ValueError("Incomplete frozen tool replay")
             for path, fixture in fixtures.items():
                 observation["tools"][path]["result"] = fixture["result"]
-            _check_output_bindings(checked, case, observation)
+            reports = _check_output_bindings(checked, case, observation)
             observation.update(manifest_sha256=checked["digest"], input_sha256=case_input_sha256(effective_input(case)),
                                case_id=case["id"], case_sha256=case_input_sha256(case["input"]))
             receipts = replay.execution_receipts if isinstance(replay, WorkspaceRunner) else None
-            row = _case_measurement(observation, case, graph, limits, latency, host_receipts=receipts)
+            row = _case_measurement(observation, case, graph, limits, latency, host_receipts=receipts, report_inputs=reports)
             forge.record_measurements(seen_measurements, row.get("measurement_identities", ()))
             if row["cost"] != before - budget.tokens:
                 raise ValueError("Incomplete graph cost receipt")
@@ -1404,9 +1421,9 @@ def _measured_arm(directory: Path, arm: dict, checked: dict, spec: dict, limits:
             prompt = leaf["prompt"].encode()
             if len(prompt) != leaf["prompt_bytes"] or hashlib.sha256(prompt).hexdigest() != leaf["prompt_sha256"]:
                 raise ValueError("Leaf prompt differs from its receipt")
-        _check_output_bindings(checked, case, observation)
+        reports = _check_output_bindings(checked, case, observation)
         measured = _case_measurement(observation, case, graph, limits, row["latency"],
-                                     host_receipts=row.get("execution_receipts"))
+                                     host_receipts=row.get("execution_receipts"), report_inputs=reports)
         if measured != row:
             raise ValueError("Replay row differs from the original measured outputs")
         forge.record_measurements(measurements, measured.get("measurement_identities", ()))

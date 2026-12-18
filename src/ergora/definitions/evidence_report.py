@@ -495,10 +495,13 @@ def assess_report_sources(
     by_location: dict[str, set[int]] = {}
     by_id: dict[str, set[int]] = {}
     id_only = set()
-    pins = []
+    pins: list[set[str]] = []
     for index, (reference, record) in enumerate(_frozen_records(frozen_sources)):
         pin = _source_pin(record)
-        pins.append(pin)
+        identities = {"", pin} if pin is not None else set()
+        if identities and git_oid(record.get("git_object")):
+            identities.add(record["git_object"])
+        pins.append(identities)
         locations = _source_locations(record)
         if sha256(pin):
             locations.update((str(pin), f"sha256:{pin}"))
@@ -527,7 +530,7 @@ def assess_report_sources(
                 matches.append(ids)
         candidates = set.intersection(*matches) if matches else set()
         claimed = _source_pin(source)
-        matching_records = {i for i in candidates if pins[i] is not None and claimed in ("", pins[i])}
+        matching_records = {i for i in candidates if claimed in pins[i]}
         if len(matching_records) == 1:
             resolved.append({"index": position} if redact else source)
         else:

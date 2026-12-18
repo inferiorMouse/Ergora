@@ -155,6 +155,8 @@ def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, remainin
     command = _completion.load_admitted_acceptance_command(ctx.run_dir, run)
     subject = _counterfactual.scope(run, writer, command)
     current = _counterfactual.latest(run.get("host_check_receipts", []), subject)
+    if current and current.get("status") == "failed":
+        raise _counterfactual.CheckFailed("Counterfactual failed for this writer attempt")
     workspace = Path(run["config"]["workspace_dir"])
 
     def stopped():

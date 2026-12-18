@@ -1592,11 +1592,12 @@ class _RoundWindow:
         # and the trusted grader outside the coordinator lock, then fence the result.
         ctx = self.ctx
         started = measure_tick(ctx.clock)
-        check, error = None, None
+        check, error, failed = None, None, False
         try:
             check = _preverify.prepare_counterfactual(ctx, snapshot, auditor, _tickets.remaining_wall_seconds(snapshot, ctx))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             error = str(exc)
+            failed = isinstance(exc, _counterfactual.CheckFailed)
         with _store.state_lock(ctx.run_dir):
             run, batch, early = self._select_batch_locked(ready)
             if early is not None:
@@ -1613,9 +1614,10 @@ class _RoundWindow:
                     "archive_sha256", "comparison_manifest_sha256", "winner_arm", "comparative_verdict")}))
                 if check["status"] != "passed":
                     error = f"Counterfactual failed ({check['comparative_verdict']})"
+                    failed = True
             if error is not None:
                 changes.extend(_pauses.pause_at_leaf(ctx, run, auditor, kind="host_check_required", phase="before",
-                                                    check_failure=error, check_failed=check is not None))
+                                                    check_failure=error, check_failed=failed))
             _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
             if error is not None:
                 return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))

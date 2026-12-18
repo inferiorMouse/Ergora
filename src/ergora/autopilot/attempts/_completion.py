@@ -227,7 +227,7 @@ def verify_required_host_checks(run_dir: Path, run: dict, leaves: Sequence[dict]
 
 
 def verify_report_host_checks(run_dir: Path, run: dict, leaves: Sequence[dict], report: dict) -> None:
-    if ("writer_handoff" in run["admission"] or "writer_handoff" in report
+    if ("writer_handoff" in run.get("admission", {}) or "writer_handoff" in report
             or any(leaf.get("required_host_check") == _counterfactual.CHECK for leaf in leaves)):
         pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
         _provenance.check_independent_families(run, pins, directory=run_dir)

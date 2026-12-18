@@ -1502,6 +1502,12 @@ class _InputOptions(_RenderOptions, total=False):
     input_origin: str
 
 
+def replay_task(ports: dict, dependencies: list[str], completed: dict, tools: dict):
+    """Supply only frozen tools on this leaf's dependency edges, in manifest order."""
+    evidence = {dep: completed[dep]["result"] for dep in dependencies if dep in tools}
+    return {"task": ports["task"], "tool_results": evidence} if evidence else ports["task"]
+
+
 def _task_label(composition: dict, document: dict, evidence: tuple[OperatorEvidence, ...]) -> str:
     if document["input_origin"] == "operator-supplied":
         if evidence:

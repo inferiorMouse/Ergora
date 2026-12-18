@@ -3,6 +3,7 @@
 import json
 import secrets
 import shutil
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,8 @@ from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.improvement import evaluation, retrospectives, rsi_policy
 from ergora.improvement import template_forge_eval as forge
 from ergora.review import findings, tiering
+from ergora.storage import blobs
+from ergora.storage.state import State
 
 _PINS = {"model_revision": "frozen-revision", "reasoning_mode": "deliberate", "effort": "high"}
 _POLICY = {"score_tolerance": 0, "latency_tolerance_seconds": 60, "max_leaf_tokens": 100}
@@ -1165,8 +1168,9 @@ def test_physical_execution_identity_is_rechecked_across_structural_arms_and_rep
 
 
 def _forge_certificates(host, candidate, head):
+    detached = {"value": ("100644", sha256_bytes((candidate / "value").read_bytes()))}
     scope = {"run_id": "run", "leaf": "root/author-and-pack", "attempt": "attempt", "round": 2,
-             "head": head, "workspace_sha256": evaluation.workspace_digest(candidate)}
+             "head": head, "workspace_sha256": canonical_sha256(detached)}
     plan = host(scope)
     for workload in ("dispatch", "other"):
         manifest = replace(plan.manifest, objective=workload)
@@ -1221,6 +1225,54 @@ def _certified_suite(name, runner):
     return spec
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Detached acceptance runs under Linux Landlock")
+@pytest.mark.usefixtures("supported_headless_preflight")
+def test_workspace_replay_consumes_the_ordinary_autopilot_archive(base, tmp_path, forge_host):
+    source, name = _preset(base, "template-forge")
+    fixture = tmp_path / "checkout"
+    init_git_repo(fixture, {"README.md": "frozen", "src/executable": "payload"})
+    evidence = {}
+
+    def execute(manifest, inputs, work, budget, limits):
+        state = State(limits["state"])
+        projects.create(state, "demo", work)
+        observed = _workspace_result(manifest, budget, limits["leaf_projections"])
+
+        def dispatch(request):
+            path = request["leaf"]["path"]
+            observed["leaves"][path]["agent_run_id"] = request["agent_run_id"]
+            return {"status": "succeeded", "result": observed["leaves"][path]["result"]}
+
+        run = engine.start_run(state, raw_config={
+            "project": "demo", "workflow": "template-forge", "workspace_dir": str(work), "auto_accept": True,
+            "goal": "Verify unchanged reuse",
+        }, options=engine.StartOptions(leaf_runner=dispatch, acceptance_command=forge_host.command,
+                                       counterfactual_provider=forge_host))
+        assert run["status"] == "completed", run.get("pending_decision")
+        auditor = "root/adversarial-stress-auditor"
+        check = run["acceptance_report"]["host_checks"][auditor]
+        capture = run["node_states"][check["writer_leaf"]]["workspace_receipt"]["acceptance_check"]
+        observed["leaves"][check["writer_leaf"]]["product_inventory_sha256"] = capture["product_inventory_sha256"]
+        observed["leaves"][auditor]["archive_sha256"] = check["archive_sha256"]
+        raw = blobs.get_blob(state, check["archive_sha256"])
+        evidence.update(counterfactual_archive=raw,
+                        host_checks={forge.COUNTERFACTUAL_CHECK: forge.replay_host_check(raw, key=forge_host.key)})
+        return {**observed, "round": run["round"], "run_id": run["run_id"]}
+
+    def grade(work, inputs):
+        return {"violations": [], "cost_micros": 0, "new_behavior": True, "protected_behavior": True,
+                "regressions": [], **evidence}
+
+    runner = evaluation.WorkspaceRunner({evaluation.workspace_digest(fixture): fixture}, execute, grade,
+                                        counterfactual_key=forge_host.key)
+    spec = _certified_suite(name, runner)
+    spec["cases"] = spec["cases"][:1]
+    result = _run(source, spec, tmp_path / "replay", runner)
+    assert result["complete"], result
+    case, = json.loads(Path(result["path"]).read_bytes())["cases"]
+    assert case["counterfactual"] == forge.winning_comparison(evidence["host_checks"][forge.COUNTERFACTUAL_CHECK])
+
+
 def test_workspace_certification_authenticates_the_dispatched_archive_live_and_cold(base, tmp_path, certified_workspace):
     source, name = _preset(base, "template-forge")
     checked = workflows.inspect_manifest(source, material=True)
@@ -1251,7 +1303,7 @@ def test_workspace_certification_authenticates_the_dispatched_archive_live_and_c
     record = tmp_path / "live/0/observed.json"
     observed = json.loads(record.read_bytes())
     assert observed["workspace"]["head"] == head
-    assert observed["workspace"]["after"] == receipt["workspace_sha256"]
+    assert observed["workspace"]["detached_sha256"] == receipt["workspace_sha256"]
     assert observed["host_observation"]["host_checks"] == dispatched["host_checks"]
     limits = {**evaluation.workflow_limits(spec, _LIMITS), "leaf_projections": observed["leaf_projections"]}
 
@@ -1259,7 +1311,12 @@ def test_workspace_certification_authenticates_the_dispatched_archive_live_and_c
         return evaluation._measured_arm(record.parents[1], {"live_sha256": result["ref"]}, checked, spec, limits)
 
     assert measure()["metrics"]["score"] == 1
-    for section, field, value in (("workspace", "head", "a" * 40), ("workspace", "after", "b" * 64),
+    original = record.read_bytes()
+    record.write_text(json.dumps({**observed, "workspace": {**observed["workspace"], "after": "b" * 64}}))
+    with pytest.raises(ValueError):
+        measure()
+    record.write_bytes(original)
+    for section, field, value in (("workspace", "head", "a" * 40), ("workspace", "detached_sha256", "b" * 64),
                                   (writer, "product_inventory_sha256", "f" * 64), (writer, "agent_run_id", "different"),
                                   (reviewer, "archive_sha256", "f" * 64),
                                   (None, "round", 3), (None, "run_id", "other")):
@@ -1466,6 +1523,55 @@ def test_tradeoff_between_two_losing_arms_cannot_veto_a_demonstrated_winner(winn
     arms[challenger] = {"error": "Missing evidence"}
     report = evaluation.assess_ablation(_POLICY, arms, [])
     assert not report["eligible"] and report["comparative_verdict"] == "inconclusive"
+
+
+def test_report_replay_credits_the_forwarded_task_and_only_its_frozen_tool_dependencies(base, tmp_path):
+    state, reviewer, _ = base
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    tool = {"id": "measure", "operation": "tool", "capability": "job.local",
+            "depends_on": [], "inputs": {"request": {"input": "task"}}}
+    child = {**wf.child("report", root), "depends_on": ["measure"],
+             "inputs": {"task": {"node": "measure", "output": "result"}}}
+    review = {**wf.leaf("inspect", reviewer), "depends_on": ["report"],
+              "inputs": {"task": {"node": "report", "output": "result"}}}
+    doc = wf.definition("reviewed-measurement", [tool, child, review])
+    doc["outputs"]["answer"] = {"node": "report", "output": "result"}
+    grant = wf.grant()
+    doc["permissions"]["shell"] = grant["permissions"]["shell"] = True
+    wf.imported(base, doc)
+    manifest = tmp_path / "manifest"
+    workflows.prepare_manifest(state.root, doc["id"], doc["version"], grant, manifest)
+    request, reading = {"input": 1}, {"count": 42}
+    result = {"artifacts": {"response": json.dumps(reading)}}
+    attempt = {"node": "root/measure", "receipt": {"capability": "job.local"},
+               "result": result, "output_sha256": canonical_sha256(result),
+               "resources": {"request_sha256": canonical_sha256(request)}}
+    spec = _suite(doc["id"])
+    delivered = {"task": reading, "tool_results": {"root/measure": reading}}
+    for case in spec["cases"]:
+        case["input"]["task"] = request
+        case["tool_receipts"] = {"root/measure": "original"}
+        case["quality"] = {"answer": {"oracle": "report", "required_sources": [canonical_sha256(delivered)]}}
+
+    def send(req, pin):
+        response = {"summary": "Review", "decision": "approve", "artifacts": {"response": "Reviewed"}}
+        if req["instance"] == "root/report/author":
+            assert json.dumps(delivered, separators=(",", ":")) in req["prompt"]
+            report = {"markdown": "Measurement", "html": "", "limitations": [],
+                      "sources": [{"id": "sample", "reference": "task", "identity": pin, "coverage": "count"}]}
+            response = {"summary": "Report", "artifacts": {"response": json.dumps(report)}}
+        return {"response": response, "tokens": 1, **_PINS}
+
+    for directory, pin, status in (("live", canonical_sha256(delivered), "verified_refs"),
+                                   ("other", canonical_sha256(request), "unverified")):
+        runner = _run_replay(lambda req, pin=pin: send(req, pin))
+        measured = evaluation.workflow_replay(manifest, spec, tmp_path / directory, runner,
+                                               rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
+                                               tool_attempts={"original": attempt})
+        assert measured["complete"], measured
+        rows = json.loads(Path(measured["path"]).read_bytes())["cases"]
+        assert all(row["reports"]["answer"]["evidentiary_status"] == status for row in rows)
+        assert all(measured["scores"]) == (status == "verified_refs")
 
 
 def test_tool_receipts_do_not_exempt_the_graph_from_output_verification(base, tmp_path):

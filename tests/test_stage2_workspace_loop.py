@@ -1707,6 +1707,38 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry, 
 
 
 @_LINUX_WORKSPACE
+@pytest.mark.parametrize("failure", ["packaging", "previous-comparison"])
+def test_forge_negative_results_cannot_be_retried_as_unavailable(workspace_project, forge_host, failure):
+    state, repo, head = workspace_project
+
+    def writer(req):
+        assert not req["leaf"].get("required_host_check")
+        if failure == "previous-comparison":
+            engine.record_host_check_receipt(state, req["run_id"], {
+                "check_id": "template-forge.counterfactual", "status": "failed", "round": 1,
+                "subject_digest": head, "writer_leaf": req["leaf"]["path"], "writer_attempt": req["agent_run_id"],
+            })
+        return {"status": "succeeded", "summary": "Delivered package"}
+
+    command = forge_host.command
+    if failure == "packaging":
+        command = {**command, "argv": [sys.executable, "-I", "-c", "raise SystemExit(1)"]}
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Verify reuse",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(max_rounds=2, leaf_runner=writer, acceptance_command=command,
+                                   counterfactual_provider=forge_host))
+    pending = run["pending_decision"]
+    assert pending["kind"] == "host_check_required" and pending["host_check_status"] == "failed"
+    assert "revise" in pending["options"] and not {"approve", "retry"}.intersection(pending["options"])
+    assert not forge_host.requests and not run.get("dispatched_host_checks_by_attempt")
+    for action in ("approve", "retry"):
+        with pytest.raises(ValueError):
+            engine.decide_run(state, run["run_id"], action, engine.DecisionOptions(
+                expected_decision_id=pending["decision_id"], leaf_runner=writer, counterfactual_provider=forge_host))
+
+
+@_LINUX_WORKSPACE
 def test_failed_forge_comparison_requires_revision_before_auditing(workspace_project, forge_host):
     state, repo, _ = workspace_project
     reviewed = []

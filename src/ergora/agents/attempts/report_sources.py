@@ -8,6 +8,7 @@ from ergora.agents.attempts import run_delivery
 from ergora.agents.mcp import resources
 from ergora.agents.mcp.view import ResourceView
 from ergora.definitions import evidence_report
+from ergora.identity import sha256
 from ergora.storage.state import State
 
 
@@ -30,24 +31,31 @@ def _scoped_records(view: ResourceView, references: set[str]) -> Iterator[dict]:
         aliases = [uri, f"{packet['commit']}:{path}", packet["git_object"]]
         if references.intersection([*aliases, packet["sha256"], "sha256:" + packet["sha256"]]):
             resources.packet_resource(packet)
-            yield {"aliases": aliases, "sha256": packet["sha256"]}
+            yield {"aliases": aliases, "sha256": packet["sha256"], "git_object": packet["git_object"]}
     repo = view.document.get("repo_view") or {}
+    # A digest-only locator must find *all* matching paths in the grant, independently
+    # of other citations. Ordinary URI/path lookups keep zero-copy reads lazy.
+    by_digest = any(sha256(ref.removeprefix("sha256:")) for ref in references)
+    digests: dict[str, str] = {}
     for uri, file in view.repo_files.items():
         path = uri.removeprefix("repo/")
         aliases = [uri, path]
         if path not in repo.get("overlay", {}):
             aliases.append(f"{repo['commit']}:{path}")
-        if "git_object" in file:
-            aliases.append(file["git_object"])
+        oid = file.get("git_object")
+        if oid:
+            aliases.append(oid)
         digest = file.get("sha256")
         if not digest:
-            if not references.intersection(aliases):
+            if not by_digest and not references.intersection(aliases):
                 continue
-            blob = resources.repo_resource(view.contents, uri)
-            if not isinstance(blob, resources._GitBlobResource):
-                raise ValueError("Frozen repository file has no content identity")
-            digest = blob.sha256
-        yield {"aliases": aliases, "sha256": digest}
+            if oid not in digests:
+                blob = resources.repo_resource(view.contents, uri)
+                if not isinstance(blob, resources._GitBlobResource) or not oid:
+                    raise ValueError("Frozen repository file has no content identity")
+                digests[oid] = blob.sha256
+            digest = digests[oid]
+        yield {"aliases": aliases, "sha256": digest, "git_object": oid}
 
 
 def assess(state: State, run: dict, prepared: dict, payload: dict, *, trusted_envelope: bool) -> dict:
@@ -77,9 +85,11 @@ def project_observation(state: State, observed: dict) -> None:
     if run["status"] != "succeeded" or not evidence_report.is_evidence_report_leaf(leaf):
         return
     trusted = run.get("trusted_report_envelope") is True
-    public = evidence_report.public_audience_from_input(
-        prepared["task"], prepared.get("leaf_envelope"), trusted_envelope=trusted)
     try:
+        public = evidence_report.public_audience_from_input(
+            prepared["task"], prepared.get("leaf_envelope"), trusted_envelope=trusted)
+        if not isinstance(result.get("document"), dict):
+            raise ValueError("Invalid report document")
         payload = evidence_report.validate_evidence_report_document(result["document"], public_audience=public)
         metadata = assess(state, run, prepared, payload, trusted_envelope=trusted)
     except (OSError, ValueError, RecursionError):
