@@ -14,16 +14,23 @@ from ergora.autopilot.prompts import _tasks
 from ergora.autopilot.state import _projections
 from ergora.execution import capabilities
 
+_MOUNTS = Path("/proc/mounts")
+_PARAMS = Path("/proc/driver/nvidia/params")
+_STATUS = Path("/proc/self/status")
 
-def _mounts(monkeypatch, table):
+
+def _mounts(monkeypatch, table, *, params=None, status=None):
+    files = {_MOUNTS: table, _PARAMS: params, _STATUS: status}
     reads = []
 
     def read(path, **kwargs):
-        assert path == Path("/proc/mounts")
         reads.append(path)
-        if isinstance(table, OSError):
-            raise table
-        return table
+        content = files.get(path)
+        if content is None:
+            raise FileNotFoundError(path)
+        if isinstance(content, OSError):
+            raise content
+        return content
 
     monkeypatch.setattr(capabilities, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(Path, "read_text", read)
@@ -42,7 +49,8 @@ def test_network_workspace_local_tmp_and_effective_path_frozen_for_cold_replay(m
     runner.parent.mkdir(parents=True)
     runner.touch()
     mount = str(workspace.resolve()).replace(" ", r"\040")
-    reads = _mounts(monkeypatch, f"root / overlay rw 0 0\nserver {mount} nfs rw 0 0\nscratch /tmp xfs rw 0 0")
+    reads = _mounts(monkeypatch, f"root / overlay rw 0 0\nserver {mount} nfs rw 0 0\nscratch /tmp xfs rw 0 0",
+                    params="RmProfilingAdminOnly: 1\n", status="CapEff:\t0000000000000000\n")
     calls = []
 
     def which(tool):
@@ -55,21 +63,74 @@ def test_network_workspace_local_tmp_and_effective_path_frozen_for_cold_replay(m
     monkeypatch.setattr(capabilities.shutil, "which", which)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     snapshot = capabilities.probe_host_workbench(workspace)
-    assert len(reads) == 1 and "sg" not in calls
+    assert reads == [_MOUNTS, _PARAMS, _STATUS] and "sg" not in calls
+    assert snapshot["profiler_counters"] == "admin-only"
     assert snapshot["tools"]["ast-grep"] and snapshot["tools"]["nsys"] and not snapshot["tools"]["jq"]
     assert snapshot["scratch_selection"] == "private" and snapshot["grouped_ci"]
     assert snapshot["workspace"] == {"fs_type": "nfs", "tier": "network"}
     assert snapshot["tmp"] == {"fs_type": "xfs", "tier": "local"}
     encoded = json.dumps(snapshot, allow_nan=False, sort_keys=True)
-    assert str(workspace) not in encoded and "/tools" not in encoded
+    assert str(workspace) not in encoded and "/tools" not in encoded and "/proc/" not in encoded
     assert encoded == json.dumps(capabilities.probe_host_workbench(str(workspace)), allow_nan=False, sort_keys=True)
     prompt = _render(snapshot)
+    assert "NVIDIA performance counters: admin-only (ncu cannot collect hardware counters without elevated privilege)." in prompt
     assert "workspace=nfs" in prompt and "/tmp=xfs" in prompt
     assert "scripts/ci/qualify.py" in prompt
     monkeypatch.setattr(Path, "read_text", forbidden)
     monkeypatch.setattr(capabilities.os.path, "isfile", forbidden)
     monkeypatch.setattr(capabilities.shutil, "which", forbidden)
     assert _render(json.loads(encoded)) == prompt
+    del snapshot["profiler_counters"]
+    assert _render(snapshot) == "\n".join(line for line in prompt.splitlines() if "NVIDIA performance counters" not in line)
+
+
+@pytest.mark.parametrize(("policy", "status"), [
+    ("0", None),
+    ("1", "Name:\tworker\nCapEff:\t0000000000200000\n"),
+])
+def test_ncu_counters_permitted_by_driver_or_effective_capability(monkeypatch, policy, status):
+    reads = _mounts(monkeypatch, "", params=f"RmProfilingAdminOnly: {policy}\n", status=status)
+    monkeypatch.setattr(capabilities.shutil, "which", lambda tool: "/bin/ncu" if tool == "ncu" else None)
+    snapshot = capabilities.probe_host_workbench(".")
+    assert reads == ([_MOUNTS, _PARAMS] if policy == "0" else [_MOUNTS, _PARAMS, _STATUS])
+    assert snapshot["profiler_counters"] == "allowed"
+    assert "NVIDIA performance counters: permitted (isolate high-overhead ncu profiling from timed windows)." in _render(snapshot)
+
+
+@pytest.mark.parametrize("status", [
+    "Name:\tworker\nCapEff:\t0000000000000000\n",
+    "Name:\tcontainer\nCapEff:\t00000000a80425fb\n",
+    "Name:\tnearly-all\nCapEff:\t00000000ffdfffff\n",
+])
+def test_ncu_counters_remain_admin_only_without_cap_sys_admin_bit(monkeypatch, status):
+    _mounts(monkeypatch, "", params="RmProfilingAdminOnly: 1\n", status=status)
+    monkeypatch.setattr(capabilities.shutil, "which", lambda tool: "/bin/ncu" if tool == "ncu" else None)
+    snapshot = capabilities.probe_host_workbench(".")
+    assert snapshot["profiler_counters"] == "admin-only"
+    assert "NVIDIA performance counters: admin-only" in _render(snapshot)
+
+
+@pytest.mark.parametrize(("params", "status"), [
+    (None, None),
+    ("unrelated: 0", None),
+    ("RmProfilingAdminOnly: 1", PermissionError()),
+    ("RmProfilingAdminOnly: 1", "CapPrm: 0000000000200000"),
+])
+def test_unknown_ncu_counter_policy_stays_silent(monkeypatch, params, status):
+    _mounts(monkeypatch, "", params=params, status=status)
+    monkeypatch.setattr(capabilities.shutil, "which", lambda tool: "/bin/ncu" if tool == "ncu" else None)
+    snapshot = capabilities.probe_host_workbench(".")
+    assert snapshot["profiler_counters"] == "unknown"
+    assert "NVIDIA performance counters" not in _render(snapshot)
+
+
+def test_absent_ncu_skips_counter_probe(monkeypatch):
+    reads = _mounts(monkeypatch, "")
+    monkeypatch.setattr(capabilities.shutil, "which", lambda tool: None)
+    snapshot = capabilities.probe_host_workbench(".")
+    assert reads == [_MOUNTS]
+    assert "profiler_counters" not in snapshot
+    assert "NVIDIA performance counters" not in _render(snapshot)
 
 
 def test_longest_mount_component_and_symlink_target_override_parent(monkeypatch, tmp_path):
@@ -125,6 +186,7 @@ def test_non_linux_never_reads_procfs_and_missing_ast_grep_cannot_be_supplied_by
     snapshot = capabilities.probe_host_workbench(".")
     assert snapshot["workspace"] == snapshot["tmp"] == {"fs_type": "unknown", "tier": "unknown"}
     assert not snapshot["tools"]["ast-grep"]
+    assert snapshot["profiler_counters"] == "unknown"
 
 
 def test_unfamiliar_filesystem_preserves_type_without_leaking_unbounded_mount_text(monkeypatch):

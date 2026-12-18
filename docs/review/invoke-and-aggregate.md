@@ -36,7 +36,7 @@ Triage should request changes only for deterministic defects provable from the r
 
 The host pauses specialist dispatch for a change request only when a P0/P1 cites an existing line in the frozen packet or authorized repository view and the response includes nonblank evidence. Other objections stay visible while all four specialists proceed. A malformed response pauses for contract recovery. An `after` or `both` checkpoint on `root/triage` still requires approval before final acceptance, including after recovery.
 
-For a `triage_short_circuit` decision card, inspect the original findings and `skipped_leaves`. Use `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` to release those specialists once in the same round. The HTTP decision endpoint accepts the same action and ID. The original dissent and remaining budget stay in force. After remediation use a new packet with `--prior-review`.
+For a `triage_short_circuit` decision card, inspect the original findings and `skipped_leaves`. Use `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` to release those specialists once in the same round. The HTTP decision endpoint accepts the same action and ID. The original dissent and remaining budget stay in force. After remediation, prepare a new packet and [choose whether to carry over earlier objections](#recheck-earlier-objections).
 
 Automatic follow-ups inherit the prior tier unless triage or configuration changes require full coverage. CI, build and configuration files require full coverage even under test or documentation directories. Reuse requires the same bundled workflow, reviewer definition and review obligations. Changes to evidence, preflight results or context invalidate reuse even for test-only or documentation-only edits. A leaf Skill, checkpoint, input projection or `loop.revise_from` keeps that reviewer active.
 
@@ -69,7 +69,7 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
   --prior-review PREVIOUS_RUN_ID
 ```
 
-Chain `--prior-review` when fixing an existing design incrementally. After an architectural pivot or removal of the mechanism under review, omit `--prior-review` so reviewers assess the new design without anchoring on deleted mechanisms.
+Chain `--prior-review` when fixing an existing design incrementally. After an architectural pivot, a large deletion or removal of the mechanism under review, omit `--prior-review` so reviewers assess the surviving design without anchoring on deleted mechanisms.
 
 Supply the previous Autopilot run ID and a new packet from the same project. Keep requirements, comparison baseline and review scope unchanged. New evidence can change the packet’s `source_digest` while the candidate HEAD stays fixed. Autopilot rejects a digest already reviewed in this chain. Autopilot reopens the original native receipts and projects the previous head, changed remediation paths and assigned observations. The acceptance report records `review_ledger`. Each finding ID hashes the source, manifest, reviewer instance, Agent run, result digest and original UTF-8 byte span. Use `origin_id` to link a later observation. Location fingerprints only suggest possible matches. Check `rotation_achieved` against effective model families after fallback. Blind reviewers cannot receive preflight or prior review evidence. Admission rejects those combinations.
 

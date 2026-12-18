@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-reviewer",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "description": "Independently audit a development outcome against the frozen candidate, host-captured diffs, verification receipts and failure paths.",
   "roles": [
     "reviewer"
@@ -27,7 +27,7 @@
       "id": "ergora-dev-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-reviewer",
-      "digest": "c01734318a4ede2d20b6f3c13b75334d2456424d939ffc667304dbeb4dfb5267"
+      "digest": "c3bf0cd4ad1bf246d2df1171b21c66f8d469a9b0efbbd791473dec514c300730"
     }
   ],
   "invocation_minimum": {

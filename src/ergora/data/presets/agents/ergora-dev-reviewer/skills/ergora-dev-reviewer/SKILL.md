@@ -15,6 +15,8 @@ Check that the original failure distinguishes a product fault from setup failure
 
 Follow the configured caller and the highest-risk failure path through mutation, recovery, rollback and resource release. For shared contracts, compare relevant entry points, including unchanged consumers. Verify independent regression oracles at real callers. Look for circular expectations, false passes during setup and loss of the last check protecting a failure path.
 
+Verify that hot-path guards remain intact and that evidence covers the relevant scale, topology, hardware costs and concurrency under default settings or identifies gaps.
+
 Reserve P0/P1 for demonstrated hazards introduced, exposed or amplified by the change, or unmet explicit requirements. Untouched production or test debt stays P2 unless the task targets it. On revision, revisit unresolved objections, regressions and decisive new evidence.
 
 Request changes for verified blockers or missing proof of a required outcome. Cite a source line or receipt, trigger, consequence and smallest remedy. Otherwise approve the supported outcome and state material limitations.

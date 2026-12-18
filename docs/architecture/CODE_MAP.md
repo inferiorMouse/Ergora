@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `310` files (`120,500` lines)
+- **Tracked Python modules**: `310` files (`120,544` lines)
 - **Packages**: `(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)` (5 files, 90 lines)
@@ -434,10 +434,10 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/evidence/workspace.py`** (25 lines) — Workspace capture integrity shared by trial and lesson consumers.
   - Public: `capture_complete()` (L4), `evidence_exclusion()` (L17)
 
-## `execution` (7 files, 1,899 lines)
+## `execution` (7 files, 1,928 lines)
 
-- **`src/ergora/execution/capabilities.py`** (203 lines) — Execution controls observed on the current host.
-  - Public: `workspace_scratch()` (L70), `probe_host_workbench()` (L87), `render_host_workbench_lines()` (L119), `execution_capability_matrix()` (L166)
+- **`src/ergora/execution/capabilities.py`** (232 lines) — Execution controls observed on the current host.
+  - Public: `workspace_scratch()` (L70), `probe_host_workbench()` (L107), `render_host_workbench_lines()` (L142), `execution_capability_matrix()` (L195)
 - **`src/ergora/execution/fixed_check_jobs.py`** (526 lines) — Original job publication, with a dedicated owner for budgeted native jobs.
   - Public: `ledger()` (L43), `claim()` (L50), `class CandidateCheckJob` (L61), `require_budget_owner()` (L423), `load_job()` (L442), `pending_job()` (L447), ... (+5 more)
 - **`src/ergora/execution/fixed_checks.py`** (272 lines) — Run and validate fixed candidate observations inside an admitted native job.
@@ -611,7 +611,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/operations/tools.py`** (300 lines) — Tool catalog and project readiness; selection never changes the reference runtime.
   - Public: `installation_profiles()` (L28), `describe()` (L32), `catalog()` (L46), `class PublicResearchError` (L121), `public_research_addresses()` (L125), `doctor()` (L259)
 
-## `review` (17 files, 6,667 lines)
+## `review` (17 files, 6,682 lines)
 
 - **`src/ergora/review/compaction_index.py`** (578 lines) — Advisory, whole-head Python reachability and structural clones for a frozen review plan.
   - Public: `build_compaction_index()` (L560)
@@ -643,7 +643,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `security_surface_touched()` (L24), `binding()` (L33), `summarize()` (L109), `verify()` (L126), `read()` (L143), `import_preflight()` (L163)
 - **`src/ergora/review/sources.py`** (99 lines) — Read-only native review observations linked to the original local source packet.
   - Public: `collect()` (L51), `read()` (L80)
-- **`src/ergora/review/tiering.py`** (245 lines) — Deterministic engineering review selection over verified packets and ledger rounds.
+- **`src/ergora/review/tiering.py`** (260 lines) — Deterministic engineering review selection over verified packets and ledger rounds.
   - Public: `bundled()` (L32), `transfer_targets()` (L38), `workflow_label()` (L44), `validate_option()` (L51), `head_changes()` (L70), `analyze_packet_scope()` (L94), ... (+5 more)
 - **`src/ergora/review/topology.py`** (647 lines) — Immutable whole-revision inventory, Python dependency projections and advisory health metrics.
   - Public: `git_path()` (L32), `git_path_bytes()` (L37), `source_batches()` (L62), `sources()` (L83), `strongly_connected_components()` (L104), `module_name()` (L128), ... (+13 more)

@@ -3,7 +3,7 @@ name: ergora-correctness-quality-reviewer
 description: Check reachable behavior, failure recovery, security and numerical integrity.
 ---
 
-1. Trace an explicit requirement through the real entry point under active flags. Show the input and observable failure. Check that skipped or partial work cannot appear complete.
+1. Trace an explicit requirement through the real entry point under active flags. Show the input and observable failure. Check that skipped or partial work cannot appear complete. Under production defaults, flag silent steady-state regressions in synchronization, copies, overlap or throughput caused by edge-case fixes.
 2. Trace boundary values, malformed inputs, partial writes, exception propagation and cleanup. Look for silent truncation or coercion. Read-only inspect, status and verify paths must never write to disk or mutate caller-owned state.
 3. Follow lock ordering, races, atomic publication, crashes and retries through recovery. Check idempotency, terminal state and resource release.
 4. Require fail-closed enforcement at security, authorization, isolation and durability or integrity boundaries. Trace untrusted inputs through scope and identity checks, including indirection such as symlinks and subprocess arguments.

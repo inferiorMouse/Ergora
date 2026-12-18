@@ -36,7 +36,7 @@
 
 初筛要求修改时，只有至少一项 P0/P1 引用了冻结材料包或已授权仓库视图中实际存在的代码行，且响应包含非空白证据，宿主才会暂停专家调度。其他异议保留在报告中，四名专家继续审查。格式无效的响应会暂停调度，等待修复响应合同。若为 `root/triage` 配置了 `after` 或 `both` 检查点，进入最终验收前仍须批准该检查点，中断恢复后同样如此。
 
-遇到 `triage_short_circuit` 决策卡时，先查看原始问题和 `skipped_leaves`。运行 `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` 可在本轮继续调度这些专家。HTTP 决策接口接受相同的动作和 ID。这次授权只能使用一次，原始异议和剩余预算继续生效。修复候选后，用新材料包和 `--prior-review` 发起复核。
+遇到 `triage_short_circuit` 决策卡时，先查看原始问题和 `skipped_leaves`。运行 `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` 可在本轮继续调度这些专家。HTTP 决策接口接受相同的动作和 ID。这次授权只能使用一次，原始异议和剩余预算继续生效。修复候选后，准备新材料包并[判断是否沿用既有异议](#复核既有异议)。
 
 自动复核继承上一轮档位，初筛或配置变更要求完整覆盖时转为完整档位。即使位于测试或文档目录下，CI、构建和配置文件也要求完整覆盖。只有内置工作流、审查者定义和审查义务均一致，才能沿用批准记录。证据、预检结果或上下文有变化时，即使只修改了测试或文档也需重新审查。显式指定叶节点技能、检查点、输入投影或 `loop.revise_from` 会保留该审查者的执行。
 
@@ -69,7 +69,7 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
   --prior-review PREVIOUS_RUN_ID
 ```
 
-对现有设计做增量修复时，用 `--prior-review` 串联各轮复审。架构转向或删去原先被审查的机制后，省略 `--prior-review` 发起全新审查，避免审查者受已删除机制的影响。
+对现有设计做增量修复时，用 `--prior-review` 串联各轮复审。架构转向、大幅删减代码或移除原先被审查的机制后，省略 `--prior-review` 发起全新审查，让审查者独立评估保留下来的设计。
 
 提供上轮自动驾驶运行 ID 和同一项目的新材料包，保持原始需求、比较基线和验证范围不变。补充证据后，只要材料包的 `source_digest` 改变，即使候选 HEAD 未变也可复核。系统拒绝本次审查链已使用的摘要。系统重读原生回执，向审查者提供前次提交、修复涉及的路径及分派的问题。验收报告中的 `review_ledger` 以来源、清单、审查实例、Agent 运行、结果摘要和原始 UTF-8 字节区间的散列标识各条问题。后续观察通过 `origin_id` 显式关联。位置指纹只提示可能匹配。按回退后实际模型家族核对 `rotation_achieved`。 盲审叶节点无法接收预检或上轮证据，准入会拒绝这两种组合。
 

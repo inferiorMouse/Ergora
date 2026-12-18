@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review-triaged",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Screen large drafts before four parallel engineering reviews.",
   "resources": [
     {
@@ -97,8 +97,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-correctness-quality-reviewer",
-        "version": "1.0.13",
-        "digest": "0a7ecf90b5d4995c3f222d6f0a9959da6c9a599c408c17c6c392ca8b0768673b"
+        "version": "1.0.14",
+        "digest": "bcc800192718e0e6f995fc75688215c720c16851c775a8ae3f340078ff2b6f23"
       },
       "role": "reviewer",
       "depends_on": [
@@ -153,8 +153,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-test-quality-reviewer",
-        "version": "1.0.10",
-        "digest": "437d9210be1af03db73622716e3911c468f29ddf525b36c7c30971f98c968341"
+        "version": "1.0.11",
+        "digest": "3a390d8a2a12d3425d2c91489388c232f94003be64e965749ebb5e4d3dbada0f"
       },
       "role": "reviewer",
       "depends_on": [

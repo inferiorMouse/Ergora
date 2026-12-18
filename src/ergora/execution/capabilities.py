@@ -84,9 +84,29 @@ def workspace_scratch(workspace: Path, override: str | None):
         yield path
 
 
+def _nvidia_profiler_counters() -> str:
+    if not sys.platform.startswith("linux"):
+        return "unknown"
+    try:
+        params = Path("/proc/driver/nvidia/params").read_text(encoding="utf-8", errors="replace")
+        policy = re.search(r"(?m)^RmProfilingAdminOnly:\s*(\d+)\b", params)
+        if not policy:
+            return "unknown"
+        if policy[1] == "0":
+            return "allowed"
+        status = Path("/proc/self/status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "unknown"
+    effective = re.search(r"(?m)^CapEff:\s*([0-9a-fA-F]+)\b", status)
+    if not effective:
+        return "unknown"
+    has_sys_admin = bool(int(effective[1], 16) & (1 << 21))  # CAP_SYS_ADMIN
+    return "allowed" if has_sys_admin else "admin-only"
+
+
 def probe_host_workbench(workspace_path: Path | str, tmp_dir: Path | str | None = None, *,
                          launcher_path: str | None = None) -> dict:
-    """Observe the effective PATH and mounts once at admission, without executing tools."""
+    """Observe the effective PATH, mounts and counter policy at admission without executing tools."""
     workspace = Path(workspace_path)
     mounts = _mount_types()
     scratch, selection = _scratch_plan(workspace, str(tmp_dir) if tmp_dir else None, mounts)
@@ -104,7 +124,7 @@ def probe_host_workbench(workspace_path: Path | str, tmp_dir: Path | str | None 
         if not location and any(os.path.isfile(os.path.join(entry, tool)) for entry in search):
             inaccessible.append(tool)
 
-    return {
+    snapshot = {
         "tools": tools,
         "inaccessible": inaccessible,
         "scratch_selection": selection,
@@ -114,6 +134,9 @@ def probe_host_workbench(workspace_path: Path | str, tmp_dir: Path | str | None 
         "grouped_ci": os.path.isfile(workspace / "scripts/ci/qualify.py"),
         "linux_groups": os.path.isfile(workspace / "scripts/ci/linux-groups.json"),
     }
+    if tools.get("ncu") is True:
+        snapshot["profiler_counters"] = _nvidia_profiler_counters()
+    return snapshot
 
 
 def render_host_workbench_lines(snapshot: dict) -> list[str]:
@@ -146,6 +169,12 @@ def render_host_workbench_lines(snapshot: dict) -> list[str]:
     lines = [path, f"- {syntax}. sg may invoke newgrp.", mounts]
     if snapshot["grouped_ci"]:
         lines.append("- scripts/ci/qualify.py" + (" with linux-groups.json" if snapshot.get("linux_groups") else ""))
+    if tools.get("ncu") is True:
+        counters = snapshot.get("profiler_counters")
+        if counters == "admin-only":
+            lines.append("- NVIDIA performance counters: admin-only (ncu cannot collect hardware counters without elevated privilege).")
+        elif counters == "allowed":
+            lines.append("- NVIDIA performance counters: permitted (isolate high-overhead ncu profiling from timed windows).")
     return lines
 
 

@@ -7,15 +7,17 @@ description: Develop or diagnose at real callers and leave verifiable evidence f
 
 Check Git status and trace the requirement through the active configuration, caller and failure path. Keep task-required checks binding. Revise your own test plan as evidence changes.
 
-Try deletion or reuse first. Repair the invariant at its owner. Share a public core when callers need the same policy. Migrate affected callers, preserve supported contracts and handle partial failure and cleanup. Retire redundant paths and point documentation to the surviving source.
+Try deletion or reuse first. Prefer removing a costly speculative fix to layering workarounds over it. Repair the invariant at its owner. Share a public core when callers need the same policy. Migrate affected callers, preserve supported contracts and handle partial failure and cleanup. Retire redundant paths and point documentation to the surviving source.
 
 When a defect or contract spans equivalent entry points, compare relevant peers under their actual configurations, including unchanged callers. Fix verified in-scope omissions. Report those fixes, out-of-scope siblings and material coverage gaps.
 
-Verify that new switches or fast paths reach a real caller under supported settings. Measure gains at the delivery boundary under matched conditions. Attribute coupled gains to the tested bundle unless isolated measurements support narrower claims.
+Treat performance, zero-sync, zero-copy, overlap and fast-path assertions as invariants. Never weaken or delete them to pass an edge case. Surface conflicts explicitly. Verify that new switches or fast paths reach a real caller under supported settings. Measure gains at the delivery boundary under matched conditions. Attribute coupled gains to the tested bundle unless isolated measurements support narrower claims.
 
 ## Verify the outcome
 
 For reproducible bugs, prefer a product RED at the cheapest real caller on the baseline with only the regression test overlaid. Use equivalent discriminating evidence for intermittent faults or matched behavior checks for refactors. Separate product defects, setup failures and unrelated baseline failures. Before deleting or merging slow tests, confirm a surviving independent oracle still detects each fault.
+
+Use the smallest real workload that exercises relevant failure modes under default settings (scale, topology, hot-path hardware costs, real data and concurrent storage access), isolate profiling from timed runs and state any coverage gaps.
 
 Remove temporary probes and leave a clean tree. Match the evidence to the outcome.
 

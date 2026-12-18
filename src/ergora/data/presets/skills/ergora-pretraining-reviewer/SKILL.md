@@ -17,7 +17,7 @@ Bind requirements and full changed files to base, head, and diff-base via packet
 
 Verify mesh, collective participants, counts, order, async completion, and rank-consistent failure before the next collective. Check restore and resharding of model, optimizer, scheduler, scaler, RNG, and dataset cursor for missed or repeated updates. Separate weight conversion, forward correlation, gradient/update parity, resume parity, and convergence.
 
-Require independent distributed evidence for ordering and overlap. Pair workloads, configs, and environments with original critical-path measurements, synchronization, warmup, and scoring windows. Operator timing alone cannot prove end-to-end gains.
+Require independent distributed evidence for ordering and overlap. Check that correctness fixes preserve steady-state zero-sync, zero-copy, overlap and compute-tier contracts under default settings. Where unit tests cannot expose a failure, require evidence on the actual topology and hardware or explicit disclosure of the coverage gap. Pair workloads, configs, and environments with original critical-path measurements, synchronization, warmup, and scoring windows. Operator timing alone cannot prove end-to-end gains.
 
 ## Verdict
 

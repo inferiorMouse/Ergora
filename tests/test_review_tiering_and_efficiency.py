@@ -42,7 +42,7 @@ from ergora.storage.state import State
 
 
 def _packet(count, paths):
-    return {"changes": [{"path": path} for path in paths],
+    return {"changes": [{"path": path, "after": None} for path in paths],
             "source": {"diff": "--- a/p\n+++ b/p\n@@ -1 +1 @@\n-old\n" + "+new\n" * (count - 1)}}
 
 
@@ -63,7 +63,29 @@ def test_packet_thresholds_and_explanations(count, paths, workflow):
     assert plan["workflow_id"] == workflow
     assert diagnostics[0]["code"] == "review_tier_selected"
     assert diagnostics[1]["code"] == ("review_triage_enabled" if workflow == tiering.TRIAGED_WORKFLOW_ID else "review_triage_skipped")
-    assert all(row["reason"] and row["override_hint"].startswith("--") for row in diagnostics)
+    assert all(row["reason"] and row["override_hint"].startswith("--") and "Override with --" in row["message"] for row in diagnostics)
+
+
+@pytest.mark.parametrize(("prior_count", "removed", "expected"), [
+    (4, 2, True),
+    (5, 3, True),
+    (3, 3, False),
+    (5, 2, False),
+])
+def test_scope_retraction_only_advises_on_large_followups(prior_count, removed, expected):
+    paths = [f"src/file{i}.py" for i in range(prior_count)]
+    packet = _packet(5, [*paths[removed:], "src/new.py"])
+    prior = {"changes": dict.fromkeys(paths)}
+    plan, diagnostics = tiering.select_review_plan(packet, prior_rounds=[prior])
+    assert plan == {"tier": "full", "triage": False, "workflow_id": tiering.FULL_WORKFLOW_ID}
+    notices = [row for row in diagnostics if row["code"] == "review_prior_scope_retracted"]
+    if expected:
+        notice, = notices
+        assert notice["severity"] == "info"
+        assert (notice["retracted_files"], notice["prior_files"]) == (removed, prior_count)
+        assert "You can omit --prior-review" in notice["message"] and "Override with" not in notice["message"]
+    else:
+        assert not notices
 
 
 def test_scope_and_explicit_policy():

@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`310` 个文件（`120,500` 行）
+- **追踪 Python 模块**：`310` 个文件（`120,544` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，90 行）
@@ -434,10 +434,10 @@
 - **`src/ergora/evidence/workspace.py`**（25 行）
   - 公开符号：`capture_complete()` (L4), `evidence_exclusion()` (L17)
 
-## `execution`（7 个文件，1,899 行）
+## `execution`（7 个文件，1,928 行）
 
-- **`src/ergora/execution/capabilities.py`**（203 行）
-  - 公开符号：`workspace_scratch()` (L70), `probe_host_workbench()` (L87), `render_host_workbench_lines()` (L119), `execution_capability_matrix()` (L166)
+- **`src/ergora/execution/capabilities.py`**（232 行）
+  - 公开符号：`workspace_scratch()` (L70), `probe_host_workbench()` (L107), `render_host_workbench_lines()` (L142), `execution_capability_matrix()` (L195)
 - **`src/ergora/execution/fixed_check_jobs.py`**（526 行）
   - 公开符号：`ledger()` (L43), `claim()` (L50), `class CandidateCheckJob` (L61), `require_budget_owner()` (L423), `load_job()` (L442), `pending_job()` (L447)，…（另 5 项）
 - **`src/ergora/execution/fixed_checks.py`**（272 行）
@@ -611,7 +611,7 @@
 - **`src/ergora/operations/tools.py`**（300 行）
   - 公开符号：`installation_profiles()` (L28), `describe()` (L32), `catalog()` (L46), `class PublicResearchError` (L121), `public_research_addresses()` (L125), `doctor()` (L259)
 
-## `review`（17 个文件，6,667 行）
+## `review`（17 个文件，6,682 行）
 
 - **`src/ergora/review/compaction_index.py`**（578 行）
   - 公开符号：`build_compaction_index()` (L560)
@@ -643,7 +643,7 @@
   - 公开符号：`security_surface_touched()` (L24), `binding()` (L33), `summarize()` (L109), `verify()` (L126), `read()` (L143), `import_preflight()` (L163)
 - **`src/ergora/review/sources.py`**（99 行）
   - 公开符号：`collect()` (L51), `read()` (L80)
-- **`src/ergora/review/tiering.py`**（245 行）
+- **`src/ergora/review/tiering.py`**（260 行）
   - 公开符号：`bundled()` (L32), `transfer_targets()` (L38), `workflow_label()` (L44), `validate_option()` (L51), `head_changes()` (L70), `analyze_packet_scope()` (L94)，…（另 5 项）
 - **`src/ergora/review/topology.py`**（647 行）
   - 公开符号：`git_path()` (L32), `git_path_bytes()` (L37), `source_batches()` (L62), `sources()` (L83), `strongly_connected_components()` (L104), `module_name()` (L128)，…（另 13 项）

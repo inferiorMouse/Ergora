@@ -151,7 +151,7 @@ def _triage(request: str, tier: str, scope: dict | None, followup: bool) -> tupl
 def diagnostic(code: str, decision: str, reason: str, hint: str | None = None, **details) -> dict:
     message = f"{decision} ({reason})."
     if hint:
-        message += f" Override with {hint}."
+        message += f" Override with {hint}." if hint.startswith("--") else f" You can {hint}."
         details["override_hint"] = hint
     return {"code": code, "severity": "info", "message": message, "reason": reason, **details}
 
@@ -170,6 +170,21 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
     outcome = "enabled" if enabled else "skipped"
     diagnostics.append(diagnostic(f"review_triage_{outcome}", f"Triage {outcome}", triage_reason,
                                   "--triage-prepass off|on (on requires --review-tier full)", enabled=enabled))
+    if prior_rounds and packet is not None:
+        prior_changes = prior_rounds[-1].get("changes") or {}
+        if isinstance(prior_changes, dict):
+            prior_paths = set(prior_changes)
+            current_paths = {item["path"] for item in packet["changes"]}
+            retracted = prior_paths - current_paths
+            if len(prior_paths) >= 4 and len(retracted) * 2 >= len(prior_paths):
+                diagnostics.append(diagnostic(
+                    "review_prior_scope_retracted",
+                    f"{len(retracted)} of {len(prior_paths)} previously changed files retracted",
+                    "large scope subtraction across follow-up rounds can anchor reviewers on deleted mechanisms",
+                    "omit --prior-review for a clean-slate review after an architectural reset",
+                    retracted_files=len(retracted),
+                    prior_files=len(prior_paths),
+                ))
     return plan, diagnostics
 
 
