@@ -40,7 +40,7 @@ ergora workflow autopilot start forge.yaml --with-design-council
 ergora workflow autopilot start forge.yaml --evidence-file ./design-dossier.json --no-advance
 ```
 
-预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件，并通过 `--evidence-file` 导入。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。调研或派发前，宿主会拒绝通过任务或上下文传入的完整档案和不可信调研文档。缺少所需模型家族或评议失败时，组合停止。
+预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件，并通过 `--evidence-file` 导入。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。带有写入者的运行和评议运行都拒绝通过任务、上下文、结转阻塞项或操作员反馈传入完整档案和不可信调研文档。缺少所需模型家族或评议失败时，组合停止。
 
 两名只读检查者使用不同模型家族。宿主在技能选择、过滤、溢出与提示词适配后，按实际简报、仓库提交、授权清单、权限和中性卡片摘要核对 `common_premise_digest`。检查者看不到对方的回答，默认不接收历史经验。`--council-neutral-lessons` 仅允许相同的事实卡片。自建基础设施前，先比较删除、复用仓库助手、已装工具与成熟软件包的可行性，记录官方来源与版本、适用性、维护成本、许可和离线可用性。
 

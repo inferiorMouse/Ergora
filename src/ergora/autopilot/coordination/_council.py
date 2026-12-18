@@ -141,7 +141,10 @@ def _compose(state, config, opts, launch, council):
         )
         run = launch(state, raw_config=_critic_config(config, remaining, council), options=options)
         if run["status"] != "completed":
-            raise ValueError(f"Design council {run['run_id']} stopped at {run['status']}. Forge has not started.")
+            missing = [f"{path} ({family})" for path, family in run["admission"]["independent_families"].items()
+                       if run["node_states"][path]["status"] != "completed"]
+            detail = f" Missing proposals from {', '.join(missing)}." if missing else ""
+            raise ValueError(f"Design council {run['run_id']} stopped at {run['status']}.{detail} Forge has not started.")
         dossier = Path(run["design_dossier"]["path"])
         if prior or not opts.council_disputes:
             return dossier
@@ -149,14 +152,24 @@ def _compose(state, config, opts, launch, council):
         remaining = int(config["budget"]["wall_seconds"] - (measure_tick(opts.clock) - started))
 
 
+def _writer_paths(run: dict) -> list[str]:
+    return [leaf["path"] for leaf in run["leaves"] if graph_contracts.is_workspace_writer_leaf(leaf)]
+
+
+def require_ordinary_feedback(run: dict, material: object) -> None:
+    """Operator feedback reaches the same readers as the original brief."""
+    if "council_round" in run["admission"] or _writer_paths(run):
+        _dossier.require_ordinary_inputs(material)
+
+
 def prepare(state: State, stub: dict, opts: StartOptions, staging: ExitStack, launch, bundled: dict,
             frozen: _snapshots.FrozenInputs) -> None:
     """Compose outside the agent graph. Only the sealed evidence crosses the writer boundary."""
     council = bundled.get("design_council")
     config, admission = stub["config"], stub["admission"]
-    writers = [leaf["path"] for leaf in stub["leaves"] if graph_contracts.is_workspace_writer_leaf(leaf)]
+    writers = _writer_paths(stub)
     if writers or bundled.get("common_premise"):
-        _dossier.require_ordinary_inputs(frozen.context)
+        _dossier.require_ordinary_inputs([frozen.context, config["inputs"].get("carryover_blockers")])
         dossier = _dossier.import_evidence(state, config["project"], frozen.evidence)
         if dossier:
             if bundled.get("common_premise") or opts.with_design_council:

@@ -49,7 +49,8 @@ REVIEW_RETRY_EVENT = "review_contract_retried"
 REOPEN_EVENTS = QUOTA_REOPEN_EVENTS | {REVIEW_RETRY_EVENT}
 
 
-def check_independent_families(run: dict, pins: dict, *, directory: Path | None = None) -> dict[str, str]:
+def check_independent_families(run: dict, pins: dict, *, directory: Path | None = None,
+                               composition: dict | None = None) -> dict[str, str]:
     """Enforce independent routes both at binding and after an authorized provider fallback."""
     leaves = run["leaves"]
     pairs = []
@@ -68,8 +69,17 @@ def check_independent_families(run: dict, pins: dict, *, directory: Path | None 
             if not family:
                 raise ValueError(f"{path} lacks an identifiable model family on {binding['tool']}")
             families[path] = family
-        if len({families[path] for path in pair}) < 2:
-            raise ValueError(f"Missing independent model family for {', '.join(pair)} (only {families[pair[0]]} available)")
+        selected = {families[path] for path in pair}
+        if len(selected) < 2:
+            # At admission compare with the workflow defaults. On fallback compare with the admitted routes.
+            defaults = {leaf["path"]: leaf["backend_request"] for leaf in (composition or {}).get("instances", ())
+                        if leaf["path"] in pair}
+            requested = (defaults.get(path, pins[path]["binding"]) for path in pair)
+            expected = {model_family(b.get("model"), tool=b["tool"]) for b in requested}
+            missing = sorted(family for family in expected - selected if family)
+            detail = f" ({', '.join(missing)})" if missing else ""
+            raise ValueError(f"Missing independent model family{detail} for {', '.join(pair)}. "
+                             f"Both routes use {families[pair[0]]}")
     return families
 
 

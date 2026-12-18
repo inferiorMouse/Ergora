@@ -523,8 +523,9 @@ def _default_readonly_mode(project, instance, options, *, required):
             None, adapter=adapter, path=path, required=required, check_available=mcp_scope.check_available,
         )
     except (OSError, ValueError) as error:
+        family = configuration_routing.model_family(binding.get("model"), tool=binding["tool"])
         raise ValueError(
-            f"Autopilot leaf {path} (role={instance['role']}) cannot use {binding['tool']}: {error}"
+            f"Autopilot leaf {path} (role={instance['role']}) cannot use {binding['tool']} (family={family}): {error}"
         ) from error
 
 
@@ -848,7 +849,12 @@ def _review_concurrency(stub_run: dict, previewed: dict) -> int:
 def _validate_routes(config: dict, bound: graph_bindings.BoundRoundOptions) -> None:
     routing = config["routing"]
     for path, pin in bound.leaf_bindings.items():
-        _provenance.require_allowed_backend(routing, path, pin["binding"]["tool"])
+        binding = pin["binding"]
+        try:
+            _provenance.require_allowed_backend(routing, path, binding["tool"])
+        except ValueError as error:
+            family = configuration_routing.model_family(binding.get("model"), tool=binding["tool"])
+            raise ValueError(f"{error} (family={family})") from error
     _routing.validate_codex_routing(config, bound.bindings)
 
 
@@ -941,7 +947,7 @@ def _prepare_start_admission(
     if bundled.get("design_council"):
         rotation_diags.extend(_council.recommendation(config, dossier="writer_handoff" in admission_meta,
                                                       task_file=initial_context["task_file"]))
-    if families := _provenance.check_independent_families(stub_run, bound.leaf_bindings):
+    if families := _provenance.check_independent_families(stub_run, bound.leaf_bindings, composition=previewed):
         admission_meta["independent_families"] = families
     profiles.bind_reasoning_timeouts(config, routes, bound.resolved_timeouts)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
@@ -1638,6 +1644,8 @@ def _commit_pending_decision(
             f"Pending rollback intent exists for decision {pending['decision_id']!r}; "
             "retry the interrupted 'rollback' decision or 'abort' the run"
         )
+    if request.note and request.action != "abort":
+        _council.require_ordinary_feedback(run, request.note)
     decision_ctx = replace(ctx, preverified_captures=preverified_captures) if preverified_captures is not None else ctx
     entry = _decisions.apply_decision(decision_ctx, run, request)
     events = _provenance.decision_events(entry)
@@ -1672,6 +1680,7 @@ def append_note(
         if run["status"] in (TERMINAL_STATUSES - {"failed"}):
             raise AutopilotConflictError(f"Cannot add note to terminal Autopilot run {run_id} (status={run['status']})")
         entry = {"round": run["round"], "source": source, "note": cleaned, "recorded_at": now()}
+        _council.require_ordinary_feedback(run, entry)
         run["feedback_notes"].append(entry)
         details = {"round": run["round"], "source": source, "note": cleaned[:512]}
         return _store.save_run_state(directory, run, changes=[("operator_note_added", details)], on_event=on_event)

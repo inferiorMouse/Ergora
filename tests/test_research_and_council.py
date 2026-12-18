@@ -274,20 +274,30 @@ def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project)
         calls.append(request["leaf"]["role"])
         return {"status": "failed", "error": "Offline critic unavailable"}
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as stopped:
         engine.start_run(state, raw_config=_forge(state), options=engine.StartOptions(with_design_council=True, leaf_runner=fail))
     assert calls and set(calls) == {"inspector"}
-    assert all(row["workflow"].startswith("ergora-design-council") for row in engine.list_runs(state))
+    for row in engine.list_runs(state):
+        assert row["workflow"].startswith("ergora-design-council")
+        failed = engine.inspect_run(state, row["run_id"])
+        for path, family in failed["admission"]["independent_families"].items():
+            if failed["node_states"][path]["status"] == "failed":
+                assert family in str(stopped.value) and path in str(stopped.value)
     calls.clear()
     routing = {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
                "allow_provider_switch": True, "backend_reason": "Simulate a single available family"}
     with pytest.raises(ValueError) as error:
         engine.start_run(state, raw_config={"project": "example", "goal": "Check", "workflow": "ergora-design-council",
                                           "routing": routing}, options=engine.StartOptions(leaf_runner=fail))
-    assert not calls and "gemini" in str(error.value)
+    assert not calls and all(family in str(error.value) for family in ("gemini", "gpt"))
     with pytest.raises(ValueError) as error:
         engine.start_run(state, raw_config=_forge(state, routing=routing), options=engine.StartOptions(leaf_runner=fail))
-    assert not calls and "gemini" in str(error.value)
+    assert not calls and all(family in str(error.value) for family in ("gemini", "gpt"))
+    for allowed, missing in (("codex", "gemini"), ("antigravity-cli", "gpt")):
+        with pytest.raises(ValueError) as blocked:
+            engine.start_run(state, raw_config=_forge(state, routing={"allowed_backends": [allowed]}),
+                             options=engine.StartOptions(with_design_council=True, leaf_runner=fail))
+        assert not calls and missing in str(blocked.value)
 
 
 @pytest.mark.usefixtures("supported_headless_preflight")
@@ -420,6 +430,44 @@ def test_council_documents_require_the_evidence_channel_before_research_or_dispa
     admitted = engine.start_run(state, raw_config=_forge(state, inputs={"context_files": [renamed.name]}),
                                 options=engine.StartOptions(leaf_runner=observe, auto_advance=False))
     assert "writer_handoff" not in admitted["admission"]
+
+
+@pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")
+def test_operator_feedback_cannot_import_web_evidence_between_admission_and_dispatch(council_project, monkeypatch):
+    state = council_project
+    projects.bind(state, "example", "research", {"tool": "urls"}, 1)
+    _download(monkeypatch, b"reference")
+    config = {"project": "example", "workflow": "ergora-design-council", "goal": "Check", "auto_accept": True}
+    opening = engine.start_run(state, raw_config=config, options=engine.StartOptions(
+        council_research={"urls": ["https://docs.invalid/page"]}, leaf_runner=_proposal))
+    sealed = Path(opening["design_dossier"]["path"]).read_text()
+    web = json.loads(sealed)["research"]
+    evidence = json.dumps({"source_trust": web["source_trust"], "text": web["brief_items"][0]["text"]})
+    blocker = {"producer_leaf": "root/check", "round": 1, "attempt": 1, "blocker": evidence,
+               "suggested_direction": "Check this", "evidence_ref": "reference"}
+    options = engine.StartOptions(auto_advance=False, leaf_runner=_proposal)
+    for raw in (config, _forge(state)):
+        with pytest.raises(ValueError):
+            engine.start_run(state, raw_config={**raw, "inputs": {"carryover_blockers": [blocker]}}, options=options)
+        queued = engine.start_run(state, raw_config=raw, options=options)
+        with pytest.raises(ValueError):
+            engine.append_note(state, queued["run_id"], sealed)
+        with pytest.raises(ValueError):
+            engine.append_note(state, queued["run_id"], "Check this", source=evidence)
+        assert not engine.inspect_run(state, queued["run_id"])["feedback_notes"]
+
+    run = engine.start_run(state, raw_config=_forge(state), options=engine.StartOptions(
+        human_gates=("author-and-pack",), leaf_runner=_proposal))
+    decision_id = run["pending_decision"]["decision_id"]
+    note = "Describe the design-dossier format."
+    assert engine.append_note(state, run["run_id"], note)["feedback_notes"][-1]["note"] == note
+    decision = engine.DecisionOptions(note=sealed, expected_decision_id=decision_id, auto_advance=False, leaf_runner=_proposal)
+    for action in ("approve", "revise"):
+        with pytest.raises(ValueError):
+            engine.decide_run(state, run["run_id"], action, decision)
+    held = engine.inspect_run(state, run["run_id"])
+    assert held["pending_decision"]["decision_id"] == decision_id and not held["decision_history"]
+    assert engine.decide_run(state, run["run_id"], "abort", decision)["status"] == "aborted"
 
 
 @pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")
