@@ -144,6 +144,8 @@ ergora resolve OP_ID --complete --note "External training job finished"
 - Abandon ends the run. On the next advance, Autopilot requests cancellation of an attached provider-owned Job and waits for confirmed cleanup. If no handle is available—or for an agent-reported `external_wait`—external cleanup remains operator-managed; check the provider manually.
 - Complete applies only to a workspace executor's `external_wait` handoff (`waiting_external`). When an executor yields on a queued external job, Autopilot pins the paused workspace commit, carries pre-pause evidence drops forward, and pauses without charging wait wall time. Once the external job finishes, run `ergora resolve OP_ID --complete [--note ...]` and then `ergora workflow autopilot advance RUN_ID` to resume the executor with the bound external-operation diagnostic and verified paused commit. Spent active time and shots stay charged. The writer can read the continuation and operator resolutions in `continuation/resume.json`. Oversized notes carry a digest for verification.
 
+Provide a nonempty, single-line `external_wait.summary` of up to 2,000 characters. Put multiline continuation details in `resume_hint`.
+
 Each decision records an `external_operation_resolved` event. Run `advance` again to apply the outcome to the graph. Use `run` or `ru` for run commands since `r` now matches both `run` and `resolve`.
 
 ## Optimization trials

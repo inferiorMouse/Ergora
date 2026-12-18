@@ -786,6 +786,7 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
     exec_calls: list[dict[str, object]] = []
     candidate_head: list[str] = []
     run_id_holder: list[str] = []
+    summary = "Queued 8xGPU benchmark".ljust(500, ".")
     hint = ("Read metrics.json\n" + "previous checks " * 48
             + "\nActive hypothesis: contention\nRuled out: fused path")
     note = "Benchmark finished\n" + "检查原始记录。" * 96 + "\nPARITY_POLICY_CHANGED: use the approved tolerance"
@@ -810,7 +811,7 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
                     "external_wait": {
                         "provider": "slurm-gpu",
                         "external_handle": "job-42",
-                        "summary": "Queued 8xGPU benchmark",
+                        "summary": summary,
                         "resume_hint": hint,
                     }
                 }
@@ -828,6 +829,7 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
             )
             assert hashlib.sha256(raw).hexdigest() in request.prompt
             operation, = json.loads(raw)["operations"]
+            assert operation["summary"] == summary
             assert operation["resume_hint"] == hint and operation["note"] == note
             wait_dir, = experiments.list_catalog_path(packed, "experiments/r1")
             prior = experiments.resolve_catalog_uri(packed, wait_dir["uri"] + "/pre_pause_receipt.txt")
@@ -970,6 +972,15 @@ def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
     assert exec_calls == 1 and git(repo, "rev-parse", "HEAD") == c2
 
 
+@pytest.mark.parametrize("length", [500, 2000])
+def test_external_wait_preserves_single_line_summary(length):
+    summary = "排队" * (length // 2)
+    wait = {"provider": "slurm", "external_handle": "j1", "summary": summary}
+    document = {"artifacts": {"response": json.dumps({"external_wait": wait})}}
+    handoff = external_ops.extract_agent_external_wait(document)
+    assert handoff is not None and handoff["summary"] == summary
+
+
 @pytest.mark.parametrize(
     "raw_response",
     [
@@ -982,6 +993,8 @@ def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
         json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "operation_key": False, "summary": "wait"}}),
         json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "operation_key": 0, "summary": "wait"}}),
         '{"external_wait": {"provider": "a", "external_handle": "1", "summary": "x"}, "external_wait": {"provider": "b", "external_handle": "2", "summary": "y"}}',
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "x" * 2001}}),
+        json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "bad\0summary"}}),
         json.dumps({"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "x" * 33_000}}),
         '{"external_wait": {"provider": "slurm", "external_handle": "j1", "summary": "bad \\ud800 surrogate"}}',
         '{"external_\\u0077ait": {"provider": "a", "external_handle": "1", "summary": "x"}, "external_\\u0077ait": {"provider": "b", "external_handle": "2", "summary": "y"}}',
@@ -991,7 +1004,8 @@ def test_workspace_external_wait_tamper_while_paused_fails_closed(campaign):
     ],
     ids=[
         "unknown_key", "bad_provider_slug", "control_char", "json_handle", "non_dict",
-        "null_handoff", "false_op_key", "zero_op_key", "duplicate_key", "oversized", "lone_surrogate",
+        "null_handoff", "false_op_key", "zero_op_key", "duplicate_key", "summary_too_long",
+        "summary_nul", "oversized", "lone_surrogate",
         "escaped_duplicate_key", "escaped_oversized", "wait_and_measure",
     ],
 )

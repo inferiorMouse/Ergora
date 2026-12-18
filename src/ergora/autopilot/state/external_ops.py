@@ -419,7 +419,7 @@ def _validate_wait_handoff(handoff: Any) -> dict[str, str]:
         canonical_sha256([provider, handle]) if raw_op_key is None else raw_op_key,
         field="operation_key", max_len=128, reject_control=True,
     )
-    summary = _clean_single_line(handoff.get("summary"), field="summary", max_len=300)
+    summary = _clean_single_line(handoff.get("summary"), field="summary", max_len=2000)
     # The full response already has a byte bound. Preserve structured multiline continuation material.
     resume_hint = handoff.get("resume_hint", "")
     if not isinstance(resume_hint, str) or "\0" in resume_hint:

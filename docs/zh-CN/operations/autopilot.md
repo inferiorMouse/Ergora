@@ -144,6 +144,8 @@ ergora resolve OP_ID --complete --note "外部训练作业已完成"
 - 放弃操作会结束运行。再次推进时，Autopilot 请求取消已关联的提供方作业并等待清理确认。若缺少句柄，或属于执行器上报的 `external_wait` 外部等待，外部清理仍由操作者自行负责，请在提供方手动核实。
 - `--complete` 仅适用于工作区执行器的 `external_wait` 交接（`waiting_external`）。当执行器因排队中的外部作业主动挂起时，Autopilot 锁定暂停时的工作区提交、继承暂停前落盘的证据文件，并在等待期间不计入执行耗时。外部作业结束后，先运行 `ergora resolve OP_ID --complete [--note ...]`，再运行 `ergora workflow autopilot advance RUN_ID` 携带已绑定的外部操作诊断信息并在核验暂停提交后恢复执行器。 已用的执行时间和测量次数不会恢复。续接说明与操作员的决议保存在 `continuation/resume.json`，超长说明可按内容摘要核对。
 
+`external_wait.summary` 须为非空单行文本，最多 2000 个字符。多行续接说明写入 `resume_hint`。
+
 每次决策都记录为 `external_operation_resolved` 事件。再次运行 `advance` 将结果应用到图中。前缀 `r` 同时匹配 `run` 和 `resolve`，运行类命令请用 `run` 或 `ru`。
 
 ## 优化试验
