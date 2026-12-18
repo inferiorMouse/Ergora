@@ -50,7 +50,7 @@ def _copy_profile(directory: Path, env: dict | None) -> None:
         source = Path(home or Path.home()).joinpath(*source.parts[1:])
     for name in ("auth.json", "models.json"):
         try:
-            data = read_regular_bytes(source / name)
+            data = read_regular_bytes(source / name, max_bytes=1_048_576)
             # V8's parse errors can quote credential bytes on stderr. Match pi's models.json
             # syntax (line comments and trailing commas), preserving the original staged bytes.
             text = data.decode("utf-8-sig")
@@ -192,6 +192,7 @@ def _outcome(events: Iterable[dict]) -> tuple[dict | None, list[dict], list[dict
     """Separate the final assistant response from terminal failures and retry diagnostics."""
     final = None
     failure = None
+    truncated = False
     terminal = None
     warnings = []
     settled = False
@@ -204,19 +205,28 @@ def _outcome(events: Iterable[dict]) -> tuple[dict | None, list[dict], list[dict
             final = message if reason == "stop" else None
             if reason in ("error", "length"):
                 failure = {"message": message.get("errorMessage") or reason}
-            elif reason not in ("stop", "toolUse"):
+                truncated = reason == "length"
+            elif reason in ("stop", "toolUse"):
+                truncated = False
+            else:
                 terminal = {"message": reason or "unknown stop reason"}
         elif kind == "auto_retry_start":
             final = None
+            truncated = False
             warnings.append({"message": event.get("errorMessage")})
         elif kind == "auto_retry_end":
-            failure = None if event.get("success") is True else {"message": event.get("finalError")}
+            if event.get("success") is True:
+                if not truncated:
+                    failure = None
+            else:
+                failure = {"message": event.get("finalError")}
         elif kind == "compaction_end" and event.get("willRetry") is True:
             # An overflow retry does not emit auto_retry_end. Require a fresh stop.
             final = None
             if (event.get("reason") == "overflow" and event.get("aborted") is False
                     and isinstance(event.get("result"), dict) and not event.get("errorMessage")):
                 failure = None
+                truncated = False
             else:
                 terminal = {"message": "compaction failed"}
         elif kind in ("error", "extension_error"):

@@ -633,6 +633,13 @@ def test_provider_quota_only_uses_provider_diagnostics_and_honors_successful_ret
     assert adapter.provider_completed_turn(tmp_path, call)
     assert adapter.read_result(tmp_path, call) == RESULT
     assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
+    # A 429 retry that subsequently truncates with stopReason=="length" must keep the length failure
+    # rather than clearing it on auto_retry_end(success=True) and misclassifying as quota exhaustion.
+    output.write_bytes(_stream(call.cwd, failure, {"type": "auto_retry_start", "errorMessage": "429 Too Many Requests"},
+                               _assistant(reason="length"), {"type": "auto_retry_end", "success": True}))
+    assert adapter.provider_terminal_error_records(tmp_path, call) == [{"message": "length"}]
+    assert not adapter.provider_completed_turn(tmp_path, call)
+    assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
     output.write_bytes(_stream(call.cwd, _assistant(reason="aborted", text="quota exceeded")))
     assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
 
