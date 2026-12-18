@@ -31,6 +31,23 @@ def _read_leader_record(run_output: Path, filename: str) -> dict[str, Any] | Non
     return data if isinstance(data, dict) else None
 
 
+def _confirmed_subreaper_exit(leader: dict, exited: dict | None) -> bool:
+    return (leader.get("subreaper") is True and isinstance(leader.get("leader"), dict)
+            and type(leader.get("pgid")) is int and leader["pgid"] == leader["leader"].get("pid")
+            and exited is not None and exited.get("subtree_cleanup_confirmed") is True
+            and exited.get("leader") == leader["leader"] and exited.get("pgid") == leader["pgid"])
+
+
+def grader_cleanup_confirmed(output: Path) -> bool:
+    """A lost grader's original subreaper can finish cleanup after the driver has exited."""
+    try:
+        leader = _read_leader_record(output, "process-leader.json")
+        exited = _read_leader_record(output, "process-exited.json")
+        return leader is not None and _confirmed_subreaper_exit(leader, exited)
+    except (OSError, ValueError):
+        return False
+
+
 def _check_writer_process_terminated(state: State, project_id: str, agent_run_id: str) -> tuple[bool, str]:
     run_output = state.root / "runs" / agent_run_id
     try:
@@ -41,18 +58,11 @@ def _check_writer_process_terminated(state: State, project_id: str, agent_run_id
     if exited_rec is not None and exited_rec.get("subtree_cleanup_confirmed") is False:
         return False, f"Workspace writer {agent_run_id} subtree cleanup was unconfirmed"
     if leader_rec is not None:
-        if leader_rec.get("subreaper") is True:
-            leader_matches_exit = (
-                exited_rec is not None
-                and exited_rec.get("subtree_cleanup_confirmed") is True
-                and exited_rec.get("leader") == leader_rec.get("leader")
-                and exited_rec.get("pgid") == leader_rec.get("pgid")
-            )
-            if not leader_matches_exit:
-                leader_info = leader_rec.get("leader")
-                if isinstance(leader_info, dict):
-                    process_identity.signal_verified_leader_pidfd(leader_info, int(signal.SIGTERM))
-                return False, f"Workspace writer {agent_run_id} subreaper subtree cleanup is unconfirmed"
+        if leader_rec.get("subreaper") is True and not _confirmed_subreaper_exit(leader_rec, exited_rec):
+            leader_info = leader_rec.get("leader")
+            if isinstance(leader_info, dict):
+                process_identity.signal_verified_leader_pidfd(leader_info, int(signal.SIGTERM))
+            return False, f"Workspace writer {agent_run_id} subreaper subtree cleanup is unconfirmed"
         return process_identity.terminate_and_confirm_leader(
             leader_rec.get("leader") or {},
             pgid=leader_rec.get("pgid"),

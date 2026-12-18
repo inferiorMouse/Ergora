@@ -48,7 +48,7 @@ from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.inputs import _admission, _grants, _views
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.prompts import _tasks, _tickets
-from ergora.autopilot.state import _projections, _store
+from ergora.autopilot.state import _counterfactual, _projections, _store
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import helper as ws_helper
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
@@ -1771,6 +1771,151 @@ def test_failed_forge_comparison_requires_revision_before_auditing(workspace_pro
     selection = run["acceptance_report"]["host_checks"][pending["node"]]
     assert selection["writer_attempt"] != failed["writer_attempt"] and selection["archive_sha256"] != failed["archive_sha256"]
     assert engine.inspect_run(state, run["run_id"])["status"] == "completed"
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("phase", ["provider", "setup"])
+def test_forge_grader_cannot_restart_a_spent_wall_budget(workspace_project, forge_host, monkeypatch, phase):
+    from ergora.improvement import template_forge_eval as forge
+
+    state, repo, _ = workspace_project
+    clock = [time.time()]
+    wall = 600
+    launches = []
+
+    def writer(request):
+        assert not request["leaf"].get("required_host_check")
+        return {"status": "succeeded", "summary": "Package ready"}
+
+    def provide(subject):
+        plan = forge_host(subject)
+        if phase == "provider":
+            clock[0] += wall
+        else:
+            compare = forge.HostRunner.compare
+
+            def delayed(self, *args, **kwargs):
+                clock[0] += wall
+                return compare(self, *args, **kwargs)
+
+            monkeypatch.setattr(forge.HostRunner, "compare", delayed)
+        monkeypatch.setattr(forge.processes, "run", lambda *args, **kwargs: launches.append(args))
+        return plan
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Check package",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=writer, wall_seconds=wall, clock=lambda: clock[0],
+                                   acceptance_command=forge_host.command, counterfactual_provider=provide))
+    assert forge_host.requests and not launches
+    assert run["execution_elapsed_seconds"] >= wall
+    assert run["pending_decision"]["kind"] == "host_check_required"
+    assert not run.get("dispatched_host_checks_by_attempt")
+    assert not any(row["status"] == "passed" for row in run.get("host_check_receipts", []))
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("interrupt", ["crash", "fence", "stop_after_crash"])
+def test_forge_recovers_original_grant_and_seal_once(workspace_project, forge_host, monkeypatch, interrupt):
+    state, repo, _ = workspace_project
+    now = time.time()
+    attempts = []
+
+    def runner(request):
+        attempts.append(request["leaf"]["path"])
+        return {"status": "succeeded", "summary": "Reviewed" if request["leaf"].get("required_host_check") else "Ready",
+                **({"verdict": "approve"} if request["leaf"].get("required_host_check") else {})}
+
+    opening = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Check package",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=runner, auto_advance=False, clock=lambda: now, acceptance_command=forge_host.command))
+    rid = opening["run_id"]
+    evaluate = _counterfactual.evaluate
+    sealed = {}
+
+    def interrupt_settlement(*args, **kwargs):
+        result = evaluate(*args, **kwargs)
+        _, live = _store.load_run_state(state, rid)
+        pending = live["pending_counterfactual"]
+        assert pending["request"]["comparison_manifest_sha256"] == result["comparison_manifest_sha256"]
+        assert ws_recovery.grader_cleanup_confirmed(Path(pending["output"]))
+        sealed.update(check=result, debit=live["execution_elapsed_seconds"] + live["pending_window_seconds"])
+        if interrupt == "fence":
+            engine.set_checkpoint(state, rid, "root/author-and-pack", mode="auto")
+            return result
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_counterfactual, "evaluate", interrupt_settlement)
+    if interrupt == "fence":
+        run = engine.advance_run(state, rid, leaf_runner=runner, clock=lambda: now, counterfactual_provider=forge_host)
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            engine.advance_run(state, rid, leaf_runner=runner, clock=lambda: now, counterfactual_provider=forge_host)
+        if interrupt == "stop_after_crash":
+            run = engine.stop_run(state, rid)
+        else:
+            run = engine.advance_run(state, rid, leaf_runner=runner, clock=lambda: now)
+    assert run["execution_elapsed_seconds"] == pytest.approx(sealed["debit"]) and sealed["debit"] > 0
+    assert "pending_window_seconds" not in run and "pending_counterfactual" not in run
+    if interrupt == "stop_after_crash":
+        assert run["status"] == "stopped" and "root/adversarial-stress-auditor" not in attempts
+    else:
+        assert run["status"] == "completed"
+        receipt = run["acceptance_report"]["host_checks"]["root/adversarial-stress-auditor"]
+        assert receipt["archive_sha256"] == sealed["check"]["archive_sha256"]
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("cleanup", ["unconfirmed", "confirmed_stop"])
+def test_forge_stop_requires_original_grader_cleanup(workspace_project, forge_host, monkeypatch, cleanup):
+    from ergora.improvement import template_forge_eval as forge
+
+    state, repo, _ = workspace_project
+    observed = {}
+
+    def writer(request):
+        assert not request["leaf"].get("required_host_check")
+        return {"status": "succeeded", "summary": "Package ready"}
+
+    def provide(subject):
+        plan = forge_host(subject)
+        execute = forge.processes.run
+
+        def grade(argv, work, output, *args, **kwargs):
+            _, live = _store.load_run_state(state, subject["run_id"])
+            pending = live["pending_counterfactual"]
+            assert pending["output"] == str(output) and pending["request"]["attempt"] == subject["attempt"]
+            assert live["pending_window_seconds"] >= plan.manifest.wall_seconds and kwargs["record_leader"]
+            observed.update(output=output, deadline=kwargs["deadline"])
+            if cleanup == "confirmed_stop":
+                engine.stop_run(state, subject["run_id"])
+                return execute(argv, work, output, *args, **kwargs)
+            result = execute(argv, work, output, *args, **kwargs)
+            (output / "process-exited.json").rename(output / "delayed")
+            return {**result, "subtree_cleanup": "unconfirmed"}
+
+        monkeypatch.setattr(forge.processes, "run", grade)
+        return plan
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Check package",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=writer, acceptance_command=forge_host.command, counterfactual_provider=provide))
+    rid = run["run_id"]
+    assert observed and not run.get("host_check_receipts") and not run.get("dispatched_host_checks_by_attempt")
+    if cleanup == "unconfirmed":
+        assert run["status"] == "needs_reconciliation" and run.get("pending_decision") is None
+        assert run["execution_elapsed_seconds"] >= run["pending_counterfactual"]["wall_seconds"]
+        reopened = engine.advance_run(state, rid, leaf_runner=writer, counterfactual_provider=pytest.fail)
+        assert reopened["status"] == "needs_reconciliation" and reopened["execution_elapsed_seconds"] == run["execution_elapsed_seconds"]
+        output = observed["output"]
+        original = json.loads((output / "delayed").read_bytes())
+        (output / "process-exited.json").write_text(json.dumps({**original, "leader": {}}))
+        assert engine.stop_run(state, rid)["status"] == "needs_reconciliation"
+        (output / "delayed").replace(output / "process-exited.json")
+        run = engine.advance_run(state, rid, leaf_runner=writer, counterfactual_provider=pytest.fail)
+    assert run["status"] == "stopped" and "pending_counterfactual" not in run
 
 
 @_LINUX_WORKSPACE

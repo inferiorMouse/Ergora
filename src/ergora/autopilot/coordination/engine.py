@@ -1590,6 +1590,8 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
         if run["status"] != "stopping":
             run.update(status="stopping", stop_reason=reason)
         return _store.save_run_state(run_dir, run)
+    if not _scheduler.settle_grader_locked(ExecContext(state, run_dir), run):
+        return run
     in_flight = _store.active_in_flight_list(run)
     active_nodes = {str(item.get("node") or "") for item in in_flight}
     cfg = run.get("config") or {}
@@ -1600,6 +1602,8 @@ def _record_stop_locked(state: State, run_dir: Path, run: dict, reason: str) -> 
     active_tools = in_flight and (run.get("admission") or {}).get("tool_bindings")
     if not (run.get("pending_measurement") or ws_recovery.has_pending_acceptance_artifacts(run_dir) or active_tools or has_active_workspace):
         extra_event = _scheduler.observe_in_flight_for_stop(state, run)
+        if "pending_window_seconds" in run:
+            _scheduler._charge_window(run)
         return _progression.finalize_stopped(run_dir, run, reason, extra_event=extra_event)
     run.update(status="stopping", stop_reason=reason)
     _store.save_run_state(run_dir, run)

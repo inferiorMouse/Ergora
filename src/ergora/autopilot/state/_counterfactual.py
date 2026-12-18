@@ -15,6 +15,7 @@ from ergora.storage import assets, blobs
 from ergora.storage.state import State
 
 CHECK = forge.COUNTERFACTUAL_CHECK
+Reserve = Callable[[dict, float, forge.HostRunner], forge.HostRunner]
 IDENTITY = ("run_id", "workspace_sha256", "comparison_manifest_sha256", "archive_sha256", "comparative_verdict",
             "writer_arm", "writer_product_inventory_sha256", "winner_arm", "winner_product_inventory", "winner_arm_digests")
 _FIELDS = ("check_id", "subject_digest", "round", "status", "exit_code", "writer_leaf", "writer_attempt",
@@ -107,7 +108,7 @@ def require_current(run_dir: Path, subject: dict, checks: list[dict], *, frozen:
 
 
 def evaluate(state: State, run_dir: Path, subject: dict, plan: forge.HostComparison, *,
-             stop_requested: Callable[[], bool], remaining: float) -> dict:
+             stop_requested: Callable[[], bool], reserve: Reserve) -> dict:
     """Reserve before the first grader process. An interrupted request can only import its original result."""
     manifest = plan.manifest.document()
     writer = manifest["writer_arm"]
@@ -119,14 +120,16 @@ def evaluate(state: State, run_dir: Path, subject: dict, plan: forge.HostCompari
     request = {**subject, "comparison_manifest_sha256": canonical_sha256(manifest)}
     archive = plan.archive
     if archive is None:
-        if plan.runner is None or manifest["wall_seconds"] > remaining or stop_requested():
-            raise ValueError("Counterfactual grader or remaining time unavailable")
+        if plan.runner is None or stop_requested():
+            raise ValueError("Counterfactual grader unavailable")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (root / "request.json").exists():
+            raise ValueError("Reconcile the original counterfactual reservation before continuing")
+        runner = reserve(request, manifest["wall_seconds"], replace(plan.runner, stop_requested=stop_requested))
         try:
             assets.write_atomic_bytes(root / "request.json", canonical_json_bytes(request), exclusive=True)
         except FileExistsError as error:
             raise ValueError("Reconcile the original counterfactual reservation before continuing") from error
-        runner = replace(plan.runner, stop_requested=stop_requested)
         archive = runner.compare(plan.stages, plan.manifest, key=plan.key)
     receipt = forge.host_check_receipt(archive, plan.stages, plan.manifest, key=plan.key)
     result = _machine_receipt(receipt, subject)

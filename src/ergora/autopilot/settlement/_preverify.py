@@ -148,7 +148,7 @@ def _require_clean_subject(workspace: Path, run: dict, subject: dict) -> None:
         raise ValueError("Current workspace differs from the clean writer HEAD")
 
 
-def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, remaining: float) -> dict | None:
+def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, reserve: _counterfactual.Reserve) -> dict | None:
     """Outside the coordinator lock, authenticate the detached writer and execute or reopen its one check."""
     writer = resolve_host_check_writers(run["leaves"])[reviewer["path"]]
     _completion.verify_completed_workspace_leaf(ctx.run_dir, run, writer)
@@ -172,8 +172,7 @@ def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, remainin
         plan = ctx.counterfactual_provider(dict(subject)) if ctx.counterfactual_provider and not stopped() else None
         if plan is None:
             raise ValueError("No matching independent counterfactual comparison is available")
-        receipt = _counterfactual.evaluate(ctx.state, ctx.run_dir, subject, plan, stop_requested=stopped,
-                                           remaining=remaining)
+        receipt = _counterfactual.evaluate(ctx.state, ctx.run_dir, subject, plan, stop_requested=stopped, reserve=reserve)
         _require_clean_subject(workspace, run, subject)
         return receipt
 

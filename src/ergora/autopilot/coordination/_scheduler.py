@@ -6,7 +6,7 @@ import os
 import time
 import uuid
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -277,6 +277,8 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
                 return
             _, latest = _store.load_run_state(ctx.state, run_id)
             if latest["status"] in ("running", "stopping"):
+                if not settle_grader_locked(ctx, latest):
+                    return
                 if ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir):
                     return
                 unresolved = {entry["node"] for entry in _store.active_in_flight_list(latest)}
@@ -288,6 +290,8 @@ def finalize_stopping_if_idle(ctx: ExecContext, run_id: str) -> None:
                 ):
                     return
                 extra_event = observe_in_flight_for_stop(ctx.state, latest)
+                if "pending_window_seconds" in latest:
+                    _charge_window(latest)
                 _progression.finalize_stopped(
                     ctx.run_dir,
                     latest,
@@ -758,6 +762,27 @@ def _charge_window(run, elapsed=0.0, *, mark_charged: str | None = None):
     run["execution_elapsed_seconds"] = round(run.get("execution_elapsed_seconds", 0.0) + seconds, 4)
     if mark_charged is not None:
         run["node_states"][mark_charged]["elapsed_charged"] = True
+
+
+def settle_grader_locked(ctx: ExecContext, run: dict, *, window: _ComparisonWindow | None = None) -> bool:
+    """Only a normally settled, unfenced comparison returns unused time to the run."""
+    pending = run.get("pending_counterfactual")
+    if not pending:
+        return True
+    confirmed = window is not None and not window.active
+    if confirmed and window is not None and run["fencing_epoch"] == window.epoch:
+        run.pop("pending_window_seconds", None)
+    _charge_window(run, window.elapsed() if window else 0.0)
+    output = pending.get("output")
+    if not confirmed and output and not ws_recovery.grader_cleanup_confirmed(Path(output)):
+        reason = "Original counterfactual grader subtree cleanup is unconfirmed"
+        _settlement.record_reconciliation(ctx, run, pending["request"]["leaf"], reason)
+        return False
+    del run["pending_counterfactual"]
+    if run["status"] == "needs_reconciliation":
+        run.update(status="running", reconciliation=None, stop_reason=None)
+    _store.save_run_state(ctx.run_dir, run)
+    return True
 
 
 def _apply_reconciled_outcome(ctx, run, leaf, entry, outcome) -> None:
@@ -1285,6 +1310,8 @@ def _reconcile_step_locked(
     """Handle active in-flight reconciliation under the coordinator lock; return ('done'|'reconcile_unlocked'|'return_latest', snapshot)."""
     if run["status"] in TERMINAL_STATUSES:
         return "done", None
+    if not settle_grader_locked(ctx, run):
+        return "return_latest", None
     if not _store.active_in_flight_list(run):
         if "pending_window_seconds" in run:
             _charge_window(run)
@@ -1358,6 +1385,59 @@ def _commit_effects(ctx, run, path, outcome):
     if (path == tiering.TRIAGE_LEAF and _completion.triage_ready(run)) or _settlement.diagnostic_pending(ctx, run, path):
         return kernel.NodeEffects(control=kernel.RoundControl("paused"))
     return kernel.NodeEffects({path: {}})
+
+
+class _ComparisonWindow:
+    """The host grader is exclusive with all leaves and owns one nonrenewable wall grant."""
+
+    def __init__(self, ctx: ExecContext, snapshot: dict):
+        self.ctx = ctx
+        self.run_id = snapshot["run_id"]
+        self.epoch = snapshot["fencing_epoch"]
+        self.started = measure_tick(ctx.clock)
+        self.grant_end = self.started
+        self.active = False
+
+    def elapsed(self) -> float:
+        return max(0.0, measure_tick(self.ctx.clock) - self.started)
+
+    def _current_locked(self) -> dict:
+        _, run = _store.load_run_state(self.ctx.state, self.run_id)
+        if (self.epoch != run["fencing_epoch"] or run["status"] != "running"
+                or _store.read_stop_reason(self.ctx.run_dir, run) is not None):
+            raise ValueError("Counterfactual authorization changed before dispatch")
+        return run
+
+    def _save_locked(self, run):
+        _store.save_run_state(self.ctx.run_dir, run)
+        self.epoch = run["fencing_epoch"]
+
+    def reserve(self, request, seconds, runner):
+        with _store.state_lock(self.ctx.run_dir):
+            run = self._current_locked()
+            if seconds > _tickets.remaining_wall_seconds(run, self.ctx, self.started):
+                raise ValueError("Insufficient remaining time for the counterfactual comparison")
+            self.grant_end = measure_tick(self.ctx.clock) + seconds
+            deadline = min(runner.deadline, time.monotonic() + seconds)
+            run["pending_window_seconds"] = self.grant_end - self.started
+            run["pending_counterfactual"] = {"request": request, "wall_seconds": seconds}
+            self._save_locked(run)
+        return replace(runner, deadline=deadline, process_scope=self._process)
+
+    @contextmanager
+    def _process(self, output: Path):
+        # Persist the exact slot before the subreaper is allowed to launch the payload.
+        with _store.state_lock(self.ctx.run_dir):
+            run = self._current_locked()
+            left = min(self.grant_end - measure_tick(self.ctx.clock),
+                       _tickets.remaining_wall_seconds(run, self.ctx, self.started))
+            deadline = time.monotonic() + left
+            run["pending_counterfactual"]["output"] = str(output.absolute())
+            self._save_locked(run)
+        self.active = True
+        yield deadline
+        # Exceptions from the process owner leave the original slot pending for recovery.
+        self.active = False
 
 
 class _RoundWindow:
@@ -1591,21 +1671,28 @@ class _RoundWindow:
         # The writer and any concurrent work have already settled. Keep expensive hashing
         # and the trusted grader outside the coordinator lock, then fence the result.
         ctx = self.ctx
-        started = measure_tick(ctx.clock)
+        window = _ComparisonWindow(ctx, snapshot)
         check, error, failed = None, None, False
         try:
-            check = _preverify.prepare_counterfactual(ctx, snapshot, auditor, _tickets.remaining_wall_seconds(snapshot, ctx))
+            check = _preverify.prepare_counterfactual(ctx, snapshot, auditor, window.reserve)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             error = str(exc)
             failed = isinstance(exc, _counterfactual.CheckFailed)
         with _store.state_lock(ctx.run_dir):
+            _, run = _store.load_run_state(ctx.state, self.run_id)
+            fenced = run["fencing_epoch"] != window.epoch
+            if run.get("pending_counterfactual"):
+                if not settle_grader_locked(ctx, run, window=window):
+                    return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
+            else:
+                _charge_window(run, window.elapsed())
+                _store.save_run_state(ctx.run_dir, run)
             run, batch, early = self._select_batch_locked(ready)
             if early is not None:
                 return early
-            if run["fencing_epoch"] != snapshot["fencing_epoch"] or batch != [auditor]:
+            if fenced or batch != [auditor]:
                 # Do not overwrite a concurrent failure or decision. The immutable seal can be reopened.
                 return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
-            _charge_window(run, max(0.0, measure_tick(ctx.clock) - started))
             changes = []
             if check is not None:
                 run.setdefault("host_check_receipts", []).append({**check, "recorded_at": now()})
@@ -1694,7 +1781,7 @@ class _RoundWindow:
 def _finish_round_execution(ctx, run_id, window, result):
     with _store.state_lock(ctx.run_dir):
         _, latest = _store.load_run_state(ctx.state, run_id)
-        if latest["status"] in TERMINAL_STATUSES or (
+        if latest.get("pending_counterfactual") or latest["status"] in TERMINAL_STATUSES or (
             not window.tickets and latest["status"] != "running" and not _store.read_stop_reason(ctx.run_dir, latest)
         ):
             return False, latest

@@ -9,8 +9,9 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, TypedDict, Unpack
@@ -726,6 +727,8 @@ class HostRunner:
     grader_files: tuple[Path, ...] = ()
     execution_receipts: Mapping[str, str] = field(default_factory=dict, repr=False)
     stop_requested: Callable[[], bool] | None = field(default=None, repr=False)
+    deadline: float = field(default=math.inf, repr=False)
+    process_scope: Callable[[Path], AbstractContextManager[float]] | None = field(default=None, repr=False)
 
     def grader_sha256(self) -> str:
         """Bind argv, executable and explicitly supplied grader assets, without publishing their bytes."""
@@ -749,11 +752,17 @@ class HostRunner:
         policy_file.write_bytes(canonical_json_bytes(policy.to_dict()))
         argv = landlock.wrap_command([program, *self.command[1:]], policy, policy_file=policy_file,
                                      isolated_python=True, python_executable=sys.executable, seccomp_profile="acceptance")
-        result = processes.run(argv, work, output, timeout, stdin=canonical_json_bytes(request).decode(),
-                               stop_requested=self.stop_requested,
-                               env={"HOME": str(work), "TMPDIR": str(work), "ERGORA_HOME": request["state"]})
-        if result.get("subtree_cleanup") or result["status"] not in {"succeeded", "failed", "timed_out"}:
-            raise ValueError("Interrupted downstream check or unconfirmed cleanup")
+        with self.process_scope(output) if self.process_scope else nullcontext(self.deadline) as grant:
+            deadline = min(self.deadline, grant)
+            if time.monotonic() >= deadline:
+                return {"exit_code": None, "stdout": "", "stderr": "", "interruption": "wall_exhausted"}
+            result = processes.run(argv, work, output, timeout, stdin=canonical_json_bytes(request).decode(),
+                                   stop_requested=self.stop_requested, deadline=deadline, record_leader=True,
+                                   env={"HOME": str(work), "TMPDIR": str(work), "ERGORA_HOME": request["state"]})
+            if result.get("subtree_cleanup"):
+                raise ValueError("Grader exited with unconfirmed cleanup")
+        if result["status"] not in {"succeeded", "failed", "timed_out"}:
+            raise ValueError("Interrupted downstream check")
         timed_out = result["status"] == "timed_out"
         streams = {name: assets.read_regular_bytes(output / f"{name}.txt", max_bytes=524288,
                                                    reject_symlink_ancestors=True).decode(errors="backslashreplace" if timed_out else "strict")
@@ -782,6 +791,8 @@ class HostRunner:
         return self._execute({"incumbent": stage}, identity, identity["arms"], key)
 
     def _execute(self, stages: Mapping[str, StagedWorkflow | StagedArm], identity: dict, bundles: dict, key: bytes) -> bytes:
+        deadline = min(self.deadline, time.monotonic() + identity.get("wall_seconds", math.inf))
+        runner = replace(self, deadline=deadline)
         if not self.command or not _finite(self.timeout) or self.timeout <= 0:
             raise ValueError("Expected a grader and finite positive timeout")
         if ".." in self.logs.parts:
@@ -798,7 +809,6 @@ class HostRunner:
             raise ValueError("Unauthorized grader or grader material drift")
         rsi_artifacts.require_confinement()
         logs.mkdir(mode=0o700)
-        deadline = time.monotonic() + identity.get("wall_seconds", math.inf)
         results: dict[str, dict[str, list]] = {arm: {} for arm in stages}
         measurements: set[tuple[str, str]] = set()
         spent = 0
@@ -824,8 +834,8 @@ class HostRunner:
                     raw = {"exit_code": None, "stdout": "", "stderr": "", "identity": pin, "interruption": "wall_exhausted"}
                 else:
                     output = logs / canonical_sha256(pin)
-                    raw = {**self._observe(work, output, request, remaining), "identity": pin}
-                    if time.monotonic() > deadline:
+                    raw = {**runner._observe(work, output, request, remaining), "identity": pin}
+                    if time.monotonic() > deadline and "interruption" not in raw:
                         raw["interruption"] = "timed_out"
             if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
                 raise ValueError("Staged workflow or grader changed during benchmark")
