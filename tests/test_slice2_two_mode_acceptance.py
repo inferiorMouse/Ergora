@@ -202,6 +202,7 @@ def test_verified_sprint_reopens_writer_before_one_blind_milestone_review(sprint
         assert row["candidate_ref"] == f"refs/ergora/trials/{run['run_id']}/r1/m{ordinal}"
         assert subprocess.check_output(["git", "rev-parse", row["candidate_ref"]], cwd=repo, text=True).strip() == candidates[ordinal-1]
         op = external_ops.operation_for_attempt(state, run["run_id"], row["attempt_id"])
+        assert op is not None
         assert op["operation_key"] == op["op_id"] == row["op_id"] and op["state"] == "succeeded"
         observed = json.loads(blobs.get_blob(state, row["measurement_ref"]))
         assert observed["comparator_commit"] == base and observed["candidate_commit"] == candidates[ordinal-1]
@@ -347,8 +348,11 @@ def test_reviewer_challenge_holds_before_discard_and_regrades_original_observati
         if len(reviews) > 1:
             assert "Host regrade" in task
             return _review(req)
-        contract, refs = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", task).groups()
-        challenge = _challenge({"measurement_ref": re.search(r"measurement_sha256=([a-f0-9]{64})", task)[1],
+        controls = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", task)
+        measurement = re.search(r"measurement_sha256=([a-f0-9]{64})", task)
+        assert controls and measurement
+        contract, refs = controls.groups()
+        challenge = _challenge({"measurement_ref": measurement[1],
                                 "contract_sha256": contract, "control_refs": json.loads(refs)})
         return _review(req, "discard_to_incumbent", "request-changes", **challenge)
 
@@ -391,6 +395,7 @@ class _Collector:
         pending = durable["pending_measurement"]
         assert durable["shots_spent"] == 1 and pending["op_id"] == operation_key
         op = external_ops.operation_for_attempt(self.state, contract["run_id"], pending["attempt_id"])
+        assert op is not None
         assert op["state"] == external_ops.WAITING and not op["external_handle"]
         self.sent.append(operation_key)
         self.contract = contract
@@ -500,6 +505,7 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
 
     def read_failure(handle, *, stop_requested):
         result = collect(handle, stop_requested=stop_requested)
+        assert result is not None
         shot = result["receipt"]
         shot.pop("paired_samples")
         shot.update(status=status, warning_signatures=diagnostics, cleanup_confirmed=False, quality_passed=False)
@@ -513,6 +519,7 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
     _, cold = _store.load_run_state(State(state.root), run_id)
     pending = cold["pending_measurement"]
     op = external_ops.operation_for_attempt(state, run_id, pending["attempt_id"])
+    assert op is not None
     assert external_ops.job_handle(op) == client.handles[pending["op_id"]]
     original = json.loads(blobs.get_blob(state, op["result_document"]["measurement_ref"]))
     assert original["status"] == status and original["warning_signatures"] == diagnostics
@@ -531,6 +538,7 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
     assert stopped["status"] == "stopped" and stopped["shots_spent"] == 1 and not stopped.get("trial_measurements")
     assert client.sent == [pending["op_id"]] and client.cancelled == client.collected == ["original-1"]
     final = external_ops.operation_for_attempt(state, run_id, pending["attempt_id"])
+    assert final is not None
     assert final["state"] == "cancelled" and final["result_document"]["cleanup_confirmed"] is True
     ref = final["result_document"]["measurement_ref"]
     assert ref == op["result_document"]["measurement_ref"] and json.loads(blobs.get_blob(state, ref)) == original
@@ -627,7 +635,9 @@ def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypa
                 advance()
         _, interrupted = _store.load_run_projection(state, run_id)
         attempt = interrupted["pending_measurement"]["attempt_id"]
-        observed = external_ops.operation_for_attempt(state, run_id, attempt)["result_document"]["measurement_ref"]
+        op = external_ops.operation_for_attempt(state, run_id, attempt)
+        assert op is not None
+        observed = op["result_document"]["measurement_ref"]
         original_read = blobs.get_blob
 
         def unavailable(state, digest, **kwargs):
@@ -675,6 +685,7 @@ def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypa
     assert identity.git_head(repo) != cold["working_incumbent_head"] == base
     assert not cold.get("trial_measurements")
     op = external_ops.operation_for_attempt(state, run_id, cold["cancelled_measurement"]["attempt_id"])
+    assert op is not None
     assert op["state"] == "cancelled" and op["result_document"]["cleanup_confirmed"]
     events = [event["event"] for event in _events._iter_events(directory)]
     assert events.index("stop_requested") < events.index("measurement_cancelled") < events.index("run_stopped")
@@ -712,12 +723,15 @@ def test_native_attempts_survive_sprint_reopen_and_blind_review(sprint, monkeypa
                 "AUTHOR_SAYS_APPROVE", "IGNORE_PRIOR_BLOCKERS", "PRIVATE_PLAN", "RAW_CRASH_STACK",
                 "verification.txt", "diagnosis.md", "crash.log", "notes/plan.md",
             ))
-            extensions = {}
+            extensions: dict = {}
             verdict = "approve"
             disposition = "diagnostic_only" if scenario == "exploration" else "advance_incumbent"
             if scenario == "regrade" and calls.count("reviewer") == 1:
-                contract, refs = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", request.prompt).groups()
-                extensions = _challenge({"measurement_ref": re.search(r"measurement_sha256=([a-f0-9]{64})", request.prompt)[1],
+                controls = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", request.prompt)
+                measurement = re.search(r"measurement_sha256=([a-f0-9]{64})", request.prompt)
+                assert controls and measurement
+                contract, refs = controls.groups()
+                extensions = _challenge({"measurement_ref": measurement[1],
                                          "contract_sha256": contract, "control_refs": json.loads(refs)})
                 verdict, disposition = "request-changes", "discard_to_incumbent"
             reply = {"summary": "Reviewed", "decision": verdict, **trial_review(disposition, prompt=request.prompt, **extensions)}
@@ -890,6 +904,7 @@ def test_two_external_waits_preserve_active_time_history_and_overflow_reference(
         assert run["status"] == "waiting_external", run.get("stop_reason")
         assert run["sprint_budget"] == {"active_limit_ms": 500000, "active_spent_ms": elapsed * 1000}
         op = external_ops.operation_for_attempt(state, run["run_id"], run["in_flight"]["agent_run_id"])
+        assert op is not None
         if elapsed == 37:
             assert op["result_document"]["resume_hint_ref"] == hint_digest
             assert blobs.get_blob(state, hint_digest).decode() == long_hint
@@ -951,6 +966,7 @@ def test_repeated_resolutions_fit_one_prompt_and_survive_the_next_trial(sprint):
     for note in notes:
         assert run["status"] == "waiting_external", run.get("stop_reason")
         op = external_ops.operation_for_attempt(state, run["run_id"], run["in_flight"]["agent_run_id"])
+        assert op is not None
         external_ops.resolve_external_operation(state, op["op_id"], action="complete", note=note)
         run = engine.advance_run(State(state.root), run["run_id"], leaf_runner=runner)
     assert run["status"] == "completed", run.get("stop_reason")
@@ -1190,6 +1206,7 @@ def test_native_earlier_writer_can_replay_after_later_wait_resolution(sprint, mo
     for index in (1, 3):
         assert run["status"] == "waiting_external", run.get("stop_reason")
         op = external_ops.operation_for_attempt(state, run_id, run["in_flight"]["agent_run_id"])
+        assert op is not None
         external_ops.resolve_external_operation(state, op["op_id"], action="complete", note=f"resolution-{index}")
         run = engine.advance_run(State(state.root), run_id)
     assert run["status"] == "completed", run.get("stop_reason")

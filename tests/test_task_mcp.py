@@ -1775,8 +1775,10 @@ def test_experiment_catalog_sdk_stdio_disclosure_and_partial_read_audit(prepared
 
     async def exercise(stderr):
         run_id = "1" * 32
-        packed = catalog.build_experiment_catalog([manifest], audience="blind_reviewer",
-                                                  publish=lambda digest, raw: sealed(digest + ".json", raw))
+        def publish(digest, raw):
+            sealed(digest + ".json", raw)
+
+        packed = catalog.build_experiment_catalog([manifest], audience="blind_reviewer", publish=publish)
         path, audit = tmp_path / f"{run_id}.scope.json", tmp_path / f"{run_id}.mcp-native.jsonl"
         scope = freeze_scope(prepared, run_id, path, max_response_bytes=4096,
                              external_artifacts={"experiments": sealed("catalog", _canonical_bytes(packed))})

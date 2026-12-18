@@ -2,6 +2,7 @@
 
 import itertools
 import json
+from typing import TypedDict
 
 import pytest
 from fixtures.autopilot_support import seed_run
@@ -58,7 +59,12 @@ def _rejected(ordinal=1, **changes):
                      "absolute_error": 0.015} for digest in ("a", "b")], **changes})
 
 
-def _challenger(shot):
+class _ChallengeInputs(TypedDict):
+    observed: dict
+    admitted_contract: dict
+
+
+def _challenger(shot) -> tuple[dict, _ChallengeInputs]:
     contract = _admission(shot, candidate_commit=shot["candidate_commit"], amendable_rules={"parity_tolerance": _RULE})
     refs = list(custody.contradictory_controls(shot, contract))
     response = {**_challenge(*refs), "salvageable_candidate": {"measurement_ref": canonical_sha256(shot)}}
@@ -319,7 +325,8 @@ def test_prose_or_unrelated_evidence_never_holds(reason):
     if reason == "unrelated_rule":
         response["assumption_challenge"]["subject"] = "other"
         params["admitted_contract"]["amendable_rules"]["other"] = _RULE
-    assert custody.validate_assumption_challenge(response, **params)["advisory_only"]
+    challenge = custody.validate_assumption_challenge(response, **params)
+    assert challenge and challenge["advisory_only"]
     assert custody.build_challenge_decision_card(response, **params) is None
 
 
