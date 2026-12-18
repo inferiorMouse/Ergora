@@ -93,7 +93,8 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
         and len({r["stratum"] for r in audits}) <= 1
         and all(r["inclusion_probability"] == 1 for r in audits)
     )
-    faults = [r for r in rows if r.get("ground_truth") == "faulty"]
+    # Audits sample only approvals, so their escapes cannot estimate prospective fault approvals.
+    faults = [r for r in rows if r["kind"] != "production_approval_audit" and r.get("ground_truth") == "faulty"]
     decided = [r for r in faults if r["status"] == "completed" and r.get("decision") in ("approve", "request-changes")]
     approved = sum(r["decision"] == "approve" for r in decided)
     caught = sum(

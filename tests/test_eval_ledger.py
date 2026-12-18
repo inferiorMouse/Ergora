@@ -291,7 +291,9 @@ def test_complete_population_frozen_before_stratified_selection_and_weighted_bou
     assert audit["manski_bounds"][1] < wide["manski_bounds"][1]
     assert audit["strata"]["a"]["inclusion_probability"] == 0.25
     assert audit["strata"]["b"]["unresolved_audits"] == 1
-    assert result["d1"]["n"] == 1 and result["d4"]["n"] == result["d4"]["k"] == 3
+    assert result["d1"]["n"] == result["d1"]["k"] == result["d3"]["n"] == 0
+    assert result["d1"]["fault_approval_rate"] is result["d1"]["fault_catch_rate"] is None
+    assert result["d4"]["n"] == result["d4"]["k"] == 3
     assert all(result[k]["intervals_95"] is None for k in ("d1", "d2", "d3", "d4"))
     with pytest.raises(ValueError, match="before knowledge"):
         _schedule(state, production=design)
@@ -299,6 +301,57 @@ def test_complete_population_frozen_before_stratified_selection_and_weighted_bou
         db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (summary["frame_blob"],))
     with pytest.raises(ValueError, match="digest mismatch"):
         eval_ledger.summary(state, **scope)
+
+
+def test_audited_escape_does_not_dilute_prospective_catches_or_clean_controls(study):
+    state, host = study
+    audit = "audit-" + host("production")
+    scope = _schedule(state, _slot("caught"), _slot("control", "clean_twin"), production=_production(sample_size=1))
+    _observe(state, scope, "caught", host("caught", "request-changes"))
+    _human(state, scope, "caught", "faulty", caught=True)
+    _observe(state, scope, "control", host("control"))
+    _human(state, scope, "control", "clean")
+    before = eval_ledger.summary(state, **scope)
+    _human(state, scope, audit, "faulty")
+    after = eval_ledger.summary(state, **scope)
+    assert all(before[key] == after[key] for key in ("d1", "d3", "d4"))
+    assert [(after[key]["k"], after[key]["n"]) for key in ("d1", "d2", "d3", "d4")] == [(0, 1), (1, 1), (0, 1), (3, 3)]
+    assert after["d1"]["fault_catch_rate"] == 1 and after["d1"]["fault_approval_rate"] == 0
+
+
+def test_sampling_accepts_quiet_strata_but_requires_every_eligible_workflow(study):
+    state, host = study
+    rid = host("one", workflow="active")
+    with pytest.raises(ValueError, match="Every eligible workflow"):
+        _schedule(state, production=_production(by_workflow={"quiet": 2}))
+    scope = _schedule(state, production=_production(by_workflow={"active": 3, "quiet": 2}))
+    report = eval_ledger.summary(state, **scope)
+    assert [slot["run_id"] for slot in report["slots"]] == [rid]
+    assert set(report["d2"]["strata"]) == {"active"}
+    assert report["d2"]["strata"]["active"]["inclusion_probability"] == 1
+
+
+def test_bound_summary_skips_an_obsolete_candidate_before_replaying_its_evidence(study):
+    state, _ = study
+    oid = "rsi:v1:" + "1" * 64
+    candidate = {"id": oid, "project": "demo", "artifact_kind": "agent", "candidate_digest": _SUBJECT}
+    with state.transaction() as db:
+        db.execute("INSERT INTO optimizations VALUES (?,?,?)", (oid, "demo", json.dumps(candidate)))
+
+    def bound():
+        return eval_ledger.bound_summary(state, project="demo", optimization_id=oid, read_oracle=experience.read_evaluation_oracle)
+
+    old = _schedule(state, _slot("a"), optimization_id=oid)
+    assert bound()["cohorts"][0]["cohort_digest"] == old["cohort_digest"]
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=json_remove(document,'$.candidate_digest') WHERE id=?", (oid,))
+    assert bound() is None
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=json_set(document,'$.candidate_digest',?) WHERE id=?", ("b" * 64, oid))
+        db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (old["cohort_digest"],))
+    current = _schedule(state, _slot("b"), optimization_id=oid, subject_digest="b" * 64)
+    cohort, = bound()["cohorts"]
+    assert cohort["cohort_digest"] == current["cohort_digest"]
 
 
 def test_many_workflow_strata_page_with_slots_without_changing_denominators(study, capsys):

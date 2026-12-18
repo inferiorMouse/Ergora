@@ -147,7 +147,7 @@ def _sample(frame):
     for row in frame["members"]:
         stratum = row["workflow_id"] if "by_workflow" in policy else "all"
         groups.setdefault(stratum, []).append(row)
-    if "by_workflow" in policy and policy["by_workflow"].keys() != groups.keys():
+    if "by_workflow" in policy and groups.keys() - policy["by_workflow"].keys():
         raise ValueError("Every eligible workflow needs a sample size")
     for stratum, members in sorted(groups.items()):
         count = policy["by_workflow"][stratum] if "by_workflow" in policy else policy["sample_size"]
@@ -737,8 +737,11 @@ def bound_summary(state, *, project, optimization_id, read_oracle):
     def query(db):
         db.execute("BEGIN")
         rows = db.execute("""SELECT id,project,document FROM optimizations
-            WHERE id GLOB ? AND json_extract(document,'$.optimization_id')=? ORDER BY rowid""",
-            (f"rsi:eval:cohort:v1:{_token(project, 'project')}:*", optimization_id))
+            WHERE id GLOB :prefix AND json_extract(document,'$.optimization_id')=:oid
+            AND json_extract(document,'$.subject_digest')=(
+                SELECT json_extract(document,'$.candidate_digest') FROM optimizations WHERE id=:oid AND project=:project)
+            ORDER BY rowid""",
+            {"prefix": f"rsi:eval:cohort:v1:{_token(project, 'project')}:*", "oid": optimization_id, "project": project})
         cohorts = []
         for row in rows:
             header = _decode(row, "cohort", project, row[0].split(":")[-1])
