@@ -4646,19 +4646,30 @@ def test_git_objects_literal_selection_and_overlay_bound_physical_reads(literal_
         assert "repo/secret_other.py" not in view.repo_files
 
 
-def test_readback_reuses_only_an_exact_git_index_within_one_call(literal_repo, literal_scope):
+def test_readback_reuses_only_an_exact_git_index_within_one_call(literal_repo, literal_scope, monkeypatch):
     desc, _ = literal_repo
     path = Path(literal_scope["path"])
     scope = mcp_cleanup.read_scope(path, literal_scope["sha256"])
+    builds = []
+    index_objects = git_object_store._GitObjectStore.index_objects
+
+    def record_build(store, *args, **kwargs):
+        builds.append(store.git_dir)
+        return index_objects(store, *args, **kwargs)
+
+    monkeypatch.setattr(git_object_store._GitObjectStore, "index_objects", record_build)
     assert verification_cache.current() is None
     with verification_cache.scope():
         mcp_resources.verify_scope_readback(scope, scope_path=path)
+        mcp_resources.verify_scope_readback(deepcopy(scope), scope_path=path)
+        assert builds == [Path(desc["git_dir"])]
+        with verification_cache.scope():
+            mcp_resources.verify_scope_readback(scope, scope_path=path)
+        assert len(builds) == 2
         with closing(git_object_store._GitObjectStore(Path(desc["git_dir"]))) as store:
             index = repo_views.verified_git_index(desc, store)
             assert set(index) == {"sub[1]/target.py", "big_base.py"}
-            assert repo_views.verified_git_index(deepcopy(desc), store) is index
-            with verification_cache.scope():
-                assert repo_views.verified_git_index(desc, store) is not index
+            assert len(builds) == 2
             for change, reason in (({"tree_sha": "f" * 40}, "reserved Git objects"),
                                    ({"inventory_sha256": "a" * 64}, "inventory differs"),
                                    ({"paths": ["big_base.py"]}, "inventory differs"),
