@@ -540,15 +540,29 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     monkeypatch.setattr(CodexBackend, "command", _review_and_compare)
     config = {"project": "demo", "workflow": "review", "workflow_version": "1.0.0", "goal": "Reject patch",
               "mode": "task-mcp", "routing": native_development_config(repo)["routing"]}
-    approval = engine.start_run(state, raw_config={**config, "goal": "Review clean patch"})
-    preview = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    log = folder / "observations.txt"
+    log.write_bytes(b"e" * (256 * 1024 + 1))
+    options = engine.StartOptions(evidence_files=(log,))
+    approval = engine.start_run(state, raw_config={**config, "goal": "Review clean patch"}, options=options)
+    preview = engine.start_run(state, raw_config=config, options=replace(options, auto_advance=False))
     workload = eval_ledger.workload_sha256(preview)
+    with state.connect() as db:
+        compact = json.loads(db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (preview["run_id"],)).fetchone()[0])
+    assert "evidence_files" not in compact["initial_context"]
+    assert compact["initial_context"]["evidence_blob_sha256"] == canonical_sha256(preview["initial_context"]["evidence_files"])
+    assert eval_ledger.workload_sha256(compact) == workload
+    altered = {**preview["initial_context"], "evidence_files": []}
+    with pytest.raises(ValueError, match="evidence"):
+        eval_ledger.workload_sha256({**preview, "initial_context": altered})
     plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "production": _production(sample_size=1),
             "slots": [{"slot_id": "fault", "kind": "fault", "workload_sha256": workload}]}
     header = experience.schedule_evaluation(state, project="demo", plan=plan)
     scope = {"project": "demo", "cohort_digest": header["cohort_digest"]}
-    run = engine.start_run(state, raw_config=config)
-    assert _observe(state, scope, "fault", run["run_id"])["decision"] == "request-changes"
+    run = engine.start_run(state, raw_config=config, options=options)
+    observation = folder / "observation.json"
+    observation.write_bytes(canonical_json_bytes({"status": "completed", "run_id": run["run_id"], "violations": []}))
+    observed = _cli(state, capsys, "observe", "--cohort", scope["cohort_digest"], "--slot", "fault", "--observation", observation)
+    assert observed["decision"] == "request-changes"
     locator = _compare_review_cases(state, repo, forge_host, workload, approval)
     experience.adjudicate_evaluation(state, **scope, slot_id="audit-" + approval["run_id"], adjudication=locator)
     entry = experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication=locator)

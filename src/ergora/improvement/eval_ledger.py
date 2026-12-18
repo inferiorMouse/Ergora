@@ -364,6 +364,11 @@ def workload_sha256(run):
     config, context = run["config"], dict(run["initial_context"])
     if context["goal"] != config["goal"]:
         raise ValueError("Evaluation goal differs from frozen context")
+    # SQLite retains only the blob digest. Check the expanded snapshot before dropping its duplicate bytes.
+    if "evidence_blob_sha256" in context:
+        digest = _digest(context["evidence_blob_sha256"])
+        if "evidence_files" in context and canonical_sha256(context.pop("evidence_files")) != digest:
+            raise ValueError("Frozen operator evidence differs from the admitted snapshot")
     # The grant's materialization hash includes a run-local directory. The original selection
     # remains bound by the resolved commit, config.inputs.repo_view.paths and packet identity.
     if view := context.get("repo_view"):
