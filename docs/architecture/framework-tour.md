@@ -4,7 +4,7 @@ English · [简体中文](../zh-CN/architecture/framework-tour.md) · [Documenta
 
 ## Freeze the inputs
 
-Choose one of seven presets with `ergora workflow presets`. Installation resolves the versioned root, nested workflows, agents and shared Skills. Preview under a grant, inspect the expanded paths and freeze that preview digest. The manifest fixes the input to later admission. [Getting started](../getting-started.md)
+Choose a preset with `ergora workflow presets`. Installation resolves the versioned root, nested workflows, agents and shared Skills. Preview under a grant, inspect the expanded paths and freeze that preview digest. The manifest fixes the input to later admission. [Getting started](../getting-started.md)
 
 ## Dispatch a ready leaf
 

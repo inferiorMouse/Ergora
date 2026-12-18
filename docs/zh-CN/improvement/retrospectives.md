@@ -29,7 +29,7 @@
 
 观察器核验每次提供方调用的密封遥测回执，包括重试。回执缺失或不一致时无法观察。无法获取的令牌数保持未知。验证时遥测摘要必须与原始记录完全一致。
 
-以下命令需要原始运行冻结的 `leaf_projections`。[自动驾驶观察器](../delivery/bundled-presets.md#slice-3a)尚未提供该字段，因此新的命令行观察会在推理前停止。
+[自动驾驶观察器](../delivery/bundled-presets.md#slice-3a)提供原始运行冻结的 `leaf_projections`。观察时在推理前验证该策略，并保留它用于回放。
 
 ```bash
 ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1

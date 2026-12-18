@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "id": "ergora-template-author",
-  "version": "2.0.5",
-  "description": "Package or verify reuse of a workflow or Skill and document claims for independent audit.",
+  "version": "2.0.6",
+  "description": "Package a workflow or Skill for its consumer or demonstrate unchanged reuse with exact dependency pins.",
   "roles": [
     "implementer"
   ],
@@ -22,7 +22,7 @@
       "id": "ergora-template-author-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "54e836c95c3173a3c6cb1a873d632031243d2a12fd00c0bb7501c150880b8d4d"
+      "sha256": "746165ff3d7f713d2f6fb5ff016ff2340944156deba4e16a10054cde9a059509"
     },
     {
       "id": "ergora-workspace-navigation-skill",

@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "id": "ergora-template-forge",
-  "version": "2.0.9",
+  "version": "2.0.10",
   "description": "Author or reuse a workflow or Skill and independently audit the frozen product and host checks.",
   "resources": [
     {
       "id": "ergora-template-forge-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "ff212683854f38095649c4a4746c606b418f1f5f0f4c502be3636cfeed6dc251"
+      "sha256": "fd39af58c8295b8ae8ebffa99f98e647858af04b98da03850f11fc4df0be9bd6"
     },
     {
       "id": "ergora-template-forge-skill",
       "kind": "skill",
       "path": "skills/ergora-template-forge",
-      "digest": "26a7eeb8c576e8a9953d8c028f3d4ea367947bdf8ebaa1a907d9b502a84fc533"
+      "digest": "f69d8261fdcbdba04d8858310b9318ab67e3ba9e908888cddc90815ba9a05ca3"
     }
   ],
   "permissions": {
@@ -53,8 +53,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-author",
-        "version": "2.0.5",
-        "digest": "09968590c4c3e825c0abbe146dc6617b0e2a937fccdb7bf9fbbd04295293f43a"
+        "version": "2.0.6",
+        "digest": "cb7c2f98dd8a775eca0b086cf73fd14718274fb9ee9771275a14ead5100789d0"
       },
       "role": "implementer",
       "depends_on": [],
@@ -80,8 +80,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-template-stress-auditor",
-        "version": "2.0.3",
-        "digest": "ea8a092bae7c6ec8fd791d1e4dcf5267084281a69cf0d1cdff1de912f6563f0d"
+        "version": "2.0.4",
+        "digest": "6defe445fb9ec44914159044c4d92acb9a0baadb5016c9feeadad4a42b00dfd0"
       },
       "role": "reviewer",
       "review_requirement": "required",

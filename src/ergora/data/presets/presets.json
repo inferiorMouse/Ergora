@@ -46,7 +46,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "d6eefdf1225efc80a91984f429dd0bc372f51929a67276a698cdf095db7867cc"
+      "bundle_sha256": "639107586535e35dd761f2716a0ddf5c35c5180338d6de7c6ca98b4101f41457"
     },
     "training-optimization-loop": {
       "revise_from": "root/execute",
@@ -129,7 +129,7 @@
       "workflows": [
         "ergora-design-council"
       ],
-      "bundle_sha256": "3bea2d56f69f11a05caff0ece6047591771e4ac372436485ea8acbb73b98ef9d",
+      "bundle_sha256": "774595759b644ccfad79dd6d8521ba55bc1fb81496cec413f9230f24a3c44be3",
       "leaf_projections": {
         "root/composition": "reviewer_factual_manifest",
         "root/reliability": "reviewer_factual_manifest"

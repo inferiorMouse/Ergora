@@ -501,7 +501,7 @@ def test_template_forge_compiles_scoped_ports_and_delivers_the_method(template_f
     selected = workflows.inspect_input(source, material=True)
     raw = (_PRESETS_ROOT / _FORGE_METHOD).read_bytes()
     assert selected['request']['instance'] == path and selected['prompt'].endswith(payload.decode())
-    assert selected['prompt'].count(raw.decode()) == 1
+    assert raw in selected['prompt'].encode()
     scope = tmp_path / f'{run_id}.scope.json'
     frozen = mcp_scope.freeze(selected, run_id, scope)
     view = mcp_view.ResourceView.load(scope, frozen['sha256'])

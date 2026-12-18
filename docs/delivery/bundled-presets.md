@@ -12,40 +12,50 @@ Independent review found that a summary could contradict an approval, nested exp
 
 Independent review closed all findings in this batch. On Track R1 (`d510a59f`), 534 tests passed across Forge, structural replay, RSI, council premises, evidence reports, topology and architecture. An additional 109 production review contract and axis tests passed, along with 34 research, council, Forge, preset and documentation tests. Ruff found no errors in 16 changed Python files. Pyright reported no errors or warnings in eight source files. All 472 Python files were analyzed with no module, package or directory dependency cycles.
 
-The source tests supply the original run's frozen leaf projections. The Autopilot observer still needs to expose those projections for CLI observation in Slice 3B. Live model quality, GPU performance and council dispatch remain outside these checks.
+These results cover the original source fixtures. The current [observer](../improvement/retrospectives.md#observe-a-completed-run-and-verify-a-proposed-workflow) also supplies the run's frozen leaf projections.
 
 ## Step 8B
 
-Both leaves of `template-forge@2.0.8` inherit a 3,068-byte core with packaging and subtraction cards on demand. The author selects bundled maintenance or external packaging. Standalone calls retain the proposal port. Autopilot strips persuasive prose, so the auditor corroborates four claims from `claims.json` against frozen files and receipts. Reuse requires complete coverage and a clean, unchanged HEAD. Author smoke tests carry no qualification authority.
+### Forge and its host check
 
-### Host counterfactual checks
+Install `template-forge` and give [Autopilot](../operations/autopilot.md) a clean Git workspace. The offline author `root/author-and-pack` can prove unchanged reuse, simplify an existing package or deliver a pinned closure. Keep rationale under `notes/` in the evidence drop. The independent offline auditor `root/adversarial-stress-auditor` initially sees host observations and an opaque inventory of submissions. It can request specific raw items. Author tests remain exploratory. Neither commentary nor a favorable review can certify the product.
 
-1. Launch with `checkpoints: {root/author-and-pack: {mode: human, when: after}}`. Configure `acceptance_command` at startup with `isolation: detached-worktree` to check the materialized workflow, preview grants, lock and sync availability. The auditor verifies the sealed workspace receipt’s `acceptance_check` in **Host Acceptance Command Summary** in `workspace/ws-*.md`, including the command, candidate HEAD, result and workspace integrity. Alternatively, run those checks independently in a detached worktree during the pause and use `record_host_check_receipt` to record a separate packaging check. The auditor verifies its latest `host_verified` entry in the Reviewer Factual Manifest for the same round and HEAD, including the check scope and `certifies_candidate=true`. The counterfactual receipt alone covers behavior. Stage read-only before and after workflows and their respective `deps/<kind>/<digest>` closures outside agent grants.
-2. In the [evaluation module](../../src/ergora/improvement/template_forge_eval.py), construct `Binding` from independent run, leaf, attempt, round, HEAD, installed product pins (map each `kind/id/version` in the after closure to its digest), workload, model, routing, grader and defect identities. Call `HostRunner.run` with a trusted grader command. Each of four invocations reads JSON with paths, binding, digests and case from stdin. Keep the answer key separate from downstream execution. Return only `decision`, `defects`, `violations` and nonnegative integer `cost_micros` on stdout. Retain the sealed bytes and private logs.
-3. While paused, authenticate with the host-only key through `host_check_receipt` and call `record_host_check_receipt(state, binding.run_id, receipt)`. Resume only after recording the receipt. The grader requires a change request identifying the planted defect and approval with no defects on its clean twin. The host projection derives `certifies_candidate` for the current round and attested HEAD.
-4. Pin the authenticated archive SHA-256, expected binding and witnessed incumbent digest in trusted offline `verify.py`. Keep the key on the host. Call `verify_counterfactual_archive` with `expected_role="before"` only for the incumbent in replay mode. Use `"after"` for the candidate and always for control. A behavioral miss returns false. Invalid evidence raises. Reuse of identical trees requires both arms to meet the grading criteria.
+1. At startup configure a trusted `acceptance_command` with `isolation: detached-worktree`. Verify the materialized package, dependencies, locks and effective permissions at the clean writer commit. On success return an untruncated JSON object on stdout containing `product_inventory` (the installed product pin map) or its canonical `product_inventory_sha256`.
+2. Supply a trusted Python `counterfactual_provider(scope)` through Autopilot's `StartOptions` or on advance, decision or retry. The host supplies `run_id`, `round`, writer `leaf`, `attempt`, `head`, `workspace_sha256` and `product_inventory_sha256`. Construct a [`ComparisonManifest`](../../src/ergora/improvement/template_forge_eval.py) for that subject with independently staged arms, frozen cases, grant, runtime, grader and budget. Return `HostComparison(manifest, stages, key, runner=runner)` or supply `archive=original_bytes` for the matching authenticated execution. Keep the key, hidden controls and grader outside agent grants. The [host fixture](../../tests/fixtures/autopilot_support.py) illustrates the interface with a synthetic workload.
+3. The scheduler verifies the detached capture and the current clean HEAD before reserving an auditor ticket or freezing its input. It records the comparison request before execution. An interrupted request needs reconciliation with its original archive. A CLI run without a host provider or matching sealed check stops at `host_check_required`. Supply the missing check through the host API. A failed comparison requires revision or abort. Ordinary human approval cannot replace `template-forge.counterfactual`.
 
-The auditor checks `template-forge.counterfactual` against the installed product inventory. Settlement and completion verification compare the dispatch snapshot with the latest receipt for that writer, attempt, check, round and clean HEAD. Both must certify the same `product_inventory_sha256`. A later failure blocks completion without rewriting the snapshot.
+The auditor checks the package, reuse proof, controls and a matching `host_verified` receipt with `certifies_candidate=true`. Settlement, cold inspection and handoff verify the dispatched and latest receipts against the original archive, comparison manifest, verdict, winning arm, inventory and digests. A different archive with identical inventory, a later failure in scope or an earlier attempt at the same HEAD cannot certify this attempt. RSI publication and retry must identify that same winning product. Human adoption remains separate.
 
-Run `python -m pytest -q tests/test_template_forge_mutants.py tests/test_template_forge_eval.py` for the local grader, replay and handoff fixtures. The isolated replay case requires Linux Landlock. The [workspace loop tests](../../tests/test_stage2_workspace_loop.py) cover receipt changes during review. Live model quality, held-out transfer and human adoption remain open.
+A composed check resolves one transitive writer from the frozen graph. Revisions restart the affected writer and its required reviews. Forge returns to `root/author-and-pack` with the same dossier and no new discovery.
 
-**Sibling Sweep** used `rg -n 'template-forge\.counterfactual|presets\.json|sync_presets\.py' src/ergora/data/presets -g 'SKILL.md' -g 'instructions.md' -g 'workflow.json'`. Across all seven presets only the forge auditor and its workflow require the check. No core Skill references either repository file. `rg -n 'verify_counterfactual_archive\(|_can_auto_accept\(|verify_completed_final_decision\(|apply_final_decision\(' src tests/test_template_forge_eval.py` located the offline verifier, settlement, checkpoint release, final approval, observer and handoff paths. These share the direction or receipt checks at their respective boundaries.
+### Optional design council
 
-### R2 review fixes
+Use `ergora-design-council` for independent proposals before a new workflow, topology change or redesign of authority, isolation or verification. Without a dossier, preview and `run_started` may recommend it before author spend. The advice requires no acknowledgement. With a Forge configuration and detached verifier in `forge.yaml`, choose one of the following starts.
 
-For template evolution, the RSI launch arguments pause at `--human-gate root/adversarial-stress-auditor`. Record the current round's host receipt before resuming. Its inventory digest comes from the verified after bundle. Code repair keeps its existing arguments.
+```bash
+ergora workflow autopilot start forge.yaml --preview
+ergora workflow autopilot start forge.yaml --with-design-council
+ergora workflow autopilot start forge.yaml --evidence-file ./design-dossier.json --no-advance
+```
 
-In a composition, each required host check binds to one transitive workspace writer with a different Agent reference. A top-level workspace loop still requires one writer overall. Every `revise_from` and `revise_routes` target must rerun all reviewers with required host checks. An after-node revision cannot retain a completed reviewer with such a check. Earlier snapshots remain immutable.
+Preview runs no agents or research. The composed start runs the council before freezing Forge. For a separate run, use `workflow: ergora-design-council` and retain the file at `design_dossier.path`. Import verifies the dossier digest, original project, receipts and source evidence even if the file was renamed. An unavailable family or a failed council stops composition.
 
-Regression fixtures cover two-branch compilation, partial revisions, the launch gate, inventory mutation, settlement against distinct writer commits, frozen leaf tampering, invalid reviewer placement and malformed digests.
+The two read-only inspectors use distinct model families. After Skill selection, filtering, spill and fitting, the host compares `common_premise_digest` across the actual brief, repository OID, authorized inventory, grants and neutral card digest. Critics receive no peer responses or default lesson recall. `--council-neutral-lessons` allows identical factual cards. Compare deletion and reuse with existing helpers, installed tools and maintained packages. Record official versions, fit, maintenance, licensing and offline availability before proposing new infrastructure.
 
-**Sibling Sweep** used `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` and `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`. Of seven presets, only Forge declares this check. Settlement and completion share the writer resolver. Selective and node revisions check retained reviews, while rollback resets every leaf. Both RSI builder paths and the receipt producer, projection and completion checks were compared. No additional affected siblings were found.
+For a focused second exchange supply `--council-disputes disputes.json`. Use `--council-round-one FILE` to reuse an opening dossier. Each claim covers `authority`, `correctness`, `capability` or `cost` and cites a committed file, research snapshot reference or proposal output digest. Keep the original proposals and any remaining disagreement.
 
-### R3 and R4 review fixes
+```json
+[{"category":"authority","claim":"Check which step needs write access","references":["README.md#L1"]}]
+```
 
-Dispatch, acceptance, handoff export and inspection compare each saved `depends_on` list with the flattened frozen manifest. They reject any `leaf_depends_on` key on a saved leaf before resolving the upstream writer. The host extracts `writer_leaf` and `writer_attempt` from the authenticated archive and checks them against the workspace receipt’s `instance` and `agent_run_id`. Every required check needs both fields, even for a single writer retrying in the same round at the same HEAD. Ordinary checks can still apply to the entire run. Only a later receipt in the same scope can supersede an earlier one.
+`--council-url` and `--council-query` request optional public research on the host. Outbound filtering stays active even with private-enabled defaults. Bounded excerpts retain their URLs, snapshot references and truncation markers. Web evidence stays `untrusted_external_evidence` with `execution_authorized=false`. The dossier grants no control over commands, graders, permissions, budgets, destinations, credentials, keys, trust anchors or adoption.
 
-Run `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge or single_forge'` to exercise dependency tampering during approval and handoff, late failures across branches sharing a HEAD, unscoped checks and writer retries.
+| Material and effective writer isolation | Handoff |
+|---|---|
+| No web evidence | Continue under existing grants. |
+| Web evidence with filesystem, credentials and egress enforced | Attach the sealed dossier to the writer. |
+| Web evidence with advisory isolation, including `current-container` | Inspect the dossier and policy at the pre-writer `node_checkpoint`. The decision binds both. |
+| Same advisory policy with explicit `--trust-advisory-writer-egress` | Continue with recorded residual risk. Advisory shell egress stays advisory. |
 
 ## Test governance Phase 1
 
@@ -69,15 +79,15 @@ Two Task MCP cases initially failed on a long socket path and a captured stream 
 
 ## Choosing a preset
 
-The seven presets are `dev-loop`, `troubleshoot-loop`, `engineering-review`, `training-optimization-loop`, `training-optimization-fork`, `evidence-report` and `template-forge`. Add a top-level preset only for a different graph topology, permission boundary or host projection or state-machine contract such as blind isolation or `revise_from`. When only domain instructions or templates differ, attach a shared Skill to the same graph.
+The catalog includes `dev-loop`, `troubleshoot-loop`, `engineering-review`, `training-optimization-loop`, `training-optimization-fork`, `evidence-report`, `ergora-design-council` and `template-forge`. Add a top-level preset only for a different graph topology, permission boundary or host projection or state-machine contract such as blind isolation or `revise_from`. When only domain instructions or templates differ, attach a shared Skill to the same graph.
 
 See [retired presets](retired-presets.md) for migration. Attach `--leaf-skill root/author=ergora-optimization-report` to `evidence-report` or `--leaf-skill root/execute=ergora-training-flow-map` to `training-optimization-loop`.
 
 Source checks covered installation, per-leaf attachment, blind isolation, Job scoring, receipt recovery and handoff. Shared temporary directory cleanup hit busy filesystem entries. Separate scratch directories isolated the test groups. Checks covered the revised callers and simulated read delivery. Extended default deadlines now require their original frozen policy. An installed fork with an unbound blind proposer fails before dispatch.
 
-## Skill and review prompt limits
+## Historical Skill and review prompt measurements
 
-The catalog shrank from 96,170 to 4,322 bytes. Removing history alone eliminated 2,302 of the original 2,620 lines. The 13 shared and 10 embedded Skill entry points total 59,795 bytes, including the optional security review. Shared Skills default to 2,500 bytes and embedded Skills to 4,000. Architecture review allows 3,500 bytes and test quality review allows 3,000. Compaction allows 1,800 bytes, development implementation 3,200, development review and template authoring 4,500, measurement review 3,500 and optimization execution 3,800. Pretraining review, posttraining review, optimization reporting and training flow mapping each allow 3,000 bytes.
+The catalog shrank from 96,170 to 4,322 bytes. Removing history alone eliminated 2,302 of the original 2,620 lines. The 13 shared and 10 embedded Skill entry points total 59,795 bytes, including the optional security review.
 
 With the same short task, the measurement reviewer compiled to 10,262 bytes on the loop and 13,443 on the blind fork. Both fit the 16,000-byte regression limit. Actual task inputs remain subject to the run grant.
 
@@ -105,7 +115,7 @@ Engineering review requires a concrete trigger for each P0/P1. A malformed respo
 
 Source checks exercised trigger validation, distinct counterexamples, sibling retention and replay. Original decisions remain visible. Live reviewer precision is unmeasured.
 
-The CLI groups nearby positive lines for display within two lines of the first finding. Exact JSON results remain unchanged. The template author uses Codex Astra high and captures one full verification pass per unchanged commit and test environment. The independent auditor uses Gemini Neon xhigh. Linux source checks passed 34 focused tests and 44 governance tests, then nine preset checks after restoring explicit SIGPIPE guidance, preset synchronization, both code maps, Ruff and changed-file Pyright. Live model behavior remains unmeasured.
+The CLI groups nearby positive lines for display within two lines of the first finding. Exact JSON results remain unchanged. Linux source checks passed 34 focused tests, 44 governance tests and nine preset checks. Live model behavior remains unmeasured.
 
 [Autopilot](../operations/autopilot.md#route-and-recover-review-leaves) freezes the verification scope separately from the file list. The four required reviewers return JSON findings. The CLI warns about malformed results and combines exact matches for display while preserving each verdict.
 

@@ -1,1 +1,1 @@
-Trace a concrete consumer decision through the proposed design. Look for a simpler way to deliver the same result and identify where it would fail.
+Trace a consumer decision through the proposed design. Compare a deletion or reuse baseline with the useful capability a new component could add. Identify where shared state, fan-in cost or missing tool support changes the topology choice.

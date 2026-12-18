@@ -80,6 +80,10 @@ Inspect `run.status` plus `input.available`, `prompt.available` and `result.avai
 
 Standalone `workflow run-input` and Autopilot both enforce `evidence-report-v1` on the host before recording success. Autopilot repeats the check on replay. The contract also applies to authors in nested report workflows. Rejection records `invalid_evidence_report` and preserves the original provider result and telemetry.
 
+The host recomputes `evidentiary_status` at invocation, receipt inspection and cold replay. Look in the original leaf observation’s `run` and `result` or in the corresponding Autopilot `acceptance_report.leaf_results` row. A nonempty list earns `verified_refs` only if every reference resolves to one authorized frozen original and every supplied identity matches. Use a scoped URI, stable alias, SHA-256 or granted `<commit>:path`. For an inline selection such as `README.md#L2-L4`, the digest covers the supplied excerpt. The host never follows live links or mutable HEAD.
+
+Empty, ambiguous, mismatched or mixed lists yield `unverified`. Inspect `resolved_sources` and `unresolved_sources` by zero-based index and failure reason, without disclosing input names. A structurally valid report stays available without automatic retries. Resolution alone establishes neither reading coverage nor accuracy or authority to act.
+
 The inner JSON must contain exactly the four fields above without code fences. Nonempty HTML requires a complete document with charset, viewport and an offline content security policy such as `default-src 'none'; style-src 'unsafe-inline'; img-src data:`. Assets must use same-document fragments or permitted inline bitmap and font data. Scripts, event handlers, forms, frames, relative assets and external loads are forbidden. Citations may use ordinary HTTP, HTTPS and fragment links.
 
 The host checks the summary and every report field for recognizable credentials. Public and external reports must also omit private local paths. Specify `audience: public` or `audience: internal` in the task. Structured audience parameters take precedence. Unspecified reports default to internal use.

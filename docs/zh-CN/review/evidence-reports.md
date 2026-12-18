@@ -80,6 +80,10 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 
 内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。非空 HTML 必须包含完整文档结构、字符集、视口和离线内容安全策略，例如 `default-src 'none'; style-src 'unsafe-inline'; img-src data:`。资源只能使用文档内片段或允许的内联位图和字体。脚本、事件处理器、表单、框架、相对路径资源及外部加载均禁止。引用可以使用普通 HTTP、HTTPS 和页内链接。
 
+主机在调用、回执检查和冷回放时重新计算 `evidentiary_status`。可查看原始叶观测的 `run` 和 `result`，或自动驾驶 `acceptance_report.leaf_results` 中对应的行。仅当引用列表非空、每项唯一解析到获授权的冻结原件且提供的身份均匹配时，状态才是 `verified_refs`。可引用授权范围内的 URI、稳定别名、SHA-256 或 `<commit>:path`。对 `README.md#L2-L4` 这类内联选段，摘要对应实际提供的摘录。主机不追踪实时链接或可变 HEAD。
+
+空列表、歧义、身份不符或仅部分可解析时，状态均为 `unverified`。`resolved_sources` 和 `unresolved_sources` 按从零开始的下标和失败原因诊断，不披露输入名称。结构有效的报告仍然可用，不自动重试。解析成功不能证明阅读覆盖、事实准确或执行授权。
+
 主机检查摘要和全部报告字段中明显的凭据。公开或对外报告还必须移除私有本地路径。在任务中写明 `audience: public` 或 `audience: internal`。结构化受众参数优先，未指定时按内部报告处理。
 
 两种调用方式都需要核实事实、双视图一致性及浏览器呈现。保留原始观察记录和机器可读材料，将阅读视图导出到新目录。

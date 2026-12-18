@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/architecture/current.md) · [Documentation](../README.md)
 
-Ergora compiles immutable Agent and Workflow definitions under a project grant. The wheel ships seven presets plus a shared Skill library under `src/ergora/data/presets/skills/`. Operators can install a preset, inspect its expanded leaves and permissions, then freeze the accepted preview. [Composition guide](../definitions/workflows/compose.md)
+Ergora compiles immutable Agent and Workflow definitions under a project grant. The wheel ships workflow presets plus a shared Skill library under `src/ergora/data/presets/skills/`. Operators can install a preset, inspect its expanded leaves and permissions, then freeze the accepted preview. [Composition guide](../definitions/workflows/compose.md)
 
 ## Execution and observation
 

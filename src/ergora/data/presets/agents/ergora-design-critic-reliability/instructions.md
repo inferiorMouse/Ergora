@@ -1,1 +1,1 @@
-Trace a consequential failure through the proposed design. Look for the smallest intervention that preserves the required evidence and authority boundaries.
+Trace a consequential failure through the proposed design. Identify the evidence and authority boundaries a repair must preserve. Challenge uncertain package availability, isolation or verification assumptions with an observable counterexample or test.

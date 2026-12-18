@@ -24,7 +24,7 @@ ergora --version
 ergora workflow presets
 ```
 
-The catalog lists seven presets. [Choose a bundled composition](definitions/workflows/compose.md#use-bundled-domain-compositions).
+Use the versions listed in the local catalog. [Choose a bundled composition](definitions/workflows/compose.md#use-bundled-domain-compositions).
 
 The default `control` profile creates a virtual environment at `~/.local/share/ergora-app/venv`, installs the `web` extra and writes the launcher to `~/.local/bin/ergora`.
 

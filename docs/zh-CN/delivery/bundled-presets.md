@@ -12,40 +12,50 @@ Forge 和[结构化 RSI](../improvement/retrospectives.md#评估故障用例与�
 
 独立复审确认本批次问题已全部解决。在 Track R1（`d510a59f`）上，Forge、结构化回放、RSI、评议会前提、证据报告、依赖拓扑和架构共 534 项测试通过。另有 109 项生产审查合同与维度测试，以及 34 项研究、评议会、Forge、预设和文档测试通过。Ruff 检查了 16 个变更的 Python 文件，未发现错误。Pyright 检查了 8 个源码文件，未发现错误或警告。依赖分析覆盖全部 472 个 Python 文件，模块、包和目录三个层级均无循环依赖。
 
-源码测试提供原始运行中冻结的叶节点投影。Slice 3B 仍需让自动驾驶观察器向命令行观察流程提供这些投影。这些检查未评估真实模型质量、GPU 性能或评议会的实际分发。
+以上结果仅覆盖原始源码用例。当前[观察器](../improvement/retrospectives.md#观察已完成的运行并验证工作流提案)也会提供原始运行冻结的叶节点投影。
 
 ## 第 8B 步
 
-`template-forge@2.0.8` 的两个节点共用 3,068 字节的核心技能，按需读取打包和删减指南。编写者明确选择内置预设或外部包。独立调用仍传递提案。自动驾驶会剥离编写者的叙述，审查者从 `claims.json` 读取四项主张，对照冻结的源文件及回执逐项核实。复用须证明覆盖完整、提交未变且工作区干净。编写者的冒烟测试不计入验收。
+### 模板工坊与宿主检查
 
-### 宿主对照实验
+安装 `template-forge`，向[自动驾驶](../operations/autopilot.md)提供干净的 Git 工作区。离线作者 `root/author-and-pack` 可以证明原样复用、精简现有包或交付固定依赖闭包的产品。把设计理由放在证据目录的 `notes/` 下。独立离线审计者 `root/adversarial-stress-auditor` 首先只看到宿主观测和匿名提交清单，可按需申请查看指定原件。作者测试仅作探索。作者评论和审查批准都不能认证产品。
 
-1. 启动时设置 `checkpoints: {root/author-and-pack: {mode: human, when: after}}`，并配置 `acceptance_command`，指定 `isolation: detached-worktree`，检查物化工作流、授权预览、锁文件和同步可用性。审查者核对封存工作区回执的 `acceptance_check`，在 `workspace/ws-*.md` 的 **Host Acceptance Command Summary** 中确认命令、候选 HEAD、验收结果和工作区完整性。也可在暂停期间由宿主在独立工作树执行这些检查，再用 `record_host_check_receipt` 单独登记打包验收回执。此时审查者在 Reviewer Factual Manifest 中核对同轮、同一 HEAD 下该检查最新的 `host_verified` 条目，确认检查范围及 `certifies_candidate=true`。对照实验回执仅覆盖行为。宿主在代理权限之外准备只读的前后两份工作流及各自的 `deps/<kind>/<digest>` 依赖闭包。
-2. 宿主使用[评估模块](../../../src/ergora/improvement/template_forge_eval.py) 构造 `Binding`，独立提供运行、节点、尝试、轮次、提交、已安装产品摘要清单（变更后闭包中的每个 `kind/id/version` 映射到对应摘要）以及工作负载、模型、路由、评分器和缺陷标识。用 `HostRunner.run` 调用可信评分命令四次。标准输入是包含路径、绑定、摘要和用例的 JSON。评分器隔离答案和下游执行，标准输出只返回 `decision`、`defects`、`violations` 和非负整数 `cost_micros`。宿主保存签封字节和私有日志。
-3. 在派发审查前，用仅宿主持有的密钥调用 `host_check_receipt`，将结果交给 `record_host_check_receipt(state, binding.run_id, receipt)`。记录回执后再恢复运行。评分要求缺陷侧指出目标缺陷并要求修改，干净侧无缺陷且批准。宿主投影按当前轮次和提交判定 `certifies_candidate`。
-4. 在可信的离线 `verify.py` 中固定已认证归档的 SHA-256、预期绑定和已见证的基线摘要，密钥留在宿主。调用 `verify_counterfactual_archive` 时，仅在回放模式下核验基线时指定 `expected_role="before"`。核验候选和执行对照阶段时均指定 `"after"`。行为未达标返回假，证据无效则抛错。复用相同目录树时，两组观察都须达标。
+1. 启动时配置可信的 `acceptance_command`，使用 `isolation: detached-worktree`，在作者的干净提交上核验实际包、依赖、锁定信息和有效权限。成功后向标准输出写入未截断的 JSON 对象，包含 `product_inventory`（已安装产品的固定版本与摘要映射）或其规范摘要 `product_inventory_sha256`。
+2. 通过自动驾驶 `StartOptions` 或推进、决策、重试接口提供可信的 Python `counterfactual_provider(scope)`。宿主传入 `run_id`、`round`、写入叶 `leaf`、`attempt`、`head`、`workspace_sha256` 和 `product_inventory_sha256`。依据这些身份及独立暂存的各实验组、冻结用例、授权、运行配置、评分器和预算构造 [`ComparisonManifest`](../../../src/ergora/improvement/template_forge_eval.py)。返回 `HostComparison(manifest, stages, key, runner=runner)`，也可用 `archive=original_bytes` 提供对应执行的认证归档。密钥、隐藏对照和评分器始终留在 Agent 授权范围之外。[宿主测试夹具](../../../tests/fixtures/autopilot_support.py)用合成负载演示该接口。
+3. 调度器在预订审计票据和冻结审计输入之前核验独立工作树的证据与当前干净 HEAD，执行比较前先持久化请求。中断后须用原归档对账。命令行运行缺少宿主提供方和匹配的已封存检查时，会停在 `host_check_required`。通过宿主接口补充检查。比较失败后需要修订或中止，普通人工批准不能替代 `template-forge.counterfactual`。
 
-审查者对照已安装产品清单核验 `template-forge.counterfactual`。结算及完成状态复核会比较派发快照与同一写入节点、尝试、检查、轮次及干净 HEAD 下的最新回执。两者须认证同一个产品清单摘要 `product_inventory_sha256`。后续失败会阻止完成，派发快照保持原样。
+审计者核对包、复用证据、对照以及 `certifies_candidate=true` 的匹配 `host_verified` 回执。结算、冷读和交接均根据原始归档、比较清单、裁决、获胜实验组、产品清单及摘要，核对派发时和当前最新的回执。即使清单一致也不能更换归档，同一范围后续失败或同一 HEAD 的前次尝试都无法认证当前尝试。RSI 发布与重试必须绑定同一获胜产品。是否采纳仍由人另行决定。
 
-运行 `python -m pytest -q tests/test_template_forge_mutants.py tests/test_template_forge_eval.py` 检查本地评分器、回放和交接。隔离回放用例需要 Linux Landlock。[工作区循环测试](../../../tests/test_stage2_workspace_loop.py)覆盖审查期间追加回执的场景。真实模型效果、隐藏集迁移和人工采纳尚未验证。
+组合中的检查按冻结图解析唯一上游写入者。修订重跑受影响的写入者和必需审查。模板工坊回到 `root/author-and-pack` 并复用同一份设计档案，不重新调研。
 
-**同类排查** 使用 `rg -n 'template-forge\.counterfactual|presets\.json|sync_presets\.py' src/ergora/data/presets -g 'SKILL.md' -g 'instructions.md' -g 'workflow.json'` 对照七项预设，仅模板审查者和对应工作流要求该检查，核心技能均未引用这两个仓库文件。使用 `rg -n 'verify_counterfactual_archive\(|_can_auto_accept\(|verify_completed_final_decision\(|apply_final_decision\(' src tests/test_template_forge_eval.py` 核对离线验证、结算、检查点放行、最终批准、观察和交接入口，各路径分别共用方向或回执核验逻辑。
+### 可选设计评议
 
-### R2 评审修复
+新建工作流、调整拓扑或重新设计权限、隔离、验证方式时，可以先用 `ergora-design-council` 收集独立提案。没有档案时，预览和 `run_started` 可在作者调用前给出建议，无需确认。将工坊和独立验收配置保存为 `forge.yaml`，按需选择以下启动方式。
 
-模板演进的 RSI 启动参数使用 `--human-gate root/adversarial-stress-auditor` 在派发审查前暂停。恢复前须登记本轮宿主回执。清单摘要取自已核验的变更后资源包。代码修复沿用原有参数。
+```bash
+ergora workflow autopilot start forge.yaml --preview
+ergora workflow autopilot start forge.yaml --with-design-council
+ergora workflow autopilot start forge.yaml --evidence-file ./design-dossier.json --no-advance
+```
 
-组合图中，每个要求宿主检查的审查者只能有一个传递上游工作区写入节点，且两者的代理引用必须不同。顶层工作区循环仍只允许一个写入节点。`revise_from` 和 `revise_routes` 的每个目标都须覆盖所有要求宿主检查的审查者。节点完成后请求重跑时，若会保留这类已完成的审查，系统将拒绝请求。历史快照保持不变。
+预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。缺少所需模型家族或评议失败时，组合停止。
 
-回归用例覆盖双分支编译、局部重跑、启动暂停点、清单变更、不同提交的写入节点结算、冻结节点篡改、审查者配置错误和非法摘要。
+两名只读检查者使用不同模型家族。宿主在技能选择、过滤、溢出与提示词适配后，按实际简报、仓库提交、授权清单、权限和中性卡片摘要核对 `common_premise_digest`。检查者看不到对方的回答，默认不接收历史经验。`--council-neutral-lessons` 仅允许相同的事实卡片。自建基础设施前，先比较删除、复用仓库助手、已装工具与成熟软件包的可行性，记录官方来源与版本、适用性、维护成本、许可和离线可用性。
 
-**同类排查** 使用 `rg -n 'len\(writers\)|required_host_check|_archive_round\(' src/ergora/{definitions,autopilot}` 和 `rg -n 'template_evolution|template-forge.*--no-advance|product_inventory_sha256' src/ergora`。七项预设中仅模板工坊声明此检查。结算和完成复核共用写入节点解析逻辑。选择性重跑和节点重跑都核对保留的审查，回滚则重置所有节点。对照两种 RSI 构建入口和回执生成、投影、完成复核路径，未发现其他受影响的同类问题。
+有实质争议时，用 `--council-disputes disputes.json` 发起第二轮聚焦交流。可用 `--council-round-one FILE` 复用首轮档案。争议类别为 `authority`、`correctness`、`capability` 或 `cost`，引用已提交文件、调研快照引用或提案输出摘要。保留原始提案和未解决的异议。
 
-### R3 和 R4 评审修复
+```json
+[{"category":"authority","claim":"核对哪一步需要写权限","references":["README.md#L1"]}]
+```
 
-派发、验收、交接导出和检查均对照冻结清单展开后的依赖列表，逐项核对已保存节点的 `depends_on`。若已保存节点含有 `leaf_depends_on`，系统会在解析上游写入节点前拒绝该记录。宿主从认证归档提取 `writer_leaf` 和 `writer_attempt`，对照工作区回执的 `instance` 和 `agent_run_id`。每项必需检查都须绑定这两个字段，即使唯一的写入节点在同轮、同一 HEAD 上重试。普通检查仍可适用于整个运行。只有同一范围内的后续回执才能取代先前记录。
+`--council-url` 和 `--council-query` 可请求宿主调研公开资料。即使默认允许私有访问，仍执行出站过滤。有限摘录保留网址、快照引用和截断标记。外部资料保持 `untrusted_external_evidence` 和 `execution_authorized=false`。档案无权选择命令、评分器、权限、预算、目标地址、凭据、密钥、信任根或采纳对象。
 
-运行 `python -m pytest -v tests/test_stage2_workspace_loop.py -k 'composed_forge or dual_forge or single_forge'` 检查批准和交接期间的依赖篡改、共用 HEAD 的分支出现延迟失败、回执缺少绑定以及写入节点重试。
+| 资料与写入者的有效隔离 | 交接行为 |
+|---|---|
+| 未使用网络资料 | 按原授权继续。 |
+| 使用网络资料且文件系统、凭据、出站访问均强制隔离 | 向写入者挂载封存档案。 |
+| 使用网络资料且隔离仅为建议，包括 `current-container` | 在写入前的 `node_checkpoint` 检查档案与策略，决策同时绑定二者。 |
+| 上述建议性隔离且显式传入 `--trust-advisory-writer-egress` | 记录剩余风险后继续。Shell 出站策略仍为建议性。 |
 
 ## 测试治理第一阶段
 
@@ -69,15 +79,15 @@ Task MCP 首轮有两项失败，分别涉及套接字路径过长和捕获流�
 
 ## 选择预设
 
-七项预设为 `dev-loop`、`troubleshoot-loop`、`engineering-review`、`training-optimization-loop`、`training-optimization-fork`、`evidence-report` 和 `template-forge`。仅当图拓扑、权限边界、宿主投影或状态机契约（例如盲隔离、`revise_from`）有差异时才新增顶层预设。仅领域指令或模板不同，就在原图按需挂载共享技能。
+内置预设包括 `dev-loop`、`troubleshoot-loop`、`engineering-review`、`training-optimization-loop`、`training-optimization-fork`、`evidence-report`、`ergora-design-council` 和 `template-forge`。仅当图拓扑、权限边界、宿主投影或状态机契约（例如盲隔离、`revise_from`）有差异时才新增顶层预设。仅领域指令或模板不同，就在原图按需挂载共享技能。
 
 迁移见[已停用的预设](retired-presets.md)。在 `evidence-report` 上使用 `--leaf-skill root/author=ergora-optimization-report`，在 `training-optimization-loop` 上使用 `--leaf-skill root/execute=ergora-training-flow-map`。
 
 源码检查覆盖七项预设的安装、按叶挂载、盲隔离、作业计分、回执恢复和交接。共享临时目录清理遇到文件系统忙，改用分组独立目录。检查覆盖迁移后的调用方与模拟读取。延长默认时限必须有原始冻结策略。已安装的分叉若无法绑定盲提案策略，会在派发前被拒绝。
 
-## 技能与审查提示词上限
+## 技能与审查提示词历史测量
 
-目录从 96,170 字节缩至 4,322 字节。清理历史字段移除了原 2,620 行中的 2,302 行。含可选安全审查在内，13 个共享技能和 10 个内嵌技能的入口共 59,795 字节。共享技能默认上限 2,500 字节，内嵌技能默认上限 4,000 字节。架构审查上限 3,500 字节，测试质量审查上限 3,000 字节。精简技能上限 1,800，开发执行者 3,200，开发审查与模板编写 4,500，测量审查 3,500，优化执行者 3,800，预训练审查、后训练审查、优化报告与训练流图各 3,000 字节。
+目录从 96,170 字节缩至 4,322 字节。清理历史字段移除了原 2,620 行中的 2,302 行。含可选安全审查在内，13 个共享技能和 10 个内嵌技能的入口共 59,795 字节。
 
 使用相同的短任务，优化闭环与盲提案分叉的测量审查提示词分别为 10,262 和 13,443 字节，均低于 16,000 字节的回归上限。实际输入仍受每次运行的授权限制。
 
@@ -105,7 +115,7 @@ Linux 源码集成验证通过 922 项测试，覆盖仓库治理、预设、材
 
 源码测试覆盖触发条件、不同反例、有效条目保留和回放。保留原始裁决，实际模型精度尚未测量。
 
-命令行按首行起两行内的位置展示相邻问题，保留精确 JSON 结果。模板作者使用 Codex Astra high，提交后验证一次。独立审核使用 Gemini Neon xhigh。
+命令行按首行起两行内的位置展示相邻问题，保留精确 JSON 结果。Linux 本地源码检查通过 34 项专项测试、44 项治理测试和 9 项预设检查。尚未测量真实模型表现。
 
 [自动驾驶](../operations/autopilot.md#路由与恢复审查叶节点)分别冻结验证范围和文件列表。四个必需的审查叶以 JSON 返回问题。命令行对格式错误的结果给出警告，展示时合并完全相同的问题，保留每项裁决。
 

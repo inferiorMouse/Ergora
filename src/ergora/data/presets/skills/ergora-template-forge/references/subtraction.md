@@ -1,5 +1,7 @@
-# Test the smallest topology
+# Compare alternatives on the same workload
 
-Trace the input to a named downstream decision. Compare reuse, deletion and the proposed graph on the same workload and budget. For each extra leaf, identify the evidence only it sees and the decision it changes. Predict which defect will escape and how latency changes if that mechanism is removed. Keep predictions distinct from host measurements.
+Look for a step that adds no information or a capability already supplied by the consumer. For a topology change, compare keeping exploration together with splitting expensive independent work. Watch for hidden shared state, loss of blind isolation and integration costs.
 
-For a recurring defect, grep for the signature and enumerate sibling presets side by side to catch omissions. Repair coupled in-scope cases and cite remaining locations. Check runtime probes, asymmetric context, retry state and independent review. A standalone proposal may carry rationale, but the reviewer must be able to reconstruct the decision from frozen files and receipts alone.
+Use discriminating behavior and protected controls to compare the incumbent, a simpler alternative when useful, and the proposal. A coupled change can enable a capability that isolated edits miss. At equivalent quality, compare measured cost, complexity and authority. Preserve uncertainty when evidence cannot order the alternatives.
+
+For recurring defects, inspect relevant peer implementations, call sites and templates. Repair coupled in-scope faults and identify what remains untested. Keep design rationale in writer notes so the auditor can reach an independent conclusion from frozen files and host receipts.

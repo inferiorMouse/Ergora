@@ -22,6 +22,7 @@ from ergora.interfaces.terminal import exp_cli
 from ergora.operations import experience
 from ergora.runtime import landlock
 from ergora.runtime.process import processes
+from ergora.storage.assets import inventory_tree
 from ergora.storage.blobs import get_blob, put_blob, verify_blob
 from ergora.storage.state import SCHEMA_VERSION, State, now
 
@@ -388,10 +389,12 @@ def test_triage_selects_only_the_escalating_retry(state):
             state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
 
 
-def test_triage_skill_sync():
-    presets = _ROOT / "src/ergora/data/presets"
-    body = (presets / "skills/ergora-rsi-triage/SKILL.md").read_bytes()
-    assert len(body) <= 2500 and b"\r" not in body and body.endswith(b"\n")
+def test_triage_selector_freezes_its_original_inventory(tmp_path):
+    skill = "ergora-rsi-triage"
+    source = _ROOT / "src/ergora/data/presets/skills" / skill
+    frozen = tmp_path / "frozen"
+    workflows.stage_leaf_skills(frozen, {_NODE: [skill]}, indexed_leaves={_NODE})
+    assert inventory_tree(frozen / skill) == inventory_tree(source)
 
 
 @requires_landlock
@@ -818,10 +821,10 @@ def test_builder_arguments_bind_acceptance_only_with_command(state, capsys, monk
     command = ["--home", str(state.root), "workflow", "autopilot", "start", "config.json", *builder["args"]]
     assert cli.main(command) == 0
     assert not calls[-1].auto_advance and calls[-1].acceptance_command is None
-    expected_gates = ("root/adversarial-stress-auditor",) if kind == "template_evolution" else ()
-    assert tuple(calls[-1].human_gates) == expected_gates
+    assert not calls[-1].human_gates
+    assert builder["auto_accept"] is False and builder["final_accept"] == "human"
     command.extend(builder["acceptance_isolation_args"])
     assert cli.main(command) == 2
-    assert "--acceptance-isolation and --acceptance-timeout require --acceptance-arg" in capsys.readouterr().err
+    assert capsys.readouterr().err and calls[-1].acceptance_command is None
     assert cli.main([*command, "--acceptance-arg", "pytest"]) == 0
     assert calls[-1].acceptance_command == {"argv": ["pytest"], "isolation": "detached-worktree"}

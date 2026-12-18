@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-stress-auditor",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Audit a frozen template or reuse decision against host acceptance and downstream controls.",
   "roles": [
     "reviewer"
@@ -20,7 +20,7 @@
       "id": "ergora-template-stress-auditor-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "a7b8f7365a9ee5d90612c76e91ad6e1747eaab11692222fc9eed3e331fc10dc8"
+      "sha256": "89eedc264f26e96c71b6d8c8ec154c68c029ac351387060a74410fc3856afc2b"
     }
   ],
   "invocation_minimum": {

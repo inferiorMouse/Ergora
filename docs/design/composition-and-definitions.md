@@ -4,7 +4,7 @@ English · [简体中文](../zh-CN/design/composition-and-definitions.md) · [Do
 
 ## Resources, permissions and dependencies
 
-A workflow supplies its full ancestor instructions, context and Skills to its leaves. Children narrow permissions under the grant. Control dependencies determine when a node becomes ready. Named ports bind inputs to their original producers. Preview and freeze bind this expansion to the versioned resource tree. The package includes seven presets and a shared Skill library in `src/ergora/data/presets/skills/`. [Compose and freeze](../definitions/workflows/compose.md)
+A workflow supplies its full ancestor instructions, context and Skills to its leaves. Children narrow permissions under the grant. Control dependencies determine when a node becomes ready. Named ports bind inputs to their original producers. Preview and freeze bind this expansion to the versioned resource tree. The package includes workflow presets and a shared Skill library in `src/ergora/data/presets/skills/`. [Compose and freeze](../definitions/workflows/compose.md)
 
 ## Stable prompt prefixes
 

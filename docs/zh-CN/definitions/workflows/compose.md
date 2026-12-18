@@ -289,6 +289,7 @@ ergora workflow run my-project ./conditional-review-manifest --manifest-digest M
 | `evidence-report` | `ergora-evidence-report` | 只读报告作者 |
 | `engineering-review` | `ergora-orthogonal-review` | 四维独立审查 |
 | `template-forge` | `ergora-template-forge` | 模板编写与审计 |
+| `ergora-design-council` | `ergora-design-council` | [独立设计提案](../../delivery/bundled-presets.md#可选设计评议) |
 | `training-optimization-loop` | `ergora-training-optimization-loop` | 规划、实验与审查 |
 | `training-optimization-fork` | `ergora-training-optimization-fork` | 盲提案与校准 |
 | `dev-loop` | `ergora-dev-loop` | 开发闭环 |

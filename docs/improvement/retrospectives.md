@@ -29,7 +29,7 @@ Select a settled Autopilot run, its installed root workflow bundle digest and a 
 
 The observer verifies the telemetry sealed for each provider attempt, including retries. Missing or inconsistent receipts block observation. Unavailable token counts remain unknown. Verification requires an exact match with the recorded telemetry digest.
 
-The commands below require the original run’s frozen `leaf_projections`. The [Autopilot observer](../delivery/bundled-presets.md#slice-3a) does not yet supply them, so new CLI observations stop before inference.
+The [Autopilot observer](../delivery/bundled-presets.md#slice-3a) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
 
 ```bash
 ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1

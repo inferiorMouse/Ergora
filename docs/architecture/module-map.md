@@ -51,7 +51,7 @@ The run keeps its in-flight reservation during WAITING_EXTERNAL. Each operation 
 
 ## Data and dependency boundaries
 
-`data/` contains package resources. These include seven presets and the shared Skill library in `data/presets/skills/`. CI checks for cycles between modules, top-level packages and directories. It treats `__main__.py` as an entry point separate from the root library. Both `storage` and `runtime` have zero outgoing package dependencies. [Component change protocols](component-change-protocols.md) · [Auto-generated Code Map](CODE_MAP.md)
+`data/` contains package resources. These include bundled presets and the shared Skill library in `data/presets/skills/`. CI checks for cycles between modules, top-level packages and directories. It treats `__main__.py` as an entry point separate from the root library. Both `storage` and `runtime` have zero outgoing package dependencies. [Component change protocols](component-change-protocols.md) · [Auto-generated Code Map](CODE_MAP.md)
 
 Import `JobSpec`, `JobHandle`, `JobObservation`, `JobArtifacts`, `JobState`, `JobRunner` and `get_job_runner` from `ergora.runtime.jobs`. Selecting `local` or `k8s` loads the corresponding provider on demand.
 

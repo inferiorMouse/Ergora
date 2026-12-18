@@ -289,6 +289,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | `evidence-report` | `ergora-evidence-report` | Read-only report author |
 | `engineering-review` | `ergora-orthogonal-review` | Four independent review axes |
 | `template-forge` | `ergora-template-forge` | Template authoring and audit |
+| `ergora-design-council` | `ergora-design-council` | [Independent design proposals](../../delivery/bundled-presets.md#optional-design-council) |
 | `training-optimization-loop` | `ergora-training-optimization-loop` | Plan, experiment and review |
 | `training-optimization-fork` | `ergora-training-optimization-fork` | Blind proposal and calibration |
 | `dev-loop` | `ergora-dev-loop` | Development |
