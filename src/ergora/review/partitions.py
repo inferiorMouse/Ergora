@@ -14,9 +14,8 @@ from pathlib import Path, PurePosixPath
 from ergora._paths import DATA_ROOT
 from ergora.configuration.validation import validate
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
-from ergora.review import hygiene, topology
-from ergora.review.packets import resolve_commits
-from ergora.storage.assets import publish_directory
+from ergora.review import hygiene, packets, preflight, topology
+from ergora.storage.assets import parse_json, publish_directory, read_regular_bytes
 from ergora.storage.git import GitChange, GitMaterials, classify_change_path, parse_diff, resolve_numstat
 
 DEFAULT_LIMITS = {"target_loc": 1500, "max_loc": 2500, "max_diff_bytes": 150000, "max_files": 20}
@@ -24,6 +23,9 @@ _SHARED = {"pyproject.toml", "setup.cfg", "package.json", "tsconfig.json", "Carg
            "pytest.ini", "conftest.py", "requirements.txt", "AGENTS.md"}
 _CATEGORIES = ("prod_code", "test", "docs_config", "generated_or_lock", "binary", "rename_only")
 _AST_BYTES = 256 * 1024
+_PLAN_BYTES = 128 * 1024 * 1024
+_SCHEMA = json.loads((DATA_ROOT / "schemas/review-plan.json").read_bytes())
+_IDENTITY = ("schema_version", "repository_id", "object_format", "base", "diff_base", "head", "comparison", "classification_policy")
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,7 @@ class ReviewRange:
 
 
 def _identity(reader: GitMaterials, selection: ReviewRange) -> dict:
-    base, head = resolve_commits(reader, selection.base, selection.head)
+    base, head = packets.resolve_commits(reader, selection.base, selection.head)
     comparison = selection.comparison
     if not selection.repository_id.strip():
         raise ValueError("Review plan requires a repository identity")
@@ -51,11 +53,11 @@ def _test_stem(path: PurePosixPath) -> str:
     return stem.removeprefix("test_").removesuffix("_test")
 
 
-def _inventory(reader: GitMaterials, identity: dict, limitations: list[str]) -> tuple[dict, dict[str, bytes]]:
+def _inventory(reader: GitMaterials, identity: dict, limitations: list[str], *, text: bool = False) -> tuple[dict, dict[str, bytes]]:
     # One diff queue keeps rename choices and patch order identical for all three formats.
     raw = reader.read("--attr-source=" + identity["head"], "-c", "core.quotePath=true",
                       "diff", "--raw", "--numstat", "-z", "-M50%", "--no-abbrev", "--full-index",
-                      "--patch", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
+                      "--patch", "--text" if text else "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
                       "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=none",
                       "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3", "--inter-hunk-context=0",
                       "-O", os.devnull, identity["diff_base"], identity["head"], "--", diff_limitations=limitations)
@@ -98,18 +100,19 @@ def _patches(records: list[GitChange], patch: bytes, limitations: list[str]) -> 
     return changes, patches
 
 
-def _python_blobs(reader: GitMaterials, changes: dict, skipped: dict[str, str]) -> Iterator[tuple[str, bytes]]:
+def _python_blobs(reader: GitMaterials, changes: dict, skipped: dict[str, str], *, before: bool = False) -> Iterator[tuple[str, bytes]]:
     selected = {}
-    for path in sorted(changes, key=topology.git_path_bytes):
-        change = changes[path]
-        if not path.endswith(".py") or not change["new_path"]:
+    side, key = ("before", "old_path") if before else ("after", "new_path")
+    for change in sorted(changes.values(), key=lambda row: topology.git_path_bytes(row[key] or "")):
+        path = change[key]
+        if not path or not path.endswith(".py") or path in skipped:
             continue
-        if change["after_mode"] not in {"100644", "100755"}:
+        if change[side + "_mode"] not in {"100644", "100755"}:
             skipped[path] = "non-regular"
         elif change["category"] == "binary":
             skipped[path] = "binary"
         else:
-            selected[path] = change["after_oid"]
+            selected[path] = change[side + "_oid"]
     if not selected:
         return
     query = "".join(oid + "\n" for oid in selected.values()).encode("ascii")
@@ -167,6 +170,21 @@ def _shared_config(path: str, changes: dict) -> Iterator[str]:
                     yield target
 
 
+def _api_changes(reader: GitMaterials, changes: dict, declarations: list[dict], skipped: dict[str, str]) -> list[dict]:
+    """Compare public signatures at diff_base and head. Never infer removals from failed parses."""
+    before = []
+    for path, blob in _python_blobs(reader, changes, skipped, before=True):
+        try:
+            tree = hygiene.parse_python(blob.decode("utf-8-sig"), path)
+            before.extend(list(_declarations(tree, path)))
+        except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError) as error:
+            skipped[path] = hygiene.parse_error(error)
+    old, new = (Counter(tuple(row.items()) for row in rows if row["path"] not in skipped)
+                for rows in (before, declarations))
+    return [dict(row, change=action) for action, delta in (("removed", old - new), ("added", new - old))
+            for row in delta.elements()]
+
+
 @dataclass(frozen=True)
 class _Dependencies:
     graph: dict[str, set[str]]
@@ -175,6 +193,8 @@ class _Dependencies:
     modules: list[dict]
     declarations: list[dict]
     coverage: dict
+    api_changes: list[dict]
+    api_skipped: dict
 
 
 def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], head: str) -> _Dependencies:
@@ -215,7 +235,8 @@ def _dependencies(reader: GitMaterials, changes: dict, limitations: list[str], h
     unsupported = sum(bool(c["new_path"]) and not p.endswith(".py") for p, c in changes.items())
     coverage = hygiene.build_coverage(len(modules) - len(skipped), skipped, unsupported)
     limitations.extend(f"{hygiene.sanitize_path(path)}: {reason}" for path, reason in sorted(skipped.items()))
-    return _Dependencies(deps, edges, list(unresolved.values()), modules, declarations, coverage)
+    api_changes = _api_changes(reader, changes, declarations, skipped)
+    return _Dependencies(deps, edges, list(unresolved.values()), modules, declarations, coverage, api_changes, skipped)
 
 
 def _totals(items: Iterable[dict]) -> Counter[str]:
@@ -323,16 +344,40 @@ def _cycle_edges(slices: list[dict], changes: dict, edges: list[dict]) -> None:
                 cycle.append({"from": source, "to": target, "kind": edge["scope"]})
 
 
-def _write_plan(stage: Path, binding: dict, result: dict, deps: _Dependencies, emit_slices: bool) -> None:
-    validate(result, json.loads((DATA_ROOT / "schemas/review-plan.json").read_bytes()), "Review plan")
-    paths = sorted({c[key] for c in result["changes"] for key in ("old_path", "new_path") if c[key]})
-    index = dict(**binding, changed_paths=paths, modules=deps.modules, declarations=deps.declarations,
-                 limitations=result["limitations"])
-    (stage / "plan.json").write_bytes(canonical_json_bytes(result))
-    (stage / "interface_index.json").write_bytes(canonical_json_bytes(index))
-    if emit_slices:
-        for group in result["slices"]:
-            (stage / "slices" / f"{group['id']}.json").write_bytes(canonical_json_bytes({**binding, **group}))
+def _slice_record(binding: dict, result: dict, digest: str, group: dict) -> dict:
+    return {**binding, **group, "plan_sha256": digest, "preflight": result["preflight"]}
+
+
+def _binding(identity: dict, records: list[dict]) -> dict:
+    return {**identity, "inventory_sha256": canonical_sha256({**identity, "changes": records})}
+
+
+def _build(reader: GitMaterials, selection: ReviewRange, limits: dict,
+           output: Path | None = None) -> tuple[dict, bytes, dict[str, bytes]]:
+    if (limits.keys() != DEFAULT_LIMITS.keys() or any(type(v) is not int or v <= 0 for v in limits.values())
+            or limits["target_loc"] > limits["max_loc"]):
+        raise ValueError("Require positive integer limits and target_loc <= max_loc")
+    identity = _identity(reader, selection)
+    limitations = ["Static analysis covers changed Python modules and selected ancestor configuration only.",
+                   "Verify each proposed slice independently before stacking."]
+    changes, patches = _inventory(reader, identity, limitations)
+    records = [changes[p] for p in sorted(changes)]
+    binding = _binding(identity, records)
+    deps = _dependencies(reader, changes, limitations, identity["head"])
+    slices = _slices(changes, patches, deps.graph, limits, output)
+    _cycle_edges(slices, changes, deps.edges)
+    limitations.extend(f"{group['id']}: patch exceeds inline evidence limits or is not NUL-free UTF-8"
+                       for group in slices if not group["evidence_attachable"])
+    paths = sorted({c[key] for c in records for key in ("old_path", "new_path") if c[key]})
+    index = canonical_json_bytes(dict(**binding, changed_paths=paths, modules=deps.modules, declarations=deps.declarations,
+                                     api_changes=deps.api_changes, api_skipped=deps.api_skipped, limitations=limitations))
+    categories = {key: dict(_totals(c for c in records if c["category"] == key)) for key in _CATEGORIES}
+    result = dict(**binding, limits=limits, changes=records, slices=slices, totals_by_category=categories,
+                  coverage=deps.coverage, interface_index_sha256=sha256_bytes(index),
+                  interface_edges=deps.edges, unresolved_edges=deps.unresolved, unassigned_changes=[],
+                  duplicate_primary_changes=[], limitations=limitations)
+    result["preflight"] = {"aggregate": preflight.aggregate(result), "authority_effect": "none"}
+    return result, index, patches
 
 
 def plan(repository: Path, selection: ReviewRange, *, destination: Path,
@@ -345,37 +390,142 @@ def plan(repository: Path, selection: ReviewRange, *, destination: Path,
 def plan_with_test_patches(repository: Path, selection: ReviewRange, *, destination: Path,
                            emit_slices: bool, **options: int) -> tuple[dict, dict[str, bytes]]:
     """Return the receipt and text test patches from the same published inventory."""
-    limits = DEFAULT_LIMITS | options
-    if (limits.keys() != DEFAULT_LIMITS.keys() or any(type(v) is not int or v <= 0 for v in limits.values())
-            or limits["target_loc"] > limits["max_loc"]):
-        raise ValueError("Require positive integer limits and target_loc <= max_loc")
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError("Review plan directory already exists")
-    reader = GitMaterials(repository.expanduser().absolute(), max_bytes=128 * 1024 * 1024)
-    identity = _identity(reader, selection)
-    limitations = ["Static analysis covers changed Python head modules and selected ancestor configuration only.",
-                   "Verify each proposed slice independently before stacking."]
-    changes, patches = _inventory(reader, identity, limitations)
-    records = [changes[p] for p in sorted(changes)]
-    binding = {**identity, "inventory_sha256": canonical_sha256({**identity, "changes": records})}
-    deps = _dependencies(reader, changes, limitations, identity["head"])
+    reader = GitMaterials(repository.expanduser().absolute(), max_bytes=_PLAN_BYTES)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "plan"
         stage.mkdir()
-        slices = _slices(changes, patches, deps.graph, limits, stage / "slices" if emit_slices else None)
-        _cycle_edges(slices, changes, deps.edges)
-        limitations.extend(f"{group['id']}: patch exceeds inline evidence limits or is not NUL-free UTF-8"
-                           for group in slices if not group["evidence_attachable"])
-        categories = {key: dict(_totals(c for c in records if c["category"] == key)) for key in _CATEGORIES}
-        result = dict(**binding, limits=limits, changes=records, slices=slices, totals_by_category=categories,
-                      coverage=deps.coverage,
-                      interface_edges=deps.edges, unresolved_edges=deps.unresolved, unassigned_changes=[],
-                      duplicate_primary_changes=[], limitations=limitations)
-        _write_plan(stage, binding, result, deps, emit_slices)
+        result, index, patches = _build(reader, selection, DEFAULT_LIMITS | options,
+                                        stage / "slices" if emit_slices else None)
+        validate(result, _SCHEMA, "Review plan")
+        binding = {k: result[k] for k in (*_IDENTITY, "inventory_sha256")}
+        raw = canonical_json_bytes(result)
+        if max(len(raw), len(index)) > _PLAN_BYTES:
+            raise ValueError("Review plan or interface index exceeds the 128 MiB metadata limit")
+        digest = sha256_bytes(raw)
+        (stage / "plan.json").write_bytes(raw)
+        (stage / "plan.sha256").write_text(digest, encoding="ascii")
+        (stage / "interface_index.json").write_bytes(index)
+        if emit_slices:
+            for group in result["slices"]:
+                record = _slice_record(binding, result, digest, group)
+                (stage / "slices" / f"{group['id']}.json").write_bytes(canonical_json_bytes(record))
         publish_directory(stage, destination)
-    tests = {p: patches[p] for p, change in changes.items() if p.endswith(".py") and change["new_path"]
+    tests = {p: patches[p] for change in result["changes"] if (p := change["new_path"]) and p.endswith(".py")
              and change["category"] != "binary" and classify_change_path(p) == "test"
              and b"\nGIT binary patch\n" not in patches[p]}
-    return dict(**binding, changes=len(records), slices=len(slices), coverage=deps.coverage), tests
+    return dict(**binding, plan_sha256=digest, changes=len(result["changes"]), slices=len(result["slices"]),
+                coverage=result["coverage"], preflight=result["preflight"]), tests
+
+
+def _sample(rows: Iterable[dict]) -> dict:
+    items, omitted, remaining = [], 0, preflight.SUMMARY_BYTES
+    for row in rows:
+        size = len(canonical_json_bytes(row)) + 1
+        if size > remaining:
+            omitted += 1
+        else:
+            items.append(row)
+            remaining -= size
+    return {"items": items, "omitted": omitted}
+
+
+def _shared_map(result: dict, index: dict, digest: str) -> dict:
+    changes = {c["change_id"]: c for c in result["changes"]}
+    slices = {}
+    owners = {}
+    for group in result["slices"]:
+        paths = sorted({changes[cid][key] for cid in group["primary_change_ids"]
+                        for key in ("old_path", "new_path") if changes[cid][key]})
+        slices[group["id"]] = paths
+        owners.update(dict.fromkeys(paths, group["id"]))
+    edges = (dict(edge, source_slice=owners[edge["source"]], target_slice=owners[edge["target"]])
+             for edge in result["interface_edges"] if owners[edge["source"]] != owners[edge["target"]])
+    return {"plan_sha256": digest, "inventory_sha256": result["inventory_sha256"], "slices": slices,
+            "preflight": result["preflight"], "authority_effect": "none",
+            "interface_index": {"sha256": result["interface_index_sha256"], "edges": _sample(edges),
+                                "api_changes": _sample(dict(row, slice_id=owners[row["path"]]) for row in index["api_changes"]),
+                                "api_skipped": len(index["api_skipped"])}}
+
+
+def read_plan(directory: Path, *, sha256: str | None = None) -> tuple[dict, dict]:
+    """Check the published inventory, interface index and optional slice files before using any of them."""
+    directory = directory.expanduser().absolute()
+
+    def read(name: str, limit: int = _PLAN_BYTES) -> bytes:
+        return read_regular_bytes(directory / name, max_bytes=limit, reject_symlink_ancestors=True)
+
+    raw = read("plan.json")
+    digest = sha256_bytes(raw)
+    if read("plan.sha256", 64) != digest.encode() or (sha256 is not None and sha256 != digest):
+        raise ValueError("Review plan digest mismatch")
+    result = parse_json(raw.decode(), "Review plan", finite=True)
+    validate(result, _SCHEMA, "Review plan")
+    identity = {k: result[k] for k in _IDENTITY}
+    binding = _binding(identity, result["changes"])
+    if result["inventory_sha256"] != binding["inventory_sha256"] or result["preflight"]["aggregate"] != preflight.aggregate(result):
+        raise ValueError("Review plan inventory or preflight mismatch")
+    raw = read("interface_index.json")
+    if sha256_bytes(raw) != result["interface_index_sha256"]:
+        raise ValueError("Review interface index digest mismatch")
+    index = parse_json(raw.decode(), "Review interface index", finite=True)
+    if not isinstance(index, dict) or any(index.get(k) != v for k, v in binding.items()):
+        raise ValueError("Review interface index identity mismatch")
+    primary = Counter(cid for group in result["slices"] for cid in group["primary_change_ids"])
+    if (primary != Counter(c["change_id"] for c in result["changes"]) or len(primary) != len(result["changes"])
+            or len({s["id"] for s in result["slices"]}) != len(result["slices"])):
+        raise ValueError("Invalid review slice partition")
+    if (directory / "slices").exists() or (directory / "slices").is_symlink():
+        for group in result["slices"]:
+            prefix = "slices/" + group["id"]
+            expected = canonical_json_bytes(_slice_record(binding, result, digest, group))
+            if read(prefix + ".json", len(expected)) != expected or sha256_bytes(read(prefix + ".patch")) != group["patch_sha256"]:
+                raise ValueError(f"Review slice mismatch for {group['id']}")
+    try:
+        return result, _shared_map(result, index, digest)
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid review interface or slice metadata") from error
+
+
+def prepare_slice(repository: Path, directory: Path, slice_id: str, *, material: packets.Material,
+                  repository_id: str | None = None, base: str | None = None, head: str | None = None,
+                  comparison: str | None = None, plan_sha256: str | None = None) -> dict:
+    if material["destination"].expanduser().resolve().is_relative_to(directory.expanduser().resolve()):
+        raise ValueError("Write the review packet outside the review plan")
+    result, shared = read_plan(directory, sha256=plan_sha256)
+    group = next((g for g in result["slices"] if g["id"] == slice_id), None)
+    if group is None:
+        raise ValueError(f"Unknown review slice {slice_id!r}")
+    selection = ReviewRange(result["repository_id"] if repository_id is None else repository_id,
+                            result["base"] if base is None else base, result["head"] if head is None else head,
+                            result["comparison"] if comparison is None else comparison)
+    reader = GitMaterials(repository.expanduser().absolute(), max_bytes=_PLAN_BYTES)
+    # An independently retained receipt pins the analysis. Always reproduce Git's rename queue.
+    if plan_sha256 is None:
+        rebuilt, _, patches = _build(reader, selection, result["limits"])
+        matches = canonical_sha256(rebuilt) == shared["plan_sha256"]
+    else:
+        identity = _identity(reader, selection)
+        changes, patches = _inventory(reader, identity, [])
+        records = [changes[p] for p in sorted(changes)]
+        matches = _binding(identity, records)["inventory_sha256"] == shared["inventory_sha256"]
+    if not matches:
+        raise ValueError("Review plan differs from the selected repository, commits or partition")
+    paths = {c["change_id"]: c["new_path"] or c["old_path"] for c in result["changes"]}
+    primary = [paths[cid] for cid in group["primary_change_ids"]]
+    patch = b"".join(patches[path] for path in primary)
+    if sha256_bytes(patch) != group["patch_sha256"]:
+        raise ValueError("Review slice patch differs from Git")
+    metadata = dict(**shared, id=slice_id, patch_sha256=group["patch_sha256"])
+    if b"\nGIT binary patch\n" in patch:
+        # Attributes can suppress ordinary UTF-8 hunks. Keep the plan binding and expose the readable diff.
+        text_changes, text_patches = _inventory(reader, result, [], text=True)
+        if any(path not in text_changes for path in primary):
+            raise ValueError("Text diff differs from the planned change inventory")
+        patch = b"".join(text_patches[path] for path in primary)
+        metadata["text_diff_sha256"] = sha256_bytes(patch)
+    return packets.prepare(repository, repository_id=result["repository_id"], base=result["base"], head=result["head"],
+                           comparison=result["comparison"], planned=packets.PlannedSlice(metadata, patch), **material)

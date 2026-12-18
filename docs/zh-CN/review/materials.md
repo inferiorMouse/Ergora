@@ -81,7 +81,7 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 交互式 `plan` 和 `compaction-index` 将 `HEAD` 等本地引用解析成完整提交 ID，拒绝歧义引用。冻结材料的 `prepare` 仅接受十六进制提交 ID 或唯一的十六进制前缀。两者按[单提交审查规则](#审查单个提交)仅跳过可确认的正向 `TYPE_CHECKING` 分支，保留 `else` 分支。超限循环的 `cycle_edges` 按顺序列出最多 100 条边，区分模块或类中的导入（`top_level`）和函数内的导入（`lazy`）。
 
-`interface_index.json` 列出路径、公开 Python 声明和分析限制。请核对未解析的导入和跳过的语法。仅分析候选提交中的变更文件，单文件上限为 256 KiB，总计 32 MiB。每个分片仍需单独构建和测试。
+计划文件和接口索引各限 128 MiB。`interface_index.json` 列出路径和候选版本的公开 Python 声明。`api_changes` 比较 `diff_base` 与 `head` 的顶层公开签名。签名变更会记录旧签名移除和新签名新增，变量只比较名称。两端各限 32 MiB，每个文件最多 256 KiB。请核对 `api_skipped` 和未解析的导入，并单独构建和测试每个分片。
 
 `--emit-slices` 额外生成 `slices/*.json` 和原始 `.patch`。先核对 `patch_sha256` 和 `evidence_attachable`，再用 `--evidence-file` 配合 `--repo-view HEAD_OID` 提交不含 NUL 的 UTF-8 补丁。标志按单文件 4 MiB 检查，具体工作流可能更严格。分片仅覆盖部分审查材料。
 
@@ -108,6 +108,36 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 运行 `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`。在 `compaction-index.json` 中优先核对 `added_in_diff` 和 `orphaned_by_diff`。后者在变更或删除的文件里失去了最后可见的生产引用。单独核对 `modified_in_diff`，避免顺带改写 `preexisting_base`。按短名称匹配的结果需要人工确认，尤其是 `generic_name_collision`、重写方法和 `dynamic_test_only` 钩子。
 
 索引根据 Git 差异块计算 `test_hygiene`，包括未捕获异常信息的 raises、包含至少三条语句的 raises 块和 `not hasattr`，并汇总变更测试文件中的同名替身类。`near_clone_clusters` 在变更的 Python 文件中匹配 80 个归一化 token 的窗口，最多分析 200 万个 token，列出 256 组、每组 32 个位置。请检查 `near_clones_truncated`。新字段的 `zero_config_activation` 表示在 Python 配置或配方路径中未发现非默认设置。读取和同名透传均计入引用。这些提示无法证明运行时行为。
+
+## 跨分片审查
+
+假设计划包含两个分片。保存计划回执中的 `plan_sha256`，交接时通过独立渠道核对。无论是否使用 `--emit-slices`，都可以从同一计划准备材料包。
+
+```bash
+ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0001 \
+  --requirements request.md --directory packet-1 > receipt-1.json
+ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0002 \
+  --requirements request.md --directory packet-2 > receipt-2.json
+```
+
+`--from-plan` 和 `--slice` 必须一起使用。命令核对 `plan.sha256`、变更清单、接口索引和已导出的分片文件，并从本地 Git 提交复现分区。可额外指定 `--repository-id`、`--base`、`--head` 或 `--comparison` 核对身份。默认每次准备都会重新执行整个差异的静态分析。批量准备时，可传入独立保存的原始回执摘要 `--plan-sha256 PLAN_SHA256` 复用分析。命令仍会核对本地 Git 变更清单和所选补丁。
+
+每个包只把所选分片的文件和补丁算作主变更。显式上下文和祖先指令仍受材料包原有限制。若 Git 属性隐藏了 UTF-8 文本差异，材料包提供可读的文本补丁并记录 `text_diff_sha256`，同时保留原计划的 `patch_sha256`。
+
+`packet.json` 的只读 `slice` 元数据包含各分片的路径、跨分片依赖和签名变更。两类样例各限约 16 KiB，`omitted` 记录省略数。`preflight.aggregate` 保留整个差异的增删行数、分类、Python 覆盖和敏感路径统计。`import-preflight` 导入的检查报告仍单独绑定原材料包。只在读取权限允许时向审查者提供共享索引。
+
+逐片[汇总工程审查](invoke-and-aggregate.md#汇总完整的多分支审查)，将 JSON 保存为 `report-1.json` 和 `report-2.json`。所有工程审查分支均完成后，`report` 才会导出 `slice_result`，其中的 `boundary_notes` 收录各分支的限制。下面用 `jq` 提取结果。
+
+```bash
+jq -e '.slice_result' report-1.json > result-1.json
+jq -e '.slice_result' report-2.json > result-2.json
+ergora run review bundle-slices --plan review-plan --slice-result result-1.json \
+  --slice-result result-2.json --output audit
+```
+
+也可以复制准备回执中的 `slice_binding` 对象，在同一层添加工程审查格式的 `findings` 数组和字符串数组 `boundary_notes`。两者均可为空。每片最多提交一份结果，各片的材料包摘要必须唯一。单个结果最多 10 MB，合计最多 128 MiB。命令核对计划、三个提交 ID、分片和补丁摘要，保留材料包和结果摘要。请另行核对原始回执和审查者身份。
+
+`bundle.sha256` 是规范化 `bundle.json` 的字节摘要。`bundle.md` 提供简报。完全相同的发现和边界备注会合并并列出来源分片。`coverage.missing` 列出缺失分片，`complete` 仅说明是否收齐结果，不授予批准权限。打包过程不调用模型。向独立审查者提供两份文件及获准读取的提交历史。使用 [evidence-report](evidence-reports.md) 时可附加 `--leaf-skill root/author=ergora-subsystem-audit`，检查跨模块契约、生命周期和跨提交迁移。
 
 ## 离线校验与读取
 

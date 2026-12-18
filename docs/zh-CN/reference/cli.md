@@ -124,7 +124,9 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 
 | 命令分组 | 主要子命令 | 用途 |
 |---|---|---|
-| `ergora run review` | `prepare`、`plan`、`compaction-index`、`collect`、`import-preflight`、`read-source`、`hotspots`、`prepare-input`、`verify-input`、`prepare-graph-task`、`prepare-finding`、`verify`、`read`、`report` | 构建并核验材料包。预检（`preflight`）用 `import-preflight` 导入已有报告，汇总（`aggregate`）用 `report` 读取原始评审结果。 |
+| `ergora run review` | `prepare`、`plan`、`bundle-slices`、`compaction-index`、`collect`、`import-preflight`、`read-source`、`hotspots`、`prepare-input`、`verify-input`、`prepare-graph-task`、`prepare-finding`、`verify`、`read`、`report` | 构建并核验材料包。预检（`preflight`）用 `import-preflight` 导入已有报告，汇总（`aggregate`）用 `report` 读取原始评审结果。 |
+| `ergora run review prepare PROJECT_DIR` | `--from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | 核对计划和本地提交，冻结指定分片并附上跨分片索引。 |
+| `ergora run review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | 每个结果重复一次 `--slice-result`。查看缺失分片并交给 [`ergora-subsystem-audit`](../review/materials.md#跨分片审查) 独立复核。 |
 | `ergora run handoff` | `verify`、`read` | 按 SHA-256 校验并读取结构化交接包 |
 | `ergora run retrospective` | `prepare`、`prepare-memory`、`prepare-workflow`、`prepare-document`、`check*`、`export*`、`apply-document` | 将经核验的结论转化为来源绑定的 Skill、记忆、工作流或文档候选 |
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |

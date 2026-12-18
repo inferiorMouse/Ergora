@@ -4,6 +4,7 @@
   "title": "Local advisory source review packet (not formal approval)",
   "type": "object",
   "additionalProperties": false,
+  "dependentRequired": {"slice": ["slice_sha256"], "slice_sha256": ["slice"]},
   "required": [
     "schema_version",
     "kind",
@@ -17,6 +18,36 @@
     "coverage"
   ],
   "properties": {
+    "slice_sha256": {"$ref": "#/$defs/digest"},
+    "slice": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "patch_sha256", "plan_sha256", "inventory_sha256", "slices", "preflight", "interface_index", "authority_effect"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^s[0-9]+$"},
+        "patch_sha256": {"$ref": "#/$defs/digest"},
+        "text_diff_sha256": {"$ref": "#/$defs/digest"},
+        "plan_sha256": {"$ref": "#/$defs/digest"},
+        "inventory_sha256": {"$ref": "#/$defs/digest"},
+        "authority_effect": {"const": "none"},
+        "slices": {
+          "type": "object", "propertyNames": {"pattern": "^s[0-9]+$"},
+          "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+        },
+        "preflight": {
+          "type": "object", "additionalProperties": false, "required": ["aggregate", "authority_effect"],
+          "properties": {"aggregate": {"type": "object"}, "authority_effect": {"const": "none"}}
+        },
+        "interface_index": {
+          "type": "object", "additionalProperties": false, "required": ["sha256", "edges", "api_changes", "api_skipped"],
+          "properties": {
+            "sha256": {"$ref": "#/$defs/digest"},
+            "edges": {"$ref": "#/$defs/sample"},
+            "api_changes": {"$ref": "#/$defs/sample"},
+            "api_skipped": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
     "schema_version": {
       "type": "integer",
       "const": 1
@@ -222,7 +253,7 @@
       ],
       "properties": {
         "changed_sources": {
-          "const": "complete"
+          "enum": ["complete", "selected-slice"]
         },
         "context": {
           "const": "explicit-files-only"
@@ -243,6 +274,11 @@
     }
   },
   "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "sample": {
+      "type": "object", "additionalProperties": false, "required": ["items", "omitted"],
+      "properties": {"items": {"type": "array", "items": {"type": "object"}}, "omitted": {"type": "integer", "minimum": 0}}
+    },
     "oid": {
       "type": "string",
       "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"

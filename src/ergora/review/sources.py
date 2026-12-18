@@ -28,6 +28,8 @@ def _repository_id(observation: dict) -> str:
 
 
 def _check(source: dict, packet: dict) -> None:
+    if "slice" in packet:
+        raise ValueError("External review source requires a complete comparison")
     observation = source["observation"]
     contracts.validate(observation, contracts.REVIEW_REQUEST, "Review request observation")
     origin = observation["source"]

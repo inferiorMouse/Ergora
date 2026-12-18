@@ -25,6 +25,8 @@ ALLOWED_AXES_BY_LEAF_ID = {
 }
 SMALL_TIER_MAX_CHANGED_LINES = 400
 SMALL_TIER_MAX_FILES = 6
+SLICE_HINT = ("use review prepare --from-plan <plan_dir> --slice <id>, then review bundle-slices "
+              "and ergora-subsystem-audit for cross-slice checks")
 
 
 def bundled(workflow: object) -> bool:
@@ -173,7 +175,7 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
                 "review_large_multimodule_scope",
                 f"Review spans {files} files, {lines} changed lines and {subsystems} production subsystems",
                 "--review-tier small pairs two axes per reviewer, which can dilute coverage across subsystems",
-                "use --review-tier full for four specialists and scope very large diffs by module or file cluster for deeper review",
+                "use --review-tier full for four specialists or review plan by module or file cluster, then " + SLICE_HINT,
                 changed_files=files, changed_lines=lines, production_subsystems=subsystems,
             ))
     if prior_rounds and packet is not None:

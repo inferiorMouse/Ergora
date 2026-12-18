@@ -30,6 +30,7 @@ import ergora.issues.application as issues
 import ergora.issues.backends as issue_backends
 import ergora.issues.writebacks as issue_writebacks
 import ergora.operations.backups as backups
+import ergora.review.partitions as partitions
 import ergora.review.sources as review_sources
 from ergora.runtime.process import processes
 from ergora.storage import candidate_exports as tasks
@@ -375,6 +376,19 @@ def test_external_source_relationships_are_verified_beyond_file_checksums(extern
         source_path.write_text(json.dumps(changed), encoding='utf-8')
         with pytest.raises(ValueError, match='External review source differs'):
             review_sources.read(destination)
+
+    # A matching repository and freshly computed packet checksum cannot turn a slice into the whole MR.
+    material = destination / "material"
+    repo = json.loads((material / "packet.json").read_bytes())["repository"]
+    selection = partitions.ReviewRange(repo["id"], repo["base"], repo["head"])
+    plan = tmp_path / "plan"
+    partitions.plan(repository, selection, destination=plan, max_files=1)
+    material.rename(tmp_path / "whole")
+    receipt = partitions.prepare_slice(repository, plan, "s0001",
+                                       material={"requirements": options["requirements"], "destination": material})
+    source_path.write_text(json.dumps({**original, "packet_sha256": receipt["packet_sha256"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="complete comparison"):
+        review_sources.read(destination)
 
 
 def test_external_review_input_keeps_full_observation_and_source_without_new_platform_reads(external_review, review_manifest,

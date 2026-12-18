@@ -25,6 +25,7 @@ from ergora.autopilot.policy._types import (
     StartOptions,
 )
 from ergora.autopilot.state import _evidence, _projections
+from ergora.identity import canonical_json_bytes
 from ergora.review import hygiene, ledger, tiering
 from ergora.review import packets as review_packets
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -177,12 +178,17 @@ def _snapshot_review_packet(
     prefix = f"review-packet-{packet_sha[:12]}"
     context_entries, context_index = _packet_context_entries(packet, prefix, max_entry_bytes=max_entry_bytes)
     diagnostics = _packet_head_diagnostics(ev_docs, repo["head"])
+    slice_notes = []
+    if "slice" in packet:
+        slice_notes.append(f"- Primary changes cover only slice {packet['slice']['id']}. "
+                           f"See {prefix}-slice.json for the advisory cross-slice map when granted.")
     index = _patches.diff_index(packet)
     scope = tiering.analyze_packet_scope(packet)
     summary_lines = [
         f"# Verified Review Packet ({packet_sha})",
         f"- repository: `{repo['id']}` (`{repo['object_format']}`)",
         f"- comparison: `{repo['comparison']}` (`base={repo['base']}`, `diff_base={repo['diff_base']}`, `head={repo['head']}`)",
+        *slice_notes,
         f"- diff_scope: +{scope['added_lines']}/-{scope['removed_lines']} lines ({scope['changed_lines']} total), "
         f"{scope['changed_files']} files ({scope['prod_files']} prod/{scope['test_files']} test/{scope['doc_files']} docs/{scope['config_files']} config), "
         f"subsystems={scope['prod_subsystems']}, security_surface={[hit['path'] for hit in scope['security_hits']]}",
@@ -218,6 +224,11 @@ def _snapshot_review_packet(
             ambiguous_sources=summary_ambiguous or None,
         )
     ]
+    if "slice" in packet:
+        shared = _make_frozen_evidence_entry(
+            f"{prefix}-slice.json", canonical_json_bytes(packet["slice"]).decode(), max_bytes=max_entry_bytes,
+            source_paths=sorted(review_packets.slice_paths(packet)))
+        entries.append({**shared, "requires_workspace_read": True})
     for idx, doc in enumerate(ev_docs, start=1):
         safe_doc = SAFE_SLUG_RE.sub("_", str(doc["name"])).strip("._-")[:80] or f"doc-{idx}"
         doc_name = str(doc["name"])
@@ -377,6 +388,10 @@ def freeze_review_history(staging: Path, run: dict, context: dict, modes: dict) 
         context.setdefault("review_history_artifacts", {})[path] = handle
 
 
+def _attachment_scope(entry: dict) -> dict:
+    return {key: entry[key] for key in ("source_paths", "ambiguous_sources", "requires_workspace_read") if entry.get(key)}
+
+
 def _register_spilled_evidence(entry: dict[str, Any], staging: Path, index: int) -> dict[str, Any]:
     uri = f"evidence/{index:04d}"
     handle = _seal_attachment(staging, uri, entry["text"].encode(), "text/plain; charset=utf-8", {"name": entry["name"]})
@@ -386,11 +401,8 @@ def _register_spilled_evidence(entry: dict[str, Any], staging: Path, index: int)
         "sha256": entry["sha256"],
         "size": entry["size"],
         "handle": handle,
+        **_attachment_scope(entry),
     }
-    if isinstance(entry.get("source_paths"), list) and entry["source_paths"]:
-        spilled_entry["source_paths"] = list(entry["source_paths"])
-    if isinstance(entry.get("ambiguous_sources"), list) and entry["ambiguous_sources"]:
-        spilled_entry["ambiguous_sources"] = list(entry["ambiguous_sources"])
     return spilled_entry
 
 
@@ -509,8 +521,7 @@ def _preview_evidence_spill(
         {
             "name": item["name"],
             "handle": {},
-            **({"source_paths": item["source_paths"]} if item.get("source_paths") else {}),
-            **({"ambiguous_sources": item["ambiguous_sources"]} if item.get("ambiguous_sources") else {}),
+            **_attachment_scope(item),
         }
         for item in spill_raw
     ] or [{"handle": {}}]

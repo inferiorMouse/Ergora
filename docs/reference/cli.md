@@ -124,7 +124,9 @@ Use `ergora workflow run` or `ergora workflow autopilot start` to dispatch a gra
 
 | Command Group | Primary Commands | Purpose |
 |---|---|---|
-| `ergora run review` | `prepare`, `plan`, `compaction-index`, `collect`, `import-preflight`, `read-source`, `hotspots`, `prepare-input`, `verify-input`, `prepare-graph-task`, `prepare-finding`, `verify`, `read`, `report` | Build and verify packets. For `preflight`, import existing reports with `import-preflight`. To `aggregate` original reviewer results, use `report`. |
+| `ergora run review` | `prepare`, `plan`, `bundle-slices`, `compaction-index`, `collect`, `import-preflight`, `read-source`, `hotspots`, `prepare-input`, `verify-input`, `prepare-graph-task`, `prepare-finding`, `verify`, `read`, `report` | Build and verify packets. For `preflight`, import existing reports with `import-preflight`. To `aggregate` original reviewer results, use `report`. |
+| `ergora run review prepare PROJECT_DIR` | `--from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | Verify the plan against local commits and freeze one slice with a shared map. |
+| `ergora run review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | Repeat `--slice-result` per result. Check missing slices before an independent [`ergora-subsystem-audit`](../review/materials.md#cross-slice-audit). |
 | `ergora run handoff` | `verify`, `read` | Check and inspect structured handoff packets by SHA-256 |
 | `ergora run retrospective` | `prepare`, `prepare-memory`, `prepare-workflow`, `prepare-document`, `check*`, `export*`, `apply-document` | Convert checked findings into source-bound Skill, memory, workflow, or doc candidates |
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | Request one bounded hypothesis from a completed run. |

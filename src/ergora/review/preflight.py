@@ -30,6 +30,18 @@ def security_surface_touched(paths: list[str]) -> list[dict]:
     return hits
 
 
+def aggregate(plan: dict) -> dict:
+    """Summarize the entire committed inventory independently of any packet-bound check report."""
+    changes = plan["changes"]
+    paths = [row[key] for row in changes for key in ("old_path", "new_path") if row[key]]
+    hits = security_surface_touched(paths)
+    return {"changed_files": len(changes), "slices": len(plan["slices"]),
+            "added": sum(row["added"] or 0 for row in changes), "deleted": sum(row["deleted"] or 0 for row in changes),
+            "totals_by_category": plan["totals_by_category"], "coverage": plan["coverage"],
+            "security_surfaces": dict(Counter(reason for hit in hits for reason in hit["reasons"])),
+            "unresolved_edges": len(plan["unresolved_edges"]), "limitations": len(plan["limitations"])}
+
+
 def binding(meta: dict, subject: str, scope: str) -> dict:
     head = meta["repository"]["head"]
     if subject not in (head, meta["packet_sha256"]):

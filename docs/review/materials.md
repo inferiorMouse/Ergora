@@ -81,7 +81,7 @@ The example shows the default limits. Use `--comparison base` for a direct compa
 
 Interactive `plan` and `compaction-index` resolve local refs such as `HEAD` to full commit IDs. Ambiguous refs fail. Frozen `prepare` accepts only hexadecimal IDs and unique hexadecimal prefixes. Both tools apply the [audit rules](#audit-one-revision) to exclude only recognized positive `TYPE_CHECKING` branches and retain their `else` branches. For oversized cycles, inspect up to 100 sorted `cycle_edges` for module or class imports (`top_level`) and function imports (`lazy`).
 
-`interface_index.json` lists paths, public Python declarations and analysis limits. Check unresolved imports and omitted syntax. Python analysis covers up to 256 KiB per changed head file and 32 MiB total. Each proposed slice needs its own build and tests.
+Each plan and interface index file is limited to 128 MiB. `interface_index.json` lists paths and public Python declarations at head. Its `api_changes` compares public top-level signatures at `diff_base` and `head`. A changed signature appears as a removal and an addition. Variables compare by name only. Each side allows 32 MiB total and 256 KiB per file. Inspect `api_skipped` and unresolved imports. Each proposed slice needs its own build and tests.
 
 `--emit-slices` adds `slices/*.json` and exact `.patch` files. Check `patch_sha256` and `evidence_attachable` before supplying a NUL-free UTF-8 patch with `--evidence-file` and `--repo-view HEAD_OID`. The flag checks a 4 MiB per-file budget. The selected workflow can impose tighter limits. A slice provides partial review evidence only.
 
@@ -108,6 +108,36 @@ The index reports clone clusters anchored to changed files in affected packages.
 Run `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`. In `compaction-index.json`, prioritize `added_in_diff` and `orphaned_by_diff` candidates. The latter lost their last visible production reference in changed or deleted files. Check `modified_in_diff` separately and leave `preexisting_base` debt outside the change. Verify simple-name matches manually, especially `generic_name_collision`, overrides and `dynamic_test_only` hooks.
 
 The index uses Git hunks for `test_hygiene`, including uncaptured raises, three-statement or longer raises blocks and `not hasattr`. It groups duplicate fake classes across changed test files. `near_clone_clusters` matches normalized 80-token windows in changed Python files, up to two million tokens, 256 groups and 32 examples per group. Check `near_clones_truncated`. For new fields, `zero_config_activation` means no visible non-default setting in Python config or recipe paths. Reads and same-name forwarding count as references. These hints cannot establish runtime behavior.
+
+## Cross-slice audit
+
+For a two-slice plan, retain the receipt’s `plan_sha256` and compare it through an independent channel when sharing. Preparation works with or without `--emit-slices`.
+
+```bash
+ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0001 \
+  --requirements request.md --directory packet-1 > receipt-1.json
+ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0002 \
+  --requirements request.md --directory packet-2 > receipt-2.json
+```
+
+Supply `--from-plan` and `--slice` together. Preparation checks `plan.sha256`, the inventory, interface index and any emitted slice files, then reproduces the partition from local Git commits. Optional `--repository-id`, `--base`, `--head` and `--comparison` must match. By default each preparation repeats static analysis of the full diff. To reuse that analysis across many slices, supply `--plan-sha256 PLAN_SHA256` from the independently retained receipt. Preparation still checks the local Git inventory and selected patch.
+
+Only the selected files and patch count as primary changes. Existing packet limits still apply to explicit context and ancestor instructions. If Git attributes suppress a UTF-8 diff, the packet supplies readable hunks with `text_diff_sha256` and retains the original planned `patch_sha256`.
+
+Read the packet’s `slice` metadata for the path owners, cross-slice edges and signature changes. Each sample gets about 16 KiB and reports `omitted`. The shared `preflight.aggregate` retains whole-diff line counts, categories, Python coverage and security surface counts. Reports from `import-preflight` remain separately bound to their original packets. Reviewers need read access to the sources represented in the map.
+
+[Aggregate the engineering review](invoke-and-aggregate.md#aggregate-a-complete-multi-branch-review) for each packet into `report-1.json` and `report-2.json`. A report exports `slice_result` only when every branch completes under the engineering contract. Branch limitations become `boundary_notes`. Extract the results with `jq`.
+
+```bash
+jq -e '.slice_result' report-1.json > result-1.json
+jq -e '.slice_result' report-2.json > result-2.json
+ergora run review bundle-slices --plan review-plan --slice-result result-1.json \
+  --slice-result result-2.json --output audit
+```
+
+For an operator-supplied result, copy the prepare receipt’s `slice_binding` object and add two fields at the same level, an array of engineering `findings` and a string array named `boundary_notes`. Both may be empty. Supply one result per reviewed slice with a distinct packet digest. Each result can be up to 10 MB, with a 128 MiB combined limit. The bundler checks plan, base, diff base, head, slice and patch identities and retains packet and result hashes. Verify original receipts and reviewer provenance separately.
+
+`bundle.sha256` covers the exact canonical `bundle.json` bytes. Read `bundle.md` for a short overview. Identical findings and notes list all contributing slices. Check `coverage.missing`. The `complete` flag measures submitted results only and grants no approval. Bundling makes no model calls. Give both files and authorized commit history to an independent reviewer. With [evidence-report](evidence-reports.md), attach `--leaf-skill root/author=ergora-subsystem-audit` to check contracts, lifecycles and migrations across modules and commits.
 
 ## Verify and read offline
 

@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import NotRequired, TypedDict, Unpack
 
@@ -79,14 +80,17 @@ def _read_scope(reader: GitMaterials, commits: dict[str, str], selected: set[str
     if not scope:
         empty = {label: dict(commit=commit, files={}) for label, commit in commits.items()}
         return dict(**empty, scope=[], blobs={})
-    return reader.repository_sources(commits, scope)
+    return reader.repository_sources(commits, scope, exact_files=True)
 
 
-def _changes(reader: GitMaterials, before: str, after: str) -> list[dict]:
+def _changes(reader: GitMaterials, before: str, after: str, *paths: str) -> list[dict]:
     raw = reader.read("diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff",
-                      "--no-textconv", "--ignore-submodules=none", "--no-relative", before, after, "--")
+                      "--no-textconv", "--ignore-submodules=none", "--no-relative", before, after, "--", *paths)
     fields, changes = raw.split(b"\0"), []
+    selected = {path.encode() for path in paths}
     for index in range(0, len(fields) - 1, 2):
+        if selected and fields[index + 1] not in selected:
+            continue  # Git also matches descendants when a file becomes a directory.
         old_mode, new_mode, old_oid, new_oid, status = fields[index].decode("ascii").removeprefix(":").split()
         path = fields[index + 1].decode("utf-8")
         relative_path(path, "Review source")
@@ -101,7 +105,7 @@ def _check(packet: dict) -> None:
     repository, source = packet["repository"], packet["source"]
     _check_commits(repository, source)
     _check_scope(packet, source)
-    _check_inventory(packet["changes"], source)
+    _check_inventory(packet, source)
     _check_contents(packet, source)
 
 
@@ -151,11 +155,26 @@ def _check_references(source: dict, scope: set[str]) -> None:
         raise ValueError("Review blob inventory differs from source references")
 
 
-def _check_inventory(changes: list[dict], source: dict) -> None:
+def slice_paths(packet: dict) -> set[str]:
+    return {path for paths in packet.get("slice", {}).get("slices", {}).values() for path in paths}
+
+
+def _check_inventory(packet: dict, source: dict) -> None:
+    changes = packet["changes"]
     paths = {item["path"] for item in changes}
     before_files, after_files = source["diff_base"]["files"], source["head"]["files"]
     differences = {path for path in before_files.keys() | after_files.keys()
                    if before_files.get(path) != after_files.get(path)}
+    if ("slice" in packet) != (packet["coverage"]["changed_sources"] == "selected-slice"):
+        raise ValueError("Review slice coverage mismatch")
+    if "slice" in packet:
+        meta = packet["slice"]
+        if (meta["slices"].get(meta["id"]) != sorted(paths)
+                or meta.get("text_diff_sha256", meta["patch_sha256"]) != source["diff_sha256"]
+                or packet["slice_sha256"] != canonical_sha256({"repository": packet["repository"], "slice": meta})):
+            raise ValueError("Review slice identity, paths or patch mismatch")
+        # A changed ancestor instruction or explicit context can belong to a sibling.
+        differences -= slice_paths(packet) - paths
     if differences != paths:
         raise ValueError("Review change inventory differs from its selected before/after sources")
     for change in changes:
@@ -199,11 +218,25 @@ def premise_sha256(packet: dict) -> str:
              for side in ("base", "diff_base", "head")}
     documents = [(doc["name"], doc["sha256"]) for doc in (packet["requirements"], *packet["evidence"])]
     return canonical_sha256({"comparison": packet["repository"]["comparison"], "coverage": packet["coverage"],
+                             **({"slice_sha256": packet["slice_sha256"]} if "slice" in packet else {}),
                              "documents": documents, "context_paths": packet["context_paths"], "files": files})
+
+
+def slice_binding(repository: dict, plan_sha256: str, slice_id: str, patch_sha256: str) -> dict:
+    return {key: repository[key] for key in ("base", "diff_base", "head")} | {
+        "plan_sha256": plan_sha256, "slice_id": slice_id, "patch_sha256": patch_sha256}
+
+
+def result_binding(packet: dict, sha256: str) -> dict:
+    meta = packet["slice"]
+    return dict(slice_binding(packet["repository"], meta["plan_sha256"], meta["id"], meta["patch_sha256"]),
+                packet_sha256=sha256)
 
 
 def _summary(packet: dict, sha256: str) -> dict:
     return {"packet_sha256": sha256, "repository": packet["repository"], "changes": len(packet["changes"]),
+            **({"slice_binding": result_binding(packet, sha256), "preflight": packet["slice"]["preflight"]}
+               if "slice" in packet else {}),
             "source_files": {label: len(packet["source"][label]["files"]) for label in ("base", "diff_base", "head")},
             "context_paths": packet["context_paths"], "evidence_documents": len(packet["evidence"]),
             "coverage": packet["coverage"], "test_hygiene": hygiene.analyze_packet(packet)}
@@ -261,19 +294,26 @@ def check_material(material: Material) -> None:
         raise TypeError("Invalid review material arguments")
 
 
+@dataclass(frozen=True)
+class PlannedSlice:
+    metadata: dict
+    patch: bytes
+
+
 def _encode_packet(reader: GitMaterials, identity: dict, changes: list[dict], material: Material,
-                   requirements: tuple[dict, int]) -> tuple[dict, bytes]:
+                   requirements: tuple[dict, int], planned: PlannedSlice | None) -> tuple[dict, bytes]:
     request, used = requirements
     commits = {key: identity[key] for key in ("base", "diff_base", "head")}
     contexts = sorted(set(material.get("context_paths") or []))
     selected = {item["path"] for item in changes} | set(contexts)
     try:
         source = _read_scope(reader, commits, selected)
-        source["diff"] = reader.read("diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000",
+        diff = planned.patch if planned else reader.read("diff", "--no-ext-diff", "--no-textconv", "--find-renames=50%", "-l1000",
             "--no-relative", "--no-color", "--text", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=3",
             "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "-O", os.devnull,
-            commits["diff_base"], commits["head"], "--").decode("utf-8")
-        source["diff_sha256"] = hashlib.sha256(source["diff"].encode("utf-8")).hexdigest()
+            commits["diff_base"], commits["head"], "--")
+        source["diff"] = diff.decode("utf-8")
+        source["diff_sha256"] = hashlib.sha256(diff).hexdigest()
         evidence = material.get("evidence") or []
         if len(evidence) > _SCHEMA["properties"]["evidence"]["maxItems"]:
             raise ValueError("Review packet exceeds its evidence document count limit")
@@ -285,6 +325,10 @@ def _encode_packet(reader: GitMaterials, identity: dict, changes: list[dict], ma
         packet = {"schema_version": 1, "kind": "local-source-review", "repository": identity,
             "changes": changes, "context_paths": contexts, "source": source, "requirements": request,
             "evidence": documents, "limits": {"max_source_bytes": reader.max_bytes}, "coverage": dict(_COVERAGE)}
+        if planned:
+            packet["coverage"]["changed_sources"] = "selected-slice"
+            packet["slice"] = planned.metadata
+            packet["slice_sha256"] = canonical_sha256({"repository": identity, "slice": planned.metadata})
         _check(packet)
         return packet, encode(packet)
     except (ValueError, OSError) as error:
@@ -296,7 +340,7 @@ def _encode_packet(reader: GitMaterials, identity: dict, changes: list[dict], ma
 
 
 def prepare(repository: Path, *, repository_id: str, base: str, head: str, comparison: str = "merge-base",
-            **material: Unpack[Material]) -> dict:
+            planned: PlannedSlice | None = None, **material: Unpack[Material]) -> dict:
     """Freeze local objects into a new directory without running target code."""
     check_material(material)
     requirements = material["requirements"]
@@ -311,12 +355,15 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, compa
     base, head = resolve_commits(reader, base, head)
     object_format, diff_base = reader.resolve_commit_range(base, head, comparison)
     try:
-        changes = _changes(reader, diff_base, head)
+        paths = planned.metadata["slices"][planned.metadata["id"]] if planned else []
+        if len(paths) > 500:
+            raise ValueError(f"Review scope exceeds 500 selected paths. {_SPLIT_HINT}")
+        changes = _changes(reader, diff_base, head, *paths)
     except ValueError as error:
         raise ValueError("Review packet not published; complete change inventory unavailable: " + _material_error(error)) from error
     identity = dict(id=repository_id, object_format=object_format, base=base, head=head,
                     diff_base=diff_base, comparison=comparison)
-    packet, encoded = _encode_packet(reader, identity, changes, material, request)
+    packet, encoded = _encode_packet(reader, identity, changes, material, request, planned)
     destination = material["destination"].expanduser().absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".review-", dir=destination.parent) as temporary:

@@ -1293,6 +1293,11 @@ def attachment_entry_visible_for_leaf(
         if isinstance(raw, str) and raw:
             candidates.append(raw)
     raw_sources = item.get("source_paths")
+    if item.get("requires_workspace_read"):
+        grants = leaf.get("permissions", {}).get("read", [])
+        if (not isinstance(raw_sources, list) or not raw_sources
+                or any(not workflow_definitions.scope_covers("workspace/" + src, grants) for src in raw_sources)):
+            return False
     if isinstance(raw_sources, list):
         candidates.extend(src for src in raw_sources if isinstance(src, str) and src)
     ambiguous: list[str] = []

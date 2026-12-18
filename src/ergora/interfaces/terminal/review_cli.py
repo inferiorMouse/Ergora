@@ -71,7 +71,14 @@ def register_review_parser(commands) -> None:
     importer.add_argument("--subject", choices=("packet", "head"), default="packet")
     importer.add_argument("--review-scope", choices=("static-only", "verified-ci"), default="static-only")
     preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
+    preparing.add_argument("--from-plan", type=Path, help="Read repository identity and frozen comparison from a review plan")
+    preparing.add_argument("--slice", help="Primary slice ID from --from-plan, e.g. s0001")
+    preparing.add_argument("--plan-sha256", help="Pin the original plan receipt to reuse its static analysis")
     planning = operations.add_parser("plan", help="Partition a local Git diff into proposed review slices")
+    bundling = operations.add_parser("bundle-slices", help="Index slice results for an independent cross-subsystem audit")
+    bundling.add_argument("--plan", type=Path, required=True)
+    bundling.add_argument("--slice-result", type=Path, action="append", required=True, help="One slice result JSON, repeatable")
+    bundling.add_argument("--output", type=Path, required=True, help="New directory for bundle.json, bundle.md and bundle.sha256")
     indexing = operations.add_parser("compaction-index", help="Index Python callers, clones and wrappers across review slices")
     indexing.add_argument("--repo", type=Path, required=True)
     indexing.add_argument("--out", type=Path, help="New directory for the index, review plan and exact slices")
@@ -88,12 +95,12 @@ def register_review_parser(commands) -> None:
         aliases = ["--output-dir"] if operation is planning else []
         operation.add_argument("--directory", *aliases, type=Path, required=True, help="New directory, never overwritten")
     for operation in (preparing, planning):
-        operation.add_argument("--repository-id", required=True, help="Operator-asserted repository identity; not authenticated")
-        operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base")
+        operation.add_argument("--repository-id", required=operation is planning, help="Operator-asserted repository identity; required without --from-plan")
+        operation.add_argument("--comparison", choices=("merge-base", "base"), default="merge-base" if operation is planning else None)
     for operation in (preparing, planning, indexing):
         ref = "commit ID or unique abbreviation" + ("" if operation is preparing else " or local ref")
-        operation.add_argument("--base", required=True, help="Target " + ref)
-        operation.add_argument("--head", required=True, help="Candidate " + ref)
+        operation.add_argument("--base", required=operation is not preparing, help="Target " + ref)
+        operation.add_argument("--head", required=operation is not preparing, help="Candidate " + ref)
     for operation in (preparing, collecting):
         operation.add_argument("--requirements", type=Path, required=True, help="Path to a UTF-8 requirements file")
         operation.add_argument("--context", action="append", default=[], help="Exact repository-relative caller/config file; repeatable")
@@ -178,9 +185,11 @@ def _review_plan(args) -> dict | str:
     reader = GitMaterials(repo.expanduser().absolute())
     base, head = _interactive_ref(reader, args.base), _interactive_ref(reader, args.head)
     if args.operation == "plan":
+        from ergora.review.tiering import SLICE_HINT
+
         selection = partitions.ReviewRange(args.repository_id, base, head, args.comparison)
         return partitions.plan(args.repository, selection, destination=args.directory,
-                               emit_slices=args.emit_slices, **limits)
+                               emit_slices=args.emit_slices, **limits) | {"hint": SLICE_HINT}
     index = build_compaction_index(repo, base, head, out_dir=args.out, limits=limits)
     if args.json:
         return index
@@ -200,6 +209,10 @@ def handle_review(args) -> dict | str:
                                           selection=(args.subject, args.review_scope))
     if args.operation in ("plan", "compaction-index", "repo-health"):
         return _repo_health(args) if args.operation == "repo-health" else _review_plan(args)
+    if args.operation == "bundle-slices":
+        from ergora.review.map_bundle import bundle_slices
+
+        return bundle_slices(args.plan, args.slice_result, args.output)
     if args.operation == "hotspots":
         from ergora.review.hotspot_tool import render
 
@@ -212,9 +225,21 @@ def handle_review(args) -> dict | str:
                         evidence=args.evidence, max_source_bytes=args.max_source_bytes)
         if args.operation == "collect":
             output = sources.collect(definition_bundles.read_json(args.binding), args.number, args.repository, **material)
+        elif (args.from_plan is None) != (args.slice is None):
+            raise ValueError("--from-plan and --slice must be supplied together")
+        elif args.from_plan is not None:
+            from ergora.review.partitions import prepare_slice
+
+            output = prepare_slice(args.repository, args.from_plan, args.slice, repository_id=args.repository_id,
+                                   base=args.base, head=args.head, comparison=args.comparison,
+                                   plan_sha256=args.plan_sha256, material=material)
         else:
+            if args.plan_sha256 is not None:
+                raise ValueError("--plan-sha256 requires --from-plan and --slice")
+            if None in (args.repository_id, args.base, args.head):
+                raise ValueError("Review prepare requires --repository-id, --base and --head without --from-plan")
             output = packets.prepare(args.repository, repository_id=args.repository_id, base=args.base,
-                                     head=args.head, comparison=args.comparison, **material)
+                                     head=args.head, comparison=args.comparison or "merge-base", **material)
         return output
     operation = {"read-source": sources.read, "read": packets.read, "verify": packets.verify}[args.operation]
     return operation(args.directory, sha256=args.sha256)

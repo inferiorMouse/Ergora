@@ -6,7 +6,8 @@
   "additionalProperties": false,
   "required": [
     "schema_version", "repository_id", "object_format", "base", "head", "comparison", "diff_base",
-    "classification_policy", "inventory_sha256", "limits", "changes", "slices", "totals_by_category",
+    "classification_policy", "inventory_sha256", "interface_index_sha256", "preflight",
+    "limits", "changes", "slices", "totals_by_category",
     "coverage", "interface_edges", "unresolved_edges", "unassigned_changes", "duplicate_primary_changes", "limitations"
   ],
   "properties": {
@@ -19,6 +20,11 @@
     "head": {"$ref": "#/$defs/oid"},
     "comparison": {"enum": ["merge-base", "base"]},
     "inventory_sha256": {"$ref": "#/$defs/digest"},
+    "interface_index_sha256": {"$ref": "#/$defs/digest"},
+    "preflight": {
+      "type": "object", "additionalProperties": false, "required": ["aggregate", "authority_effect"],
+      "properties": {"aggregate": {"type": "object"}, "authority_effect": {"const": "none"}}
+    },
     "limits": {
       "type": "object",
       "required": ["target_loc", "max_loc", "max_diff_bytes", "max_files"],

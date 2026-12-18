@@ -73,6 +73,7 @@ def _review_leaf(composition: dict, instance: str, packet: dict, *, role: str = 
     else:
         review_dags.require_root_task(instances, leaf)
     paths = {name for label in ("base", "diff_base", "head") for name in packet["source"][label]["files"]}
+    paths.update(review_packets.slice_paths(packet))
     for name in sorted(paths):
         wanted = "workspace/" + name
         if not workflow_definitions.scope_covers(wanted, permissions["read"]):
@@ -414,6 +415,7 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
     workflow = {**root, **({"preset": bundled["id"]} if bundled else {}), **findings.response_binding(composition)}
     review_run = {"workflow": workflow, "leaves": list(members.values())}
     branches = []
+    boundary_notes = []
     for path in sorted(members):
         branch = {"instance": path, "agent": selected[path], "run_id": runs.get(path),
                   "verified": False, "completed": False, "decision": None}
@@ -430,6 +432,8 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
                 response = result["artifacts"]["response"]
                 rows, issue = findings.inspect_leaf(review_run, path, response, result["decision"])
                 branch["findings"] = rows
+                if not issue and "slice" in packet:
+                    boundary_notes.extend(note for note in json.loads(response)["limitations"] if note.strip())
                 if issue:
                     branch.update(completed=False, review_contract_gap=True, review_contract_diagnostic=issue,
                                   error="Engineering review response contradicts its contract or verdict")
@@ -448,6 +452,10 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
             "request_changes": changes,
             "decision": "incomplete" if not complete else "request-changes" if changes else "approve",
             "formal_execution_authorized": False}
+    if "slice" in packet and complete and all("findings" in branch for branch in branches):
+        document["slice_result"] = {
+            **review_packets.result_binding(packet, material["packet_sha256"]),
+            "findings": [row for branch in branches for row in branch["findings"]], "boundary_notes": boundary_notes}
     if finding_validation is not None:
         document["finding_validation"] = _observe_validation(state, project_id, document, packet, finding_validation, max_result_bytes)
     return document

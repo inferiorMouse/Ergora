@@ -525,18 +525,22 @@ class GitMaterials:
         return self._object_format, diff_base
 
     def repository_sources(self, commits: dict[str, str], paths: list[str], *,
-                           authorize: Callable[[str], bool] | None = None) -> dict:
+                           authorize: Callable[[str], bool] | None = None, exact_files: bool = False) -> dict:
         """Read each full blob once after a batched size check; preserve CRLF."""
         repository = {}
         objects: dict[str, str] = {}
+        selected = {path.encode() for path in paths} if exact_files else None
         for label, commit in commits.items():
             files = {}
-            tree = self.read("ls-tree", "-r", "-z", commit, "--", *paths)
+            flags = ("-z",) if exact_files else ("-r", "-z")
+            tree = self.read("ls-tree", *flags, commit, "--", *paths)
             for entry in tree.split(b"\0"):
                 if not entry:
                     continue
                 metadata, name = entry.split(b"\t", 1)
                 mode, kind, oid = metadata.decode("ascii").split()
+                if selected is not None and (kind == "tree" or name not in selected):
+                    continue
                 path = name.decode("utf-8")
                 if kind != "blob" or mode not in ("100644", "100755"):
                     raise ValueError("Review source must be an ordinary Git file: " + path)
