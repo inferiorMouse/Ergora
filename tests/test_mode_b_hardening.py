@@ -20,6 +20,7 @@ from fixtures.autopilot_support import (
     measurement_contract,
     paired_measurement,
     record_native_failure,
+    require_operator_ingestion,
     trial_review,
     use_host_acceptance_abi,
     workspace_reply,
@@ -47,7 +48,7 @@ from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.definitions import workflows
-from ergora.evidence import experiments
+from ergora.evidence import agent_sources, experiments
 from ergora.improvement import memory
 from ergora.interfaces import cli
 from ergora.interfaces.terminal import autopilot_cli
@@ -663,23 +664,90 @@ def test_verifier_aborts_preserve_original_evidence_and_cannot_teach_falsificati
     assert _agent_receipts.trial_observations({"outcome_reason": reason})["evidence_incomplete"]
 
 
-@pytest.mark.usefixtures("source_task_mcp")
-@pytest.mark.parametrize("outer", [True, False])
-def test_readonly_planner_repairs_json_once_and_replays_original_failure(campaign, monkeypatch, outer):
+@pytest.fixture
+def codex_planner(campaign, source_task_mcp):
     state, repo, config = campaign
     config.pop("workspace_dir")
     config.update(workflow=install_reader(state, repo.parent, "plan"), mode="task-mcp", auto_accept=True)
     config["routing"].update(backend="codex", model="gpt-6.3-astra")
+    return state, config
+
+
+def _malformed_planner_result(request, *, read=False):
+    argv, stdin = codex_workspace_reply(request, {}, read=read)
+    bad = '{"private":1 "next":2}'
+    argv[2] += f"; pathlib.Path({str(request.protocol / 'result.json')!r}).write_text({bad!r})"
+    return argv, stdin
+
+
+def test_malformed_planner_result_without_native_mcp_fails_without_repair(codex_planner, monkeypatch):
+    state, config = codex_planner
+
+    def command(self, request):
+        return _malformed_planner_result(replace(request, task_mcp=None))
+
+    monkeypatch.setattr(CodexBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed", run.get("stop_reason")
+    node = run["node_states"]["root/plan"]
+    assert node["attempts"] == 1
+    cold = State(state.root)
+    record = agent_sources.record(cold, run["project"], node["last_run_id"])
+    assert record["stage_timing"]["stages"]["structured_result"]["error_kind"] == "MalformedResultJSON"
+    assert "native task MCP connection receipt is missing" in record["error"]
+    assert "native" not in record["task_mcp"]
+    assert not {"failure_kind", "failure_diagnostic", "rejected_result_sha256"} & record.keys()
+    assert engine.is_run_retry_eligible(cold, run)
+    assert observer_input.read_incident_projection(cold, run["run_id"])["completeness"] == "verified"
+
+
+@pytest.mark.parametrize("read_on_retry", [True, False])
+def test_malformed_planner_result_defers_exhaustive_reads_to_retry(codex_planner, tmp_path, monkeypatch, read_on_retry):
+    state, config = codex_planner
+    require_operator_ingestion(monkeypatch)
+    evidence = tmp_path / "metrics.txt"
+    evidence.write_bytes(b"latency 17 ms")
+    scopes = []
+
+    def command(self, request):
+        scopes.append(json.loads(Path(request.task_mcp["args"][-3]).read_bytes()))
+        if len(scopes) == 1:
+            return _malformed_planner_result(request)
+        return codex_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": "Measure"}}, read=read_on_retry)
+
+    monkeypatch.setattr(CodexBackend, "command", command)
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(evidence_files=(evidence,)))
+    assert run["status"] == ("completed" if read_on_retry else "failed"), run.get("stop_reason")
+    first, second = scopes
+    uri, = first["exhaustive_ingestion"]
+    assert second["exhaustive_ingestion"] == [uri]
+    cold = State(state.root)
+    rejected = agent_sources.record(cold, run["project"], first["run_id"])
+    assert rejected["failure_kind"] == "invalid_result_json" and rejected["task_mcp"]["native"]["ready"]
+    node = run["node_states"]["root/plan"]
+    assert node["attempts"] == 2 and node["last_run_id"] == second["run_id"]
+    if read_on_retry:
+        receipt = run_delivery.verify_task_mcp_receipt(
+            cold, run["project"], node["last_run_id"], instance="root/plan", input_digest=node["last_input_digest"],
+            parent_run_id=run["run_id"], dispatch_round=run["round"], grant_sha256=node["grant_sha256"],
+        )
+        assert receipt["coverage"]["attachments"][uri]["covered_bytes"] == evidence.stat().st_size
+    else:
+        assert node["failure_kind"] == "incomplete_evidence_delivery"
+    assert observer_input.read_incident_projection(cold, run["run_id"])["completeness"] == "verified"
+
+
+@pytest.mark.parametrize("outer", [True, False])
+def test_readonly_planner_repairs_json_once_and_replays_original_failure(codex_planner, monkeypatch, outer):
+    state, config = codex_planner
     prompts = []
 
     def command(self, request):
         prompts.append(request.prompt)
-        bad = '{"private":1 "next":2}'
-        response = bad if len(prompts) == 1 and not outer else '{"next":2}'
-        argv, stdin = codex_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": response}})
         if len(prompts) == 1 and outer:
-            argv[2] += f"; pathlib.Path({str(request.protocol / 'result.json')!r}).write_text({bad!r})"
-        return argv, stdin
+            return _malformed_planner_result(request, read=True)
+        response = '{"private":1 "next":2}' if len(prompts) == 1 else '{"next":2}'
+        return codex_workspace_reply(request, {"summary": "Plan", "artifacts": {"response": response}})
 
     monkeypatch.setattr(CodexBackend, "command", command)
     run = engine.start_run(state, raw_config=config)

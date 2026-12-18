@@ -444,6 +444,10 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
     except (OSError, ValueError) as error:
         # A provider completion followed by an unreadable audit or result is indeterminate.
         uncertain = invocation_entered and document.get("status") == "succeeded"
+        if document.get("failure_kind") == agents.INVALID_RESULT_JSON:
+            # The audit error supersedes the syntax error. Only the latter permits format repair.
+            for field in ("failure_kind", "failure_diagnostic", "rejected_result_sha256"):
+                document.pop(field, None)
         document.update(status="unknown" if uncertain else "failed", error=agents.invocation_error(error))
         if not uncertain:
             run_records._record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)

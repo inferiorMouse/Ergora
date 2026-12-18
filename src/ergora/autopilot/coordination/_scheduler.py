@@ -2169,7 +2169,8 @@ def _retry_target_evidence_key(
         if input_gens is None:
             return None
         run_tree = _preverify._tree_generations(runs_dir / attempt, max_entries=1024)
-        if run_tree is None:
+        protocol_tree = _preverify._tree_generations(runs_dir / f"{attempt}.protocol")
+        if run_tree is None or protocol_tree is None:
             return None
         fallback_inputs: Any = None
         if input_dir is None:
@@ -2182,6 +2183,7 @@ def _retry_target_evidence_key(
             "native_row": _preverify._native_agent_row_generation(ctx, run["project"], attempt),
             "native_artifacts": {p.name: _preverify._file_generation(p) for p in native_paths},
             "native_run_tree": run_tree,
+            "native_protocol_tree": protocol_tree,
             "input_gens": input_gens,
             "fallback_inputs": fallback_inputs,
         })

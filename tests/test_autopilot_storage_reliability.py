@@ -2228,6 +2228,20 @@ def test_preverify_includes_ctime_and_hashes_over_1024_entries(tmp_path):
     assert isinstance(big_gen, str) and len(big_gen) == 64
 
 
+def test_retry_preverification_detects_in_place_rejected_result_edit(tmp_path):
+    state = State(tmp_path / "state")
+    ctx = engine.ExecContext(state, tmp_path / "run")
+    leaf = {"path": "root/plan"}
+    run = {"project": "demo", "node_states": {leaf["path"]: {"last_run_id": "attempt"}}}
+    rejected = state.root / "runs" / "attempt.protocol" / "rejected-result.txt"
+    rejected.parent.mkdir(parents=True)
+    rejected.write_bytes(b'{"bad":}')
+    before = _scheduler._retry_target_evidence_key(ctx, run, leaf)
+    rejected.write_bytes(b'{"bad":} ')
+    after = _scheduler._retry_target_evidence_key(ctx, run, leaf)
+    assert before is not None and after is not None and before != after
+
+
 def test_duplicate_leaf_completion_is_idempotent_until_conflicting_failure(tmp_path):
     run_dir = tmp_path / "autopilot" / "runs" / ("b" * 16)
     persistence.seed_run(run_dir)

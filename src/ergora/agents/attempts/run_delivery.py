@@ -16,6 +16,7 @@ import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
+from ergora.agents.attempts import invocation
 from ergora.agents.repository import repo_views
 from ergora.configuration import validation as contracts
 from ergora.evidence import mcp_cleanup
@@ -249,6 +250,10 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identi
 def verify_rejected_task_mcp_delivery(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> None:
     """A rejected response still needs intact delivery and cleanup before a read-only retry."""
     common = _completed_delivery(state, project_id, run_id, identity, rejected=True)
+    if common["run"].get("failure_kind") == invocation.INVALID_RESULT_JSON:
+        # Native syntax rejection precedes coverage validation. Authenticate observed reads only.
+        mcp_audit.optional_reads(common["scope"], common["raw"], common["delivered"])
+        return
     mcp_audit.verify_reads(common["scope"], common["raw"], delivered_output_digests=common["delivered"])
 
 
