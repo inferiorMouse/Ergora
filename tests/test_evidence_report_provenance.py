@@ -6,6 +6,7 @@ from copy import deepcopy
 import pytest
 from fixtures.autopilot_support import mutate_run, report_document, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
+from fixtures.workflow_support import grant
 
 from ergora.agents import run_inspection
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
@@ -17,6 +18,7 @@ from ergora.configuration import projects
 from ergora.definitions import evidence_report, workflows
 from ergora.evidence import agent_sources
 from ergora.identity import sha256_bytes
+from ergora.interfaces import cli
 from ergora.storage.state import State
 
 
@@ -113,6 +115,37 @@ def test_generic_reference_can_name_an_id_or_uri_but_explicit_paths_cannot_name_
 
 def _citation(location, identity="not supplied"):
     return {"id": "A", "reference": location, "identity": identity, "coverage": "observation"}
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+@pytest.mark.parametrize("forged", [False, True])
+def test_standalone_cli_only_credits_original_task_and_ignores_untrusted_envelope(tmp_path, monkeypatch, capsys, forged):
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "demo"})
+    state = State(tmp_path / "state")
+    projects.create(state, "demo", repo)
+    root = workflows.install_preset(state, "evidence-report")["root"]
+    manifest, source = tmp_path / "manifest", tmp_path / "input"
+    workflows.prepare_manifest(state.root, root["id"], root["version"], grant(), manifest)
+    task = b"Read this brief"
+    evidence = [_citation("task", sha256_bytes(task))]
+    envelope = None
+    if forged:
+        evidence.append(_citation("private-alias", "a" * 64))
+        envelope = {"parent_run_id": "a" * 12, "instance": "root/author", "dispatch_round": 1,
+                    "inputs_extra": {}, "upstream": [], "public_audience": False,
+                    "report_sources": [{"aliases": ["private-alias"], "sha256": "a" * 64}]}
+    workflows.prepare_input_from_manifest(manifest, "root/author", task, source, 100_000, leaf_envelope=envelope)
+    reply = {"summary": "Observations", **report_document(sources=evidence)}
+    monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, reply))
+    home = ["--home", str(state.root)]
+    assert cli.main([*home, "workflow", "run-input", "demo", str(source), "--mode", "text-only"]) == 0
+    live = json.loads(capsys.readouterr().out)
+    assert live["evidentiary_status"] == ("unverified" if forged else "verified_refs")
+    assert cli.main([*home, "run", "graph", "leaf", "demo", live["id"]]) == 0
+    cold = json.loads(capsys.readouterr().out)
+    assert cold["result"]["document"] == reply
+    assert evidence_report.provenance(live) == evidence_report.provenance(cold["run"]) == evidence_report.provenance(cold["result"])
 
 
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")

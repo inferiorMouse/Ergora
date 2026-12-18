@@ -632,9 +632,16 @@ def test_distill_completed_benchmark_from_original_job_and_review(base, monkeypa
     assert not read()["verified"]
 
 
+def _eligible_lessons(state, run):
+    from ergora.improvement import lessons
+
+    return lessons.recall_lessons(state, run["project"], repo_scope=run["initial_context"]["repo_scope"],
+                                  backends=frozenset(route["tool"] for route in run["admission"]["routes"]))
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 @pytest.mark.parametrize("configured", [False, True])
-def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monkeypatch, configured):
+def test_engine_distills_terminal_failure_without_attaching_it_to_blind_review(base, monkeypatch, configured):
     from ergora.autopilot.coordination import engine
     from ergora.improvement import lessons
 
@@ -647,9 +654,8 @@ def test_engine_distills_terminal_failure_and_freezes_matching_recall(base, monk
         assert engine.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "recorded"
     assert engine.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "no-new-lesson"
     next_run = engine.start_run(state, raw_config=run["config"], options=engine.StartOptions(auto_advance=False))
-    recalled = next_run["initial_context"]["recalled_lessons"]
-    assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
-    assert len(recalled["text"].encode()) <= 4096
+    recalled = _eligible_lessons(state, next_run)
+    assert recalled["handles"] and "recalled_lessons" not in next_run["initial_context"]
     prefix = _task_context.shared_task_prefix(next_run, "root/review")
     assert lessons.HEADER.encode() not in prefix and recalled["text"].encode() not in prefix
 
@@ -878,8 +884,8 @@ def test_mixed_backend_recall_matches_routes_but_stays_out_of_both_reviewers(bas
     common = {**failure, "repo_scope": scope, "evidence_sha256": "d" * 64, "statement": "Shared observation."}
     memory.record_lesson_card(state, "demo", common, {"uri": "runs/common", "revision": common["evidence_sha256"]})
     rerun = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
-    recalled = rerun["initial_context"]["recalled_lessons"]
-    assert len(recalled["text"].encode()) <= 4096
+    recalled = _eligible_lessons(state, rerun)
+    assert "recalled_lessons" not in rerun["initial_context"]
     codex, claude = (lessons.text_for_backend(recalled, backend) for backend in ("codex", "claude-code"))
     assert common["statement"] in codex and common["statement"] in claude
     assert failure["statement"] in codex and failure["statement"] not in claude
@@ -922,7 +928,8 @@ def test_blind_review_excludes_frozen_advice_at_exact_compiled_prompt_limit(base
     exact = engine.start_run(state, raw_config={**config, "budget": {"max_prompt_bytes": limit}})
     assert exact["status"] == "awaiting_acceptance"
     prompts = [run_inspection.inspect_run(state, "demo", node["last_run_id"])["input"]["prompt"] for node in exact["node_states"].values()]
-    assert card["statement"] in exact["initial_context"]["recalled_lessons"]["text"]
+    assert card["statement"] in _eligible_lessons(state, exact)["text"]
+    assert "recalled_lessons" not in exact["initial_context"]
     assert all(card["statement"] not in prompt for prompt in prompts)
     assert len(prompts[-1].encode()) == limit
     if upstream:
@@ -942,7 +949,7 @@ def test_observer_budget_remaining_never_exceeds_wall_cap_from_float_rounding(mo
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
-def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, monkeypatch):
+def test_timed_out_run_distills_deterministic_lesson_outside_blind_admission(base, monkeypatch):
     from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import lessons, memory
 
@@ -980,10 +987,10 @@ def test_timed_out_run_distills_deterministic_lesson_and_recalls_next_run(base, 
     assert card is not None
     assert card["error_signature"] == "timed_out_before_first_event/inactivity"
 
-    # Admission freezes the matching timeout lesson while the reviewer remains blind.
+    # The timeout lesson matches this scope but the read-only run never receives it.
     next_run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
-    recalled = next_run["initial_context"]["recalled_lessons"]
-    assert len(recalled["handles"]) == 1 and recalled["text"].startswith(lessons.HEADER)
+    recalled = _eligible_lessons(state, next_run)
+    assert recalled["handles"] and "recalled_lessons" not in next_run["initial_context"]
     assert card["statement"] in recalled["text"]
     assert card["statement"].encode() not in _task_context.shared_task_prefix(next_run, "root/review")
 
@@ -1436,6 +1443,22 @@ def _resolution_evidence(state, run):
     if not evidence["signals"]:
         assert evidence["reason"] == "incomplete-evidence"
     return evidence["signals"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_matching_resolution_reaches_only_the_authorized_workspace_writer(base, monkeypatch):
+    import subprocess
+
+    from ergora.autopilot.coordination import engine
+
+    state, run, baseline, _ = _workspace_run(base, monkeypatch, "dev-loop")
+    subprocess.run(["git", "checkout", "--detach", baseline], cwd=state.project("demo")["repo"], check=True)
+    rerun = engine.start_run(state, raw_config=run["config"], options=engine.StartOptions(auto_advance=False))
+    recalled = _eligible_lessons(state, rerun)
+    assert recalled["handles"] and rerun["initial_context"]["recalled_lessons"]["sha256"] == recalled["sha256"]
+    advice = recalled["text"].encode()
+    assert advice in _task_context.shared_task_prefix(rerun, "root/develop")
+    assert advice not in _task_context.shared_task_prefix(rerun, "root/review")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
