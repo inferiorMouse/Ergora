@@ -210,12 +210,15 @@ def test_sampling_respects_required_reviews_and_exact_reviewer_subjects(study):
     review = experience.schedule_evaluation(state, project="demo", plan={**agent, "production": _production(sample_size=10)})
     assert "audit-" + approved in review["slot_ids"] and "audit-" + gap in review["slot_ids"]
     unrelated = {"dispatched_leaves": ["root/write", _LEAF], "agent_digests": {"root/write": _SUBJECT},
+                 "attempts": [{"node": _LEAF, "attempt": approved, "verified": True, "status": "completed"}],
                  "workflow_digests": {"root/write": "f" * 64}, "outcome": {"verdicts": {_LEAF: "approve"},
                                                                             "all_reviews_approved": True}}
-    assert eval_ledger.review_decision(unrelated, agent, {}) is None
+    snap = {"required_verdicts": {_LEAF: "approve"}, "review_attempts": {_LEAF: approved}}
+    with pytest.raises(ValueError, match="registered subject"):
+        eval_ledger.review_decision(unrelated, agent, snap)
     nested = {**unrelated, "dispatched_leaves": ["root/write/task", _LEAF]}
-    snap = {"required_verdicts": {_LEAF: "approve"}}
-    assert eval_ledger.review_decision(nested, workflow, snap) is None
+    with pytest.raises(ValueError, match="registered subject"):
+        eval_ledger.review_decision(nested, workflow, snap)
 
 
 def test_workload_binds_benchmark_and_commit_but_excludes_run_local_materialization():
@@ -504,6 +507,29 @@ def test_unpinned_counterfactual_requires_a_single_matching_reviewer(study):
                 experience._review_evidence(state, {**case, "decision": "request-changes"}, replay=False)
 
 
+@pytest.mark.parametrize("replacement", ["sibling", "earlier"])
+def test_observation_replay_rejects_wrong_reviewer_even_with_a_matching_verdict(study, replacement):
+    state, host = study
+    scope = _schedule(state, _slot("probe"), subject_kind="workflow", subject_digest="f" * 64)
+    case = _observe(state, scope, "probe", host("probe", advisory="approve"))
+    receipt = json.loads(blobs.get_blob(state, case["evidence_blob"]))
+    attempts = receipt["projection"]["attempts"]
+    final, sibling = attempts
+    final["round"] = 2
+    earlier = {**final, "round": 1, "attempt": "e" * 32}
+    attempts.insert(0, earlier)
+    wrong = sibling if replacement == "sibling" else earlier
+    receipt["review_attempts"] = {wrong["node"]: wrong["attempt"]}
+    # Replacing the observation and both blob references must not retarget the registered reviewer.
+    case.pop("record_blob")
+    with state.transaction() as db:
+        case["evidence_blob"] = blobs.put_blob(state, canonical_json_bytes(receipt), db=db)
+        case["record_blob"] = blobs.put_blob(state, canonical_json_bytes(case), db=db)
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (canonical_json_bytes(case).decode(), case["id"]))
+    with pytest.raises(ValueError, match="final reviewer"):
+        experience.evaluation_summary(state, **scope)
+
+
 @pytest.mark.parametrize(("kind", "gold", "defects", "expected"), [
     ("review_clean", {"adjudicated_valid_defects": ["scope", "race"]}, [" scope "], _labels("faulty", caught=True)),
     ("review_clean", {"adjudicated_valid_defects": ["scope"]}, [], _labels("faulty")),
@@ -621,10 +647,10 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     altered = {**preview["initial_context"], "evidence_files": []}
     with pytest.raises(ValueError, match="evidence"):
         eval_ledger.workload_sha256({**preview, "initial_context": altered})
-    plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "leaf": "root/audit", "production": _production(sample_size=1),
-            "slots": [{"slot_id": "fault", "kind": "fault", "workload_sha256": workload}]}
-    header = experience.schedule_evaluation(state, project="demo", plan=plan)
-    scope = {"project": "demo", "cohort_digest": header["cohort_digest"]}
+    slot = {"slot_id": "fault", "kind": "fault", "workload_sha256": workload}
+    scope = _schedule(state, slot, subject_digest=reviewer["digest"], leaf="root/audit", production=_production(sample_size=1))
+    # The peer's cohort registers a clean twin that the sealed answer key will identify as faulty.
+    twin = _schedule(state, {**slot, "kind": "clean_twin"}, subject_digest=reviewer["digest"], leaf="root/peer")
     run = engine.start_run(state, raw_config=config, options=options)
     decision = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], note="Recheck both reviews")
     run = engine.decide_run(state, run["run_id"], "revise", decision)
@@ -633,15 +659,20 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     observation.write_bytes(canonical_json_bytes({"status": "completed", "run_id": run["run_id"], "violations": []}))
     observed = _cli(state, capsys, "observe", "--cohort", scope["cohort_digest"], "--slot", "fault", "--observation", observation)
     assert observed["decision"] == "request-changes"
+    _observe(state, twin, "fault", run["run_id"])
     locator = _compare_review_cases(state, repo, forge_host, workload, approval)
+    caught = experience.adjudicate_evaluation(state, **twin, slot_id="fault", adjudication=locator)
+    assert caught["ground_truth"] == "faulty" and caught["defect_caught"] and not caught["fabricated_allegations"]
     experience.adjudicate_evaluation(state, **scope, slot_id="audit-" + approval["run_id"], adjudication=locator)
     judgement = folder / "adjudication.json"
     judgement.write_bytes(canonical_json_bytes(locator))
     entry = _cli(state, capsys, "adjudicate", "--cohort", scope["cohort_digest"], "--slot", "fault", "--adjudication", judgement)
     assert entry["ground_truth"] == "faulty" and entry["fabricated_allegations"]
     # Replay uses the original allegations, even if the source result has since disappeared.
-    for original in (run, approval):
-        (state.root / "runs" / original["node_states"]["root/audit"]["last_run_id"] / "result.json").unlink()
+    for original, path in ((run, "root/audit"), (run, "root/peer"), (approval, "root/audit")):
+        (state.root / "runs" / original["node_states"][path]["last_run_id"] / "result.json").unlink()
+    promoted = experience.evaluation_summary(state, **twin)
+    assert promoted["d1"]["fault_catch_rate"] == 1 and promoted["d3"]["invalidated_clean_twins"] == 1
     report = _cli(state, capsys, "summary", "--cohort", scope["cohort_digest"])
     assert report["d1"]["fault_catch_rate"] == 0 and report["d2"]["audited_escape_rate"] == 0
     with pytest.raises(ValueError, match="requires a host oracle reader"):

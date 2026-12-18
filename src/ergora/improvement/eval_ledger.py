@@ -463,13 +463,17 @@ def verified_run(state, project, rid, read_projection, *, since=None, review=Non
 def review_decision(projection, plan, snap):
     """Only a dispatched subject with a verified review verdict can supply a decision."""
     leaf, kind, subject = plan.get("leaf"), plan["subject_kind"], plan["subject_digest"]
-    if projection is None or not incident_clusters.witnessed(projection, kind, subject, leaf):
+    winners = snap.get("review_attempts")
+    if projection is None or not winners:
         return None
     outcome = projection["outcome"]
-    verdicts = outcome.get("verdicts") or {}
-    if kind == "skill":
-        completed = {(a["node"], a["attempt"]) for a in projection["attempts"] if a.get("verified") and a["status"] == "completed"}
-        verdicts = {path: vote for path, vote in verdicts.items() if (path, snap["review_attempts"].get(path)) in completed}
+    # The host inventories retained attempts and prior rounds before each leaf's current completion.
+    final = {a["node"]: a["attempt"] for a in projection["attempts"] if a.get("verified") and a["status"] == "completed"}
+    verdicts = {path: vote for path, vote in (outcome.get("verdicts") or {}).items()
+                if path in final and (not leaf or path == leaf) and (kind != "skill" or path in winners)
+                and incident_clusters.witnessed(projection, kind, subject, path)}
+    if {path: final[path] for path in verdicts} != winners:
+        raise ValueError("Observation differs from the registered subject or final reviewer attempt")
     if leaf:
         value = verdicts.get(leaf)
         return value if value in ("approve", "request-changes") else None
@@ -487,7 +491,7 @@ def review_decision(projection, plan, snap):
         if "request-changes" in votes:
             return "request-changes"
         return None
-    votes = {v for path, v in verdicts.items() if incident_clusters.witnessed(projection, kind, subject, path)}
+    votes = set(verdicts.values())
     if len(votes) > 1:
         raise ValueError("Choose an evaluation leaf for a subject with conflicting verdicts")
     return next(iter(votes)) if votes in ({"approve"}, {"request-changes"}) else None
