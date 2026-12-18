@@ -147,30 +147,52 @@ def read_opening(state: State, project: str, path: Path) -> dict:
     return verify_import(state, project, raw, opening=True)
 
 
-def import_evidence(state: State, project: str, evidence: list[dict], *, host_attachment: str | None = None) -> dict | None:
+def _is_dossier(doc: dict) -> bool:
+    return doc.get("kind") == "design-dossier" or "dossier_sha256" in doc
+
+
+def _document(text: str):
+    stripped = text.removeprefix("\ufeff").lstrip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        return assets.parse_json(stripped, "operator input", finite=True)
+    except (RecursionError, ValueError):
+        if any(key in stripped for key in ('"design-dossier"', '"dossier_sha256"', '"untrusted_external_evidence"')):
+            raise ValueError("Malformed design dossier or research evidence") from None
+        return None
+
+
+def require_ordinary_inputs(material: object) -> None:
+    """Check whole documents in the frozen input before any context file can be paged or trimmed."""
+    pending = [material]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, bytes):
+            item = item.decode()
+        if isinstance(item, str):
+            item = _document(item)
+        if isinstance(item, dict):
+            if _is_dossier(item) or item.get("source_trust") == "untrusted_external_evidence":
+                raise ValueError("Supply external research through a sealed design dossier using --evidence-file")
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
+def import_evidence(state: State, project: str, evidence: list[dict]) -> dict | None:
     """Identify an exported dossier by content even if the operator renamed it."""
     result = None
     for item in evidence:
-        if host_attachment and item["sha256"] == host_attachment:
-            continue
         text = item["text"]
-        named = item["name"] == FILE
-        if not named and not text.lstrip().startswith("{"):
-            continue
-        raw = text.encode()
-        if not named:
-            try:
-                doc = assets.decode_record(raw)
-            except ValueError:
-                if "design-dossier" in text or "dossier_sha256" in text:
-                    raise ValueError("Malformed design dossier") from None
-                continue
-            if doc.get("kind") != "design-dossier" and "dossier_sha256" not in doc:
-                if doc.get("source_trust") == "untrusted_external_evidence":
-                    raise ValueError("Use host-only public research and a sealed dossier for external evidence")
+        if item["name"] != FILE:
+            doc = _document(text)
+            if not isinstance(doc, dict) or not _is_dossier(doc):
+                require_ordinary_inputs(doc)
                 continue
         if result:
             raise ValueError("A writer handoff needs an unambiguous design dossier")
+        raw = text.encode()
         sealed = verify_import(state, project, raw)
         result = {"dossier_sha256": sealed["dossier_sha256"], "file_sha256": sha256_bytes(raw),
                   "run_id": sealed["run_id"], "web_material_used": "research" in sealed,

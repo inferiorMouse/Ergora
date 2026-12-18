@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import re
 from contextlib import ExitStack
-from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ergora.autopilot.coordination import _dossier
-from ergora.autopilot.inputs import _provenance, _sources
+from ergora.autopilot.inputs import _provenance, _snapshots, _sources
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.policy._types import StartOptions, measure_tick
 from ergora.autopilot.workspace.git import identity as worktree
@@ -95,12 +94,12 @@ def _prepare_round(state, stub, opts, staging):
         meta["research"] = {"run_id": attachment["run_id"], "digest": canonical_sha256(attachment)}
     admission["council_round"] = meta
     if not attachment:
-        return opts
+        return None
     directory = Path(staging.enter_context(TemporaryDirectory(dir=state.root)))
     path = directory / ("disputed-claims.json" if meta.get("prior") else "public-research.json")
     assets.write_immutable_record(path, attachment)
     meta["attachment_sha256"] = sha256_bytes(path.read_bytes())
-    return replace(opts, evidence_files=(*opts.evidence_files, path))
+    return path
 
 
 def _critic_config(config, remaining, council):
@@ -144,47 +143,47 @@ def _compose(state, config, opts, launch, council):
             raise ValueError(f"Design council {run['run_id']} stopped at {run['status']}. Forge has not started.")
         dossier = Path(run["design_dossier"]["path"])
         if prior or not opts.council_disputes:
-            return replace(opts, evidence_files=(*opts.evidence_files, dossier))
+            return dossier
         prior = dossier
         remaining = int(config["budget"]["wall_seconds"] - (measure_tick(opts.clock) - started))
 
 
-def prepare(state: State, stub: dict, opts: StartOptions, staging: ExitStack, launch, bundled: dict) -> StartOptions:
+def prepare(state: State, stub: dict, opts: StartOptions, staging: ExitStack, launch, bundled: dict,
+            frozen: _snapshots.FrozenInputs) -> None:
     """Compose outside the agent graph. Only the sealed evidence crosses the writer boundary."""
     council = bundled.get("design_council")
     config, admission = stub["config"], stub["admission"]
+    writers = [leaf["path"] for leaf in stub["leaves"] if graph_contracts.is_workspace_writer_leaf(leaf)]
+    if writers or bundled.get("common_premise"):
+        _dossier.require_ordinary_inputs(frozen.context)
+        dossier = _dossier.import_evidence(state, config["project"], frozen.evidence)
+        if dossier:
+            if bundled.get("common_premise") or opts.with_design_council:
+                raise ValueError("Opening critics cannot receive prior proposals. Use a focused exchange for disputed claims.")
+            _bind_writer(admission, writers, dossier)
     if not (opts.with_design_council or opts.council_research is not None or opts.council_disputes
             or opts.council_round_one or opts.council_neutral_lessons or bundled.get("common_premise")):
-        return opts
+        return
     started = measure_tick(opts.clock)
     if opts.council_round_one and opts.council_research is not None:
         raise ValueError("A focused council exchange reuses the original research")
     if opts.with_design_council:
         if not council:
             raise ValueError("--with-design-council requires template-forge")
-        opts = _compose(state, config, opts, launch, council)
+        path = _compose(state, config, opts, launch, council)
+        attached = frozen.attach_host_evidence(path, operator_files=len(opts.evidence_files))
+        if dossier := _dossier.import_evidence(state, config["project"], [attached]):
+            _bind_writer(admission, writers, dossier)
     elif bundled.get("common_premise"):
-        opts = _prepare_round(state, stub, opts, staging)
+        if path := _prepare_round(state, stub, opts, staging):
+            frozen.attach_host_evidence(path, operator_files=len(opts.evidence_files))
     elif (opts.council_research is not None or opts.council_disputes or opts.council_round_one or opts.council_neutral_lessons):
         raise ValueError("Council research and exchanges require an explicit design council")
     if opts.with_design_council or opts.council_research is not None:
         admission["council_elapsed_seconds"] = max(0.0, measure_tick(opts.clock) - started)
-    return opts
 
 
-def writer_evidence(state: State, stub: dict, evidence: list[dict]) -> None:
-    """Avoid feeding a sealed answer to opening critics or bypassing policy through another writer."""
-    meta = stub["admission"]
-    council = meta.get("council_round")
-    writers = [leaf["path"] for leaf in stub["leaves"] if graph_contracts.is_workspace_writer_leaf(leaf)]
-    if not (writers or council):
-        return
-    dossier = _dossier.import_evidence(state, stub["config"]["project"], evidence,
-                                        host_attachment=(council or {}).get("attachment_sha256"))
-    if not dossier:
-        return
-    if council:
-        raise ValueError("Opening critics cannot receive prior proposals. Use a focused exchange for disputed claims.")
+def _bind_writer(meta: dict, writers: list[str], dossier: dict) -> None:
     if len(writers) != 1:
         raise ValueError("A design dossier requires an unambiguous writer handoff")
     meta["writer_handoff"] = {**dossier, "writer": writers[0]}

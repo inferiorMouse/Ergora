@@ -461,6 +461,18 @@ class FrozenInputs:
     paged: Callable[[dict], bool]
     total_bytes: int
 
+    def attach_host_evidence(self, path: Path, *, operator_files: int) -> dict:
+        """Add one host-produced attachment without reopening mutable operator files."""
+        if self.base_files + operator_files + 1 > profiles.MAX_CONTEXT_FILES:
+            raise ValueError("Combined operator inputs and council evidence exceed the context file limit")
+        entries = _collect_evidence_snapshots(self.evidence, (path,), max_file_bytes=_grants.MAX_SPILLED_EVIDENCE_BYTES,
+                                              enforce_inline_total=False)
+        item = entries[-1]
+        self.evidence.append(item)
+        if packet := self.context.get("review_packet"):
+            packet.setdefault("operator_evidence", []).append([item["name"], item["sha256"]])
+        return item
+
     def resolve(self) -> dict:
         """Choose inline or paged transport only after the active routes are known."""
         remaining = MAX_TOTAL_CONTEXT_BYTES - self.total_bytes

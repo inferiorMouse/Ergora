@@ -373,6 +373,50 @@ def test_dossier_import_authenticates_original_proposals_and_web_origin(council_
 
 
 @pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")
+def test_council_documents_require_the_evidence_channel_before_research_or_dispatch(council_project, monkeypatch):
+    from ergora.autopilot.policy._types import MAX_CONTEXT_FILE_BYTES
+
+    state = council_project
+    repo = Path(state.project("example")["repo"])
+    projects.bind(state, "example", "research", {"tool": "urls", "allow_private": True}, 1)
+    transfers = _download(monkeypatch, b"reference")
+    config = {"project": "example", "workflow": "ergora-design-council", "goal": "Check", "auto_accept": True}
+    research_request = {"urls": ["https://docs.invalid/page"]}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(
+        council_research=research_request, leaf_runner=_proposal))
+    transfers.clear()
+    sealed = Path(run["design_dossier"]["path"]).read_text()
+    renamed = repo / "notes.txt"
+    renamed.write_text(sealed)
+    web = json.loads(sealed)["research"]
+    calls = []
+
+    def observe(request):
+        calls.append(request["leaf"]["path"])
+        return _proposal(request)
+
+    for raw in (config, _forge(state)):
+        options = engine.StartOptions(leaf_runner=observe, council_research=research_request,
+                                      with_design_council=raw["workflow"] == "template-forge")
+        for supplied in ({"task_file": renamed.name}, {"task_text": sealed}, {"context_files": [renamed.name]},
+                         {"extra": {"facts": [web]}}, {"problem_brief": {"objective": json.dumps(web)}}):
+            with pytest.raises(ValueError):
+                engine.start_run(state, raw_config={**raw, "inputs": supplied}, options=options)
+    with pytest.raises(ValueError):
+        engine.start_run(state, raw_config=_forge(state), options=engine.StartOptions(
+            leaf_runner=observe, with_design_council=True, evidence_files=(renamed,), council_research=research_request))
+    renamed.write_text(" " * MAX_CONTEXT_FILE_BYTES + json.dumps(web))
+    with pytest.raises(ValueError):
+        engine.start_run(state, raw_config=_forge(state, inputs={"context_files": [renamed.name]}),
+                         options=engine.StartOptions(leaf_runner=observe, trust_advisory_writer_egress=True))
+    assert not transfers and not calls
+    renamed.write_text("Describe how a design-dossier records dossier_sha256 and untrusted_external_evidence.")
+    admitted = engine.start_run(state, raw_config=_forge(state, inputs={"context_files": [renamed.name]}),
+                                options=engine.StartOptions(leaf_runner=observe, auto_advance=False))
+    assert "writer_handoff" not in admitted["admission"]
+
+
+@pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")
 def test_writer_handoff_uses_effective_isolation_even_if_sandbox_was_requested(council_project, monkeypatch):
     from ergora.agents.backend_adapters.codex import CodexBackend
 
