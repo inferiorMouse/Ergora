@@ -41,6 +41,7 @@ from ergora.autopilot.state import (
 )
 from ergora.definitions import workflows as workflow_definitions
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, check_document_tree
+from ergora.storage.run_context import compact_evidence
 from ergora.storage.state import State, file_lock, is_transient_sqlite_error, now, owner_epoch
 
 _COORDINATORS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
@@ -328,7 +329,7 @@ def _persist_run_state(directory: Path, run: dict[str, Any], options: _SaveRunOp
     if directory.name != run["run_id"] or not valid_epoch:
         raise AutopilotConflictError("Invalid Autopilot run identity or fencing epoch")
     body = {**run, "resource_meter": resource_summary(run, directory), "updated_at": now()}
-    projection = dict(_evidence.compact(_rounds.compact_round_history(directory, body)))
+    projection = dict(compact_evidence(_rounds.compact_round_history(directory, body)))
     projection.pop("fencing_epoch", None)
     _records.run_round(projection)
     encoded = _encode_run_state(projection)

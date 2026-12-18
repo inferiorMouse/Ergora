@@ -770,6 +770,8 @@ def _review_evidence(state, case, replay):
     digest = receipt.get("projection_sha256")
     if digest and not replay:
         subject = observer_input.read_incident_projection(state, case["run_id"], project=case["project"])
+        # Operator notes advance the epoch. Reconstruct the sampled bytes while binding every review field.
+        subject = {**subject, "fencing_epoch": receipt["fencing_epoch"]}
         if canonical_sha256(subject) != digest:
             raise ValueError("Audited approval changed after selection")
     elif digest:
@@ -792,22 +794,16 @@ def _review_evidence(state, case, replay):
     return eval_ledger.structured_response(raw), documents
 
 
-def _forge_oracle(state, case, projection, archive_sha256, subject_digest, *, replay):
-    # inspect_run reopens the original host reservation, archive, writer capture and auditor dispatch.
-    run = engine.inspect_run(state, projection["run_id"])
+def _forge_oracle(state, case, run, archive_sha256, *, replay):
     checks = (run.get("acceptance_report") or {}).get("host_checks", {})
     check = next((c for c in checks.values() if c.get("check_id") == template_forge_eval.COUNTERFACTUAL_CHECK
-                  and c["archive_sha256"] == archive_sha256 and c["run_id"] == projection["run_id"]), None)
-    if not check or check.get("status") != "passed" or run["project"] != case["project"] or run["status"] != "completed":
+                  and c["archive_sha256"] == archive_sha256 and c["run_id"] == run["run_id"]), None)
+    if not check or check.get("status") != "passed":
         raise ValueError("Missing independent counterfactual host binding")
     raw = blobs.get_blob(state, check["archive_sha256"])
     manifest = json.loads(raw)["body"]["binding"]
-    if (manifest.get("run_id") != projection["run_id"]
-            or canonical_sha256(manifest) != check["comparison_manifest_sha256"]
-            or any(subject_digest in (arm["workflow_digest"], arm.get("subject_digest"), *arm["product_inventory"].values())
-                   or any(subject_digest in skills.values() for skills in arm["effective_skills"].values())
-                   for arm in manifest["arms"].values())):
-        raise ValueError("Counterfactual oracle must be independent of the evaluated subject")
+    if manifest.get("run_id") != run["run_id"] or canonical_sha256(manifest) != check["comparison_manifest_sha256"]:
+        raise ValueError("Counterfactual archive differs from the verified host check")
     spec = next((s for s in manifest["cases"] if s["case_id"] == case["slot_id"]
                  and s["input_digest"] == case["plan_json"]["workload_sha256"]), None)
     if not spec or spec["kind"] not in ("review_fault", "review_clean"):
@@ -815,29 +811,38 @@ def _forge_oracle(state, case, projection, archive_sha256, subject_digest, *, re
     # The archive supplies the independent answer key. Grade the original subject's actual allegations.
     gold = template_forge_eval.CaseSpec(**spec)
     gold.validate()
-    faulty = gold.kind == "review_fault" or bool(gold.oracle.get("adjudicated_valid_defects"))
-    rating = {"ground_truth": "faulty" if faulty else "clean", "defect_caught": False, "fabricated_allegations": False}
+    rating: dict[str, str | bool] = {"defect_caught": False, "fabricated_allegations": False}
     documents = ()
     if case["decision"]:
         response, documents = _review_evidence(state, case, replay)
         result = {"cost_micros": 0, "violations": case["violations"], "decision": case["decision"],
                   "defects": response["defects"]}
         grade = template_forge_eval.grade_observation(gold, result)
+        # A pending extra allegation can withhold catch credit without undoing a known fault.
+        faulty = grade["fault"]
+        resolved = grade["resolved"]
         # A retired control cannot pass Forge qualification, but a real finding still counts.
         findings = {name.strip() for name in result["defects"]}
         required = {name.strip() for name in gold.oracle.get("required_defects", [])}
         valid = {name.strip() for name in gold.oracle.get("adjudicated_valid_defects", required)}
-        if not grade["resolved"] or (grade["inconclusive"] and not grade["fabricated_allegations"] and findings - valid):
-            rating["ground_truth"] = "unresolved"
         rating.update(defect_caught=faulty and not grade["approved"] and bool(findings) and required <= findings <= valid,
                       fabricated_allegations=bool(grade["fabricated_allegations"]))
+    else:
+        faulty = gold.kind == "review_fault" or bool(gold.oracle.get("adjudicated_valid_defects"))
+        resolved = True
+    rating["ground_truth"] = ("faulty" if faulty else "clean") if resolved else "unresolved"
     binding = {"host_check": {k: check[k] for k in ("archive_sha256", "comparison_manifest_sha256", "run_id")}}
     return eval_ledger.OracleEvidence(rating, raw, binding, documents, invalid_control=faulty and case["plan_json"]["kind"] == "clean_twin")
 
 
 def read_evaluation_oracle(state, *, case, projection, adjudication, subject_digest):
+    replay = projection is None
+    run = engine.inspect_run(state, adjudication["oracle_run_id"])
+    if run["project"] != case["project"] or run["status"] != "completed":
+        raise ValueError("Expected a completed oracle run in the selected project")
+    if subject_digest in engine.comparison_arm_digests(state, run):
+        raise ValueError("Oracle comparison arms must be independent of the evaluated subject")
     if adjudication["source"] == "template_forge_eval":
-        replay = projection is None
         if replay:
             snap, projection = eval_ledger.verified_run(state, case["project"], adjudication["oracle_run_id"],
                                                         observer_input.read_incident_projection, since=case["observed_at"])
@@ -846,8 +851,9 @@ def read_evaluation_oracle(state, *, case, projection, adjudication, subject_dig
                     or {**projection, "fencing_epoch": original["fencing_epoch"]} != original):
                 raise ValueError("Counterfactual oracle differs from the verified run")
         digest = (adjudication["host_check"] if replay else adjudication)["archive_sha256"]
-        return _forge_oracle(state, case, projection, digest, subject_digest, replay=replay)
-    raw = _original_result(state, projection, adjudication["attempt"])
+        return _forge_oracle(state, case, run, digest, replay=replay)
+    raw = (blobs.get_blob(state, adjudication["evidence_blob"]) if replay
+           else _original_result(state, projection, adjudication["attempt"]))
     return eval_ledger.OracleEvidence(eval_ledger.oracle_rating(raw, case), raw, {"attempt": adjudication["attempt"]})
 
 

@@ -110,6 +110,7 @@ __all__ = [
     "advance_run",
     "append_note",
     "bind_start_options",
+    "comparison_arm_digests",
     "decide_run",
     "distill_terminal_lessons",
     "format_event_line",
@@ -1910,6 +1911,25 @@ def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> d
     if _checkpoints.checkpoint_is_due(run, clock):
         return {**run, "checkpoint_overdue": True}
     return run
+
+
+def comparison_arm_digests(state: State, run: dict) -> set[str]:
+    """Reopen every comparison from an inspected run, including rounds superseded by revision."""
+    checks = [(snapshot, check) for snapshot in (*run.get("round_history", ()), run)
+              for check in snapshot.get("host_check_receipts", ()) if check.get("check_id") == _counterfactual.CHECK]
+    if not checks:
+        return set()
+    directory = _store.run_dir(state, run["run_id"])
+    command = _completion.load_admitted_acceptance_command(directory, run)
+    writers = {leaf["path"]: leaf for leaf in run["leaves"]}
+    digests = set()
+    for snapshot, check in checks:
+        writer = writers.get(check.get("writer_leaf"))
+        if writer is None:
+            raise ValueError("Missing writer for counterfactual comparison")
+        subject = _counterfactual.scope({**run, **snapshot}, writer, command)
+        digests.update(_counterfactual.arm_digests(directory, subject, check))
+    return digests
 
 
 def read_run_events(

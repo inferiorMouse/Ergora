@@ -58,15 +58,6 @@ def publish(directory: Path, context: dict) -> None:
     context["evidence_blob_sha256"] = hashlib.sha256(encoded).hexdigest()
 
 
-def compact(run: dict) -> dict:
-    context = run.get("initial_context", {})
-    if "evidence_blob_sha256" not in context or "evidence_files" not in context:
-        return run
-    if hashlib.sha256(canonical_json_bytes(context["evidence_files"])).hexdigest() != context["evidence_blob_sha256"]:
-        raise ValueError("Frozen operator evidence differs from the admitted snapshot")
-    return {**run, "initial_context": {k: v for k, v in context.items() if k != "evidence_files"}}
-
-
 def expand(directory: Path, run: dict) -> dict:
     context = run.get("initial_context", {})
     if "evidence_blob_sha256" not in context:

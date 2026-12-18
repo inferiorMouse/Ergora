@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.policy._types import MAX_RUN_STATE_BYTES
@@ -21,6 +21,7 @@ from ergora.definitions import graph_contracts
 from ergora.evidence.workspace import capture_complete, evidence_exclusion
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256
 from ergora.review import findings, tiering
+from ergora.storage import run_context
 from ergora.storage.assets import (
     check_document_tree,
     decode_record,
@@ -410,31 +411,6 @@ def _blob_relpath(number: Any, digest: Any) -> str:
     return f"rounds/{_blob_name(number, digest)}"
 
 
-class _ReviewBlob(NamedTuple):
-    storage: str
-    prefix: str
-    field: str
-    label: str
-    field_type: type = str
-
-    def reference(self, digest: str) -> dict:
-        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise ValueError(f"Invalid {self.label} digest")
-        return {
-            "schema_version": 1, "storage": self.storage, "blob_sha256": digest,
-            "blob_relpath": f"review-rounds/{self.prefix}-{digest}.json",
-        }
-
-    def check(self, entry: dict) -> None:
-        if not isinstance(entry, dict) or "storage" in entry or not isinstance(entry.get(self.field), self.field_type):
-            raise ValueError(f"Invalid {self.label} payload")
-
-
-_ROUND = _ReviewBlob("review_round_blob", "round", "reviews", "Autopilot review round blob", list)
-_REVIEW = _ReviewBlob("review_entry_blob", "review", "reviewer_instance", "Autopilot review entry blob")
-_ADJUDICATION = _ReviewBlob("review_adjudication_blob", "adj", "finding_id", "Autopilot review adjudication blob")
-
-
 def _review_lists(run: dict) -> tuple[list, list, list, list]:
     def entries(container, key):
         if not isinstance(container, dict) or key not in container:
@@ -470,26 +446,26 @@ def _carried_axes(run: dict) -> dict:
     return axes
 
 
-def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Callable[[_ReviewBlob, dict], dict]) -> dict:
+def _with_reviews(run: dict, lists: tuple[list, list, list, list], convert: Callable[[run_context.ReviewBlob, dict], dict]) -> dict:
     prior, carried, rounds, adjudications = lists
     if prior or carried:
         context = dict(run["initial_context"])
         if prior:
-            context["prior_review"] = [convert(_ROUND, row) for row in prior]
+            context["prior_review"] = [convert(run_context.ROUND, row) for row in prior]
         if carried:
-            context["prior_adjudications"] = [convert(_ADJUDICATION, row) for row in carried]
+            context["prior_adjudications"] = [convert(run_context.ADJUDICATION, row) for row in carried]
         run = {**run, "initial_context": context}
     if axes := _carried_axes(run):
-        converted = {path: {**row, "prior_observation": convert(_REVIEW, row["prior_observation"])}
+        converted = {path: {**row, "prior_observation": convert(run_context.REVIEW, row["prior_observation"])}
                      for path, row in axes.items()}
         run = {**run, "admission": {**run["admission"], "carried_review_axes": converted}}
     if rounds or adjudications:
         report = run["acceptance_report"]
         ledger = dict(report["review_ledger"])
         if rounds:
-            ledger["rounds"] = [convert(_ROUND, row) for row in rounds]
+            ledger["rounds"] = [convert(run_context.ROUND, row) for row in rounds]
         if adjudications:
-            ledger["adjudications"] = [convert(_ADJUDICATION, row) for row in adjudications]
+            ledger["adjudications"] = [convert(run_context.ADJUDICATION, row) for row in adjudications]
         run = {**run, "acceptance_report": {**report, "review_ledger": ledger}}
     return run
 
@@ -535,17 +511,12 @@ def _read_blob(directory: Path, relative: str, digest: str, label: str) -> dict:
     return snapshot
 
 
-def _load_review(directory: Path, kind: _ReviewBlob, entry: dict) -> dict:
-    if not isinstance(entry, dict) or entry.get("storage") != kind.storage:
-        raise ValueError(f"Invalid {kind.label} discriminator")
-    digest = entry.get("blob_sha256", "")
-    expected = kind.reference(digest)
-    if canonical_json_bytes(expected) != canonical_json_bytes(entry):
-        raise ValueError(f"Invalid {kind.label} reference")
-    snapshot = _read_blob(directory, expected["blob_relpath"], digest, kind.label)
+def _load_review(directory: Path, kind: run_context.ReviewBlob, entry: dict) -> dict:
+    ref = kind.checked_reference(entry)
+    snapshot = _read_blob(directory, ref["blob_relpath"], ref["blob_sha256"], kind.label)
     kind.check(snapshot)
-    if kind is _ROUND:
-        snapshot["reviews"] = [_load_review(directory, _REVIEW, row) for row in snapshot["reviews"]]
+    if kind is run_context.ROUND:
+        snapshot["reviews"] = [_load_review(directory, run_context.REVIEW, row) for row in snapshot["reviews"]]
     return snapshot
 
 
@@ -597,8 +568,8 @@ def _blob_bytes(entry: dict, label: str) -> bytes:
 
 def check_review_entry(entry: dict) -> None:
     """Check the complete, provenance-bound observation before accepting a leaf."""
-    _REVIEW.check(entry)
-    _blob_bytes(entry, _REVIEW.label)
+    run_context.REVIEW.check(entry)
+    _blob_bytes(entry, run_context.REVIEW.label)
 
 
 def _store_entry(directory: Path, descriptor: int | None, number: int, entry: dict) -> dict:
@@ -610,15 +581,14 @@ def _store_entry(directory: Path, descriptor: int | None, number: int, entry: di
     return ref
 
 
-def _store_review(directory: Path, descriptor: int | None, kind: _ReviewBlob, entry: dict) -> dict:
-    kind.check(entry)
-    if kind is _ROUND:
-        refs = [_store_review(directory, descriptor, _REVIEW, row) for row in entry["reviews"]]
-        entry = {**entry, "reviews": refs}
-    raw = _blob_bytes(entry, kind.label)
-    ref = kind.reference(hashlib.sha256(raw).hexdigest())
-    _publish_blob(directory / ref["blob_relpath"], raw, descriptor)
-    return ref
+def _store_review(directory: Path, descriptor: int | None, kind: run_context.ReviewBlob, entry: dict) -> dict:
+    def publish(blob, row):
+        raw = _blob_bytes(row, blob.label)
+        ref = blob.reference(hashlib.sha256(raw).hexdigest())
+        _publish_blob(directory / ref["blob_relpath"], raw, descriptor)
+        return ref
+
+    return kind.compact(entry, publish)
 
 
 @contextmanager

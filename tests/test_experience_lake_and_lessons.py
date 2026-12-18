@@ -35,8 +35,9 @@ def _seed(state, rid, status, events, **fields):
            "schema_version": 1, "render_policy": workflows.RENDER_POLICY, "dependency_graph_version": 2,
            "projection_policy": _projections.PROJECTION_POLICY_V1, "workflow": {"id": "probe", "preset": None},
            "manifest_digest": canonical_sha256(rid), "node_states": {}, "round_history": [], "config": {}, **fields}
-    stamp = now()
     with state.transaction() as db:
+        position = db.execute("SELECT count(*) FROM autopilot_runs").fetchone()[0]
+        stamp = (datetime(2024, 1, 1, tzinfo=UTC) + timedelta(seconds=position)).isoformat()
         db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
                    (rid, _PROJECT, status, json.dumps(run), stamp))
         for seq, (kind, details) in enumerate(events, 1):

@@ -4,11 +4,14 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Barrier
+from datetime import UTC, datetime, timedelta
+from itertools import count
+from threading import Barrier, Lock
 
 import pytest
-from fixtures import git_support, workflow_support
+from fixtures import git_support, review_support, workflow_support
 from fixtures.autopilot_support import (
+    REVIEW_CONFIG,
     codex_workspace_reply,
     measurement_contract,
     native_development_config,
@@ -19,19 +22,36 @@ from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.registry import CodexBackend
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.policy import trial_custody
+from ergora.autopilot.state import _store
 from ergora.configuration import projects
+from ergora.definitions import workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import eval_ledger, eval_metrics
 from ergora.improvement import template_forge_eval as forge
 from ergora.interfaces import cli
 from ergora.operations import experience
+from ergora.review import packets
 from ergora.runtime import landlock
 from ergora.storage import blobs
-from ergora.storage.state import State, now
+from ergora.storage import state as storage_state
+from ergora.storage.state import State
 
 _SUBJECT = "a" * 64
 _LEAF = "root/check"
 _PLAN = {"subject_digest": _SUBJECT, "subject_kind": "agent", "leaf": _LEAF}
+
+
+@pytest.fixture(autouse=True)
+def evaluation_clock(monkeypatch):
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    ticks, lock = count(1), Lock()
+
+    def now():
+        with lock:
+            return (start + timedelta(seconds=next(ticks))).isoformat()
+
+    for module in (storage_state, eval_ledger, engine, _store):
+        monkeypatch.setattr(module, "now", now)
 
 
 def _workload(goal):
@@ -53,10 +73,10 @@ def study(tmp_path, monkeypatch):
             db.execute("INSERT INTO projects VALUES (?,?)", (project, json.dumps({"id": project})))
     verified = {}
 
-    def host(goal, decision="approve", *, subject=_SUBJECT, workflow="review", response=None, context=None,
+    def host(goal, decision="approve", *, subject=_SUBJECT, workflow="review", workflow_digest="f" * 64, response=None, context=None,
              advisory=None, required=True):
         rid = f"{len(verified) + 1:016x}"
-        stamp = now()
+        stamp = storage_state.now()
         reviews = [{"node": "check", "review_requirement": "required" if required else "advisory", "verdict": decision}]
         if advisory:
             reviews.append({"node": "advisory", "review_requirement": "advisory", "verdict": advisory})
@@ -74,7 +94,7 @@ def study(tmp_path, monkeypatch):
             attempt["result_sha256"] = sha256_bytes(raw)
         verified[rid] = {"project": "demo", "status": "completed", "run_id": rid, "fencing_epoch": 1,
                          "completeness": "verified", "dispatched_leaves": [_LEAF], "attempts": [attempt],
-                         "agent_digests": {_LEAF: subject}, "workflow_digest": "f" * 64,
+                         "agent_digests": {_LEAF: subject}, "workflow_digest": workflow_digest,
                          "outcome": {"workflow_id": workflow, "verdicts": {_LEAF: decision},
                                      "all_reviews_approved": required and decision == "approve"}}
         if advisory:
@@ -93,6 +113,7 @@ def study(tmp_path, monkeypatch):
         return verified[rid]
 
     monkeypatch.setattr(observer_input, "read_incident_projection", read)
+    monkeypatch.setattr(engine, "inspect_run", lambda state, rid: verified[rid])
     return state, host
 
 
@@ -188,8 +209,20 @@ def test_false_approval_catch_false_blocks_invalidated_twins_and_operational_den
     assert d4["intervals_95"] == eval_metrics.binomial_intervals(8, 12)
 
 
+@pytest.mark.parametrize(("decision", "fabricated"), [("request-changes", False), ("approve", True)])
+def test_unresolved_adjudication_cannot_erase_a_clean_false_block(study, decision, fabricated):
+    state, host = study
+    scope = _schedule(state, _slot("control", "clean_twin"))
+    _observe(state, scope, "control", host("control", decision))
+    _human(state, scope, "control", "clean", fabricated=fabricated)
+    before = experience.evaluation_summary(state, **scope)["d3"]
+    _human(state, scope, "control", "unresolved", fabricated=fabricated, supersedes_seq=1)
+    assert experience.evaluation_summary(state, **scope)["d3"] == before
+    assert (before["k"], before["n"], before["failed_or_unresolved_clean"], before["clean_non_pass"]) == (1, 1, 0, 1)
+
+
 def _production(**policy):
-    return {"window": {"start": "2000-01-01T00:00:00+00:00", "end": now()}, "seed": "audit-42",
+    return {"window": {"start": "2000-01-01T00:00:00+00:00", "end": storage_state.now()}, "seed": "audit-42",
             "sampling_policy": policy}
 
 
@@ -233,6 +266,59 @@ def test_workload_binds_benchmark_and_commit_but_excludes_run_local_materializat
     benchmark["workload"] = "3" * 64
     context["repo_view"]["commit"] = "7" * 40
     assert eval_ledger.workload_sha256(run) != identity
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native engineering review receipts")
+def test_registered_followup_matches_compacted_history_and_adjudications(tmp_path, capsys, monkeypatch):
+    state = State(tmp_path / "home")
+    repo, _, options = review_support.make_packet_source(tmp_path)
+    projects.create(state, "demo", repo)
+    config = {**REVIEW_CONFIG, "project": "demo", "mode": "text-only"}
+    finding = {"axis": "correctness", "severity": "P1", "file": "src/train.py", "line": 1,
+               "trigger": "Empty batch", "summary": "Missing size check", "fix": "Check length"}
+
+    def review(backend, request):
+        reject = "Target Leaf: root/correctness " in request.prompt and '"re_review":' not in request.prompt
+        response = {"findings": [finding] if reject else [], "evidence": ["src/train.py:1"], "limitations": []}
+        reply = {"decision": "request-changes" if reject else "approve", "summary": "Checked",
+                 "artifacts": {"response": json.dumps(response)}}
+        simulate = codex_workspace_reply if isinstance(backend, CodexBackend) else workspace_reply
+        return simulate(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", review)
+    monkeypatch.setattr(CodexBackend, "command", review)
+    packets.prepare(repo, destination=tmp_path / "first", **options)
+    first = engine.start_run(state, raw_config=config, options=engine.StartOptions(review_packet=tmp_path / "first", review_tier="full"))
+    fid, = first["acceptance_report"]["review_ledger"]["states"]
+    item = {"finding_id": fid, "disposition": "dismissed", "reason": "Caller checks size", "evidence_ref": "caller.py:1"}
+    engine.decide_run(state, first["run_id"], "approve", engine.DecisionOptions(finding_adjudications=[item]))
+    options["evidence"][0].write_text("Retested the caller", encoding="utf-8")
+    packets.prepare(repo, destination=tmp_path / "followup", **options)
+    path = tmp_path / "config.json"
+    path.write_bytes(canonical_json_bytes(config))
+    command = ["--home", str(state.root), "workflow", "autopilot", "start", str(path), "--review-packet",
+               str(tmp_path / "followup"), "--prior-review", first["run_id"], "--re-review-mode", "full"]
+    assert cli.main([*command, "--no-advance"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    context = preview["initial_context"]
+    workload = eval_ledger.workload_sha256(preview)
+    for row, field in ((context["prior_review"][0]["reviews"][0], "reviewer_instance"),
+                       (context["prior_adjudications"][0], "reason")):
+        with monkeypatch.context() as altered:
+            altered.setitem(row, field, "changed")
+            assert eval_ledger.workload_sha256(preview) != workload
+    slot = {**_slot("probe"), "workload_sha256": workload}
+    scope = _schedule(state, slot, subject_kind="workflow", subject_digest=preview["admission"]["coverage"]["root_digest"],
+                      leaf="root/correctness")
+    assert cli.main(command) == 0
+    run = json.loads(capsys.readouterr().out)
+    assert run["status"] == "completed" and run["run_id"] != preview["run_id"]
+    with state.connect() as db:
+        compact = json.loads(db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run["run_id"],)).fetchone()[0])
+    assert eval_ledger.workload_sha256(compact) == eval_ledger.workload_sha256(run) == workload
+    path.write_bytes(canonical_json_bytes({"status": "completed", "run_id": run["run_id"], "violations": []}))
+    observed = _cli(state, capsys, "observe", "--cohort", scope["cohort_digest"], "--slot", "probe", "--observation", path)
+    assert observed["decision"] == "approve"
 
 
 def test_workload_binds_the_frozen_scientific_grant_and_pinned_command():
@@ -367,7 +453,7 @@ def test_bound_summary_skips_an_obsolete_candidate_before_replaying_its_evidence
 
 def test_many_workflow_strata_page_with_slots_without_changing_denominators(study, capsys):
     state, _ = study
-    stamp = now()
+    stamp = storage_state.now()
     count = 600
     rows = [{"run_id": f"{i:016x}", "workflow_id": f"review-workflow-{i:04d}", "updated_at": stamp,
              "workload_sha256": canonical_sha256(i), "projection_sha256": canonical_sha256([i]), "fencing_epoch": 1,
@@ -457,7 +543,7 @@ def test_oracle_binding_self_grading_human_correction_and_historical_evidence(st
     original = host("grade", subject="b"*64, response=response)
     entry = adjudicate(original)
     assert entry["seq"] == 1 and entry["source"] == "oracle_run"
-    assert eval_ledger.summary(state, **scope)["d1"]["k"] == 1
+    assert experience.evaluation_summary(state, **scope)["d1"]["k"] == 1
     with pytest.raises(ValueError, match="Only a human"):
         adjudicate(original)
     with pytest.raises(ValueError, match="supersedes_seq"):
@@ -466,7 +552,7 @@ def test_oracle_binding_self_grading_human_correction_and_historical_evidence(st
         with pytest.raises(ValueError, match="supersedes_seq"):
             _human(state, scope, "test", "clean", supersedes_seq=stale)
     replacement = _human(state, scope, "test", "clean", supersedes_seq=1)
-    assert replacement["seq"] == 2 and eval_ledger.summary(state, **scope)["d1"]["n"] == 0
+    assert replacement["seq"] == 2 and experience.evaluation_summary(state, **scope)["d1"]["n"] == 0
     with state.transaction() as db:
         rows = db.execute("SELECT id,document FROM optimizations WHERE id GLOB 'rsi:eval:adj:v1:*' ORDER BY id").fetchall()
         assert [json.loads(row[1]) for row in rows] == [entry, replacement]
@@ -490,21 +576,60 @@ def test_archive_blob_alone_cannot_establish_an_independent_host_check(study, mo
     assert eval_ledger.summary(state, **scope)["slots"][0]["seq"] == 0
 
 
-def test_unpinned_counterfactual_requires_a_single_matching_reviewer(study):
+def _forge_key(state, host, monkeypatch, slot, kind, gold):
+    # Isolate case grading from Forge certification, which itself rejects invalidated controls.
+    oracle = host("grade", subject="b" * 64, workflow_digest="c" * 64)
+    spec = {"case_id": slot["slot_id"], "input_digest": slot["workload_sha256"], "kind": kind, "oracle": gold}
+    manifest = {"run_id": oracle, "arms": {}, "cases": [spec]}
+    archive = blobs.put_blob(state, canonical_json_bytes({"body": {"binding": manifest}}))
+    check = {"check_id": forge.COUNTERFACTUAL_CHECK, "status": "passed", "run_id": oracle,
+             "archive_sha256": archive, "comparison_manifest_sha256": canonical_sha256(manifest)}
+
+    def inspect(reader, run_id):
+        assert run_id == oracle and reader.read_only
+        return {"run_id": run_id, "project": "demo", "status": "completed", "acceptance_report": {"host_checks": {"review": check}}}
+
+    monkeypatch.setattr(engine, "inspect_run", inspect)
+    return {"source": "template_forge_eval", "oracle_run_id": oracle, "archive_sha256": archive}
+
+
+def test_unpinned_counterfactual_requires_a_single_matching_reviewer(study, monkeypatch):
     state, host = study
     for kind, digest in (("agent", _SUBJECT), ("workflow", "f" * 64)):
         plan = {"subject_kind": kind, "subject_digest": digest, "slots": [_slot("probe")]}
         header = experience.schedule_evaluation(state, project="demo", plan=plan)
         scope = {"project": "demo", "cohort_digest": header["cohort_digest"]}
         rid = host("probe", advisory="approve", response={"defects": []})
-        case = _observe(state, scope, "probe", rid)
+        _observe(state, scope, "probe", rid)
+        key = _forge_key(state, host, monkeypatch, _slot("probe"), "review_fault", {"required_defects": ["scope"]})
         if kind == "workflow":
             with pytest.raises(ValueError, match="one verified reviewer"):
-                experience._review_evidence(state, case, replay=False)
+                experience.adjudicate_evaluation(state, **scope, slot_id="probe", adjudication=key)
         else:
-            assert experience._review_evidence(state, case, replay=False)[0] == {"defects": []}
-            with pytest.raises(ValueError, match="observed decision"):
-                experience._review_evidence(state, {**case, "decision": "request-changes"}, replay=False)
+            entry = experience.adjudicate_evaluation(state, **scope, slot_id="probe", adjudication=key)
+            assert entry["ground_truth"] == "faulty" and not entry["defect_caught"]
+
+
+def test_sampled_approval_tolerates_epoch_change_but_binds_reviewer_evidence(study, monkeypatch):
+    state, host = study
+    rid = host("approved", response={"defects": ["pending"]})
+    sid = "audit-" + rid
+    scope = _schedule(state, production=_production(sample_size=1))
+    slot = {"slot_id": sid, "workload_sha256": _workload("approved")}
+    key = _forge_key(state, host, monkeypatch, slot, "review_fault", {"required_defects": ["scope"], "exhaustive": False})
+    projection = observer_input.read_incident_projection(State(state.root, read_only=True), rid, project="demo")
+    projection["fencing_epoch"] += 1
+    reviewer, = projection["attempts"]
+    for row, field, value in ((reviewer, "attempt", "9" * 16), (reviewer, "result_sha256", "9" * 64),
+                              (projection["outcome"]["verdicts"], _LEAF, "request-changes")):
+        with monkeypatch.context() as changed:
+            changed.setitem(row, field, value)
+            with pytest.raises(ValueError, match="Audited approval changed"):
+                experience.adjudicate_evaluation(state, **scope, slot_id=sid, adjudication=key)
+    entry = experience.adjudicate_evaluation(state, **scope, slot_id=sid, adjudication=key)
+    assert entry["ground_truth"] == "faulty" and not entry["defect_caught"]
+    audit = experience.evaluation_summary(state, **scope)["d2"]
+    assert (audit["k"], audit["n"], audit["unresolved_audits"]) == (1, 1, 0)
 
 
 @pytest.mark.parametrize("replacement", ["sibling", "earlier"])
@@ -535,8 +660,8 @@ def test_observation_replay_rejects_wrong_reviewer_even_with_a_matching_verdict(
     ("clean_twin", "review_clean", {"adjudicated_valid_defects": ["scope"]}, [], _labels("faulty")),
     ("clean_twin", "review_clean", {"adjudicated_valid_defects": ["scope"]}, ["bogus"], _labels("faulty", fabricated=True)),
     ("fault", "review_fault", {"required_defects": ["scope", "race"]}, ["scope"], _labels("faulty")),
-    ("fault", "review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("unresolved")),
-    ("clean_twin", "review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("unresolved")),
+    ("fault", "review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("faulty")),
+    ("clean_twin", "review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("faulty")),
     ("clean_twin", "review_clean", {"exhaustive": False}, ["pending"], _labels("unresolved")),
 ])
 def test_forge_adjudication_distinguishes_real_catches_from_control_qualification(study, monkeypatch, slot_kind, kind, gold, defects, expected):
@@ -545,21 +670,8 @@ def test_forge_adjudication_distinguishes_real_catches_from_control_qualificatio
     scope = _schedule(state, slot)
     rid = host("probe", "request-changes", response={"defects": defects})
     _observe(state, scope, "probe", rid)
-    oracle = host("grade", subject="b" * 64)
-    spec = {"case_id": "probe", "input_digest": slot["workload_sha256"], "kind": kind, "oracle": gold}
-    manifest = {"run_id": oracle, "arms": {}, "cases": [spec]}
-    archive = blobs.put_blob(state, canonical_json_bytes({"body": {"binding": manifest}}))
-    check = {"check_id": forge.COUNTERFACTUAL_CHECK, "status": "passed", "run_id": oracle,
-             "archive_sha256": archive, "comparison_manifest_sha256": canonical_sha256(manifest)}
-
-    # Isolate case grading from Forge certification, which itself rejects invalidated controls.
-    def inspect(reader, run_id):
-        assert run_id == oracle and reader.read_only
-        return {"project": "demo", "status": "completed", "acceptance_report": {"host_checks": {"review": check}}}
-
-    monkeypatch.setattr(engine, "inspect_run", inspect)
-    entry = experience.adjudicate_evaluation(state, **scope, slot_id="probe", adjudication={
-        "source": "template_forge_eval", "oracle_run_id": oracle, "archive_sha256": archive})
+    key = _forge_key(state, host, monkeypatch, slot, kind, gold)
+    entry = experience.adjudicate_evaluation(state, **scope, slot_id="probe", adjudication=key)
     assert {k: entry[k] for k in expected} == expected
     report = experience.evaluation_summary(state, **scope)
     assert report["slots"][0]["ground_truth"] == expected["ground_truth"]
@@ -567,8 +679,8 @@ def test_forge_adjudication_distinguishes_real_catches_from_control_qualificatio
     assert report["d1"]["n"] == int(expected["ground_truth"] == "faulty")
     assert report["d1"]["fault_catch_rate"] == (int(expected["defect_caught"]) if report["d1"]["n"] else None)
     clean = int(kind == "review_clean" and not gold.get("adjudicated_valid_defects"))
-    assert report["d3"]["k"] == 0
-    assert report["d3"]["n"] == report["d3"]["failed_or_unresolved_clean"] == clean
+    assert report["d3"]["k"] == report["d3"]["n"] == clean
+    assert report["d3"]["failed_or_unresolved_clean"] == 0
     assert report["d3"]["invalidated_clean_twins"] == int(slot_kind == "clean_twin") - clean
 
 
@@ -590,12 +702,12 @@ def test_oracle_labels_still_match_the_frozen_response_on_read(study):
         eval_ledger.summary(state, **scope)
 
 
-def _review_and_compare(backend, request):
+def _review_and_compare(backend, request, oracle_response=None):
     reject = "Reject patch" in request.prompt
     defects = ["scope"] if reject else []
     if reject and "Target Leaf: root/audit " in request.prompt and "(round 2/2)" in request.prompt:
         defects.append("invented")
-    response = json.dumps({"defects": defects})
+    response = json.dumps(oracle_response or {"defects": defects})
     reply = {"summary": "Checked", "artifacts": {"response": response}}
     if request.role == "reviewer":
         reply["decision"] = "request-changes" if reject else "approve"
@@ -604,25 +716,84 @@ def _review_and_compare(backend, request):
     return simulate(request, reply, usage=usage)
 
 
-def _compare_review_cases(state, repo, forge_host, workload, approval):
+def _compare_review_cases(state, repo, forge_host, cases, *, first_incumbent=None):
     forge_host.grader = """import json, sys
 request = json.load(sys.stdin)
 catch = request['arm'] == 'proposed' and request['kind'] == 'review_fault'
 print(json.dumps(dict(violations=[], cost_micros=1, decision='request-changes' if catch else 'approve',
                       defects=['scope'] if catch else [])))
 """
+    incumbent = forge_host.arms["incumbent"]
+
     def compare(subject):
+        if first_incumbent:
+            forge_host.arms["incumbent"] = first_incumbent if subject["round"] == 1 else incumbent
         plan = forge_host(subject)
-        cases = (forge.CaseSpec("fault", workload, "review_fault", {"required_defects": ["scope"]}),
-                 forge.CaseSpec("audit-" + approval["run_id"], eval_ledger.workload_sha256(approval), "review_clean"))
         return replace(plan, manifest=replace(plan.manifest, cases=cases))
 
     config = {**native_development_config(repo), "workflow": "template-forge", "routing": {},
               "acceptance_command": forge_host.command}
+    if first_incumbent:
+        config.update(auto_accept=False, budget={"max_rounds": 2})
     oracle = engine.start_run(state, raw_config=config, options=engine.StartOptions(counterfactual_provider=compare))
+    if first_incumbent:
+        decision = engine.DecisionOptions(note="Repeat with a fresh incumbent", counterfactual_provider=compare)
+        oracle = engine.decide_run(state, oracle["run_id"], "revise", decision)
+        oracle = engine.decide_run(state, oracle["run_id"], "approve")
+        assert oracle["round"] == 2 and oracle["round_history"][0]["host_check_receipts"]
     assert oracle["status"] == "completed", oracle.get("stop_reason")
-    check, = oracle["acceptance_report"]["host_checks"].values()
-    return {"source": "template_forge_eval", "oracle_run_id": oracle["run_id"], "archive_sha256": check["archive_sha256"]}
+    return oracle
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux offline grader")
+def test_oracle_cannot_reuse_an_agent_or_skill_from_an_archived_comparison_arm(base, source_task_mcp, monkeypatch, forge_host):
+    state, reviewer, folder = base
+    repo = folder / "repo"
+    git_support.init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    workflow_support.imported(base, workflow_support.definition("review", [workflow_support.leaf("check", reviewer)]))
+    manifest = folder / "incumbent"
+    workflows.prepare_manifest(state.root, "review", "1.0.0", workflow_support.grant(), manifest)
+    prior = replace(forge_host.arms["incumbent"], manifest=manifest)
+    slot = _slot("fault")
+    skill = prior.digests()["effective_skills"][_LEAF]["architecture-evidence"]
+
+    def failed_review(kind, digest):
+        scope = _schedule(state, slot, subject_kind=kind, subject_digest=digest)
+        case = experience.observe_evaluation(state, **scope, slot_id="fault", evidence=b"Reviewer timed out",
+                                             observation={"status": "runtime_failed", "violations": []})
+        return scope, case
+
+    agent_scope, _ = failed_review("agent", reviewer["digest"])
+    skill_scope, case = failed_review("skill", skill)
+    binding = {**skill_scope, "slot_id": "fault", "case_sha256": canonical_sha256(case)}
+
+    def respond(backend, request):
+        return _review_and_compare(backend, request, {"case": binding, **_labels("faulty")})
+
+    monkeypatch.setattr(AntigravityBackend, "command", respond)
+    monkeypatch.setattr(CodexBackend, "command", respond)
+    cases = (forge.CaseSpec("fault", slot["workload_sha256"], "review_fault", {"required_defects": ["scope"]}),)
+    oracle = _compare_review_cases(state, repo, forge_host, cases, first_incumbent=prior)
+    (leaf, check), = oracle["acceptance_report"]["host_checks"].items()
+    archived, = oracle["round_history"][0]["host_check_receipts"]
+    for receipt, exposed in ((archived, True), (check, False)):
+        arms = json.loads(blobs.get_blob(state, receipt["archive_sha256"]))["body"]["binding"]["arms"]
+        assert any(reviewer["digest"] in arm["product_inventory"].values() for arm in arms.values()) is exposed
+    inventory = engine.comparison_arm_digests
+    assert {skill, reviewer["digest"], *forge_host.inventory.values()} <= inventory(state, oracle)
+    for scope, selector in ((skill_scope, {"source": "oracle_run", "attempt": oracle["node_states"][leaf]["last_run_id"]}),
+                            (agent_scope, {"source": "template_forge_eval", "archive_sha256": check["archive_sha256"]})):
+        locator = {**selector, "oracle_run_id": oracle["run_id"]}
+        with pytest.raises(ValueError, match="comparison arms must be independent"):
+            experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication=locator)
+        assert experience.evaluation_summary(state, **scope)["slots"][0]["seq"] == 0
+        # Recreate a record admitted by inspecting only the final round. Cold replay must reject it too.
+        with monkeypatch.context() as old:
+            old.setattr(engine, "comparison_arm_digests", lambda state, run: inventory(state, {**run, "round_history": []}))
+            experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication=locator)
+        with pytest.raises(ValueError, match="comparison arms must be independent"):
+            experience.evaluation_summary(state, **scope)
 
 
 @pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux offline grader")
@@ -654,6 +825,8 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
         eval_ledger.workload_sha256({**preview, "initial_context": altered})
     slot = {"slot_id": "fault", "kind": "fault", "workload_sha256": workload}
     scope = _schedule(state, slot, subject_digest=reviewer["digest"], leaf="root/audit", production=_production(sample_size=1))
+    noted = engine.append_note(state, approval["run_id"], "Follow up after sampling")
+    assert noted["status"] == "awaiting_acceptance" and noted["fencing_epoch"] > approval["fencing_epoch"]
     # The peer's cohort registers a clean twin that the sealed answer key will identify as faulty.
     twin = _schedule(state, {**slot, "kind": "clean_twin"}, subject_digest=reviewer["digest"], leaf="root/peer")
     run = engine.start_run(state, raw_config=config, options=options)
@@ -665,7 +838,11 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     observed = _cli(state, capsys, "observe", "--cohort", scope["cohort_digest"], "--slot", "fault", "--observation", observation)
     assert observed["decision"] == "request-changes"
     _observe(state, twin, "fault", run["run_id"])
-    locator = _compare_review_cases(state, repo, forge_host, workload, approval)
+    cases = (forge.CaseSpec("fault", workload, "review_fault", {"required_defects": ["scope"]}),
+             forge.CaseSpec("audit-" + approval["run_id"], eval_ledger.workload_sha256(approval), "review_clean"))
+    oracle = _compare_review_cases(state, repo, forge_host, cases)
+    check, = oracle["acceptance_report"]["host_checks"].values()
+    locator = {"source": "template_forge_eval", "oracle_run_id": oracle["run_id"], "archive_sha256": check["archive_sha256"]}
     caught = experience.adjudicate_evaluation(state, **twin, slot_id="fault", adjudication=locator)
     assert caught["ground_truth"] == "faulty" and caught["defect_caught"] and not caught["fabricated_allegations"]
     experience.adjudicate_evaluation(state, **scope, slot_id="audit-" + approval["run_id"], adjudication=locator)

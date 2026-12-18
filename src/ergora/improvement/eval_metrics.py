@@ -108,9 +108,7 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
     clean = [r for r in twins if r.get("ground_truth") != "faulty" and not r.get("invalid_control")]
     blocked = unresolved = 0
     for row in clean:
-        if row.get("ground_truth") == "unresolved":
-            unresolved += 1
-        elif row.get("decision") == "request-changes" or row.get("fabricated_allegations") is True:
+        if row.get("decision") == "request-changes" or row.get("fabricated_allegations") is True:
             blocked += 1
         elif (
             row["status"] != "completed"

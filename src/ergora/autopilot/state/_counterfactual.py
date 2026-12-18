@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -87,7 +88,7 @@ def has_seal(run_dir: Path, subject: dict) -> bool:
     return (_root(run_dir, subject) / "receipt.json").exists()
 
 
-def replay(run_dir: Path, subject: dict) -> dict:
+def _sealed_comparison(run_dir: Path, subject: dict) -> tuple[dict, bytes]:
     """Trust the original host seal, never a digest supplied by an agent or a replacement check."""
     root = _root(run_dir, subject)
     seal = _read(root / "receipt.json")
@@ -97,15 +98,38 @@ def replay(run_dir: Path, subject: dict) -> dict:
     observed = forge.replay_host_check(archive, trusted_sha256=seal["archive_sha256"])
     if observed["comparison_manifest_sha256"] != seal["comparison_manifest_sha256"]:
         raise ValueError("Comparison archive differs from the authorized manifest")
-    return _machine_receipt(observed, subject)
+    return _machine_receipt(observed, subject), archive
+
+
+def replay(run_dir: Path, subject: dict) -> dict:
+    return _sealed_comparison(run_dir, subject)[0]
+
+
+def _matches(check: dict, verified: dict) -> bool:
+    return canonical_json_bytes({k: check.get(k) for k in _FIELDS}) == canonical_json_bytes(verified)
+
+
+def arm_digests(run_dir: Path, subject: dict, check: dict) -> set[str]:
+    """Even a losing arm or a failed comparison exposed its inputs to the grader."""
+    verified, archive = _sealed_comparison(run_dir, subject)
+    if not _matches(check, verified):
+        raise ValueError("Comparison receipt differs from the sealed archive")
+    digests = set()
+    for arm in json.loads(archive)["body"]["binding"]["arms"].values():
+        digests.add(arm["workflow_digest"])
+        if arm.get("subject_digest"):
+            digests.add(arm["subject_digest"])
+        digests.update(arm["product_inventory"].values())
+        for skills in arm["effective_skills"].values():
+            digests.update(skills.values())
+    return digests
 
 
 def require_current(run_dir: Path, subject: dict, checks: list[dict], *, frozen: list[dict] | None = None) -> dict:
     verified = replay(run_dir, subject)
     for candidates in (checks,) if frozen is None else (checks, frozen):
         check = latest(candidates, subject)
-        if (verified["status"] != "passed" or check is None
-                or canonical_json_bytes({k: check.get(k) for k in _FIELDS}) != canonical_json_bytes(verified)):
+        if verified["status"] != "passed" or check is None or not _matches(check, verified):
             raise ValueError("Required check does not certify the identical winning archive and arm")
     return verified
 

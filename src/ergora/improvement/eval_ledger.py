@@ -10,7 +10,7 @@ from datetime import datetime
 
 from ergora.identity import RUN_ID_RE, canonical_json_bytes, canonical_sha256, nonblank_text, sha256, sha256_bytes
 from ergora.improvement import eval_metrics, incident_clusters
-from ergora.storage import assets, blobs
+from ergora.storage import assets, blobs, run_context
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.state import State, now
 
@@ -284,8 +284,8 @@ def _load(state, db, project, digest, read_oracle):
         if sid not in cases or entry["seq"] != len(judgements[sid]) + 1:
             raise ValueError("Invalid adjudication sequence")
         _validate_adjudication(state, db, entry, cases[sid], header)
-        if entry["source"] == "template_forge_eval":
-            replay = _replay_forge(state, entry, cases[sid], header, read_oracle)
+        if entry["source"] != "human":
+            replay = _replay_oracle(state, entry, cases[sid], header, read_oracle)
             entry = {**entry, "invalid_control": replay.invalid_control}
         judgements[sid].append(entry)
     return _Ledger(header, plan, cases, judgements)
@@ -364,14 +364,12 @@ def _validate_observation(state, db, initial, case, manifest):
 
 def workload_sha256(run):
     """Identify the admitted task, independent of the run ID, machine paths and model route."""
-    config, context = run["config"], dict(run["initial_context"])
+    config, context = run["config"], dict(run_context.compact_evidence(run)["initial_context"])
     if context["goal"] != config["goal"]:
         raise ValueError("Evaluation goal differs from frozen context")
-    # SQLite retains only the blob digest. Check the expanded snapshot before dropping its duplicate bytes.
-    if "evidence_blob_sha256" in context:
-        digest = _digest(context["evidence_blob_sha256"])
-        if "evidence_files" in context and canonical_sha256(context.pop("evidence_files")) != digest:
-            raise ValueError("Frozen operator evidence differs from the admitted snapshot")
+    for key, kind in (("prior_review", run_context.ROUND), ("prior_adjudications", run_context.ADJUDICATION)):
+        if key in context:
+            context[key] = [kind.compact(row) for row in context[key]]
     # The grant's materialization hash includes a run-local directory. The original selection
     # remains bound by the resolved commit, config.inputs.repo_view.paths and packet identity.
     if view := context.get("repo_view"):
@@ -632,12 +630,13 @@ class OracleEvidence:
     invalid_control: bool = False
 
 
-def _replay_forge(state, entry, case, header, read_oracle: Callable[..., OracleEvidence] | None):
-    """Reopen the independent host seal and regrade the original allegations, even for superseded rows."""
+def _replay_oracle(state, entry, case, header, read_oracle: Callable[..., OracleEvidence] | None):
+    """Recheck run-wide independence and the original grade, even for superseded rows."""
     if read_oracle is None:
-        raise ValueError("Counterfactual replay requires a host oracle reader")
+        raise ValueError("Oracle replay requires a host oracle reader")
     replay = read_oracle(state, case=case, projection=None, adjudication=entry, subject_digest=header["subject_digest"])
-    if (sha256_bytes(replay.raw) != entry["evidence_blob"] or replay.binding != {"host_check": entry["host_check"]}
+    selector = "host_check" if entry["source"] == "template_forge_eval" else "attempt"
+    if (sha256_bytes(replay.raw) != entry["evidence_blob"] or replay.binding != {selector: entry[selector]}
             or canonical_json_bytes(replay.rating) != canonical_json_bytes({k: entry[k] for k in _RATINGS})):
         raise ValueError("Counterfactual grade differs from the authenticated evidence")
     return replay
