@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -26,7 +27,7 @@ from ergora.runtime import landlock
 from ergora.runtime.process import process_identity
 from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
-from ergora.storage.state import State, now
+from ergora.storage.state import State, file_lock, now
 
 requires_landlock = pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported,
                                        reason="Linux Landlock verification")
@@ -191,6 +192,45 @@ def _proposal_overhead(incident, tmp_path):
     baseline = experience.triage_packet(sample, packet=packet, policy={"decision": decision})
     sweep = decision["proposal"]["sibling_sweep"]
     return len(canonical_json_bytes(baseline)) - len(sweep.encode())
+
+
+def test_history_pages_intermediate_heads_and_validates_storage_keys(staged, capsys):
+    state, doc, _ = staged
+    args = ["history", "--id", doc["id"], "--json"]
+    files = set(state.root.iterdir())
+    first = _cli(state, capsys, *args, "--limit", 2)
+    assert [v["status"] for v in first["revisions"]] == ["reserved", "diagnosing"]
+    assert first["truncated"] and first["next_after_revision"] == 2
+    tail = _cli(state, capsys, *args, "--after-revision", 2, "--full")
+    assert tail["revisions"] == [doc] and tail["next_after_revision"] is None
+    assert _cli(state, capsys, *args, "--revision", 3, "--full") == tail
+    assert set(state.root.iterdir()) == files
+    with state.transaction() as db:
+        head = db.execute("SELECT document FROM optimizations WHERE id=?", (doc["id"],)).fetchone()[0]
+        key = "rsi:rev:v1:" + doc["id"].split(":")[-1] + ":0000000000000000003"
+        assert db.execute("SELECT document FROM optimizations WHERE id=?", (key,)).fetchone()[0] == head
+        db.execute("UPDATE optimizations SET project='elsewhere' WHERE id=?", (key,))
+    assert "history binding" in _cli(state, capsys, *args, code=2)
+
+
+def test_history_collision_rolls_back_batch_and_v2_heads_start_on_next_mutation(incident):
+    state, packet, decision = incident
+    reserved = custody.reserve_triage(state, project="demo", packet=packet)
+    oid = reserved["id"]
+    key = "rsi:rev:v1:" + oid.split(":")[-1] + ":0000000000000000003"
+    with state.transaction() as db:
+        db.execute("DELETE FROM optimizations WHERE id GLOB 'rsi:rev:v1:*'")
+        db.execute("INSERT INTO optimizations VALUES (?,?,?)", (key, "demo", "{}"))
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        experience.triage_packet(state, packet=packet, policy={"decision": decision})
+    assert custody.list_optimizations(state)["decisions"] == [reserved]
+    with state.transaction() as db:
+        assert [r[0] for r in db.execute("SELECT id FROM optimizations WHERE id GLOB 'rsi:rev:v1:*'")] == [key]
+        db.execute("DELETE FROM optimizations WHERE id=?", (key,))
+    assert not custody.optimization_history(state, optimization_id=oid)["revisions"]
+    experience.triage_packet(state, packet=packet, policy={"decision": decision})
+    history = custody.optimization_history(state, optimization_id=oid)
+    assert [r["revision"] for r in history["revisions"]] == [2, 3]
 
 
 @requires_landlock
@@ -489,7 +529,11 @@ def test_reopening_without_evidence_cannot_publish_a_new_packet(staged, incident
         experience.triage_packet(state, packet=other, policy={"decision": decision})
     with state.connect() as db:
         assert not db.execute("SELECT 1 FROM artifact_blobs WHERE sha256=?", (canonical_sha256(other),)).fetchone()
-        assert db.execute("SELECT count(*) FROM optimizations").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM optimizations WHERE id GLOB 'rsi:v1:*'").fetchone()[0] == 1
+    snapshots = custody.optimization_history(state, optimization_id=doc["id"], full=True)["revisions"]
+    assert [v["status"] for v in snapshots] == [
+        "reserved", "diagnosing", "proposed", "building", "verifying", "verifying", "rejected"]
+    assert snapshots[-2]["verification_blob"] == canonical_sha256(signed)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux process generations")
@@ -529,6 +573,71 @@ def test_same_hostname_without_process_generation_uses_lease_only(staged):
         else:
             assert custody.reconcile_optimization(state, **args)["status"] == "rejected"
         assert scratch.is_dir()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux generation and descriptor-relative scratch cleanup")
+@pytest.mark.parametrize("change", [None, "verification_blob", "verification_owner", "status"])
+def test_reconcile_releases_sqlite_during_cleanup_and_rechecks_under_lock(staged, monkeypatch, change):
+    state, doc, _ = staged
+    owner = {**process_identity.identity(os.getpid()), "host": socket.gethostname(), "nonce": "unwound"}
+    pending = {**doc, "status": "reconciliation_required", "verification_owner": owner}
+    scratch = state.root / "tmp" / ("rsi-" + canonical_sha256([doc["id"], owner]))
+    scratch.mkdir(parents=True)
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(pending), doc["id"]))
+    remove = custody.remove_tree_at
+    lock = state.root / ".rsi-cleanup.lock"
+
+    def concurrent_writer(directory, name):
+        with pytest.raises(BlockingIOError, match="Errno"), file_lock(lock, blocking=False):
+            pytest.fail("Removal must hold the cleanup mutex")
+        with State(state.root, existing_only=True).transaction(timeout=0) as db:
+            db.execute("INSERT INTO projects VALUES ('independent','{}')")
+            if change:
+                db.execute("UPDATE optimizations SET document=? WHERE id=?",
+                           (json.dumps({**pending, change: "changed"}), doc["id"]))
+        return remove(directory, name)
+
+    monkeypatch.setattr(custody, "remove_tree_at", concurrent_writer)
+    options = {"optimization_id": doc["id"], "expected_revision": doc["revision"], "resolution": "retry"}
+    if change:
+        with pytest.raises(ValueError, match="changed during cleanup"):
+            custody.reconcile_optimization(state, **options)
+        assert custody.list_optimizations(state)["decisions"] == [{**pending, change: "changed"}]
+    else:
+        assert custody.reconcile_optimization(state, **options)["status"] == "reserved"
+    assert state.project("independent") == {} and not scratch.exists()
+    with file_lock(lock, blocking=False):
+        assert lock.is_file()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PID generation, flock and SIGKILL")
+def test_reconcile_killed_between_removal_and_commit_retains_owner(staged, capsys):
+    state, doc, _ = staged
+    owner = {**process_identity.identity(os.getpid()), "host": socket.gethostname(), "boot_id": "previous-boot"}
+    pending = {**doc, "status": "verifying", "verification_owner": owner}
+    scratch = state.root / "tmp" / ("rsi-" + canonical_sha256([doc["id"], owner]))
+    scratch.mkdir(parents=True)
+    with state.transaction() as db:
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(pending), doc["id"]))
+    args = ["reconcile", "--id", doc["id"], "--expected-revision", str(doc["revision"]), "--resolution", "retry", "--json"]
+    command = [sys.executable, "-m", "ergora", "--home", str(state.root), "exp", *args]
+    # Hold the writer so the child can remove scratch but cannot commit its retry.
+    with state.transaction(), subprocess.Popen(command) as child:
+        try:
+            deadline = time.monotonic() + 12
+            while scratch.exists():
+                assert child.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            with (pytest.raises(BlockingIOError, match="Errno"),
+                  file_lock(state.root / ".rsi-cleanup.lock", blocking=False)):
+                pytest.fail("The mutex must still be held while waiting for SQLite")
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+    assert custody.list_optimizations(state)["decisions"] == [pending]
+    retried = _cli(state, capsys, *args)
+    assert retried["status"] == "reserved" and retried["revision"] == doc["revision"] + 1
 
 
 _CACHE = """from pathlib import Path

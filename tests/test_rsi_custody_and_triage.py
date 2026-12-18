@@ -235,6 +235,12 @@ def test_cbug5_zero_gpu_pilot(state, tmp_path, capsys, replay):
     assert recurrence["status"] == "demotion_recommended" and recurrence["selected_digest"] == selected
     reverted = _cli(state, capsys, "revert", "--id", oid, "--expected-revision", recurrence["revision"], "--reason", "recurrence")
     assert reverted["status"] == "reverted" and reverted["selected_digest"] == staged["incumbent_digest"]
+    history = _cli(state, capsys, "history", "--id", oid)["revisions"]
+    assert [v["status"] for v in history] == [
+        "reserved", "diagnosing", "proposed", "building", "verifying", "verifying", "eligible", "adopted",
+        "adopted", "observed", "demotion_recommended", "reverted",
+    ]
+    assert [v["revision"] for v in history] == list(range(1, reverted["revision"] + 1))
     with pytest.raises(ValueError, match="discriminator"):
         _stage(state, experience.inspect_incidents(state, project="demo", run_ids=[_FIRST], milestone="retry"), replay)
 
@@ -314,6 +320,10 @@ def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
     recovered = rsi.reserve_triage(state, project="demo", packet=packet)
     assert recovered["status"] == "reconciliation_required" and recovered["interrupted"] == "verifying"
     assert recovered == rsi.reserve_triage(state, project="demo", packet=packet)
+    assert recovered["verification_owner"]["pid"] == os.getpid()
+    retried = rsi.reconcile_optimization(state, optimization_id=doc["id"], expected_revision=recovered["revision"],
+                                         resolution="retry")
+    assert retried["status"] == "reserved" and "verification_owner" not in retried
 
 
 @pytest.mark.parametrize("case", [

@@ -20,7 +20,8 @@ _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
-    "decisions": rsi_custody.list_optimizations, "adopt": rsi_custody.record_verification_and_adopt,
+    "decisions": rsi_custody.list_optimizations, "history": rsi_custody.optimization_history,
+    "adopt": rsi_custody.record_verification_and_adopt,
     "receipt": rsi_custody.verification_receipt, "feedback": experience.record_feedback,
     "verify": rsi_custody.verify_candidate_in_subprocess, "reconcile": rsi_custody.reconcile_optimization,
     "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
@@ -37,14 +38,14 @@ def register_exp_parser(commands):
     actions = exp.add_subparsers(dest="operation", required=True)
 
     def action(name, help_text):
-        parser = actions.add_parser(name, help=help_text)
-        if name in _DECISIONS | _RECEIPTS:
-            parser.add_argument("--id", dest="optimization_id", required=True)
-            if name != "assess":
-                parser.add_argument("--expected-revision", required=True, type=int)
+        parser = actions.add_parser(name, help=help_text, description=help_text)
+        if name in _DECISIONS | _RECEIPTS | {"history"}:
+            parser.add_argument("--id", dest="optimization_id", required=True, help="Optimization ID from exp decisions")
+            if name not in {"assess", "history"}:
+                parser.add_argument("--expected-revision", required=True, type=int, help="Current revision from exp decisions")
         else:
-            parser.add_argument("--project", required=name in {"inspect", "dismiss", "feedback"})
-        parser.add_argument("--json", action="store_true")
+            parser.add_argument("--project", required=name in {"inspect", "dismiss", "feedback"}, help="Scope the operation to this project ID")
+        parser.add_argument("--json", action="store_true", help="Print the result as JSON")
         return parser
 
     inventory = action("list", "List runs across lifecycle states")
@@ -98,7 +99,13 @@ def register_exp_parser(commands):
         "(file|workflow|agent|skill), intervention_class, canonical_intervention, "
         "applicability_scope {project,workflow,node}, incumbent_digest and sibling_sweep."))
     triage.add_argument("--budget-ratio", type=float)
-    action("decisions", "List staged and historical optimization decisions")
+    action("decisions", "List current optimization decisions")
+    history = action("history", "Page recorded optimization revisions in order")
+    selection = history.add_mutually_exclusive_group()
+    selection.add_argument("--after-revision", type=int, default=0, help="Continue after the previous page's next_after_revision")
+    selection.add_argument("--revision", type=int, help="Show only this recorded revision")
+    history.add_argument("--limit", type=int, default=50, help="Maximum revisions per page (1 to 1000, default %(default)s)")
+    history.add_argument("--full", action="store_true", help="Include the exact stored heads")
     verify = action("verify", "Run a trusted verifier and emit a signed replay receipt")
     verify.description = (
         "Run verifier.py candidate-path <mode> on frozen copies. In replay mode the incumbent must exit 1 "
@@ -119,7 +126,8 @@ def register_exp_parser(commands):
     verify.add_argument("--path-b-authorized", action="store_true")
     verify.add_argument("--ledger", type=Path, help="JSON incremental cost and avoided failure ledger")
     reconcile = action("reconcile", "Resolve an interrupted optimization")
-    reconcile.add_argument("--resolution", choices=("abort", "retry"), required=True)
+    reconcile.add_argument("--resolution", choices=("abort", "retry"), required=True,
+                           help="Reject the interrupted optimization (abort) or reserve it again (retry)")
     adopt = action("adopt", "Check a signed replay receipt and optionally approve adoption")
     adopt.description = (
         "Pass the signed JSON from exp verify --out or exp receipt --out to --verification. "

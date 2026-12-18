@@ -468,6 +468,8 @@ git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assign
 
 决策包含 `decision_kind`。选择 `NoChange` 时填写 `reason`，选择 `RsiProposal` 时提供单个 `proposal`。按技能所列字段填写，适用范围可限定项目、工作流或节点。重新提出被拒绝或已回退的假设，需要提供因果变化类型和已存证据摘要。用 `ergora exp decisions` 查看修订号和暂存的构建参数。中断后如无法确认执行结果，需要先核对记录。
 
+用 `ergora exp history --id "$id" --limit 50 --json` 查看已提交的修订，包括同一事务中保存的中间状态。将 `next_after_revision` 传给 `--after-revision` 可继续翻页。用 `--revision N --full` 查看该次修订的原始记录。已有 v2 决策从下一次变更开始记录历史。恢复时，清理锁会一直持有到提交完成，清理临时目录期间 SQLite 可供其他写入方使用。若恢复中断且修订号未变，可用原修订号重试。
+
 用 `ergora exp verify --id "$id" --expected-revision "$revision" --verifier check.py --before incumbent.py --after candidate.py --delta-cost 0 --reported-cost-complete --out receipt.json` 保存签名回执。示例假定成本核算完整且增量为零。核验程序接收冻结文件路径以及 `replay` 或 `control`。复现原故障时应无诊断输出并返回 1，两次候选检查均应返回 0。宿主在本地保存制品和签名回执。Python 隔离模式和进程清理不提供操作系统沙箱。应保护状态目录，并由候选作者之外的人员管理核验程序。
 
 核验输出包含判定结果的签名 JSON。若待采纳的回执丢失，用 `ergora exp decisions` 查出当前修订号，再运行 `ergora exp receipt --id "$id" --expected-revision "$revision" --out receipt.json`。命令会保留已有的不同内容文件。

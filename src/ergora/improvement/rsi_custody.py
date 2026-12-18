@@ -23,7 +23,7 @@ from ergora.storage import blobs
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import check_document_tree, fixed_directory, is_link
 from ergora.storage.cleanup import remove_tree_at
-from ergora.storage.state import State, now
+from ergora.storage.state import State, file_lock, now
 
 # Leave space for verifier ownership, sealed digests, selection history and the inventory envelope.
 MAX_PROPOSAL_BYTES = MAX_OUTPUT_BYTES - 4096
@@ -108,18 +108,36 @@ def _load(db, oid, revision=...):
     return doc
 
 
+def _revision_prefix(oid):
+    if not isinstance(oid, str) or not re.fullmatch("rsi:v1:[0-9a-f]{64}", oid):
+        raise ValueError("Invalid optimization id")
+    return "rsi:rev:v1:" + oid.removeprefix("rsi:v1:") + ":"
+
+
+def _revision_suffix(revision):
+    if type(revision) is not int or not 1 <= revision < 2**63:
+        raise ValueError("Invalid optimization revision")
+    return f"{revision:019d}"
+
+
+def _archive(db, doc, encoded):
+    key = _revision_prefix(doc["id"]) + _revision_suffix(doc["revision"])
+    db.execute("INSERT INTO optimizations VALUES (?,?,?)", (key, doc["project"], encoded))
+
+
 def _save(db, doc, status, **fields):
     result = {**doc, **fields, "status": status, "revision": doc["revision"] + 1}
-    encoded = _encode(result)
+    encoded = _encode(result).decode()
     if status == "proposed":
         admission = {**result, "revision": 0}
         admission.pop("resolution", None)
         if len(canonical_json_bytes(admission)) > MAX_PROPOSAL_BYTES:
             raise ValueError(f"RSI proposal exceeds {MAX_PROPOSAL_BYTES} bytes")
     changed = db.execute("""UPDATE optimizations SET document=? WHERE id=? AND project=?
-        AND json_extract(document,'$.revision')=?""", (encoded.decode(), doc["id"], doc["project"], doc["revision"]))
+        AND json_extract(document,'$.revision')=?""", (encoded, doc["id"], doc["project"], doc["revision"]))
     if changed.rowcount != 1:
         raise ValueError("Stale optimization revision")
+    _archive(db, result, encoded)
     return result
 
 
@@ -197,7 +215,9 @@ def _reserve(state, project, packet, policy, *, read_projection):
             if _interrupted(doc):
                 return _save(db, doc, "reconciliation_required", interrupted=doc["status"])
         else:
-            db.execute("INSERT INTO optimizations VALUES (?,?,?)", (oid, project, _encode(doc).decode()))
+            encoded = _encode(doc).decode()
+            db.execute("INSERT INTO optimizations VALUES (?,?,?)", (oid, project, encoded))
+            _archive(db, doc, encoded)
         if read_projection is not None and decision is None and doc["status"] == "reserved":
             tags = {g["decision"] for g in packet["incidents"]}
             if "admitted" not in tags:
@@ -297,16 +317,32 @@ def _cleanup_interrupted(state, doc):
 def reconcile_optimization(state, *, optimization_id, expected_revision, resolution):
     if resolution not in ("abort", "retry"):
         raise ValueError("Expected abort or retry")
-    with state.transaction() as db:
-        doc = _load(db, optimization_id, expected_revision)
-        if doc["status"] != "reconciliation_required" and not _interrupted(doc):
+    if state.read_only:
+        raise ValueError("Cannot reconcile on read-only state")
+    reader = State(state.root, read_only=True)
+
+    def recoverable():
+        doc = reader.read_query(lambda db: _load(db, optimization_id, expected_revision))
+        if "verification_blob" in doc or (doc["status"] != "reconciliation_required" and not _interrupted(doc)):
             raise ValueError("Expected interrupted optimization")
+        return doc
+
+    initial = recoverable()
+    # A crash during removal must leave the same owner and nonce recoverable.
+    # Serialize removers through commit, without reserving SQLite during directory I/O.
+    with file_lock(state.root / ".rsi-cleanup.lock"):
+        doc = recoverable()
+        if doc != initial:
+            raise ValueError("Optimization changed before cleanup")
         _cleanup_interrupted(state, doc)
-        if resolution == "abort":
-            return _save(db, doc, "rejected", resolution=resolution)
-        reservation = {key: doc[key] for key in ("id", "project", "incident_id", "milestone_id", "policy_digest",
-                       "packet_blob", "budget", "revision", "execution_authorized", "triage")}
-        return _save(db, reservation, "reserved", resolution=resolution)
+        with state.transaction() as db:
+            if _load(db, optimization_id, expected_revision) != doc:
+                raise ValueError("Optimization changed during cleanup")
+            if resolution == "abort":
+                return _save(db, doc, "rejected", resolution=resolution)
+            reservation = {key: doc[key] for key in ("id", "project", "incident_id", "milestone_id", "policy_digest",
+                           "packet_blob", "budget", "revision", "execution_authorized", "triage")}
+            return _save(db, reservation, "reserved", resolution=resolution)
 
 
 def _allowed(state, db, project, key, discriminator):
@@ -452,6 +488,50 @@ def list_optimizations(state, *, project=None):
         rows = db.execute("""SELECT document FROM optimizations WHERE id GLOB 'rsi:v1:*'
             AND (? IS NULL OR project=?) ORDER BY rowid DESC LIMIT ?""", (project, project, MAX_ROWS + 1))
         return incident_clusters.bounded_lists({"decisions": (json.loads(row) for row, in rows), "truncated": False})
+
+    return State(state.root, read_only=True).read_query(query)
+
+
+def optimization_history(state, *, optimization_id, after_revision=0, revision=None, limit=50, full=False):
+    """Page immutable transitions, including intermediate saves in a single transaction."""
+    prefix = _revision_prefix(optimization_id)
+    if type(limit) is not int or not 1 <= limit <= MAX_ROWS:
+        raise ValueError("Expected 1 to 1000 revisions")
+    if type(after_revision) is not int or not 0 <= after_revision < 2**63:
+        raise ValueError("Invalid after_revision")
+    if revision is not None and after_revision:
+        raise ValueError("Select a revision or an after_revision cursor")
+    exact = None if revision is None else prefix + _revision_suffix(revision)
+
+    def query(db):
+        db.execute("BEGIN")
+        head = _load(db, optimization_id)
+        if exact:
+            rows = db.execute("SELECT id,project,document FROM optimizations WHERE id=?", (exact,))
+        else:
+            rows = db.execute("""SELECT id,project,document FROM optimizations
+                WHERE id GLOB ? AND id>? ORDER BY id LIMIT ?""",
+                (prefix + "*", prefix + f"{after_revision:019d}", limit + 1))
+        page = {"optimization_id": optimization_id, "revisions": [], "next_after_revision": None, "truncated": False}
+        remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(page)) - 32
+        for key, project, raw in rows:
+            doc = json.loads(raw)
+            if (doc.get("id") != optimization_id or project != head["project"] or doc.get("project") != project
+                    or key != prefix + _revision_suffix(doc.get("revision")) or doc["revision"] > head["revision"]
+                    or canonical_json_bytes(doc) != raw.encode()):
+                raise ValueError("Invalid optimization history binding")
+            entry = doc if full else {k: doc[k] for k in (
+                "revision", "status", "decision_kind", "resolution", "assessment", "cluster_key",
+                "candidate_digest", "selected_digest", "verification_blob", "adopted_at", "reverted_at"
+            ) if k in doc}
+            size = len(canonical_json_bytes(entry)) + 1
+            # One full head can itself occupy 64 KiB. Always let the caller retrieve it.
+            if page["revisions"] and (len(page["revisions"]) == limit or size > remaining):
+                page.update(truncated=True, next_after_revision=page["revisions"][-1]["revision"])
+                break
+            page["revisions"].append(entry)
+            remaining -= size
+        return page
 
     return State(state.root, read_only=True).read_query(query)
 
