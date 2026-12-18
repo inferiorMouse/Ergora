@@ -105,6 +105,12 @@ def pinned_offline_verifier(command: dict) -> bool:
             and len(argv) >= 4 and argv[:3] == [sys.executable, "-I", "-B"])
 
 
+def acceptance_profile(command: dict, *, measurement_inputs: bool) -> str:
+    if measurement_inputs and pinned_offline_verifier(command):
+        return "pinned_offline_verifier"
+    return "strict_acceptance"
+
+
 def measurement_verifier_digest(
     argv: list[str], workspace: Path, *, stage: Path | None = None, request: ws_identity.CaptureRequest | None = None,
 ) -> str | None:
@@ -328,6 +334,14 @@ def _acceptance_abi(offline: bool) -> int:
     if offline and (landlock.probe_landlock().abi_version or 0) < _ACCEPTANCE_MIN_LANDLOCK_ABI:
         return 1
     return _ACCEPTANCE_MIN_LANDLOCK_ABI
+
+
+def admitted_offline_capability() -> dict[str, str]:
+    """Report the sandbox selected after the offline Landlock and seccomp probe passed."""
+    abi = _acceptance_abi(offline=True)
+    return {"requested": "landlock ABI >= 1 and seccomp",
+            "effective": "landlock_v1_seccomp" if abi == 1 else "landlock-v4+seccomp",
+            "network": "seccomp"}
 
 
 def probe_acceptance_host_sandbox(workspace: Path, *, offline: bool = False) -> tuple[bool, str | None]:

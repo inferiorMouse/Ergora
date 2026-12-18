@@ -1883,9 +1883,10 @@ def test_writer_drops_frozen_lesson_before_binding_evidence_at_exact_prompt_limi
 
 def test_dev_dispatch_selects_optional_cases_once_after_admission_and_replays_frozen_advice(campaign, monkeypatch):
     state, repo, config = campaign
-    home = state.root.parent / "home"
-    library = home / "shared-cases"
-    library.mkdir(parents=True)
+    home = state.root.parent / "ambient"
+    (home / "shared-cases").mkdir(parents=True)
+    library = state.root / "shared-cases"
+    library.mkdir()
     monkeypatch.setenv("ERGORA_HOME", str(home))
     config.update(workflow="dev-loop", goal="Investigate\n[rank17 07:57:11] WARNING: kernel is falling back", auto_accept=True)
     calls, tasks = [], {}

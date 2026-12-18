@@ -665,7 +665,8 @@ def attach_workspace_admission(
             admission["measurement_contract"] = trial_custody.frozen_contract(grant, command["verifier_sha256"])
             for content in (*grant["configurations"].values(), admission["measurement_contract"]):
                 blobs.put_blob(state, canonical_json_bytes(content), "application/json")
-        offline = "measurement_contract" in admission and ws_sandbox.pinned_offline_verifier(command)
+        profile = ws_sandbox.acceptance_profile(command, measurement_inputs="measurement_contract" in admission)
+        offline = profile == "pinned_offline_verifier"
         sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved, offline=offline)
         if not sandbox_ok:
             reason = sandbox_err or "sandbox_unavailable"

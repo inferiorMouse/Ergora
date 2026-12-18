@@ -24,16 +24,21 @@ _SOURCE_FIELDS = {"id", "reference", "identity", "coverage"}
 
 
 class InvalidEvidenceReportError(ValueError):
-    def __init__(self, field: str, reason: str, *, limit: int | None = None, actual: int | None = None) -> None:
-        super().__init__(f"Invalid evidence report: {field} ({reason})")
+    def __init__(self, field: str, reason: str, *, limit: int | None = None, actual: int | None = None,
+                 line: int | None = None, column: int | None = None) -> None:
+        location = f" at line {line} column {column}" if line is not None and column is not None else ""
+        super().__init__(f"Invalid evidence report: {field} ({reason}{location})")
         self.field = field
         self.reason = reason
         self.limit = limit
         self.actual = actual
+        self.line = line
+        self.column = column
 
     def diagnostic(self) -> dict[str, Any]:
         return {key: value for key, value in (
             ("field", self.field), ("reason", self.reason), ("limit", self.limit), ("actual", self.actual),
+            ("line", self.line), ("column", self.column),
         ) if value is not None}
 
 
@@ -377,8 +382,10 @@ def _payload(document: dict[str, Any]) -> dict[str, Any]:
         json.dumps(payload, ensure_ascii=False).encode()
     except UnicodeEncodeError as error:
         raise InvalidEvidenceReportError(field, "invalid_utf8") from error
-    except (ValueError, RecursionError) as error:
-        raise InvalidEvidenceReportError(field, "invalid_json") from error
+    except json.JSONDecodeError as error:
+        raise InvalidEvidenceReportError(field, "invalid_json", line=error.lineno, column=error.colno) from None
+    except (ValueError, RecursionError):
+        raise InvalidEvidenceReportError(field, "invalid_json") from None
     if not isinstance(payload, dict) or set(payload) != {"markdown", "html", "sources", "limitations"}:
         raise InvalidEvidenceReportError(field, "expected_four_fields")
     return payload

@@ -23,6 +23,19 @@ from ergora.interfaces import cli
 from ergora.storage.state import State
 
 
+def test_invalid_response_json_reports_only_coordinates_and_stable_reason():
+    document = {"artifacts": {"response": '{\n  "markdown": "untrusted text",\n  BAD}'}}
+    with pytest.raises(evidence_report.InvalidEvidenceReportError) as caught:
+        evidence_report.validate_evidence_report_document(document)
+    assert str(caught.value) == "Invalid evidence report: artifacts.response (invalid_json at line 3 column 3)"
+    assert caught.value.diagnostic() == {"field": "artifacts.response", "reason": "invalid_json", "line": 3, "column": 3}
+    document["artifacts"]["response"] = '{"untrusted":1,"untrusted":2}'
+    with pytest.raises(evidence_report.InvalidEvidenceReportError) as duplicate:
+        evidence_report.validate_evidence_report_document(document)
+    assert duplicate.value.diagnostic() == {"field": "artifacts.response", "reason": "invalid_json"}
+    assert "untrusted" not in str(duplicate.value)
+
+
 def test_unsupported_rank_claim_is_structurally_valid_and_unverified():
     payload = {"markdown": "All 32 ranks passed.", "html": "", "sources": [], "limitations": []}
     document = report_document(**payload)

@@ -158,6 +158,39 @@ print(json.dumps(shot))
     return state, repo, base, config
 
 
+@pytest.mark.parametrize(("abi", "expected"), [
+    (1, "landlock_v1_seccomp"), (2, "landlock_v1_seccomp"), (3, "landlock_v1_seccomp"),
+    (4, "landlock-v4+seccomp"), (6, "landlock-v4+seccomp"),
+])
+def test_startup_reports_admitted_offline_verifier(sprint, monkeypatch, abi, expected):
+    state, _, _, config = sprint
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, abi, "linux", "", 0, ""))
+    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (offline, None))
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    admission = run["admission"]
+    rows = admission["execution_capabilities"]
+    assert rows["pinned_offline_verifier"]["effective"] == expected
+    assert "strict_acceptance" not in rows
+    assert all(item["code"] != "isolation_degraded" for item in admission["diagnostics"])
+
+
+@pytest.mark.parametrize("pinned_script", [False, True])
+def test_startup_keeps_strict_warning_without_measurement_contract(sprint, monkeypatch, pinned_script):
+    state, _, _, config = sprint
+    del config["measurement_contract"]
+    if not pinned_script:
+        config["acceptance_command"]["argv"] = ["true"]
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 0, ""))
+    # Simulate a successful admission followed by an unavailable strict profile at startup.
+    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (not offline, None))
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    admission = run["admission"]
+    assert "pinned_offline_verifier" not in admission["execution_capabilities"]
+    assert admission["execution_capabilities"]["strict_acceptance"]["effective"] == "unavailable"
+    warning, = (item for item in admission["diagnostics"] if item["code"] == "isolation_degraded")
+    assert "strict_acceptance" in warning["message"] and "network isolation lost" in warning["message"]
+
+
 def _writer(candidate, purpose="milestone", label="matched"):
     return {"status": "succeeded", "result": measure_request(candidate, purpose, configuration=label)}
 

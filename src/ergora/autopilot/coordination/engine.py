@@ -60,6 +60,7 @@ from ergora.autopilot.state import (
 from ergora.autopilot.state._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
+from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import graph_contracts
 from ergora.evidence.mcp_cleanup import require_same_git_repository
@@ -795,8 +796,12 @@ def _freeze_execution_capabilities(admission: dict, bound: graph_bindings.BoundR
     operations = set()
     if admission.get("workspace_dir"):
         operations.update(("workspace_shell", "resource_limits"))
-    if admission.get("acceptance_command"):
-        operations.add("strict_acceptance")
+    if command := admission.get("acceptance_command"):
+        profile = ws_sandbox.acceptance_profile(command, measurement_inputs="measurement_contract" in admission)
+        if profile == "pinned_offline_verifier":
+            rows[profile] = ws_sandbox.admitted_offline_capability()
+        else:
+            operations.add(profile)
     for path, pin in bound.leaf_bindings.items():
         adapter = backends.for_binding(pin["binding"])
         capabilities = adapter.composition_policy(pin["mode"])["capabilities"]

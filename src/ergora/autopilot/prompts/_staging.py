@@ -13,7 +13,7 @@ from ergora.autopilot.inputs import _continuations, _receipt_inputs
 from ergora.autopilot.policy import _control_flow, benchmark, profiles
 from ergora.autopilot.policy._types import ExecContext, current_epoch, measure_tick
 from ergora.autopilot.prompts import _premise, _task_context, _tasks, _tickets, _upstream
-from ergora.autopilot.state import _checkpoints, _store
+from ergora.autopilot.state import _checkpoints, _projections, _store
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
@@ -121,7 +121,7 @@ def _compile_leaf_tasks(
             tasks.append((leaf, _routing.LeafTask(b"", None), None, attempt_id, None))
             continue
         _continuations.prepare(ctx, run, leaf)
-        _task_context.freeze_actor_context(run, leaf, ctx.run_dir)
+        _task_context.freeze_actor_context(run, leaf, ctx.run_dir, state_root=ctx.state.root)
         upstream, references, diagnostic, spilled_upstream, workspace_artifacts = _upstream.format_upstream_evidence(
             ctx, run, leaf, composition=composition,
         )
@@ -146,7 +146,7 @@ def _compile_leaf_tasks(
                 "parent_run_id": run["run_id"],
                 "instance": leaf["path"],
                 "dispatch_round": run["round"],
-                "inputs_extra": run["initial_context"]["extra"],
+                "inputs_extra": _projections.leaf_inputs_extra(run, leaf),
                 "upstream": references,
                 **_receipt_inputs.report_envelope(run, leaf),
                 **({"spilled_upstream": spilled_upstream} if spilled_upstream else {}),

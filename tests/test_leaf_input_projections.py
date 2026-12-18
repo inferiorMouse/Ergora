@@ -479,6 +479,8 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
             "inputs": {
                 "extra": {
                     **_factual_extras("1" * 40),
+                    "shared_library": str(tmp_path / "writer-cases"),
+                    "hardware": "writer-device",
                     # Keep one check receipt with stale digest to confirm round_end_head wins as candidate_digest.
                     "check_receipts": [
                         {
@@ -507,6 +509,17 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
     assert "review" in captured
     review_prompt = captured["review"]["prompt"]
     review_scope = captured["review"]["scope_text"]
+    _, frozen = _store.load_run_state(state, completed["run_id"])
+    for leaf in frozen["leaves"]:
+        original = _receipts.verify_leaf(state, frozen, leaf)
+        extra = original.supplied_input["leaf_envelope"]["inputs_extra"]
+        assert extra["acceptance_ref"] == "spec/acceptance.md#section-2"
+        if leaf["role"] == "reviewer":
+            assert "shared_library" not in extra and "hardware" not in extra
+            assert "writer-cases" not in review_prompt and "writer-device" not in review_prompt
+        else:
+            assert extra["shared_library"] == str(tmp_path / "writer-cases")
+            assert extra["hardware"] == "writer-device"
 
     # Upstream develop author rationale & confidence MUST be stripped from review prompt and task-mcp scope!
     assert SENTINEL_AUTHOR_RATIONALE not in review_prompt

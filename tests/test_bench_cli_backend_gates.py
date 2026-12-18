@@ -1243,6 +1243,36 @@ print(json.dumps([result["status"], len(started)]))
     monkeypatch.setattr(tempfile, "tempdir", None)
 
 
+@pytest.mark.parametrize("mode", ["text-only", "task-mcp"])
+def test_antigravity_restricted_system_message_must_be_inert_and_bound(tmp_path, mode):
+    req = Invocation("reviewer", "Inspect.", tmp_path, tmp_path / "proto", 30, None, mode=mode)
+    req.protocol.mkdir()
+    step = {"conversation_id": "turn", "step_index": 1, "step_type": "system_message",
+            "state": "DONE", "duration_seconds": 0.000044674}
+    events = [
+        {"event": "init", "conversation_id": "turn", "init": {"cwd": str(tmp_path), "agent": "ergora-task-mcp"}},
+        {"event": "step_update", "step_update": step},
+        {"event": "result", "result": {"conversation_id": "turn", "status": "SUCCESS", "num_turns": 1}},
+    ]
+
+    def terminal(update):
+        events[1]["step_update"] = {**step, **update}
+        (tmp_path / "stdout.txt").write_text("".join(json.dumps(event) + "\n" for event in events))
+        return antigravity.AntigravityBackend._terminal(tmp_path, req)
+
+    assert terminal({})["status"] == "SUCCESS"
+    for update, reason in [
+        ({"tool_name": "mcp_ergora_task_read"}, "unexpected tool metadata"),
+        ({"tool_info": {}}, "unexpected tool metadata"),
+        ({"subagent_info": {}}, "unexpected metadata"),
+        ({"delegation": "worker"}, "unexpected metadata"),
+        ({"conversation_id": "foreign"}, "unknown conversation"),
+        ({"conversation_id": None}, "unknown conversation"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            terminal(update)
+
+
 def test_antigravity_checkpoint_step_allowed_in_task_mcp_only_without_tool_metadata(tmp_path):
     ws = tmp_path / "ws"
     proto = tmp_path / "proto"

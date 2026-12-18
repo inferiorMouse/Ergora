@@ -17,7 +17,7 @@ from ergora.definitions import evidence_report
 from ergora.improvement import lessons, memory, shared_cases
 from ergora.review import packets, tiering
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-from ergora.storage.state import State
+from ergora.storage.state import State, resolve_home
 
 _WARNING = "causal_conv1d_fn is falling back"
 _OBSERVED = "[rank17 07:57:11] causal_conv1d_fn is falling back..."
@@ -89,6 +89,24 @@ def test_same_project_warning_with_explanation_prefers_exact_sibling_signature(l
     first, second = shared_cases.sibling_pointers(library, error_signatures=[warning], exclude_project="training")
     assert first["case_id"] == "causal-conv1d-hf-wrapper-fallback" and first["match"] == "error_signature"
     assert second["match"] == "mechanism"
+
+
+def test_mechanism_recall_ignores_generic_prose_but_preserves_symbols_and_exact_signatures(library):
+    generic = "opt is with the for and from run use fix add new all set get to of cli abc 123"
+    _publish(library, "generic", title=generic, aliases=["xy", "x_y"], error_signatures=["IO"])
+    assert not shared_cases.sibling_pointers(library, query_text=generic.upper())
+    for symbol in ("`xy`", "x_y"):
+        row, = shared_cases.sibling_pointers(library, query_text=symbol)
+        assert row["keyword"] == symbol.strip("`") and row["match"] == "mechanism"
+    row, = shared_cases.sibling_pointers(library, error_signatures=["IO"])
+    assert row["match"] == "error_signature" and row["keyword"] == "IO"
+    _publish(library, "numeric", title="Router failure", error_signatures=["404"])
+    row, = shared_cases.sibling_pointers(library, query_text="Router", error_signatures=["404"])
+    assert row["match"] == "error_signature" and row["keyword"] == "Router"
+    _publish(library, "encoder-case")
+    for symbol in ("causal_conv1d_fn", "`causal_conv1d_fn`"):
+        row, = shared_cases.sibling_pointers(library, query_text=f"fix {symbol} with opt")
+        assert row["keyword"] == "causal_conv1d_fn" and row["match"] == "mechanism"
 
 
 def test_environment_ranking_then_id_and_latest_revision_are_deterministic(library):
@@ -191,7 +209,7 @@ def _prompt_run(workspace, *, name="develop", role="implementer", projection=Non
     }, leaf
 
 
-@pytest.mark.parametrize("source", ["home", "ergora_home", "explicit", "disabled"])
+@pytest.mark.parametrize("source", ["home", "ergora_home", "explicit", "disabled", "scope"])
 def test_writer_freezes_default_library_from_original_warning_and_replays_without_live_lookup(
     library, tmp_path, monkeypatch, source,
 ):
@@ -205,8 +223,10 @@ def test_writer_freezes_default_library_from_original_warning_and_replays_withou
     root.mkdir()
     run, leaf = _prompt_run(tmp_path)
     extra = run["initial_context"]["extra"]
-    if source == "explicit":
-        extra["shared_library"] = str(library)
+    if source in ("explicit", "scope"):
+        run["initial_context"]["repo_scope"] = {"shared_library": str(library if source == "scope" else root)}
+        if source == "explicit":
+            extra["shared_library"] = str(library)
         _publish(root, "ignored")
         root = library
     elif source == "disabled":
@@ -214,7 +234,7 @@ def test_writer_freezes_default_library_from_original_warning_and_replays_withou
     _publish(root, "self", project="Policy")
     for case in ("one", "two", "three", "four"):
         _publish(root, case)
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=resolve_home())
     frozen = run["node_states"][leaf["path"]]["sibling_pointers"]
     task = _tasks.build_leaf_task(run, leaf).content.decode()
     assert "PRIVATE TIER ONE" in task
@@ -237,6 +257,27 @@ def test_writer_freezes_default_library_from_original_warning_and_replays_withou
     assert lines.encode() in replay
 
 
+@pytest.mark.parametrize("ambient_env", [False, True])
+def test_explicit_state_home_never_recalls_ambient_cases(library, tmp_path, monkeypatch, ambient_env):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ERGORA_HOME", raising=False)
+    ambient = tmp_path / ".ergora"
+    if ambient_env:
+        monkeypatch.setenv("ERGORA_HOME", str(ambient))
+    (ambient / "shared-cases").mkdir(parents=True)
+    _publish(ambient / "shared-cases", "ambient")
+    state = State(tmp_path / "selected")
+    run, leaf = _prompt_run(tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=state.root)
+    assert not run["node_states"][leaf["path"]]["sibling_pointers"]
+    local = state.root / "shared-cases"
+    local.mkdir()
+    _publish(local, "local")
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=state.root)
+    row, = run["node_states"][leaf["path"]]["sibling_pointers"]
+    assert row["case_id"] == "local"
+
+
 def test_invalid_optional_library_does_not_block_writer_or_hide_evidence_corruption(tmp_path, caplog):
     run, leaf = _prompt_run(tmp_path)
     ctx = run["initial_context"]
@@ -244,12 +285,23 @@ def test_invalid_optional_library_does_not_block_writer_or_hide_evidence_corrupt
     bad = tmp_path / "cases/broken/1"
     bad.mkdir(parents=True)
     (bad / "case.md").write_text("missing controlled metadata")
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     assert run["node_states"][leaf["path"]]["sibling_pointers"] == []
     assert "Shared case advice unavailable" in caplog.text
     ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": {}}]
     with pytest.raises(ValueError, match="frozen source"):
-        _task_context.freeze_actor_context(run, leaf, tmp_path)
+        _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
+
+
+def test_visible_diagnostic_keeps_short_backtick_symbol_without_matching_log_level(library, tmp_path):
+    _publish(library, "symbol", aliases=["xy"], error_signatures=[])
+    _publish(library, "unrelated", title="Compiler warning", error_signatures=[])
+    run, leaf = _prompt_run(tmp_path)
+    run["initial_context"]["extra"]["shared_library"] = str(library)
+    run["initial_context"]["context_files"][0]["text"] = "WARNING: `xy`"
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
+    row, = run["node_states"][leaf["path"]]["sibling_pointers"]
+    assert row["case_id"] == "symbol" and row["keyword"] == "xy"
 
 
 def test_sibling_lookup_uses_only_visible_original_task_file(library, tmp_path):
@@ -258,11 +310,11 @@ def test_sibling_lookup_uses_only_visible_original_task_file(library, tmp_path):
     ctx = run["initial_context"]
     ctx.update(context_files=[], task_file={"source": "trace.txt", "text": _OBSERVED})
     ctx["extra"]["shared_library"] = str(library)
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     row, = run["node_states"][leaf["path"]]["sibling_pointers"]
     assert row["match"] == "error_signature"
     ctx["extra"]["attachment_scopes"] = {"trace.txt": {"audience": ["operator"]}}
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     assert not run["node_states"][leaf["path"]]["sibling_pointers"]
 
 
@@ -280,11 +332,11 @@ def test_sibling_lookup_uses_sealed_spilled_log_and_respects_attachment_policy(l
         media_type="text/plain", provenance={"source": "worker.log"},
     )
     ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": handle, "preview": "INFO unrelated"}]
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     row, = run["node_states"][leaf["path"]]["sibling_pointers"]
     assert row["match"] == "error_signature" and row["case_id"] == "encoder-case"
     leaf["permissions"]["read"] = ["definitions"]
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     assert not run["node_states"][leaf["path"]]["sibling_pointers"]
 
 
@@ -318,7 +370,7 @@ def test_sibling_lookup_samples_sealed_text_and_skips_binary(library, tmp_path, 
         return original(store, artifact, **kwargs)
 
     monkeypatch.setattr(LocalReadOnlyArtifactStore, "read_slice", read_sample)
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     assert bool(run["node_states"][leaf["path"]]["sibling_pointers"]) is expected
 
 
@@ -343,7 +395,7 @@ def test_mode_a_openings_never_receive_lessons_pointers_or_workbench(library, tm
     _publish(library, "encoder-case")
     run["node_states"][leaf["path"]]["sibling_pointers"] = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
     monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("unexpected recall for blind leaf"))
-    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     _tasks.freeze_host_workbench(run, leaf)
     task = _tasks.build_leaf_task(run, leaf).content.decode()
     for hidden in ("PRIVATE TIER ONE", "LEAK", "shared-case://", "[ADVISORY ONLY]", str(library), "PATH present"):

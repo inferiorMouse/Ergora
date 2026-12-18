@@ -18,7 +18,7 @@ from ergora.improvement import memory
 from ergora.improvement.case_markdown import CASE_ID, MAX_MARKDOWN_BYTES, MAX_REVISION, decode_markdown, validate_id
 from ergora.improvement.memory import parse_expiry, validate_source
 from ergora.storage.assets import is_link, publish_directory
-from ergora.storage.state import file_lock, now
+from ergora.storage.state import file_lock, now, resolve_home
 
 DEFAULT_LIMIT = 5
 MAX_RESULTS = 20
@@ -282,6 +282,22 @@ _DIAGNOSTIC_NOISE = re.compile(
 )
 _SIBLING_LIMIT = 3
 _SIBLING_BYTES = 600
+_STOPWORDS = frozenset({
+    "about", "after", "again", "against", "also", "args", "been", "before", "being", "between", "both", "command",
+    "could", "default", "does", "doing", "done", "down", "each", "else", "even", "every", "file", "files", "flag",
+    "from", "have", "help", "here", "into", "just", "made", "make", "more", "most", "must", "need", "only",
+    "option", "options", "other", "over", "path", "please", "same", "should", "some", "such", "than", "that",
+    "their", "them", "then", "there", "these", "they", "this", "those", "through", "under", "until", "used",
+    "using", "very", "want", "were", "what", "when", "where", "which", "while", "will", "with", "would", "your",
+    "error", "exception", "failed", "fatal", "traceback", "warn", "warning",
+})
+
+
+def default_library_path(state_root: Path) -> Path:
+    """Keep the user-wide library only for the platform's default state directory."""
+    if "ERGORA_HOME" in os.environ or state_root != resolve_home():
+        return state_root / "shared-cases"
+    return Path.home() / ".ergora" / "shared-cases"
 
 
 def normalize_diagnostic_signature(text: str) -> str:
@@ -294,6 +310,12 @@ def normalize_diagnostic_signature(text: str) -> str:
 
 def _keywords(text: str) -> dict[str, str]:
     return {word.casefold(): word for word in re.findall(r"\w+", text) if not word.isdecimal()}
+
+
+def _mechanism_keyword(word: str) -> bool:
+    if "_" in word or any(char.isdigit() for char in word):
+        return any(char.isalpha() for char in word)
+    return len(word) >= 4 and word not in _STOPWORDS
 
 
 def _sibling_candidates(library: Path, signatures: set[str], words: set[str], hardware: set[str],
@@ -310,14 +332,14 @@ def _sibling_candidates(library: Path, signatures: set[str], words: set[str], ha
         exact = [item for item in diagnostics if item and any(
             re.search(r"(?<!\w)" + re.escape(item.casefold()) + r"(?!\w)", line) for line in signatures)]
         terms = _keywords(" ".join([record["title"], *record["aliases"], facts.get("technology", ""), *diagnostics]))
+        # Exact diagnostic matches can contain only short symbols or common words.
         common = words.intersection(terms)
-        if not common:
+        candidates = _keywords(" ".join(exact)).keys() or common
+        if not candidates:
             continue
         environment = hardware.intersection(_keywords(facts["environment"]))
         rank = (not exact, -len(common), -len(environment), record["id"], record["revision"])
-        # A single matching term is enough context. Keep titles, bodies, sources and claims out of prompts.
-        candidates = _keywords(" ".join(exact)) if exact else terms
-        keyword = min(common.intersection(candidates) or common, key=lambda word: (-len(word), word))
+        keyword = min(candidates, key=lambda word: (word not in common, -len(word), word))
         yield rank, {"case_id": record["id"], "revision": record["revision"], "sha256": record["sha256"],
                      "uri": f"shared-case://{record['id']}/{record['revision']}", "keyword": terms[keyword],
                      "match": "error_signature" if exact else "mechanism"}
@@ -354,11 +376,13 @@ def sibling_pointers(library: Path, *, query_text: str = "", error_signatures: I
     """Exclude only an identified case. A project by itself can contain many sibling investigations."""
     if isinstance(error_signatures, str):
         error_signatures = (error_signatures,)
-    signatures = {normalize_diagnostic_signature(line).casefold() for line in (*query_text.splitlines(), *error_signatures)}
+    lines = (*query_text.splitlines(), *error_signatures)
+    signatures = {normalize_diagnostic_signature(line).casefold() for line in lines}
     signatures.discard("")
-    words = set(_keywords(" ".join(signatures)))
-    if not words:
+    if not signatures:
         return []
+    words = {word for word in _keywords(" ".join(signatures)) if _mechanism_keyword(word)}
+    words.update(symbol.casefold() for line in lines for symbol in re.findall(r"`(\w+)`", line))
     ranked = _sibling_candidates(library, signatures, words, set(_keywords(hardware or "")),
                                  _normalize(exclude_project or ""), exclude_case_id)
     selected = (item for _, item in sorted(ranked, key=lambda pair: pair[0]))

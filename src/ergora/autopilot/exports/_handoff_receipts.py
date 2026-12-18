@@ -206,7 +206,7 @@ def _verify_dependencies(
         if envelope is None or envelope["upstream"] != refs:
             raise ValueError(f"Leaf {leaf['path']} frozen upstream receipts differ from its exact original producers")
         if "capability" not in leaf:
-            _verify_owner_parameters(verify_ctx, leaf["path"], envelope["inputs_extra"])
+            _verify_owner_parameters(verify_ctx, leaf, envelope["inputs_extra"])
     if "capability" not in leaf:
         resolved = {**manifest_leaf, "depends_on": paths}
         if _projections.effective_run_projection(verify_ctx.run, resolved).mode == _projections.PROJECTION_REVIEWER_FACTUAL:
@@ -240,12 +240,13 @@ def _verify_factual_evidence(
     )
 
 
-def _verify_owner_parameters(verify_ctx: _LeafVerificationContext, leaf_path: str, extra: dict[str, Any]) -> None:
+def _verify_owner_parameters(verify_ctx: _LeafVerificationContext, leaf: dict, extra: dict[str, Any]) -> None:
     run = verify_ctx.run
-    frozen = canonical_json_bytes(extra)
+    leaf_path = leaf["path"]
     initial = run["initial_context"]["extra"]
     configured = run["config"]["inputs"]["extra"]
-    if canonical_json_bytes(initial) != frozen or canonical_json_bytes(configured) != frozen:
+    if (canonical_json_bytes(initial) != canonical_json_bytes(configured)
+            or canonical_json_bytes(_projections.leaf_inputs_extra(run, leaf)) != canonical_json_bytes(extra)):
         raise ValueError(f"Leaf {leaf_path} frozen parameters differ from the Autopilot run")
     trust = verify_ctx.evidence_trust or {}
     if extra.get("review_stage") == _admission.REVIEW_STAGE_MEASURED_ADOPTION and (

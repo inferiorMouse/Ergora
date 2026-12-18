@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any
@@ -307,7 +306,6 @@ def _projected_tail_context_lines(
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
 ) -> list[str]:
-    ctx = run["initial_context"]
     projection = _projections.effective_run_projection(run, leaf)
     lines: list[str] = []
     lines.extend(_render_source_excerpt_lines(_projections.visible_source_excerpts(run, leaf, projection),
@@ -334,7 +332,7 @@ def _projected_tail_context_lines(
             )
         )
     extra = _projections.sanitized_structured_extra(
-        ctx["extra"], projection,
+        _projections.leaf_inputs_extra(run, leaf), projection,
     )
     if extra:
         lines.extend(["", "Structured Parameters:", json.dumps(extra, sort_keys=True, ensure_ascii=False)])
@@ -379,7 +377,8 @@ def _diagnostics(text: str) -> set[str]:
     for line in text.splitlines():
         if _DIAGNOSTIC_LINE.search(line):
             stable = shared_cases.normalize_diagnostic_signature(line)
-            signatures.update((stable, _LEVEL.sub("", stable)))
+            # Keep quoted symbols alongside the stable, level-free signature.
+            signatures.update((line, _LEVEL.sub("", stable)))
     return signatures - {""}
 
 
@@ -406,20 +405,19 @@ def _spilled_diagnostics(grant: dict) -> set[str]:
     return signatures
 
 
-def _sibling_pointers(run: dict, leaf: dict, directory: Path) -> list[dict]:
+def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path) -> list[dict]:
     ctx = run["initial_context"]
     scope = ctx.get("repo_scope") or {}
     extra = ctx.get("extra") or {}
+    location = None
     if "shared_library" in extra or "shared_library" in scope:
         location = extra.get("shared_library", scope.get("shared_library"))
-    else:
-        location = Path(os.environ.get("ERGORA_HOME") or "~/.ergora") / "shared-cases"
-    if not location:
-        return []
-    if not isinstance(location, str | Path):
-        raise ValueError("Shared case library must be a local directory or disabled")
+        if not location:
+            return []
+        if not isinstance(location, str | Path):
+            raise ValueError("Shared case library must be a local directory or disabled")
     try:
-        library = Path(location).expanduser()
+        library = Path(location).expanduser() if location is not None else shared_cases.default_library_path(state_root)
         if not library.is_dir():
             return []
     except (RuntimeError, OSError, ValueError) as error:
@@ -448,11 +446,11 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path) -> list[dict]:
         return []
 
 
-def freeze_actor_context(run: dict, leaf: dict, directory: Path) -> None:
+def freeze_actor_context(run: dict, leaf: dict, directory: Path, *, state_root: Path) -> None:
     """The optional advice is selected once per dispatch, before either fitting pass."""
     if _projections.mode_b_actor(run, leaf):
         node = run["node_states"][leaf["path"]]
-        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory)
+        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory, state_root)
 
 
 def _neutral_council_lines(run: dict, leaf: dict, recalled: dict | None) -> list[str]:

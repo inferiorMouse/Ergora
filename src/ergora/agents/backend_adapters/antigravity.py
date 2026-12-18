@@ -42,7 +42,10 @@ from ergora.runtime import landlock
 from ergora.storage.assets import check_input_path, is_link, parse_json, read_regular_bytes, relative_input_path
 
 _AGY_TEXT_ONLY_EVENTS = frozenset({"init", "result", "step_update"})
-_AGY_TEXT_ONLY_STEP_TYPES = frozenset({"user_input", "agent_response", "finish", "thinking", "reasoning"})
+_AGY_TEXT_ONLY_STEP_TYPES = frozenset({"user_input", "system_message", "agent_response", "finish", "thinking", "reasoning"})
+_AGY_SYSTEM_MESSAGE_FIELDS = frozenset({
+    "conversation_id", "step_index", "state", "step_type", "duration_seconds", "tool_name", "tool_info",
+})
 _AGY_TEXT_ONLY_NOTICE = (
     "Ergora text-only mode. No external tools are callable in this run. Do not attempt to call tools "
     "or delegate work. Respond directly using only the task and materials below."
@@ -1498,6 +1501,11 @@ class AntigravityBackend(headless.HeadlessCliBackend):
             tool_audit.observe(step)
         if restricted and step_type != "tool" and (step.get("tool_name") is not None or step.get("tool_info") is not None):
             raise ValueError(f"Antigravity {request.mode} non-tool step carried unexpected tool metadata")
+        if restricted and step_type == "system_message":
+            if step_cid != identity or not identity.strip():
+                raise ValueError("Antigravity system_message belongs to an unknown conversation")
+            if step.keys() - _AGY_SYSTEM_MESSAGE_FIELDS:
+                raise ValueError("Antigravity system_message carried unexpected metadata")
         return step_type
 
     @classmethod

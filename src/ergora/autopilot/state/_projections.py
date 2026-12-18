@@ -1887,6 +1887,15 @@ def render_reviewer_factual_manifest_lines(
     return ["", REVIEWER_MANIFEST_HEADING, json.dumps(manifest, sort_keys=True, ensure_ascii=False)]
 
 
+def leaf_inputs_extra(run: dict, leaf: dict) -> dict:
+    """Exclude actor recall settings from both the staged envelope and the visible task."""
+    extra = run["initial_context"]["extra"]
+    if mode_b_actor(run, leaf):
+        return extra
+    return {key: _strip_keys(value, _ADVICE_KEYS) for key, value in extra.items()
+            if key not in _ADVICE_KEYS and key != "hardware"}
+
+
 def sanitized_structured_extra(
     extra: dict[str, Any],
     projection: LeafProjection,
