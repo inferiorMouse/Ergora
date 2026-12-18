@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`315` 个文件（`123,604` 行）
+- **追踪 Python 模块**：`315` 个文件（`123,599` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，90 行）
@@ -604,13 +604,13 @@
 - **`src/ergora/issues/writebacks.py`**（447 行）
   - 公开符号：`prepare()` (L259), `prepare_label()` (L263), `status()` (L327), `send()` (L345), `observe()` (L401), `validate_storage()` (L433)
 
-## `operations`（5 个文件，2,673 行）
+## `operations`（5 个文件，2,668 行）
 
 - **`src/ergora/operations/backups.py`**（842 行）
   - 公开符号：`info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
 - **`src/ergora/operations/evidence.py`**（293 行）
   - 公开符号：`aggregate_evidence()` (L277)
-- **`src/ergora/operations/experience.py`**（861 行）
+- **`src/ergora/operations/experience.py`**（856 行）
   - 公开符号：`class Inventory` (L36), `list_runs()` (L59), `cluster_failures()` (L181), `find_observed_cluster()` (L197), `dismiss_advisory()` (L215), `advisory_hint()` (L231)，…（另 17 项）
 - **`src/ergora/operations/services.py`**（377 行）
   - 公开符号：`status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)

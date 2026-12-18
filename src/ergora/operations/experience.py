@@ -313,19 +313,14 @@ def _incidents(events, options, attempts, refs, projected, dispatches):
     complete = projected["completeness"] == "verified"
     ordinals = Counter()
 
-    def selected_events():
-        for event in events:
-            _track_attempt(attempts, event, ordinals)
-            details = event["details"]
-            if (dispatches is not None and event["event"] == "leaf_dispatched"
-                    and details.get("mode") in ("task-mcp", "workspace-task-mcp")
-                    and (aid := details.get("agent_run_id"))):
-                dispatches[aid] = attempts[aid], details
-            if _matches({"round": details.get("round"), "node": details.get("node"),
-                         "attempt": details.get("agent_run_id")}, options):
-                yield event
-
     def observe(event, item):
+        _track_attempt(attempts, event, ordinals)
+        details = event["details"]
+        if (dispatches is not None and event["event"] == "leaf_dispatched"
+                and details.get("mode") in ("task-mcp", "workspace-task-mcp")
+                and (aid := details.get("agent_run_id"))):
+            dispatches[aid] = attempts[aid], details
+        # Classify retries against the full history before selecting witnesses for this view.
         if not _matches(item or {}, options):
             return None
         if item or event["seq"] == 1:
@@ -334,7 +329,7 @@ def _incidents(events, options, attempts, refs, projected, dispatches):
             return complete if incident_clusters.matches_outcome(event, projected.get("outcome", {})) else None
         return incident_clusters.corroborated(item, attempts, complete) if item else None
 
-    return list(incident_clusters.failures(selected_events(), observe=observe))
+    return list(incident_clusters.failures(events, observe=observe))
 
 
 def _inspect_snapshot(state, rid, project, *, replay=False):

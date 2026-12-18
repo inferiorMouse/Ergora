@@ -100,8 +100,9 @@ def test_diff_replays_one_snapshot_before_retry_reduction(lake, capsys, monkeypa
     rid = "7" * 16
     events = []
     for number in (1, 2):
-        dispatch = {"agent_run_id": str(number) * 32, "round": number, "node": _NODE, "input_digest": "0" * 64}
-        events.extend([("leaf_dispatched", dispatch), ("leaf_failed", {**dispatch, "error": "invalid response"})])
+        details = {"agent_run_id": str(number) * 32, "round": number, "node": _NODE}
+        events.extend([("leaf_dispatched", {**details, "input_digest": "0" * 64}),
+                       ("leaf_failed", {**details, "error": "invalid response"})])
     _seed(lake, rid, "failed", events)
     inspections = []
     original = observer_input.read_incident_projection
@@ -118,9 +119,16 @@ def test_diff_replays_one_snapshot_before_retry_reduction(lake, capsys, monkeypa
     for number, key in enumerate(("a", "b"), 1):
         row, = diff[key]["failures"]
         assert row["seq"] == 2 * number and row["attempt"] == str(number) * 32
-        assert row["round"] == number and row["taxonomy"] == "behavioral"
+        assert row["round"] == number
         output, = diff[key]["attempt_outputs"]
         assert output["seq"] == row["seq"] and output["timestamp"] and output["dispatch_ordinal"] == 1
+    assert diff["a"]["failures"][0]["taxonomy"] == "behavioral"
+    retry, = _cli(lake, capsys, "show", rid)["incidents"]
+    selected = _cli(lake, capsys, "show", rid, "--attempt", "2" * 32)
+    assert selected["incidents"] == diff["b"]["failures"] == [retry]
+    assert [ref["key"] for ref in selected["evidence_refs"] if ref["kind"] == "event"] == [4]
+    cluster, = [c for c in _cli(lake, capsys, "failures")["clusters"] if rid in c["run_ids"]]
+    assert cluster["taxonomy"] == retry["taxonomy"] == "infra_host_defect"
     assert diff["failure_diff"]["added"][0]["attempt"] == [2, _NODE, 1]
     assert diff["failure_diff"]["removed"][0]["attempt"] == [1, _NODE, 1]
     assert "failures" in diff["changed"]
