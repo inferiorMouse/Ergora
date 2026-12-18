@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
-from ergora.storage.assets import fixed_file, is_link, pinned_directory
+from ergora.storage.assets import decode_record, fixed_file, is_link, pinned_directory, read_regular_bytes
 
 MAX_EVIDENCE_FILES = 64
 MAX_SINGLE_EVIDENCE_BYTES = 1 * 1024 * 1024
@@ -75,6 +75,31 @@ def round_evidence_dir(run_dir: Path, round_num: int, agent_run_id: str, *, excl
     """Create and return an attempt-exclusive evidence drop directory outside the git workspace."""
     path, _ = create_round_evidence_dir(run_dir, round_num, agent_run_id, exclusive=exclusive)
     return path
+
+
+def unresolved_submission(run_dir: Path, round_num: int, attempt: str) -> bool:
+    """Inspect only this writer's two advisory files. Never create or traverse a drop."""
+    if not isinstance(attempt, str) or not ws_identity._RUN_ID_RE.fullmatch(attempt):
+        return False
+    root = run_dir / "workspace-evidence" / f"r{round_num:04d}-{attempt}"
+
+    def read(name: str) -> dict:
+        try:
+            return decode_record(read_regular_bytes(root / name, max_bytes=_SMALL_RECEIPT_MAX_BYTES, reject_symlink_ancestors=True))
+        except (OSError, ValueError):
+            return {}
+
+    intent = read("submit_intent.json")
+    job = intent.get("job_id")
+    if type(job) not in (int, str):
+        job = None
+    if not job and intent.get("state") not in ("submitted", "submitting", "pending", "running"):
+        return False
+    receipt = read("watchdog_receipt.json")
+    status = receipt.get("state", receipt.get("status"))
+    return not (isinstance(status, str) and status.lower() in ("completed", "succeeded", "failed", "cancelled", "timed_out")
+                and (not job or (type(receipt.get("job_id")) is type(job) and receipt["job_id"] == job))
+                and receipt.get("cleanup_confirmed", True) is True)
 
 
 def _verify_drop_dir_identity(resolved: Path, root_fd: int | None, expected: dict[str, Any] | None) -> None:

@@ -140,8 +140,8 @@ def trial_exclusion(writer: dict, review: dict, receipt: dict) -> dict:
             **evidence_exclusion(review.get("trial") or {}), **_capture_exclusion(receipt)}
 
 
-def verified_shot(run: dict, receipt: dict, check: dict) -> dict:
-    """Bind a score to the same journal entry and immutable Git ref, including cold decisions."""
+def journaled_shot(run: dict, receipt: dict, check: dict) -> dict:
+    """Match a sealed capture to its authenticated measurement, including milestone reuse."""
     shot = next((row for row in _measurement_history.shots(run) if row["op_id"] == check.get("op_id")), None)
     if (not shot or shot["candidate_commit"] != receipt["round_end_head"]
             or shot["comparator_commit"] != receipt["round_start_head"]
@@ -149,6 +149,12 @@ def verified_shot(run: dict, receipt: dict, check: dict) -> dict:
             or shot["status"] != check.get("measurement_status") or shot["round"] != receipt["round"]
             or shot["attempt_id"] != check.get("reused_attempt", receipt.get("agent_run_id"))):
         raise ValueError("Trial measurement differs from its original journal entry")
+    return shot
+
+
+def verified_shot(run: dict, receipt: dict, check: dict) -> dict:
+    """Bind a score to the same journal entry and immutable Git ref, including cold decisions."""
+    shot = journaled_shot(run, receipt, check)
     if workspace := run.get("config", {}).get("workspace_dir"):
         rollback.trial_pin(Path(workspace), shot["candidate_ref"], shot["candidate_commit"])
     return shot

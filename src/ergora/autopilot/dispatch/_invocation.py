@@ -130,6 +130,9 @@ def _custom_result_doc(raw_payload: Any) -> dict[str, Any]:
 
 
 def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, document: dict, *, result_doc: dict) -> LeafOutcome:
+    if failure := _agent_receipts.response_json_failure(document, ticket.response_json_mode):
+        return LeafOutcome(status="failed", summary=failure["error"], error=failure["error"],
+                           failure_kind=failure["failure_kind"], failure_diagnostic=failure["diagnostic"])
     if ticket.evidence_report:
         try:
             evidence_report.validate_evidence_report_document(
@@ -307,7 +310,7 @@ def _invoke_agent_backend(
         ):
             post_validate = (
                 _outcomes._leaf_validator(ticket)
-                if ticket.trial_review or ticket.mode == "task-mcp" or ticket.workspace_dir is not None
+                if ticket.response_json_mode or ticket.trial_review or ticket.mode == "task-mcp" or ticket.workspace_dir is not None
                 else None
             )
             result_doc = agent_runs.run_input(
@@ -391,6 +394,7 @@ def _invoke_agent_backend(
             role=ticket.leaf["role"],
             policy=RunVerificationPolicy(
                 mode=ticket.mode,
+                response_json_mode=ticket.response_json_mode,
                 mcp_identity=_agent_receipts.mcp_identity(ticket.run_id, ticket.leaf["path"], ticket.round_num, ticket.grant_sha256),
                 has_leaf_timeout_cap=ticket.leaf_cap_enforced,
                 require_repo_view=ticket.require_repo_view,

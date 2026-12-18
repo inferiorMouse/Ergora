@@ -57,7 +57,7 @@ def _timeout_outcome_details(
 
 def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     kind = doc.get("failure_kind")
-    if kind != PROVIDER_QUOTA_EXHAUSTED and kind not in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS:
+    if kind != PROVIDER_QUOTA_EXHAUSTED and kind not in _agent_receipts.VALIDATION_FAILURE_KINDS:
         return None, None
     raw_diag = doc.get("failure_diagnostic")
     return str(kind), dict(raw_diag) if isinstance(raw_diag, dict) else None
@@ -77,7 +77,7 @@ def _leaf_validator(ticket: DispatchTicket) -> Callable[[dict, dict], dict | Non
             except ValueError as error:
                 msg = external_ops.format_external_wait_error(error)
                 return {"failure_kind": external_ops.INVALID_EXTERNAL_WAIT, "error": msg, "diagnostic": {"error": msg}}
-        return None
+        return _agent_receipts.response_json_failure(result, ticket.response_json_mode)
 
     return validate
 

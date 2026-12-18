@@ -179,6 +179,8 @@ routing:
 
 `trial` 结算后，执行节点以新尝试继续，比较基准不变。若探索结束时干净地回到原版本，无待核对操作或保留的质疑，且尚未到最终交付，可以记录原因并跳过本轮审查，不产生批准。`milestone`、质疑获准后的复核和最终交付都需要新的盲审。相同条件下两次可比测量未取得收益会触发一次 `stagnation_advisory`。内存不足、数值拒绝和基础设施故障单独统计。
 
+候选已测量时，将审查事实清单（Reviewer Factual Manifest）中的 `measurement.receipt_sha256` 填入 `measurement_ref`。该摘要标识主机为本轮候选和比较基准核验的回执。写入者的声明和核验脚本的标准输出摘要均不能用作此引用。
+
 审查者在 `artifacts.response` 中提供 `candidate_disposition`、`measurement_ref`、`measured_delta_summary` 和 `falsified_constraints`。主机从已认证回执核对候选、比较基准、工作负载、质量、未插桩配对样本及清理结果，独立计算收益。已核验的收益可用 `advance_incumbent` 保留，未达标时可同时请求 `request-changes`。明确失败的候选可用 `discard_to_incumbent` 回退。提交未变时用 `diagnostic_only`，最终验收需要人工决定。没有测量且不推进时，引用可为空。未核验观察、超时、回执缺失或基础设施故障会保留候选以供核对，不能自动批准。
 
 可在 `amendable_rules` 中按规则 ID 预先声明 `kind`（`comparison_noise` 或 `parity_tolerance`）、`tolerance` 和 `replacement`。执行或审查节点可附上 `assumption_challenge` 和 `salvageable_candidate`。只有与同一候选、规则和合同绑定的已认证反例才能触发 `pending_decision.decision_card`，每轮最多一次。核对后执行 `ergora workflow autopilot decide RUN_ID amend_contract --decision-id ID`，或用 `reject_challenge` 保留原裁决。修订保留原始证据并生成新版本，随后重新评分，必要时用剩余次数重测。时间、次数及安全条件保持原约束。
@@ -396,4 +398,6 @@ inputs:
 
 审查时根据问题选择 `workspace/ws-*.md` 中的 Git 事实与命令执行记录。命令的标准输出和标准错误默认隐藏。将 `acceptance_command.expose_output` 设为 `true` 后，报告会在字节限额内显示这两项，并标记为不可信。单凭输出不能认证指标或消除阻塞项。在同一次审查中，可通过只读任务 MCP 列出 `workspace/evidence-<attempt>/` 或 `experiments/`，按不透明 ID 读取所需的原始字节。写入者的文件名和预览不出现在清单中，`notes/` 不授权。主机记录读取范围，仅显式要求完整摄取时才检查全量覆盖。
 
-只读节点遇到暂时断流时，每轮可在原截止时间内自动重试一次。驱动中断后执行 `advance RUN_ID`。确认写入进程已清理后，宿主可在剩余预算内封存干净提交或留存的证据文件。原尝试仍记为失败。显式重试写入节点前，请检查回执和外部操作。采集不调用模型总结，也不执行回滚。
+只读节点遇到暂时断流时，每轮可自动重试一次。结构化 JSON 格式有误时，`budget.max_retries` 默认允许一次格式修复。两种重试均沿用原截止时间。写入节点不会因格式错误自动重试。
+
+驱动中断后执行 `advance RUN_ID`。确认写入进程已清理后，宿主可在剩余预算内封存干净提交或留存的证据文件。原尝试仍记为失败。采集不调用模型总结，也不执行回滚。显式重试写入节点前，请检查回执和外部操作。如果失败事件或运行状态中出现 `active_external_submission_warning`，请通过看门狗核对原作业。该提示仅反映失败时可见的状态，缺少提示不能证明清理完成。

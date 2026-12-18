@@ -18,7 +18,6 @@ from ergora.autopilot.state import _projections, external_ops
 from ergora.autopilot.state._rounds import incumbent_at, trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.definitions import evidence_report
 from ergora.execution import capabilities
 
 UPSTREAM_HEADING = "Completed Upstream Evidence:"
@@ -171,7 +170,7 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
         return None
     if isinstance(diag, dict) and (kind == external_ops.EXTERNAL_WAIT_RESOLVED or (diag.get("op_id") and diag.get("paused_head"))):
         return _continuation_line(run, leaf, retry_ctx)
-    if kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT) and isinstance(diag, dict):
+    if kind in _agent_receipts.FORMAT_FAILURE_KINDS and isinstance(diag, dict):
         parts = [f"{k}={diag[k]}" for k in ("field", "reason", "line", "column", "limit", "actual") if diag.get(k) is not None]
         detail = ", ".join(parts) if parts else reason
         text = f"previous attempt {prev_id} failed {kind} ({detail})"
@@ -193,7 +192,7 @@ def _compact_retry_line(run, leaf):
         return _continuation_line(run, leaf, context, compact=True)
     prefix = f"{_RETRY_DIAGNOSTIC_PREFIX}attempt={previous} failure_kind={kind} "
     detail = reason.encode()[:24].decode(errors="ignore")
-    if kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT):
+    if kind in _agent_receipts.FORMAT_FAILURE_KINDS:
         detail = " ".join(str(diagnostic[k]) for k in ("field", "reason") if k in diagnostic)
         if "line" in diagnostic and "column" in diagnostic:
             detail += f" at {diagnostic['line']}:{diagnostic['column']}"

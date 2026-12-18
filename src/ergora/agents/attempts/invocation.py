@@ -18,6 +18,7 @@ from ergora.agents.backend_adapters.antigravity import ReadonlyToolAudit
 from ergora.agents.backend_adapters.base import (
     AgentBackend,
     Invocation,
+    MalformedResultJSON,
     ProgressEvent,
     ProgressKind,
     TerminationReason,
@@ -60,6 +61,7 @@ _MAX_EVENT_LINE_BYTES = 1_048_576
 _MAX_TOKEN_CHARS = 128
 _MAX_TRACKED_READS = 1024
 _CLEANUP_WARNING = "Agent invocation scratch cleanup is unconfirmed"
+INVALID_RESULT_JSON = "invalid_result_json"
 _CODEX_READ_TOOLS = frozenset({"read", "read_mcp_resource", "read_file"})
 _CODEX_ROUTING_FAILURE = "workspace routing discovery failed"
 _CLAUDE_READ_TOOLS = frozenset({"mcp__ergora_task__read", "Read"})
@@ -1075,6 +1077,20 @@ def _validate_structured_result_flagged(
         raise
 
 
+def result_json_diagnostic(error: json.JSONDecodeError) -> dict:
+    return {"field": "result", "reason": "invalid_json", "line": error.lineno, "column": error.colno}
+
+
+def _retain_rejected_json(protocol: Path, document: dict, error: MalformedResultJSON) -> None:
+    """Keep bounded rejected bytes separate from any authorizing result.json."""
+    with suppress(OSError, ValueError):
+        raw = error.doc.encode()
+        if len(raw) <= agent_definitions.MAX_RESULT_BYTES:
+            write_atomic_bytes(protocol / "rejected-result.txt", raw, mode=0o600, exclusive=True)
+            document.update(failure_kind=INVALID_RESULT_JSON, failure_diagnostic=result_json_diagnostic(error),
+                            rejected_result_sha256=hashlib.sha256(raw).hexdigest())
+
+
 def _invoke_body(
     binding: dict,
     backend: AgentBackend,
@@ -1163,6 +1179,8 @@ def _invoke_body(
         except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
             document.update(status="failed", error=f"Invalid structured agent result: {error}")
             tracker.record_structured_result(False, error_kind=type(error).__name__)
+            if isinstance(error, MalformedResultJSON) and mode in ("text-only", "task-mcp"):
+                _retain_rejected_json(protocol, document, error)
     elif process_succeeded and session is None:
         try:
             backend.validate_native_completion(output, request)

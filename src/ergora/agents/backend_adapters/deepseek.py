@@ -19,6 +19,7 @@ from ergora.agents.backend_adapters.base import (
     TokenUsage,
     complete_sum,
     fields,
+    parse_result_json,
     provider_events,
     restricted_policy,
     token,
@@ -273,7 +274,7 @@ class DeepSeekHarnessBackend(AgentBackend):
         if any(event.get("type") == "tool/result" and event["data"]["message"].get("isError")
                for event in native["events"]):
             raise ValueError("DeepSeek Harness reported a tool error; see native-events.jsonl")
-        return json.loads(native["final_response"])
+        return parse_result_json(native["final_response"])
 
     def native_usage(self, protocol: Path, mode: str, *, expected_sha256: str | None = None) -> dict | None:
         if mode != "text-only" or self.binding.get("api", "openai-completions") != "openai-completions":
@@ -447,7 +448,7 @@ class DeepSeekCliBackend(HeadlessCliBackend):
         return answer
 
     def read_result(self, output: Path, request: Invocation) -> dict:
-        return parse_json(self._answer(output, request), "DeepSeek CLI final response", finite=True, bounded=True)
+        return parse_result_json(self._answer(output, request), "DeepSeek CLI final response")
 
     def validate_native_completion(self, output: Path, request: Invocation) -> None:
         self._answer(output, request)

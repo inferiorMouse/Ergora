@@ -422,12 +422,13 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             receipt = {'binding': run_inspection._process_start_binding(document, saved['request']), 'observation': start}
             document.update(process_start_receipt=receipt, process_start_sha256=agent_sources.sha(receipt))
         delivery = {}
-        if mode in ("task-mcp", "workspace-task-mcp") and document["status"] == "succeeded":
+        rejected_json = document.get("failure_kind") == agents.INVALID_RESULT_JSON
+        if mode in ("task-mcp", "workspace-task-mcp") and (document["status"] == "succeeded" or rejected_json):
             if native_audit is None or scope is None:
                 raise RuntimeError("Succeeded task-mcp run requires native audit and frozen scope")
             document["task_mcp"]["native"] = mcp_audit.verify_native(
                 native_audit, scope["sha256"], expected_tools=document["policy"]["capabilities"]["task_mcp"]["tools"])
-            if mode == "task-mcp":
+            if mode == "task-mcp" and not rejected_json:
                 delivery = _apply_native_coverage_validation(document, output, scope, native_audit)
                 delivery["workspace_artifacts"] = (saved.get("leaf_envelope") or {}).get("workspace_artifacts")
         if document["status"] == "succeeded":

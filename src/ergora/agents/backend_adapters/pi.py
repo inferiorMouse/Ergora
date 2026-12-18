@@ -16,6 +16,7 @@ from ergora.agents.backend_adapters.base import (
     TokenUsage,
     complete_sum,
     fields,
+    parse_result_json,
     provider_events,
     restricted_policy,
     token,
@@ -407,7 +408,7 @@ class PiBackend(AgentBackend):
         return text
 
     def read_result(self, output: Path, request: Invocation) -> dict:
-        result = parse_json(self._answer(output, request), "pi final response", finite=True, bounded=True)
+        result = parse_result_json(self._answer(output, request), "pi final response")
         if not isinstance(result, dict):
             raise ValueError("Expected a JSON object in the pi final response")
         return result

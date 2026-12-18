@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict, Unpack
 
-from ergora.agents.attempts import run_delivery
+from ergora.agents.attempts import invocation, run_delivery
 from ergora.agents.mcp.audit import INCOMPLETE_EVIDENCE_DELIVERY, require_external_read
 from ergora.agents.mcp.view import ResourceView
 from ergora.autopilot.inputs import _provenance, _views
@@ -43,16 +43,18 @@ from ergora.autopilot.policy._types import (
     MAX_SUMMARY_CHARS,
     REQUEST_CHANGES_TOKENS,
     DispatchTicket,
+    ResponseJSONMode,
     RunVerificationPolicy,
 )
 from ergora.autopilot.state import external_ops
 from ergora.autopilot.state._rounds import check_review_entry, load_round_history_entry, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.definitions import evidence_report
+from ergora.definitions import evidence_report, graph_contracts
 from ergora.definitions.agents import MAX_RESULT_BYTES as MAX_RESULT_BYTES
 from ergora.definitions.agents import SUMMARY_FIELDS, response_text
+from ergora.evidence import agent_sources
 from ergora.evidence.workspace import evidence_exclusion
-from ergora.identity import git_oid, sha256
+from ergora.identity import git_oid, sha256, sha256_bytes
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import decode_record, parse_json
 from ergora.storage.state import State
@@ -136,9 +138,15 @@ def _verify_provenance(original: dict, run: dict, path: str) -> None:
 
 MAX_MEASURED_DELTA_SUMMARY_CHARS = 2048
 INVALID_TRIAL_FEEDBACK = "invalid_trial_feedback"
-HOST_VALIDATION_FAILURE_KINDS = frozenset({
-    INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT,
+INVALID_RESPONSE_JSON = "invalid_response_json"
+RESPONSE_FAILURE_KINDS = frozenset({
+    INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT, INVALID_RESPONSE_JSON,
 })
+HOST_VALIDATION_FAILURE_KINDS = frozenset({
+    *RESPONSE_FAILURE_KINDS, INCOMPLETE_EVIDENCE_DELIVERY, external_ops.INVALID_EXTERNAL_WAIT,
+})
+VALIDATION_FAILURE_KINDS = HOST_VALIDATION_FAILURE_KINDS | {invocation.INVALID_RESULT_JSON}
+FORMAT_FAILURE_KINDS = RESPONSE_FAILURE_KINDS | {invocation.INVALID_RESULT_JSON}
 VALID_CANDIDATE_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
 _MAX_TRIAL_JSON_BYTES = 32_768
 _MAX_FALSIFIED_CONSTRAINT_BYTES = 2048
@@ -146,8 +154,12 @@ _MAX_FALSIFIED_CONSTRAINT_BYTES = 2048
 
 def retryable_response(run: dict, leaf: dict, failure: dict) -> bool:
     """Only retry format errors, never policy, delivery, identity or measurement failures."""
+    if not graph_contracts.is_readonly_agent(leaf):
+        return False
     kind = failure.get("failure_kind")
     reason = (failure.get("failure_diagnostic") or {}).get("reason")
+    if kind in (INVALID_RESPONSE_JSON, invocation.INVALID_RESULT_JSON):
+        return reason == "invalid_json"
     if kind == evidence_report.INVALID_EVIDENCE_REPORT and evidence_report.is_evidence_report_leaf(leaf):
         return reason in (
             "invalid_json", "missing_or_empty", "markdown_fence", "expected_four_fields", "expected_nonempty_string",
@@ -156,6 +168,41 @@ def retryable_response(run: dict, leaf: dict, failure: dict) -> bool:
     if kind == INVALID_TRIAL_FEEDBACK and (slots := trial_slots(run)) and leaf["path"] == slots.reviewer:
         return reason in ("invalid_json", "missing_or_empty", "not_a_json_object", "invalid_fields", "invalid_type", "invalid_item_type")
     return False
+
+
+def response_json_mode(run: dict, leaf: dict) -> ResponseJSONMode | None:
+    """Resolve the inner response contract from admission for both dispatch and replay."""
+    if not graph_contracts.is_readonly_agent(leaf):
+        return None
+    if findings.is_engineering_review_leaf(leaf):
+        return "review"
+    path = leaf["path"]
+    if path == run["config"].get("loop", {}).get("feedback_node") or benchmark.measurement_producers(run, path):
+        return "required"
+    return "detect"
+
+
+def response_json_failure(document: dict, mode: ResponseJSONMode | None) -> dict | None:
+    """Repair syntax only. Leave non-JSON reviews to the existing contract decision card."""
+    if mode is None:
+        return None
+    text = response_text(document)
+    if not text or (mode == "review" and not text.lstrip().startswith(("{", "["))):
+        return None
+    # A free-form answer can start with a reference, date, progress count or log prefix.
+    if mode == "detect" and not re.match(r'\s*(?:\{\s*"|\[\s*["{])', text):
+        return None
+    try:
+        parse_json(text, "Agent response", bounded=True, finite=True)
+    except json.JSONDecodeError as error:
+        if mode == "detect" and error.msg == "Extra data":
+            return None
+        diagnostic = {"field": "artifacts.response", "reason": "invalid_json", "line": error.lineno, "column": error.colno}
+        return {"failure_kind": INVALID_RESPONSE_JSON, "error": "Invalid JSON in artifacts.response", "diagnostic": diagnostic}
+    except (ValueError, RecursionError):
+        # Duplicate keys, resource limits and nonfinite values are not syntax repairs.
+        pass
+    return None
 
 
 class InvalidTrialFeedbackError(ValueError):
@@ -370,6 +417,7 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
         raise ValueError("Missing original report audience")
     return RunVerificationPolicy(
         mode=effective_leaf_mode(run["config"], leaf["path"], run=run),
+        response_json_mode=response_json_mode(run, leaf),
         mcp_identity=mcp_identity(run["run_id"], leaf["path"], number, dispatch.get("grant_sha256")),
         trial_review=reviewing,
         evidence_report=report, public_audience=report and dispatch["public_audience"],
@@ -387,13 +435,22 @@ def verify_report_audience(supplied: dict, policy: RunVerificationPolicy) -> Non
         raise ValueError("Report audience differs from the frozen input")
 
 
-def _response_rejection(state: State | None, record: dict, result: dict, policy: RunVerificationPolicy) -> tuple[str, dict]:
+def _verify_rejection_delivery(state: State | None, record: dict, policy: RunVerificationPolicy) -> None:
     if policy.mode == "task-mcp":
-        if state is None or not policy.mcp_identity:
+        if state is None or not policy.mcp_identity or not (record.get("task_mcp") or {}).get("native"):
             raise ValueError("Missing original response reservation")
         run_delivery.verify_rejected_task_mcp_delivery(
             state, record["project"], record["id"], input_digest=record["input_digest"], **policy.mcp_identity,
         )
+
+
+def _response_rejection(state: State | None, record: dict, result: dict, policy: RunVerificationPolicy) -> tuple[str, dict]:
+    _verify_rejection_delivery(state, record, policy)
+    if record["failure_kind"] == INVALID_RESPONSE_JSON:
+        failure = response_json_failure(result["document"], policy.response_json_mode)
+        if policy.allow_external_wait or policy.trial_review or policy.evidence_report or not failure:
+            raise ValueError("Missing original malformed JSON response")
+        return failure["error"], failure["diagnostic"]
     if record["failure_kind"] == evidence_report.INVALID_EVIDENCE_REPORT:
         if not policy.evidence_report:
             raise ValueError("Missing original report contract")
@@ -412,6 +469,40 @@ def _response_rejection(state: State | None, record: dict, result: dict, policy:
     raise ValueError("Valid trial feedback contradicts recorded failure")
 
 
+def _verify_rejected_result(state: State | None, observed: dict, policy: RunVerificationPolicy | None) -> None:
+    """Replay a native final-answer syntax error without crediting a successful provider result."""
+    record, timing = observed["run"], observed.get("stage_timing") or {}
+    supplied = observed.get("input") or {}
+    stage = (timing.get("stages") or {}).get("structured_result") or {}
+    if (state is None or policy is None or policy.mode not in ("text-only", "task-mcp") or policy.allow_external_wait
+            or not isinstance(record.get("policy"), dict) or not matches_policy(record, policy)
+            or record.get("status") != "failed" or record.get("returncode") != 0 or record.get("result_sha256")
+            or "host_validation" in record or record.get("subtree_cleanup") == "unconfirmed"
+            or not timing.get("available") or timing.get("state") != "available" or timing.get("status") != "failed"
+            or timing.get("returncode") != 0 or timing.get("mode") != policy.mode
+            or timing.get("backend") != (record.get("binding") or {}).get("tool")
+            or not timing.get("sha256") or timing["sha256"] != record.get("stage_timing_sha256")
+            or timing.get("terminal_stage") != "invalid_structured_result" or stage.get("valid") is not False
+            or stage.get("error_kind") != "MalformedResultJSON"
+            or not supplied.get("available") or not (observed.get("prompt") or {}).get("available")
+            or supplied.get("digest") != record.get("input_digest") or supplied.get("request") != record.get("input_request")):
+        raise ValueError("Inconsistent native JSON rejection receipt")
+    if policy.evidence_report:
+        verify_report_audience(supplied, policy)
+    raw = agent_sources.artifact(state.root / "runs" / (record["id"] + ".protocol"), "rejected-result.txt", MAX_RESULT_BYTES)
+    if sha256_bytes(raw) != record.get("rejected_result_sha256"):
+        raise ValueError("Rejected Agent result digest mismatch")
+    try:
+        json.loads(raw.decode())
+    except json.JSONDecodeError as error:
+        if (record.get("error") != f"Invalid structured agent result: {error}"
+                or record.get("failure_diagnostic") != invocation.result_json_diagnostic(error)):
+            raise ValueError("Native JSON diagnostic differs from the original rejection") from None
+    else:
+        raise ValueError("Valid JSON contradicts the original rejection")
+    _verify_rejection_delivery(state, record, policy)
+
+
 def verify_host_validation_receipt(
     state: State | None, observed: dict, policy: RunVerificationPolicy | None,
 ) -> str | None:
@@ -420,6 +511,9 @@ def verify_host_validation_receipt(
     timing = observed.get("stage_timing") or {}
     kind = record.get("failure_kind")
     host = record.get("host_validation")
+    if kind == invocation.INVALID_RESULT_JSON:
+        _verify_rejected_result(state, observed, policy)
+        return kind
     if "host_validation" not in record and kind not in HOST_VALIDATION_FAILURE_KINDS and timing.get("status") != "succeeded":
         return None
     result = observed.get("result") or {}
@@ -436,7 +530,7 @@ def verify_host_validation_receipt(
         raise ValueError("Inconsistent host-validation failure receipt")
     if policy.evidence_report:
         verify_report_audience(observed["input"], policy)
-    if kind in (INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT):
+    if kind in RESPONSE_FAILURE_KINDS:
         message, diagnostic = _response_rejection(state, record, result, policy)
     elif kind == external_ops.INVALID_EXTERNAL_WAIT:
         message, diagnostic = external_ops.verify_agent_external_wait_rejection(result["document"], allow_external_wait=policy.allow_external_wait)

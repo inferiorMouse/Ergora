@@ -1490,13 +1490,14 @@ def test_contract_retry_reopens_only_invalid_native_results_after_restart(review
             assert reissued["node_states"][path] == node
         else:
             assert reissued["node_states"][path]["status"] == "pending"
-            assert reissued["node_states"][path]["attempts"] == 1
+            # The original and its bounded syntax repair both failed before operator recovery.
+            assert reissued["node_states"][path]["attempts"] == 2
     done = engine.advance_run(State(state.root), run_id)
     assert done["status"] == "completed", done.get("stop_reason")
     assert done["acceptance_report"]["all_reviews_approved"] and done["round"] == 1
     assert set(calls) == tiering.FULL_LEAVES | set(paths)
     for path, node in done["node_states"].items():
-        assert invocations.count(path) == node["attempts"] == (2 if path in paths else 1)
+        assert invocations.count(path) == node["attempts"] == (3 if path in paths else 1)
         if path in paths:
             assert broken["node_states"][path]["last_run_id"] in calls[path]
         elif not triage:

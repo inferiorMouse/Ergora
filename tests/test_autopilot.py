@@ -1662,6 +1662,37 @@ def test_parallel_checkpoint_settling_and_live_stop(tmp_path: Path):
     assert final_par["node_states"]["root/kernel/assess"]["status"] == "pending"
 
 
+def test_parallel_planner_json_repair_keeps_healthy_reader(tmp_path: Path):
+    state, _ = _make_project(tmp_path, "ap-proj")
+    workflow = install_training_dag(state, tmp_path, require_flow_map=False)
+    failed = threading.Event()
+    attempts = []
+
+    def on_event(event):
+        if event["event"] == "leaf_failed":
+            failed.set()
+
+    def runner(req):
+        path = req["leaf"]["short_path"]
+        attempts.append(path)
+        if path == "analysis/design" and attempts.count(path) == 1:
+            return {"status": "succeeded", "result": {"artifacts": {"response": '{"x":1 "y":2}'}}}
+        if path == "analysis/profile":
+            assert failed.wait(10)
+            if _wait_until_stopped(req["stop_requested"], timeout=0.2):
+                return {"status": "cancelled", "error": "sibling cancelled"}
+        return {"status": "succeeded", "result": {"summary": path, "verdict": "approve", "artifacts": {"response": "{}"}}}
+
+    run = engine.start_run(
+        state, raw_config={"project": "ap-proj", "workflow": workflow, "goal": "Repair a planner response",
+                           "auto_accept": True, "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1}},
+        options=engine.StartOptions(leaf_runner=runner, on_event=on_event),
+    )
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert attempts.count("analysis/design") == 2
+    assert attempts.count("analysis/profile") == attempts.count("kernel/assess") == attempts.count("measurement/review") == 1
+
+
 def test_parallel_sibling_failure_cancels_peer_and_preserves_root_cause(tmp_path: Path):
     state, _ = _make_project(tmp_path, "ap-proj")
     wf = install_training_dag(state, tmp_path, require_flow_map=False)

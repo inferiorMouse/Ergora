@@ -3828,7 +3828,11 @@ def test_standalone_and_nested_report_validation_at_native_boundary(tmp_path, mo
     assert leaves[nested]["response_contract"] == "evidence-report-v1" and "response_contract" not in leaves[plain]
     run = {"config": {"mode": "task-mcp"}, "initial_context": {}, "workflow": composition}
     assert _receipt_inputs.requires_mcp_receipt(run, leaves[nested])
-    assert not _receipt_inputs.requires_mcp_receipt(run, leaves[plain])
+    # Both native readers must replay a rejected final answer against their own grant.
+    # Only the nested author enforces the report contract on the inner response.
+    assert _receipt_inputs.requires_mcp_receipt(run, leaves[plain])
+    assert not _receipt_inputs.requires_mcp_receipt(run, leaves[plain], native=False)
+    assert not _receipt_inputs.requires_mcp_receipt({**run, "config": {"mode": "text-only"}}, leaves[plain])
     forged = [{**item, "response_contract": "evidence-report-v1"} for item in leaves.values()]
     with pytest.raises(ValueError, match="response_contract"):
         _admission.verify_manifest_roles(composition, {**run, "leaves": forged}, list(leaves.values()))

@@ -474,8 +474,8 @@ def _failed_signal(ctx, observed, dispatch, end):
     kind = _agent_receipts.verify_host_validation_receipt(
         ctx.state, observed, _agent_receipts.host_verification_policy(run, leaf, dispatch),
     )
-    is_host_validation = kind is not None
-    if (is_host_validation or end.get("failure_kind") in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS) and kind != end.get("failure_kind"):
+    is_host_validation = kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
+    if (kind or end.get("failure_kind") in _agent_receipts.VALIDATION_FAILURE_KINDS) and kind != end.get("failure_kind"):
         raise ValueError("Failure event differs from verified host rejection")
     expected_timing_status = "succeeded" if is_host_validation else orig["status"]
     if (orig["status"] not in {"failed", "timed_out"} or orig["id"] != attempt or orig["project"] != run["project"]
@@ -500,7 +500,7 @@ def _failed_signal(ctx, observed, dispatch, end):
     if timing["backend"] != orig["binding"]["tool"] or timing["mode"] != dispatch["mode"]:
         raise ValueError("Unbound failure signature")
     sealed = _require_intact_telemetry(observed, attempt)
-    stage, event, error_text, ambiguous = _failure_details(observed, end, sealed, dispatch, kind)
+    stage, event, error_text, ambiguous = _failure_details(observed, end, sealed, dispatch, kind if is_host_validation else None)
     ctx.failures[attempt] = _incident_projection.failure_observation(
         ctx.state, observed, dispatch, _attempt_tokens(sealed), (event, error_text))
     return {"category": "failure_signature", "attempt": attempt, "signature": f"{stage}/{event}", "backend": timing["backend"],

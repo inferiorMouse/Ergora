@@ -19,6 +19,7 @@ from ergora.agents.backend_adapters.base import (
     TokenUsage,
     complete_sum,
     fields,
+    parse_result_json,
     provider_events,
     restricted_policy,
     token,
@@ -750,7 +751,7 @@ class CodexBackend(AgentBackend):
                         raise ValueError("Codex reported a server outside the Task MCP grant")
                 elif kind not in response_items:
                     raise ValueError("Codex reported an item outside the Task MCP grant")
-        return json.loads((request.protocol / "result.json").read_text(encoding="utf-8"))
+        return parse_result_json((request.protocol / "result.json").read_text(encoding="utf-8"))
 
     def probe_commands(self, cwd: Path) -> list[tuple[str, list[str]]]:
         program = processes.resolve_program(self.executable(), cwd)

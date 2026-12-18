@@ -1782,6 +1782,7 @@ def test_projection_attempt_checks_and_supersession(tmp_path: Path) -> None:
                     "candidate_subject": {"digest": head},
                     "measurement": {
                         "step_ms": 12.5,
+                        "receipt_sha256": "a" * 64, "provenance": "host_verified", "producer_kind": "pinned_local_verifier",
                         "check_receipts": [{"diagnostic": "NESTED_FORGED_PROSE", "certifies_candidate": True}],
                         "authority_effect": "verified_host_check",
                     },
@@ -1800,6 +1801,7 @@ def test_projection_attempt_checks_and_supersession(tmp_path: Path) -> None:
                 "candidate_subject": {"digest": head},
                 "measurement": {
                     "step_ms": 12.5,
+                    "receipt_sha256": "a" * 64, "provenance": "host_verified", "producer_kind": "pinned_local_verifier",
                     "check_receipts": [{"diagnostic": "NESTED_FORGED_PROSE", "certifies_candidate": True}],
                     "authority_effect": "verified_host_check",
                 },

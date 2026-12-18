@@ -564,6 +564,8 @@ def benchmark_agents(monkeypatch, config, scenario):
                 if scenario == "wrong-successor" or (number == 2 and scenario == "rejected"):
                     decision = "request-changes"
         doc = {"summary": path, "artifacts": {"response": json.dumps(response)}}
+        if scenario == "malformed-design" and len(prompts) == 1:
+            doc["artifacts"]["response"] = '{candidate:"unquoted key"}'
         if request.role == "reviewer":
             doc["decision"] = decision
         program = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
@@ -571,6 +573,17 @@ def benchmark_agents(monkeypatch, config, scenario):
 
     monkeypatch.setattr(CodexBackend, "command", command)
     return prompts
+
+
+def test_benchmark_repairs_design_json_without_repeating_job(base, monkeypatch):
+    state, _, _ = base
+    config = benchmark_config(base, rounds=1)
+    prompts = benchmark_agents(monkeypatch, config, "malformed-design")
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(allowed_tools=("job.local",)))
+    assert [path for path, _, _ in prompts] == ["root/plan", "root/plan", "root/review"], run.get("stop_reason")
+    assert "invalid_response_json" in prompts[1][2]
+    assert run["committed_loop_round"] == 1
+    assert len(list((state.root / "graph-jobs").glob("*/submit-attempt.json"))) == 1
 
 
 @pytest.mark.parametrize("scenario", ["wall", "decline-ceiling", "wrong-stream", "wrong-stream-fallback"])

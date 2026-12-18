@@ -52,8 +52,8 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
     node = (run.get("node_states") or {}).get(leaf["path"], {})
     return ("owner_clock" in run or bool(_grants.spilled_context(context, leaf))
             or leaf["path"] in admission.get("mandatory_skill_attachments", ())
-            # Even a report without attachments must replay host rejections against its native audit.
-            or (native and (evidence_report.is_evidence_report_leaf(leaf)
+            # A retryable response needs the original scoped audit even without attachments.
+            or (native and (leaf.get("readonly_safe") or evidence_report.is_evidence_report_leaf(leaf)
                             or bool(node.get("experiment_catalog") or node.get("resume_handle"))
                             or leaf["path"] == admission.get("stop_on", {}).get("producer")
                             or leaf["path"] in admission.get("optional_skill_references", ())))

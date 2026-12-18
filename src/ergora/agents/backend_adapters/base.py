@@ -21,6 +21,17 @@ ProgressKind = Literal["stdout", "stderr", "provider_heartbeat", "provider_progr
 TerminationReason = Literal["completed", "timeout_wall", "timeout_inactivity", "cancelled", "failed", "policy_failed"]
 
 
+class MalformedResultJSON(json.JSONDecodeError):
+    """Syntax error in the final answer, distinct from corrupt transport or tool records."""
+
+
+def parse_result_json(text: str, label: str | None = None) -> dict:
+    try:
+        return parse_json(text, label, finite=True, bounded=True) if label else json.loads(text)
+    except json.JSONDecodeError as error:
+        raise MalformedResultJSON(error.msg, error.doc, error.pos) from None
+
+
 class ProgressEvent(TypedDict):
     attempt_id: str
     monotonic_seconds: float

@@ -351,6 +351,8 @@ def _event_extra_fields(event_type: str, details: dict[str, Any]) -> list[str]:
         parts.append(f"node={node}")
     if details.get("status") and event_type == "leaf_failed":
         parts.append(f"status={_sanitize_inline_text(details['status'], max_len=64)}")
+    if warning := details.get("active_external_submission_warning"):
+        parts.append(_sanitize_inline_text(warning, max_len=256))
     for key, label in _DETAIL_FIELD_SPECS:
         if details.get(key):
             parts.append(f"{label}={_sanitize_inline_text(details[key], max_len=64)}")

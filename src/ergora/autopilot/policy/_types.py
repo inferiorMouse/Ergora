@@ -9,12 +9,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from ergora.identity import RUN_ID_RE as RUN_ID_RE
 from ergora.improvement.template_forge_eval import HostComparison
 from ergora.runtime.jobs import JobHandle
 from ergora.storage.state import State
+
+ResponseJSONMode = Literal["required", "review", "detect"]
 
 MAX_RUN_STATE_BYTES = 2_097_152
 MAX_CONTEXT_FILE_BYTES = 65_536
@@ -217,6 +219,7 @@ class DispatchTicket:
     round_start_head: str | None = None
     require_repo_view: bool = False
     result_schema: dict | None = None
+    response_json_mode: ResponseJSONMode | None = None
     trial_review: bool = False
     council_critic: bool = False
     evidence_report: bool = False
@@ -243,6 +246,7 @@ class RunVerificationPolicy:
     """Expected admission/policy contract when verifying an inspected agent run."""
 
     mode: str | None = None
+    response_json_mode: ResponseJSONMode | None = None
     has_leaf_timeout_cap: bool = False
     mcp_identity: dict | None = None
     require_repo_view: bool = False

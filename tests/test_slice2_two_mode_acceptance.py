@@ -23,7 +23,7 @@ from ergora.autopilot.attempts import _completion
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import profiles, trial_custody
-from ergora.autopilot.state import _events, _measurements, _rounds, _store, external_ops
+from ergora.autopilot.state import _events, _measurements, _projections, _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback, sandbox
 from ergora.autopilot.workspace.git import identity
 from ergora.autopilot.workspace.receipts import acceptance, capture, catalog, seal
@@ -775,7 +775,10 @@ print(json.dumps({"measurement_ref":hashlib.sha256(raw).hexdigest()}))
                     trial_clock[0] += 29
                 reply = {"summary": "Measure", **measure_request(head, "trial" if trial_clock is not None else "milestone")}
         else:
-            reply = {"summary": "Verified", "decision": "approve", **trial_review(prompt=request.prompt)}
+            manifest = json.loads(request.prompt.split(_projections.REVIEWER_MANIFEST_HEADING + "\n")[1].splitlines()[0])
+            measurement = manifest["measurement"]
+            assert measurement["producer_kind"] == "host_collector_verified"
+            reply = {"summary": "Verified", "decision": "approve", **trial_review(measurement_ref=measurement["receipt_sha256"])}
         return workspace_reply(request, reply, read=False)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
@@ -847,6 +850,8 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
     assert run["status"] == "needs_reconciliation", run.get("stop_reason")
     _, cold = _store.load_run_state(State(state.root), run_id)
     pending = cold["pending_measurement"]
+    assert pending["attempt_id"] in cold["active_external_submission_warning"]
+    assert cold["reconciliation"]["active_external_submission_warning"] == cold["active_external_submission_warning"]
     op = external_ops.operation_for_attempt(state, run_id, pending["attempt_id"])
     assert op is not None
     assert external_ops.job_handle(op) == client.handles[pending["op_id"]]

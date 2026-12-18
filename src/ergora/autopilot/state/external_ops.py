@@ -65,6 +65,18 @@ def operation_for_attempt(state: State, run_id: str, attempt_id: str) -> dict | 
     return _operation(rows[0]) if rows else None
 
 
+def has_unresolved_submission(state: State, run_id: str, attempt_id: str) -> bool:
+    """Best-effort status only. Failure reporting must never invoke a provider or wait for a lock."""
+    try:
+        return State(state.root, read_only=True).read_query(lambda db: db.execute(
+            "SELECT 1 FROM external_operations WHERE run_id=? AND attempt_id=? AND state IN (?,?,?) "
+            "AND provider != 'pinned_local_verifier' LIMIT 1",
+            (run_id, attempt_id, WAITING, RUNNING, UNKNOWN),
+        ).fetchone() is not None, timeout=0)
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
 def measurement_journal(db: sqlite3.Connection, run_id: str) -> dict[str, dict]:
     """All measurement reservations carry deterministic IDs equal to their operation keys."""
     rows = db.execute("SELECT * FROM external_operations WHERE run_id=? AND op_id=operation_key", (run_id,))

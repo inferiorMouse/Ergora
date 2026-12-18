@@ -45,7 +45,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
-from ergora.definitions.graph_contracts import fixed_check_review
+from ergora.definitions.graph_contracts import fixed_check_review, is_readonly_agent
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
@@ -522,13 +522,16 @@ def _is_retryable_recovered_failure(run: dict[str, Any], leaf: dict[str, Any], o
     if ws_identity.workspace_authorized(run["config"], leaf):
         return outcome.status in ("failed", "timed_out")
     return outcome.status == "failed" and (
-        outcome.failure_kind in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS or _outcomes.transport_drop(outcome.summary)
+        outcome.failure_kind in _agent_receipts.VALIDATION_FAILURE_KINDS or _outcomes.transport_drop(outcome.summary)
         or outcome.failure_diagnostic == {"transport_drop": True}
     )
 
 
 def _save_leaf_result(ctx: ExecContext, run: dict, node: dict, changes: list[tuple[str, dict]]) -> None:
     """Publish the outcome, reservation removal and overlapping time at one epoch."""
+    for event, details in changes:
+        if event == "leaf_failed":
+            _settlement.warn_external_submission(ctx, run, details)
     run["pending_window_seconds"] = max(run.get("pending_window_seconds", 0.0), node["elapsed_seconds"])
     # A restart after the last promotion must be able to settle without an in-flight entry.
     if not run["in_flight"] and run["status"] in ("needs_reconciliation", external_ops.WAITING):
@@ -1380,18 +1383,25 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
     raise AutopilotConflictError(f"Autopilot run {run_id} state changed repeatedly while opening round")
 
 
-def _isolated_review_failure(run: dict, outcome: LeafOutcome) -> bool:
-    return (
-        outcome.status in ("failed", "timed_out") and not outcome.needs_reconciliation
-        and outcome.timeout_reason != "wall_timeout"
-        and outcome.failure_kind != _provenance.QUOTA_DECISION_KIND
-        and all(leaf["readonly_safe"] and leaf["role"] == "reviewer" and not leaf["depends_on"] for leaf in run["leaves"])
-    )
+def _isolated_failure(run: dict, path: str, outcome: LeafOutcome) -> bool:
+    if (outcome.status not in ("failed", "timed_out") or outcome.needs_reconciliation
+            or outcome.timeout_reason == "wall_timeout" or outcome.failure_kind == _provenance.QUOTA_DECISION_KIND):
+        return False
+    if all(leaf["readonly_safe"] and leaf["role"] == "reviewer" and not leaf["depends_on"] for leaf in run["leaves"]):
+        return True
+    if (outcome.failure_kind not in _agent_receipts.FORMAT_FAILURE_KINDS or "owner_clock" in run
+            or not run["config"]["budget"].get("max_retries", profiles.DEFAULT_MAX_RETRIES)):
+        return False
+    # A cancelled sibling would prevent repair. Drain only reserved readers.
+    # The committed failure blocks new reservations until window settlement.
+    leaves = {leaf["path"]: leaf for leaf in run["leaves"]}
+    return (_agent_receipts.retryable_response(run, leaves[path], run["node_states"][path])
+            and all(is_readonly_agent(leaves[item["node"]]) for item in _store.active_in_flight_list(run)))
 
 
 def _commit_effects(ctx, run, path, outcome):
     if outcome.status != "succeeded" or outcome.needs_reconciliation:
-        if _isolated_review_failure(run, outcome):
+        if _isolated_failure(run, path, outcome):
             return kernel.NodeEffects(blocked=[path])
         return kernel.NodeEffects(blocked=[path], control=kernel.RoundControl("failed", outcome.summary, path))
     if (run["admission"].get("trial_roles") or {}).get("writer") == path:
@@ -2069,7 +2079,7 @@ def _verify_retry_target(ctx: ExecContext, run: dict, path: str) -> None:
         )
         ws_seal.verify_saved_workspace_capture_matches(path, node["workspace_receipt"], node["workspace_artifact"], *capture)
     record = agent_sources.find_run(ctx.state, run["project"], attempt) or {}
-    if ("host_validation" in record or any(item.get("failure_kind") in _agent_receipts.HOST_VALIDATION_FAILURE_KINDS
+    if ("host_validation" in record or any(item.get("failure_kind") in _agent_receipts.VALIDATION_FAILURE_KINDS
                                            for item in (node, record, last_failed))):
         leaf = next(item for item in run["leaves"] if item["path"] == path)
         try:

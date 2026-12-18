@@ -696,6 +696,8 @@ def format_run_human(
     stop_reason = _clean_inline(run.get("stop_reason"))
     if stop_reason:
         lines.append(f"  Reason   : {stop_reason}")
+    if warning := _clean_inline(run.get("active_external_submission_warning")):
+        lines.append(f"  Warning    {warning}")
     report = run.get("acceptance_report")
     if isinstance(report, dict) and _clean_inline(report.get("evidence_trust_level")):
         stage = _clean_inline(report.get("review_stage")) or "measured-adoption"

@@ -12,6 +12,7 @@ from typing import Any
 
 from ergora.autopilot.state import _counterfactual, _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance
 from ergora.definitions import evidence_report
 from ergora.definitions import workflows as workflow_definitions
 from ergora.identity import canonical_sha256, sha256_bytes
@@ -1807,6 +1808,43 @@ def reviewer_preflight(run: dict, leaf: dict, workspace_receipts: list[dict]) ->
     return bundle
 
 
+def _reviewer_measurement(run: dict, workspace: dict, dispatch_round: int, extra: dict) -> dict:
+    """Credit only the host shot for this reviewer's captured candidate and dispatch round."""
+    admission = run.get("admission", {})
+    roles = admission.get("trial_roles")
+    if not roles:
+        claims = extra.get("measurement")
+        if claims is None:
+            claims = extra.get("measurement_claims")
+        reserved = {"receipt_sha256", "measurement_ref", "measurement_sha256", "producer_kind", "verified",
+                    "host_verified", "is_promotion_eligible_measurement", "measured_gain"}
+        return _strip_keys(claims, _REVIEWER_FORBIDDEN_NESTED_KEYS | reserved) if claims is not None else {}
+    writer = roles["writer"]
+    if not admission.get("measurement_contract") or workspace.get("instance") != writer:
+        return {}
+    snapshot = next((row for row in (run, *run.get("round_history", ())) if row["round"] == dispatch_round), None)
+    if snapshot is None:
+        raise ValueError("Missing reviewer measurement round")
+    node = snapshot["node_states"][writer]
+    receipt = node.get("workspace_receipt") or {}
+    check = receipt.get("acceptance_check") or {}
+    if not check.get("measurement_ref"):
+        return {}
+    if (node["status"] != "completed" or node["last_run_id"] != receipt["agent_run_id"]
+            or receipt["instance"] != writer or receipt["round"] != dispatch_round
+            or _workspace_candidate_digest(workspace) != receipt["round_end_head"]
+            or any(receipt[k] != workspace.get(k) for k in ("agent_run_id", "round_end_head", "round_start_head", "artifact_sha256"))
+            or check.get("producer_kind") not in ("pinned_local_verifier", "host_collector_verified")
+            or not acceptance.producer_acceptance_passed(receipt, admission["acceptance_command"], writer)):
+        raise ValueError("Reviewer measurement lacks a matching verified writer capture")
+    shot = _rounds.journaled_shot(run, receipt, check)
+    if shot["attempt_id"] == receipt["agent_run_id"] and shot["artifact_sha256"] != receipt["artifact_sha256"]:
+        raise ValueError("Reviewer measurement differs from its original capture")
+    return {"provenance": "host_verified", "receipt_sha256": shot["measurement_ref"],
+            "producer_kind": check["producer_kind"], "status": shot["status"],
+            "candidate_commit": shot["candidate_commit"], "comparator_commit": shot["comparator_commit"]}
+
+
 def project_reviewer_factual_manifest(
     run: dict[str, Any],
     leaf: dict[str, Any],
@@ -1854,12 +1892,11 @@ def project_reviewer_factual_manifest(
             _project_check_receipt(item, candidate, flags=(False, False, dispatch_round), visibility=visibility)
             for item in raw_extra if isinstance(item, dict)
         )
-    measurement = extra.get("measurement") if extra.get("measurement") is not None else extra.get("measurement_claims")
     return {
         "contract": contract,
         "subject": subject,
         "checks": checks,
-        "measurement": _strip_reviewer_nested_keys(measurement) if measurement is not None else {},
+        "measurement": _reviewer_measurement(run, ws_list[-1] if ws_list else {}, dispatch_round, extra),
     }
 
 

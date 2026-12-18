@@ -394,8 +394,16 @@ def _dispatch_ticket(
             )
     is_trial_review, expected_trial_candidate, expected_trial_comparator = _agent_receipts.expected_trial_review_commits(run, leaf)
     report = evidence_report.is_evidence_report_leaf(leaf)
+    # Preserve the engineering review decision card when automatic repair is unavailable or already tried.
+    response_json_mode = None if report or is_trial_review else _agent_receipts.response_json_mode(run, leaf)
+    if response_json_mode == "review" and (
+        "owner_clock" in run or not run["config"]["budget"].get("max_retries", profiles.DEFAULT_MAX_RETRIES)
+        or run["node_states"][leaf["path"]].get("retry_context")
+    ):
+        response_json_mode = None
     command = _completion.load_admitted_acceptance_command(run_dir, run)
     return DispatchTicket(
+        response_json_mode=response_json_mode,
         result_schema=_control_flow.route_schema(run, leaf),
         external_artifacts=external, repo_view=repo, grant_sha256=grant,
         max_timeout_seconds=(

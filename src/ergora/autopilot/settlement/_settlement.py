@@ -20,12 +20,26 @@ from ergora.autopilot.state._rounds import (
     trial_exclusion,
     trial_slots,
 )
+from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.evidence.workspace import capture_complete, evidence_exclusion
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import now
+
+
+def warn_external_submission(ctx: ExecContext, run: dict, details: dict) -> None:
+    """Preserve the original diagnostic. An advisory never establishes ownership or cleanup."""
+    attempt = details.get("agent_run_id")
+    if not attempt or not any(leaf["path"] == details["node"] and ws_identity.workspace_authorized(run["config"], leaf)
+                              for leaf in run["leaves"]):
+        return
+    if (ws_drops.unresolved_submission(ctx.run_dir, run["round"], attempt)
+            or external_ops.has_unresolved_submission(ctx.state, run["run_id"], attempt)):
+        warning = (f"Writer attempt {attempt} left a submission unresolved. An external job may still be running. "
+                   "Use the watchdog to check the original job before retrying.")
+        run["active_external_submission_warning"] = details["active_external_submission_warning"] = warning
 
 
 def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, status: str | None = None) -> dict:
@@ -43,6 +57,8 @@ def record_reconciliation(ctx: ExecContext, run: dict, path: str, reason: str, s
         "recorded_at": now(), "node": path, "agent_run_id": node.get("last_run_id"),
         "input_digest": node.get("last_input_digest"), "observed_status": status or node["status"], "reason": reason,
     }
+    if node["status"] == "dispatched":
+        warn_external_submission(ctx, run, run["reconciliation"])
     return _store.save_run_state(ctx.run_dir, run, changes=[("reconciliation_required", run["reconciliation"])], on_event=ctx.on_event)
 
 
