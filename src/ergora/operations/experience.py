@@ -832,7 +832,7 @@ def _forge_oracle(state, case, projection, archive_sha256, subject_digest, *, re
         rating.update(defect_caught=faulty and not grade["approved"] and bool(findings) and required <= findings <= valid,
                       fabricated_allegations=bool(grade["fabricated_allegations"]))
     binding = {"host_check": {k: check[k] for k in ("archive_sha256", "comparison_manifest_sha256", "run_id")}}
-    return eval_ledger.OracleEvidence(rating, raw, binding, documents)
+    return eval_ledger.OracleEvidence(rating, raw, binding, documents, invalid_control=faulty and case["plan_json"]["kind"] == "clean_twin")
 
 
 def read_evaluation_oracle(state, *, case, projection, adjudication, subject_digest):

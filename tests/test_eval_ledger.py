@@ -530,16 +530,18 @@ def test_observation_replay_rejects_wrong_reviewer_even_with_a_matching_verdict(
         experience.evaluation_summary(state, **scope)
 
 
-@pytest.mark.parametrize(("kind", "gold", "defects", "expected"), [
-    ("review_clean", {"adjudicated_valid_defects": ["scope", "race"]}, [" scope "], _labels("faulty", caught=True)),
-    ("review_clean", {"adjudicated_valid_defects": ["scope"]}, [], _labels("faulty")),
-    ("review_clean", {"adjudicated_valid_defects": ["scope"]}, ["bogus"], _labels("faulty", fabricated=True)),
-    ("review_fault", {"required_defects": ["scope", "race"]}, ["scope"], _labels("faulty")),
-    ("review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("unresolved")),
+@pytest.mark.parametrize(("slot_kind", "kind", "gold", "defects", "expected"), [
+    ("clean_twin", "review_clean", {"adjudicated_valid_defects": ["scope", "race"]}, [" scope "], _labels("faulty", caught=True)),
+    ("clean_twin", "review_clean", {"adjudicated_valid_defects": ["scope"]}, [], _labels("faulty")),
+    ("clean_twin", "review_clean", {"adjudicated_valid_defects": ["scope"]}, ["bogus"], _labels("faulty", fabricated=True)),
+    ("fault", "review_fault", {"required_defects": ["scope", "race"]}, ["scope"], _labels("faulty")),
+    ("fault", "review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("unresolved")),
+    ("clean_twin", "review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("unresolved")),
+    ("clean_twin", "review_clean", {"exhaustive": False}, ["pending"], _labels("unresolved")),
 ])
-def test_forge_adjudication_distinguishes_real_catches_from_control_qualification(study, monkeypatch, kind, gold, defects, expected):
+def test_forge_adjudication_distinguishes_real_catches_from_control_qualification(study, monkeypatch, slot_kind, kind, gold, defects, expected):
     state, host = study
-    slot = _slot("probe", "clean_twin" if kind == "review_clean" else "fault")
+    slot = _slot("probe", slot_kind)
     scope = _schedule(state, slot)
     rid = host("probe", "request-changes", response={"defects": defects})
     _observe(state, scope, "probe", rid)
@@ -564,7 +566,10 @@ def test_forge_adjudication_distinguishes_real_catches_from_control_qualificatio
     assert report["d1"]["fault_catches"] == int(expected["defect_caught"])
     assert report["d1"]["n"] == int(expected["ground_truth"] == "faulty")
     assert report["d1"]["fault_catch_rate"] == (int(expected["defect_caught"]) if report["d1"]["n"] else None)
-    assert report["d3"]["n"] == 0
+    clean = int(kind == "review_clean" and not gold.get("adjudicated_valid_defects"))
+    assert report["d3"]["k"] == 0
+    assert report["d3"]["n"] == report["d3"]["failed_or_unresolved_clean"] == clean
+    assert report["d3"]["invalidated_clean_twins"] == int(slot_kind == "clean_twin") - clean
 
 
 def test_oracle_labels_still_match_the_frozen_response_on_read(study):

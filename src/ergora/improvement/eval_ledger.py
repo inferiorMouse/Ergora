@@ -285,7 +285,8 @@ def _load(state, db, project, digest, read_oracle):
             raise ValueError("Invalid adjudication sequence")
         _validate_adjudication(state, db, entry, cases[sid], header)
         if entry["source"] == "template_forge_eval":
-            _replay_forge(state, entry, cases[sid], header, read_oracle)
+            replay = _replay_forge(state, entry, cases[sid], header, read_oracle)
+            entry = {**entry, "invalid_control": replay.invalid_control}
         judgements[sid].append(entry)
     return _Ledger(header, plan, cases, judgements)
 
@@ -627,6 +628,8 @@ class OracleEvidence:
     binding: dict
     # Each document is referenced by its existing hash in the frozen case or reviewer projection.
     documents: tuple[bytes, ...] = ()
+    # Recompute from the sealed key on replay, even when an extra allegation remains unresolved.
+    invalid_control: bool = False
 
 
 def _replay_forge(state, entry, case, header, read_oracle: Callable[..., OracleEvidence] | None):
@@ -637,6 +640,7 @@ def _replay_forge(state, entry, case, header, read_oracle: Callable[..., OracleE
     if (sha256_bytes(replay.raw) != entry["evidence_blob"] or replay.binding != {"host_check": entry["host_check"]}
             or canonical_json_bytes(replay.rating) != canonical_json_bytes({k: entry[k] for k in _RATINGS})):
         raise ValueError("Counterfactual grade differs from the authenticated evidence")
+    return replay
 
 
 def _validate_adjudication(state, db, entry, case, header):
@@ -738,7 +742,7 @@ def _summary(ledger):
         entries = ledger.judgements[sid]
         judgement = entries[-1] if entries else {}
         # A judgement labels a case. It cannot change the scheduled population or observed outcome.
-        labels = {key: judgement.get(key) for key in (*_RATINGS, "oracle_run_id")}
+        labels = {key: judgement.get(key) for key in (*_RATINGS, "oracle_run_id", "invalid_control")}
         rows.append({**case["plan_json"], "status": case["status"], "decision": case["decision"],
                      "violations": case["violations"], **labels})
     independent = ledger.plan.get("design") == "independent_binomial"
