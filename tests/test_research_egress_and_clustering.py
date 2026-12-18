@@ -309,7 +309,7 @@ def test_env_proxy_requires_trust_and_refuses_credentialed_or_missing_route(monk
     assert research_gate.validate_target(target, {**policy, "no_proxy": ["public.invalid"]}).proxy is None
 
 
-def test_host_rejects_encoded_responses_and_quarantines_directives(bridge):
+def test_host_rejects_encoded_responses_and_keeps_cli_examples_inert(bridge):
     state, base, calls, _ = bridge
     with pytest.raises(ValueError, match="Content-Encoding"):
         research.execute_readonly_research(state, "demo", {"urls": [base + "/compressed"]}, allow_private=True)
@@ -317,7 +317,11 @@ def test_host_rejects_encoded_responses_and_quarantines_directives(bridge):
     result = research.execute_readonly_research(state, "demo", {"urls": [base + "/directives"]}, allow_private=True)
     assert calls == ["/compressed", "/directives"]
     assert result["source_trust"] == "untrusted_external_evidence" and not result["execution_authorized"]
-    assert not result["brief_items"]
+    assert result["brief_items"]
+    for item in result["brief_items"]:
+        assert item["untrusted"] and item["source_trust"] == result["source_trust"]
+        assert item["execution_authorized"] is False
+        assert item["text"].encode() == (state.root / item["snapshot_ref"]).read_bytes()
 
 
 def test_markdown_heading_retained_in_brief(bridge):

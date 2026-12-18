@@ -381,6 +381,14 @@ def workspace_reply(
     ], "\n"
 
 
+def codex_workspace_reply(request, reply, **kwargs):
+    """Exercise the same Task MCP client while reporting a native Codex result."""
+    command, data = workspace_reply(request, reply, **kwargs)
+    command[2] += (f"; import pathlib; pathlib.Path({str(request.protocol / 'result.json')!r}).write_text(json.dumps(reply)); "
+                   "print(json.dumps({'type': 'turn.completed'}))")
+    return command, data
+
+
 def paired_measurement(candidate, comparator, **overrides):
     return {"measured_candidate": candidate, "comparator_commit": comparator, "metric": "latency",
             "unit": "ms", "comparison": "at_most", "profiled": False, "quality_passed": True,

@@ -470,6 +470,8 @@ def build_acceptance_report(
         "leaf_results": leaf_rows,
         **exclusion,
     }
+    if handoff := run["admission"].get("writer_handoff"):
+        report["writer_handoff"] = handoff
     if slots := trial_slots(run):
         by_path = {row["node"]: row for row in leaf_rows}
         receipt = run["node_states"][slots.writer].get("workspace_receipt") or {}

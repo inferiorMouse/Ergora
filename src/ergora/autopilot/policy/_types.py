@@ -103,6 +103,12 @@ class StartOptions:
     heartbeat_interval_seconds: float | None = None
     context_files: tuple[str, ...] = ()
     evidence_files: tuple[Path, ...] = ()
+    with_design_council: bool = False
+    council_research: dict[str, Any] | None = None
+    council_disputes: tuple[dict[str, Any], ...] = ()
+    council_round_one: Path | None = None
+    council_neutral_lessons: bool = False
+    trust_advisory_writer_egress: bool = False
     review_packet: Path | None = None
     preflight: Path | None = None
     prior_review: str | None = None
@@ -212,6 +218,7 @@ class DispatchTicket:
     require_repo_view: bool = False
     result_schema: dict | None = None
     trial_review: bool = False
+    council_critic: bool = False
     evidence_report: bool = False
     public_audience: bool = False
     expected_trial_candidate: str | None = None

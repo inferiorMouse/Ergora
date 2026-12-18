@@ -232,8 +232,8 @@ def _validate_preset_projection_leaf(
         if has_context_resource:
             raise ValueError(f"{label} blind_problem_brief leaf {path} cannot inherit context resources")
     elif mode == "reviewer_factual_manifest":
-        if node.get("role") != "reviewer":
-            raise ValueError(f"{label} reviewer_factual_manifest leaf {path} must have role 'reviewer'")
+        if node.get("role") not in ("reviewer", "inspector"):
+            raise ValueError(f"{label} reviewer_factual_manifest leaf {path} requires a reviewer or inspector")
         if bool(perms.get("write")) or bool(perms.get("shell")) or bool(perms.get("network")):
             raise ValueError(f"{label} reviewer_factual_manifest leaf {path} must be read-only")
 
@@ -291,6 +291,18 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
                 item["leaf_projections"] = _validate_preset_leaf_projections(
                     identity, entry["leaf_projections"], leaf_nodes=leaf_nodes,
                 )
+            if "common_premise" in entry:
+                if entry["common_premise"] is not True or not all(
+                        item.get("leaf_projections", {}).get(path) == "reviewer_factual_manifest"
+                        and node["role"] == "inspector" and not node.get("depends_on")
+                        for path, (node, _) in leaf_nodes.items()):
+                    raise ValueError("A common premise requires independent factual inspectors")
+                item["common_premise"] = True
+            if "design_council" in entry:
+                target = entry["design_council"]
+                if not isinstance(target, str) or not target or (target in catalog and not catalog[target].get("common_premise")):
+                    raise ValueError(f"Preset {identity} needs a registered council with a common premise")
+                item["design_council"] = target
             definition = root["definition"]
             if entry.get("trial_roles") != definition.get("trial_roles"):
                 raise ValueError(f"Preset {identity} trial_roles differ from the frozen root")

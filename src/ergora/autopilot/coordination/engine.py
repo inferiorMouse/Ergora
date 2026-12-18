@@ -21,7 +21,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
 from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, _routing, tool_nodes
-from ergora.autopilot.coordination import _review_planning, _scheduler, observer_input
+from ergora.autopilot.coordination import _council, _dossier, _review_planning, _scheduler, observer_input
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _snapshots, _sources, _views
 from ergora.autopilot.policy import _isolation_hints, benchmark, profiles, slice_metrics
 from ergora.autopilot.policy._types import (
@@ -45,7 +45,7 @@ from ergora.autopilot.policy._types import (
     MeasurementProvider,
     StartOptions,
 )
-from ergora.autopilot.prompts import _capacity, _feedback, _project_skills
+from ergora.autopilot.prompts import _capacity, _feedback, _premise, _project_skills
 from ergora.autopilot.settlement import _acceptance, _decisions, _preverify, _progression
 from ergora.autopilot.state import (
     _checkpoints,
@@ -114,6 +114,7 @@ __all__ = [
     "inspect_run",
     "is_leaf_retry_eligible",
     "list_runs",
+    "preview_start",
     "read_recent_run_events",
     "read_run_events",
     "read_run_events_range",
@@ -425,7 +426,7 @@ def _build_initial_run_doc(
         "acceptance_report": None,
         "stop_reason": None,
         "acceptance_note": None,
-        "execution_elapsed_seconds": 0.0,
+        "execution_elapsed_seconds": metadata["admission"].get("council_elapsed_seconds", 0.0),
         "created_at": now(),
         "updated_at": now(),
         "finished_at": None,
@@ -660,11 +661,18 @@ def _validate_override_paths(config: dict, leaves: list[dict]) -> None:
         raise ValueError(f"routing.node_overrides refers to unknown leaf path(s): {', '.join(sorted(unknown))}")
 
 
-def _freeze_lessons(state, config, context, scope, routes):
-    recalled = lessons.recall_lessons(state, config["project"], repo_scope=scope, backends=frozenset(row["tool"] for row in routes),
-                                      goal=config["goal"] or config["inputs"]["task_text"] or "", limit=3, max_bytes=4096)
+def _freeze_lessons(state, run, context, scope, admission, *, neutral=False):
+    config, routes = run["config"], admission["routes"]
     if scope:
         context["repo_scope"] = scope
+    if not neutral and not any(_projections.mode_b_actor(run, leaf) for leaf in run["leaves"]):
+        return
+    recalled = lessons.recall_lessons(state, config["project"], repo_scope=scope, backends=frozenset(row["tool"] for row in routes),
+                                      goal=config["goal"] or config["inputs"]["task_text"] or "", limit=3, max_bytes=4096)
+    if neutral:
+        recalled = lessons.neutral_premise_cards(recalled)
+        if recalled["handles"]:
+            admission["neutral_premise_cards"] = {leaf["path"]: recalled["sha256"] for leaf in run["leaves"]}
     if recalled["handles"]:
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
 
@@ -871,7 +879,13 @@ def _prepare_start_admission(
     _projections.validate_run_projections(stub_run)
     stub_run["workflow"] = {"id": root_id, "version": root_version, "preset": bundled.get("id"),
                             **findings.response_binding(previewed)}
-    needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files)
+    council = bool(bundled.get("common_premise"))
+    if council:
+        config["inputs"]["extra"] = _projections.council_facts(config["inputs"]["extra"])
+        if opts.leaf_runner is None and "repo_view" not in config["inputs"]:
+            config["inputs"]["repo_view"] = {"commit": ws_identity.git_head(Path(project["repo"]))}
+    needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files
+                         or opts.with_design_council or opts.council_research or opts.council_disputes)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     # Select carry from the same frozen material that will be delivered and replayed.
@@ -888,12 +902,14 @@ def _prepare_start_admission(
     benchmark_grant = config.get("loop", {}).get("benchmark")
     _admission.admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     _check_review_inputs(stub_run, opts)
+    opts = _council.prepare(state, stub_run, opts, staging, start_run, bundled)
     rotation_diags = _provenance.rotate_review_models(config, previewed, initial_context.get("prior_review"),
                                                       workflow=stub_run["workflow"], active_paths={leaf["path"] for leaf in effective_leaves})
     timeouts = profiles.resolve_timeouts(config, effective_leaves, previewed["instances"], preset_map, kind)
     options = _round_options(config, effective_leaves, opts, timeouts)
     mode_diags = _resolve_leaf_modes(project, previewed, options, stub_run, native=opts.leaf_runner is None)
     frozen = frozen or _freeze_start_context(config, project, stub_run, opts, artifacts)
+    _council.writer_evidence(state, stub_run, frozen.evidence)
     initial_context.update(frozen.resolve())
     _review_planning.validate_candidate(config, previewed, initial_context, review.packet_digest)
     repo_paths = _resource_modes(config, effective_leaves, initial_context, opts, admission_meta=admission_meta)
@@ -922,6 +938,12 @@ def _prepare_start_admission(
         raise
     routes = bound.bindings
     _validate_routes(config, bound)
+    _council.admit_writer(stub_run, opts, bound.leaf_bindings)
+    if bundled.get("design_council"):
+        rotation_diags.extend(_council.recommendation(config, dossier="writer_handoff" in admission_meta,
+                                                      task_file=initial_context["task_file"]))
+    if families := _provenance.check_independent_families(stub_run, bound.leaf_bindings):
+        admission_meta["independent_families"] = families
     profiles.bind_reasoning_timeouts(config, routes, bound.resolved_timeouts)
     evidence_trust, trust_diags = _admit_evidence_trust(initial_context)
     flow_map_reqs, flow_map_diags = _build_flow_map_requirements(effective_leaves, initial_context)
@@ -949,7 +971,7 @@ def _prepare_start_admission(
     _admission.attach_workspace_admission(state, config, initial_context, admission,
                                 workspace_authorized=bool(slots and config.get("workspace_dir")))
     scope = _sources.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
-    _freeze_lessons(state, config, initial_context, scope, routes)
+    _freeze_lessons(state, stub_run, initial_context, scope, admission, neutral=council and opts.council_neutral_lessons)
     _admit_slice_policy(admission, config, project, initial_context, effective_leaves)
     if opts.leaf_runner is None:
         _freeze_execution_capabilities(admission, bound)
@@ -1072,6 +1094,26 @@ def _write_admitted_acceptance_record(
     return acc_record_sha
 
 
+def preview_start(state: State, *, profile_name: str | None = None, config_path: Path | None = None,
+                  raw_config: dict | None = None, options: StartOptions | None = None) -> dict:
+    """Preview composition and advice without installing a preset, contacting sources or starting agents."""
+    opts = options or StartOptions()
+    config = _apply_start_overrides(_load_base_config(state, profile_name, config_path, raw_config), opts)
+    project = state.project(config["project"])
+    evidence = _snapshots._collect_evidence_snapshots([], opts.evidence_files, enforce_inline_total=False)
+    dossier = _dossier.import_evidence(state, config["project"], evidence)
+    task = None
+    if source := config["inputs"]["task_file"]:
+        _, text, _ = _sources.read_repo_text(source, Path(project["repo"]), "inputs.task_file")
+        task = {"text": text}
+    offered = any(p.get("design_council") and config["workflow"] in (p["id"], p["root"]["id"])
+                  for p in workflow_definitions.presets_by_id().values())
+    return {"workflow": config["workflow"], "with_design_council": opts.with_design_council,
+            "public_research": opts.council_research is not None, "design_dossier": dossier,
+            "diagnostics": _council.recommendation(config, dossier=bool(dossier) or opts.with_design_council,
+                                                   task_file=task) if offered else []}
+
+
 def start_run(
     state: State,
     *,
@@ -1138,9 +1180,11 @@ def start_run(
             prompt_budgets = _capacity.compute_initial_prompt_budgets(run, checked["composition"])
             if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):
                 del run["initial_context"]["recalled_lessons"]
+                admission.pop("neutral_premise_cards", None)
                 _capacity.freeze_packet_diff_delivery_plan(run, checked["composition"])
                 prompt_budgets = _capacity.compute_initial_prompt_budgets(run, checked["composition"])
             _capacity.check_initial_prompt_capacity(run, checked["composition"], prompt_budgets)
+            _premise.freeze(run, run_dir, checked["composition"])
             admission["prompt_budgets"] = prompt_budgets
             admission["diagnostics"].extend(_capacity.prompt_headroom_diagnostics(prompt_budgets))
             _isolation_hints.warn_degraded_isolation(admission)
@@ -1331,6 +1375,8 @@ def distill_terminal_lessons(
 
 
 def _after_transition(state: State, run: dict) -> dict:
+    if run["status"] == "completed" and "council_round" in run.get("admission", {}):
+        run["design_dossier"] = _dossier.inspect(state, run, publish=True)
     if run["status"] in ("completed", "failed") and run["config"].get("distill_lessons"):
         distill_terminal_lessons(state, run["run_id"])
     if advisory := slice_metrics.status_advisory(run):
@@ -1772,8 +1818,10 @@ def decide_run(
 def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> dict[str, Any]:
     """Read the verified run and flag an overdue decision against its stored deadline."""
     directory, run = _store.load_run_state(state, run_id)
+    if run["status"] == "completed" and "council_round" in run.get("admission", {}):
+        run["design_dossier"] = _dossier.inspect(state, run)
     if run["status"] == "completed" and (run.get("host_check_receipts") or any(
-            leaf.get("required_host_check") for leaf in run["leaves"])):
+            leaf.get("required_host_check") for leaf in run.get("leaves", ()))):
         leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves)
         _completion.verify_report_host_checks(directory, run, leaves, run["acceptance_report"])

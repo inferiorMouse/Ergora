@@ -169,7 +169,7 @@ def validate_target(url, policy, *, endpoint=False):
     return route
 
 
-def admit_research_request(request, *, policy=None):
+def admit_research_request(request, *, policy=None, wall_seconds=None):
     """Admit every first hop together, keeping transport details outside the ledger."""
     policy = {} if policy is None else policy
     if not isinstance(request, dict) or not isinstance(policy, dict) or set(request) - {*_LIMITS, "queries", "urls"}:
@@ -177,6 +177,10 @@ def admit_research_request(request, *, policy=None):
     if type(policy.get("allow_private", False)) is not bool:
         raise ValueError("Expected a boolean allow_private policy")
     limits = _limits(request, policy)
+    if wall_seconds is not None:
+        if type(wall_seconds) is not int or wall_seconds <= 0:
+            raise ValueError("Research needs remaining wall time")
+        limits["timeout"] = min(limits["timeout"], wall_seconds)
     queries = _strings(request, "queries", limits["max_queries"], limits["max_query_chars"])
     targets = _strings(request, "urls", limits["max_urls"], 4096)
     if not queries and not targets:

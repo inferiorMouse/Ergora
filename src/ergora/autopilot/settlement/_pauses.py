@@ -341,7 +341,13 @@ def pause_at_leaf(
         if run["round"] < run["config"]["budget"]["max_rounds"]:
             options.insert(0, "revise")
     expires_epoch, expires_iso = _checkpoints.checkpoint_expiry(run, ctx.clock)
-    decision_id = _checkpoints.new_decision_id(run, leaf["path"], phase)
+    handoff = _checkpoints.pending_writer_handoff(run, leaf["path"]) if kind == "node_checkpoint" and phase == "before" else None
+    if handoff:
+        summary = (f"Inspect web-derived design dossier {handoff['dossier_sha256']} before {leaf['path']}. "
+                   f"Writer isolation {handoff['effective']}. {handoff['residual_risk']}")
+        extra_fields["writer_handoff"] = handoff
+        options = ["approve", "abort"]
+    decision_id = _checkpoints.new_decision_id(run, leaf["path"], phase, card=handoff)
     action_fields = {}
     if kind == "external_action":
         action = tool_nodes.request(ctx.state, run, leaf, decision_id)
@@ -397,6 +403,7 @@ def pause_at_leaf(
             "decision_id": decision_id,
             "options": options,
             "summary": summary,
+            **({"writer_handoff": handoff} if handoff else {}),
         },
     ))
     return changes

@@ -107,7 +107,7 @@ def test_delivery_workspace_grant(catalog):
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace Task MCP requires Linux")
 @pytest.mark.parametrize("write_claims", [True, False])
 @pytest.mark.usefixtures("source_task_mcp")
-def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch):
+def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch, forge_host):
     _, graph, _ = catalog["template-forge"]
     _, author, reviewer = graph["instances"]
     claims = {"topology_alternatives": ["reuse-A"], "ablation_predictions": ["lost-review-B"],
@@ -146,12 +146,12 @@ def test_delivery_stripped_handoff(catalog, tmp_path, write_claims, monkeypatch)
     run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": "template-forge", "goal": "Inspect the handoff", "workspace_dir": str(repo),
         "auto_accept": True,
-    })
-    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    }, options=engine.StartOptions(acceptance_command=forge_host.command, counterfactual_provider=forge_host))
+    assert run["status"] == "completed", run.get("stop_reason")
     assert sentinel in run["node_states"][author["path"]]["summary"]
     assert run["acceptance_report"]["all_reviews_approved"]
-    assert reviewer["required_host_check"] in run["acceptance_report"]["host_check_failure"]
-    assert "approve" not in run["pending_decision"]["options"]
+    selection = run["acceptance_report"]["host_checks"][reviewer["path"]]
+    assert selection["archive_sha256"] == run["host_check_receipts"][-1]["archive_sha256"]
 
 
 def test_delivery_omitted_decisive_read():

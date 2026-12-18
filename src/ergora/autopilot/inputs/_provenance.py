@@ -34,6 +34,9 @@ from ergora.autopilot.inputs._review_rotation import (
 )
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.state import _checkpoints, _events, _records
+from ergora.configuration.routing import model_family
+from ergora.definitions import graph_contracts
+from ergora.improvement.template_forge_eval import COUNTERFACTUAL_CHECK
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
@@ -44,6 +47,61 @@ FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 REVIEW_RETRY_EVENT = "review_contract_retried"
 REOPEN_EVENTS = QUOTA_REOPEN_EVENTS | {REVIEW_RETRY_EVENT}
+
+
+def check_independent_families(run: dict, pins: dict, *, directory: Path | None = None) -> dict[str, str]:
+    """Enforce independent routes both at binding and after an authorized provider fallback."""
+    leaves = run["leaves"]
+    pairs = []
+    if "council_round" in run["admission"]:
+        pairs.append([leaf["path"] for leaf in leaves])
+    if any(leaf.get("required_host_check") == COUNTERFACTUAL_CHECK for leaf in leaves):
+        writers = graph_contracts.resolve_host_check_writers(leaves)
+        pairs.extend([writers[leaf["path"]]["path"], leaf["path"]] for leaf in leaves
+                     if leaf.get("required_host_check") == COUNTERFACTUAL_CHECK)
+    families = {}
+    for pair in pairs:
+        for path in pair:
+            fallback = verified_leaf_fallback_decision(run, path, run_dir=directory) if directory is not None else None
+            binding = (fallback or pins[path])["binding"]
+            family = model_family(binding.get("model"), tool=binding["tool"])
+            if not family:
+                raise ValueError(f"{path} lacks an identifiable model family on {binding['tool']}")
+            families[path] = family
+        if len({families[path] for path in pair}) < 2:
+            raise ValueError(f"Missing independent model family for {', '.join(pair)} (only {families[pair[0]]} available)")
+    return families
+
+
+def writer_isolation(pin: dict, *, native: bool) -> dict:
+    """A shell grant or an empty network allowlist says nothing about shell egress."""
+    capabilities = (agent_backends.for_binding(pin["binding"]).composition_policy(pin["mode"])["capabilities"]
+                    if native else {})
+    sandbox = capabilities.get("backend_sandbox", {})
+    effective = {}
+    for key in ("filesystem", "credentials", "shell_egress"):
+        enforced = (sandbox.get("status") == "enforced" and sandbox.get("effective")
+                    and sandbox.get("effective") != "current-container"
+                    and capabilities.get(key, {}).get("status") == "enforced")
+        effective[key] = "enforced" if enforced else "advisory"
+    return {"requested": sandbox.get("requested", "host-runner"), "effective": effective}
+
+
+def verify_writer_handoff(directory: Path, run: dict, pins: dict) -> None:
+    """Recheck the effective writer after any fallback and the original human authorization."""
+    handoff = run["admission"].get("writer_handoff")
+    if not handoff:
+        return
+    path = handoff["writer"]
+    pin = verified_leaf_fallback_decision(run, path, run_dir=directory) or pins[path]
+    policy = writer_isolation(pin, native=handoff["native"])
+    if any(handoff[key] != value for key, value in policy.items()):
+        raise ValueError("Writer isolation changed after design dossier admission")
+    if handoff["requires_inspection"]:
+        entry = _checkpoints.handoff_approval(run, handoff)
+        if not entry:
+            raise ValueError("Writer requires the original design dossier inspection")
+        verify_decision_events(directory, run, entry)
 
 
 def control_bindings(config: dict) -> dict:
@@ -65,12 +123,24 @@ def _review_carry_digest(run: dict) -> str:
                              "carried_review_axes": run.get("admission", {}).get("carried_review_axes", {})})
 
 
+def _design_digest(run: dict) -> str | None:
+    admission = run.get("admission", {})
+    fields = {key: admission[key] for key in ("common_premise", "common_premise_digest", "neutral_premise_cards",
+              "council_round", "writer_handoff", "independent_families") if key in admission}
+    if fields:
+        return canonical_sha256({"design": fields, "workflow": run["workflow"], "inputs": run["config"]["inputs"],
+                                 "context": run["initial_context"], "project": run["project"]})
+    return None
+
+
 def bind_context(bindings: dict, run: dict) -> None:
     """Pin inherited findings and decisions even when the first review has neither."""
     if "owner_clock" in run:
         bindings["context_sha256"] = canonical_sha256(run["initial_context"])
     if findings.engineering(run["workflow"]):
         bindings["review_carry_sha256"] = _review_carry_digest(run)
+    if design := _design_digest(run):
+        bindings["design_sha256"] = design
 
 
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
@@ -90,6 +160,8 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
         raise ValueError("Autopilot leaf bindings differ from the original admission")
     if verify_context and "owner_clock" in run and record.get("context_sha256") != canonical_sha256(run["initial_context"]):
         raise ValueError("Autopilot owner task context differs from the original admission")
+    if record.get("design_sha256") != _design_digest(run):
+        raise ValueError("Council premise, dossier or isolation policy differs from the original admission")
     if (("review_carry_sha256" in record or findings.engineering(run.get("workflow")))
             and record.get("review_carry_sha256") != _review_carry_digest(run)):
         raise ValueError("Autopilot review history differs from the original admission")

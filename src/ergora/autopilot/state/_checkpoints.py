@@ -95,7 +95,28 @@ def require_action_approval(run: dict, leaf: dict, record: dict) -> None:
         raise ValueError(f"{leaf['path']}: external action differs from the approved request")
 
 
+def handoff_approval(run: dict, handoff: dict) -> dict | None:
+    """Reuse an explicit inspection only for the same frozen dossier and writer policy."""
+    for sequence, entry in enumerate(run["decision_history"], 1):
+        if (entry.get("action") == "approve" and entry.get("writer_handoff") == handoff
+                and entry.get("phase") == "before" and entry.get("node") == handoff["writer"]
+                and entry.get("decision_id") == _decision_id(
+                    run["run_id"], sequence, entry["round"], handoff["writer"], "before", handoff)):
+            return entry
+    return None
+
+
+def pending_writer_handoff(run: dict, path: str) -> dict | None:
+    handoff = run.get("admission", {}).get("writer_handoff")
+    if (handoff and handoff["writer"] == path and handoff["requires_inspection"]
+            and handoff_approval(run, handoff) is None):
+        return handoff
+    return None
+
+
 def needs_before_checkpoint(run: dict[str, Any], leaf: dict[str, Any], nstate: dict[str, Any]) -> bool:
+    if pending_writer_handoff(run, leaf["path"]):
+        return True
     gate = gate_for_leaf(run, leaf["path"])
     return (
         gate["mode"] == "human"

@@ -8,6 +8,7 @@ import shlex
 import sys
 import threading
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +155,7 @@ def _format_admission_diagnostic_lines(raw_diags: Any, *, sub: str, max_diagnost
         return []
     lines = [f"{sub}Diagnostics ({len(diagnostics)}):"]
     visible = diagnostics[:max_diagnostics]
-    visible.extend(d for d in diagnostics[max_diagnostics:] if d.get("code") == "isolation_degraded"
+    visible.extend(d for d in diagnostics[max_diagnostics:] if d.get("code") in {"isolation_degraded", "design_council_recommended"}
                    or _clean_inline(d.get("code")).startswith(("review_triage_", "review_targeted_")))
     for diag in visible:
         severity = (_clean_inline(diag.get("severity")) or "info").upper()
@@ -668,6 +669,12 @@ def format_run_human(
 ) -> str:
     """Render a concise human-readable Autopilot run summary including optional ``run.admission``."""
     lines = _format_run_overview_lines(run)
+    if dossier := run.get("design_dossier"):
+        lines.append(f"  Design dossier  {_clean_inline(dossier['path'])}  sha256={dossier['dossier_sha256']}")
+    if handoff := (run.get("admission") or {}).get("writer_handoff"):
+        lines.append(f"  Writer isolation  {handoff['effective']}  dossier={handoff['dossier_sha256']}")
+        if handoff["residual_risk"]:
+            lines.append(f"  {handoff['residual_risk']}")
     active = run.get("in_flight_leaves")
     if isinstance(active, list) and active:
         names = ", ".join(
@@ -979,11 +986,38 @@ def _parse_leaf_skills(values: list[str]) -> dict[str, str | list[str]]:
     return dict(bindings)
 
 
+def _before_author(entry: dict, *, human: bool) -> None:
+    if entry.get("event") != "run_started":
+        return
+    for item in entry["details"].get("diagnostics", ()):
+        if item.get("code") == "design_council_recommended":
+            text = item["message"] if human else json.dumps({"event": "run_started", "run_id": entry["run_id"],
+                                                             "diagnostics": [item]}, ensure_ascii=False)
+            print(text, file=sys.stderr, flush=True)
+
+
+def _council_arguments(args: Any) -> dict:
+    overrides = {k: getattr(args, k, None) for k in ("with_design_council", "council_neutral_lessons",
+                                                    "council_round_one", "trust_advisory_writer_egress")}
+    sources = {"urls": getattr(args, "council_url", None), "queries": getattr(args, "council_query", None)}
+    if request := {k: v for k, v in sources.items() if v}:
+        overrides["council_research"] = request
+    if source := getattr(args, "council_disputes", None):
+        disputes = parse_json(read_raw(source).decode(), "Council disputes", finite=True, bounded=True)
+        if not isinstance(disputes, list) or not disputes or not all(isinstance(d, dict) for d in disputes):
+            raise ValueError("Expected a nonempty array of disputed claims")
+        overrides["council_disputes"] = tuple(disputes)
+    return overrides
+
+
 def _handle_start(state: State, args: Any) -> int:
     if bool(args.config is not None) == bool(args.profile is not None):
         raise ValueError("Provide either a config file path or --profile NAME (not both)")
     stream_enabled, stream_format = args.stream, args.stream_format
     on_event = _build_stream_callback(stream_enabled, stream_format)
+    human = getattr(args, "output_format", "json") == "human"
+    if not on_event:
+        on_event = partial(_before_author, human=human)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
                                                             "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models", "project_skills",
                                                             "workspace_dir", "codex_config", *tiering.REVIEW_OPTIONS)}
@@ -1006,7 +1040,14 @@ def _handle_start(state: State, args: Any) -> int:
                      leaf_skills=_parse_leaf_skills(getattr(args, "leaf_skill", None) or []) or None,
                      allowed_tools=getattr(args, "allow_tool", None),
                      acceptance_command=acceptance_command)
+    overrides.update(_council_arguments(args))
     options = engine.bind_start_options(overrides, auto_advance=not args.no_advance, on_event=on_event)
+    if getattr(args, "preview", False):
+        preview = engine.preview_start(state, profile_name=args.profile, config_path=args.config, options=options)
+        if human:
+            _write_stdout("\n".join([f"Workflow  {preview['workflow']}", *(d["message"] for d in preview["diagnostics"])]))
+            return 0
+        return _emit_json(preview)
     run = engine.start_run(state, profile_name=args.profile, config_path=args.config, options=options)
     code = _execution_exit_code(run)
     if getattr(args, "output_format", "json") == "human":

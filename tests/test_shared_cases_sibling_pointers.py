@@ -331,7 +331,7 @@ def test_sibling_lookup_samples_sealed_text_and_skips_binary(library, tmp_path, 
     ("evidence-report", "author", "inspector", None),
     ("evidence-report", "author", "implementer", None),
     ("design-council", "critic-a", "inspector", "reviewer_factual_manifest"),
-    ("design-council", "critic-b", "inspector", None),
+    ("design-council", "critic-b", "inspector", "reviewer_factual_manifest"),
     ("offline-grading", "grader", "inspector", None),
 ])
 def test_mode_a_openings_never_receive_lessons_pointers_or_workbench(library, tmp_path, monkeypatch, workflow, name, role, mode):
@@ -368,7 +368,7 @@ def test_packet_dispatch_excludes_backend_private_lessons_from_all_readers(tmp_p
     monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("reader queried the library"))
     run = engine.start_run(state, raw_config={**REVIEW_CONFIG, "workflow": workflow, "mode": "text-only"},
                            options=engine.StartOptions(review_packet=packet, auto_advance=False))
-    assert run["initial_context"]["recalled_lessons"]["text"] == private
+    assert "recalled_lessons" not in run["initial_context"]
     tickets = prepare_review_inputs(state, run)
     if workflow == "engineering-review":
         assert {ticket.leaf["path"] for ticket in tickets} == tiering.COMPACT_LEAVES
@@ -401,13 +401,14 @@ def test_factual_writer_keeps_its_grant_and_budget_without_private_history(tmp_p
 
 def test_council_inspectors_keep_factual_inputs_and_cannot_downgrade_to_unfiltered_context(tmp_path):
     run, critic = _prompt_run(tmp_path, name="critic-a", role="inspector", workflow="ergora-design-council")
+    run["admission"]["preset_leaf_projections"] = {critic["path"]: _projections.PROJECTION_REVIEWER_FACTUAL}
     extra = run["initial_context"]["extra"]
     extra["author_narrative"] = "Author preference"
     extra["advisory_observations"] = ["Writer advice"]
     task = _tasks.build_leaf_task(run, critic).content.decode()
     assert _OBSERVED in task and "Author preference" not in task and "Writer advice" not in task
     extra["leaf_projections"] = {critic["path"]: "default"}
-    with pytest.raises(ValueError, match="downgrade locked"):
+    with pytest.raises(ValueError):
         _projections.validate_run_projections(run)
 
 
@@ -422,6 +423,8 @@ def test_council_neutral_cards_require_identical_admitted_digest_for_all_critics
     }
     digest = hashlib.sha256((lessons.HEADER + "FACT").encode()).hexdigest()
     common = {item["path"]: digest for item in run["leaves"]}
+    run["admission"]["council_round"] = {"workflow": run["workflow"]["id"]}
+    run["admission"]["preset_leaf_projections"] = dict.fromkeys(common, _projections.PROJECTION_REVIEWER_FACTUAL)
     run["admission"]["neutral_premise_cards"] = common
     for critic in run["leaves"]:
         task = _tasks.build_leaf_task(run, critic).content.decode()

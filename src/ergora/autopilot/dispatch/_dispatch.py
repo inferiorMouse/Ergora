@@ -13,7 +13,7 @@ import ergora.evidence.agent_sources as agent_sources
 from ergora.agents.attempts import run_admission, run_records
 from ergora.autopilot.attempts import _agent_receipts, _routing, tool_nodes
 from ergora.autopilot.dispatch import _invocation
-from ergora.autopilot.inputs import _admission, _provenance
+from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import _control_flow, benchmark
 from ergora.autopilot.policy._types import DispatchTicket, ExecContext, measure_tick
 from ergora.autopilot.prompts import _feedback, _staging, _task_context, _tasks, _tickets, _upstream
@@ -133,7 +133,7 @@ def _pending_budget_ticket(
     ):
         raise ValueError("Uncommitted Autopilot reservation lacks its original bounded deadline")
     run_dir = Path(attempt["input_dir"]).parent.parent
-    pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
+    pins = _tickets.dispatch_pins(run_dir, run, [leaf])
     normalized = (payload, None, None) if isinstance(payload, bytes) else payload
     binding = _tickets.TicketBinding(
         _tickets._ticket_routing(run, leaf, pins, run_dir=run_dir),

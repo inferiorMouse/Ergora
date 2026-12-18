@@ -554,7 +554,8 @@ def _brief(state, project_id, observations, search):
 
 
 def execute_readonly_research(state: State, project_id: str, request: dict, *, allow_private: bool = False,
-                              public_only: bool = False, hidden_identifiers: tuple[str, ...] = ()) -> dict:
+                              public_only: bool = False, hidden_identifiers: tuple[str, ...] = (),
+                              wall_seconds: int | None = None) -> dict:
     """Resolve council policy on the host. Evidence cannot relax it or authorize follow-up requests."""
     binding = _binding(state, project_id)
     if type(public_only) is not bool or type(allow_private) is not bool or (public_only and allow_private):
@@ -565,7 +566,7 @@ def execute_readonly_research(state: State, project_id: str, request: dict, *, a
     policy = {**binding, "allow_private": private, "public_only": public_only,
               "deny_terms": [*binding.get("deny_terms", []), *hidden_identifiers],
               "project_terms": research_gate.project_terms(state.project(project_id))}
-    audit, routes = research_gate.admit_research_request(request, policy=policy)
+    audit, routes = research_gate.admit_research_request(request, policy=policy, wall_seconds=wall_seconds)
     search = binding["tool"] == "search-endpoint"
     run_id = uuid.uuid4().hex
     frozen = {"urls": list(routes), "timeout_seconds": audit["timeout"], "max_bytes": audit["max_bytes"],
@@ -575,7 +576,23 @@ def execute_readonly_research(state: State, project_id: str, request: dict, *, a
     document = _execute(state, project_id, frozen, _Batch(policy, routes), run_id)
     if document["status"] != "succeeded":
         raise ValueError(document.get("error", "Research cancelled"))
-    return {**_PROVENANCE, "run_id": run_id, "public_only": public_only,
+    return _research_brief(state, project_id, document, search)
+
+
+def _research_brief(state, project_id, document, search):
+    request = document["request"]
+    return {**_PROVENANCE, "run_id": document["id"], "public_only": request["public_only"],
             "egress_via_proxy": any(item["egress_via_proxy"] for item in document["results"]),
-            "audit": audit, "snapshots": document["results"],
+            "audit": request["audit"], "snapshots": document["results"],
             **_brief(state, project_id, document["results"], search)}
+
+
+def replay_public_brief(state: State, project_id: str, run_id: str) -> dict:
+    """Verify the public-only observation and derive its excerpts offline from the original bytes."""
+    document = get(state, project_id, run_id)
+    request = document["request"]
+    if (document["status"] != "succeeded" or document["project"] != project_id or document["id"] != run_id
+            or request.get("public_only") is not True or request.get("allow_private") is not False
+            or [row["url"] for row in document["results"]] != request["urls"]):
+        raise ValueError("Council requires a successful public-only research observation")
+    return _research_brief(state, project_id, document, bool(request["audit"]["queries"]))

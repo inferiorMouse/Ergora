@@ -39,7 +39,7 @@ from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.definitions import evidence_report
 from ergora.execution import capabilities
 from ergora.storage import blobs
-from ergora.storage.assets import MAX_TREE_BYTES, fixed_file
+from ergora.storage.assets import MAX_TREE_BYTES, canonical_json_bytes, fixed_file
 
 
 def _require_owner_dispatch(ctx: ExecContext, run: dict[str, Any]) -> None:
@@ -207,6 +207,11 @@ def _invoke_custom_runner(
     if ticket.leaf["role"] == "reviewer":
         outcome = replace(outcome, review_response=_agent_receipts.response_text(document))
     outcome = _validate_custom_response(ticket, outcome, document, result_doc=result_doc)
+    if outcome.status == "succeeded" and ticket.council_critic:
+        # An embedded runner has no native Agent record. Preserve the full proposal,
+        # separately identified as host supplied, instead of relying on an excerpt.
+        digest = blobs.put_blob(ctx.state, canonical_json_bytes(document), "application/json")
+        outcome = replace(outcome, output_sha256=digest)
     if ticket.workspace_dir is not None and outcome.status == "succeeded":
         outcome = _outcomes.apply_external_wait(outcome, document)
         if outcome.external_wait_handoff is not None:

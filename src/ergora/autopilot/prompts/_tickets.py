@@ -287,10 +287,19 @@ def verify_auditor_checks(run_dir: Path, run: dict, leaves: list[dict]) -> None:
             _counterfactual.require_current(run_dir, scope, run.get("host_check_receipts", []))
 
 
+def dispatch_pins(run_dir: Path, run: dict, leaves: list[dict]) -> dict:
+    """Check effective routes for new tickets and unsent reservations after recovery."""
+    pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
+    _provenance.check_independent_families(run, pins, directory=run_dir)
+    if any(leaf["path"] == run["admission"].get("writer_handoff", {}).get("writer") for leaf in leaves):
+        _provenance.verify_writer_handoff(run_dir, run, pins)
+    return pins
+
+
 def bind_tickets(run: dict, run_dir: Path, leaves: list[dict], manifest: dict) -> dict[str, TicketBinding]:
     """Resolve the batch from one frozen timeout record and the inspected manifest."""
     record = _read_frozen_timeout_record(run, run_dir)
-    pins = _provenance.read_admitted_leaf_bindings(run_dir, run)
+    pins = dispatch_pins(run_dir, run, leaves)
     return {
         leaf["path"]: TicketBinding(
             _ticket_routing(run, leaf, pins, run_dir=run_dir),
@@ -423,6 +432,7 @@ def _dispatch_ticket(
         round_start_head=round_start_head,
         require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
         trial_review=is_trial_review,
+        council_critic=_projections.opening_council_critic(run, leaf),
         evidence_report=report,
         public_audience=report and evidence_report.public_audience_from_initial_context(run["initial_context"]),
         expected_trial_candidate=expected_trial_candidate,

@@ -12,7 +12,7 @@ from ergora.autopilot.attempts import _agent_receipts, _receipts, _routing, tool
 from ergora.autopilot.inputs import _continuations
 from ergora.autopilot.policy import _control_flow, benchmark, profiles
 from ergora.autopilot.policy._types import ExecContext, current_epoch, measure_tick
-from ergora.autopilot.prompts import _task_context, _tasks, _tickets, _upstream
+from ergora.autopilot.prompts import _premise, _task_context, _tasks, _tickets, _upstream
 from ergora.autopilot.state import _checkpoints, _store
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import drops as ws_drops
@@ -107,6 +107,9 @@ def _compile_leaf_tasks(
         seed = benchmark.read_round(ctx.run_dir, run, 1)
         run["loop_feedback"].update(benchmark.seed_reference(rule, seed))
     for leaf in leaves:
+        handoff = run["admission"].get("writer_handoff")
+        if handoff and handoff["writer"] == leaf["path"] and handoff["native"] != (ctx.leaf_runner is None):
+            raise ValueError("Writer executor changed after design dossier admission")
         policy = bindings[leaf["path"]].timeouts
         _sample_campaign_time(run, ctx, leaf, policy, window_started)
         attempt_id = uuid.uuid4().hex
@@ -130,6 +133,7 @@ def _compile_leaf_tasks(
             )
         drop_dir = drop_binding[0] if drop_binding is not None else None
         task = _tasks._fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
+        _premise.verify(run, ctx.run_dir, composition, leaf, task)
         envelope = None
         if (
             _agent_receipts.requires_leaf_envelope(run, leaf, dispatch_budget=run["config"]["budget"])

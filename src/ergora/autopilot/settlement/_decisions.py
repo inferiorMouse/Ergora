@@ -91,6 +91,7 @@ def release_pending_checkpoint_if_unblocked(
     if (
         not isinstance(pending, dict)
         or pending.get("kind") not in ("node_checkpoint", "final_acceptance")
+        or pending.get("writer_handoff")
         or pending.get("node") != canonical
         or checkpoint_still_gates_pending(pending, spec)
     ):
@@ -547,6 +548,14 @@ def _apply_transition(
     handler = _CARD_HANDLERS.get(request.action)
     complete = final and (handler is not None or request.action in ("approve", "retry"))
     leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=complete)
+    if kind == "node_checkpoint" and pending["phase"] == "before" and request.action != "abort":
+        handoff = _checkpoints.pending_writer_handoff(run, pending["node"])
+        if handoff or pending.get("writer_handoff"):
+            if (not handoff or pending.get("writer_handoff") != handoff or request.action != "approve"
+                    or pending["decision_id"] != _checkpoints.new_decision_id(run, pending["node"], "before", card=handoff)):
+                raise ValueError("Web-derived writer handoff requires inspection of the original dossier and isolation policy")
+            _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
+            entry["writer_handoff"] = handoff
     if request.action in _checkpoints.CARD_ACTIONS:
         if not handler or request.action not in pending["options"]:
             raise ValueError(f"Action {request.action!r} is unavailable on this decision card")

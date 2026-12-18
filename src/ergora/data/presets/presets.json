@@ -34,6 +34,7 @@
       "bundle_sha256": "c6a3c4c4e246e235daa8ba5d6f989b8973f07dc3a68a7bbe7f5a4efe43d78e25"
     },
     "template-forge": {
+      "design_council": "ergora-design-council",
       "revise_from": "root/author-and-pack",
       "description": "Author or reuse a workflow or Skill and independently audit the frozen product and host checks.",
       "runtime": "workspace-loop",
@@ -115,6 +116,24 @@
         "ergora-troubleshoot-loop"
       ],
       "bundle_sha256": "c3364ceec021b660810753e98d9dd6f8074a8bd4686beee8b44e22d1c6540f88"
+    },
+    "ergora-design-council": {
+      "common_premise": true,
+      "description": "Independent offline design critics compare alternatives against a common frozen premise.",
+      "runtime": "proposal-leaves",
+      "root": "ergora-design-council",
+      "agents": [
+        "ergora-design-critic-composition",
+        "ergora-design-critic-reliability"
+      ],
+      "workflows": [
+        "ergora-design-council"
+      ],
+      "bundle_sha256": "3bea2d56f69f11a05caff0ece6047591771e4ac372436485ea8acbb73b98ef9d",
+      "leaf_projections": {
+        "root/composition": "reviewer_factual_manifest",
+        "root/reliability": "reviewer_factual_manifest"
+      }
     }
   }
 }

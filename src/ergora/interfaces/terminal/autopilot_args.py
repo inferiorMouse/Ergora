@@ -109,6 +109,15 @@ def _register_start_parser(ops: Any) -> None:
     start_cmd.add_argument("--swap-review-models", action=argparse.BooleanOptionalAction, default=None,
                            help="Force or disable rotation among eligible reviewer families (automatic with --prior-review)")
     start_cmd.add_argument("--goal", help="Override or supply the run objective")
+    start_cmd.add_argument("--preview", action="store_true", help="Preview composition and recommendations without running research or agents")
+    start_cmd.add_argument("--with-design-council", action="store_true", help="Run independent offline critics before template-forge")
+    start_cmd.add_argument("--council-url", action="append", help="Public URL for host-only research before the opening council")
+    start_cmd.add_argument("--council-query", action="append", help="Public search keywords for a configured host research endpoint")
+    start_cmd.add_argument("--council-neutral-lessons", action="store_true", help="Share only identical backend-neutral factual cards")
+    start_cmd.add_argument("--council-round-one", type=Path, help="Opening design dossier for a focused exchange")
+    start_cmd.add_argument("--council-disputes", type=Path, help="JSON array of disputed claims with category, claim and references")
+    start_cmd.add_argument("--trust-advisory-writer-egress", action="store_true",
+                           help="Accept residual writer isolation risk for a web-derived dossier without pausing at handoff")
     start_cmd.add_argument("--context-file", action="append", metavar="PATH",
                            help="Add a repository-relative UTF-8 context file (repeatable, up to 8 MiB each)")
     start_cmd.add_argument("--evidence-file", type=Path, action="append", metavar="PATH",

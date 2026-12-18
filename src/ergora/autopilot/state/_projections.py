@@ -68,6 +68,9 @@ _AUTHOR_NARRATIVE_KEYS = _ADVICE_KEYS | frozenset({
     "author_rationale",
     "confidence",
     "suggested_findings",
+    "writer_preference",
+    "competing_answers",
+    "peer_answers",
 })
 
 _RESERVED_CHECK_FIELD_KEYS = frozenset({
@@ -914,9 +917,10 @@ def effective_run_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafP
 
 def opening_council_critic(run: dict, leaf: dict) -> bool:
     """Independent opening critics retain factual evidence and repository access."""
-    workflow = run.get("workflow")
     permissions = leaf.get("permissions") or {}
-    return (isinstance(workflow, dict) and workflow.get("id") == "ergora-design-council"
+    council = (run.get("admission") or {}).get("council_round")
+    return (isinstance(council, dict) and council.get("workflow") == (run.get("workflow") or {}).get("id")
+            and preset_projection_mode(run, leaf["path"], leaf) == PROJECTION_REVIEWER_FACTUAL
             and not leaf.get("depends_on") and "capability" not in leaf
             and not evidence_report.is_evidence_report_leaf(leaf)
             and leaf.get("role") == "inspector" and not any(permissions.get(k) for k in ("shell", "write", "network")))
@@ -1035,6 +1039,8 @@ def _check_projection_compatibility(
     projection: LeafProjection,
 ) -> None:
     coverage_kind = _rounds.admission_coverage(run).get("kind")
+    if opening_council_critic(run, leaf) and projection.mode != PROJECTION_REVIEWER_FACTUAL:
+        raise ValueError("Council critics require the same factual projection with repository and evidence access")
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF and (
         coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf) or is_workspace_producer_leaf(run, leaf)
@@ -1241,6 +1247,9 @@ def attachment_entry_visible_for_leaf(
     projection: LeafProjection | None = None,
 ) -> bool:
     """Check visibility against transport name, original source paths, and any ambiguous basename-only sources."""
+    handoff = (run.get("admission") or {}).get("writer_handoff")
+    if handoff and item.get("sha256") == handoff["file_sha256"] and leaf["path"] != handoff["writer"]:
+        return False
     candidates: list[str] = []
     for key in ("name", "source"):
         raw = item.get(key)
@@ -1863,6 +1872,11 @@ def problem_brief_facts(source: dict) -> dict:
         for key in ("objective", "hard_constraints", "measured_target", "relevant_physics_summary")
         if source.get(key) is not None and (key != "hard_constraints" or isinstance(source[key], list))
     }
+
+
+def council_facts(extra: dict) -> dict:
+    """Filter the actual root parameters too, so a sidecar cannot restore advice stripped from the prompt."""
+    return _strip_reviewer_nested_keys(extra)
 
 
 def admitted_problem_brief(run: dict[str, Any]) -> dict[str, Any] | None:

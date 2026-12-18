@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from fixtures import workflow_support as wf
 from fixtures.autopilot_support import (
+    codex_workspace_reply,
     measure_request,
     measurement_check,
     measurement_contract,
@@ -1608,11 +1609,12 @@ def test_dual_forge_handoff_rejects_shadow_dependencies(workspace_project, tmp_p
         reply = {"summary": "Reuse clean HEAD", "artifacts": {"response": "No changes"}}
         if request.role == "reviewer":
             reply.update(summary="Reviewed", decision="approve")
-        return workspace_reply(request, reply)
+        return (codex_workspace_reply if isinstance(self, backends.CodexBackend) else workspace_reply)(request, reply)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
+    monkeypatch.setattr(backends.CodexBackend, "command", command)
     run = engine.start_run(state, raw_config={
-        **native_development_config(repo), "workflow": workflow, "acceptance_command": forge_host.command,
+        **native_development_config(repo), "workflow": workflow, "routing": {}, "acceptance_command": forge_host.command,
         "checkpoints": {path: {"mode": "human", "when": "after"} for path in writers},
     })
     rid = run["run_id"]

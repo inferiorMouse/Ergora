@@ -398,6 +398,9 @@ def _opening_events(db, run):
                "diagnostics": admission["diagnostics"]}
     if "acceptance_command_record_sha256" in admission:
         details["acceptance_command_record_sha256"] = admission["acceptance_command_record_sha256"]
+    for key in ("common_premise_digest", "independent_families", "writer_handoff"):
+        if key in admission:
+            details[key] = admission[key]
     return [_events.insert(db, run["run_id"], "run_started", details),
             _events.insert(db, run["run_id"], "round_started",
                            {"round": 1, "max_rounds": config["budget"]["max_rounds"], "source": "initial"})]
