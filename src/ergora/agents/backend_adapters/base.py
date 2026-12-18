@@ -13,6 +13,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.evidence import agent_sources
+from ergora.runtime.budget_clock import LeafClock
 from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json
 
@@ -173,7 +174,12 @@ class Invocation:
     mode: str = "native"
     task_mcp: dict | None = None
     session: dict | None = None
+    leaf_clock: LeafClock | None = None
 
+    @property
+    def user_message(self) -> str:
+        """Keep the compiled prefix and its replay digest independent of invocation time."""
+        return self.prompt + self.leaf_clock.framing() if self.leaf_clock else self.prompt
 
     @cached_property
     def task_tools(self) -> list[str]:

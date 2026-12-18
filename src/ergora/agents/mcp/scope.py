@@ -175,8 +175,15 @@ def _local_scope_entries(prepared: dict, leaf: dict, run_id: str, destination: P
 
 
 def scope_tools(external_artifacts: dict | None, repo_view: dict | None) -> list[str]:
-    queries = any(not uri.startswith("packet/") for uri in external_artifacts or {})
-    return sorted([*mcp_cleanup.TOOLS, *(["query"] if queries else []), *(["grep", "outline"] if repo_view is not None else [])])
+    grants = external_artifacts or {}
+    tools = set(mcp_cleanup.TOOLS)
+    if any(not uri.startswith("packet/") for uri in grants):
+        tools.add("query")
+    if repo_view is not None:
+        tools.add("grep")
+    if repo_view is not None or any(uri.startswith(("context/", "packet/")) for uri in grants):
+        tools.add("outline")
+    return sorted(tools)
 
 
 class ScopeMounts(TypedDict, total=False):
@@ -220,14 +227,13 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
         check_available()
         entries = _local_scope_entries(prepared, leaf, run_id, destination, reference_input)
     document = {"schema_version": 2 if inventory is not None else 1, "kind": "task-mcp-scope", "run_id": run_id,
-                "input_digest": prepared["digest"], "instance": leaf["path"], "tools": mcp_cleanup.TOOLS,
+                "input_digest": prepared["digest"], "instance": leaf["path"], "tools": scope_tools(external_artifacts, repo_view),
                 "files": dict(sorted(entries.items()))}
     if exhaustive := mounts.get("exhaustive_ingestion"):
         document["exhaustive_ingestion"] = sorted(exhaustive)
     if max_response_bytes is not None:
         document["max_response_bytes"] = max_response_bytes
     external_artifacts = _mount_grants(document, leaf, external_artifacts, repo_view)
-    document["tools"] = scope_tools(external_artifacts, repo_view)
     if inventory is not None:
         document["inventory_root"] = workflows.inventory_locator(Path(prepared["path"]), prepared["inventory_root"])
     with mcp_view.ResourceView(document, scope=destination):

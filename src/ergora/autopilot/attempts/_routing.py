@@ -15,6 +15,7 @@ from ergora.autopilot.inputs import _grants, _provenance
 from ergora.autopilot.policy import profiles
 from ergora.configuration import validation as contracts
 from ergora.review import ledger
+from ergora.runtime.budget_clock import LEAF_CLOCK_FRAMING_BYTES
 from ergora.storage.state import State
 
 _COMPOSITION_PROMPT_CEILING = contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"]["maximum"]
@@ -68,7 +69,7 @@ def _effective_compiled_limit(run: dict[str, Any], path: str, *, run_dir: Path |
     delivery = ((run.get("admission") or {}).get("packet_diff_delivery") or {}).get(path)
     if delivery and delivery["route"] == "inline":
         tools = _packet_prompt_tools(run, _leaf_by_path(run, path))
-        limit = min(limit, profiles.DEFAULT_MAX_PROMPT_BYTES) - adapter.task_prompt_framing_bytes(mode, tools)
+        limit = min(limit, profiles.DEFAULT_MAX_PROMPT_BYTES) - adapter.task_prompt_framing_bytes(mode, tools) - LEAF_CLOCK_FRAMING_BYTES
     return limit
 
 
@@ -114,10 +115,15 @@ def _backend_overflow_detail(
 
 def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
     context = run["initial_context"]
-    external = (leaf.get("depends_on") or _grants.spilled_evidence(context) or _grants.spilled_context(context, leaf)
-                or leaf["path"] in ledger.history_artifacts(context))
+    grants = {}
+    if leaf.get("depends_on") or _grants.spilled_evidence(context) or leaf["path"] in ledger.history_artifacts(context):
+        grants["query"] = True
+    if _grants.spilled_context(context, leaf):
+        grants["context/"] = True
+    if context.get("review_packet", {}).get("inventory_sha256"):
+        grants["packet/"] = True
     repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
-    return mcp_scope.scope_tools({"query": True} if external else None, {} if repo else None)
+    return mcp_scope.scope_tools(grants, {} if repo else None)
 
 
 def _leaf_by_path(run: dict[str, Any], path: str) -> dict[str, Any]:

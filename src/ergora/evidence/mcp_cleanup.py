@@ -17,6 +17,7 @@ from ergora.configuration import validation as contracts
 from ergora.definitions import workflows
 from ergora.evidence import git_commands
 from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.runtime.budget_clock import LeafClock
 from ergora.runtime.process import process_identity
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_SECONDS, QUERY_ADAPTERS
 from ergora.storage.assets import (
@@ -75,9 +76,10 @@ def read_scope(path: Path, expected: str) -> dict:
 def launch_scope(configuration: dict | None) -> tuple[Path, str, Path]:
     """Validate the exact owner launcher before any client starts its stdio transport."""
     match configuration:
-        case {"command": command, "args": ["-I", "-B", "-m", "ergora.agents.mcp.server", str(path), str(digest), str(receipt)]} if (
+        case {"command": command, "args": ["-I", "-B", "-m", "ergora.agents.mcp.server", *clock, str(path), str(digest), str(receipt)]} if (
             command == sys.executable and len(configuration) == 2 and isinstance(configuration["args"], list)
         ):
+            LeafClock.parse(clock)
             scope, audit = Path(path), Path(receipt)
         case _:
             raise ValueError("Expected the frozen Task MCP scope launcher")
@@ -154,9 +156,11 @@ def _check_operation(event: dict) -> None:
         if not isinstance(op["uri"], str) or type(op["offset"]) is not int or op["offset"] < 0:
             raise ValueError("Invalid task operation result location")
         if op["tool"] == "outline":
-            if not op["commit"] or not op["uri"].startswith("repo/") or "read" in event or "receipt" in event:
-                raise ValueError("Invalid repository outline audit")
-            relative_path(op["uri"], "Repository outline")
+            uri = op["uri"]
+            if (not uri.startswith(("repo/", "packet/", "context/")) or (uri.startswith("repo/") and not op["commit"])
+                    or "read" in event or "receipt" in event):
+                raise ValueError("Invalid outline audit")
+            relative_path(uri, "Task outline")
         if op["tool"] in ("read", "query"):
             details = event.get("read" if op["tool"] == "read" else "receipt")
             if not isinstance(details, dict) or op["uri"] != details.get("uri") or op["offset"] != details.get("offset", 0):

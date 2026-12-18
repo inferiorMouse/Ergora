@@ -30,7 +30,7 @@ from ergora.configuration import validation as contracts
 from ergora.definitions import evidence_report
 from ergora.definitions.bundles import parse_json
 from ergora.evidence import mcp_cleanup
-from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
+from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS, LeafClock
 from ergora.runtime.process import process_identity, process_tree
 from ergora.storage.state import State, now
 
@@ -373,7 +373,6 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                    {'stop_requested': stop_requested} if stop_requested is not None else {})))
             active()
             native_audit = output.with_name(run_id + ".mcp-native.jsonl")
-            native_mcp = task_mcp.launch(scope, native_audit)
         document["status"] = "running"
         run_records._store(state, document)
         working = workspace if workspace is not None else output.with_name(run_id + ".cwd")
@@ -396,6 +395,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             invoke_kwargs['allow_omitted_response'] = True
         if workspace_lock_fd is not None and mode == "workspace-task-mcp" and sys.platform == "linux":
             invoke_kwargs['lock_fd'] = workspace_lock_fd
+        tick = time.monotonic()
         if deadline is not None:
             left = wall_remaining()
             if left <= 0:
@@ -405,12 +405,17 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             # Preserve the explicit duration hint when the process also receives its absolute wall.
             if timeout is None or supervised or remaining is not None or "wall_reservation" in document:
                 timeout = left
+        else:
+            left = timeout
         if inactivity_timeout is not None and timeout is not None:
             invoke_kwargs["inactivity_timeout"] = min(inactivity_timeout, timeout)
+        clock = LeafClock.sample(left, tick, time.time())
+        if scope is not None and native_audit is not None:
+            native_mcp = task_mcp.launch(scope, native_audit, clock=clock)
         invocation_entered = True
         invoked = agents.invoke(document["binding"], document["role"], saved["prompt"], working, output,
             timeout, schema, codex_config=codex_config, mode=mode, task_mcp=native_mcp, env=env, codex_bin=codex_bin,
-            supervised=supervised, **invoke_kwargs)
+            supervised=supervised, leaf_clock=clock, **invoke_kwargs)
         start = invoked.pop('direct_child_start', None)
         document.update(invoked)
         if start is not None:

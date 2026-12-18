@@ -96,6 +96,7 @@
       "tests/test_shared_cases_sibling_pointers.py",
       "tests/test_slice_metrics_and_recovery.py",
       "tests/test_task_mcp.py",
+      "tests/test_task_mcp_affordances.py",
       "tests/test_template_forge_eval.py",
       "tests/test_template_forge_mutants.py",
       "tests/test_template_forge_v3_eval.py",

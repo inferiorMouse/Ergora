@@ -1448,7 +1448,7 @@ class AntigravityBackend(headless.HeadlessCliBackend):
         ]
 
     def _mode_argv_and_prompt(self, request: Invocation, argv: list[str]) -> tuple[list[str], str]:
-        prompt = request.prompt
+        prompt = request.user_message
         if request.mode == "text-only":
             self._install_text_only_hook(request)
             notice = _AGY_TEXT_ONLY_NOTICE

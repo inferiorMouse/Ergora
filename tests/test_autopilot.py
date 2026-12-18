@@ -3198,6 +3198,7 @@ def test_diagnostic_stop_accepts_only_delivered_inline_patch_names_and_digests(t
 def test_inline_patch_uses_wrapped_capacity_and_rejects_tampered_proofs(tmp_path):
     pytest.importorskip("mcp")
     from ergora.agents.backend_adapters.antigravity import _task_notice
+    from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS, LeafClock
 
     state, run = _packet_review(tmp_path, large=True)
     directory = _store.run_dir(state, run["run_id"])
@@ -3207,7 +3208,8 @@ def test_inline_patch_uses_wrapped_capacity_and_rejects_tampered_proofs(tmp_path
     plan = run["admission"]["packet_diff_delivery"][path]
     assert plan["route"] == "inline" and len(plan["entries"]) > 1
     compiled = run["admission"]["prompt_budgets"][path]["base_compiled_bytes"]
-    framing = len((_task_notice(["list", "read"]) + "\n\n").encode())
+    clock = LeafClock.sample(MAX_AGENT_WALL_SECONDS, 0, 0)
+    framing = len((_task_notice(["list", "outline", "read"]) + "\n\n" + clock.framing()).encode())
     for excess, expected in ((0, "inline"), (1, "paged")):
         run["config"]["budget"]["max_prompt_bytes"] = compiled + framing - excess
         _capacity.freeze_packet_diff_delivery_plan(run, composition)

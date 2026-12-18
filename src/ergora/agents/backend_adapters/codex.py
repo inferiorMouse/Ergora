@@ -649,7 +649,7 @@ class CodexBackend(AgentBackend):
             argv += ["--output-last-message", str(request.protocol / "result.txt")]
         if request.session is not None and request.session.get('native_id') is not None:
             argv += ['resume', request.session['native_id']]
-        return [*argv, "-"], request.prompt
+        return [*argv, "-"], request.user_message
 
     def session_configuration(self, cwd: Path) -> dict:
         if sys.platform != 'linux':

@@ -29,6 +29,7 @@ from ergora.autopilot.policy._types import (
     ExecContext,
     LeafOutcome,
     RunVerificationPolicy,
+    current_epoch,
     measure_tick,
 )
 from ergora.autopilot.state import _events, _measurements, _owner_receipts, _store
@@ -38,6 +39,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.definitions import evidence_report
 from ergora.execution import capabilities
+from ergora.runtime.budget_clock import LeafClock
 from ergora.storage import blobs
 from ergora.storage.assets import MAX_TREE_BYTES, canonical_json_bytes, fixed_file
 
@@ -172,7 +174,14 @@ def _invoke_custom_runner(
     if ctx.leaf_runner is None:
         raise RuntimeError("Custom leaf execution requires a leaf_runner callable")
     try:
+        tick = measure_tick(ctx.clock)
+        seconds = ticket.hard_timeout_seconds
+        if ticket.window_deadline is not None:
+            seconds = min(seconds, max(0.0, ticket.window_deadline - tick))
+        clock = LeafClock.sample(seconds, tick, current_epoch(ctx.clock))
         result_doc = ctx.leaf_runner({
+            "effective_leaf_seconds": clock.effective_leaf_seconds,
+            "deadline_utc": clock.deadline_utc,
             "run_id": ticket.run_id,
             "agent_run_id": ticket.agent_run_id,
             "round": ticket.round_num,

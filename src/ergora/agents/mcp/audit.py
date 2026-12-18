@@ -266,13 +266,20 @@ def _scoped_reads(scope: dict, events: list[dict]):
         for event in events:
             if event.get("method") != "tools/call":
                 continue
-            if repo or scope.get("external_artifacts") or "operation" in event:
+            if repo or scope.get("external_artifacts") or scope.get("packet_files") or "operation" in event or event.get("tool") == "outline":
                 op = event.get("operation") or {}
                 if (op.get("attempt") != scope.get("run_id") or op.get("commit") != repo.get("commit")
                         or (event.get("success") and event["tool"] not in scope["tools"])):
                     raise ValueError("Operation audit differs from its fixed scope")
             if event.get("success") is not True:
                 continue
+            if event["tool"] == "outline":
+                uri = event["operation"]["uri"]
+                if uri.startswith(("packet/", "context/")):
+                    grants = scope.get("packet_files" if uri.startswith("packet/") else "external_artifacts", {})
+                    if uri not in grants:
+                        raise ValueError("Outline differs from its fixed scope")
+                    continue
             if _external_delivery(event, scope.get("external_artifacts", {}), experiments):
                 if event["tool"] == "read":
                     read = event["read"]

@@ -104,7 +104,7 @@ class ClaudeCodeBackend(AgentBackend):
             argv += ["--effort", self.binding["effort"]]
         if request.schema:
             argv += ["--json-schema", json.dumps(request.schema)]
-        return argv, request.prompt
+        return argv, request.user_message
 
     def read_result(self, output: Path, request: Invocation) -> dict:
         if request.mode == "task-mcp":

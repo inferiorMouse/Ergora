@@ -17,6 +17,7 @@ async def read_all(server):
         ) as session:
             await session.initialize()
             tools = sorted(tool.name for tool in (await session.list_tools()).tools)
+            expected_tools = {"list", "read"}
             external = {}
             offset = 0
             while offset is not None:
@@ -35,6 +36,9 @@ async def read_all(server):
                     assert len(content) == entry['size'] and hashlib.sha256(content).hexdigest() == entry['sha256']
                     if entry.get('kind') == 'external_artifact':
                         external[entry['uri']] = bytes(content)
+                        expected_tools.add("query")
+                    if entry['uri'].startswith(("context/", "packet/")):
+                        expected_tools.add("outline")
                 offset = page['next_offset']
-            assert tools == (['list', 'query', 'read'] if external else ['list', 'read'])
+            assert tools == sorted(expected_tools)
             return external

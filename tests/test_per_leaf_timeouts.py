@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -216,7 +217,10 @@ def test_parallel_native_leaves_keep_reserved_deadlines_and_timeout_sources(stat
     executable = tmp_path / "codex"
     executable.write_text(f"#!{sys.executable}\n" + """
 import json, pathlib, sys, time
-sys.stdin.read()
+prompt = sys.stdin.read()
+seconds, deadline = prompt.splitlines()[-1].split()
+assert seconds.startswith("effective_leaf_seconds=") and 0 < float(seconds.split("=")[1]) <= 30
+assert deadline.startswith("deadline_utc=") and deadline.endswith("Z")
 time.sleep(3.5)
 output = pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1])
 output.write_text(json.dumps({"summary": "Reviewed", "decision": "approve", "artifacts": {"response": "Checked"}}))
@@ -278,6 +282,8 @@ def test_retry_failed_renews_leaf_window_within_remaining_run_budget(state, leaf
 
     def runner(request):
         seen.append(request["hard_timeout_seconds"])
+        assert request["effective_leaf_seconds"] == seen[-1]
+        assert datetime.fromisoformat(request["deadline_utc"]).timestamp() == tick[0] + seen[-1]
         tick[0] += 5
         return {"status": "failed", "error": "interrupted"}
 

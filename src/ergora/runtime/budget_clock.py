@@ -1,14 +1,50 @@
 """Same-boot UTC and elapsed deadlines shared by task and training budgets."""
 
+import math
 import re
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 MAX_AGENT_WALL_SECONDS = 86_400
 
 FIELDS = ('authorized_at', 'deadline_at', 'boot_id', 'boottime_ns')
+
+
+@dataclass(frozen=True)
+class LeafClock:
+    """Runtime projection of an already bounded attempt. Never used to authorize work."""
+
+    effective_leaf_seconds: float
+    deadline_monotonic: float
+    deadline_utc: str
+
+    @classmethod
+    def sample(cls, seconds: float, tick: float, epoch: float) -> "LeafClock":
+        utc = datetime.fromtimestamp(epoch + seconds, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        return cls(seconds, tick + seconds, utc)
+
+    def framing(self) -> str:
+        return f"\n\nClock at invocation after preparation\neffective_leaf_seconds={self.effective_leaf_seconds:.3f} deadline_utc={self.deadline_utc}"
+
+    def arguments(self) -> list[str]:
+        return ["--clock", str(self.effective_leaf_seconds), str(self.deadline_monotonic), self.deadline_utc]
+
+    @classmethod
+    def parse(cls, args: list[str]) -> "LeafClock | None":
+        if not args:
+            return None
+        if len(args) == 4 and args[0] == "--clock" and all(isinstance(arg, str) and len(arg) <= 32 for arg in args):
+            seconds, deadline = float(args[1]), float(args[2])
+            if (0 < seconds <= MAX_AGENT_WALL_SECONDS and math.isfinite(deadline) and args[3].endswith("Z")
+                    and datetime.fromisoformat(args[3]).tzinfo == UTC):
+                return cls(seconds, deadline, args[3])
+        raise ValueError("Invalid Task MCP launcher clock")
+
+
+LEAF_CLOCK_FRAMING_BYTES = len(LeafClock.sample(MAX_AGENT_WALL_SECONDS, 0, 0).framing())
 
 
 def _clock() -> tuple[str, int]:

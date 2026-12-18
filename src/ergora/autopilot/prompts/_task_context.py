@@ -261,7 +261,7 @@ def _operator_evidence_lines(
         item for item in _grants.spilled_evidence(run["initial_context"])
         if _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=active)
     ]:
-        lines.extend(["", "Oversized Operator Evidence (read/query by URI through task-mcp):"])
+        lines.extend(["", "Oversized Operator Evidence (Task MCP read by URI for text, query for compatible external artifacts):"])
         for item in spilled:
             lines.append(
                 f"- {item['name']}: uri={item['uri']} bytes={item['size']} "

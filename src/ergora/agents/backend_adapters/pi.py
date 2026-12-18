@@ -326,7 +326,7 @@ class PiBackend(AgentBackend):
         argv += ["--provider", provider, "--model", model]
         if "effort" in self.binding:
             argv += ["--thinking", self.binding["effort"]]
-        return argv, request.prompt
+        return argv, request.user_message
 
     def cleanup_invocation(self, request: Invocation) -> None:
         if directory := self._directories.get(request.protocol):

@@ -266,9 +266,26 @@ class ResourceView:
             entry["selector"] = selector
         return entry
 
-    def _symbols(self, path: str) -> tuple[str, list[dict]]:
-        if not isinstance(path, str) or path not in self.repo_files:
-            raise ValueError("Structural navigation requires an authorized frozen repo/ file")
+    def _symbols(self, path: str, *, for_read: bool = False) -> tuple[str, list[dict]]:
+        if not isinstance(path, str):
+            raise ValueError("Expected a resource URI")
+        if path in self.packet_files:
+            entry = self.packet_files[path]
+            if entry["size"] > mcp_resources._MAX_OUTLINE_BYTES:
+                raise ValueError("Packet file exceeds outline limit. Use line ranges.")
+            return self._cached_declarations(self._content(path), entry["size"], entry["sha256"], path.endswith((".py", ".pyi")))
+        if path in self.external and path.startswith("context/"):
+            resource = self.external[path]
+            source = resource.handle["provenance"].get("source")
+            size = resource.handle["size_bytes"]
+            python = isinstance(source, str) and source.endswith((".py", ".pyi"))
+            if for_read and not python:
+                raise ValueError("Context symbol reads require a sealed Python file")
+            if size > mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES:
+                raise ValueError("Context file exceeds outline limit. Use line ranges.")
+            return self._cached_declarations(resource, size, resource.handle["sha256"], python and size <= mcp_resources._MAX_OUTLINE_BYTES)
+        if path not in self.repo_files:
+            raise ValueError("Structural navigation requires an authorized frozen repo/ file, packet/ file or context/ file")
         resource = mcp_resources.repo_resource(self.contents, path)
         if resource.size > mcp_resources._MAX_OUTLINE_BYTES:
             raise ValueError("File exceeds outline limit. Use grep and line ranges.")
@@ -306,24 +323,9 @@ class ResourceView:
             part.isidentifier() for part in symbol.split(".")
         ):
             raise ValueError("Expected a qualified symbol name")
-        if path in self.packet_files:
-            entry = self.packet_files[path]
-            if entry["size"] > mcp_resources._MAX_OUTLINE_BYTES:
-                raise ValueError("Packet file exceeds outline limit. Use line ranges.")
-            _, rows = self._cached_declarations(self._content(path), entry["size"], entry["sha256"], path.endswith((".py", ".pyi")))
-        elif path in self.external and path.startswith("context/"):
-            resource = self.external[path]
-            source = resource.handle["provenance"].get("source")
-            size = resource.handle["size_bytes"]
-            if not isinstance(source, str) or not source.endswith((".py", ".pyi")) or size > mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES:
-                raise ValueError("Context symbol reads require a sealed Python file")
-            _, rows = self._cached_declarations(resource, size, resource.handle["sha256"], size <= mcp_resources._MAX_OUTLINE_BYTES)
-        else:
-            _, rows = self._symbols(path)
+        _, rows = self._symbols(path, for_read=True)
         matches = [row for row in rows if row["name"] == symbol or row["name"].rsplit(".", 1)[-1] == symbol]
         if not matches:
-            if path in self.external:
-                raise ValueError("Unknown context symbol. Use the context preview or read(start_line=...).")
             raise ValueError("Unknown symbol. Call outline(path) to inspect declarations.")
         if len(matches) != 1:
             raise ValueError("Ambiguous symbol. Use a unique qualified name or explicit line range.")

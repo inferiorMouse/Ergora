@@ -258,7 +258,7 @@ class DeepSeekHarnessBackend(AgentBackend):
         return policy
 
     def command(self, request: Invocation) -> tuple[list[str], str]:
-        document = {"binding": self.binding, "prompt": request.prompt, "cwd": str(request.cwd),
+        document = {"binding": self.binding, "prompt": request.user_message, "cwd": str(request.cwd),
                     "schema": request.schema, "mode": request.mode, "task_mcp": request.task_mcp}
         if request.task_mcp is not None:
             document["task_tools"] = request.task_tools
@@ -385,7 +385,7 @@ class DeepSeekCliBackend(HeadlessCliBackend):
         return _sdk_metrics(samples)
 
     def command(self, request: Invocation) -> tuple[list[str], str]:
-        prompt = request.prompt
+        prompt = request.user_message
         if request.schema is not None:
             prompt += ("\n\nReturn only the final JSON object, without Markdown, matching this JSON Schema:\n"
                        + json.dumps(request.schema, ensure_ascii=False))

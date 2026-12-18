@@ -363,6 +363,8 @@ def test_short_config_auto_propose_independent_review_loop_and_final_acceptance(
     assert run["round"] == 2
     assert len(run["round_history"]) == 1
     assert any("Need baseline variance bars" in item["note"] for item in run["feedback_notes"])
+    assert all(0 < req["effective_leaf_seconds"] <= req["hard_timeout_seconds"] and req["deadline_utc"].endswith("Z")
+               for req in calls)
     review_prompt = next(req["task_text"] for req in calls if req["leaf"]["role"] == "reviewer")
     assert "Custom fixture response" in review_prompt
     assert "result_sha256=" not in review_prompt

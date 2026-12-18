@@ -40,6 +40,7 @@ from ergora.configuration.catalog import (
 )
 from ergora.definitions import agents as agent_definitions
 from ergora.evidence import agent_sources
+from ergora.runtime.budget_clock import LeafClock
 from ergora.runtime.process import processes
 from ergora.storage.assets import is_link, write_atomic_bytes
 
@@ -989,7 +990,7 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
            schema: dict | None = None, *, env: dict | None = None,
            codex_options: list[str] | None = None, codex_bin: str = "codex", supervised: bool = False,
            codex_config: str | Path | None = None, mode: str = "native", task_mcp: dict | None = None,
-           lock_fd: int | None = None,
+           lock_fd: int | None = None, leaf_clock: LeafClock | None = None,
            session: dict | None = None, stop_requested=None, record_lifecycle: bool = False,
            deadline: float | None = None, on_start=None, observe_direct_child_start: bool = False,
            launch_prefix: list[str] | None = None, payload_executable: tuple[int, int] | None = None,
@@ -1015,7 +1016,7 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
         (protocol / "schema.json").write_text(json.dumps(schema), encoding="utf-8", newline="\n")
     if binding.get("reasoning_effort") == "persistent" and inactivity_timeout is None and not supervised:
         inactivity_timeout = timeout
-    request = Invocation(role, prompt, cwd, protocol, timeout, schema, mode, task_mcp, session)
+    request = Invocation(role, prompt, cwd, protocol, timeout, schema, mode, task_mcp, session, leaf_clock)
     outcome = None
     try:
         outcome = _invoke_body(

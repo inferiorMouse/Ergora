@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -103,11 +104,14 @@ def test_standalone_wall_and_default_inactivity_survive_monotonic_rounding(prepa
     started = math.nextafter(3996.0, -math.inf)
     assert math.ceil((started + 3600) - started) == 3601
     ticks = [started]
-    monkeypatch.setattr(agent_runs, "time", SimpleNamespace(monotonic=lambda: ticks[0]))
+    monkeypatch.setattr(agent_runs, "time", SimpleNamespace(monotonic=lambda: ticks[0], time=lambda: ticks[0]))
     windows = []
 
     def invoke(binding, role, prompt, cwd, output, timeout, schema, **options):
         windows.append((timeout, options["deadline"], options["inactivity_timeout"]))
+        clock = options["leaf_clock"]
+        assert clock.effective_leaf_seconds == pytest.approx(timeout)
+        assert datetime.fromisoformat(clock.deadline_utc).timestamp() == pytest.approx(options["deadline"])
         ticks[0] = options["deadline"]
         return {"status": "succeeded", "returncode": 0}
 
@@ -3480,7 +3484,11 @@ def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_to
         assert running["status"] == "running" and running["binding"]["tool"] == backend
         assert workflows.inspect_input(Path(running["input_path"]))["digest"] == original["digest"]
         assert cwd not in (repo, source) and not list(cwd.iterdir())
-        assert stdin.encode() == (source / "prompt.txt").read_bytes() and timeout == 15
+        compiled, marker, clock = stdin.rpartition("\n\nClock at invocation after preparation\n")
+        assert marker and compiled.encode() == (source / "prompt.txt").read_bytes() and timeout == 15
+        seconds, deadline = clock.split()
+        assert 0 < float(seconds.removeprefix("effective_leaf_seconds=")) <= timeout
+        assert datetime.fromisoformat(deadline.removeprefix("deadline_utc=")).tzinfo == UTC
         assert "must-not-run" not in str(argv) and "danger-full-access" not in argv
         if backend == "codex":
             settings = dict(argv[i + 1].split("=", 1) for i, item in enumerate(argv) if item == "-c")

@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import wraps
@@ -20,25 +21,28 @@ import ergora.agents.mcp.view as mcp_view
 from ergora.agents.repository import git_blobs, git_proxy
 from ergora.evidence import mcp_cleanup
 from ergora.identity import canonical_sha256
+from ergora.runtime.budget_clock import LeafClock
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, QueryAdapter, QueryTarget
 
 
-def launch(scope: dict, audit: Path) -> dict:
-    return {"command": sys.executable, "args": ["-I", "-B", "-m", "ergora.agents.mcp.server", scope["path"], scope["sha256"], str(audit)]}
+def launch(scope: dict, audit: Path, *, clock: LeafClock | None = None) -> dict:
+    args = ["-I", "-B", "-m", "ergora.agents.mcp.server"]
+    if clock is not None:
+        args.extend(clock.arguments())
+    return {"command": sys.executable, "args": [*args, scope["path"], scope["sha256"], str(audit)]}
 
 
 _LIST_TOOL_DESCRIPTION = (
     "List read-only resources. Omit path for all or supply a virtual directory. "
     "Entries with inlined_in_prompt=true are already in the prompt. "
     "Entries with optional_reference=true are on-demand Skill reference cards; read only those relevant to the task. "
-    "When attached, list experiments/ by round and measurement for authorized evidence. "
     "Use max_entries=1–100 and offset=next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
 )
 _READ_TOOL_DESCRIPTION = (
     "Read a scoped resource by virtual URI or exact operator-evidence selector "
     "(e.g. operator-evidence/0001). Use inlined_in_prompt=false entries for Skill attachments, "
     "on-demand optional_reference=true Skill references, frozen operator evidence, and spilled upstream outputs. "
-    "Prefer line-native reading with 1-based "
+    "Read ordinary text and Markdown attachments here by path. Prefer line-native reading with 1-based "
     "start_line/end_line (mutually exclusive with offset); text pages snap to complete lines and return "
     "start_line, end_line, total_lines, next_line, and eof. "
     "Paginate with start_line=next_line, or offset=next_offset whenever eof=false and next_line is null "
@@ -79,7 +83,8 @@ class _GrepArguments:
 
 @dataclass(kw_only=True)
 class _QueryArguments:
-    """Query a listed external artifact by uri.
+    """Query a listed external_artifact by uri, using a compatible raw or indexed target.
+    For ordinary text and Markdown attachments use read(path=...) directly.
     For sqlite_ro, query is one read-only SQL string with optional params (array or object).
     For structured_filter, query is a JSON object with inline values and no params.
     Use {"mode":"lines"}, {"mode":"regex","pattern":"..."} or
@@ -118,7 +123,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)  # pyright: ignore[reportCallIssue]
 
     has_repo = "repo_view" in view.document
-    if view.document["tools"] != mcp_scope.scope_tools(view.external, view.document.get("repo_view")):
+    if view.document["tools"] != mcp_scope.scope_tools(view.external | view.packet_files, view.document.get("repo_view")):
         raise ValueError("Task MCP tool inventory differs from the current grant")
 
     has_context = any(uri.startswith("context/") for uri in view.external)
@@ -133,16 +138,20 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     description = _read_tool_description(view.max_response_bytes)
     if symbol_roots:
         description += f" Use symbol (e.g. Class.method) for Python files under {', '.join(symbol_roots)} with absolute lines or a byte offset."
-        if has_repo:
-            description += " Find repo/ symbols with outline."
+        description += " Find symbols with outline."
         description += " Repeat symbol with next_line or next_offset while truncated=true. eof refers to the entire file."
-    server.add_tool(_client_errors(view.list), name="list", description=_LIST_TOOL_DESCRIPTION, annotations=annotations)
+    listing = _LIST_TOOL_DESCRIPTION
+    if view.experiments.descriptor is not None:
+        listing += " List experiments/ by round and measurement for authorized evidence."
+    server.add_tool(_client_errors(view.list), name="list", description=listing, annotations=annotations)
     server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
-    if has_repo:
+    if symbol_roots:
         server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations,
-                        description="Pass a frozen repo/ file path to page declarations with qualified names and line spans. "
+                        description=f"Page declarations in {', '.join(symbol_roots)} files by path. "
+                                    "Returns qualified names and line spans. "
                                     "Lexical results cover one line. Continue with offset=next_offset. No delivery credit.")
 
+    if has_repo:
         @wraps(_GrepArguments)
         def grep_resource(**arguments):
             return view.grep(**arguments)
@@ -309,14 +318,35 @@ def _loop_sigterm_cancel(lifetime):
                         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 
 
-async def _serve_stdio(view, writer):
+def _clock_notice(clock: LeafClock) -> tuple[float, dict]:
+    remaining = clock.deadline_monotonic - time.monotonic()
+    delay = remaining - min(clock.effective_leaf_seconds / 5, 180.0)
+    return delay, {"remaining_seconds": max(0, round(remaining, 3)), "deadline_utc": clock.deadline_utc}
+
+
+async def _notify_clock(session, clock: LeafClock) -> None:
+    import anyio
+
+    delay, notice = _clock_notice(clock)
+    while delay > 0:
+        await asyncio.sleep(delay)
+        delay, notice = _clock_notice(clock)
+    with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
+        await session.send_log_message("info", notice)
+
+
+async def _serve_stdio(view, writer, clock: LeafClock | None = None):
     import anyio
     from mcp.server.stdio import stdio_server
 
     async def observe(ctx, call_next):
+        nonlocal clock
         if writer.exhausted:
             raise ValueError("Task MCP audit capacity reached")
         result = await call_next(ctx)
+        if clock is not None and ctx.method == "notifications/initialized":
+            notices.start_soon(_notify_clock, ctx.session, clock)
+            clock = None
         if ctx.method in ("initialize", "tools/list", "tools/call"):
             payload = result.model_dump(mode="json", by_alias=True) if hasattr(result, "model_dump") else result
             fields = {"method": ctx.method, "protocol_version": ctx.protocol_version,
@@ -331,15 +361,26 @@ async def _serve_stdio(view, writer):
             except _AuditCapacityReached:
                 lifetime.cancel()
                 raise
+            # Handshake-free clients have no standalone notification channel.
+            if clock is not None and ctx.method == "tools/call":
+                delay, notice = _clock_notice(clock)
+                if delay <= 0:
+                    payload.setdefault("_meta", {})["ergora/clock"] = notice
+                    clock = None
+                    return payload
         return result
 
     server = _build_server(view, observe)._lowlevel_server
     with anyio.CancelScope() as lifetime, _loop_sigterm_cancel(lifetime):
         async with aclosing(_stdin_lines()) as lines, stdio_server(stdin=cast(Any, lines)) as (requests, responses):
-            await server.run(requests, responses, server.create_initialization_options())
+            async with anyio.create_task_group() as notices:
+                try:
+                    await server.run(requests, responses, server.create_initialization_options())
+                finally:
+                    notices.cancel_scope.cancel()
 
 
-def serve(path: Path, digest: str, audit: Path) -> None:
+def serve(path: Path, digest: str, audit: Path, clock: LeafClock | None = None) -> None:
     # -I ignores Python path/user-site injection before module execution. This
     # service has no credentials and never passes inference environment to MCP.
     environment = {key: value for key, value in os.environ.items() if key in (
@@ -365,7 +406,7 @@ def serve(path: Path, digest: str, audit: Path) -> None:
                 try:
                     with suppress(_GracefulShutdown):
                         writer.record(event="started", identity=process_identity.identity(os.getpid()), environment_keys=sorted(os.environ))
-                        anyio.run(_serve_stdio, view, writer)
+                        anyio.run(_serve_stdio, view, writer, clock)
                 finally:
                     if stream.tell():
                         if _can_manage_sigterm():
@@ -470,6 +511,6 @@ async def probe(configuration: dict, stderr: Path, *, stop_requested=None, remai
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        raise SystemExit("Usage: python -m ergora.agents.mcp.server SCOPE SHA256 AUDIT")
-    serve(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+    if len(sys.argv) not in (4, 8):
+        raise SystemExit("Usage: python -m ergora.agents.mcp.server [--clock SECONDS DEADLINE UTC] SCOPE SHA256 AUDIT")
+    serve(Path(sys.argv[-3]), sys.argv[-2], Path(sys.argv[-1]), LeafClock.parse(sys.argv[1:-3]))
