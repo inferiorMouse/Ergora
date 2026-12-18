@@ -71,15 +71,6 @@ def test_catalog_closes_over_shipped_definitions_and_installs_idempotently(tmp_p
     for kind in ('agent', 'workflow'):
         published = {ref['id'] for recipe in recipes for ref in recipe[f'{kind}s']}
         root = _PRESETS_ROOT / f'{kind}s'
-        if kind == 'agent':
-            from fixtures.workflow_support import install_trial_control
-
-            assert 'ergora-experiment-designer' not in published
-            control = install_trial_control(state, tmp_path)
-            manifest = _manifest(state, control, tmp_path / 'control')
-            composition = workflows.inspect_manifest(manifest, material=True)['composition']
-            assert composition['trial_roles']['planner'] == 'root/plan'
-            published.update(leaf['ref']['id'] for leaf in composition['instances'] if leaf['kind'] == 'agent')
         assert {path.name for path in root.iterdir() if path.is_dir()} == published
         assert set(root.rglob(f'{kind}.json')) == {root / name / f'{kind}.json' for name in published}
 
@@ -165,7 +156,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
         for ref in old[preset_name][kind]
         if ref['id'] != 'ergora-blind-optimization-proposer'
     }
-    affected.update({Path('presets.json'), Path('agents/ergora-experiment-designer/agent.json')})
+    affected.add(Path('presets.json'))
     assert all(path.as_posix() in report for path in affected)
     assert _preset_bytes(tree) == dirty
     _sync_presets('--write', *args)

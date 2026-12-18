@@ -3912,8 +3912,7 @@ def test_unsuccessful_calls_are_visible_in_cli_and_durable_record(prepared, monk
 
 
 def _flow_map_proposal(state, directory):
-    from fixtures.autopilot_support import analysis_agent
-    from fixtures.workflow_support import leaf
+    from fixtures.workflow_support import analysis_agent, leaf
 
     installed = workflows.install_preset(state, 'training-optimization-loop')
     planner, reviewer = analysis_agent(state, directory, 'experiment-planner'), installed['agents'][-1]

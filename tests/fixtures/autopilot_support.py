@@ -155,23 +155,6 @@ def write_stub_cli(bin_dir: Path, name: str, body: str) -> Path:
     return path
 
 
-def analysis_agent(state: State, stage: Path, role: str) -> dict:
-    """Keep the mixed backend and role constraints independent of the bundled catalog."""
-    source = stage / role
-    source.mkdir(parents=True, exist_ok=True)
-    backend = ({"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"}
-               if role == "performance-analyst" else
-               {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"})
-    text = b"Trace the supplied workload."
-    (source / "instructions.md").write_bytes(text)
-    doc = {"schema_version": 1, "id": "test-" + role, "version": "1.0.0", "description": "Trace training",
-           "roles": [role], "specialties": ["analysis"], "backend": backend, "invocation_minimum": backend,
-           "resources": [{"id": "method", "kind": "instructions", "path": "instructions.md",
-                          "sha256": hashlib.sha256(text).hexdigest()}]}
-    (source / "agent.json").write_text(json.dumps(doc))
-    return workflow_support.ref(agents.import_bundle(state, source), "agent")
-
-
 def install_reader(state: State, stage: Path, node: str) -> str:
     """Publish one read-only role with workspace read access for scoped-input tests."""
     identity = "test-reader-" + node
@@ -179,7 +162,7 @@ def install_reader(state: State, stage: Path, node: str) -> str:
         preset = "evidence-report" if node == "author" else "training-optimization-loop"
         role = {"plan": "experiment-planner", "review": "reviewer", "author": "inspector"}[node]
         agents = workflows.install_preset(state, preset)["agents"]
-        reader = analysis_agent(state, stage, role) if node == "plan" else agents[-1]
+        reader = workflow_support.analysis_agent(state, stage, role) if node == "plan" else agents[-1]
         leaf = {**workflow_support.leaf(node, reader), "role": role}
         doc = workflow_support.definition(identity, [leaf])
         workflows.import_bundle(state, workflow_support.write_bundle(stage / identity, doc))
@@ -211,7 +194,7 @@ def install_benchmark(state: State, stage: Path, capability: str = "job.local", 
                       names=("benchmark", "plan", "review", "benchmark-request"), expose_plan=False) -> dict:
     measure, design, audit, port = names
     loop = workflows.install_preset(state, "training-optimization-loop")
-    planner, reviewer = analysis_agent(state, stage, "experiment-planner"), loop["agents"][-1]
+    planner, reviewer = workflow_support.analysis_agent(state, stage, "experiment-planner"), loop["agents"][-1]
     job = {"id": measure, "operation": "tool", "capability": capability,
            "depends_on": [], "inputs": {"request": {"input": port}}}
     plan = {**workflow_support.leaf(design, planner), "role": "experiment-planner", "depends_on": [measure]}
@@ -228,7 +211,7 @@ def install_benchmark(state: State, stage: Path, capability: str = "job.local", 
 
 def install_flow_workflow(state: State, stage: Path, *, reviewed: bool = False) -> str:
     """Keep the nested flow/map address for prompt and checkpoint tests."""
-    flow = workflow_support.leaf("map", analysis_agent(state, stage, "performance-analyst"))
+    flow = workflow_support.leaf("map", workflow_support.analysis_agent(state, stage, "performance-analyst"))
     flow["role"] = "performance-analyst"
     inner = workflow_support.definition("test-map-only", [flow])
     installed = workflows.import_bundle(state, workflow_support.write_bundle(stage / inner["id"], inner))
@@ -252,8 +235,8 @@ def install_training_dag(state: State, stage: Path, *, require_flow_map: bool = 
 
     loop = workflows.install_preset(state, "training-optimization-loop")
     readers = {item["id"]: item for item in loop["agents"]}
-    flow_agent = analysis_agent(state, stage, "performance-analyst")
-    kernel_agent = analysis_agent(state, stage, "kernel-tuner")
+    flow_agent = workflow_support.analysis_agent(state, stage, "performance-analyst")
+    kernel_agent = workflow_support.analysis_agent(state, stage, "kernel-tuner")
 
     def publish(document: dict) -> dict:
         source = workflow_support.write_bundle(stage / f"{document['id']}-{document['version']}", document)
@@ -267,7 +250,7 @@ def install_training_dag(state: State, stage: Path, *, require_flow_map: bool = 
     )
     flow_root = publish(flow_doc)
 
-    design = workflow_support.leaf("design", analysis_agent(state, stage, "experiment-planner"))
+    design = workflow_support.leaf("design", workflow_support.analysis_agent(state, stage, "experiment-planner"))
     design["role"] = "experiment-planner"
     profile = workflow_support.leaf("profile", flow_agent)
     profile["role"] = "performance-analyst"

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from fixtures import workflow_support as wf
-from fixtures.autopilot_support import ForgeHost, analysis_agent, install_training_dag
+from fixtures.autopilot_support import ForgeHost, install_training_dag
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.review_support import install_review_fork
 
@@ -122,7 +122,7 @@ def test_only_effective_authority_and_obligations_are_preserved(revision, tmp_pa
 
 def test_analyst_cannot_drop_or_transfer_a_required_flow_map(base, tmp_path):
     state, _, _ = base
-    analyst = analysis_agent(state, tmp_path, "performance-analyst")
+    analyst = wf.analysis_agent(state, tmp_path, "performance-analyst")
     profile = {**wf.leaf("profile", analyst), "role": "performance-analyst", "required_flow_map": "flow"}
     other = {**wf.leaf("other", analyst), "role": "performance-analyst"}
     doc = wf.definition("training", [other, profile])

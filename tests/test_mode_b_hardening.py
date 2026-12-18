@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
-    analysis_agent,
     install_reader,
     measure_request,
     measurement_check,
@@ -2027,7 +2026,7 @@ def test_repeated_waits_reuse_original_grants_and_reject_wrong_operation_or_sele
     state, repo, config = campaign
     config.update(workflow="dev-loop", budget={"max_rounds": 1})
     if custom_writer:
-        inspector = analysis_agent(state, tmp_path, "inspector")
+        inspector = workflow_support.analysis_agent(state, tmp_path, "inspector")
         _, reviewer = workflows.install_preset(state, "dev-loop")["agents"]
         permissions = {**workflow_support.READ, "write": ["workspace"], "shell": True}
         definition = workflow_support.definition("custom-inspection", [

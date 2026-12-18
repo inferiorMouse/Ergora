@@ -82,7 +82,7 @@ ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 -
 | 预设族 | 真实仓库冻结输入 | 核心评分维度与对照臂 |
 |---|---|---|
 | `engineering-review` | 含跨文件与守卫缺陷的历史 PR、干净对照组以及同一冻结仓库视图下的大型多文件 PR | 分别统计**唯一关键缺陷召回率**、**干净对照误报率**与**跨叶重复率**；对比完整多叶、精简全视角透镜与单 Agent 挑战者。 |
-| `training-optimization-loop` | 真实训练仓库优化前的历史时间回溯快照与基线 trace（屏蔽后续提交与报告） | 盲评首轮推荐实验的合法性、目标可达性、可证伪性与决策价值，覆盖完整多叶、瘦身多叶、**2 叶（设计者 + 独立审查者）**（直接向设计者投递冻结任务包、仓库视图与原始 trace，并显式声明 `review_stage: proposal-readiness`）与单 Agent 挑战者；吞吐或 MFU 结论须由独立同口径 GPU 实跑验证。 |
+| `training-optimization-loop` | 真实训练仓库优化前的历史时间回溯快照与基线 trace（屏蔽后续提交与报告） | 将内置的 `execute` → `review` 工作流与单 Agent 挑战者对比。将冻结任务包、仓库视图和原始 trace 直接交给执行者。设置 `review_stage: proposal-readiness`，盲评首轮实验提案的合法性、目标可达性、可证伪性与决策价值。吞吐或 MFU 结论须由独立同口径 GPU 实跑验证。 |
 | `ergora-training-flow-map` | 多模块真实训练仓库的冻结提交 | 对比单 Agent 挑战者，核查文件/符号准确度、真实运行时路径解析以及零臆造调用链。 |
 | `evidence-report` | 杂乱的真实遥测数据包，外加 1 个冻结诊断模式用例（`--leaf-skill root/author=ergora-root-cause-diagnosis`） | 对比单 Agent 挑战者，核查来源忠实度、拒绝在无证伪探针时背书未测修复以及确定性报告契约。 |
 | `ergora-optimization-report` | 包含混合改动、`exploratory` 采样计时与失败分支的多轮优化日志 | 对比单 Agent 挑战者，核查归因诚实度（组合与单点、无采样与有采样分离）及失败/噪声记录保留度。 |

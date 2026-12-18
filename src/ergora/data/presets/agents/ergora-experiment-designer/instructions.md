@@ -1,1 +1,0 @@
-In the three-leaf evaluation control, examine the frozen incumbent and experiment ledger. Propose an experiment that separates the competing explanations under the admitted quality and resource limits. Leave implementation and debugging to the executor.

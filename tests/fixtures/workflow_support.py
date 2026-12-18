@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -29,13 +29,29 @@ def ref(document: dict, kind: str) -> dict:
     }
 
 
+def analysis_agent(state: State, stage: Path, role: str) -> dict:
+    """Keep the mixed backend and role constraints independent of the bundled catalog."""
+    source = stage / role
+    source.mkdir(parents=True, exist_ok=True)
+    backend = ({"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"}
+               if role == "performance-analyst" else
+               {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"})
+    text = b"Trace the supplied workload."
+    (source / "instructions.md").write_bytes(text)
+    doc = {"schema_version": 1, "id": "test-" + role, "version": "1.0.0", "description": "Trace training",
+           "roles": [role], "specialties": ["analysis"], "backend": backend, "invocation_minimum": backend,
+           "resources": [{"id": "method", "kind": "instructions", "path": "instructions.md",
+                          "sha256": hashlib.sha256(text).hexdigest()}]}
+    (source / "agent.json").write_text(json.dumps(doc))
+    return ref(agent_definitions.import_bundle(state, source), "agent")
+
+
 def trial_control_agents(state: State) -> tuple[dict, dict, dict]:
-    """Pin the evaluation-only designer alongside exactly the shipped writer and reviewer."""
+    """Pair a test planner with the shipped executor and reviewer for custom workflows."""
     writer, reviewer = workflows.install_preset(state, "training-optimization-loop")["agents"]
-    with ExitStack() as stack:
-        designer, = workflows._PresetBundles(stack).resolve("agent", ["ergora-experiment-designer"])
-        installed = agent_definitions.library(state.root).import_bundle(Path(designer["path"]), expected_digest=designer["digest"])
-    return ref(installed, "agent"), writer, reviewer
+    with TemporaryDirectory(dir=state.root) as stage:
+        planner = analysis_agent(state, Path(stage), "experiment-planner")
+    return planner, writer, reviewer
 
 
 def install_trial_control(state: State, stage: Path) -> dict:

@@ -51,7 +51,7 @@ One role can have multiple members, and multiple templates can reference one def
 |---|---|---|
 |Repository governance|Repository inventory executor, documentation/test executor, overall structure reviewer, requirements coverage reviewer|Inventory/migration materials, module design, and old behavior coverage each have an owner; governance tasks do not run GPU specialists by default.|
 |Large changes|Executors assigned by work unit, API compatibility reviewer, architecture reviewer, optional progress supervisor|Work is assigned by approved scope and DAG, collecting compatibility/structural findings; the supervisor advises rather than replacing trusted integration.|
-|Training optimization|Experiment designer, kernel/CUDA/Triton specialist, measurement analyst, correctness/reproducibility reviewer|Specialist configuration may select source-checked Skills such as KDA/KernelWiki; Forge native candidate generation and trusted runner/compare/gate still execute separately.|
+|Training optimization|Optimization executor, kernel/CUDA/Triton specialist, measurement analyst, correctness/reproducibility reviewer|Specialist configuration may select source-checked Skills such as KDA/KernelWiki; Forge native candidate generation and trusted runner/compare/gate still execute separately.|
 
 These are target compositions, not a released Agent library. First deliver a few definitions with actual consumers, then evaluate through task comparisons; do not give every Agent all installed Skills. Skills and context explicitly declared in parent templates are fully inherited by descendant calls under ADR0005; on-demand retrieval cannot replace the user's required full loading.
 

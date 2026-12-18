@@ -730,15 +730,12 @@ def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor
         run_admission.check_input(state, "demo-proj", source, mode="text-only", **{**route, "allow_provider_switch": False})
 
 
-def test_pi_experiment_designer_and_review_rotation_use_model_family_and_declared_floor():
-    agents_dir = DATA_ROOT / "presets" / "agents"
-    for name, effort in (("experiment-designer", "xhigh"), ("review-triage-reviewer", "xhigh")):
-        definition = json.loads((agents_dir / ("ergora-" + name) / "agent.json").read_bytes())
-        catalog.validate_agent_minimum({**BINDING, "effort": effort}, definition["invocation_minimum"],
-                                       allow_provider_switch=True)
-        with pytest.raises(ValueError, match="at least xhigh"):
-            catalog.validate_agent_minimum({**BINDING, "effort": "high"}, definition["invocation_minimum"],
-                                           allow_provider_switch=True)
+def test_pi_review_rotation_uses_model_family_and_declared_floor():
+    agent = DATA_ROOT / "presets" / "agents" / "ergora-review-triage-reviewer" / "agent.json"
+    minimum = json.loads(agent.read_bytes())["invocation_minimum"]
+    catalog.validate_agent_minimum({**BINDING, "effort": "xhigh"}, minimum, allow_provider_switch=True)
+    with pytest.raises(ValueError, match="at least xhigh"):
+        catalog.validate_agent_minimum({**BINDING, "effort": "high"}, minimum, allow_provider_switch=True)
     gpt = {"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"}
     graph = {"instances": [{"kind": "agent", "role": "reviewer", "path": f"root/{index}",
                             "backend_request": binding, "invocation_minimum": binding}
