@@ -3,7 +3,8 @@
 import hashlib
 import json
 import re
-from collections.abc import Callable, Collection
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -155,7 +156,7 @@ def _external_delivery(event: dict, resources: dict, experiments: mcp_resources.
 
 def _validate_git_object_repo_read(
     store: git_object_store._GitObjectStore,
-    objects: dict[str, tuple[str, int]],
+    objects: Mapping[str, tuple[str, int]],
     event: dict,
 ) -> None:
     if event.get("tool") != "read":
@@ -189,19 +190,13 @@ class _GitAuditVerifier:
     def __init__(self, repo: dict):
         self.repo = repo
         self._store: git_object_store._GitObjectStore | None = None
-        self._objects: dict[str, tuple[str, int]] | None = None
+        self._objects: Mapping[str, tuple[str, int]] | None = None
 
     def validate(self, event: dict) -> None:
         if self._objects is None:
-            paths, overlay = repo_views._validated_git_object_overlay_and_paths(self.repo)
             if self._store is None:
                 self._store = git_object_store._GitObjectStore(Path(self.repo["git_dir"]))
-            objects = self._store.index_objects(
-                self.repo["commit"], paths, overlay, self.repo["tree_sha"],
-            )
-            if git_blobs._git_inventory_sha256(objects) != self.repo.get("inventory_sha256"):
-                raise ValueError("Repository materialization inventory differs from its descriptor")
-            self._objects = objects
+            self._objects = repo_views.verified_git_index(self.repo, self._store)
         if self._store is None:
             raise RuntimeError("Git audit store is not initialized")
         if event["tool"] == "outline":
@@ -255,8 +250,8 @@ def _verify_snapshot_read(event: dict, files: dict, snapshots: dict, repo: dict 
         raise ValueError(f"{label} slice differs from its fixed scope")
 
 
-def _scoped_reads(scope: dict, events: list[dict]):
-    """Yield URI, attachment span, native output digest and positive byte count for verified reads."""
+def _scoped_read_events(scope: dict, events: list[dict]):
+    """Authenticate each successful read against its original grant and operation."""
     repo = scope.get("repo_view", {})
     snapshots: dict[str, mcp_resources._SnapshotResource] = {}
     experiments = mcp_resources.ExperimentResources(scope)
@@ -282,22 +277,30 @@ def _scoped_reads(scope: dict, events: list[dict]):
                     continue
             if _external_delivery(event, scope.get("external_artifacts", {}), experiments):
                 if event["tool"] == "read":
-                    read = event["read"]
-                    span = (read["offset"], read["offset"] + read["bytes"])
-                    yield read["uri"], span, event["operation"]["output_sha256"], read["bytes"]
+                    yield event
                 continue
             if (_verified_packet_read(event, scope.get("packet_files", {}), snapshots)
                     or _verified_repo_operation(event, git_verifier, repo_files, snapshots, repo)):
                 if event["tool"] == "read":
-                    # Repository reads need delivery proof but never count as attachment spans.
-                    yield event["read"]["uri"], None, event["operation"]["output_sha256"], event["read"]["bytes"]
+                    yield event
                 continue
-            if (delivered := validated_read_range(scope["files"], event)) is not None:
-                op = event.get("operation")
-                yield delivered[0], delivered[1], op.get("output_sha256") if isinstance(op, dict) else None, event["read"]["bytes"]
+            if validated_read_range(scope["files"], event) is not None:
+                yield event
     finally:
         if git_verifier is not None:
             git_verifier.close()
+
+
+def _span(read: dict) -> tuple[int, int]:
+    return read["offset"], read["offset"] + read["bytes"]
+
+
+def _scoped_reads(scope: dict, events: list[dict]):
+    for event in _scoped_read_events(scope, events):
+        read = event["read"]
+        # Repository and packet reads need delivery proof but never count as attachment spans.
+        span = None if read.get("kind") in ("repo_file", "packet_file") else _span(read)
+        yield read["uri"], span, (event.get("operation") or {}).get("output_sha256"), read["bytes"]
 
 
 INCOMPLETE_EVIDENCE_DELIVERY = "incomplete_evidence_delivery"
@@ -306,21 +309,35 @@ INCOMPLETE_EVIDENCE_DELIVERY = "incomplete_evidence_delivery"
 class IncompleteResourceCoverageError(ValueError):
     """Confirmed incomplete delivery of one or more mandatory scoped resources on an intact audit."""
 
-    def __init__(self, message: str, *, missing: list[dict[str, Any]]) -> None:
-        super().__init__(message)
-        self.missing = list(missing)
+    def __init__(self, gaps: list[tuple[str, int, list[tuple[int, int]]]]) -> None:
+        self.missing = [self._row(uri, size, _covered(spans)) for uri, size, spans in gaps]
+        self._gaps = gaps
+        super().__init__(self._message(self.missing[0]))
+
+    @staticmethod
+    def _row(uri: str, size: int, covered: int) -> dict[str, Any]:
+        return {"uri": uri, "size": size, "covered_bytes": covered, "missing_bytes": size - covered}
+
+    @staticmethod
+    def _message(first: dict) -> str:
+        return f"Required scoped resource was not completely read: {first['uri']} (missing {first['missing_bytes']} bytes)"
 
     def diagnostic(self) -> dict[str, Any]:
         return {"missing_resources": list(self.missing)}
 
+    def verified_failure(self, diagnostic: dict | None) -> dict:
+        """Authenticate the whole recorded diagnostic, including old receipts that measured the initial prefix."""
+        missing = self.missing
+        if canonical_sha256(diagnostic) != canonical_sha256(self.diagnostic()):
+            missing = [self._row(uri, size, spans[0][1] if spans and spans[0][0] == 0 else 0)
+                       for uri, size, spans in self._gaps]
+            if canonical_sha256(diagnostic) != canonical_sha256({"missing_resources": missing}):
+                raise ValueError("Host-validation failure differs from original result or audit")
+        return {"missing_resources": missing, "error": self._message(missing[0])}
 
-def _continuous_coverage_end(intervals: list[tuple[int, int]]) -> int:
-    end = 0
-    for start, finish in sorted(intervals):
-        if start > end:
-            break
-        end = max(end, finish)
-    return end
+
+def _covered(spans: list[tuple[int, int]]) -> int:
+    return sum(end - start for start, end in spans)
 
 
 def require_external_read(record: dict | None, artifact: dict, subject: str) -> None:
@@ -375,6 +392,101 @@ def _collect_verified_spans(
     return ranges, optional_ranges
 
 
+def _scope_events(scope: dict, audit: bytes) -> list[dict]:
+    events = mcp_cleanup.parse_audit_events(audit, "Native resource read audit")
+    if "run_id" in scope:
+        digest = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        if any(event.get("scope_sha256") != digest for event in events):
+            raise ValueError("Read receipt belongs to a different task scope")
+    return events
+
+
+def _read_meter(ranges):
+    spans = mcp_paging.merge_byte_spans([(start, end) for start, end in ranges if end > start])
+    total = _covered(ranges)
+    return spans, total, total - _covered(spans)
+
+
+def tool_bytes(audit: bytes) -> dict[str, int]:
+    """Meter a previously authenticated audit, including query output in the total only."""
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    total = repeated = 0
+    for event in mcp_cleanup.parse_audit_events(audit, "Tool metering"):
+        if event.get("method") != "tools/call" or event.get("success") is not True:
+            continue
+        if event.get("tool") == "read" and (read := event.get("read")):
+            ranges.setdefault(read["uri"], []).append(_span(read))
+        elif event.get("tool") == "query" and (query := event.get("receipt")):
+            total += query["output_bytes"]
+    for reads in ranges.values():
+        _, size, overlap = _read_meter(reads)
+        total += size
+        repeated += overlap
+    return {"tool_output_bytes": total, "repeated_read_bytes": repeated}
+
+
+def _delivery_basis(issued, matched):
+    if matched is None:
+        return "server_audit_only"
+    return "native_output_matched" if matched == issued else "uncorroborated_server_reads"
+
+
+def _resource_coverage(item, reads, matched):
+    issued, total, repeated = _read_meter(reads)
+    spans = issued if matched is None else _read_meter(matched)[0]
+    unmatched = [] if matched is None else mcp_paging.uncovered_spans(issued, spans)
+    gaps = mcp_paging.uncovered_spans([(0, item["size"])], spans)
+    unread = mcp_paging.bounded_unread([[a, b] for a, b in gaps])
+    server_bytes = total - repeated
+    native_bytes = None if matched is None else _covered(spans)
+    return {**item, "read_calls": len(reads), "server_issued_covered_bytes": server_bytes,
+            "native_matched_covered_bytes": native_bytes, "delivery_basis": _delivery_basis(server_bytes, native_bytes),
+            "spans": [[a, b] for a, b in spans], "uncorroborated_server_spans": [[a, b] for a, b in unmatched],
+            "unread_spans": unread, "unread_tail_coalesced": len(unread) < len(gaps),
+            "missing_bytes": item["size"] - _covered(spans), "repeated_read_bytes": repeated}
+
+
+def summarize_read_coverage(scope: dict, audit: bytes, *, delivered_output_digests: frozenset[str] | None = None) -> dict:
+    """Observe authenticated reads and explicit ingestion targets without enforcing delivery."""
+    events = _scope_events(scope, audit)
+    counts = Counter()
+    for event in events:
+        if event.get("method") == "tools/call" and event.get("success") is True:
+            tool = event.get("tool")
+            if not isinstance(tool, str) or ("tools" in scope and tool not in scope["tools"]):
+                raise ValueError("Tool audit differs from its fixed scope")
+            if tool != "read":
+                counts[tool] += 1
+    items, issued, matched = {}, {}, {}
+    for uri in mcp_resources.exhaustive_uris(scope):
+        if uri in scope["files"]:
+            handle = scope["files"][uri]
+            items[uri] = {"kind": "attachment", "size": handle["size"], "sha256": handle["sha256"]}
+        else:
+            handle = scope["external_artifacts"][uri]["handle"]
+            items[uri] = {"kind": "external_artifact", "size": handle["size_bytes"], "sha256": handle["sha256"]}
+    for event in _scoped_read_events(scope, events):
+        counts["read"] += 1
+        read = event["read"]
+        uri = read["uri"]
+        kind = "attachment" if uri in scope["files"] else read["kind"]
+        items[uri] = {"kind": kind, "size": read["size"], "sha256": read["sha256"]}
+        issued.setdefault(uri, []).append(_span(read))
+        digest = (event.get("operation") or {}).get("output_sha256")
+        if delivered_output_digests is not None and digest in delivered_output_digests:
+            matched.setdefault(uri, []).append(_span(read))
+    rows = {uri: _resource_coverage(items[uri], issued.get(uri, []),
+                                   None if delivered_output_digests is None else matched.get(uri, []))
+            for uri in sorted(items)}
+    totals = {k: sum(row[k] for row in rows.values())
+              for k in ("server_issued_covered_bytes", "missing_bytes", "repeated_read_bytes")}
+    native = None if delivered_output_digests is None else sum(row["native_matched_covered_bytes"] for row in rows.values())
+    return {"resources": rows, "resource_count": len(rows), "tool_counts": dict(counts),
+            "audit_capacity_reached": any(e.get("event") == "audit_capacity" for e in events),
+            "native_matched_covered_bytes": native, "delivery_basis": _delivery_basis(totals["server_issued_covered_bytes"], native),
+            **totals}
+
+
 def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delivery, strict_delivery: bool = True,
                     *, observed_uris: set[str] | None = None) -> tuple[dict, dict, dict]:
     required: dict[str, dict[str, Any]] = {}
@@ -390,13 +502,7 @@ def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delive
     for uri in exhaustive - scope["files"].keys():
         handle = scope["external_artifacts"][uri]["handle"]
         required[uri] = {"size": handle["size_bytes"], "sha256": handle["sha256"]}
-    scope_digest = (
-        hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        if "run_id" in scope else None
-    )
-    events = mcp_cleanup.parse_audit_events(audit, 'Native resource read audit')
-    if scope_digest is not None and any(event.get("scope_sha256") != scope_digest for event in events):
-        raise ValueError("Read receipt belongs to a different task scope")
+    events = _scope_events(scope, audit)
     ranges, optional_ranges = _collect_verified_spans(
         _scoped_reads(scope, events), required, optional_refs, delivered_output_digests, strict_delivery, observed_uris,
     )
@@ -404,7 +510,7 @@ def _verified_reads(scope: dict, audit: bytes, delivered_output_digests: _Delive
         uri: {
             'sha256': optional_refs[uri]['sha256'],
             'size': int(optional_refs[uri]['size']),
-            'read_bytes': sum(e - s for s, e in mcp_paging.merge_byte_spans(intervals)),
+            'read_bytes': _covered(mcp_paging.merge_byte_spans(intervals)),
         }
         for uri, intervals in sorted(optional_ranges.items())
     }
@@ -427,22 +533,18 @@ def verify_reads(scope: dict, audit: bytes, *, delivered_output_digests: frozens
     """
     required, ranges, optional_read = _verified_reads(scope, audit, delivered_output_digests, observed_uris=observed_uris)
     coverage = {}
-    missing: list[dict[str, Any]] = []
+    gaps = []
     exhaustive = mcp_resources.exhaustive_uris(scope)
     for uri in sorted(ranges):
         spans = mcp_paging.merge_byte_spans(ranges[uri])
         req_size = int(required[uri]['size'])
         if uri in exhaustive and (not spans or spans != [(0, req_size)]):
-            end = _continuous_coverage_end(spans)
-            missing.append(dict(uri=uri, size=req_size, covered_bytes=end, missing_bytes=max(0, req_size - end)))
+            gaps.append((uri, req_size, spans))
         elif spans:
             coverage[uri] = {'sha256': required[uri]['sha256'], 'size': req_size,
-                             'covered_bytes': sum(end - start for start, end in spans)}
-    if missing:
-        raise IncompleteResourceCoverageError(
-            f"Required scoped resource was not completely read: {missing[0]['uri']} (missing {missing[0]['missing_bytes']} bytes)",
-            missing=missing,
-        )
+                             'covered_bytes': _covered(spans)}
+    if gaps:
+        raise IncompleteResourceCoverageError(gaps)
     basis = ('Observed byte spans from intact native read responses matched to server receipts'
              if delivered_output_digests is not None else 'Observed byte spans from successful server reads')
     return {

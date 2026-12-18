@@ -13,6 +13,8 @@ from ergora.storage.state import State
 
 _FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired",
              "checkpoint_waiting", "budget_exhausted")
+ATTEMPT_EVENTS = frozenset(("leaf_dispatched", "leaf_completed", "leaf_failed"))
+INSPECTION_EVENTS = ATTEMPT_EVENTS.union(_FAILURES)
 PASSIVE_TAXONOMIES = {"guard_worked", "infra_external"}
 GROUPINGS = ("signature", "failure_kind", "node")
 WORKFLOW_FIELDS = ("workflow_id", "workflow_version", "workflow_root_digest", "workflow_unattributed")

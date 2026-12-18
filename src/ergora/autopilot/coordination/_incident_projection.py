@@ -248,15 +248,10 @@ def _optional_reads(state, run, receipts, path):
         attempt = receipt["agent_run_id"]
         view = next(v for v in (*run.get("round_history", []), run)
                     if v["node_states"][path]["last_run_id"] == attempt or attempt in v.get("sprint_attempts", {}))
-        delivery = run_delivery.verify_task_mcp_receipt(
-            state, run["project"], attempt, input_digest=receipt["input_digest"], instance=path,
+        yield from run_delivery.verified_optional_uris(
+            state, run["project"], attempt, receipt["scope_sha256"], input_digest=receipt["input_digest"], instance=path,
             parent_run_id=run["run_id"], dispatch_round=view["round"],
             grant_sha256=receipt["grant_sha256"])
-        if delivery["scope_sha256"] != receipt["scope_sha256"]:
-            raise ValueError("Indexed skill scope changed")
-        for uri, read in delivery["coverage"].get("optional_references_read", {}).items():
-            if read["read_bytes"] > 0:
-                yield uri
 
 
 def project_indexed_skills(result, state, run, receipts, interrupted):
@@ -332,6 +327,48 @@ def _attempts(result, receipts, failures, leaves):
     result["dispatched_leaves"] = sorted({a["node"] for a in attempts.values() if a.get("verified") and a.get("launched", True)})
 
 
+def _verify_partial_completions(verified, events):
+    """Bind each completed sibling to its journal pair, even before a final acceptance exists."""
+    expected = dict.fromkeys(verified, "leaf_dispatched")
+    for event in events:
+        name = event["event"]
+        if name not in ("leaf_dispatched", "leaf_completed"):
+            continue
+        row = event["details"]
+        aid = row["agent_run_id"]
+        if aid not in verified:
+            continue  # Active, failed and replaced attempts have separate histories.
+        original = verified[aid]
+        if (name != expected.get(aid) or row["round"] != original.dispatch_round
+                or any(row.get(key) != original.receipt[key] for key in ("node", "input_digest"))):
+            raise ValueError("Completed sibling differs from original receipt")
+        if name == "leaf_dispatched":
+            expected[aid] = "leaf_completed"
+        else:
+            if row.get("verdict") != original.receipt["verdict"] or row.get("output_sha256") != original.receipt["result_sha256"]:
+                raise ValueError("Completed sibling differs from original result")
+            del expected[aid]
+    if expected:
+        raise ValueError("Missing event for completed sibling")
+
+
+def _partial_attempts(state, directory, run, leaves, read_failures):
+    verified = {attempt: _receipts.verify_leaf(state, view, leaf)
+                for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(state, run, leaves)
+                if node["status"] == "completed"}
+    if _receipts.requires_review_journal(run):
+        _receipts.verify_decision_receipts(directory, run)
+    pending_response = any((node.get("retry_context") or {}).get("source") == _provenance.RESPONSE_RETRY_EVENT
+                           for node in run["node_states"].values())
+    history = (pending_response or _receipts.has_review_retry(run)
+               or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"})
+    events = raw_events(directory, run) if history or run["admission"].get("project_skill_index") else None
+    if verified:
+        _verify_partial_completions(verified, events if events is not None else _events._iter_events(directory))
+    failures = read_failures(state, directory, run, leaves, verified, events) if history else {}
+    return {attempt: original.receipt for attempt, original in verified.items()}, failures, events
+
+
 def _verify_attempts(state, directory, run, result, readers):
     absent = _inventory(directory, run, result)
     checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=True)
@@ -343,30 +380,19 @@ def _verify_attempts(state, directory, run, result, readers):
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
     _scheduler.verify_dispatch_leaves(checked, run, leaves)
     _artifacts(result, checked)
-    failures, verified, completed = {}, {}, None
     if run["status"] == "completed":
         completed = readers[0](state, directory, run, (checked, leaves))
         receipts = {key: item["receipt"] for key, item in completed["attempts"].items()}
         failures = completed.get("failed_attempts", {})
+        events = completed["events"]
     else:
-        verified = {attempt: _receipts.verify_leaf(state, view, leaf)
-                    for view, leaf, _, node, attempt in _rounds.iter_completed_round_leaves(state, run, leaves)
-                    if node["status"] == "completed"}
-        receipts = {attempt: original.receipt for attempt, original in verified.items()}
+        receipts, failures, events = _partial_attempts(state, directory, run, leaves, readers[1])
     if run["admission"].get("project_skill_index"):
-        events = completed["events"] if completed is not None else raw_events(directory, run)
         try:
             project_indexed_skills(result, state, run, receipts, interrupted_reads(state, run, events))
         except _INVALID:
             result["workflow_digest"] = None
             raise
-    if completed is None:
-        if _receipts.requires_review_journal(run):
-            _receipts.verify_decision_receipts(directory, run)
-        pending_response = any((node.get("retry_context") or {}).get("source") == _provenance.RESPONSE_RETRY_EVENT
-                               for node in run["node_states"].values())
-        if pending_response or _receipts.has_review_retry(run) or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
-            failures = readers[1](state, directory, run, leaves, verified)
     if not _verify_writer_captures(directory, run, result, failures, absent):
         return
     result["settlements"] = _rounds.verified_trial_settlements(run, receipts)

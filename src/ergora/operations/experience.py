@@ -7,15 +7,17 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import TypedDict, Unpack
 
 from ergora import __version__
+from ergora.agents.attempts import run_delivery
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.improvement import eval_ledger, incident_clusters, rsi_custody, rsi_feedback, template_forge_eval
-from ergora.storage import assets, blobs
+from ergora.storage import assets, blobs, verification_cache
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import InspectionChangedError, State, WalWithoutShmError
@@ -266,17 +268,23 @@ def _recheck(state, doc):
         raise ValueError("Run changed during inspection")
 
 
-def _track_attempt(attempts, event):
+def _track_attempt(attempts, event, ordinals):
     d = event["details"]
     aid = d.get("agent_run_id")
-    if not aid or event["event"] not in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
+    if not aid or event["event"] not in incident_clusters.ATTEMPT_EVENTS:
         return
     attempt = attempts.setdefault(aid, {"attempt": aid, "node": d.get("node")})
     attempt.setdefault("round", d.get("round"))
+    attempt.update(seq=event["seq"], timestamp=event.get("timestamp"))
     if event["event"] == "leaf_dispatched":
         attempt.setdefault("input_digest", d.get("input_digest"))
+        slot = attempt["round"], attempt["node"]
+        ordinals[slot] += 1
+        attempt.update(dispatch_ordinal=ordinals[slot], dispatch_seq=event["seq"])
     else:
         attempt.setdefault("status", d.get("status") or event["event"].removeprefix("leaf_"))
+        if event["event"] == "leaf_completed" and attempt.get("verified") and attempt.get("status") == "completed":
+            attempt["verdict"] = d.get("verdict")
     if attempt.get("prompt_bytes") is None:
         attempt["prompt_bytes"] = (d.get("resource_meter") or {}).get("prompt_bytes", d.get("prompt_bytes"))
 
@@ -301,11 +309,23 @@ def _projection(state, snap):
     return projected
 
 
-def _incidents(events, options, attempts, refs, projected):
+def _incidents(events, options, attempts, refs, projected, dispatches):
     complete = projected["completeness"] == "verified"
+    ordinals = Counter()
+
+    def selected_events():
+        for event in events:
+            _track_attempt(attempts, event, ordinals)
+            details = event["details"]
+            if (dispatches is not None and event["event"] == "leaf_dispatched"
+                    and details.get("mode") in ("task-mcp", "workspace-task-mcp")
+                    and (aid := details.get("agent_run_id"))):
+                dispatches[aid] = attempts[aid], details
+            if _matches({"round": details.get("round"), "node": details.get("node"),
+                         "attempt": details.get("agent_run_id")}, options):
+                yield event
 
     def observe(event, item):
-        _track_attempt(attempts, event)
         if not _matches(item or {}, options):
             return None
         if item or event["seq"] == 1:
@@ -314,19 +334,27 @@ def _incidents(events, options, attempts, refs, projected):
             return complete if incident_clusters.matches_outcome(event, projected.get("outcome", {})) else None
         return incident_clusters.corroborated(item, attempts, complete) if item else None
 
-    return list(incident_clusters.failures(events, observe=observe))
+    return list(incident_clusters.failures(selected_events(), observe=observe))
 
 
-def _view(state, rid, options):
+def _inspect_snapshot(state, rid, project, *, replay=False):
+    snap = _run_fence(state, rid, project)
+    projected = _projection(state, snap)
+    feedback = rsi_feedback.verified(state, rid, observer_input.read_incident_projection, projection=projected)
+    # Consume and check every sequence, but do not retain heartbeats for the second selection.
+    events = (e for e in _events(state, snap) if e["seq"] == 1 or e["event"] in incident_clusters.INSPECTION_EVENTS)
+    return snap, projected, feedback, tuple(events) if replay else events
+
+
+def _view(state, rid, options, *, snapshot=None, dispatches=None):
     number = options.get("round_number")
     if number is not None and (type(number) is not int or number < 1):
         raise ValueError("Invalid round number")
-    snap = _run_fence(state, rid, options.get("project"))
-    projected = _projection(state, snap)
-    attempts = {a["attempt"]: a for a in projected["attempts"]}
+    snap, original, feedback, events = snapshot or _inspect_snapshot(state, rid, options.get("project"))
+    projected = dict(original)
+    attempts = {a["attempt"]: dict(a) for a in projected["attempts"]}
     refs = []
-    feedback = rsi_feedback.verified(state, rid, observer_input.read_incident_projection, projection=projected)
-    incidents = _incidents(_events(state, snap), options, attempts, refs, projected)
+    incidents = _incidents(events, options, attempts, refs, projected, dispatches)
     for doc, item in zip(feedback, rsi_feedback.incidents(feedback), strict=True):
         if _matches(item, options):
             incidents.append(item)
@@ -347,11 +375,45 @@ def _view(state, rid, options):
             "incidents": [incident_clusters.attributed(item, snap) for item in incidents]}
 
 
+@assets.without_publication_recovery()
+def _coverage_reference(state, doc, dispatches):
+    """Build a single reproducible run reference after the feedback snapshot is sealed."""
+    selected = {item["attempt"] for item in doc["attempts"]}
+    if not selected.intersection(dispatches):
+        return None
+    reports = []
+    for item, dispatch in dispatches.values():
+        if not item.get("verified") or item.get("launched") is False:
+            continue
+        if any(item.get(k) != dispatch.get(k) for k in ("node", "round", "input_digest")):
+            continue
+        try:
+            report = run_delivery.observed_read_coverage(state, doc["project"], doc["run_id"], dispatch)
+        except (ValueError, OSError, KeyError, TypeError, RecursionError):
+            item["mcp_coverage"] = {"available": False, "reason": "Task MCP audit could not be verified"}
+            continue
+        reports.append(report)
+        summary = {k: report[k] for k in ("tool_counts", "resource_count", "server_issued_covered_bytes",
+            "native_matched_covered_bytes", "delivery_basis", "missing_bytes", "repeated_read_bytes", "audit_capacity_reached")}
+        item["mcp_coverage"] = {"available": True, **summary}
+    if not reports:
+        return None
+    rid = doc["run_id"]
+    payload = {"kind": "mcp_coverage", "run_id": rid, "project": doc["project"], "attempts": reports}
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False, indent=0).encode()
+    ref = incident_clusters.evidence_reference(rid, "mcp_coverage", rid, hashlib.sha256(raw).hexdigest())
+    doc["evidence_refs"].insert(0, ref)
+    return raw
+
+
+@verification_cache.scope()
 def show_run(state, run_id, *, summarize_sources: bool = False, **options: Unpack[Selection]) -> dict:
     state = _reader(state)
-    doc = _view(state, run_id, options)
+    dispatches = {}
+    doc = _view(state, run_id, options, dispatches=dispatches)
     if doc.get("warnings"):
         raise ValueError(doc["warnings"][0])
+    _coverage_reference(state, doc, dispatches)
     if summarize_sources:
         # Summarize before bounding the display so long citation lists cannot hide the entire attempt.
         doc["attempts"] = [
@@ -371,17 +433,59 @@ class Comparison(TypedDict, total=False):
     leaf: str | None
 
 
+def _semantic_side(side):
+    # Neither scheduling order across nodes nor run-local attempt IDs identify a logical dispatch.
+    logical = {a["attempt"]: [a["round"], a["node"], a["dispatch_ordinal"]] for a in side["attempt_outputs"]}
+    result = {k: v for k, v in side.items() if k not in ("run_id", "elapsed_seconds", "updated_at")}
+    result["attempt_outputs"] = sorted((
+        {"attempt": logical[a["attempt"]], **{k: a[k] for k in ("status", "output_sha256", "result_sha256", "verdict", "verified")}}
+        for a in side["attempt_outputs"]), key=canonical_json_bytes)
+    failures = []
+    for item in side["failures"]:
+        row = {k: v for k, v in item.items() if k not in ("seq", "timestamp", "attempt")}
+        if item["attempt"] is not None:
+            row["attempt"] = logical.get(item["attempt"], [item["round"], item["node"], None])
+        failures.append(row)
+    result["failures"] = sorted(failures, key=canonical_json_bytes)
+    result["integrity_errors"] = [re.sub(r"\b[a-f0-9]{12,64}\b", "<id>", msg) for msg in side["integrity_errors"]]
+    feedback = []
+    for item in side["quality_feedback"] or ():
+        evidence = {k: v for k, v in item["evidence"].items() if k != "snapshot"}
+        if evidence["kind"] == "run":
+            evidence.pop("blob", None)
+        feedback.append({"evidence": evidence, **{k: item[k] for k in ("leaf", "kind", "defect_class", "summary", "verdicts")}})
+    result["quality_feedback"] = sorted(feedback, key=canonical_json_bytes)
+    return result
+
+
+def _comparison(a, b):
+    left, right = _semantic_side(a), _semantic_side(b)
+    changed = [k for k in left if left[k] != right[k]]
+    old, new = (Counter(map(canonical_json_bytes, side["failures"])) for side in (left, right))
+    delta = {"removed": map(json.loads, (old - new).elements()), "added": map(json.loads, (new - old).elements()),
+             "unchanged": (old & new).total()}
+    result = {"a": incident_clusters.bounded_lists(a, 29000), "b": incident_clusters.bounded_lists(b, 29000),
+              "changed": changed, "execution_authorized": False}
+    result["failure_diff"] = incident_clusters.bounded_lists(delta, MAX_OUTPUT_BYTES - len(canonical_json_bytes(result)) - 32)
+    return result
+
+
+@verification_cache.scope()
 def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
     state = _reader(state)
     views = []
+    snapshot = _inspect_snapshot(state, run_a, options.get("project"), replay=True) if run_a == run_b else None
 
     def side(rid, number):
         leaf = options.get("leaf")
-        doc = _view(state, rid, {"project": options.get("project"), "round_number": number, "leaf": leaf})
+        selection = {"project": options.get("project"), "round_number": number, "leaf": leaf}
+        doc = _view(state, rid, selection, snapshot=snapshot)
         views.append(doc)
         skills = {k: v for k, v in doc.get("skill_digests", {}).items() if leaf is None or k == leaf}
         outcome = {**doc.get("outcome", {}), "quality_feedback": doc["quality_feedback"]}
-        return {"run_id": rid, "workflow_digest": doc.get("workflow_digest"), "manifest_digest": doc["manifest_digest"],
+        fields = ("round", "node", "attempt", "dispatch_ordinal", "seq", "timestamp", "status",
+                  "input_digest", "output_sha256", "result_sha256", "verdict", "verified")
+        return {"run_id": rid, "updated_at": doc["updated_at"], "workflow_digest": doc.get("workflow_digest"), "manifest_digest": doc["manifest_digest"],
                 "status": doc["status"], "agent_digests": {k: v for k, v in doc.get("agent_digests", {}).items() if leaf is None or k == leaf},
                 **{key: outcome.get(key) for key in ("loop_stop_reason", "workflow_id", "rounds_used", "max_rounds",
                     "elapsed_seconds", "all_reviews_approved", "verdicts", "open_blockers", "finding_counts",
@@ -389,14 +493,14 @@ def diff_runs(state, run_a, run_b, **options: Unpack[Comparison]) -> dict:
                 "skill_digests": skills, "attempt_count": len(doc["attempts"]),
                 "prompt_bytes": sum(a.get("prompt_bytes") or 0 for a in doc["attempts"]),
                 "warnings": doc.get("warnings", []), "integrity_errors": doc.get("integrity_errors", []),
-                "failures": doc["incidents"], "settlements": doc["settlements"], "completeness": doc["completeness"]}
+                "failures": doc["incidents"], "settlements": doc["settlements"], "completeness": doc["completeness"],
+                "attempt_outputs": [{key: a.get(key) for key in fields} for a in doc["attempts"]]}
     a, b = side(run_a, options.get("round_a")), side(run_b, options.get("round_b"))
     if all(view.get("warnings") for view in views):
         raise ValueError(views[0]["warnings"][0])
-    for view in views:
+    for view in views[:1] if snapshot is not None else views:
         _recheck(state, view)
-    changed = [k for k in a if k != "run_id" and a[k] != b[k]]
-    return incident_clusters.bounded_lists({"a": incident_clusters.bounded_lists(a, 31000), "b": incident_clusters.bounded_lists(b, 31000), "changed": changed, "execution_authorized": False})
+    return _comparison(a, b)
 
 
 class Slice(TypedDict, total=False):
@@ -422,9 +526,11 @@ def _artifact_path(root, doc, ref):
 
 
 @assets.without_publication_recovery()
-def _read(state, doc, ref):
+def _read(state, doc, ref, *, coverage=None):
     key, rid = ref["key"], doc["run_id"]
-    if ref["kind"] == "feedback":
+    if ref["kind"] == "mcp_coverage" and coverage is not None:
+        raw = coverage
+    elif ref["kind"] == "feedback":
         raw = canonical_json_bytes(next(item for item in doc["quality_feedback"] if item["id"] == key))
     elif ref["kind"] == "feedback_evidence":
         raw = blobs.get_blob(state, ref["sha256"])
@@ -495,17 +601,23 @@ def _page(raw, offset, length, pattern):
     return selected, fields, cursor if cursor < len(raw) else None
 
 
+@verification_cache.scope()
 def read_ref(state, run_id, ref_id, **options: Unpack[Slice]) -> dict:
     offset, length = options.get("offset", 0), options.get("length", 16384)
     if type(offset) is not int or type(length) is not int or offset < 0 or not 1 <= length <= MAX_OUTPUT_BYTES:
         raise ValueError("Invalid evidence slice")
     state = _reader(state)
     # Validate against the same host inventory before display truncation or leaf selection.
-    doc = _view(state, run_id, {"project": options.get("project")})
+    dispatches = {}
+    doc = _view(state, run_id, {"project": options.get("project")}, dispatches=dispatches)
     ref = next((r for r in doc["evidence_refs"] if r["ref_id"] == ref_id), None)
+    coverage = None
+    if not ref:
+        coverage = _coverage_reference(state, doc, dispatches)
+        ref = next((r for r in doc["evidence_refs"] if r["ref_id"] == ref_id), None)
     if not ref:
         raise ValueError("Unknown evidence reference")
-    raw = _read(state, doc, ref)
+    raw = _read(state, doc, ref, coverage=coverage)
     _recheck(state, doc)
     if offset > len(raw):
         raise ValueError("Read offset exceeds artifact size")

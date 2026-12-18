@@ -65,6 +65,7 @@ class VerifiedLeafReceipt:
     supplied_input: dict[str, Any]
     task: bytes
     dispatch_round: int
+    observation: dict[str, Any] | None = None
 
 
 def classify_verdict_token(raw_value: Any) -> str | None:
@@ -674,7 +675,8 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
         receipt["trial"] = trial
     elif (slots := trial_slots(run)) and path == slots.writer:
         receipt.update(trial_observations(document))
-    return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round)
+    observation = {k: observed[k] for k in ("run", "input", "telemetry", "native_usage") if k in observed}
+    return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round, observation)
 
 
 def benchmark_response(original: VerifiedLeafReceipt) -> dict:

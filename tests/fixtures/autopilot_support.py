@@ -306,6 +306,7 @@ def require_operator_ingestion(monkeypatch):
 def workspace_reply(
     request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None,
     list_workspace=False, prelude: str = "", repo_path: str = "model.py", selected_submission: bytes | None = None,
+    operator_spans: tuple[tuple[int, int], ...] | None = None,
 ):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
     cid = f"conv-{request.role}"
@@ -326,6 +327,11 @@ def workspace_reply(
         for args in reads:
             if args["path"].startswith("workspace/ws-"):
                 args["max_bytes"] = scope_doc["external_artifacts"][args["path"]]["handle"]["size_bytes"] - 1
+    if operator_spans is not None:
+        reads = [args for args in reads if not args["path"].startswith("operator-evidence/")] + [
+            {"path": uri, "offset": start, "max_bytes": end - start}
+            for uri in req_uris if uri.startswith("operator-evidence/") for start, end in operator_spans
+        ]
     discovery = ""
     if list_workspace and mcp_argv:
         # Exercise list -> read discovery in the provider process, without consulting host-side grant paths.

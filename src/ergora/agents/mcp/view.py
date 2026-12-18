@@ -1,8 +1,6 @@
 """Mount a verified resource view and resolve scoped tool requests."""
 
-import base64
 import codecs
-import hashlib
 import os
 import time
 from collections.abc import Callable
@@ -22,7 +20,6 @@ from ergora.evidence import mcp_cleanup
 from ergora.storage.artifact_query import MAX_SECONDS, QUERY_ADAPTERS, bounded_integer
 from ergora.storage.assets import fixed_directory, fsync_directory
 
-_MAX_RESOURCE_BYTES = 10_000_000
 _MAX_EXTERNAL_LINE_INDEX_BYTES = 10 << 20
 
 
@@ -33,8 +30,7 @@ class ResourceView:
     """A bounded, verified URI table. Tool arguments never address host files."""
 
     def __init__(self, document: dict, *, scope: Path | None = None):
-        contracts.validate(document, mcp_cleanup.SCOPE_SCHEMA, "Task MCP scope")
-        mcp_cleanup.check_scope_capacity(document)
+        self._required_uris = mcp_resources.validate_scope(document)
         self.document = document
         self._enforce_response_limit: bool = "max_response_bytes" in document
         self.max_response_bytes: int = document.get("max_response_bytes", git_blobs._PAGE_BYTES)
@@ -49,26 +45,18 @@ class ResourceView:
         self._scope = scope
         self._query_slots = count()
         self.contents: dict[str, bytes | mcp_resources._SnapshotResource | mcp_resources._GitBlobResource] = {}
-        self._evidence_selectors: dict[str, str] = {}
-        self._uri_to_selector: dict[str, str] = {}
-        self._required_uris = mcp_resources.exhaustive_uris(document)
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
         self._symbol_indexes: dict[tuple[str, bool], tuple[str, list[dict]]] = {}
         self._line_indexes: dict[str, git_blobs._LineIndex] = {}
         try:
             if "repo_view" in document:
                 self._mount_repo(document["repo_view"])
-            if document["schema_version"] == 2:
-                root = mcp_cleanup.shared_scope_root(document, scope)
-                self.contents.update({uri: mcp_resources._SnapshotResource(root, handle["relative_path"], handle["size"],
-                                                             handle["sha256"], sealed=True)
-                                      for uri, handle in document["files"].items()})
-            else:
-                self._load_inline_files(document, scope)
+            mcp_resources.verify_files(document, scope, self.contents)
             if self.experiments.descriptor is not None:
                 self.experiments.resolve("experiments")
-            self._mount_packet(document.get("packet_files", {}))
-            self._index_evidence_selectors()
+            self.packet_files = mcp_resources.packet_files(document)
+            self._evidence_selectors = mcp_resources.evidence_selectors(document)
+            self._uri_to_selector = {uri: key for key, uri in self._evidence_selectors.items()}
             self._validate_list_entry_limits()
         except BaseException:
             self.close()
@@ -83,26 +71,6 @@ class ResourceView:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
-
-    def _mount_packet(self, files: dict) -> None:
-        self.packet_files = files
-        identities = {}
-        paths = set()
-        commits = {}
-        origins = set()
-        for uri, entry in files.items():
-            definition_bundles.relative_path(uri, "Packet source")
-            _, side, path = uri.split("/", 2)
-            paths.add(path)
-            origins.add((entry["root"], entry["packet_sha256"]))
-            if uri in self.contents or uri in self._external_grants or not Path(entry["root"]).is_absolute():
-                raise ValueError("Invalid or overlapping packet source grant")
-            identity = entry["sha256"], entry["size"]
-            if (identities.setdefault(entry["git_object"], identity) != identity
-                    or commits.setdefault(side, entry["commit"]) != entry["commit"] or len(origins) > 1):
-                raise ValueError("Inconsistent packet source identity")
-        if len(paths) > 500 or sum(size for _, size in identities.values()) > _MAX_RESOURCE_BYTES:
-            raise ValueError("Oversized review packet grant")
 
     def _content(self, path: str):
         if path.startswith("experiments/"):
@@ -127,28 +95,6 @@ class ResourceView:
                 text = False
             self._repo_text_lines[uri] = resource.line_index.total_lines if text else 0
         return line <= self._repo_text_lines[uri]
-
-    def _load_inline_files(self, document: dict, scope: Path | None) -> None:
-        total = 0
-        for uri, details in document["files"].items():
-            definition_bundles.relative_path(uri, "Task MCP")
-            mcp_resources._check_resource_sources(uri, details)
-            size = details["size"]
-            total += size
-            if total > _MAX_RESOURCE_BYTES:
-                raise ValueError("Task MCP scope content is oversized or differs from its identity")
-            if "asset_path" in details:
-                if scope is None:
-                    raise ValueError("Task MCP file-backed scope requires its original run path")
-                relative = definition_bundles.relative_path(details["asset_path"], "Task MCP asset")
-                assets = mcp_cleanup.snapshot_assets(scope, document["run_id"])
-                name = (assets / relative).relative_to(scope.parent).as_posix()
-                self.contents[uri] = mcp_resources._SnapshotResource(scope.parent, name, size, details["sha256"])
-                continue
-            content = base64.b64decode(details["content_base64"], validate=True)
-            if len(content) != size or hashlib.sha256(content).hexdigest() != details["sha256"]:
-                raise ValueError("Task MCP scope content is oversized or differs from its identity")
-            self.contents[uri] = content
 
     def _min_read_envelope_bytes(self, name: str, entry: dict) -> int:
         size = entry["size"]
@@ -183,37 +129,14 @@ class ResourceView:
                     and self._min_read_envelope_bytes(name, entry) > self.max_response_bytes):
                 raise ValueError("Task MCP read response metadata exceeds response byte limit")
 
-    def _index_evidence_selectors(self) -> None:
-        for uri, details in self.document["files"].items():
-            sources = details["sources"]
-            if len(sources) == 1 and sources[0].get("kind") == "operator_evidence":
-                selector = f"operator-evidence/{sources[0]['ordinal']:04d}"
-                if selector in self._evidence_selectors or selector in self.contents or selector in self._external_grants:
-                    raise ValueError("Duplicate operator evidence selector in Task MCP scope")
-                self._evidence_selectors[selector] = uri
-                self._uri_to_selector[uri] = selector
-
     def _mount_repo(self, repo: dict) -> None:
-        root = Path(repo["root"])
-        if not root.is_absolute() or not Path(repo["repository"]).is_absolute() or ".git" in (part.lower() for part in root.parts):
-            raise ValueError("Invalid repository root or inventory size")
         socket_env = os.environ.get(git_proxy.GIT_STORE_SOCKET_ENV, "").strip()
         use_proxy = repo.get("mode") == "git-objects" and bool(socket_env)
-        repo_views.verify_repo_materialization(repo, check_store_isolation=not use_proxy)
-        if any(uri == "repo" or uri.startswith("repo/") for uri in self._external_grants.keys() | self.document["files"].keys()):
-            raise ValueError("Repository resource namespace overlaps another grant")
+        mcp_resources.verify_repo(self.document, self.contents, use_proxy=use_proxy)
         if repo.get("mode") == "git-objects":
             self._mount_git_repo(repo, proxy_socket=Path(socket_env) if use_proxy else None)
-            return
-        if sum(item["size"] for item in repo["files"].values()) > repo_views.MAX_REPO_BYTES:
-            raise ValueError("Invalid repository root or inventory size")
-        for name, item in repo["files"].items():
-            relative = definition_bundles.relative_path(name, "Repository view")
-            uri = "repo/" + name
-            if ".git" in (part.lower() for part in relative.parts):
-                raise ValueError("Forbidden repository control path")
-            self.contents[uri] = mcp_resources._SnapshotResource(root, name, item["size"], item["sha256"], sealed=True)
-            self.repo_files[uri] = item
+        else:
+            self.repo_files = {"repo/" + name: item for name, item in repo["files"].items()}
 
     def _mount_git_repo(self, repo: dict, *, proxy_socket: Path | None = None) -> None:
         if proxy_socket is not None:
@@ -226,9 +149,12 @@ class ResourceView:
         else:
             store = git_object_store._GitObjectStore(Path(repo["git_dir"]))
         self._git_store = store
-        objects = store.index_objects(repo["commit"], repo["paths"], repo.get("overlay", {}), repo["tree_sha"])
-        if git_blobs._git_inventory_sha256(objects) != repo["inventory_sha256"]:
-            raise ValueError("Repository inventory differs from its sealed descriptor")
+        if isinstance(store, git_object_store._GitObjectStore):
+            objects = repo_views.verified_git_index(repo, store)
+        else:
+            objects = store.index_objects(repo["commit"], repo["paths"], repo.get("overlay", {}), repo["tree_sha"])
+            if git_blobs._git_inventory_sha256(objects) != repo["inventory_sha256"]:
+                raise ValueError("Repository inventory differs from its sealed descriptor")
         for name, (oid, size) in objects.items():
             relative = definition_bundles.relative_path(name, "Repository view")
             uri = "repo/" + name

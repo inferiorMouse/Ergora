@@ -1,18 +1,23 @@
 """Resolve snapshot and artifact grants and index bounded source declarations."""
 
 import ast
+import base64
+import hashlib
 import io
 import re
 import warnings
 from array import array
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import ergora.definitions.bundles as definition_bundles
-from ergora.agents.repository import git_blobs, git_object_store, git_proxy
+from ergora.agents.repository import git_blobs, git_object_store, git_proxy, repo_views
+from ergora.configuration import validation as contracts
 from ergora.definitions.workflows import operator_evidence_uri
 from ergora.evidence import experiments, mcp_cleanup
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
+
+_MAX_RESOURCE_BYTES = 10_000_000
 
 
 def is_inlined_in_prompt(uri: str, details: dict) -> bool:
@@ -146,7 +151,7 @@ def repo_resource(contents: dict, uri: str) -> _SnapshotResource | _GitBlobResou
 
 
 class _ExternalArtifact:
-    def __init__(self, descriptor: dict):
+    def __init__(self, descriptor: dict, *, verify_all_blocks: bool = False):
         self.handle = descriptor["handle"]
         self.root = Path(descriptor["grant_root"])
         self.tables = Path(descriptor["block_table_dir"])
@@ -157,7 +162,7 @@ class _ExternalArtifact:
         self._opaque = (descriptor.get("untrusted_writer_submission") is True
                         or (isinstance(source, dict) and source.get("untrusted_writer_submission") is True))
         with self._access():
-            self.store.verify(self.handle, grant_root=self.root, block_table_dir=self.tables)
+            self.store.verify(self.handle, grant_root=self.root, block_table_dir=self.tables, verify_all_blocks=verify_all_blocks)
 
     @contextmanager
     def _access(self):
@@ -247,7 +252,7 @@ class ExperimentResources:
         return resource
 
 
-def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
+def _external_resources(document: dict, *, verify_all_blocks: bool = False) -> dict[str, _ExternalArtifact]:
     resources = {}
     grants = document.get("external_artifacts", {})
     if remaining_external_slots(grants) < 0:
@@ -256,8 +261,121 @@ def _external_resources(document: dict) -> dict[str, _ExternalArtifact]:
         definition_bundles.relative_path(uri, "External artifact")
         if uri in document["files"]:
             raise ValueError("External artifact URI already exists in the task scope")
-        resources[uri] = _ExternalArtifact(descriptor)
+        resources[uri] = _ExternalArtifact(descriptor, verify_all_blocks=verify_all_blocks)
     return resources
+
+
+def validate_scope(document: dict) -> frozenset[str]:
+    contracts.validate(document, mcp_cleanup.SCOPE_SCHEMA, "Task MCP scope")
+    mcp_cleanup.check_scope_capacity(document)
+    return exhaustive_uris(document)
+
+
+def packet_files(document: dict) -> dict:
+    files = document.get("packet_files", {})
+    identities, commits = {}, {}
+    paths, origins = set(), set()
+    for uri, entry in files.items():
+        definition_bundles.relative_path(uri, "Packet source")
+        _, side, path = uri.split("/", 2)
+        paths.add(path)
+        origins.add((entry["root"], entry["packet_sha256"]))
+        if uri in document["files"] or uri in document.get("external_artifacts", {}) or not Path(entry["root"]).is_absolute():
+            raise ValueError("Invalid or overlapping packet source grant")
+        identity = entry["sha256"], entry["size"]
+        if (identities.setdefault(entry["git_object"], identity) != identity
+                or commits.setdefault(side, entry["commit"]) != entry["commit"] or len(origins) > 1):
+            raise ValueError("Inconsistent packet source identity")
+    if len(paths) > 500 or sum(size for _, size in identities.values()) > _MAX_RESOURCE_BYTES:
+        raise ValueError("Oversized review packet grant")
+    return files
+
+
+def evidence_selectors(document: dict) -> dict[str, str]:
+    selectors: dict[str, str] = {}
+    for uri, details in document["files"].items():
+        sources = details["sources"]
+        if len(sources) == 1 and sources[0].get("kind") == "operator_evidence":
+            selector = f"operator-evidence/{sources[0]['ordinal']:04d}"
+            if selector in selectors or selector in document["files"] or selector in document.get("external_artifacts", {}):
+                raise ValueError("Duplicate operator evidence selector in Task MCP scope")
+            selectors[selector] = uri
+    return selectors
+
+
+def _snapshot(contents: dict | None, uri: str, root: Path, name: str, details: dict, *, sealed: bool) -> None:
+    size, expected = details["size"], details["sha256"]
+    if contents is not None:
+        contents[uri] = _SnapshotResource(root, name, size, expected, sealed=sealed)
+        return
+    # Readback needs a streaming identity check, without block tables or line indexes.
+    with VerifiedBlockFile(root, name, git_blobs._PAGE_BYTES, sealed, "Task MCP").open(size) as source:
+        if source.scan(lambda _: None) != expected:
+            raise ValueError("Task MCP snapshot resource differs from its scope identity")
+
+
+def verify_files(document: dict, scope: Path | None, contents: dict | None = None) -> None:
+    shared = mcp_cleanup.shared_scope_root(document, scope) if document["schema_version"] == 2 else None
+    total = 0
+    for uri, details in document["files"].items():
+        definition_bundles.relative_path(uri, "Task MCP")
+        _check_resource_sources(uri, details)
+        if shared is not None:
+            _snapshot(contents, uri, shared, details["relative_path"], details, sealed=True)
+            continue
+        size = details["size"]
+        total += size
+        if total > _MAX_RESOURCE_BYTES:
+            raise ValueError("Task MCP scope content is oversized or differs from its identity")
+        if "asset_path" in details:
+            if scope is None:
+                raise ValueError("Task MCP file-backed scope requires its original run path")
+            relative = definition_bundles.relative_path(details["asset_path"], "Task MCP asset")
+            assets = mcp_cleanup.snapshot_assets(scope, document["run_id"])
+            name = (assets / relative).relative_to(scope.parent).as_posix()
+            _snapshot(contents, uri, scope.parent, name, details, sealed=False)
+            continue
+        content = base64.b64decode(details["content_base64"], validate=True)
+        if len(content) != size or hashlib.sha256(content).hexdigest() != details["sha256"]:
+            raise ValueError("Task MCP scope content is oversized or differs from its identity")
+        if contents is not None:
+            contents[uri] = content
+
+
+def verify_repo(document: dict, contents: dict | None = None, *, use_proxy: bool = False) -> None:
+    repo = document["repo_view"]
+    root = Path(repo["root"])
+    if not root.is_absolute() or not Path(repo["repository"]).is_absolute() or ".git" in (part.lower() for part in root.parts):
+        raise ValueError("Invalid repository root or inventory size")
+    repo_views.verify_repo_materialization(repo, check_store_isolation=not use_proxy)
+    if any(uri == "repo" or uri.startswith("repo/") for uri in document.get("external_artifacts", {}).keys() | document["files"].keys()):
+        raise ValueError("Repository resource namespace overlaps another grant")
+    if repo.get("mode") == "git-objects":
+        if contents is None:
+            with closing(git_object_store._GitObjectStore(Path(repo["git_dir"]))) as store:
+                repo_views.verified_git_index(repo, store)
+        return
+    if sum(item["size"] for item in repo["files"].values()) > repo_views.MAX_REPO_BYTES:
+        raise ValueError("Invalid repository root or inventory size")
+    for name, item in repo["files"].items():
+        relative = definition_bundles.relative_path(name, "Repository view")
+        if ".git" in (part.lower() for part in relative.parts):
+            raise ValueError("Forbidden repository control path")
+        _snapshot(contents, "repo/" + name, root, name, item, sealed=True)
+
+
+def verify_scope_readback(scope: dict, *, scope_path: Path) -> None:
+    """Reopen an authenticated scope without constructing a serving URI table."""
+    validate_scope(scope)
+    experiments = ExperimentResources(scope)
+    _external_resources(scope, verify_all_blocks=True)
+    if "repo_view" in scope:
+        verify_repo(scope)
+    verify_files(scope, scope_path)
+    if experiments.descriptor is not None:
+        experiments.resolve("experiments")
+    packet_files(scope)
+    evidence_selectors(scope)
 
 
 MAX_CONTEXT_ARTIFACT_BYTES = 8 * 1024 * 1024

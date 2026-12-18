@@ -102,6 +102,53 @@ def test_workflow_stratum_requires_manifest_identity(lab):
         assert experience.show_run(state, rid)["completeness"] == "incomplete"
 
 
+@pytest.mark.parametrize("status", ["failed", "awaiting_acceptance", "stopped"])
+def test_diff_cannot_upgrade_a_forged_sibling_verdict_into_a_verified_output(lab, status):
+    state, reviewer, _ = lab
+    workflow = wf.definition("review", [wf.leaf("audit", reviewer),
+                                        {**wf.leaf("second", reviewer), "depends_on": ["audit"]}])
+    wf.imported(lab, {**workflow, "version": "2.0.0"})
+    run = _run(state, "Fail second" if status == "failed" else "Review", workflow_version="2.0.0", accept=False)
+    rid = run["run_id"]
+    if status == "stopped":
+        run = engine.stop_run(state, rid)
+    assert run["status"] == status
+    original = experience.diff_runs(state, rid, rid, leaf=_LEAF)["a"]
+    assert original["completeness"] == "verified" and original["attempt_outputs"][0]["verdict"] == "approve"
+    with state.transaction() as db:
+        db.execute("""UPDATE autopilot_events SET document=json_set(document,'$.details.verdict','request-changes')
+                      WHERE run_id=? AND event='leaf_completed' AND json_extract(document,'$.details.node')=?""", (rid, _LEAF))
+    damaged = experience.diff_runs(state, rid, rid, leaf=_LEAF)["a"]
+    assert damaged["completeness"] == "incomplete"
+    assert not damaged["attempt_outputs"][0]["verified"] and damaged["attempt_outputs"][0]["verdict"] is None
+
+
+def test_diff_reopens_frozen_bytes_across_calls_and_keeps_a_quiet_home(lab, capsys):
+    state, _, _ = lab
+    left, right = _run(state), _run(state)
+    ids = left["run_id"], right["run_id"]
+    attempt = right["node_states"][_LEAF]["last_run_id"]
+    database = state.root / "ergora.sqlite3"
+    before = database.stat().st_mtime_ns, database.read_bytes()
+    assert list(state.root.glob("ergora.sqlite3*")) == [database]
+    same = _exp(state, capsys, "diff", *ids)
+    assert not same["changed"] and same["a"]["completeness"] == same["b"]["completeness"] == "verified"
+    assert same["a"]["attempt_outputs"][0]["attempt"] != same["b"]["attempt_outputs"][0]["attempt"]
+    assert (database.stat().st_mtime_ns, database.read_bytes()) == before
+    assert list(state.root.glob("ergora.sqlite3*")) == [database]
+    for target in (state.root / "runs" / attempt / "result.json", state.root / "runs" / (attempt + ".protocol") / "prompt.txt"):
+        raw, stamp = target.read_bytes(), target.stat()
+        target.chmod(0o600)
+        target.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        damaged = _exp(state, capsys, "diff", *ids)
+        assert damaged["a"]["completeness"] == "verified"
+        assert damaged["b"]["completeness"] == "incomplete" and damaged["b"]["integrity_errors"]
+        target.write_bytes(raw)
+        target.chmod(stamp.st_mode & 0o777)
+        assert _exp(state, capsys, "diff", *ids) == same
+
+
 def _bundles(lab):
     _, _, folder = lab
     old = wf.EXAMPLES / "agents/architecture-reviewer"
@@ -699,8 +746,37 @@ def _failed_refs(state, capsys, rid, aid):
     return refs
 
 
+def _check_coverage_ref(state, capsys, rid, aid, feedback, expected_read):
+    view = _exp(state, capsys, "show", rid)
+    assert view["quality_feedback"] == [feedback]
+    raw = observer_input.read_incident_projection(state, rid)
+    assert feedback["snapshot"]["projection_sha256"] == canonical_sha256({k: v for k, v in raw.items() if k != "fencing_epoch"})
+    assert all("mcp_coverage" not in a for a in raw["attempts"])
+    summaries = {a["attempt"]: a["mcp_coverage"] for a in view["attempts"]}
+    total = len(b"Required review material")
+    assert summaries[aid]["available"] and summaries[aid]["missing_bytes"] == total - expected_read
+    assert summaries[aid]["native_matched_covered_bytes"] == expected_read
+    assert sum(row["native_matched_covered_bytes"] for row in summaries.values()) == total + expected_read
+    ref, = [r for r in view["evidence_refs"] if r["kind"] == "mcp_coverage"]
+    narrow = _exp(state, capsys, "show", rid, "--attempt", aid)
+    assert ref in narrow["evidence_refs"]
+    read = ["read", rid, "--ref", ref["ref_id"]]
+    first = _exp(state, capsys, *read, "--length", "57")
+    assert first["next_offset"] == 57
+    second = _exp(state, capsys, *read, "--offset", first["next_offset"], "--length", 65536)
+    document = (first["content"] + second["content"]).encode()
+    assert sha256_bytes(document) == ref["sha256"] and second["next_offset"] is None
+    reports = json.loads(document)["attempts"]
+    assert {r["attempt"] for r in reports} == summaries.keys()
+    assert all(r["scope_sha256"] and r["receipt_sha256"] and r["resources"] for r in reports)
+    grep = _exp(state, capsys, *read, "--grep", "scope_sha256")
+    assert grep["content"].count("scope_sha256") == len(reports)
+    assert "Unknown evidence reference" in _exp(state, capsys, "read", rid, "--ref", "1" * 64, code=2)
+
+
 @requires_landlock
-def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsys, source_task_mcp):
+@pytest.mark.parametrize("spans", [(), ((6, 10), (0, 4))])
+def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsys, source_task_mcp, spans):
     state, _, folder = lab
     pair = _bundles(lab)["agent"]
     seeds = [_run(state, "Invalid reply")["run_id"] for _ in range(2)]
@@ -715,7 +791,7 @@ def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsy
     def command(self, request):
         calls.append(request.role)
         reply = {"summary": "Checked 验证", "decision": "approve", "artifacts": {"response": "Evidence"}}
-        return workspace_reply(request, reply, read=len(calls) != 2,
+        return workspace_reply(request, reply, operator_spans=spans if len(calls) == 2 else None,
                                usage={"input_tokens": 300, "output_tokens": 40, "cache_read_tokens": 0, "cache_write_tokens": 0, "total_tokens": 340})
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
@@ -734,6 +810,7 @@ def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsy
     args = ["--project", "demo", "--kind", "false_approval", "--leaf", _LEAF, "--defect-class", "missing_check",
             "--summary", "Independent check failed"]
     target_feedback = _exp(state, capsys, "feedback", rid, *args, "--evidence-file", evidence)
+    _check_coverage_ref(state, capsys, rid, aid, target_feedback, sum(end - start for start, end in spans))
     original = _exp(state, capsys, "feedback", oracle, *args, "--evidence-run", rid)
     engine.append_note(state, rid, "Retry after review")
     with pytest.raises(engine.AutopilotConflictError, match="Cannot modify checkpoints"):

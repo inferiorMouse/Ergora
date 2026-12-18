@@ -24,10 +24,10 @@ from ergora.autopilot.settlement import _progression
 from ergora.autopilot.state import _owner_receipts, _projections, _rounds, _store
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import workflows
-from ergora.evidence import agent_sources, mcp_cleanup
+from ergora.evidence import agent_sources
 from ergora.graph import kernel
 from ergora.improvement import lessons, memory
-from ergora.storage import assets
+from ergora.storage import assets, verification_cache
 from ergora.storage.assets import canonical_sha256, decode_record, read_regular_bytes
 from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
@@ -108,24 +108,7 @@ def _tool_bytes(state, observed, attempt):
     raw = mcp_audit.read_audit(state.root / "runs" / (attempt + ".mcp-native.jsonl"))
     if hashlib.sha256(raw).hexdigest() != native["receipt_sha256"]:
         raise ValueError("Tool metering differs from original audit")
-    spans = {}
-    total = 0
-    for event in mcp_cleanup.parse_audit_events(raw, "Tool metering"):
-        if event.get("success") is not True:
-            continue
-        if read := event.get("read"):
-            start = read["offset"]
-            spans.setdefault(read["uri"], []).append((start, start + read["bytes"]))
-        elif query := event.get("receipt"):
-            total += query["output_bytes"]
-    repeated = 0
-    for intervals in spans.values():
-        end = 0
-        for start, stop in sorted(intervals):
-            total += stop - start
-            repeated += max(0, min(end, stop) - start)
-            end = max(end, stop)
-    return {"tool_output_bytes": total, "repeated_read_bytes": repeated}
+    return mcp_audit.tool_bytes(raw)
 
 
 class _MissingMetering(ValueError):
@@ -175,15 +158,15 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
 
 
 def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
-    return _incident_projection.read(state, run_id, project, _completed, _incident_failures)
+    with verification_cache.scope(share=True):
+        return _incident_projection.read(state, run_id, project, _completed, _incident_failures)
 
 
-def _incident_failures(state, directory, run, leaves, verified):
+def _incident_failures(state, directory, run, leaves, verified, events):
     if any(node["status"] in {"failed", "cancelled"} for node in run["node_states"].values()):
         failures = {}
-        _failed_lesson(state, directory, run, leaves, (failures, verified))
+        _failed_lesson(state, directory, run, leaves, (failures, verified, events))
         return failures
-    events = _incident_projection.raw_events(directory, run)
     return _retry_costs(state, directory, run, leaves, events)[2]
 
 
@@ -268,6 +251,13 @@ def _collect_completed(state, directory, run, leaves, attempts):
     return has_jobs, metered_agents, tokens
 
 
+def _leaf_observation(verified, view, attempt):
+    observed = verified.observation
+    if observed is None or observed["run"]["id"] != attempt or observed["run"]["project"] != view["project"]:
+        raise ValueError("Missing original Agent observation for the verified leaf")
+    return observed
+
+
 def _completed_leaf(state, view, leaf, node, verified):
     path, attempt = leaf["path"], node["last_run_id"]
     elapsed = _seconds(node.get("elapsed_seconds"))
@@ -278,7 +268,7 @@ def _completed_leaf(state, view, leaf, node, verified):
         inventory = _job_receipt(state, attempt, node)
         inventory["request_sha256"] = view["admission"]["tool_bindings"][path]["input_sha256"]
     elif "capability" not in leaf:
-        observed = run_inspection.inspect_run(state, view["project"], attempt)
+        observed = _leaf_observation(verified, view, attempt)
         prompt = observed["input"]["prompt"]
         instance = next(i for i in observed["input"]["composition"]["instances"] if i["path"] == path)
         inventory = _resources(state, observed, instance, attempt,
@@ -558,17 +548,17 @@ def _failed_attempt(ctx, node, events, verified):
             raise ValueError("Unsettled cancelled or unlaunched attempt")
         count, _ = _verify_dispatched_failure(ctx, dispatch, end)
         return count, None
-    receipt = None
     if node["status"] == "completed":
-        receipt = _completed_sibling(ctx, node, events, verified.get(attempt))
+        sibling = _completed_sibling(ctx, node, events, verified.get(attempt))
         if "capability" in leaf:
             if leaf["capability"] in {"job.local", "job.k8s"}:
                 _job_receipt(state, attempt, node)
             return 0, None
+        observed = _leaf_observation(sibling, view, attempt)
+        tokens = _attempt_tokens(_require_intact_telemetry(observed, attempt))
+        return _sibling_tokens(ctx, observed, sibling.receipt, tokens), None
     observed = run_inspection.inspect_run(state, view["project"], attempt)
     tokens = _attempt_tokens(_require_intact_telemetry(observed, attempt))
-    if receipt is not None:
-        return _sibling_tokens(ctx, observed, receipt, tokens), None
     return _failed_tokens(ctx, node, events, observed, tokens)
 
 
@@ -595,11 +585,11 @@ def _completed_sibling(ctx, node, events, original):
     state, directory, view, leaf, _ = ctx
     original = original or _receipts.verify_leaf(state, view, leaf)
     if (closing != "leaf_completed" or end["output_sha256"] != node["output_sha256"]
-            or dispatch["round"] != original.dispatch_round):
+            or end.get("verdict") != original.receipt["verdict"] or dispatch["round"] != original.dispatch_round):
         raise ValueError("Completed sibling differs from original receipt")
     if _has_workspace(view, leaf, node):
         _completion.verify_completed_workspace_leaf(directory, view, leaf)
-    return original.receipt
+    return original
 
 
 def _is_pre_launch_nonlaunch_failure(state, attempt: str, end: dict[str, Any]) -> bool:
@@ -764,8 +754,7 @@ def _verify_retry_steps(ctx, steps, costs, events):
 
 
 def _failed_lesson(state, directory, run, leaves, incident=None):
-    failures, verified = incident if incident is not None else ({}, {})
-    raw = _incident_projection.raw_events(directory, run)
+    failures, verified, raw = incident if incident is not None else ({}, {}, _incident_projection.raw_events(directory, run))
     events = _incident_projection.failure_events(raw, run)
     _incident_projection.verify_failure_reservations(directory, run, events)
     _grants.external_context(directory, run["initial_context"], verify=True)

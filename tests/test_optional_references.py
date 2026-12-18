@@ -66,6 +66,50 @@ def _audit_bytes(scope_doc: dict, events: list[dict]) -> bytes:
     return ("\n".join(json.dumps({**event, "scope_sha256": scope_sha}) for event in events) + "\n").encode("utf-8")
 
 
+def test_observational_coverage_separates_server_native_and_overlapping_spans():
+    aid, uri, sha = "1" * 32, "evidence/report", "a" * 64
+    scope = {"run_id": aid, "tools": ["list", "read"], "files": {uri: {"sha256": sha, "size": 12}}}
+    reads = [_read_event(aid, uri, sha, 12, start, end - start, digest * 64)
+             for start, end, digest in [(6, 10, "b"), (0, 4, "c"), (2, 8, "d"), (0, 4, "c"), (12, 12, "e")]]
+    raw = _audit_bytes(scope, [*reads, {"method": "tools/call", "tool": "list", "success": True},
+                               {"method": "tools/call", "tool": "read", "success": False}, {"event": "audit_capacity"}])
+    assert mcp_audit.tool_bytes(raw) == {"tool_output_bytes": 18, "repeated_read_bytes": 8}
+    server = mcp_audit.summarize_read_coverage(scope, raw)
+    assert server["audit_capacity_reached"] and server["tool_counts"] == {"list": 1, "read": 5}
+    assert server["delivery_basis"] == "server_audit_only" and server["native_matched_covered_bytes"] is None
+    assert server["server_issued_covered_bytes"] == 10 and server["repeated_read_bytes"] == 8
+    assert server["resources"][uri]["spans"] == [[0, 10]] and server["missing_bytes"] == 2
+    absent = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=frozenset())
+    assert absent["delivery_basis"] == "uncorroborated_server_reads" and absent["native_matched_covered_bytes"] == 0
+    assert absent["resources"][uri]["uncorroborated_server_spans"] == [[0, 10]]
+    assert absent["resources"][uri]["unread_spans"] == [[0, 12]] and absent["missing_bytes"] == 12
+    matched = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=frozenset({"b" * 64, "c" * 64}))
+    row = matched["resources"][uri]
+    assert row["kind"] == "attachment" and row["spans"] == [[0, 4], [6, 10]]
+    assert row["uncorroborated_server_spans"] == [[4, 6]] and row["unread_spans"] == [[4, 6], [10, 12]]
+    assert matched["native_matched_covered_bytes"] == 8 and matched["missing_bytes"] == 4
+    with pytest.raises(ValueError, match="different task scope"):
+        mcp_audit.summarize_read_coverage({**scope, "run_id": "9" * 32}, raw)
+    with pytest.raises(ValueError, match="fixed scope"):
+        mcp_audit.summarize_read_coverage(scope, _audit_bytes(scope, [_read_event(aid, uri, sha, 12, 11, 2, "a" * 64)]))
+    readiness_only = [{"method": "tools/call", "tool": "read", "success": True}]
+    assert mcp_audit.summarize_read_coverage(scope, _audit_bytes(scope, readiness_only))["tool_counts"] == {}
+    with pytest.raises(ValueError, match="fixed scope"):
+        mcp_audit.summarize_read_coverage(scope, _audit_bytes(scope, [{"method": "tools/call", "tool": "grep", "success": True}]))
+
+
+def test_coverage_coalesces_only_unread_tail_and_keeps_exact_totals():
+    aid, uri, sha = "2" * 32, "log", "d" * 64
+    scope = {"run_id": aid, "tools": ["list", "read"], "files": {uri: {"sha256": sha, "size": 50}}}
+    raw = _audit_bytes(scope, [_read_event(aid, uri, sha, 50, i, 1, "a" * 64) for i in range(1, 50, 2)])
+    summary = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=frozenset({"a" * 64}))
+    row = summary["resources"][uri]
+    assert row["delivery_basis"] == "native_output_matched"
+    assert len(row["spans"]) == row["missing_bytes"] == row["native_matched_covered_bytes"] == 25
+    assert len(row["unread_spans"]) == 16 and row["unread_tail_coalesced"]
+    assert row["unread_spans"][-1] == [30, 49] and not row["uncorroborated_server_spans"]
+
+
 @pytest.mark.parametrize("bad_value", [
     None,
     "references/a.md",

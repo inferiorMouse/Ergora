@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -52,8 +51,16 @@ def test_mcp_byte_interval_coverage_six_streams():
     for spans, merged in (([(6, 10), (0, 4)], [(0, 4), (6, 10)]), ([(0, 4)], [(0, 4)])):
         with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as gap:
             replay(spans)
-        assert gap.value.missing[0]["covered_bytes"] == 4
+        covered = sum(end - start for start, end in merged)
+        assert gap.value.missing[0] == {"uri": uri, "size": 10, "covered_bytes": covered, "missing_bytes": 10 - covered}
         assert mcp_paging.merge_byte_spans(spans) == merged
+        assert gap.value.verified_failure(gap.value.diagnostic())["error"] == str(gap.value)
+        prefix = {"missing_resources": [{"uri": uri, "size": 10, "covered_bytes": 4, "missing_bytes": 6}]}
+        assert gap.value.verified_failure(prefix) == {
+            **prefix, "error": f"Required scoped resource was not completely read: {uri} (missing 6 bytes)"}
+        prefix["missing_resources"][0].update(covered_bytes=5, missing_bytes=5)
+        with pytest.raises(ValueError, match="differs from original result or audit"):
+            gap.value.verified_failure(prefix)
     with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as absent:
         replay([(0, 10)], missing=True)
     assert absent.value.missing == [{"uri": skill + "/extra.md", "size": 10, "covered_bytes": 0, "missing_bytes": 10}]
@@ -143,7 +150,8 @@ def test_cbug2_readonly_capture_verification_zero_mutation(tmp_path, monkeypatch
     monkeypatch.setattr(observer_input, "_lesson_scope", lambda *args: {})
     leaves = [{"path": name} for name in run["node_states"]]
     monkeypatch.setattr(_admission, "bind_frozen_review_requirements", lambda *args, **kwargs: leaves)
-    monkeypatch.setattr(_receipts, "verify_leaf", lambda *args: SimpleNamespace(dispatch_round=1))
+    producer = _agent_receipts.VerifiedLeafReceipt({"verdict": None}, {}, {}, b"", dispatch_round=1)
+    monkeypatch.setattr(_receipts, "verify_leaf", lambda *args: producer)
 
     def snapshot():
         files = {p.relative_to(directory): p.read_bytes() if p.is_file() else None for p in directory.rglob("*")}

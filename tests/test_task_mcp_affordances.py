@@ -9,7 +9,7 @@ import pytest
 from fixtures.task_mcp_support import external_grant, make_scoped, run_client, stdio_session
 
 import ergora.agents.mcp.server as task_mcp
-from ergora.agents.mcp.audit import verify_native, verify_reads
+from ergora.agents.mcp.audit import summarize_read_coverage, verify_native, verify_reads
 from ergora.agents.mcp.scope import freeze
 from ergora.agents.mcp.server import launch as launch_server
 from ergora.evidence import experiments, mcp_cleanup
@@ -127,12 +127,17 @@ def test_outline_uses_only_granted_files_without_delivery_credit(scoped, tmp_pat
     observed = set()
     assert verify_reads(document, audit.read_bytes(), observed_uris=observed)["attachments"] == {}
     assert not observed
+    report = summarize_read_coverage(document, audit.read_bytes(), delivered_output_digests=frozenset())
+    assert report["tool_counts"]["outline"] == 1
+    assert report["server_issued_covered_bytes"] == report["native_matched_covered_bytes"] == 0
     events = mcp_cleanup.parse_audit_events(audit.read_bytes(), "test")
     event, = [row for row in events if row.get("tool") == "outline" and row["success"]]
     event["operation"]["uri"] = "context/0001"
     event["operation_sha256"] = canonical_sha256(event["operation"])
     with pytest.raises(ValueError, match="Outline differs"):
         verify_reads(document, json.dumps(event).encode())
+    with pytest.raises(ValueError, match="Outline differs"):
+        summarize_read_coverage(document, json.dumps(event).encode())
 
 
 def test_experiment_listing_describes_only_a_mounted_catalog(scoped, tmp_path, source_task_mcp):

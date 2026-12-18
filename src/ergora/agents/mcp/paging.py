@@ -54,24 +54,35 @@ def _first_unread_offset(size: int, spans: list[tuple[int, int]]) -> int | None:
     return cursor if cursor < size else None
 
 
+def uncovered_spans(spans: list[tuple[int, int]], covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Subtract a merged subset of byte ranges from its merged superset."""
+    remaining = iter(covered)
+    current = next(remaining, None)
+    missing = []
+    for start, end in spans:
+        while current is not None and current[0] < end:
+            if current[0] > start:
+                missing.append((start, current[0]))
+            start = max(start, current[1])
+            current = next(remaining, None)
+        if start < end:
+            missing.append((start, end))
+    return missing
+
+
+def bounded_unread(ranges: list[list[int]]) -> list[list[int]]:
+    if len(ranges) > _MAX_UNREAD_RANGES:
+        return [*ranges[:_MAX_UNREAD_RANGES - 1], [ranges[_MAX_UNREAD_RANGES - 1][0], ranges[-1][1]]]
+    return ranges
+
+
 def _unread_line_ranges(
     size: int,
     spans: list[tuple[int, int]],
     line_index: git_blobs._LineIndex,
     read_block: Callable[[int, int], bytes],
 ) -> list[list[int]]:
-    missing: list[tuple[int, int]] = []
-    if not spans:
-        if size > 0:
-            missing.append((0, size))
-    else:
-        cursor = 0
-        for start, finish in sorted(spans):
-            if start > cursor:
-                missing.append((cursor, start))
-            cursor = max(cursor, finish)
-        if cursor < size:
-            missing.append((cursor, size))
+    missing = uncovered_spans([(0, size)], spans)
     if not missing:
         return []
     merged: list[list[int]] = []
@@ -82,9 +93,7 @@ def _unread_line_ranges(
             merged[-1][1] = max(merged[-1][1], last_line)
         else:
             merged.append([first_line, last_line])
-    if len(merged) > _MAX_UNREAD_RANGES:
-        merged = [*merged[:_MAX_UNREAD_RANGES - 1], [merged[_MAX_UNREAD_RANGES - 1][0], merged[-1][1]]]
-    return merged
+    return bounded_unread(merged)
 
 
 def _chunk_ends_line(chunk: bytes, end: int, size: int, next_byte: bytes) -> bool:

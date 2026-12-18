@@ -114,7 +114,7 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
     ("ergora.graph.kernel", set()),
     ("ergora.configuration.catalog", {"ergora._paths"}),
     ("ergora.configuration.validation", {"ergora._paths"}),
-    ("ergora.storage.state", set()), ("ergora.storage.git_repository", set()),
+    ("ergora.storage.state", set()), ("ergora.storage.git_repository", set()), ("ergora.storage.verification_cache", set()),
     ("ergora.storage.git", {"ergora.storage.git_repository"}),
     ("ergora.graph.signed_notice", {"ergora.storage.assets"}),
     ("ergora.storage.assets", {"ergora.identity"}),
@@ -151,7 +151,7 @@ def test_foundations_do_not_depend_on_application_modules(local_dependencies, mo
         "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.review.dags",
         "ergora.issues.identity",
         "ergora.agents.checks.action_observations", "ergora.runtime.budget_clock",
-        "ergora.storage.git", "ergora.storage.git_repository",
+        "ergora.storage.git", "ergora.storage.git_repository", "ergora.storage.verification_cache",
         "ergora.execution.verification", "ergora.improvement.case_markdown", "ergora.storage.assets",
     }:
         external_roots = {name.split(".")[0] for name in module_imports[module]

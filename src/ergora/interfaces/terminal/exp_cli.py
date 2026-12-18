@@ -52,17 +52,17 @@ def register_exp_parser(commands):
         return parser
 
     inventory = action("list", "List runs across lifecycle states")
-    inventory.add_argument("--workflow")
-    inventory.add_argument("--status")
-    inventory.add_argument("--since", metavar="ISO")
-    inventory.add_argument("--limit", type=int, default=20)
-    inventory.add_argument("--cursor")
+    inventory.add_argument("--workflow", help="Filter by workflow ID or preset")
+    inventory.add_argument("--status", help="Filter by run status")
+    inventory.add_argument("--since", metavar="ISO", help="Show runs updated at or after this ISO timestamp")
+    inventory.add_argument("--limit", type=int, default=20, help="Maximum runs per page (default %(default)s)")
+    inventory.add_argument("--cursor", help="Continue from next_cursor in the previous page")
 
     show = action("show", "Inspect attempts, settlements, incidents and authorized references")
-    show.add_argument("run_id")
-    show.add_argument("--round", type=int, dest="round_number")
-    show.add_argument("--leaf")
-    show.add_argument("--attempt")
+    show.add_argument("run_id", help="Run ID from exp list")
+    show.add_argument("--round", type=int, dest="round_number", help="Select a round by number, starting at 1")
+    show.add_argument("--leaf", help="Select a workflow leaf by path")
+    show.add_argument("--attempt", help="Select a specific agent run ID")
 
     failures = action("failures", "Group failures from the forward event stream")
     failures.add_argument("--window-runs", type=int, default=30, help="Number of recent runs to inspect (1 to 1000, default %(default)s)")
@@ -71,23 +71,23 @@ def register_exp_parser(commands):
     failures.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
 
     diff = action("diff", "Compare two run snapshots")
-    diff.add_argument("run_a")
-    diff.add_argument("run_b")
-    diff.add_argument("--round-a", type=int)
-    diff.add_argument("--round-b", type=int)
-    diff.add_argument("--leaf")
+    diff.add_argument("run_a", help="First run ID")
+    diff.add_argument("run_b", help="Second run ID or the same ID to compare rounds within one run")
+    diff.add_argument("--round-a", type=int, help="Select a round from the first run")
+    diff.add_argument("--round-b", type=int, help="Select a round from the second run")
+    diff.add_argument("--leaf", help="Compare only this workflow leaf path on both sides")
 
     read = action("read", "Read an authorized byte slice from a run")
-    read.add_argument("run_id")
-    read.add_argument("--ref", required=True, dest="ref_id")
-    read.add_argument("--offset", type=int, default=0)
-    read.add_argument("--length", type=int, default=16384)
-    read.add_argument("--grep", metavar="REGEX", dest="grep_pattern")
+    read.add_argument("run_id", help="Run ID that owns the evidence")
+    read.add_argument("--ref", required=True, dest="ref_id", help="Evidence reference ID from exp show")
+    read.add_argument("--offset", type=int, default=0, help="Starting byte offset or next_offset from the previous page")
+    read.add_argument("--length", type=int, default=16384, help="Maximum bytes to read (default %(default)s)")
+    read.add_argument("--grep", metavar="REGEX", dest="grep_pattern", help="Return matching lines within the selected byte range")
 
     inspect = action("inspect", "Verify incident evidence without invoking an agent")
-    inspect.add_argument("--run", action="append", dest="run_ids", required=True)
-    inspect.add_argument("--milestone", required=True)
-    inspect.add_argument("--out", type=Path, dest="out_dir")
+    inspect.add_argument("--run", action="append", dest="run_ids", required=True, help="Run ID to inspect (repeatable)")
+    inspect.add_argument("--milestone", required=True, help="Milestone ID for the incident packet")
+    inspect.add_argument("--out", type=Path, dest="out_dir", help="Directory for the sealed incident-packet.json")
 
     _feedback_arguments(action("feedback", "Attach independent evidence to a verified outcome"))
 
@@ -97,14 +97,14 @@ def register_exp_parser(commands):
     dismiss.add_argument("--reason", help="Record why this advisory was dismissed")
 
     triage = action("triage", "Reserve a sealed incident and record a read-only triage decision")
-    triage.add_argument("--packet", type=Path, required=True)
+    triage.add_argument("--packet", type=Path, required=True, help="Sealed JSON packet from exp inspect")
     triage.add_argument("--policy", type=Path, help=(
         "JSON object with optional budget_ratio (<=0.05), campaign_budget {tokens,wall_seconds}, "
         "decision {decision_kind: NoChange, reason} or {decision_kind: RsiProposal, proposal}. "
         "Proposal fields include cluster_key, layer, causal_signature, target {kind,id} "
         "(file|workflow|agent|skill), intervention_class, canonical_intervention, "
         "applicability_scope {project,workflow,node}, incumbent_digest and sibling_sweep."))
-    triage.add_argument("--budget-ratio", type=float)
+    triage.add_argument("--budget-ratio", type=float, help="Fraction of the campaign budget available for triage (at most 0.05)")
     action("decisions", "List current optimization decisions")
     history = action("history", "Page recorded optimization revisions in order")
     selection = history.add_mutually_exclusive_group()
@@ -122,14 +122,15 @@ def register_exp_parser(commands):
     receipt = action("receipt", "Recover the signed JSON receipt for a pending adoption")
     for parser in (verify, receipt):
         parser.add_argument("--out", type=Path, help="Atomically save the signed JSON receipt without replacing a different file")
-    for name in ("before", "after", "verifier"):
-        verify.add_argument("--" + name, required=True, type=Path)
+    verify.add_argument("--before", required=True, type=Path, help="Incumbent file or bundle directory")
+    verify.add_argument("--after", required=True, type=Path, help="Candidate file or bundle directory")
+    verify.add_argument("--verifier", required=True, type=Path, help="Trusted Python script for replay and control checks")
     verify.add_argument("--dep", dest="deps", action="append", type=Path, default=[], help="Pinned dependency bundle directory (repeatable)")
     verify.add_argument("--timeout", default=30, type=float, help="Seconds per replay phase")
     verify.add_argument("--reported-cost-complete", action="store_true", help="Confirm complete accounting or the verdict is inconclusive")
     verify.add_argument("--delta-cost", required=True, type=float,
                         help="Finite candidate cost minus incumbent cost. Positive values require --path-b-authorized and --ledger for eligibility")
-    verify.add_argument("--path-b-authorized", action="store_true")
+    verify.add_argument("--path-b-authorized", action="store_true", help="Confirm authorization for a positive incremental cost")
     verify.add_argument("--ledger", type=Path, help="JSON incremental cost and avoided failure ledger")
     reconcile = action("reconcile", "Resolve an interrupted optimization")
     reconcile.add_argument("--resolution", choices=("abort", "retry"), required=True,
@@ -139,12 +140,12 @@ def register_exp_parser(commands):
         "Pass the signed JSON from exp verify --out or exp receipt --out to --verification. "
         "Use its selected_digest and the current optimization revision. Only eligible candidates can be approved."
     )
-    adopt.add_argument("--selected-digest", required=True)
-    adopt.add_argument("--verification", dest="verification_receipt", type=Path, required=True)
-    adopt.add_argument("--approve", dest="operator_approved", action="store_true")
+    adopt.add_argument("--selected-digest", required=True, help="Candidate digest selected in the signed receipt")
+    adopt.add_argument("--verification", dest="verification_receipt", type=Path, required=True, help="Signed JSON receipt from exp verify or exp receipt")
+    adopt.add_argument("--approve", dest="operator_approved", action="store_true", help="Approve adoption if the candidate is eligible")
     adopt.add_argument("--strict", action="store_true", help="Exit 1 for rejected or inconclusive verdicts after recording the result")
     action("assess", "Measure downstream exposure and recurrence")
-    action("revert", "Restore the prior selection").add_argument("--reason", required=True)
+    action("revert", "Restore the prior selection").add_argument("--reason", required=True, help="Record why the adoption is being reverted")
     _evaluation_arguments(actions.add_parser("eval", help="Register and audit prospective evaluations",
                                              description="Schedule an evaluation before observing or adjudicating its cases."))
 
@@ -176,15 +177,15 @@ def _evaluation_arguments(evaluation):
 
 
 def _feedback_arguments(feedback):
-    feedback.add_argument("run_id")
-    feedback.add_argument("--kind", choices=rsi_feedback.KINDS, required=True)
-    feedback.add_argument("--defect-class", required=True)
+    feedback.add_argument("run_id", help="Run ID whose outcome is being assessed")
+    feedback.add_argument("--kind", choices=rsi_feedback.KINDS, required=True, help="Type of feedback on the verified outcome")
+    feedback.add_argument("--defect-class", required=True, help="Defect category in snake_case")
     feedback.add_argument("--summary", required=True, help="Concise observation (up to 512 characters)")
-    feedback.add_argument("--leaf")
+    feedback.add_argument("--leaf", help="Attribute feedback to this dispatched leaf path")
     evidence = feedback.add_mutually_exclusive_group(required=True)
-    evidence.add_argument("--evidence-file", type=Path)
-    evidence.add_argument("--evidence-run")
-    evidence.add_argument("--evidence-commit")
+    evidence.add_argument("--evidence-file", type=Path, help="Nonempty evidence file (up to 1 MiB)")
+    evidence.add_argument("--evidence-run", help="Distinct run ID providing independent evidence")
+    evidence.add_argument("--evidence-commit", help="Existing project commit providing independent evidence")
 
 
 def _document(path):

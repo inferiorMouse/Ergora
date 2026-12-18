@@ -444,6 +444,12 @@ git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assign
 
 用 `ergora exp list` 定位运行，使用 `show` 检查快照，使用 `read` 和返回的引用分页读取证据，使用 `diff` 比较尝试和结算。读取后再次核对运行与事件标识。证据不足时不能授权执行。已关闭的数据库不会新增 WAL 附属文件。读取使用中的 WAL 需要已有的共享索引。
 
+`ergora exp diff RUN RUN --round-a 1 --round-b 2 --json` 只核验一次运行快照，分别选择两轮事件后再归并重试。两侧保留原始尝试标识、序号、时间戳和摘要。`changed` 按轮次、节点和节点内派发顺序比较输出，忽略运行内标识和耗时。用 `attempt_outputs` 查看结论和结果摘要，用 `failure_diff` 查看新增和消失的故障。每次调用都会重新读取证据。
+
+`ergora exp show RUN --json` 按已核验的尝试展示 Task MCP 读取覆盖情况。将该运行的 `mcp_coverage` 引用传给 `ergora exp read RUN --ref REF --offset 0 --length 16384 --json`。按 `next_offset` 翻页，可加 `--grep PATTERN` 筛选页内内容。报告包括成功读取的资源和明确要求完整读入的目标。list、outline、grep 和 query 调用不计入读取字节。审计容量标记表明记录已达到上限。
+
+字节范围左闭右开。有原生输出摘要时，`spans` 和 `missing_bytes` 仅按匹配的读取计算，完全未匹配时匹配字节数为零。仅有服务端证据时，匹配字节数为 null，区间反映服务端回复。重复字节按服务端读取的重叠区间计算。未读区间超过 16 个时，保留前 15 个并合并尾部，缺失字节总数仍精确。覆盖统计仅供观察，不影响反馈标识或验收规则。
+
 `ergora exp failures --workflow ID` 按工作流筛选最近的运行。每个故障簇限定在同一项目、工作流版本和根摘要内，元数据缺失时标记为 `workflow_unattributed`。`version_rollups` 按故障族汇总不同版本的记录，各簇分别计算准入次数。`exp assess` 先核验所选产物确已使用，再跨版本追踪目标故障族。未记录故障族的旧决策无法做这项比较。
 
 `ergora exp inspect` 核验回执，可按需发布[故障决策](#故障决策)所用的封存包。关闭提示时，将列表中的 `witness_run_id` 传给 `ergora exp dismiss --project PROJECT --cluster KEY --run WITNESS`。省略 `--run` 时查询项目最近 1,000 次运行和仍有效的反馈。关闭操作记录原始凭证，仅影响该故障簇在当前 Ergora 版本的提示。

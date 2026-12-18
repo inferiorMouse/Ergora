@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -464,7 +464,7 @@ class _GitObjectStore(git_blobs._BlobLRUMixin):
             finally:
                 self._drain_closed_worker_locked()
 
-    def verify_blobs_content(self, objects: dict[str, tuple[str, int]]) -> None:
+    def verify_blobs_content(self, objects: Mapping[str, tuple[str, int]]) -> None:
         """Stream and cryptographically verify every pinned blob's OID in <=64 KiB peak RAM."""
         if not objects:
             return

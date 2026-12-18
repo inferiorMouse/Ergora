@@ -4,8 +4,9 @@ import hashlib
 import os
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypedDict, Unpack, cast
 
 import ergora.definitions.bundles as definition_bundles
@@ -13,13 +14,14 @@ from ergora.agents.repository import git_blobs, git_object_store
 from ergora.configuration import validation as contracts
 from ergora.evidence import mcp_cleanup
 from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.storage import verification_cache
 from ergora.storage.assets import fixed_file, fsync_directory, pinned_directory, rename_exclusive
 
 MAX_REPO_BYTES = 128 << 20
 
 
 def _verify_selected_objects_exist(
-    objects: dict[str, tuple[str, int]],
+    objects: Mapping[str, tuple[str, int]],
     paths: list[str] | None,
 ) -> None:
     if paths:
@@ -66,9 +68,7 @@ def _verify_git_object_descriptor(
     )
     store = git_object_store._GitObjectStore(actual_git_dir)
     try:
-        objects = store.index_objects(repo["commit"], repo["paths"], repo.get("overlay", {}), repo["tree_sha"])
-        if git_blobs._git_inventory_sha256(objects) != repo["inventory_sha256"]:
-            raise ValueError("Repository materialization inventory differs from its descriptor")
+        objects = verified_git_index(repo, store)
         _verify_selected_objects_exist(objects, repo["paths"])
         if verify_blobs:
             store.verify_blobs_content(objects)
@@ -165,6 +165,25 @@ def _validated_git_object_overlay_and_paths(repo: dict[str, Any]) -> tuple[list[
     return paths, overlay
 
 
+def verified_git_index(repo: dict, store: git_object_store._GitObjectStore) -> Mapping[str, tuple[str, int]]:
+    """Share only the pinned tree index. Each consumer still owns a fresh blob reader."""
+    paths, overlay = _validated_git_object_overlay_and_paths(repo)
+    cache = verification_cache.current()
+    key = None
+    if cache is not None:
+        key = (verified_git_index, store.git_dir.resolve(strict=True), repo["commit"], repo["tree_sha"],
+               repo.get("overlay_sha256"), canonical_sha256(paths), repo.get("inventory_sha256"))
+        if key in cache:
+            return cache[key]
+    objects = store.index_objects(repo["commit"], paths, overlay, repo["tree_sha"])
+    if git_blobs._git_inventory_sha256(objects) != repo.get("inventory_sha256"):
+        raise ValueError("Repository materialization inventory differs from its descriptor")
+    index = MappingProxyType(objects)
+    if cache is not None and key is not None:
+        cache[key] = index
+    return index
+
+
 def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
     git_dir_raw = repo.get("git_dir")
     commit = repo.get("commit")
@@ -176,7 +195,6 @@ def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
     common_raw = repo.get("common_dir")
     if common_raw is not None and not isinstance(common_raw, str):
         raise ValueError("Repository git-objects descriptor common_dir must be a string or null")
-    paths, overlay = _validated_git_object_overlay_and_paths(repo)
     git_dir = Path(cast(str, git_dir_raw))
     common_dir = Path(common_raw) if isinstance(common_raw, str) else None
     repo_root = Path(cast(str, repo_raw))
@@ -184,10 +202,7 @@ def _git_object_view_inventory_paths(repo: dict[str, Any]) -> list[str]:
     mcp_cleanup.verify_git_store_isolation(git_dir, common_dir, worktree=worktree)
     store = git_object_store._GitObjectStore(git_dir)
     try:
-        objects = store.index_objects(cast(str, commit), paths, overlay, cast(str, tree_sha))
-        if git_blobs._git_inventory_sha256(objects) != inventory_sha:
-            raise ValueError("Repository materialization inventory differs from its descriptor")
-        return sorted(objects)
+        return sorted(verified_git_index(repo, store))
     finally:
         store.close()
 

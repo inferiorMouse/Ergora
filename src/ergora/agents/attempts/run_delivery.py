@@ -14,7 +14,6 @@ import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.paging as mcp_paging
 import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
-import ergora.agents.mcp.view as mcp_view
 import ergora.definitions.workflows as workflow_definitions
 import ergora.evidence.agent_sources as agent_sources
 from ergora.agents.repository import repo_views
@@ -23,6 +22,7 @@ from ergora.evidence import mcp_cleanup
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.identity import canonical_sha256
 from ergora.runtime import budget_clock
+from ergora.storage import verification_cache
 from ergora.storage.assets import fixed_file, write_immutable_record
 from ergora.storage.state import State
 
@@ -109,8 +109,7 @@ def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expect
     response_limit = adapter.max_task_mcp_response_bytes()
     if response_limit is not None and "max_response_bytes" in scope and scope["max_response_bytes"] > response_limit:
         raise ValueError("Task MCP scope response limit exceeds backend ceiling")
-    with mcp_view.ResourceView(scope, scope=path) as view:
-        view.verify_external_contents()
+    mcp_resources.verify_scope_readback(scope, scope_path=path)
     preflight_path = directory / (run_id + ".mcp-preflight.jsonl")
     preflight_cleanup = mcp_audit.verify_preflight(preflight_path, digest, scope, native["preflight"])
     audit_path = directory / (run_id + ".mcp-native.jsonl")
@@ -147,12 +146,19 @@ def _verify_descriptor_binding(state, run, native, grant, has_resources):
             raise ValueError("Task MCP descriptor binding differs from the reserved native input")
 
 
-def _delivered_digests(common, run, *, interrupted=False):
+def _delivered_digests(common, run, *, interrupted=False) -> frozenset[str] | Callable[[], frozenset[str] | None] | None:
     expected = (run.get("telemetry") or {}).get("source_sha256")
     verify = partial(common["adapter"].delivered_task_mcp_read_digests, common["output"], common["scope"],
                      interrupted=interrupted, expected_sha256=expected)
     # Only an unsealed interruption can defer opening stdout until a read needs credit.
     return verify if interrupted and expected is None else verify()
+
+
+def _dispatched_delivery(state, run, parent, dispatch):
+    identity: _Dispatch = {"instance": dispatch["node"], "input_digest": dispatch["input_digest"],
+                           "parent_run_id": parent, "dispatch_round": dispatch["round"],
+                           "grant_sha256": dispatch.get("grant_sha256")}
+    return _verify_task_mcp_common(state, run, identity, run["status"], (dispatch["mode"],))
 
 
 def verified_failed_reads(state: State, project: str, parent: str, dispatch: dict) -> dict:
@@ -163,13 +169,27 @@ def verified_failed_reads(state: State, project: str, parent: str, dispatch: dic
         return {}
     if run["status"] not in ("failed", "timed_out", "cancelled") or dispatch["mode"] not in ("task-mcp", "workspace-task-mcp"):
         raise ValueError("Expected a failed Task MCP attempt")
-    identity: _Dispatch = {"instance": dispatch["node"], "input_digest": dispatch["input_digest"],
-                           "parent_run_id": parent, "dispatch_round": dispatch["round"],
-                           "grant_sha256": dispatch.get("grant_sha256")}
-    common = _verify_task_mcp_common(state, run, identity, run["status"], (dispatch["mode"],))
+    common = _dispatched_delivery(state, run, parent, dispatch)
     interrupted = not run.get("host_validation")
     delivered = _delivered_digests(common, run, interrupted=interrupted)
     return mcp_audit.optional_reads(common["scope"], common["raw"], delivered, strict_delivery=not interrupted)
+
+
+def observed_read_coverage(state: State, project: str, parent: str, dispatch: dict) -> dict:
+    """Reopen the recorded audit for display, independently of any ingestion verdict."""
+    attempt = dispatch["agent_run_id"]
+    run = agent_sources.record(state, project, attempt)
+    if (run["status"] not in ("succeeded", "failed", "timed_out", "cancelled")
+            or dispatch["mode"] not in ("task-mcp", "workspace-task-mcp")):
+        raise ValueError("Expected a settled Task MCP attempt")
+    common = _dispatched_delivery(state, run, parent, dispatch)
+    interrupted = run["status"] != "succeeded" and not run.get("host_validation")
+    delivered = _delivered_digests(common, run, interrupted=interrupted)
+    coverage = mcp_audit.summarize_read_coverage(common["scope"], common["raw"],
+        delivered_output_digests=delivered() if callable(delivered) else delivered)
+    return {"attempt": attempt, "node": dispatch["node"], "round": dispatch["round"],
+            "input_digest": dispatch["input_digest"], "grant_sha256": common["grant"],
+            "scope_sha256": common["digest"], "receipt_sha256": common["receipt"]["receipt_sha256"], **coverage}
 
 
 def _completed_delivery(state, project_id, run_id, identity, *, rejected=False):
@@ -186,6 +206,26 @@ def external_delivery(scope: dict, raw: bytes, delivered: frozenset[str] | None)
     return {"external_reads": _external_read_receipts(scope, raw, delivered)}
 
 
+def _optional_key(state, project, attempt, identity, scope):
+    return (verified_optional_uris, state.root, project, attempt, identity.get("parent_run_id"),
+            identity["instance"], identity.get("dispatch_round"), identity["input_digest"], identity.get("grant_sha256"), scope)
+
+
+def _positive_reads(coverage) -> frozenset[str]:
+    return frozenset(uri for uri, item in coverage.get("optional_references_read", {}).items() if item["read_bytes"] > 0)
+
+
+def verified_optional_uris(state, project, attempt, scope_sha256, **identity: Unpack[_Dispatch]) -> frozenset[str]:
+    """Reuse positive reads only from a successful verification of this exact dispatch."""
+    cache = verification_cache.current()
+    if cache is not None and (key := _optional_key(state, project, attempt, identity, scope_sha256)) in cache:
+        return cache[key]
+    delivery = verify_task_mcp_receipt(state, project, attempt, **identity)
+    if delivery["scope_sha256"] != scope_sha256:
+        raise ValueError("Indexed skill scope changed")
+    return _positive_reads(delivery["coverage"])
+
+
 def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identity: Unpack[_Dispatch]) -> dict:
     """Reopen an original successful restricted attempt using the owner's reserved identities and grant."""
     common = _completed_delivery(state, project_id, run_id, identity)
@@ -194,6 +234,9 @@ def verify_task_mcp_receipt(state: State, project_id: str, run_id: str, **identi
                                       observed_uris=observed)
     external = external_delivery(common["scope"], common["raw"], common["delivered"])
     observed.update(uri for uri, row in external["external_reads"].items() if any(b > a for a, b in row["intervals"]))
+    cache = verification_cache.current()
+    if cache is not None:
+        cache[_optional_key(state, project_id, run_id, identity, common["digest"])] = _positive_reads(coverage)
     return {
         "run_id": run_id, "instance": identity["instance"], "parent_run_id": identity.get("parent_run_id"),
         "dispatch_round": identity.get("dispatch_round"), "input_digest": identity["input_digest"], "grant_sha256": common["grant"], "scope_sha256": common["digest"],
@@ -233,8 +276,7 @@ def verify_task_mcp_incomplete_delivery_receipt(
             "instance": identity["instance"],
             "scope_sha256": common["digest"],
             "cleanup": common["cleanup"],
-            "missing_resources": coverage_error.missing,
-            "error": str(coverage_error),
+            **coverage_error.verified_failure(host_val.get("diagnostic")),
         }
     raise ValueError("Task MCP incomplete_evidence_delivery failure disagrees with complete audit coverage")
 

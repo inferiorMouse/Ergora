@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from json import dumps, loads
 from pathlib import Path
 
@@ -106,6 +107,7 @@ from ergora.interfaces.cli import main
 from ergora.runtime import landlock
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.runtime.process import process_identity, processes
+from ergora.storage import verification_cache
 from ergora.storage.git import GitLimits
 from ergora.storage.state import State
 
@@ -1929,6 +1931,14 @@ def test_external_scope_slice_query_and_audit_over_stdio(prepared, tmp_path, sou
     coverage = verify_reads(document, raw)["attachments"]
     assert coverage and not coverage.keys() & grants.keys()
     assert all(item["covered_bytes"] == item["size"] for item in coverage.values())
+    report = mcp_audit.summarize_read_coverage(document, raw)
+    assert report["tool_counts"]["query"] == 2
+    item = report["resources"][delivery["uri"]]
+    assert item["kind"] == "external_artifact" and item["spans"] == [[width - 3, width + 3]]
+    assert item["missing_bytes"] == size - 6
+    # The server observed a valid page before the change. Reopening the grant verifies even unread bytes.
+    with raises(ValueError, match="content or block hashes changed"):
+        mcp_resources.verify_scope_readback(document, scope_path=path)
 
 
 def test_external_grant_admission_and_query_attempt_quota(prepared, tmp_path):
@@ -2051,6 +2061,9 @@ def test_frozen_repository_pages_search_limits_and_tampering(prepared, mounted_r
         sealed_view.grep("y")
     with raises(ValueError, match="identity"):
         open_scope(sealed_scope)
+    sealed_path = Path(sealed_scope["path"])
+    with raises(ValueError, match="identity"):
+        mcp_resources.verify_scope_readback(mcp_cleanup.read_scope(sealed_path, sealed_scope["sha256"]), scope_path=sealed_path)
 
 
 def test_materialized_repo_selection_and_origin(scoped, mounted_resources, tmp_path):
@@ -2124,6 +2137,9 @@ def test_audit_limit_retains_capacity_and_close(tmp_path):
     events = parse_audit_events(raw, "Task calls")
     assert [event["event"] for event in events[-2:]] == ["audit_capacity", "closed"]
     assert mcp_audit.native_receipt(raw, path, "a" * 64, expected_tools=["grep", "list", "outline", "read"])["audit_capacity_reached"]
+    summary = mcp_audit.summarize_read_coverage({"files": {}}, raw)
+    assert summary["audit_capacity_reached"] and summary["tool_counts"] == {"grep": len(events) - 4}
+    assert not summary["resources"] and not summary["server_issued_covered_bytes"]
 
 
 def test_grep_audit_capacity_closes_stdio(prepared, mounted_resources, source_task_mcp, tmp_path):
@@ -3089,11 +3105,24 @@ def test_antigravity_bounded_receipt_audits_and_fails_closed_on_truncated_option
 
     monkeypatch.setattr(agents, "invoke", invoke)
     receipt = run_review(state, source_dir, binding, digest, "Verify optional native receipt")
-    verified = run_delivery.verify_task_mcp_receipt(
-        state, "demo", receipt["id"], input_digest=digest, instance="root/review",
-    )
-    assert read_uri["uri"] in verified["coverage"]["optional_references_read"]
-    assert verified["coverage"]["optional_references_read"][read_uri["uri"]]["read_bytes"] > 0
+    with verification_cache.scope():
+        verified = run_delivery.verify_task_mcp_receipt(
+            state, "demo", receipt["id"], input_digest=digest, instance="root/review",
+        )
+        assert verified["coverage"]["optional_references_read"][read_uri["uri"]]["read_bytes"] > 0
+        optional_uris = partial(run_delivery.verified_optional_uris, state, "demo", receipt["id"],
+                                input_digest=digest, instance="root/review", scope_sha256=verified["scope_sha256"])
+        assert optional_uris() == {read_uri["uri"]}
+        with raises(ValueError, match="original run, round or leaf input"):
+            optional_uris(instance="root/other")
+        with raises(ValueError, match="original run, round or leaf input"):
+            optional_uris(dispatch_round=2)
+        with raises(ValueError, match="selected digest"):
+            optional_uris(input_digest="a" * 64)
+        with raises(ValueError, match="frozen grant"):
+            optional_uris(grant_sha256="a" * 64)
+        with raises(ValueError, match="scope changed"):
+            optional_uris(scope_sha256="a" * 64)
 
     truncate_first_tool_output(state, receipt["id"])
     with raises(ValueError, match="Optional reference read lacks intact native delivery"):
@@ -4551,8 +4580,14 @@ def test_git_objects_stdio_audit_receipts_pass_verify_native_and_verify_reads(pr
     coverage = verify_reads(doc, raw, delivered_output_digests=digests)
     assert coverage["attachments"] and not any(uri.startswith("repo/") for uri in coverage["attachments"])
     symbol = next(e for e in reads if e["read"]["uri"] == "repo/nav.py")
+    remaining = digests - {symbol["operation"]["output_sha256"]}
+    report = mcp_audit.summarize_read_coverage(doc, raw, delivered_output_digests=remaining)
+    row = report["resources"]["repo/nav.py"]
+    assert row["kind"] == "repo_file" and row["native_matched_covered_bytes"] == 0
+    assert row["server_issued_covered_bytes"] == symbol["read"]["bytes"]
+    assert report["tool_counts"]["outline"] == report["tool_counts"]["grep"] == 1
     with raises(ValueError, match="intact native delivery"):
-        verify_reads(doc, raw, delivered_output_digests=digests - {symbol["operation"]["output_sha256"]})
+        verify_reads(doc, raw, delivered_output_digests=remaining)
 
     def encode(rows):
         return b"".join(_canonical_bytes(e) + b"\n" for e in rows)
@@ -4611,6 +4646,33 @@ def test_git_objects_literal_selection_and_overlay_bound_physical_reads(literal_
         assert "repo/secret_other.py" not in view.repo_files
 
 
+def test_readback_reuses_only_an_exact_git_index_within_one_call(literal_repo, literal_scope):
+    desc, _ = literal_repo
+    path = Path(literal_scope["path"])
+    scope = mcp_cleanup.read_scope(path, literal_scope["sha256"])
+    assert verification_cache.current() is None
+    with verification_cache.scope():
+        mcp_resources.verify_scope_readback(scope, scope_path=path)
+        with closing(git_object_store._GitObjectStore(Path(desc["git_dir"]))) as store:
+            index = repo_views.verified_git_index(desc, store)
+            assert set(index) == {"sub[1]/target.py", "big_base.py"}
+            assert repo_views.verified_git_index(deepcopy(desc), store) is index
+            with verification_cache.scope():
+                assert repo_views.verified_git_index(desc, store) is not index
+            for change, reason in (({"tree_sha": "f" * 40}, "reserved Git objects"),
+                                   ({"inventory_sha256": "a" * 64}, "inventory differs"),
+                                   ({"paths": ["big_base.py"]}, "inventory differs"),
+                                   ({"overlay": {}}, "overlay differs")):
+                with raises(ValueError, match=reason):
+                    repo_views.verified_git_index({**desc, **change}, store)
+        # A cached tree cannot authenticate a different materialization or bypass the live manifest.
+        manifest = repo_manifest(desc)
+        _flip_first_byte(manifest)
+        with raises(ValueError, match="materialization record differs"):
+            mcp_resources.verify_scope_readback(scope, scope_path=path)
+    assert verification_cache.current() is None
+
+
 def test_git_line_index_is_packed_and_bounded_during_construction(literal_scope):
     with open_scope(literal_scope) as view:
         resource = view.contents["repo/sub[1]/target.py"]
@@ -4665,6 +4727,9 @@ def test_git_objects_reject_corrupt_tree_then_same_size_blob_then_pruned_member(
     tree.write_bytes(zlib.compress(swapped))
     with raises(ValueError, match="object ID"):
         open_scope(literal_scope)
+    path = Path(literal_scope["path"])
+    with raises(ValueError, match="object ID"):
+        mcp_resources.verify_scope_readback(mcp_cleanup.read_scope(path, literal_scope["sha256"]), scope_path=path)
     tree.write_bytes(original)
     tree.chmod(0o444)
 
@@ -5903,8 +5968,8 @@ def test_global_next_required_hints_bounded_9216_unread_final_byte_and_repo_dele
             await read("operator-evidence/0003", max_bytes=len(ev3) - 1)
             with raises(IncompleteResourceCoverageError) as gaps:
                 verify_reads(scope_doc, audit.read_bytes())
-            # Coverage records the continuous prefix up to the first unread byte.
-            assert sorted(item["missing_bytes"] for item in gaps.value.missing) == [1, len(ev2) - begin]
+            # Both sides of a gap count, but a gap still fails exhaustive ingestion.
+            assert sorted(item["missing_bytes"] for item in gaps.value.missing) == [1, end - begin]
             await read("operator-evidence/0002", offset=begin, max_bytes=end - begin)
             with raises(IncompleteResourceCoverageError) as last:
                 verify_reads(scope_doc, audit.read_bytes())
@@ -6152,6 +6217,9 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         event = {"scope_sha256": scope["sha256"], "method": "tools/call", "success": True, **fields}
         assert fields["read"]["bytes"] == len(result["content"].encode())
         assert verify_reads(view.document, dumps(event).encode())["attachments"] == {}
+        row = mcp_audit.summarize_read_coverage(view.document, dumps(event).encode())["resources"][path]
+        assert row["kind"] == "packet_file" and row["spans"] == [[0, len(result["content"].encode())]]
+        assert row["native_matched_covered_bytes"] is None
         assert view._read_spans == {
             "packet/base/config.toml": [(0, len(base["content"].encode()))],
             "packet/diff_base/config.toml": [(0, len(before["content"].encode()))],

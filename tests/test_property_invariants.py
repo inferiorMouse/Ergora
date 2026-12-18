@@ -92,7 +92,10 @@ def test_continuous_delivery_rejects_each_single_byte_gap(size, data):
                      for left, right in ((lo, min(hi, hole)), (max(lo, hole + 1), hi)) if left < right]
         with pytest.raises(mcp_audit.IncompleteResourceCoverageError) as error:
             verify(remaining)
-        assert error.value.missing[0]["covered_bytes"] == hole
+        assert error.value.missing == [{"uri": URI, "size": size, "covered_bytes": size - 1, "missing_bytes": 1}]
+        # Older failure receipts recorded the contiguous prefix up to the same hole.
+        prefix = {"uri": URI, "size": size, "covered_bytes": hole, "missing_bytes": size - hole}
+        assert error.value.verified_failure({"missing_resources": [prefix]})["missing_resources"] == [prefix]
 
 
 component = st.text(st.characters(exclude_characters="/\0", exclude_categories=("Cs",)), min_size=1,

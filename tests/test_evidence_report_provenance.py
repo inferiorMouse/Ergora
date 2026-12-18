@@ -375,11 +375,13 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
             output = capsys.readouterr().out
             attempt, = json.loads(output)["attempts"]
             assert attempt["verified"] and evidence_report.provenance(attempt) == assessment
+            assert attempt["mcp_coverage"]["available"]
             assert log.name not in output and "operator supplement" not in output
         assert cli.main(show) == 0
         human = capsys.readouterr().out
         summary, = yaml.safe_load(human)["attempts"]
         assert summary["evidentiary_status"] == status
+        assert summary["mcp_coverage"] == attempt["mcp_coverage"]
         for key in ("resolved_sources", "unresolved_sources"):
             assert summary[key] == len(assessment[key])
         assert log.name not in human and "operator supplement" not in human

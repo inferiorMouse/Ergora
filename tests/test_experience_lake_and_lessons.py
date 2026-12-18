@@ -19,6 +19,7 @@ from ergora.improvement import incident_clusters, lessons, memory, rsi_custody, 
 from ergora.interfaces import cli
 from ergora.interfaces.terminal import exp_cli
 from ergora.operations import experience
+from ergora.storage import verification_cache
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import SCHEMA_VERSION, State, now
 
@@ -93,6 +94,61 @@ def test_inventory_forward_clusters_and_run_filters(lake, capsys):
     assert diff["a"]["prompt_bytes"] == 55 and diff["a"]["attempt_count"] == 1
     assert {"manifest_digest", "failures", "prompt_bytes"} <= set(diff["changed"])
     assert _files(lake.root) == before
+
+
+def test_diff_replays_one_snapshot_before_retry_reduction(lake, capsys, monkeypatch):
+    rid = "7" * 16
+    events = []
+    for number in (1, 2):
+        dispatch = {"agent_run_id": str(number) * 32, "round": number, "node": _NODE, "input_digest": "0" * 64}
+        events.extend([("leaf_dispatched", dispatch), ("leaf_failed", {**dispatch, "error": "invalid response"})])
+    _seed(lake, rid, "failed", events)
+    inspections = []
+    original = observer_input.read_incident_projection
+
+    def observe(state, run_id, **options):
+        inspections.append(run_id)
+        return original(state, run_id, **options)
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", observe)
+    before = _files(lake.root)
+    diff = _cli(lake, capsys, "diff", rid, rid, "--round-a", "1", "--round-b", "2")
+    assert inspections == [rid] and verification_cache.current() is None
+    assert _files(lake.root) == before
+    for number, key in enumerate(("a", "b"), 1):
+        row, = diff[key]["failures"]
+        assert row["seq"] == 2 * number and row["attempt"] == str(number) * 32
+        assert row["round"] == number and row["taxonomy"] == "behavioral"
+        output, = diff[key]["attempt_outputs"]
+        assert output["seq"] == row["seq"] and output["timestamp"] and output["dispatch_ordinal"] == 1
+    assert diff["failure_diff"]["added"][0]["attempt"] == [2, _NODE, 1]
+    assert diff["failure_diff"]["removed"][0]["attempt"] == [1, _NODE, 1]
+    assert "failures" in diff["changed"]
+    with pytest.raises(ValueError, match="No evidence"):
+        experience.diff_runs(lake, rid, rid, leaf="absent")
+    assert verification_cache.current() is None
+
+
+def test_diff_ignores_dispatch_ids_clocks_and_sequences_but_keeps_distinct_results(lake, monkeypatch):
+    first, second = "7" * 16, "8" * 16
+    outputs = {first: "a" * 64, second: "a" * 64}
+    for rid, count in ((first, 0), (second, 2)):
+        dispatch = {"round": 1, "node": _NODE, "agent_run_id": rid * 2, "input_digest": canonical_sha256(rid)}
+        events = [("heartbeat", {})] * count + [("leaf_dispatched", dispatch), ("leaf_failed", {**dispatch, "error": "invalid response"})]
+        _seed(lake, rid, "failed", events, manifest_digest=canonical_sha256("same root"))
+
+    def projection(state, run_id, *, project):
+        return {"attempts": [{"attempt": run_id * 2, "verified": True, "round": 1, "node": _NODE, "status": "failed",
+                              "result_sha256": outputs[run_id]}], "settlements": [], "captures": [], "completeness": "verified",
+                "outcome": {"elapsed_seconds": 1 if run_id == first else 3}}
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", projection)
+    original = experience.diff_runs(lake, first, second)
+    assert original["a"]["failures"][0]["seq"] == 2 and original["b"]["failures"][0]["seq"] == 4
+    assert original["a"]["failures"][0]["attempt"] != original["b"]["failures"][0]["attempt"]
+    assert original["changed"] == [] and original["failure_diff"] == {"added": [], "removed": [], "unchanged": 1}
+    outputs[second] = "b" * 64
+    assert experience.diff_runs(lake, first, second)["changed"] == ["attempt_outputs"]
 
 
 def test_authorized_event_slices_and_packet(lake, capsys, tmp_path):

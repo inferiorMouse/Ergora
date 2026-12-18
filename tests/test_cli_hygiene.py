@@ -20,15 +20,16 @@ from ergora.interfaces import cli
 from ergora.operations import tools
 
 
-def test_non_exp_subcommands_have_help() -> None:
-    def check(parser: argparse.ArgumentParser) -> None:
+def test_subcommands_and_exp_arguments_have_help() -> None:
+    def check(parser: argparse.ArgumentParser, *, in_exp: bool = False) -> None:
         for action in parser._actions:
             if isinstance(action, argparse._SubParsersAction):
                 described = {entry.dest for entry in action._choices_actions if (entry.help or "").strip()}
                 for name, child in action.choices.items():
-                    if name != "exp":
-                        assert name in described, child.prog
-                        check(child)
+                    assert name in described, child.prog
+                    check(child, in_exp=in_exp or name == "exp")
+            elif in_exp:
+                assert (action.help or "").strip() and action.help != argparse.SUPPRESS, (parser.prog, action.dest)
 
     check(cli.parser())
 
