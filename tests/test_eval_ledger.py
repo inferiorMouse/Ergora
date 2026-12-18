@@ -610,22 +610,26 @@ def test_unpinned_counterfactual_requires_a_single_matching_reviewer(study, monk
             assert entry["ground_truth"] == "faulty" and not entry["defect_caught"]
 
 
-def test_sampled_approval_tolerates_epoch_change_but_binds_reviewer_evidence(study, monkeypatch):
+def test_sampled_approval_survives_acceptance_and_binds_sealed_result(study, monkeypatch):
     state, host = study
     rid = host("approved", response={"defects": ["pending"]})
     sid = "audit-" + rid
     scope = _schedule(state, production=_production(sample_size=1))
     slot = {"slot_id": sid, "workload_sha256": _workload("approved")}
     key = _forge_key(state, host, monkeypatch, slot, "review_fault", {"required_defects": ["scope"], "exhaustive": False})
-    projection = observer_input.read_incident_projection(State(state.root, read_only=True), rid, project="demo")
-    projection["fencing_epoch"] += 1
-    reviewer, = projection["attempts"]
-    for row, field, value in ((reviewer, "attempt", "9" * 16), (reviewer, "result_sha256", "9" * 64),
-                              (projection["outcome"]["verdicts"], _LEAF, "request-changes")):
-        with monkeypatch.context() as changed:
-            changed.setitem(row, field, value)
-            with pytest.raises(ValueError, match="Audited approval changed"):
-                experience.adjudicate_evaluation(state, **scope, slot_id=sid, adjudication=key)
+    # Simulate normal post-sampling lifecycle: notes bump fencing_epoch and acceptance changes status.
+    live = observer_input.read_incident_projection(State(state.root, read_only=True), rid, project="demo")
+    live["fencing_epoch"] += 1
+    live["status"] = "completed"
+    live["outcome"]["verdicts"][_LEAF] = "request-changes"
+    result_path = state.root / "runs" / rid / "result.json"
+    saved_bytes = result_path.read_bytes()
+    result_path.write_bytes(b'{"artifacts":{"response":{"defects":["tampered"]}}}')
+    try:
+        with pytest.raises(ValueError, match="Evidence reference changed"):
+            experience.adjudicate_evaluation(state, **scope, slot_id=sid, adjudication=key)
+    finally:
+        result_path.write_bytes(saved_bytes)
     entry = experience.adjudicate_evaluation(state, **scope, slot_id=sid, adjudication=key)
     assert entry["ground_truth"] == "faulty" and not entry["defect_caught"]
     audit = experience.evaluation_summary(state, **scope)["d2"]
@@ -827,6 +831,11 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     scope = _schedule(state, slot, subject_digest=reviewer["digest"], leaf="root/audit", production=_production(sample_size=1))
     noted = engine.append_note(state, approval["run_id"], "Follow up after sampling")
     assert noted["status"] == "awaiting_acceptance" and noted["fencing_epoch"] > approval["fencing_epoch"]
+    accepted = engine.decide_run(
+        state, approval["run_id"], "approve",
+        engine.DecisionOptions(expected_decision_id=noted["pending_decision"]["decision_id"], note="Accept after sampling"),
+    )
+    assert accepted["status"] == "completed"
     # The peer's cohort registers a clean twin that the sealed answer key will identify as faulty.
     twin = _schedule(state, {**slot, "kind": "clean_twin"}, subject_digest=reviewer["digest"], leaf="root/peer")
     run = engine.start_run(state, raw_config=config, options=options)
@@ -967,13 +976,20 @@ def test_oracle_run_replay_rejects_stored_projection_omitting_subject(study):
         experience.evaluation_summary(state, **scope)
 
 
-def test_observe_rejects_decreasing_clock_without_mutating_slot(study, monkeypatch):
+@pytest.mark.parametrize("offset_seconds", [0, -1])
+def test_observe_rejects_decreasing_clock_without_mutating_slot(study, monkeypatch, offset_seconds):
     state, host = study
     scope = _schedule(state, _slot("test"))
     registered_at = eval_ledger.summary(state, **scope)["registered_at"]
-    monkeypatch.setattr(eval_ledger, "now", lambda: registered_at)
+    from datetime import datetime, timedelta
+    clock = (datetime.fromisoformat(registered_at) + timedelta(seconds=offset_seconds)).isoformat()
+    with state.connect() as db:
+        blobs_before = db.execute("SELECT COUNT(*) FROM artifact_blobs").fetchone()[0]
+    monkeypatch.setattr(eval_ledger, "now", lambda: clock)
     with pytest.raises(ValueError, match="predates prospective registration"):
         experience.observe_evaluation(state, **scope, slot_id="test",
                                       observation={"status": "runtime_failed", "violations": ["timeout"]},
                                       evidence=b"runtime failure proof")
     assert eval_ledger.summary(state, **scope)["slots"][0]["status"] == "scheduled"
+    with state.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM artifact_blobs").fetchone()[0] == blobs_before

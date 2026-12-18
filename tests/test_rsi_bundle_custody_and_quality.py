@@ -378,9 +378,9 @@ def test_full_bundle_proposal_can_be_assessed_reverted_and_listed(lab, capsys):
     adopted = _exp(state, capsys, *adopt)
     assert adopted["status"] == "adopted"
     key = ["--id", adopted["id"]]
-    plan = {"subject_kind": "agent", "subject_digest": adopted["selected_digest"], "optimization_id": adopted["id"],
-            "slots": [{"kind": "clean_twin", "slot_id": "control", "workload_sha256": canonical_sha256("control")}]}
-    for _ in range(4):
+    for i in range(4):
+        plan = {"subject_kind": "agent", "subject_digest": adopted["selected_digest"], "optimization_id": adopted["id"],
+                "slots": [{"kind": "clean_twin", "slot_id": f"control-{i}", "workload_sha256": canonical_sha256(f"control-{i}")}]}
         experience.schedule_evaluation(state, project="demo", plan=plan)
     assessed = _exp(state, capsys, "assess", *key)
     assert assessed["prospective_ledger"]["truncated"] and len(canonical_json_bytes(assessed)) < 65536

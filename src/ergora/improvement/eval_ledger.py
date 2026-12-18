@@ -228,8 +228,13 @@ def schedule(state, *, project, plan, read_sampling_frame):
         blobs.put_blob(state, canonical_json_bytes(manifest), _JSON, db=db)
         plans = _plans(manifest, header["cohort_digest"], frame)
         _insert(db, header)
+        projections = getattr(recheck, "projections", None)
         for slot in plans.values():
             _insert(db, _initial(slot, manifest))
+            if isinstance(projections, dict) and slot["kind"] == _AUDIT:
+                raw_proj = projections.get(slot["run_id"])
+                if raw_proj is None or blobs.put_blob(state, raw_proj, _JSON, db=db) != slot["projection_sha256"]:
+                    raise ValueError("Sampled projection differs from its sealed digest")
     return incident_clusters.bounded_lists({**header, "scheduled": len(plans), "slot_ids": sorted(plans)})
 
 
@@ -341,7 +346,7 @@ def _verify_dependencies(cases):
 def _validate_observation(state, db, initial, case, manifest):
     status = case["status"]
     if (initial["status"] != "scheduled" or status not in _FAILED | {"completed", "blocked_by_manufacture"}
-            or _stamp(case["observed_at"]) < _stamp(manifest["registered_at"])):
+            or _stamp(case["observed_at"]) <= _stamp(manifest["registered_at"])):
         raise ValueError("Invalid or retrospective observation")
     if status == "blocked_by_manufacture":
         if (not case["plan_json"].get("manufacture_parent_slot_id")
@@ -350,7 +355,8 @@ def _validate_observation(state, db, initial, case, manifest):
         return
     raw = _evidence(state, db, case)
     if status != "completed":
-        if case["decision"] is not None or case["run_id"] is not None:
+        if (case["decision"] is not None or case["run_id"] is not None
+                or (status == "manufacture_failed" and case["plan_json"]["kind"] != "manufacture")):
             raise ValueError("Failed execution cannot supply a completed decision")
         return
     receipt = assets.parse_json(raw.decode(), "Evaluation observation", finite=True)

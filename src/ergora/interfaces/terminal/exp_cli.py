@@ -266,7 +266,12 @@ def _render(result, home):
     rendered = _decision(result, home)
     if prospective := rendered.pop("prospective_ledger", None):
         remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(rendered)) - 32
-        rendered["prospective_ledger"] = incident_clusters.bounded_lists(prospective, remaining)
+        empty = {"cohorts": [], "truncated": True}
+        rendered["prospective_ledger"] = (
+            incident_clusters.bounded_lists(prospective, remaining)
+            if remaining > len(canonical_json_bytes(empty))
+            else empty
+        )
     return rendered
 
 

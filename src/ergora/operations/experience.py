@@ -725,11 +725,23 @@ def _population(db, project, window):
     return [tuple(row) for row in rows if start <= datetime.fromisoformat(row["updated_at"]) < end]
 
 
+class _SamplingRecheck:
+    """Recheck the sampling population inside the ledger transaction and expose drawn projections."""
+
+    def __init__(self, check, projections):
+        self._check = check
+        self.projections = projections
+
+    def __call__(self, db):
+        self._check(db)
+
+
 def approval_sampling_frame(state, *, project, plan):
     """Enumerate the entire host window independently of submitted outcomes or labels."""
     window = plan["production"]["window"]
     population = state.read_query(lambda db: _population(db, project, window))
     members = []
+    projections = {}
     for rid, stamp, epoch, status in population:
         review = eval_ledger.ReviewSelection(plan)
         snap, projection = eval_ledger.verified_run(state, project, rid, observer_input.read_incident_projection, review=review)
@@ -738,6 +750,8 @@ def approval_sampling_frame(state, *, project, plan):
         if projection is None:
             continue
         if eval_ledger.review_decision(projection, plan, {**snap, "review_attempts": review.attempts}) == "approve":
+            encoded = canonical_json_bytes(projection)
+            projections[rid] = encoded
             members.append({"run_id": rid, "workflow_id": projection["outcome"]["workflow_id"],
                             "workload_sha256": snap["workload_sha256"], "projection_sha256": canonical_sha256(projection),
                             "review_attempts": review.attempts, "fencing_epoch": epoch, "updated_at": stamp})
@@ -752,7 +766,7 @@ def approval_sampling_frame(state, *, project, plan):
         if known:
             raise ValueError("Sampling requires approvals before knowledge of feedback or adjudications")
 
-    return members, recheck
+    return members, _SamplingRecheck(recheck, projections)
 
 
 def _original_result(state, projection, attempt):
@@ -768,13 +782,7 @@ def _review_evidence(state, case, replay):
     """Follow the frozen projection and result hashes. The case binds both, including for sampled approvals."""
     receipt = case["plan_json"]
     digest = receipt.get("projection_sha256")
-    if digest and not replay:
-        subject = observer_input.read_incident_projection(state, case["run_id"], project=case["project"])
-        # Operator notes advance the epoch. Reconstruct the sampled bytes while binding every review field.
-        subject = {**subject, "fencing_epoch": receipt["fencing_epoch"]}
-        if canonical_sha256(subject) != digest:
-            raise ValueError("Audited approval changed after selection")
-    elif digest:
+    if digest:
         subject = json.loads(blobs.get_blob(state, digest))
     else:
         receipt = json.loads(blobs.get_blob(state, case["evidence_blob"]))
@@ -790,8 +798,7 @@ def _review_evidence(state, case, replay):
         raise ValueError("Counterfactual reviewer differs from the observed decision")
     raw = (blobs.get_blob(state, reviewer["result_sha256"]) if replay
            else _original_result(state, subject, reviewer["attempt"]))
-    documents = (raw, canonical_json_bytes(subject)) if digest else (raw,)
-    return eval_ledger.structured_response(raw), documents
+    return eval_ledger.structured_response(raw), (raw,)
 
 
 def _forge_oracle(state, case, run, archive_sha256, *, replay):
