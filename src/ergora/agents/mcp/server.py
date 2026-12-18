@@ -29,7 +29,7 @@ def launch(scope: dict, audit: Path) -> dict:
 _LIST_TOOL_DESCRIPTION = (
     "List this call's read-only resources. Entries with inlined_in_prompt=true are already in the prompt. "
     "Entries with optional_reference=true are on-demand Skill reference cards; read only those relevant to the task. "
-    "List experiments/ by round and measurement for authorized evidence. "
+    "When attached, list experiments/ by round and measurement for authorized evidence. "
     "Paginate with next_offset. Repo pages may share top-level kind and commit. Pass compact=false for per-file fields."
 )
 _READ_TOOL_DESCRIPTION = (

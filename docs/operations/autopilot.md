@@ -161,6 +161,8 @@ routing:
 
 The reviewer keeps its own effort. Inspect `admission.routes` for requested and effective values. A persistent leaf may stay silent until its booked deadline unless you set `inactivity_timeout_seconds`. STOP and the original hard deadline still apply. The writer budget reserves time for downstream review, host verification, capture and cleanup within the remaining wall grant.
 
+For non-trial writers, let `R` be the remaining wall time and `H` the available leaf grant in seconds. Capture and cleanup reserve `min(120, 0.10 × H)`. Downstream verification reserves `min(480, 0.35 × R)` for required development or troubleshooting reviews and `min(600, 0.40 × R)` for Template Forge host checks. It reserves zero when neither obligation remains. The writer gets `max(0, min(H - capture, R - downstream - capture))`, including any inline acceptance command.
+
 Supply one brief in `inputs.problem_brief` or `inputs.extra.problem_brief`. The host freezes the objective, list of hard constraints, measured target and relevant physics summary for the proposer, writer and factual reviewer. An explicitly briefed blind proposer receives only those facts. Keep development limits separate under `inputs.extra.hard_constraints.slice`.
 
 ### Evidence for advancing the incumbent

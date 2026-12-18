@@ -1754,6 +1754,23 @@ def test_claim_scope_serves_verified_bytes_over_sdk_stdio(claim_scope, tmp_path,
     assert len(coverage["attachments"]) == 2
 
 
+def test_missing_experiment_catalog_over_stdio(prepared, mounted_resources, tmp_path, source_task_mcp):
+    repo, _ = mounted_resources
+    run_id = "b" * 32
+    scope = freeze_scope(prepared, run_id, tmp_path / f"{run_id}.scope.json", repo_view=repo)
+    audit = tmp_path / f"{run_id}.mcp-native.jsonl"
+
+    async def exercise(stderr):
+        async with stdio_session(launch_server(scope, audit), stderr) as session:
+            assert await session.files(path="experiments") == []
+            uri = "experiments/r1/m1/worker.log"
+            assert "Unknown experiment catalog" in await session.error("read", path=uri)
+            assert "Unknown repository path" in await session.error("grep", literal="loss", path=uri)
+
+    run_client(exercise, tmp_path / "stdio.stderr")
+    assert verify_native(audit, scope["sha256"])["ready"]
+
+
 def test_experiment_catalog_sdk_stdio_disclosure_and_partial_read_audit(prepared, tmp_path, source_task_mcp):
     from ergora.autopilot.workspace.receipts import catalog
 

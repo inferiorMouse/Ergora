@@ -46,6 +46,8 @@ QUOTA_RETRY_EVENT = "quota_retry_approved"
 FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
 REVIEW_RETRY_EVENT = "review_contract_retried"
+RESPONSE_RETRY_EVENT = "response_contract_retried"
+AUTO_RETRY_EVENTS = frozenset({"transport_retry", RESPONSE_RETRY_EVENT})
 REOPEN_EVENTS = QUOTA_REOPEN_EVENTS | {REVIEW_RETRY_EVENT}
 
 
@@ -123,6 +125,8 @@ def control_bindings(config: dict) -> dict:
         result["loop"] = {key: loop[key] for key in ("feedback_node", "revise_from", "revise_routes") if key in loop}
     if floor := config.get("budget", {}).get("min_leaf_start_seconds"):
         result["min_leaf_start_seconds"] = floor
+    if "max_retries" in config.get("budget", {}):
+        result["max_retries"] = config["budget"]["max_retries"]
     return result
 
 

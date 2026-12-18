@@ -225,6 +225,14 @@ class ExperimentResources:
                 or any(name == "experiments" or name.startswith("experiments/") for name in scope.get("files", {}))):
             raise ValueError("Experiment namespace overlaps another grant")
 
+    def directory(self, uri: str) -> dict:
+        if self.descriptor is None:
+            return {"kind": "directory", "entries": [], "note": "No experiment catalog attached to this run"}
+        directory = self.resolve(uri)
+        if directory["kind"] != "directory":
+            raise ValueError("File supplied to list. Call read instead.")
+        return directory
+
     def resolve(self, uri: str) -> dict:
         if self.descriptor is None:
             raise ValueError("Unknown experiment catalog")

@@ -3583,7 +3583,8 @@ def test_native_report_rejection_replays_and_retries_with_diagnostic(tmp_path, m
         return persistence.workspace_reply(request, {"summary": message, "artifacts": {"response": text}})
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
-    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "task-mcp", "goal": "Report", "auto_accept": True, "inputs": inputs}
+    config = {"project": "demo-proj", "workflow": "evidence-report", "mode": "task-mcp", "goal": "Report", "auto_accept": True, "inputs": inputs,
+              "budget": {"max_retries": 0}}
     run = engine.start_run(state, raw_config=config)
     assert run["status"] == "failed", run["stop_reason"]
     assert run["node_states"]["root/author"]["failure_kind"] == "invalid_evidence_report"

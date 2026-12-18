@@ -106,6 +106,7 @@ __all__ = [
     "EventCallback",
     "LeafRunner",
     "StartOptions",
+    "admitted_review_context",
     "advance_run",
     "append_note",
     "bind_start_options",
@@ -1875,6 +1876,13 @@ def _inspect_host_checks(state: State, directory: Path, run: dict) -> None:
             raise ValueError(f"Auditor {path} task differs from the original dispatch")
         attempt = _tasks.OpeningAttempt(node["completed_round"], node["last_run_id"])
         _tasks.verify_opening_rendering(task, run, leaf, attempt, request)
+
+
+@without_publication_recovery()
+def admitted_review_context(state: State, run: dict) -> dict:
+    """Check the frozen assignments before a current-round ledger is available."""
+    _provenance.read_admitted_leaf_bindings(_store.run_dir(state, run["run_id"]), run)
+    return run["initial_context"]
 
 
 @without_publication_recovery()

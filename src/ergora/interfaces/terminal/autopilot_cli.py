@@ -486,8 +486,7 @@ def _inspect_review_reply(run: dict, path: str, node: dict, state: State | None)
     run_id = node.get("last_run_id")
     recorded = next((row for row in report.get("leaf_results", ()) if row.get("node") == path
                      and row.get("agent_run_id") == run_id and report.get("round") == run.get("round")), {})
-    # A missing or unverified ledger cannot supply history or finding identities for display.
-    rows, issue = review_findings.inspect_leaf({**run, "initial_context": {}}, path, response, node.get("verdict"))
+    rows, issue = review_findings.inspect_leaf(run, path, response, node.get("verdict"))
     if recorded and review_findings.engineering_leaf(run, path):
         if isinstance(diagnostic := recorded.get("review_contract_diagnostic"), dict):
             issue = diagnostic
@@ -507,13 +506,20 @@ def _inspect_review_reply(run: dict, path: str, node: dict, state: State | None)
 def _format_review_findings(run: dict, state: State | None) -> list[str]:
     findings, lines = [], []
     reviews, decisions, origins = {}, {}, {}
-    if (run.get("acceptance_report") or {}).get("review_ledger") is not None or "prior_review" in (run.get("initial_context") or {}):
+    context = {}
+    has_ledger = (run.get("acceptance_report") or {}).get("review_ledger") is not None
+    if has_ledger or "prior_review" in (run.get("initial_context") or {}):
         try:
             if state is None:
                 raise ValueError("Original receipts unavailable")
-            rounds, adjudications = engine.verified_review_history(state, run)
-            reviews, decisions, origins = ledger.display_sources(rounds, adjudications)
-            lines.extend(_colocated_lines(run, rounds, adjudications))
+            if run["status"] == "running" and not has_ledger:
+                # Validate finished reviewers against their own obligations. Only a
+                # verified final ledger can supply finding IDs for display.
+                context = engine.admitted_review_context(state, run)
+            else:
+                rounds, adjudications = engine.verified_review_history(state, run)
+                reviews, decisions, origins = ledger.display_sources(rounds, adjudications)
+                lines.extend(_colocated_lines(run, rounds, adjudications))
         except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
             reviews = None
     reviewers = [leaf for leaf in run.get("leaves") or () if isinstance(leaf, dict) and leaf.get("role") == "reviewer"]
@@ -524,7 +530,7 @@ def _format_review_findings(run: dict, state: State | None) -> list[str]:
             if (review := (reviews or {}).get((path, run_id))) is None:
                 if reviews is None and not lines:
                     lines.append("  Warning: unverified review ledger, finding IDs omitted")
-                rows, warnings = _inspect_review_reply(run, path, node, state)
+                rows, warnings = _inspect_review_reply({**run, "initial_context": context}, path, node, state)
                 lines.extend(warnings)
             else:
                 rows = review["findings"]

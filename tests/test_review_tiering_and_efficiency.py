@@ -251,6 +251,34 @@ def test_compact_blockers_transfer_to_full_specialists(review, edit, overrides):
         assert (disposition["finding_id"], disposition["state"]) == (row["finding_id"], "verified")
 
 
+def test_running_followup_checks_each_completed_reviewers_dispositions(review):
+    state, start, _ = review
+    objections = {path: [_finding(path.removeprefix("root/"))] for path in tiering.FULL_LEAVES}
+    first = start(review_tier="full", replies=objections)
+    snapshots = []
+
+    def capture(event):
+        if event["event"] == "leaf_completed":
+            snapshots.append(engine.inspect_run(state, event["run_id"]))
+
+    done = start(first["run_id"], edit="src/train.py", on_event=capture)
+    assert done["status"] == "completed" and len(snapshots) == 4
+    running = snapshots[2]
+    nodes = running["node_states"]
+    finished = [path for path, node in nodes.items() if node["status"] == "completed"]
+    assert running["status"] == "running" and len(finished) == 3
+    assert sum(node["status"] == "dispatched" for node in nodes.values()) == 1
+    assert "Warning:" not in autopilot_cli.format_run_human(running, state=state)
+
+    missing = json.dumps({"findings": [], "evidence": [], "limitations": []})
+    for snapshot in snapshots[2:]:
+        snapshot["node_states"][finished[0]]["response_excerpt"] = missing
+        rendered = autopilot_cli.format_run_human(snapshot, state=state)
+        assert rendered.count("followup_violation") == 1
+        assert f"malformed JSON findings from {finished[0]}" in rendered
+    assert "Warning:" not in autopilot_cli.format_run_human(done, state=state)
+
+
 def test_triage_stops_then_graduates_to_every_responsible_owner(review):
     state, start, calls = review
     rows = [_finding(axis) for axis in ("architecture", "correctness", "code-quality", "test-quality")]

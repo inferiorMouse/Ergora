@@ -67,6 +67,21 @@ def _files(manifest, *names):
     return paths
 
 
+def test_absent_experiment_catalog_allows_discovery_only():
+    scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "b" * 32, "input_digest": "c" * 64,
+             "instance": "root/review", "tools": ["list", "read"], "files": {}}
+    with ResourceView(scope) as view:
+        assert view.list() == {"files": [], "next_offset": None}
+        for path in ("experiments", "experiments/", "experiments/r1"):
+            assert view.list(path) == {"files": [], "next_offset": None, "note": "No experiment catalog attached to this run"}
+        with pytest.raises(ValueError, match="offset"):
+            view.list("experiments", offset=1)
+        with pytest.raises(ValueError, match="Unknown experiment catalog"):
+            view.read("experiments/r1/m1/worker.log")
+        with pytest.raises(ValueError, match="repository view"):
+            view.grep("loss", path="experiments/r1/m1/worker.log")
+
+
 def test_arm_a_150_members_use_one_mcp_descriptor_and_lazy_authenticated_ranges(tmp_path):
     manifests = [_experiment(tmp_path, number) for number in (1, 2, 3)]
     for manifest in manifests:

@@ -63,7 +63,7 @@ ergora workflow run-input my-project ./report-input --mode text-only --timeout 3
 ergora run graph leaf my-project RUN_ID > ./report-observation.json
 ```
 
-完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2）。`root/author` 使用 `inspector` 角色，最低推理强度为 `xhigh`。覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。失败不自动回退或隐式重发；失败、未知或超时的原运行须保留并沿原所有者对账。
+完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2）。`root/author` 使用 `inspector` 角色，最低推理强度为 `xhigh`。覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。独立的 `workflow run-input` 不会自动重试或切换提供方。请保留失败、未知或超时的原运行，并沿原所有者对账。
 
 ## 检查原结果并导出阅读视图
 
@@ -77,6 +77,8 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 |`limitations`|缺失、未读、未验证或不适用范围的字符串数组|
 
 独立 `workflow run-input` 和自动驾驶在主机记录成功前都执行 `evidence-report-v1`。自动驾驶在回放时再次校验。嵌套报告工作流的作者叶子也受该契约约束。校验失败会记录 `invalid_evidence_report`，并保留提供方的原始结果和遥测数据。
+
+自动驾驶收到格式错误的 JSON 或响应结构不符时，默认每轮对每个只读报告作者或试验审查者重试一次。`budget.max_retries` 可设为非负整数，设为 0 即禁用这类重试。重试沿用原截止时间和剩余运行预算。新尝试会收到失败尝试的 ID 以及字段或解析位置。被拒的响应保留在原始记录中，不能作为验收结果。
 
 内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。非空 HTML 必须包含完整文档结构、字符集、视口和离线内容安全策略，例如 `default-src 'none'; style-src 'unsafe-inline'; img-src data:`。资源只能使用文档内片段或允许的内联位图和字体。脚本、事件处理器、表单、框架、相对路径资源及外部加载均禁止。引用可以使用普通 HTTP、HTTPS 和页内链接。
 

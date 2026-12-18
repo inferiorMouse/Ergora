@@ -19,7 +19,7 @@ from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes, _
 from ergora.autopilot.coordination import _incident_projection, _scheduler
 from ergora.autopilot.dispatch import _dispatch, _external_wait
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _sources
-from ergora.autopilot.policy import benchmark
+from ergora.autopilot.policy import benchmark, profiles
 from ergora.autopilot.settlement import _progression
 from ergora.autopilot.state import _owner_receipts, _projections, _rounds, _store
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -648,22 +648,31 @@ def _verify_dispatched_failure(ctx, dispatch, end, reopen_name: str | None = Non
         ctx.failures[attempt] = {"node": leaf["path"], "status": "cancelled", "round": dispatch["round"]}
     else:
         _failed_signal(ctx, observed, dispatch, end)
+        if reopen_name == _provenance.RESPONSE_RETRY_EVENT and not _agent_receipts.retryable_response(run, leaf, observed["run"]):
+            raise ValueError("Automatic retry lacks a verified response format error")
     _seconds(end["elapsed_seconds"])
     usage = _require_intact_telemetry(observed, attempt)
     return _attempt_tokens(usage), usage
 
 
-def _check_transport_retry(ctx, steps, offset, replacement):
+def _check_automatic_retry(ctx, steps, offset, replacement):
     state, _, run, leaf, _ = ctx
-    dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
+    dispatch, end = steps[offset][1], steps[offset + 1][1]
+    name, retry = steps[offset + 2]
+    if name not in _provenance.AUTO_RETRY_EVENTS:
+        return
+    _incident_projection.check_retry_deadlines(dispatch, replacement, _seconds)
     attempt = dispatch["agent_run_id"]
-    if reopen_name == "transport_retry":
-        _incident_projection.check_transport_deadlines(dispatch, replacement, _seconds)
-        if (not leaf["readonly_safe"] or "owner_clock" in run or end["status"] != "failed"
-                or end.get("failure_kind") or steps[offset + 2][1].get("agent_run_id") != attempt
-                or sum(name == "transport_retry" for name, _ in steps) != 1
-                or not (_outcomes.transport_drop(end["error"]) or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
-            raise ValueError("Invalid transport retry or extended original deadline")
+    if (not leaf["readonly_safe"] or "owner_clock" in run or end["status"] != "failed"
+            or end.get("timeout_reason") or retry.get("agent_run_id") != attempt):
+        raise ValueError("Automatic retry differs from the original failed read-only attempt")
+    count = sum(key == name for key, _ in steps)
+    if name == _provenance.RESPONSE_RETRY_EVENT:
+        if count > run["config"]["budget"].get("max_retries", profiles.DEFAULT_MAX_RETRIES):
+            raise ValueError("Response retries exceeded the admitted limit")
+    elif (end.get("failure_kind") or count != 1
+          or not (_outcomes.transport_drop(end["error"]) or _outcomes.native_transport_drop(state.root / "runs" / attempt))):
+        raise ValueError("Invalid transport retry or extended original deadline")
 
 
 def _retry_costs(state, directory, run, leaves, events) -> tuple[dict[str, int | None], bool, dict[str, dict]]:
@@ -721,7 +730,7 @@ def _verify_retry_steps(ctx, steps, costs, events):
             metered = _verify_review_retry(ctx, steps, offset, costs) and metered
             offset += 3
             continue
-        if name == "leaf_failed" and offset + 1 < prefix_end and steps[offset + 1][0] in reopen_events - {"transport_retry"}:
+        if name == "leaf_failed" and offset + 1 < prefix_end and steps[offset + 1][0] in reopen_events - _provenance.AUTO_RETRY_EVENTS:
             end = steps[offset][1]
             if not _incident_projection.refused_dispatch(end):
                 raise ValueError("Missing original dispatch before leaf failure")
@@ -741,7 +750,7 @@ def _verify_retry_steps(ctx, steps, costs, events):
             dispatch, end, reopen_name = steps[offset][1], steps[offset + 1][1], steps[offset + 2][0]
             replacement = steps[offset + 3] if offset + 3 < len(steps) else None
             attempt = dispatch["agent_run_id"]
-            _check_transport_retry(ctx, steps, offset, replacement)
+            _check_automatic_retry(ctx, steps, offset, replacement)
             if attempt in costs or (replacement and replacement[1].get("agent_run_id") == attempt):
                 raise ValueError("Retry differs from the original read-only Agent attempt")
             count, usage = _verify_dispatched_failure(ctx, dispatch, end, reopen_name)

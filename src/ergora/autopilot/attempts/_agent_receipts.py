@@ -143,17 +143,33 @@ _MAX_TRIAL_JSON_BYTES = 32_768
 _MAX_FALSIFIED_CONSTRAINT_BYTES = 2048
 
 
+def retryable_response(run: dict, leaf: dict, failure: dict) -> bool:
+    """Only retry format errors, never policy, delivery, identity or measurement failures."""
+    kind = failure.get("failure_kind")
+    reason = (failure.get("failure_diagnostic") or {}).get("reason")
+    if kind == evidence_report.INVALID_EVIDENCE_REPORT and evidence_report.is_evidence_report_leaf(leaf):
+        return reason in (
+            "invalid_json", "missing_or_empty", "markdown_fence", "expected_four_fields", "expected_nonempty_string",
+            "expected_document_or_empty_string", "expected_list", "expected_four_nonempty_strings", "expected_nonempty_strings",
+        )
+    if kind == INVALID_TRIAL_FEEDBACK and (slots := trial_slots(run)) and leaf["path"] == slots.reviewer:
+        return reason in ("invalid_json", "missing_or_empty", "not_a_json_object", "invalid_fields", "invalid_type", "invalid_item_type")
+    return False
+
+
 class InvalidTrialFeedbackError(ValueError):
     """Typed validation error for malformed or mismatched optimization trial review feedback."""
 
     def __init__(
         self, message: str, *, field: str, reason: str, limit: int | None = None, actual: int | None = None,
+        location: tuple[int, int] | None = None,
     ) -> None:
         super().__init__(message)
         self.field = field
         self.reason = reason
         self.limit = limit
         self.actual = actual
+        self.location = location
 
     def diagnostic(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"field": self.field, "reason": self.reason}
@@ -161,6 +177,8 @@ class InvalidTrialFeedbackError(ValueError):
             payload["limit"] = self.limit
         if self.actual is not None:
             payload["actual"] = self.actual
+        if self.location:
+            payload.update(line=self.location[0], column=self.location[1])
         return payload
 
 
@@ -212,10 +230,11 @@ def _trial_review_payload(document: dict) -> dict:
         payload = parse_json(text, "Experiment response", bounded=True, finite=True)
     except (ValueError, RecursionError) as error:
         raise InvalidTrialFeedbackError(
-            f"Invalid trial feedback: artifacts.response is not valid compact JSON ({error})",
+            "Invalid trial feedback: artifacts.response is not valid compact JSON",
             field="artifacts.response",
             reason="invalid_json",
-        ) from error
+            location=(error.lineno, error.colno) if isinstance(error, json.JSONDecodeError) else None,
+        ) from None
     if not isinstance(payload, dict):
         raise InvalidTrialFeedbackError(
             "Invalid trial feedback: artifacts.response must decode to a JSON object",

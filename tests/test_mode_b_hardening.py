@@ -640,6 +640,24 @@ def test_verifier_aborts_preserve_original_evidence_and_cannot_teach_falsificati
     assert _agent_receipts.trial_observations({"outcome_reason": reason})["evidence_incomplete"]
 
 
+def test_malformed_trial_json_retries_only_the_readonly_reviewer(campaign):
+    state, _, config = campaign
+    calls = []
+
+    def runner(req):
+        path = req["leaf"]["path"]
+        calls.append(path)
+        if path == "root/review" and calls.count(path) == 1:
+            return {"status": "succeeded", "verdict": "approve", "result": {"artifacts": {"response": '{"bad":}'}}}
+        if path == "root/review":
+            assert "reason=invalid_json, line=1, column=8" in req["task_text"]
+        return {"status": "succeeded", "verdict": "approve", "result": trial_review("diagnostic_only")}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert calls == ["root/execute", "root/review", "root/review"]
+    assert run["settlement"]["candidate_disposition"] == "diagnostic_only"
+
+
 def test_custom_trial_settlement_preserves_full_verified_constraints(campaign):
     state, repo, config = campaign
     constraints = ["a" * 900] * 11
@@ -725,7 +743,10 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         return {"status": "succeeded", "verdict": "request-changes", "result": {} if kind == "invalid" else response}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
-    assert calls == ["root/execute", "root/review"] * len(sequence)
+    expected = ["root/execute", "root/review"] * len(sequence)
+    if sequence[-1] == "invalid":
+        expected.append("root/review")
+    assert calls == expected
     assert run["status"] == ("failed" if "invalid" in sequence else "awaiting_acceptance"), run.get("stop_reason")
     events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]
     notices = [e["details"] for e in events if e["event"] == "stagnation_advisory"]
@@ -1706,15 +1727,19 @@ def test_host_measurement_rejects_confounded_or_non_numeric_trials():
 
 
 @pytest.mark.parametrize(("remaining", "hard", "downstream", "command", "expected"), [
-    (2400, 60, "review", 0, (54, 6, 360, 0)),
-    (2400, 60, "host_check", 12, (42, 6, 480, 12)),
+    (2400, 60, "review", 0, (54, 6, 480, 0)),
+    (2400, 60, "host_check", 12, (42, 6, 600, 12)),
     (2400, 60, None, 0, (54, 6, 0, 0)),
-    (300, 600, "review", 0, (195, 30, 75, 0)),
-    (300, 600, "host_check", 10, (170, 30, 90, 10)),
+    (300, 600, "review", 0, (165, 30, 105, 0)),
+    (300, 600, "host_check", 10, (140, 30, 120, 10)),
     (300, 600, None, 10, (260, 30, 0, 10)),
-    (2400, 2400, "review", 80, (1840, 120, 360, 80)),
-    (2400, 2400, "host_check", 80, (1720, 120, 480, 80)),
-    (10, 10, "review", 0, (6.5, 1, 2.5, 0)),
+    (2400, 2400, "review", 80, (1720, 120, 480, 80)),
+    (2400, 2400, "host_check", 80, (1600, 120, 600, 80)),
+    (600, 600, "review", 0, (330, 60, 210, 0)),
+    (720, 720, "review", 0, (396, 72, 252, 0)),
+    (900, 900, "review", 0, (495, 90, 315, 0)),
+    (900, 900, "host_check", 0, (450, 90, 360, 0)),
+    (10, 10, "review", 0, (5.5, 1, 3.5, 0)),
     (0, 120, "review", 120, (0, 0, 0, 0)),
 ])
 def test_workspace_writer_reservation_arithmetic(remaining, hard, downstream, command, expected):
@@ -1727,7 +1752,7 @@ def test_workspace_writer_reservation_arithmetic(remaining, hard, downstream, co
 
 
 @pytest.mark.parametrize(("workflow", "done", "verification"), [
-    ("dev-loop", False, 360), ("troubleshoot-loop", False, 360), ("template-forge", False, 480),
+    ("dev-loop", False, 480), ("troubleshoot-loop", False, 480), ("template-forge", False, 600),
     ("template-forge", True, 0), ("dev-loop", True, 0),
 ])
 def test_workspace_writer_budget_reaches_prompt_ticket_and_invocation(campaign, monkeypatch, workflow, done, verification):

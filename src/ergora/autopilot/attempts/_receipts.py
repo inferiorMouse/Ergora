@@ -3,6 +3,7 @@
 from collections import Counter
 from pathlib import Path
 
+from ergora.agents import run_inspection
 from ergora.autopilot.attempts import _agent_receipts, tool_nodes
 from ergora.autopilot.attempts._agent_receipts import ReceiptVerificationError, VerifiedLeafReceipt
 from ergora.autopilot.inputs import _provenance
@@ -93,15 +94,68 @@ def _verify_completion(path: str, node: dict, end: dict) -> None:
         raise ValueError(f"Review retry does not match the latest completed attempt for {path}")
 
 
+def _verify_rejected_response(directory, run, leaf, dispatch, failure, retry):
+    path, attempt = leaf["path"], retry["agent_run_id"]
+    if (not leaf["readonly_safe"] or "capability" in leaf or "owner_clock" in run
+            or any(row.get("round") != retry["round"] or row.get("agent_run_id") != attempt for row in (dispatch, failure))
+            or failure.get("status") != "failed" or not dispatch.get("timeout_grant")):
+        raise ValueError(f"Unmatched response retry for {path}")
+    if dispatch.get("used_custom_runner"):
+        return None
+    state = _records.database(directory)
+    original = run_inspection.inspect_run(state, run["project"], attempt)
+    record = original["run"]
+    kind = _agent_receipts.verify_host_validation_receipt(
+        state, original, _agent_receipts.host_verification_policy(run, leaf, dispatch),
+    )
+    if (record["input_digest"] != dispatch["input_digest"] or kind != failure.get("failure_kind")
+            or not _agent_receipts.retryable_response(run, leaf, record)):
+        raise ValueError(f"Response retry differs from the original rejection for {path}")
+    return record["failure_diagnostic"]
+
+
+def _journaled_attempts(directory, run, paths):
+    leaves = {leaf["path"]: leaf for leaf in run["leaves"]}
+    records = {}
+    for event in _events._iter_events(directory, expected_epoch=run.get("fencing_epoch")):
+        name, details = event["event"], event["details"]
+        path = details.get("node")
+        if path not in paths:
+            continue
+        if name in {"leaf_dispatched", "leaf_completed", "leaf_failed"}:
+            records[path, name] = details
+        elif name == _provenance.RESPONSE_RETRY_EVENT:
+            dispatch = records.get((path, "leaf_dispatched"), {})
+            failure = records.get((path, "leaf_failed"), {})
+            diagnostic = _verify_rejected_response(directory, run, leaves[path], dispatch, failure, details)
+            records[path, name] = (dispatch, failure, diagnostic)
+    return records
+
+
+def verify_pending_response_retries(directory: Path, run: dict, *, custom_runner: bool) -> None:
+    """Reopen original rejections outside the coordinator lock before sending a replacement."""
+    paths = {path for path, node in run["node_states"].items() if node["status"] == "pending"
+             and (node.get("retry_context") or {}).get("source") == _provenance.RESPONSE_RETRY_EVENT}
+    if not paths:
+        return
+    records = _journaled_attempts(directory, run, paths)
+    for path in paths:
+        node = run["node_states"][path]
+        context = node["retry_context"]
+        dispatch, failure, diagnostic = records.get((path, _provenance.RESPONSE_RETRY_EVENT), ({}, {}, None))
+        if (dispatch.get("used_custom_runner") is not custom_runner or dispatch.get("round") != run["round"]
+                or context.get("round") != run["round"] or context.get("previous_run_id") != dispatch.get("agent_run_id")
+                or context.get("failure_kind") != failure.get("failure_kind")
+                or (not custom_runner and context.get("failure_diagnostic") != diagnostic)
+                or (dispatch is records.get((path, "leaf_dispatched")) and node.get("timeout_grant") != dispatch["timeout_grant"])):
+            raise ValueError(f"Pending response retry differs from its failed attempt for {path}")
+
+
 def verify_journaled_attempts(directory: Path, run: dict, paths: set[str]) -> None:
     """Match each current receipt and host-check snapshot to the actual send and completion."""
     if not paths:
         return
-    records = {}
-    for event in _events._iter_events(directory, expected_epoch=run.get("fencing_epoch")):
-        details = event["details"]
-        if event["event"] in {"leaf_dispatched", "leaf_completed"} and details.get("node") in paths:
-            records[details["node"], event["event"]] = details
+    records = _journaled_attempts(directory, run, paths)
     for path in paths:
         node = run["node_states"][path]
         dispatch = records.get((path, "leaf_dispatched"), {})
@@ -210,7 +264,7 @@ def _replay_reopen(name, details, contexts, pending):
         for target in details.get("retried_leaves") or ():
             contexts.pop(target, None)
             pending[target] = details
-    elif name in (*_provenance.QUOTA_REOPEN_EVENTS, "budget_extended", "transport_retry"):
+    elif name in (*_provenance.QUOTA_REOPEN_EVENTS, "budget_extended", *_provenance.AUTO_RETRY_EVENTS):
         for target in details.get("reopened_leaves", (details.get("node"),)):
             pending[target] = details
 

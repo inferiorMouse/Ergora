@@ -543,9 +543,10 @@ def reset_node_outcome(nstate: dict[str, Any], *, retry_round: int | None = None
     nstate.pop("workspace_artifact", None)
     nstate.pop("last_input_dir", None)
     nstate.pop("last_round_start_head", None)
-    # A quota, budget or transport interruption hasn't produced a replacement review.
+    # A quota, budget or transport interruption hasn't produced a replacement response.
     prior = nstate.get("retry_context") or {}
-    if retry_round is None or prior.get("round") != retry_round or prior.get("failure_kind") != "review_contract_gap":
+    contract = prior.get("failure_kind") == "review_contract_gap" or prior.get("source") == _provenance.RESPONSE_RETRY_EVENT
+    if retry_round is None or prior.get("round") != retry_round or not contract:
         nstate.pop("retry_context", None)
     nstate.pop("retry_origin", None)
     nstate.pop("dispatch_budget", None)

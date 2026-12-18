@@ -5,7 +5,7 @@ import subprocess
 from copy import deepcopy
 
 import pytest
-from fixtures.autopilot_support import mutate_run, report_document, workspace_reply
+from fixtures.autopilot_support import events, make_project, mutate_run, report_document, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.workflow_support import grant
 
@@ -13,8 +13,9 @@ from ergora.agents import run_inspection
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.autopilot import handoff
 from ergora.autopilot.attempts import _agent_receipts
-from ergora.autopilot.coordination import engine
+from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.policy import _types
+from ergora.autopilot.state import _store
 from ergora.configuration import projects
 from ergora.definitions import evidence_report, workflows
 from ergora.evidence import agent_sources
@@ -34,6 +35,126 @@ def test_invalid_response_json_reports_only_coordinates_and_stable_reason():
         evidence_report.validate_evidence_report_document(document)
     assert duplicate.value.diagnostic() == {"field": "artifacts.response", "reason": "invalid_json"}
     assert "untrusted" not in str(duplicate.value)
+
+
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+def test_malformed_report_retries_with_coordinates_and_replays_rejected_delivery(tmp_path, monkeypatch):
+    state, _ = make_project(tmp_path)
+    malformed = '{\n"markdown": "unescaped "quote" in prose", "html": "", "sources": [], "limitations": []}'
+    replies = iter([{"artifacts": {"response": malformed}}, report_document()])
+    usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+
+    def command(self, request):
+        return workspace_reply(request, {"summary": "Report", **next(replies)}, usage=usage)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "auto_accept": True, "mode": "task-mcp"}
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "completed", run.get("stop_reason")
+    directory = _store.run_dir(state, run["run_id"])
+    journal = events(directory)
+    first, second = [event["details"] for event in journal if event["event"] == "leaf_dispatched"]
+    assert first["timeout_grant"] == second["timeout_grant"]
+    rejected, accepted = first["agent_run_id"], second["agent_run_id"]
+    assert rejected != accepted and run["node_states"]["root/author"]["attempts"] == 2
+    cold = State(state.root)
+    original = run_inspection.inspect_run(cold, "demo-proj", rejected)
+    assert original["result"]["document"]["artifacts"]["response"] == malformed
+    assert original["run"]["status"] == "failed"
+    assert original["run"]["host_validation"]["provider_status"] == "succeeded"
+    leaf, = run["leaves"]
+    receipt = _agent_receipts.verify_agent_leaf(cold, engine.inspect_run(cold, run["run_id"]), leaf)
+    assert b"field=artifacts.response, reason=invalid_json, line=2, column=25" in receipt.task
+    assert b"unescaped" not in receipt.task and rejected.encode() in receipt.task
+    snapshot = workflows.inspect_manifest(directory / "manifest")["manifest"]["root"]["digest"]
+    observed = observer_input.read(cold, "demo-proj", run["run_id"], snapshot)
+    assert set(observed["attempts"]) == {accepted} and set(observed["failed_attempts"]) == {rejected}
+    failure = observed["failed_attempts"][rejected]
+    assert failure["status"] == "failed" and failure["failure_kind"] == "invalid_evidence_report"
+    assert failure["result_sha256"] == original["result"]["sha256"]
+    assert failure["tokens"] == 120 and observed["tokens"] == 240
+    projection = observer_input.read_incident_projection(cold, run["run_id"])
+    assert projection["completeness"] == "verified"
+    assert {item["attempt"]: item["status"] for item in projection["attempts"]} == {accepted: "completed", rejected: "failed"}
+    second["timeout_grant"]["deadline_epoch"] += 1
+    with pytest.raises(ValueError, match="extended original deadline"):
+        observer_input._retry_costs(cold, directory, run, run["leaves"], journal)
+    (cold.root / "runs" / f"{rejected}.mcp-native.jsonl").unlink()
+    with pytest.raises(ValueError, match="receipt"):
+        engine.inspect_run(cold, run["run_id"])
+    with pytest.raises(ValueError, match="receipt"):
+        observer_input.read(cold, "demo-proj", run["run_id"], snapshot)
+
+
+@pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
+@pytest.mark.parametrize("interrupt", ["leaf_failed", "response_contract_retried"])
+def test_report_retry_requires_original_audit_after_restart(tmp_path, monkeypatch, interrupt):
+    state, _ = make_project(tmp_path)
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        return workspace_reply(request, {"summary": "Report", "artifacts": {"response": "{}"}})
+
+    def crash(event):
+        if event["event"] == interrupt:
+            raise SystemExit("Interrupted")
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "mode": "task-mcp"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    with pytest.raises(SystemExit, match="Interrupted"):
+        engine.advance_run(state, run["run_id"], on_event=crash)
+    audit, = (state.root / "runs").glob("*.mcp-native.jsonl")
+    audit.unlink()
+    with pytest.raises(ValueError, match="receipt"):
+        engine.advance_run(State(state.root), run["run_id"])
+    assert calls == ["inspector"]
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+@pytest.mark.parametrize(("limit", "elapsed", "attempts"), [(0, 0, 1), (1, 0, 2), (2, 0, 3), (2, 9.5, 1), (2, 10, 1)])
+def test_invalid_report_stays_failed_after_retry_or_wall_budget(tmp_path, limit, elapsed, attempts):
+    state, _ = make_project(tmp_path)
+    now = [1.0]
+    calls = []
+
+    def invalid(request):
+        calls.append(request["agent_run_id"])
+        now[0] += elapsed
+        return {"status": "succeeded", "result": {"artifacts": {"response": '{"markdown":"bad "quote""}'}}}
+
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "mode": "text-only",
+              "budget": {"max_retries": limit, "wall_seconds": 10}}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=invalid, clock=lambda: now[0]))
+    node = run["node_states"]["root/author"]
+    assert run["status"] == "failed" and node["failure_diagnostic"]["reason"] == "invalid_json"
+    assert not run.get("acceptance_report") and not node.get("output_sha256")
+    assert len(set(calls)) == len(calls) == attempts
+    journal = events(_store.run_dir(state, run["run_id"]))
+    assert [e["details"]["agent_run_id"] for e in journal if e["event"] == "leaf_failed"] == calls
+    assert [e["details"]["agent_run_id"] for e in journal if e["event"] == "response_contract_retried"] == calls[:-1]
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+def test_report_retry_keeps_schema_location_across_transport_interruption(tmp_path):
+    state, _ = make_project(tmp_path)
+    calls = []
+
+    def respond(request):
+        calls.append(request["agent_run_id"])
+        if len(calls) == 1:
+            return {"status": "succeeded", "result": report_document(sources=[{}])}
+        assert calls[0] in request["task_text"]
+        assert "field=sources[0], reason=expected_four_nonempty_strings" in request["task_text"]
+        if len(calls) == 2:
+            return {"status": "failed", "error": "SSE EOF"}
+        return {"status": "succeeded", "result": report_document()}
+
+    config = {"project": "demo-proj", "workflow": "evidence-report", "goal": "Report", "mode": "text-only", "auto_accept": True}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=respond))
+    assert len(calls) == 3 and run["status"] == "completed"
+    assert engine.inspect_run(State(state.root), run["run_id"])["status"] == "completed"
 
 
 def test_unsupported_rank_claim_is_structurally_valid_and_unverified():

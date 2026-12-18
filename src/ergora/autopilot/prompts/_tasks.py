@@ -172,7 +172,7 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
     if isinstance(diag, dict) and (kind == external_ops.EXTERNAL_WAIT_RESOLVED or (diag.get("op_id") and diag.get("paused_head"))):
         return _continuation_line(run, leaf, retry_ctx)
     if kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT) and isinstance(diag, dict):
-        parts = [f"{k}={diag[k]}" for k in ("field", "reason", "limit", "actual") if diag.get(k) is not None]
+        parts = [f"{k}={diag[k]}" for k in ("field", "reason", "line", "column", "limit", "actual") if diag.get(k) is not None]
         detail = ", ".join(parts) if parts else reason
         text = f"previous attempt {prev_id} failed {kind} ({detail})"
     elif isinstance(kind, str) and kind:
@@ -193,6 +193,10 @@ def _compact_retry_line(run, leaf):
         return _continuation_line(run, leaf, context, compact=True)
     prefix = f"{_RETRY_DIAGNOSTIC_PREFIX}attempt={previous} failure_kind={kind} "
     detail = reason.encode()[:24].decode(errors="ignore")
+    if kind in (_agent_receipts.INVALID_TRIAL_FEEDBACK, evidence_report.INVALID_EVIDENCE_REPORT):
+        detail = " ".join(str(diagnostic[k]) for k in ("field", "reason") if k in diagnostic)
+        if "line" in diagnostic and "column" in diagnostic:
+            detail += f" at {diagnostic['line']}:{diagnostic['column']}"
     line = prefix + detail
     if len(_task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, line])) > 256 or len(line.splitlines()) != 1:
         raise workflow_definitions.PromptCapacityError("Invalid or oversized retry identity")

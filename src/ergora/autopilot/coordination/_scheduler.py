@@ -642,30 +642,45 @@ def _commit_promoted_leaf(ctx: ExecContext, run: dict, leaf: dict, entry: dict, 
     _save_leaf_result(ctx, run, nstate, [("leaf_completed", details)])
 
 
-def _retry_transport_failures(ctx, run, failed, changes) -> bool:
-    """One automatic read-only retry per round, retaining both original deadline clocks."""
-    if "owner_clock" in run or _tickets.remaining_wall_seconds(run, ctx) <= 0:
+def _retry_readonly_failures(ctx, run, failed, changes) -> bool:
+    """Reopen only known read-only failures within both original deadline clocks."""
+    if "owner_clock" in run or (remaining := _tickets.remaining_wall_seconds(run, ctx)) <= 0:
         return False
+    plan = []
     for leaf in failed:
-        node = run["node_states"][leaf["path"]]
+        path = leaf["path"]
+        node = run["node_states"][path]
         grant = node.get("timeout_grant") or {}
         if not (
             leaf["readonly_safe"] and "capability" not in leaf and node["status"] == "failed"
-            and not node.get("failure_kind") and not node.get("timeout_reason")
-            and (_outcomes.transport_drop(node.get("summary") or "") or node.get("failure_diagnostic") == {"transport_drop": True})
-            and node.get("transport_retry_round") != run["round"]
+            and node.get("last_run_id") and not node.get("timeout_reason")
+            and grant.get("round") == run["round"]
             and grant.get("deadline", 0) > measure_tick(ctx.clock)
             and grant.get("deadline_epoch", 0) > current_epoch(ctx.clock)
         ):
             return False
-    for leaf in failed:
-        node = run["node_states"][leaf["path"]]
-        changes.append(("transport_retry", {
-            "node": leaf["path"], "round": run["round"], "agent_run_id": node["last_run_id"],
-        }))
+        if _agent_receipts.retryable_response(run, leaf, node):
+            if remaining < 1.0:
+                return False
+            retries = sum(event["event"] == _provenance.RESPONSE_RETRY_EVENT
+                          and event["details"]["round"] == run["round"] and event["details"]["node"] == path
+                          for event in _events._iter_events(ctx.run_dir, expected_epoch=run["fencing_epoch"]))
+            if retries >= run["config"]["budget"].get("max_retries", profiles.DEFAULT_MAX_RETRIES):
+                return False
+            retry = _admission.build_retry_state(run, leaf, node, _retry_attempt_binding(run, node))
+            retry["retry_context"]["source"] = _provenance.RESPONSE_RETRY_EVENT
+            plan.append((path, _provenance.RESPONSE_RETRY_EVENT, retry))
+        elif (not node.get("failure_kind") and node.get("transport_retry_round") != run["round"]
+              and (_outcomes.transport_drop(node.get("summary") or "") or node.get("failure_diagnostic") == {"transport_drop": True})):
+            plan.append((path, "transport_retry", {"transport_retry_round": run["round"]}))
+        else:
+            return False
+    for path, event, retry in plan:
+        node = run["node_states"][path]
+        changes.append((event, {"node": path, "round": run["round"], "agent_run_id": node["last_run_id"]}))
         _admission.reset_node_outcome(node, retry_round=run["round"])
-        node["transport_retry_round"] = run["round"]
-    return bool(failed)
+        node.update(retry)
+    return bool(plan)
 
 
 def _settle_terminal_leaves(ctx, run, changes, outcomes=None) -> bool:
@@ -673,7 +688,7 @@ def _settle_terminal_leaves(ctx, run, changes, outcomes=None) -> bool:
     leaf = kernel.first_failure(run["leaves"], states)
     if leaf is not None:
         failed, _ = kernel.RoundPlan(run["leaves"]).retry_selection(states)
-        if not _retry_transport_failures(ctx, run, failed, changes):
+        if not _retry_readonly_failures(ctx, run, failed, changes):
             node = states[leaf["path"]]
             original = (outcomes or {}).get(leaf["path"])
             status = original.status if original else node["status"]
@@ -1917,6 +1932,8 @@ def _locate_retry_input(ctx: ExecContext, attempt: Any, digest: str, input_dir: 
 
 
 def _is_leaf_reopen_event(name: Any, details: dict[str, Any], path: str) -> bool:
+    if name in _provenance.AUTO_RETRY_EVENTS:
+        return details.get("node") == path
     if name == "failed_leaves_retried":
         return path in (details.get("retried_leaves") or ())
     if name == "budget_extended" or name in _provenance.REOPEN_EVENTS:
@@ -2308,10 +2325,11 @@ def _prepare_retry_failed_locked(
 
 
 def _verify_resume(ctx: ExecContext, run: dict, retry_failed: bool) -> None:
-    if (run["status"] == "running" or retry_failed) and not _store.stop_flag_present(ctx.run_dir) and (
-        any(entry["phase"] == "after" and entry["action"] == "approve" for entry in run["decision_history"])
-        or _receipts.requires_review_journal(run)
-    ):
+    if (run["status"] != "running" and not retry_failed) or _store.stop_flag_present(ctx.run_dir):
+        return
+    _receipts.verify_pending_response_retries(ctx.run_dir, run, custom_runner=ctx.leaf_runner is not None)
+    if (_receipts.requires_review_journal(run)
+            or any(entry["phase"] == "after" and entry["action"] == "approve" for entry in run["decision_history"])):
         _receipts.verify_decision_receipts(ctx.run_dir, run, custom_runner=ctx.leaf_runner is not None)
 
 

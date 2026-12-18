@@ -57,6 +57,7 @@ DEFAULT_MAX_CONCURRENCY = 2
 MIN_MAX_CONCURRENCY = 1
 MAX_MAX_CONCURRENCY = 8
 DEFAULT_MAX_ROUNDS = 3
+DEFAULT_MAX_RETRIES = 1
 MAX_ROUNDS = 20
 REVIEW_DEFAULT_MAX_ROUNDS = 1
 DEFAULT_MAX_PROMPT_BYTES = 131_072
@@ -137,6 +138,7 @@ _BUDGET_KEYS = frozenset({
     "inactivity_timeout_seconds",
     "leaf_timeout_seconds",
     "min_leaf_start_seconds",
+    "max_retries",
     "max_concurrency",
     "max_rounds",
     "max_prompt_bytes",
@@ -366,12 +368,16 @@ def _normalize_budget(raw: Any, *, budget_kind: str | None, default_concurrency:
         else _require_int_range(ttl_raw, "budget.checkpoint_ttl_seconds", 1, 604_800)
     )
     minimum = _require_int_range(raw.get("min_leaf_start_seconds", 0), "budget.min_leaf_start_seconds", 0, 3600)
+    retries = raw.get("max_retries", DEFAULT_MAX_RETRIES)
+    if type(retries) is not int or retries < 0:
+        raise ValueError("budget.max_retries must be a nonnegative integer")
     return {
         "defaulted_fields": sorted(_WORKFLOW_BUDGET_FIELDS.difference(raw)),
         "wall_seconds": wall,
         "inactivity_timeout_seconds": inactivity,
         "leaf_timeout_seconds": leaf,
         **({"min_leaf_start_seconds": minimum} if minimum else {}),
+        **({"max_retries": retries} if "max_retries" in raw else {}),
         "max_concurrency": max_concurrency,
         "max_rounds": rounds,
         "max_prompt_bytes": max_prompt,
@@ -677,9 +683,9 @@ def writer_reservation(remaining: float, hard: float, *, downstream: str | None,
     hard = min(hard, remaining, MAX_WALL_SECONDS)
     capture = min(120.0, 0.10 * hard)
     if downstream == "host_check":
-        verification = min(480.0, 0.30 * remaining)
+        verification = min(600.0, 40 * remaining / 100)
     elif downstream == "review":
-        verification = min(360.0, 0.25 * remaining)
+        verification = min(480.0, 35 * remaining / 100)
     elif downstream == "trial":
         verification = min(remaining / 2, trial_review_cap if trial_review_cap is not None else remaining)
     elif downstream is None:

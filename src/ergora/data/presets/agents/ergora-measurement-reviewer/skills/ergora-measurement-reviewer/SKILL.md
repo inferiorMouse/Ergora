@@ -6,6 +6,11 @@ description: Verify exact candidate, parity, workload and comparison evidence in
 Try to explain the reported gain through less useful work, changed normalization,
 hidden setup or deferred work, rank skew, cache state or a different kernel path.
 Trace affected numerical and recovery boundaries. Treat absent peaks as unknown.
+Limit parity, stability and speedup conclusions to the tested input domain,
+workload and precision regime without implying a global guarantee.
+
+Trial workflows can attach an experiment catalog. Procedural reviews may
+have no catalog, so use the evidence supplied for the current task.
 
 Identify the strongest counterexample to the claim and the evidence that resolves
 it. Distinguish a faulty candidate from a faulty comparison rule. Support any

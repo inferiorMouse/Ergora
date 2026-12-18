@@ -30,7 +30,7 @@ from ergora.review import ledger
 from ergora.storage import assets
 from ergora.storage.state import State
 
-REOPEN_EVENTS = frozenset({"failed_leaves_retried", "budget_extended", "transport_retry"}) | _provenance.QUOTA_REOPEN_EVENTS
+REOPEN_EVENTS = _provenance.AUTO_RETRY_EVENTS | _provenance.QUOTA_REOPEN_EVENTS | {"failed_leaves_retried", "budget_extended"}
 _INVALID = (ValueError, OSError, KeyError, TypeError, IndexError, RecursionError)
 
 
@@ -355,7 +355,9 @@ def _verify_attempts(state, directory, run, result, readers):
     if completed is None:
         if _receipts.requires_review_journal(run):
             _receipts.verify_decision_receipts(directory, run)
-        if _receipts.has_review_retry(run) or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
+        pending_response = any((node.get("retry_context") or {}).get("source") == _provenance.RESPONSE_RETRY_EVENT
+                               for node in run["node_states"].values())
+        if pending_response or _receipts.has_review_retry(run) or run["status"] in {"failed", "aborted", "awaiting_acceptance", "awaiting_decision"}:
             failures = readers[1](state, directory, run, leaves, verified)
     if not _verify_writer_captures(directory, run, result, failures, absent):
         return
@@ -569,7 +571,7 @@ def _pending_reopen(run, path, steps, events):
         return False
     if run["status"] in {"running", "stopped"}:
         stopped = events[-1]["event"] == "run_stopped" and events[-1]["details"].get("round") == run["round"]
-        return name == _provenance.REVIEW_RETRY_EVENT and (run["status"] == "running" or stopped)
+        return name in {_provenance.REVIEW_RETRY_EVENT, *_provenance.AUTO_RETRY_EVENTS} and (run["status"] == "running" or stopped)
     stop = "leaf_failed" if run["status"] == "failed" else "checkpoint_waiting"
     for event in reversed(events):
         details = event["details"]
@@ -583,10 +585,10 @@ def _pending_reopen(run, path, steps, events):
     return False
 
 
-def check_transport_deadlines(dispatch, replacement, seconds):
+def check_retry_deadlines(dispatch, replacement, seconds):
     grant = dispatch.get("timeout_grant")
     if not isinstance(grant, dict):
-        raise ValueError("Missing transport retry deadline")
+        raise ValueError("Missing automatic retry deadline")
     limits = {key: seconds(grant.get(key)) for key in ("deadline", "deadline_epoch")}
     if replacement is None:
         return
@@ -595,9 +597,9 @@ def check_transport_deadlines(dispatch, replacement, seconds):
         return
     renewed = event.get("timeout_grant")
     if name != "leaf_dispatched" or not isinstance(renewed, dict):
-        raise ValueError("Missing transport retry deadline")
+        raise ValueError("Missing automatic retry deadline")
     if any(seconds(renewed.get(key)) > limit for key, limit in limits.items()):
-        raise ValueError("Transport retry extended original deadline")
+        raise ValueError("Automatic retry extended original deadline")
 
 
 def _record_budget_extension(history: dict[tuple[int, str], list[tuple[str, dict[str, Any]]]], details: dict[str, Any]) -> None:
@@ -626,7 +628,7 @@ def collect_retry_history(events: list[dict[str, Any]]) -> dict[tuple[int, str],
             _record_budget_extension(history, details)
         elif _external_wait.record_observer_wait_event(history, wait_ops, name, details):
             continue
-        elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed", "transport_retry"}:
+        elif name in {"leaf_dispatched", "leaf_completed", "leaf_failed", *_provenance.AUTO_RETRY_EVENTS}:
             history.setdefault((details["round"], details["node"]), []).append((name, details))
     return history
 

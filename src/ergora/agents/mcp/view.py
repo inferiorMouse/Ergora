@@ -330,9 +330,7 @@ class ResourceView:
         return matches[0]["start_line"], matches[0]["end_line"]
 
     def _list_experiments(self, path: str, offset: int, max_entries: int) -> dict:
-        directory = self.experiments.resolve(path)
-        if directory["kind"] != "directory":
-            raise ValueError("File supplied to list. Call read instead.")
+        directory = self.experiments.directory(path)
         entries = directory["entries"]
         inventory = directory.get("opaque_inventory", [])
         total = len(entries) + len(inventory)
@@ -342,6 +340,8 @@ class ResourceView:
         def page(count: int) -> dict:
             end = offset + count
             result = {"files": entries[offset:end], "next_offset": end if end < total else None}
+            if "note" in directory:
+                result["note"] = directory["note"]
             if inventory:
                 result["opaque_inventory"] = [
                     {k: item[k] for k in ("opaque_id", "detected_format", "size_bytes")}

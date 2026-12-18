@@ -161,6 +161,8 @@ routing:
 
 审查节点保留自己的推理强度。`admission.routes` 分别记录各节点请求和实际使用的强度。选择 `persistent` 后，除非显式设置 `inactivity_timeout_seconds`，节点可持续静默直到已预留的截止时间。STOP 与原始硬时限仍生效。主机会从剩余运行时间中为下游审查、宿主核验、工作区采集和清理预留时间。
 
+非试验流程中，设剩余运行时间为 `R`，写入叶节点可用的硬时限为 `H`，单位均为秒。采集与清理预留 `min(120, 0.10 × H)`。开发或排障的必需审查预留 `min(480, 0.35 × R)`，Template Forge 的宿主核验预留 `min(600, 0.40 × R)`。两者均无待办时，下游预留为零。写入节点可用时间为 `max(0, min(H - capture, R - downstream - capture))`，其中包含内联验收命令的时间。
+
 在 `inputs.problem_brief` 或 `inputs.extra.problem_brief` 中任选一处提供简报。主机冻结目标、硬约束列表、测量目标和相关物理原理摘要，并将同一份事实交给提案、写入和事实审查节点。显式提供简报时，盲提案节点只接收这些事实。开发范围限额单独使用 `inputs.extra.hard_constraints.slice`。
 
 ### 推进当前最佳版本所需的证据

@@ -1051,8 +1051,8 @@ def test_troubleshooting_2400_seconds_keeps_required_review_time(sprint):
         if len(grants) == 1:
             sample = req["campaign_time"]
             assert sample["capture_teardown_reserve_seconds"] == 120
-            assert sample["downstream_verification_reserve_seconds"] == 360
-            assert req["hard_timeout_seconds"] == 1920
+            assert sample["downstream_verification_reserve_seconds"] == 480
+            assert req["hard_timeout_seconds"] == 1800
             commit_files(repo, "Repair", {"model.py": "value = 4\n"})
             now[0] += req["hard_timeout_seconds"]
             return {"status": "succeeded", "summary": "Reproduced and fixed"}
@@ -1060,7 +1060,7 @@ def test_troubleshooting_2400_seconds_keeps_required_review_time(sprint):
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: now[0]))
     assert run["status"] == "completed", run.get("stop_reason")
-    assert grants == [("develop", 1920), ("review", 480)]
+    assert grants == [("develop", 1800), ("review", 600)]
     previous_writer, interrupted_review = 2315.8296, 84.2328
     assert 2400 - previous_writer < interrupted_review < grants[1][1]
 
@@ -1097,7 +1097,7 @@ def test_troubleshooting_wait_preserves_short_writer_grant(sprint):
     assert done["sprint_budget"] == {"active_limit_ms": 60000, "active_spent_ms": 25000}
     assert [sample["remaining_wall_seconds"] for sample in windows] == [2400, 2380]
     assert [sample["effective_leaf_seconds"] for sample in windows] == [54, 36]
-    assert [sample["downstream_verification_reserve_seconds"] for sample in windows] == [360, 360]
+    assert [sample["downstream_verification_reserve_seconds"] for sample in windows] == [480, 480]
 
 
 @pytest.mark.parametrize("failure", ["timed_out", "wall_timeout", "infra_failed", "incomplete"])
