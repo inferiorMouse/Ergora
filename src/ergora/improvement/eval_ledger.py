@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from ergora.identity import RUN_ID_RE, canonical_json_bytes, canonical_sha256, nonblank_text, sha256, sha256_bytes
@@ -132,9 +132,11 @@ def _frame(project, production, rows):
         raise ValueError("Invalid or duplicate population member")
     start, end = (_stamp(production["window"][key]) for key in ("start", "end"))
     for row in rows:
-        if (row.keys() != {"run_id", "workflow_id", "workload_sha256", "projection_sha256", "fencing_epoch", "updated_at"}
+        if (row.keys() != {"run_id", "workflow_id", "workload_sha256", "projection_sha256", "fencing_epoch", "updated_at", "review_attempts"}
                 or not nonblank_text(row["workflow_id"]) or not sha256(row["workload_sha256"])
                 or not sha256(row["projection_sha256"]) or type(row["fencing_epoch"]) is not int
+                or not isinstance(row["review_attempts"], dict) or not row["review_attempts"]
+                or any(not nonblank_text(path) or not nonblank_text(aid) for path, aid in row["review_attempts"].items())
                 or not start <= _stamp(row["updated_at"]) < end):
             raise ValueError("Invalid production approval in sampling frame")
     population = {"project": project, "window": production["window"], "eligible_run_ids": ids, "members": rows}
@@ -407,7 +409,40 @@ def _check_projection(snap, projection):
         raise ValueError("Evaluation requires verified original receipts")
 
 
-def verified_run(state, project, rid, read_projection, *, since=None):
+@dataclass
+class ReviewSelection:
+    """Keep the final reviewer receipts separate from the incident projection's all-attempt inventory."""
+
+    plan: dict
+    eligible: bool = True
+    attempts: dict[str, str] = field(default_factory=dict)
+    _prefixes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def includes(self, artifacts, leaves, index):
+        """Exclude only subjects absent from the frozen reviewer graph. Indexed Skills may still be read."""
+        kind, digest, leaf = self.plan["subject_kind"], self.plan["subject_digest"], self.plan.get("leaf")
+        for spec in leaves:
+            path = spec["path"]
+            if spec["role"] != "reviewer" or (leaf and path != leaf):
+                continue
+            prefixes = tuple(e["uri_prefix"] + "/" for e in index.get(path, ()) if kind == "skill" and e["digest"] == digest)
+            if prefixes or incident_clusters.witnessed({**artifacts, "dispatched_leaves": [path]}, kind, digest, path):
+                self._prefixes[path] = prefixes
+        self.eligible = bool(self._prefixes)
+        return self.eligible
+
+    def bind(self, final):
+        for receipt in final:
+            path = receipt["node"]
+            if path not in self._prefixes or receipt.get("role") != "reviewer" or not receipt.get("verified"):
+                continue
+            prefixes = self._prefixes[path]
+            reads = receipt.get("optional_references_read", {})
+            if not prefixes or any(uri.startswith(prefixes) and r["read_bytes"] > 0 for uri, r in reads.items()):
+                self.attempts[path] = receipt["agent_run_id"]
+
+
+def verified_run(state, project, rid, read_projection, *, since=None, review=None):
     """Read and fence a host-owned execution. Its admission timestamp cannot be supplied by the caller."""
     if not isinstance(rid, str) or not RUN_ID_RE.fullmatch(rid):
         raise ValueError("Expected an original evaluation run ID")
@@ -418,7 +453,9 @@ def verified_run(state, project, rid, read_projection, *, since=None):
     snap = state.read_query(query)
     if since and _stamp(snap["created_at"]) <= _stamp(since):
         raise ValueError("Run predates prospective registration")
-    projection = read_projection(state, rid, project=project)
+    projection = read_projection(state, rid, project=project, review=review)
+    if review is not None and not review.eligible:
+        return snap, None
     _check_projection(snap, projection)
     return snap, projection
 
@@ -426,10 +463,13 @@ def verified_run(state, project, rid, read_projection, *, since=None):
 def review_decision(projection, plan, snap):
     """Only a dispatched subject with a verified review verdict can supply a decision."""
     leaf, kind, subject = plan.get("leaf"), plan["subject_kind"], plan["subject_digest"]
-    if not incident_clusters.witnessed(projection, kind, subject, leaf):
+    if projection is None or not incident_clusters.witnessed(projection, kind, subject, leaf):
         return None
     outcome = projection["outcome"]
     verdicts = outcome.get("verdicts") or {}
+    if kind == "skill":
+        completed = {(a["node"], a["attempt"]) for a in projection["attempts"] if a.get("verified") and a["status"] == "completed"}
+        verdicts = {path: vote for path, vote in verdicts.items() if (path, snap["review_attempts"].get(path)) in completed}
     if leaf:
         value = verdicts.get(leaf)
         return value if value in ("approve", "request-changes") else None
@@ -469,10 +509,11 @@ def _decision(case, snap, projection, plan):
 
 def _host_observation(local, ledger, case, rid, read_projection):
     header = ledger.header
-    snap, projection = verified_run(local, header["project"], rid, read_projection, since=header["registered_at"])
-    decision = _decision(case, snap, projection, ledger.plan)
-    receipt = {**snap, "decision": decision, "projection": projection}
-    return snap, decision, canonical_json_bytes(receipt)
+    review = ReviewSelection(ledger.plan) if case["plan_json"]["kind"] != "manufacture" else None
+    snap, projection = verified_run(local, header["project"], rid, read_projection, since=header["registered_at"], review=review)
+    receipt = {**snap, "projection": projection, "review_attempts": review.attempts if review else {}}
+    decision = _decision(case, receipt, projection, ledger.plan)
+    return snap, decision, canonical_json_bytes({**receipt, "decision": decision})
 
 
 def _replace(db, old, new):

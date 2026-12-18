@@ -177,6 +177,27 @@ def _bundles(lab):
     return {"workflow": (folder / "review-1.0.0", updated), "agent": (old, new), "skill": (old / skill, new / skill)}
 
 
+def test_approval_sampling_skips_unrelated_excerpts_but_verifies_every_matching_subject(lab):
+    state, reviewer, _ = lab
+    other = wf.ref(agents.import_bundle(state, _bundles(lab)["agent"][1]), "agent")
+    wf.imported(lab, wf.definition("other", [wf.leaf("audit", other)]))
+    approved = _run(state)
+    projection = observer_input.read_incident_projection(state, approved["run_id"])
+    excerpts = {"source_excerpts": [{"path": "model.py", "start_line": 1, "end_line": 1}]}
+    unrelated = _run(state, workflow="other", inputs=excerpts)
+    assert unrelated["status"] == "completed"
+    production = {"window": {"start": approved["created_at"], "end": now()},
+                  "sampling_policy": {"sample_size": 1}, "seed": "audit"}
+    for kind, digest in (("agent", reviewer["digest"]), ("workflow", projection["workflow_digest"]),
+                         ("skill", projection["skill_digests"][_LEAF]["architecture-evidence"])):
+        plan = {"subject_kind": kind, "subject_digest": digest, "production": production}
+        schedule = experience.schedule_evaluation(state, project="demo", plan=plan)
+        assert schedule["slot_ids"] == ["audit-" + approved["run_id"]]
+    with pytest.raises(ValueError, match="Source excerpts"):
+        experience.schedule_evaluation(state, project="demo", plan={
+            "subject_kind": "agent", "subject_digest": other["digest"], "production": production})
+
+
 def test_nested_evaluation_uses_only_dispatched_required_reviews_within_the_subject(lab, capsys):
     state, reviewer, folder = lab
     advice = {**wf.leaf("advice", reviewer), "review_requirement": "advisory"}

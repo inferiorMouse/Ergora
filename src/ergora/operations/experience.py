@@ -731,13 +731,16 @@ def approval_sampling_frame(state, *, project, plan):
     population = state.read_query(lambda db: _population(db, project, window))
     members = []
     for rid, stamp, epoch, status in population:
-        snap, projection = eval_ledger.verified_run(state, project, rid, observer_input.read_incident_projection)
+        review = eval_ledger.ReviewSelection(plan)
+        snap, projection = eval_ledger.verified_run(state, project, rid, observer_input.read_incident_projection, review=review)
         if (snap["updated_at"], snap["fencing_epoch"], snap["status"]) != (stamp, epoch, status):
             raise ValueError("Production sampling window changed")
-        if eval_ledger.review_decision(projection, plan, snap) == "approve":
+        if projection is None:
+            continue
+        if eval_ledger.review_decision(projection, plan, {**snap, "review_attempts": review.attempts}) == "approve":
             members.append({"run_id": rid, "workflow_id": projection["outcome"]["workflow_id"],
                             "workload_sha256": snap["workload_sha256"], "projection_sha256": canonical_sha256(projection),
-                            "fencing_epoch": epoch, "updated_at": stamp})
+                            "review_attempts": review.attempts, "fencing_epoch": epoch, "updated_at": stamp})
 
     def recheck(db):
         if _population(db, project, window) != population:
@@ -763,7 +766,8 @@ def _original_result(state, projection, attempt):
 
 def _review_evidence(state, case, replay):
     """Follow the frozen projection and result hashes. The case binds both, including for sampled approvals."""
-    digest = case["plan_json"].get("projection_sha256")
+    receipt = case["plan_json"]
+    digest = receipt.get("projection_sha256")
     if digest and not replay:
         subject = observer_input.read_incident_projection(state, case["run_id"], project=case["project"])
         if canonical_sha256(subject) != digest:
@@ -771,12 +775,17 @@ def _review_evidence(state, case, replay):
     elif digest:
         subject = json.loads(blobs.get_blob(state, digest))
     else:
-        subject = json.loads(blobs.get_blob(state, case["evidence_blob"]))["projection"]
-    reviewers = subject["outcome"]["verdicts"]
-    attempts = [a for a in subject["attempts"] if a["node"] in reviewers and a["status"] == "completed" and a.get("verified")]
-    if len(attempts) != 1 or list(reviewers.values()) != [case["decision"]]:
+        receipt = json.loads(blobs.get_blob(state, case["evidence_blob"]))
+        subject = receipt["projection"]
+    # The registered leaf and its winning attempt were selected together from the verified final receipts.
+    winners = receipt["review_attempts"]
+    if len(winners) != 1:
         raise ValueError("Expected one verified reviewer for counterfactual grading")
-    reviewer = attempts[0]
+    (leaf, attempt), = winners.items()
+    reviewer = next((a for a in subject["attempts"] if a["node"] == leaf and a["attempt"] == attempt
+                     and a["status"] == "completed" and a.get("verified") and a.get("result_sha256")), None)
+    if reviewer is None or subject["outcome"]["verdicts"].get(leaf) != case["decision"]:
+        raise ValueError("Counterfactual reviewer differs from the observed decision")
     raw = (blobs.get_blob(state, reviewer["result_sha256"]) if replay
            else _original_result(state, subject, reviewer["attempt"]))
     documents = (raw, canonical_json_bytes(subject)) if digest else (raw,)
@@ -833,7 +842,7 @@ def read_evaluation_oracle(state, *, case, projection, adjudication, subject_dig
             snap, projection = eval_ledger.verified_run(state, case["project"], adjudication["oracle_run_id"],
                                                         observer_input.read_incident_projection, since=case["observed_at"])
             original = json.loads(blobs.get_blob(state, adjudication["oracle_projection_blob"]))
-            if (snap["created_at"] != adjudication["oracle_started_at"]
+            if (projection is None or snap["created_at"] != adjudication["oracle_started_at"]
                     or {**projection, "fencing_epoch": original["fencing_epoch"]} != original):
                 raise ValueError("Counterfactual oracle differs from the verified run")
         digest = (adjudication["host_check"] if replay else adjudication)["archive_sha256"]

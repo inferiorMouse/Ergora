@@ -81,10 +81,15 @@ def study(tmp_path, monkeypatch):
             verified[rid]["outcome"]["verdicts"]["root/advisory"] = advisory
             verified[rid]["agent_digests"]["root/advisory"] = "d" * 64
             verified[rid]["dispatched_leaves"].append("root/advisory")
+            verified[rid]["attempts"].append({"attempt": rid + "1", "verified": True, "status": "completed", "node": "root/advisory"})
         return rid
 
-    def read(reader, rid, *, project):
+    def read(reader, rid, *, project, review=None):
         assert reader.read_only and project == "demo"
+        if review is not None:
+            leaves = [{"role": "reviewer", "path": path} for path in verified[rid]["dispatched_leaves"]]
+            if review.includes(verified[rid], leaves, {}):
+                review.bind([{"role": "reviewer", "agent_run_id": a["attempt"], **a} for a in verified[rid]["attempts"]])
         return verified[rid]
 
     monkeypatch.setattr(observer_input, "read_incident_projection", read)
@@ -342,7 +347,8 @@ def test_bound_summary_skips_an_obsolete_candidate_before_replaying_its_evidence
         return eval_ledger.bound_summary(state, project="demo", optimization_id=oid, read_oracle=experience.read_evaluation_oracle)
 
     old = _schedule(state, _slot("a"), optimization_id=oid)
-    assert bound()["cohorts"][0]["cohort_digest"] == old["cohort_digest"]
+    previous = bound()
+    assert previous is not None and previous["cohorts"][0]["cohort_digest"] == old["cohort_digest"]
     with state.transaction() as db:
         db.execute("UPDATE optimizations SET document=json_remove(document,'$.candidate_digest') WHERE id=?", (oid,))
     assert bound() is None
@@ -350,7 +356,9 @@ def test_bound_summary_skips_an_obsolete_candidate_before_replaying_its_evidence
         db.execute("UPDATE optimizations SET document=json_set(document,'$.candidate_digest',?) WHERE id=?", ("b" * 64, oid))
         db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (old["cohort_digest"],))
     current = _schedule(state, _slot("b"), optimization_id=oid, subject_digest="b" * 64)
-    cohort, = bound()["cohorts"]
+    result = bound()
+    assert result is not None
+    cohort, = result["cohorts"]
     assert cohort["cohort_digest"] == current["cohort_digest"]
 
 
@@ -359,7 +367,8 @@ def test_many_workflow_strata_page_with_slots_without_changing_denominators(stud
     stamp = now()
     count = 600
     rows = [{"run_id": f"{i:016x}", "workflow_id": f"review-workflow-{i:04d}", "updated_at": stamp,
-             "workload_sha256": canonical_sha256(i), "projection_sha256": canonical_sha256([i]), "fencing_epoch": 1}
+             "workload_sha256": canonical_sha256(i), "projection_sha256": canonical_sha256([i]), "fencing_epoch": 1,
+             "review_attempts": {_LEAF: f"{i:032x}"}}
             for i in range(count)]
     plan = {**_PLAN, "production": _production(by_workflow={r["workflow_id"]: 1 for r in rows})}
     schedule = eval_ledger.schedule(state, project="demo", plan=plan,
@@ -478,6 +487,23 @@ def test_archive_blob_alone_cannot_establish_an_independent_host_check(study, mo
     assert eval_ledger.summary(state, **scope)["slots"][0]["seq"] == 0
 
 
+def test_unpinned_counterfactual_requires_a_single_matching_reviewer(study):
+    state, host = study
+    for kind, digest in (("agent", _SUBJECT), ("workflow", "f" * 64)):
+        plan = {"subject_kind": kind, "subject_digest": digest, "slots": [_slot("probe")]}
+        header = experience.schedule_evaluation(state, project="demo", plan=plan)
+        scope = {"project": "demo", "cohort_digest": header["cohort_digest"]}
+        rid = host("probe", advisory="approve", response={"defects": []})
+        case = _observe(state, scope, "probe", rid)
+        if kind == "workflow":
+            with pytest.raises(ValueError, match="one verified reviewer"):
+                experience._review_evidence(state, case, replay=False)
+        else:
+            assert experience._review_evidence(state, case, replay=False)[0] == {"defects": []}
+            with pytest.raises(ValueError, match="observed decision"):
+                experience._review_evidence(state, {**case, "decision": "request-changes"}, replay=False)
+
+
 @pytest.mark.parametrize(("kind", "gold", "defects", "expected"), [
     ("review_clean", {"adjudicated_valid_defects": ["scope", "race"]}, [" scope "], _labels("faulty", caught=True)),
     ("review_clean", {"adjudicated_valid_defects": ["scope"]}, [], _labels("faulty")),
@@ -535,7 +561,10 @@ def test_oracle_labels_still_match_the_frozen_response_on_read(study):
 
 def _review_and_compare(backend, request):
     reject = "Reject patch" in request.prompt
-    response = json.dumps({"defects": ["scope", "invented"] if reject else []})
+    defects = ["scope"] if reject else []
+    if reject and "Target Leaf: root/audit " in request.prompt and "(round 2/2)" in request.prompt:
+        defects.append("invented")
+    response = json.dumps({"defects": defects})
     reply = {"summary": "Checked", "artifacts": {"response": response}}
     if request.role == "reviewer":
         reply["decision"] = "request-changes" if reject else "approve"
@@ -572,11 +601,12 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     repo = folder / "repo"
     git_support.init_git_repo(repo)
     projects.create(state, "demo", repo)
-    workflow_support.imported(base, workflow_support.definition("review", [workflow_support.leaf("audit", reviewer)]))
+    panel = [workflow_support.leaf(node, reviewer) for node in ("peer", "audit")]
+    workflow_support.imported(base, workflow_support.definition("review", panel))
     monkeypatch.setattr(AntigravityBackend, "command", _review_and_compare)
     monkeypatch.setattr(CodexBackend, "command", _review_and_compare)
     config = {"project": "demo", "workflow": "review", "workflow_version": "1.0.0", "goal": "Reject patch",
-              "mode": "task-mcp", "routing": native_development_config(repo)["routing"]}
+              "mode": "task-mcp", "budget": {"max_rounds": 2}, "routing": native_development_config(repo)["routing"]}
     log = folder / "observations.txt"
     log.write_bytes(b"e" * (256 * 1024 + 1))
     options = engine.StartOptions(evidence_files=(log,))
@@ -591,18 +621,23 @@ def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegation
     altered = {**preview["initial_context"], "evidence_files": []}
     with pytest.raises(ValueError, match="evidence"):
         eval_ledger.workload_sha256({**preview, "initial_context": altered})
-    plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "production": _production(sample_size=1),
+    plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "leaf": "root/audit", "production": _production(sample_size=1),
             "slots": [{"slot_id": "fault", "kind": "fault", "workload_sha256": workload}]}
     header = experience.schedule_evaluation(state, project="demo", plan=plan)
     scope = {"project": "demo", "cohort_digest": header["cohort_digest"]}
     run = engine.start_run(state, raw_config=config, options=options)
+    decision = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], note="Recheck both reviews")
+    run = engine.decide_run(state, run["run_id"], "revise", decision)
+    assert run["round"] == 2 and run["status"] == "awaiting_acceptance", run.get("stop_reason")
     observation = folder / "observation.json"
     observation.write_bytes(canonical_json_bytes({"status": "completed", "run_id": run["run_id"], "violations": []}))
     observed = _cli(state, capsys, "observe", "--cohort", scope["cohort_digest"], "--slot", "fault", "--observation", observation)
     assert observed["decision"] == "request-changes"
     locator = _compare_review_cases(state, repo, forge_host, workload, approval)
     experience.adjudicate_evaluation(state, **scope, slot_id="audit-" + approval["run_id"], adjudication=locator)
-    entry = experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication=locator)
+    judgement = folder / "adjudication.json"
+    judgement.write_bytes(canonical_json_bytes(locator))
+    entry = _cli(state, capsys, "adjudicate", "--cohort", scope["cohort_digest"], "--slot", "fault", "--adjudication", judgement)
     assert entry["ground_truth"] == "faulty" and entry["fabricated_allegations"]
     # Replay uses the original allegations, even if the source result has since disappeared.
     for original in (run, approval):

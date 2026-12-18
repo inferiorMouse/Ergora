@@ -157,9 +157,9 @@ def read(state: State, project: str, run_id: str, snapshot: str) -> dict:
     return _completed(local, directory, run, (checked, leaves))
 
 
-def read_incident_projection(state: State, run_id: str, *, project: str | None = None):
+def read_incident_projection(state: State, run_id: str, *, project: str | None = None, review=None):
     with verification_cache.scope(share=True):
-        return _incident_projection.read(state, run_id, project, _completed, _incident_failures)
+        return _incident_projection.read(state, run_id, project, _completed, _incident_failures, review=review)
 
 
 def _incident_failures(state, directory, run, leaves, verified, events):

@@ -25,9 +25,10 @@ from ergora.configuration import projects
 from ergora.configuration import validation as contracts
 from ergora.definitions import skills, workflows
 from ergora.evidence import agent_sources, mcp_cleanup
-from ergora.improvement import retrospectives
+from ergora.improvement import eval_ledger, retrospectives
+from ergora.operations import experience
 from ergora.storage.assets import canonical_sha256
-from ergora.storage.state import State
+from ergora.storage.state import State, now
 
 requires_task_mcp = pytest.mark.skipif(
     sys.platform != "linux" or importlib.util.find_spec("mcp") is None, reason="Native Task MCP requires Linux or WSL2 and the MCP SDK",
@@ -728,6 +729,65 @@ def test_native_index_reads_survive_failure_and_retry(tmp_path, monkeypatch, fai
     audit.write_bytes(audit.read_bytes().replace(b"{", b"{ ", 1))
     with pytest.raises(ValueError, match="audit|receipt"):
         observer_input.read_incident_projection(state, run["run_id"])
+
+
+@requires_task_mcp
+@pytest.mark.usefixtures("source_task_mcp")
+def test_evaluation_credits_only_the_approving_attempts_skill_reads(tmp_path, monkeypatch):
+    from fixtures.autopilot_support import install_reader, workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    workflow = install_reader(state, tmp_path, "review")
+    digests = {}
+    for name in ("first", "second"):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Check\napplies_to: {{roles: [reviewer]}}\n---\nInspect")
+        digests[name] = skills.import_bundle(state, "demo", source)["digest"]
+    path = "root/review"
+    config = {"project": "demo", "workflow": workflow, "goal": "Check", "mode": "task-mcp", "auto_accept": True,
+              "routing": {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+                          "allow_provider_switch": True, "backend_reason": "Local process fixture"}}
+    reads = iter(digests)
+
+    def command(self, request):
+        name = next(reads)
+        argv, stdin = workspace_reply(request, {"summary": "Done", "decision": "approve", "artifacts": {"response": "Checked"}})
+        argv[4] = json.dumps([{"path": f"definitions/shared-skills/{name}/{digests[name]}/SKILL.md"}])
+        if name == "first":
+            _interrupt_provider(argv, "exit")
+        return argv, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    preview = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    slot = {"kind": "fault", "slot_id": "probe", "workload_sha256": eval_ledger.workload_sha256(preview)}
+    plans = {name: {"subject_kind": "skill", "subject_digest": digest, "leaf": path} for name, digest in digests.items()}
+    cohorts = {name: experience.schedule_evaluation(state, project="demo", plan={**plan, "slots": [slot]})["cohort_digest"]
+               for name, plan in plans.items()}
+    run = engine.start_run(state, raw_config=config)
+    assert run["status"] == "failed"
+    rid = run["run_id"]
+    retried = engine.retry_failed_run(state, rid)
+    assert retried["status"] == "completed", retried["node_states"]
+    projection = observer_input.read_incident_projection(state, rid)
+    assert digests.items() <= projection["skill_digests"][path].items()
+    production = {"window": {"start": preview["created_at"], "end": now()}, "sampling_policy": {"sample_size": 1}, "seed": "s"}
+    reader = State(state.root, read_only=True)
+    for name, plan in plans.items():
+        for subject in (plan, {k: v for k, v in plan.items() if k != "leaf"}):
+            members, _ = experience.approval_sampling_frame(reader, project="demo", plan={**subject, "production": production})
+            assert [m["projection_sha256"] for m in members] == ([canonical_sha256(projection)] if name == "second" else [])
+    options = {"project": "demo", "slot_id": "probe", "observation": {"status": "completed", "run_id": rid, "violations": []}}
+    with pytest.raises(ValueError, match="exposure"):
+        experience.observe_evaluation(state, **options, cohort_digest=cohorts["first"])
+    observed = experience.observe_evaluation(state, **options, cohort_digest=cohorts["second"])
+    assert observed["decision"] == "approve"
+    assert experience.evaluation_summary(state, project="demo", cohort_digest=cohorts["second"])["d4"]["k"] == 1
 
 
 @requires_task_mcp

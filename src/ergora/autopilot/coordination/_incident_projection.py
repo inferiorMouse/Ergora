@@ -275,7 +275,7 @@ def project_indexed_skills(result, state, run, receipts, interrupted):
                 result["indexed_skills_unread"].setdefault(path, {})[name] = entry["digest"]
 
 
-def _outcome(directory, run, leaves, receipts, result):
+def _outcome(directory, run, leaves, receipts, result, review):
     outcome = result["outcome"]
     outcome.update(loop_stop_reason=run.get("loop_stop_reason"), rounds_used=run["round"],
                    max_rounds=run["config"]["budget"]["max_rounds"], elapsed_seconds=run["execution_elapsed_seconds"])
@@ -284,6 +284,8 @@ def _outcome(directory, run, leaves, receipts, result):
     rows = _completion.review_verdicts(run, specs, final)
     paths = {r["short_node"]: r["node"] for r in final if r.get("role") == "reviewer"}
     verdicts = {paths.get(r["node"], "root/" + r["node"]): r["verdict"] for r in rows}
+    if review is not None:
+        review.bind(final)
     report = run.get("acceptance_report")
     if report is None:
         if run["status"] == "awaiting_acceptance":
@@ -369,7 +371,7 @@ def _partial_attempts(state, directory, run, leaves, read_failures):
     return {attempt: original.receipt for attempt, original in verified.items()}, failures, events
 
 
-def _verify_attempts(state, directory, run, result, readers):
+def _verify_attempts(state, directory, run, result, readers, review):
     absent = _inventory(directory, run, result)
     checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=True)
     root = checked["manifest"]["root"]
@@ -380,6 +382,8 @@ def _verify_attempts(state, directory, run, result, readers):
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
     _scheduler.verify_dispatch_leaves(checked, run, leaves)
     _artifacts(result, checked)
+    if review is not None and not review.includes(result, leaves, run["admission"].get("project_skill_index", {})):
+        return
     if run["status"] == "completed":
         completed = readers[0](state, directory, run, (checked, leaves))
         receipts = {key: item["receipt"] for key, item in completed["attempts"].items()}
@@ -401,11 +405,11 @@ def _verify_attempts(state, directory, run, result, readers):
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
     if (result["attempts"] and len(result["attempts"]) == sum(node["attempts"] for node in run["node_states"].values())
             and all(item.get("verified") for item in result["attempts"])):
-        _outcome(directory, run, leaves, receipts, result)
+        _outcome(directory, run, leaves, receipts, result, review)
         result["completeness"] = "verified"
 
 
-def _project(state, directory, run, readers):
+def _project(state, directory, run, readers, review):
     result: IncidentProjection = {
         "run_id": run["run_id"], "status": run["status"], "project": run["project"],
         "fencing_epoch": run["fencing_epoch"], "execution_authorized": False,
@@ -414,7 +418,7 @@ def _project(state, directory, run, readers):
         "dispatched_leaves": [], "skill_sources": {}, "indexed_skills_unread": {}, "outcome": {}, "artifact_ids": {},
     }
     try:
-        _verify_attempts(state, directory, run, result, readers)
+        _verify_attempts(state, directory, run, result, readers, review)
     except _INVALID:
         if run["status"] == "completed":
             raise
@@ -423,12 +427,12 @@ def _project(state, directory, run, readers):
 
 
 @assets.without_publication_recovery()
-def read(state, run_id, project, verify_completed, verify_failure) -> IncidentProjection:
+def read(state, run_id, project, verify_completed, verify_failure, *, review=None) -> IncidentProjection:
     local = State(state.root, read_only=True)
     directory, run = _store.load_run_state(local, run_id)
     if project is not None and project != run["project"]:
         raise ValueError("Project differs from original run")
-    result = _project(local, directory, run, (verify_completed, verify_failure))
+    result = _project(local, directory, run, (verify_completed, verify_failure), review)
     if _store.load_run_projection(local, run_id)[1]["fencing_epoch"] != run["fencing_epoch"]:
         raise ValueError("Run changed during incident inspection")
     return result
