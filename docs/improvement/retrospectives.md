@@ -25,11 +25,11 @@ The observer reports incomplete capture as `incomplete-evidence`. Distillation g
 
 ## Observe a completed run and verify a proposed workflow
 
-Select a settled Autopilot run, its installed root workflow bundle digest and a pinned `workflow-replay` suite. Supply a metered HTTPS inference endpoint and explicit shares of the original wall time and provider tokens. Both shares must be greater than zero and at most one. Observation and all replay arms share that allowance. The observer reads original receipts, prompts, resources and usage. It may propose one contiguous edit to declared instruction or Skill text, or add or remove one declared optional node.
+Select a settled Autopilot run, its installed root workflow bundle digest and a pinned `workflow-replay` suite. Supply a metered HTTPS inference endpoint and explicit shares of the original wall time and provider tokens. Both shares must be greater than zero and at most one. Observation and all replay arms share that allowance. The observer reads original receipts, prompts, resources and usage. A proposal can combine changes to declared instruction or Skill text, additions or removals of declared optional nodes, and revisions to topology and output bindings in one `edits` list. The host recompiles the graph and checks grants, review independence and protected behavior.
 
 The observer verifies the telemetry sealed for each provider attempt, including retries. Missing or inconsistent receipts block observation. Unavailable token counts remain unknown. Verification requires an exact match with the recorded telemetry digest.
 
-The [Autopilot observer](../delivery/bundled-presets.md#slice-3a) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
+The [Autopilot observer](../delivery/bundled-presets.md#forge-and-structural-replay-qualification) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
 
 ```bash
 ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1

@@ -2,15 +2,15 @@
 
 English · [简体中文](../zh-CN/delivery/bundled-presets.md) · [Current plan](../PLAN.md)
 
-## Slice 3A
+## Forge and structural replay qualification
 
 Forge and [structural RSI](../improvement/retrospectives.md#grade-faulty-cases-and-clean-controls) require a target success per objective in each repeat before comparing cost. Review replay uses the frozen Agent contracts for schema, axis and verdict checks. Both evaluators check physical execution receipts across the trial. Historical selection checks preserve the certified evaluator and oracle identities. The council premise digest covers all supplied keys, including repository and grant pins.
 
-On Track R1 the original code accepted three wrong-axis replies and promoted an all-preserve proposal at equal 0.5 quality. The original Forge Skill change also left its workflow and catalog pins stale. Syncing both pins advanced the workflow to `2.0.9`.
+The original implementation at `d510a59f` accepted three wrong-axis replies and promoted an all-preserve proposal at equal 0.5 quality. The original Forge Skill change also left its workflow and catalog pins stale. Syncing both pins advanced the workflow to `2.0.9`.
 
 Independent review found that a summary could contradict an approval, nested exports could lose the reviewer's identity, and shape checks or clean decisions could earn target credit. It also found that a manifest alone did not identify a runtime configuration. After correction, direct and nested all-approve trials retained costs of 60 and 30 with no winner. Reusing execution receipts under a different runtime failed even with the same manifest.
 
-Independent review closed all findings in this batch. On Track R1 (`d510a59f`), 534 tests passed across Forge, structural replay, RSI, council premises, evidence reports, topology and architecture. An additional 109 production review contract and axis tests passed, along with 34 research, council, Forge, preset and documentation tests. Ruff found no errors in 16 changed Python files. Pyright reported no errors or warnings in eight source files. All 472 Python files were analyzed with no module, package or directory dependency cycles.
+Independent review verified the corrections based on `d510a59f`. In that batch, 534 tests passed across Forge, structural replay, RSI, council premises, evidence reports, topology and architecture. An additional 109 production review contract and axis tests passed, along with 34 research, council, Forge, preset and documentation tests. Ruff found no errors in 16 changed Python files. Pyright reported no errors or warnings in eight source files. All 472 Python files were analyzed with no module, package or directory dependency cycles.
 
 These results cover the original source fixtures. The current [observer](../improvement/retrospectives.md#observe-a-completed-run-and-verify-a-proposed-workflow) also supplies the run's frozen leaf projections.
 

@@ -8,7 +8,7 @@ English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
 [Forge and the optional design council](delivery/bundled-presets.md#step-8b) now freeze the design handoff and verify the winning archive before independent audit. [Evidence reports](review/evidence-reports.md) resolve citations against original grants at invocation and replay. Live model quality and adoption require separate evidence.
 
-[Slice 3A](delivery/bundled-presets.md#slice-3a) passed 534 source tests on Track R1 and 143 additional checks. Forge and structural RSI share behavioral qualification and host execution receipts. Historical promotions retain their original evaluator and oracle digests. New certification requires current digests.
+[Forge and replay qualification](delivery/bundled-presets.md#forge-and-structural-replay-qualification) based on `d510a59f` passed 534 source tests and 143 additional checks. Forge and structural RSI share behavioral qualification and host execution receipts. Historical promotions retain their original evaluator and oracle digests. New certification requires current digests.
 
 [Slice 1](delivery/foundation-hardening.md#slice-1) keeps inference effort local to each leaf and requires independent measurement for trial advancement. [Autopilot](operations/autopilot.md#optimization-trials) describes the verifier and reconciliation. The executor still defaults to `high`.
 

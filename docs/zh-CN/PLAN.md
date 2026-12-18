@@ -8,7 +8,7 @@
 
 [模板工坊和可选设计评议](delivery/bundled-presets.md#第-8b-步)现已冻结设计交接，并在独立审计前核验获胜归档。[证据报告](review/evidence-reports.md)在调用和回放时按原始授权核对引用。真实模型质量和采纳仍需独立证据。
 
-[Slice 3A](delivery/bundled-presets.md#slice-3a) 在 Track R1 上通过 534 项源码测试和 143 项补充检查。Forge 和结构化 RSI 共用行为资格检查及宿主执行回执。历史晋升保留评估器和判定逻辑的原始摘要，新认证要求摘要与当前代码一致。
+[模板工坊与回放资格验证](delivery/bundled-presets.md#模板工坊与结构化回放资格验证)基于 `d510a59f` 通过 534 项源码测试和 143 项补充检查。Forge 和结构化 RSI 共用行为资格检查及宿主执行回执。历史晋升保留评估器和判定逻辑的原始摘要，新认证要求摘要与当前代码一致。
 
 [第一阶段](delivery/foundation-hardening.md#第一阶段)按叶节点独立设置推理强度，推进试验版本须有独立测量。[自动驾驶指南](operations/autopilot.md#优化试验)说明核验程序和对账方式。执行节点默认仍使用 `high`。
 

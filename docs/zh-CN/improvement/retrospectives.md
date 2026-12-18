@@ -25,11 +25,11 @@
 
 ## 观察已完成的运行并验证工作流提案
 
-选择已结算的自动驾驶运行、已安装的根工作流包摘要以及固定的 `workflow-replay` 套件。指定能计量用量的 HTTPS 推理端点，以及可使用的原运行耗时和提供方词元份额。两项份额均须大于零且不超过一。观察与所有回放共用这份额度。观察器只读原始回执、提示词、资源与用量，可以对允许编辑的指令或 Skill 文本提出一处连续修改，也可以增删一个已声明的可选节点。
+选择已结算的自动驾驶运行、已安装的根工作流包摘要以及固定的 `workflow-replay` 套件。指定能计量用量的 HTTPS 推理端点，以及可使用的原运行耗时和提供方词元份额。两项份额均须大于零且不超过一。观察与所有回放共用这份额度。观察器只读原始回执、提示词、资源与用量，可以在同一份 `edits` 提案中修改多处已授权的指令或 Skill 文本、增删声明的可选节点，或一起修改节点拓扑与输出绑定。宿主重新编译并核对授权、独立审查与受保护的行为。
 
 观察器核验每次提供方调用的密封遥测回执，包括重试。回执缺失或不一致时无法观察。无法获取的令牌数保持未知。验证时遥测摘要必须与原始记录完全一致。
 
-[自动驾驶观察器](../delivery/bundled-presets.md#slice-3a)提供原始运行冻结的 `leaf_projections`。观察时在推理前验证该策略，并保留它用于回放。
+[自动驾驶观察器](../delivery/bundled-presets.md#模板工坊与结构化回放资格验证)提供原始运行冻结的 `leaf_projections`。观察时在推理前验证该策略，并保留它用于回放。
 
 ```bash
 ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
