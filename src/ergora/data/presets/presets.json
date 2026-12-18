@@ -129,7 +129,7 @@
       "workflows": [
         "ergora-design-council"
       ],
-      "bundle_sha256": "7ad0710b468efe5a5b2920b723534fe6a1557c1c16d16d235b9e1c03bf6382aa",
+      "bundle_sha256": "c2bf3a27b42fd352c34638504467786c0d82b1ec1388825a08f15d7c89b0e0a9",
       "leaf_projections": {
         "root/composition": "reviewer_factual_manifest",
         "root/reliability": "reviewer_factual_manifest"

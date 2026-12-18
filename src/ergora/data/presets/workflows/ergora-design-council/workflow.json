@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-design-council",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Independent read-only design proposals and focused challenges to consequential disputed claims.",
   "resources": [
     {
@@ -41,8 +41,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-design-critic-composition",
-        "version": "1.0.2",
-        "digest": "67ba6385b31bb73c86d7027a38945239b7ade5bdb76d42d1699207424e32e4f1"
+        "version": "1.0.3",
+        "digest": "5097cea46df0529f396ad873dcaececa30e47293ce67a4913dee1214f9881db1"
       },
       "role": "inspector",
       "depends_on": [],
