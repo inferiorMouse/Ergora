@@ -25,11 +25,14 @@ _ACTIONS = {
     "receipt": rsi_custody.verification_receipt, "feedback": experience.record_feedback,
     "verify": rsi_custody.verify_candidate_in_subprocess, "reconcile": rsi_custody.reconcile_optimization,
     "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
+    "eval-schedule": experience.schedule_evaluation, "eval-observe": experience.observe_evaluation,
+    "eval-adjudicate": experience.adjudicate_evaluation, "eval-summary": experience.evaluation_summary,
 }
 
 
 _RECEIPTS = {"verify", "receipt"}
 _DECISIONS = {"adopt", "assess", "revert", "verify", "reconcile"}
+_WRITES = _DECISIONS | {"dismiss", "triage", "feedback", "eval-schedule", "eval-observe", "eval-adjudicate"}
 
 
 def register_exp_parser(commands):
@@ -142,6 +145,34 @@ def register_exp_parser(commands):
     adopt.add_argument("--strict", action="store_true", help="Exit 1 for rejected or inconclusive verdicts after recording the result")
     action("assess", "Measure downstream exposure and recurrence")
     action("revert", "Restore the prior selection").add_argument("--reason", required=True)
+    _evaluation_arguments(actions.add_parser("eval", help="Register and audit prospective evaluations",
+                                             description="Schedule an evaluation before observing or adjudicating its cases."))
+
+
+def _evaluation_arguments(evaluation):
+    commands = evaluation.add_subparsers(required=True)
+
+    def command(name, description):
+        parser = commands.add_parser(name, help=description, description=description)
+        parser.set_defaults(operation="eval-" + name)
+        parser.add_argument("--project", required=True, help="Project ID that owns the evaluation")
+        if name != "schedule":
+            parser.add_argument("--cohort", dest="cohort_digest", required=True, help="Cohort digest returned by exp eval schedule")
+        if name in ("observe", "adjudicate"):
+            parser.add_argument("--slot", dest="slot_id", required=True, help="Case slot ID in the scheduled cohort")
+            parser.add_argument("--evidence-file", type=Path, help="Nonempty failure or human evidence (up to 1 MiB)")
+        parser.add_argument("--json", action="store_true", help="Print the result as JSON")
+        return parser
+
+    schedule = command("schedule", "Freeze case slots and sample verified approvals before adjudication")
+    schedule.add_argument("--plan", type=Path, required=True, help="JSON subject, slots and optional production policy")
+    observe = command("observe", "Record a verified original run or operational failure once")
+    observe.add_argument("--observation", type=Path, required=True, help="JSON status, violations and run_id or evidence")
+    adjudicate = command("adjudicate", "Append an independent oracle result or human judgement")
+    adjudicate.add_argument("--adjudication", type=Path, required=True, help="JSON oracle locator or independent human labels")
+    adjudicate.add_argument("--human", action="store_true", help="Attest as operator. Corrections require supersedes_seq")
+    summary = command("summary", "Read four separate denominators and unresolved audit bounds")
+    summary.add_argument("--after-slot", help="Page slot details without changing the denominators")
 
 
 def _feedback_arguments(feedback):
@@ -168,9 +199,11 @@ def _options(args):
     options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json", "out", "strict"}}
     if args.operation == "show":
         options["summarize_sources"] = not args.json
-    for key in ("packet", "policy", "verification_receipt", "ledger"):
+    for key in ("packet", "policy", "verification_receipt", "ledger", "plan", "observation", "adjudication"):
         if options.get(key) is not None:
             options[key] = _document(options[key])
+    if args.operation in ("eval-observe", "eval-adjudicate") and (path := options.pop("evidence_file")):
+        options["evidence"] = read_regular_bytes(path, max_bytes=assets.INPUT_LIMIT, reject_symlink_ancestors=True)
     if args.operation == "verify":
         if args.out is not None and (args.out.exists() or args.out.is_symlink()):
             raise ValueError("Receipt output already exists. Choose a new file")
@@ -229,7 +262,11 @@ def _render(result, home):
         result = {**result, "decisions": [_decision(doc, home) for doc in result["decisions"]]}
         if len(canonical_json_bytes(result)) >= MAX_OUTPUT_BYTES:
             return incident_clusters.bounded_lists(result)
-    return _decision(result, home)
+    rendered = _decision(result, home)
+    if prospective := rendered.pop("prospective_ledger", None):
+        remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(rendered)) - 32
+        rendered["prospective_ledger"] = incident_clusters.bounded_lists(prospective, remaining)
+    return rendered
 
 
 def _write_receipt(path, encoded):
@@ -246,7 +283,7 @@ def _write_receipt(path, encoded):
 
 
 def handle_exp(args):
-    state = State(args.home, read_only=args.operation not in _DECISIONS | {"dismiss", "triage", "feedback"}, existing_only=True)
+    state = State(args.home, read_only=args.operation not in _WRITES, existing_only=True)
     try:
         result = _render(_ACTIONS[args.operation](state, **_options(args)), state.root if args.home is not None else None)
     except (KeyError, TypeError, AttributeError) as error:

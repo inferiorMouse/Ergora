@@ -16,7 +16,7 @@ from pathlib import Path
 
 from ergora import __version__
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
-from ergora.improvement import incident_clusters, rsi_artifacts
+from ergora.improvement import eval_ledger, incident_clusters, rsi_artifacts
 from ergora.improvement.rsi_policy import ObserverBudget
 from ergora.runtime.process import process_identity
 from ergora.storage import blobs
@@ -748,12 +748,14 @@ def record_verification_and_adopt(state, *, optimization_id, expected_revision, 
         return current
 
 
-def assess_adoption(state, *, optimization_id, read_projection, after_runs=None):
+def assess_adoption(state, *, optimization_id, read_projection, read_oracle, after_runs=None):
     incident_clusters.require_projection_reader(read_projection)
     with state.connect() as db:
         doc = _load(db, optimization_id)
         _require_head(db, doc)
     metrics = incident_clusters.adoption_metrics(state, doc, after_runs, read_projection)
+    prospective = eval_ledger.bound_summary(state, project=doc["project"], optimization_id=optimization_id,
+                                             read_oracle=read_oracle)
     status = doc["status"]
     assessment = "insufficient_exposure"
     if metrics["target_recurrences"] > 0:
@@ -769,7 +771,8 @@ def assess_adoption(state, *, optimization_id, read_projection, after_runs=None)
     with state.transaction() as db:
         current = _load(db, optimization_id, doc["revision"])
         _require_head(db, current)
-        return _save(db, current, status, assessment=assessment, **metrics)
+        result = _save(db, current, status, assessment=assessment, **metrics)
+    return {**result, "prospective_ledger": prospective} if prospective else result
 
 
 def revert_adoption(state, *, optimization_id, expected_revision, reason):

@@ -1,0 +1,583 @@
+"""Prospective RSI measurements with host-fenced schedules and independent numerical oracles."""
+
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
+
+import pytest
+from fixtures import git_support, workflow_support
+from fixtures.autopilot_support import (
+    codex_workspace_reply,
+    measurement_contract,
+    native_development_config,
+    workspace_reply,
+)
+
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.agents.backend_adapters.registry import CodexBackend
+from ergora.autopilot.coordination import engine, observer_input
+from ergora.autopilot.policy import trial_custody
+from ergora.configuration import projects
+from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import eval_ledger, eval_metrics
+from ergora.improvement import template_forge_eval as forge
+from ergora.interfaces import cli
+from ergora.operations import experience
+from ergora.runtime import landlock
+from ergora.storage import blobs
+from ergora.storage.state import State, now
+
+_SUBJECT = "a" * 64
+_LEAF = "root/check"
+_PLAN = {"subject_digest": _SUBJECT, "subject_kind": "agent", "leaf": _LEAF}
+
+
+def _workload(goal):
+    return canonical_sha256({"inputs": {}, "initial_context": {"goal": goal}})
+
+
+def _slot(sid, kind="fault", parent=None):
+    row = {"slot_id": sid, "kind": kind, "workload_sha256": _workload(sid)}
+    if parent:
+        row["manufacture_parent_slot_id"] = parent
+    return row
+
+
+@pytest.fixture
+def study(tmp_path, monkeypatch):
+    state = State(tmp_path / "state")
+    with state.transaction() as db:
+        for project in ("demo", "other"):
+            db.execute("INSERT INTO projects VALUES (?,?)", (project, json.dumps({"id": project})))
+    verified = {}
+
+    def host(goal, decision="approve", *, subject=_SUBJECT, workflow="review", response=None, context=None,
+             advisory=None, required=True):
+        rid = f"{len(verified) + 1:016x}"
+        stamp = now()
+        reviews = [{"node": "check", "review_requirement": "required" if required else "advisory", "verdict": decision}]
+        if advisory:
+            reviews.append({"node": "advisory", "review_requirement": "advisory", "verdict": advisory})
+        run = {"created_at": stamp, "workflow": {"id": workflow}, "config": {"goal": goal},
+               "initial_context": {"goal": goal, **(context or {})}, "acceptance_report": {"review_verdicts": reviews}}
+        with state.transaction() as db:
+            db.execute("""INSERT INTO autopilot_runs(run_id,project,status,document,updated_at)
+                VALUES (?,'demo','completed',?,?)""", (rid, json.dumps(run), stamp))
+        attempt = {"attempt": rid, "verified": True, "status": "completed", "node": _LEAF}
+        if response is not None:
+            root = state.root / "runs" / rid
+            root.mkdir(parents=True)
+            raw = canonical_json_bytes({"artifacts": {"response": response}})
+            (root / "result.json").write_bytes(raw)
+            attempt["result_sha256"] = sha256_bytes(raw)
+        verified[rid] = {"project": "demo", "status": "completed", "run_id": rid, "fencing_epoch": 1,
+                         "completeness": "verified", "dispatched_leaves": [_LEAF], "attempts": [attempt],
+                         "agent_digests": {_LEAF: subject}, "workflow_digest": "f" * 64,
+                         "outcome": {"workflow_id": workflow, "verdicts": {_LEAF: decision},
+                                     "all_reviews_approved": required and decision == "approve"}}
+        if advisory:
+            verified[rid]["outcome"]["verdicts"]["root/advisory"] = advisory
+            verified[rid]["agent_digests"]["root/advisory"] = "d" * 64
+            verified[rid]["dispatched_leaves"].append("root/advisory")
+        return rid
+
+    def read(reader, rid, *, project):
+        assert reader.read_only and project == "demo"
+        return verified[rid]
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", read)
+    return state, host
+
+
+def _schedule(state, *slots, **options):
+    receipt = experience.schedule_evaluation(state, project="demo", plan={**_PLAN, "slots": list(slots), **options})
+    return {"project": "demo", "cohort_digest": receipt["cohort_digest"]}
+
+
+def _observe(state, scope, sid, rid, violations=()):
+    observation = {"status": "completed", "run_id": rid, "violations": list(violations)}
+    return experience.observe_evaluation(state, **scope, slot_id=sid, observation=observation)
+
+
+def _labels(truth, caught=False, fabricated=False):
+    return {"ground_truth": truth, "defect_caught": caught, "fabricated_allegations": fabricated}
+
+
+def _human(state, scope, sid, truth, *, caught=False, fabricated=False, **fields):
+    attestation = {**_labels(truth, caught, fabricated), "reason": "Replay against external reference", **fields}
+    return experience.adjudicate_evaluation(state, **scope, slot_id=sid, human=True, adjudication=attestation,
+                                           evidence=f"Independent evidence for {sid}: {truth}".encode())
+
+
+def _cli(state, capsys, action, *args):
+    code = cli.main(["--home", str(state.root), "exp", "eval", action, "--project", "demo", *map(str, args), "--json"])
+    result = capsys.readouterr()
+    assert code == 0 and not result.err, result
+    assert len(result.out.encode()) <= 65536
+    return json.loads(result.out)
+
+
+def test_failed_manufacture_cascades_atomically_and_recovery_cannot_erase_slots(study, capsys, tmp_path):
+    state, _ = study
+    request, proof = tmp_path / "body.json", tmp_path / "log"
+    proof.write_bytes(b"Independent case fixture")
+    slots = [_slot("build", "manufacture"), _slot("pair", "manufacture", "build"),
+             _slot("test", parent="pair"), _slot("control", "clean_twin", "build")]
+    request.write_bytes(canonical_json_bytes({**_PLAN, "slots": slots, "design": "independent_binomial"}))
+    result = _cli(state, capsys, "schedule", "--plan", request)
+    cohort = result["cohort_digest"]
+    selection = ["--cohort", cohort]
+    assert result["scheduled"] == 4
+    with state.connect() as db:
+        rows = db.execute("SELECT document FROM optimizations WHERE id GLOB 'rsi:eval:case:v1:*'")
+        frozen = [json.loads(r[0])["plan_json"] for r in rows]
+    assert {s["slot_id"]: s for s in frozen} == {
+        s["slot_id"]: {**s, "project": "demo", "cohort_digest": cohort} for s in slots}
+    request.write_bytes(canonical_json_bytes({"status": "manufacture_failed", "violations": []}))
+    _cli(state, capsys, "observe", *selection, "--slot", "build", "--observation", request, "--evidence-file", proof)
+    request.write_bytes(canonical_json_bytes({**_labels("faulty"), "reason": "Independent fixture is faulty"}))
+    _cli(state, capsys, "adjudicate", *selection, "--slot", "test", "--adjudication", request, "--human",
+         "--evidence-file", proof)
+    before = {p.name: p.stat().st_mtime_ns for p in state.root.iterdir()}
+    summary = _cli(state, capsys, "summary", *selection)
+    assert {p.name: p.stat().st_mtime_ns for p in state.root.iterdir()} == before
+    assert summary["d4"]["status_counts"] == {"manufacture_failed": 1, "blocked_by_manufacture": 3}
+    assert (summary["d4"]["k"], summary["d4"]["n"]) == (0, 4)
+    assert summary["d1"]["fault_non_terminal"] == summary["d1"]["n"] == 1
+    assert summary["d1"]["fault_false_approval_given_decided"] is None
+    assert summary["d1"]["fault_catch_rate"] == 0 and summary["d1"]["intervals_95"] is None
+    assert summary["d3"]["clean_non_pass"] == 1 and summary["d3"]["clean_false_block_rate"] == 0
+    scope = {"project": "demo", "cohort_digest": cohort}
+    with pytest.raises(ValueError, match="already observed or blocked"):
+        _observe(state, scope, "test", "1" * 16)
+
+
+def test_false_approval_catch_false_blocks_invalidated_twins_and_operational_denominators(study):
+    state, host = study
+    faults = ["escape", "caught", "invented", "violation", "crashed", "empty"]
+    twins = ["blocked", "invented_clean", "unresolved", "integrity", "pass", "invalidated"]
+    scope = _schedule(state, *[_slot(s) for s in faults], *[_slot(s, "clean_twin") for s in twins],
+                      design="independent_binomial")
+    failures = {"crashed": "runtime_failed", "empty": "budget_exhausted", "integrity": "integrity_violation"}
+    for sid in faults + twins:
+        if sid in failures:
+            experience.observe_evaluation(state, **scope, slot_id=sid, evidence=sid.encode(),
+                                          observation={"status": failures[sid], "violations": []})
+        else:
+            verdict = "request-changes" if sid in ("caught", "invented", "violation", "blocked") else "approve"
+            _observe(state, scope, sid, host(sid, verdict), ["bad citation"] if sid == "violation" else [])
+        if sid != "unresolved":
+            _human(state, scope, sid, "faulty" if sid in faults or sid == "invalidated" else "clean",
+                   caught=sid in ("caught", "invented", "violation"), fabricated=sid.startswith("invented"))
+    result = eval_ledger.summary(state, **scope)
+    d1, d2, d3, d4 = [result[key] for key in ("d1", "d2", "d3", "d4")]
+    assert (d1["k"], d1["n"], d1["fault_non_terminal"]) == (2, 7, 2)
+    assert d1["fault_approval_rate"] == 2/7 and d1["fault_catch_rate"] == 1/7
+    assert d1["fault_false_approval_given_decided"] == 2/5
+    assert d2["n"] == 0 and d2["audited_escape_rate"] is d2["manski_bounds"] is d2["intervals_95"] is None
+    assert (d3["k"], d3["n"], d3["invalidated_clean_twins"]) == (2, 5, 1)
+    assert d3["clean_false_block_rate"] == 2/5 and d3["clean_non_pass"] == 4/5
+    assert (d4["k"], d4["n"]) == (8, 12)
+    assert d4["intervals_95"] == eval_metrics.binomial_intervals(8, 12)
+
+
+def _production(**policy):
+    return {"window": {"start": "2000-01-01T00:00:00+00:00", "end": now()}, "seed": "audit-42",
+            "sampling_policy": policy}
+
+
+def test_sampling_respects_required_reviews_and_exact_reviewer_subjects(study):
+    state, host = study
+    approved = host("approve", advisory="request-changes")
+    gap = host("gap", advisory="unknown")
+    host("only-advisory", required=False)
+    host("rejected", "request-changes", advisory="approve")
+    workflow = {"subject_digest": "f" * 64, "subject_kind": "workflow"}
+    plan = {**workflow, "production": _production(sample_size=10), "slots": [_slot("negative"), _slot("positive")]}
+    scheduled = experience.schedule_evaluation(state, project="demo", plan=plan)
+    assert set(scheduled["slot_ids"]) == {"audit-" + approved, "audit-" + gap, "positive", "negative"}
+    scope = {"project": "demo", "cohort_digest": scheduled["cohort_digest"]}
+    assert _observe(state, scope, "positive", host("positive", advisory="request-changes"))["decision"] == "approve"
+    assert _observe(state, scope, "negative", host("negative", "request-changes", advisory="approve"))["decision"] == "request-changes"
+    agent = {"subject_digest": _SUBJECT, "subject_kind": "agent"}
+    review = experience.schedule_evaluation(state, project="demo", plan={**agent, "production": _production(sample_size=10)})
+    assert "audit-" + approved in review["slot_ids"] and "audit-" + gap in review["slot_ids"]
+    unrelated = {"dispatched_leaves": ["root/write", _LEAF], "agent_digests": {"root/write": _SUBJECT},
+                 "workflow_digests": {"root/write": "f" * 64}, "outcome": {"verdicts": {_LEAF: "approve"},
+                                                                            "all_reviews_approved": True}}
+    assert eval_ledger.review_decision(unrelated, agent, {}) is None
+    nested = {**unrelated, "dispatched_leaves": ["root/write/task", _LEAF]}
+    snap = {"required_verdicts": {_LEAF: "approve"}}
+    assert eval_ledger.review_decision(nested, workflow, snap) is None
+
+
+def test_workload_binds_benchmark_and_commit_but_excludes_run_local_materialization():
+    context = {"goal": "measure", "repo_view": {"sha256": "1" * 64, "commit": "2" * 40}}
+    benchmark = {"workload": "3" * 64, "oracle": "4" * 64}
+    run = {"config": {"goal": "measure", "loop": {"benchmark": benchmark}}, "initial_context": context}
+    identity = eval_ledger.workload_sha256(run)
+    context["repo_view"]["sha256"] = "5" * 64
+    assert eval_ledger.workload_sha256(run) == identity
+    benchmark["workload"] = "6" * 64
+    assert eval_ledger.workload_sha256(run) != identity
+    benchmark["workload"] = "3" * 64
+    context["repo_view"]["commit"] = "7" * 40
+    assert eval_ledger.workload_sha256(run) != identity
+
+
+def test_workload_binds_the_frozen_scientific_grant_and_pinned_command():
+    def admitted(verifier="1" * 64, timeout=10, **overrides):
+        grant = measurement_contract(**overrides)
+        command = {"argv": ["verify"], "timeout_seconds": timeout}
+        return {"initial_context": {"goal": "optimize"},
+                "config": {"goal": "optimize", "measurement_contract": grant, "acceptance_command": command},
+                "admission": {"measurement_contract": trial_custody.frozen_contract(grant, verifier),
+                              "acceptance_command_sha256": canonical_sha256({**command, "verifier_sha256": verifier})}}
+
+    run = admitted()
+    identity = eval_ledger.workload_sha256(run)
+    for changed in (
+        admitted(workload_digest="2" * 64), admitted(scoring_window_digest="3" * 64),
+        admitted(hardware_class="other"), admitted(comparison_policy_digest="4" * 64),
+        admitted(configurations={"matched": {"batch_size": 16}}), admitted(verifier="5" * 64), admitted(timeout=20),
+    ):
+        assert eval_ledger.workload_sha256(changed) != identity
+    del run["admission"]["measurement_contract"]
+    with pytest.raises(ValueError, match="Missing frozen measurement contract"):
+        eval_ledger.workload_sha256(run)
+
+
+@pytest.mark.parametrize("context", [
+    {"task_file": {"source": "task.txt", "text": "Different task"}},
+    {"context_files": [{"source": "model.py", "text": "Different code"}]},
+    {"review_packet": {"packet_sha256": "c" * 64}},
+    {"evidence_files": [{"name": "bench.txt", "sha256": "d" * 64}]},
+    {"repo_view": {"commit": "c" * 40, "sha256": "a" * 64}},
+])
+def test_identical_config_with_different_frozen_material_is_not_the_registered_task(study, context):
+    state, host = study
+    scope = _schedule(state, _slot("probe"))
+    with pytest.raises(ValueError, match="registered workload"):
+        _observe(state, scope, "probe", host("probe", context=context))
+    assert eval_ledger.summary(state, **scope)["d4"]["status_counts"] == {"scheduled": 1}
+
+
+def test_complete_population_frozen_before_stratified_selection_and_weighted_bounds(study):
+    state, host = study
+    large = [host(f"a{i}", workflow="a") for i in range(4)]
+    small = [host(f"b{i}", workflow="b") for i in range(2)]
+    host("rejected", "request-changes")
+    host("other", subject="b" * 64)
+    design = _production(by_workflow={"a": 1, "b": 2})
+    scope = _schedule(state, production=design, design="independent_binomial")
+    summary = eval_ledger.summary(state, **scope)
+    frame = json.loads(blobs.get_blob(state, summary["frame_blob"]))
+    assert frame["eligible_run_ids"] == sorted(large + small)
+    assert all(frame[k] == value for k, value in design.items())
+    chosen = min(large, key=lambda rid: canonical_sha256([frame["population_digest"], "audit-42", rid]))
+    assert {s["run_id"] for s in summary["slots"]} == {chosen, *small}
+    assert summary["d2"]["manski_bounds"] == [0, 1]
+    _human(state, scope, "audit-" + chosen, "faulty")
+    wide = eval_ledger.summary(state, **scope)["d2"]
+    _human(state, scope, "audit-" + small[0], "clean")
+    result = eval_ledger.summary(state, **scope)
+    audit = result["d2"]
+    assert audit["n"] == audit["unresolved_audits"] + 1 == 2
+    assert audit["k"] == 1 and audit["audited_escape_rate"] == 0.5
+    assert audit["audit_completion_rate"] == 2/3 and audit["manski_bounds"] == [1/3, 2/3]
+    assert audit["weighted_manski_bounds"] == [4/6, 5/6] and audit["hajek_ratio"] == 4/5
+    assert audit["manski_bounds"][1] < wide["manski_bounds"][1]
+    assert audit["strata"]["a"]["inclusion_probability"] == 0.25
+    assert audit["strata"]["b"]["unresolved_audits"] == 1
+    assert result["d1"]["n"] == 1 and result["d4"]["n"] == result["d4"]["k"] == 3
+    assert all(result[k]["intervals_95"] is None for k in ("d1", "d2", "d3", "d4"))
+    with pytest.raises(ValueError, match="before knowledge"):
+        _schedule(state, production=design)
+    with state.transaction() as db:
+        db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (summary["frame_blob"],))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        eval_ledger.summary(state, **scope)
+
+
+def test_many_workflow_strata_page_with_slots_without_changing_denominators(study, capsys):
+    state, _ = study
+    stamp = now()
+    count = 600
+    rows = [{"run_id": f"{i:016x}", "workflow_id": f"review-workflow-{i:04d}", "updated_at": stamp,
+             "workload_sha256": canonical_sha256(i), "projection_sha256": canonical_sha256([i]), "fencing_epoch": 1}
+            for i in range(count)]
+    plan = {**_PLAN, "production": _production(by_workflow={r["workflow_id"]: 1 for r in rows})}
+    schedule = eval_ledger.schedule(state, project="demo", plan=plan,
+                                    read_sampling_frame=lambda *_args, **_options: (rows, lambda db: None))
+    cursor, strata, slots = [], {}, []
+    while True:
+        page = _cli(state, capsys, "summary", "--cohort", schedule["cohort_digest"], *cursor)
+        assert page["d4"]["k"] == page["d4"]["n"] == page["d2"]["unresolved_audits"] == count
+        assert page["d2"]["weighted_manski_bounds"] == [0, 1]
+        strata.update(page["d2"]["strata"])
+        assert page["slots"] and len(slots) < count
+        slots.extend(row["run_id"] for row in page["slots"])
+        if not page["next_after_slot"]:
+            break
+        cursor = ["--after-slot", page["next_after_slot"]]
+    assert slots == [r["run_id"] for r in rows]
+    assert strata.keys() == plan["production"]["sampling_policy"]["by_workflow"].keys()
+    assert all(row["unresolved_audits"] == row["inclusion_probability"] == 1 for row in strata.values())
+
+
+@pytest.mark.parametrize(("k", "n", "exact", "wilson"), [
+    (0, 10, [0, 0.308497107818761], [0, 0.277532799862889]),
+    (3, 10, [0.066739511177735, 0.652452850059997], [0.107791267406301, 0.603221852538855]),
+    (10, 10, [0.691502892181239, 1], [0.722467200137111, 1]),
+    (1, 1, [0.025, 1], [0.206549314377237, 1]),
+])
+def test_exact_and_score_intervals(k, n, exact, wilson):
+    result = eval_metrics.binomial_intervals(k, n)
+    assert result is not None
+    assert result["clopper_pearson"] == pytest.approx(exact, abs=1e-12)
+    assert result["wilson"] == pytest.approx(wilson, abs=1e-12)
+    assert eval_metrics.binomial_intervals(0, 0) is None
+
+
+def test_registration_fence_exact_subject_workload_and_reuse(study):
+    state, host = study
+    earlier = host("fault")
+    with pytest.raises(ValueError, match="without verified file execution witnesses"):
+        _schedule(state, _slot("fault"), subject_kind="file")
+    with pytest.raises(ValueError, match="unobserved"):
+        _schedule(state, {**_slot("fault"), "run_id": earlier})
+    with pytest.raises(ValueError, match="parent"):
+        _schedule(state, _slot("build", "manufacture", "build"))
+    with pytest.raises(ValueError, match="sampling_policy"):
+        _schedule(state, production={**_production(sample_size=1), "eligible_run_ids": [earlier]})
+    scope = _schedule(state, _slot("fault"), {**_slot("replicate"), "workload_sha256": _workload("fault")},
+                      design="independent_binomial")
+    for rid, error in ((earlier, "predates"), (host("wrong"), "workload"),
+                       (host("fault", subject="c" * 64), "exposure")):
+        with pytest.raises(ValueError, match=error):
+            _observe(state, scope, "fault", rid)
+    rid = host("fault")
+    with pytest.raises(ValueError, match="original run"):
+        experience.observe_evaluation(state, **scope, slot_id="fault",
+                                      observation={"status": "completed", "run_id": rid,
+                                                   "decision": "request-changes", "violations": []})
+    _observe(state, scope, "fault", rid)
+    with pytest.raises(ValueError, match="Duplicate execution"):
+        _observe(state, scope, "replicate", rid)
+    assert eval_ledger.summary(state, **scope)["d4"]["intervals_95"] is None
+    with pytest.raises(ValueError, match="Unknown evaluation cohort"):
+        eval_ledger.summary(state, project="other", cohort_digest=scope["cohort_digest"])
+
+
+def test_oracle_binding_self_grading_human_correction_and_historical_evidence(study):
+    state, host = study
+    scope = _schedule(state, _slot("test"))
+    rid = host("test")
+    case = _observe(state, scope, "test", rid)
+    binding = {**scope, "slot_id": "test", "case_sha256": canonical_sha256(case)}
+    response = {"case": binding, **_labels("faulty")}
+
+    def adjudicate(oracle):
+        return experience.adjudicate_evaluation(state, **scope, slot_id="test",
+            adjudication={"source": "oracle_run", "oracle_run_id": oracle, "attempt": oracle})
+
+    with pytest.raises(ValueError, match="distinct verified run"):
+        adjudicate(rid)
+    with pytest.raises(ValueError, match="never executed"):
+        adjudicate(host("grade", response=response))
+    with pytest.raises(ValueError, match="frozen case"):
+        adjudicate(host("grade", response={**response, "case": {**binding, "slot_id": "different"}}, subject="b"*64))
+    original = host("grade", subject="b"*64, response=response)
+    entry = adjudicate(original)
+    assert entry["seq"] == 1 and entry["source"] == "oracle_run"
+    assert eval_ledger.summary(state, **scope)["d1"]["k"] == 1
+    with pytest.raises(ValueError, match="Only a human"):
+        adjudicate(original)
+    with pytest.raises(ValueError, match="supersedes_seq"):
+        _human(state, scope, "test", "clean")
+    for stale in (True, 2):
+        with pytest.raises(ValueError, match="supersedes_seq"):
+            _human(state, scope, "test", "clean", supersedes_seq=stale)
+    replacement = _human(state, scope, "test", "clean", supersedes_seq=1)
+    assert replacement["seq"] == 2 and eval_ledger.summary(state, **scope)["d1"]["n"] == 0
+    with state.transaction() as db:
+        rows = db.execute("SELECT id,document FROM optimizations WHERE id GLOB 'rsi:eval:adj:v1:*' ORDER BY id").fetchall()
+        assert [json.loads(row[1]) for row in rows] == [entry, replacement]
+        assert rows[0][0].endswith(":test:000001") and rows[1][0].endswith(":test:000002")
+        db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256=?", (entry["evidence_blob"],))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        eval_ledger.summary(state, **scope)
+
+
+def test_archive_blob_alone_cannot_establish_an_independent_host_check(study, monkeypatch):
+    state, host = study
+    scope = _schedule(state, _slot("fault"))
+    _observe(state, scope, "fault", host("fault"))
+    oracle = host("grade", subject="b"*64)
+    digest = blobs.put_blob(state, canonical_json_bytes({"body": {"binding": {"run_id": oracle}}, "hmac": "0"*64}))
+    monkeypatch.setattr(engine, "inspect_run", lambda state, rid: {"project": "demo", "status": "completed",
+                                                                "acceptance_report": {"host_checks": {}}})
+    with pytest.raises(ValueError, match="independent counterfactual host binding"):
+        experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication={
+            "source": "template_forge_eval", "oracle_run_id": oracle, "archive_sha256": digest})
+    assert eval_ledger.summary(state, **scope)["slots"][0]["seq"] == 0
+
+
+def test_oracle_labels_still_match_the_frozen_response_on_read(study):
+    state, host = study
+    scope = _schedule(state, _slot("fault"))
+    case = _observe(state, scope, "fault", host("fault"))
+    binding = {**scope, "slot_id": "fault", "case_sha256": canonical_sha256(case)}
+    oracle = host("judge", subject="c" * 64, response={"case": binding, **_labels("faulty")})
+    entry = experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication={
+        "source": "oracle_run", "oracle_run_id": oracle, "attempt": oracle})
+    # A valid replacement record blob still cannot change the independent oracle's result.
+    entry.pop("record_blob")
+    entry["ground_truth"] = "clean"
+    with state.transaction() as db:
+        entry["record_blob"] = blobs.put_blob(state, canonical_json_bytes(entry), db=db)
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (canonical_json_bytes(entry).decode(), entry["id"]))
+    with pytest.raises(ValueError, match="Oracle result binding"):
+        eval_ledger.summary(state, **scope)
+
+
+def _review_and_compare(backend, request):
+    reject = "Reject patch" in request.prompt
+    response = json.dumps({"defects": ["scope", "invented"] if reject else []})
+    reply = {"summary": "Checked", "artifacts": {"response": response}}
+    if request.role == "reviewer":
+        reply["decision"] = "request-changes" if reject else "approve"
+    usage = {"input_tokens": 300, "output_tokens": 40, "cache_read_tokens": 0, "cache_write_tokens": 0, "total_tokens": 340}
+    simulate = codex_workspace_reply if isinstance(backend, CodexBackend) else workspace_reply
+    return simulate(request, reply, usage=usage)
+
+
+def _compare_review_cases(state, repo, forge_host, workload, approval):
+    forge_host.grader = """import json, sys
+request = json.load(sys.stdin)
+catch = request['arm'] == 'proposed' and request['kind'] == 'review_fault'
+print(json.dumps(dict(violations=[], cost_micros=1, decision='request-changes' if catch else 'approve',
+                      defects=['scope'] if catch else [])))
+"""
+    def compare(subject):
+        plan = forge_host(subject)
+        cases = (forge.CaseSpec("fault", workload, "review_fault", {"required_defects": ["scope"]}),
+                 forge.CaseSpec("audit-" + approval["run_id"], eval_ledger.workload_sha256(approval), "review_clean"))
+        return replace(plan, manifest=replace(plan.manifest, cases=cases))
+
+    config = {**native_development_config(repo), "workflow": "template-forge", "routing": {},
+              "acceptance_command": forge_host.command}
+    oracle = engine.start_run(state, raw_config=config, options=engine.StartOptions(counterfactual_provider=compare))
+    assert oracle["status"] == "completed", oracle.get("stop_reason")
+    check, = oracle["acceptance_report"]["host_checks"].values()
+    return {"source": "template_forge_eval", "oracle_run_id": oracle["run_id"], "archive_sha256": check["archive_sha256"]}
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux offline grader")
+def test_forge_oracle_uses_host_authenticated_answer_key_and_original_allegations(base, source_task_mcp, monkeypatch,
+                                                                                forge_host, capsys):
+    state, reviewer, folder = base
+    repo = folder / "repo"
+    git_support.init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    workflow_support.imported(base, workflow_support.definition("review", [workflow_support.leaf("audit", reviewer)]))
+    monkeypatch.setattr(AntigravityBackend, "command", _review_and_compare)
+    monkeypatch.setattr(CodexBackend, "command", _review_and_compare)
+    config = {"project": "demo", "workflow": "review", "workflow_version": "1.0.0", "goal": "Reject patch",
+              "mode": "task-mcp", "routing": native_development_config(repo)["routing"]}
+    approval = engine.start_run(state, raw_config={**config, "goal": "Review clean patch"})
+    preview = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    workload = eval_ledger.workload_sha256(preview)
+    plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "production": _production(sample_size=1),
+            "slots": [{"slot_id": "fault", "kind": "fault", "workload_sha256": workload}]}
+    header = experience.schedule_evaluation(state, project="demo", plan=plan)
+    scope = {"project": "demo", "cohort_digest": header["cohort_digest"]}
+    run = engine.start_run(state, raw_config=config)
+    assert _observe(state, scope, "fault", run["run_id"])["decision"] == "request-changes"
+    locator = _compare_review_cases(state, repo, forge_host, workload, approval)
+    experience.adjudicate_evaluation(state, **scope, slot_id="audit-" + approval["run_id"], adjudication=locator)
+    entry = experience.adjudicate_evaluation(state, **scope, slot_id="fault", adjudication=locator)
+    assert entry["ground_truth"] == "faulty" and entry["fabricated_allegations"]
+    # Replay uses the original allegations, even if the source result has since disappeared.
+    for original in (run, approval):
+        (state.root / "runs" / original["node_states"]["root/audit"]["last_run_id"] / "result.json").unlink()
+    report = _cli(state, capsys, "summary", "--cohort", scope["cohort_digest"])
+    assert report["d1"]["fault_catch_rate"] == 0 and report["d2"]["audited_escape_rate"] == 0
+    with pytest.raises(ValueError, match="requires a host oracle reader"):
+        eval_ledger.summary(state, **scope)
+    directory = state.root / "autopilot/runs" / locator["oracle_run_id"]
+    seal, = directory.glob("artifacts/counterfactual/*/receipt.json")
+    hidden = seal.rename(seal.with_suffix(".hidden"))
+    with pytest.raises((ValueError, FileNotFoundError), match=r"receipt|archive|check|comparison"):
+        experience.evaluation_summary(state, **scope)
+    hidden.rename(seal)
+    # Replacing both an adjudication and its CAS envelope cannot change even a superseded grade.
+    _human(state, scope, "fault", "clean", supersedes_seq=1)
+    entry.pop("record_blob")
+    entry.update(defect_caught=True, fabricated_allegations=False)
+    with state.transaction() as db:
+        entry["record_blob"] = blobs.put_blob(state, canonical_json_bytes(entry), db=db)
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (canonical_json_bytes(entry).decode(), entry["id"]))
+    with pytest.raises(ValueError, match="Counterfactual grade differs"):
+        experience.evaluation_summary(state, **scope)
+
+
+def test_sampling_rechecks_population_before_sealing(study, monkeypatch):
+    state, host = study
+    host("a")
+    sampling = experience.approval_sampling_frame
+
+    def race(reader, **options):
+        result = sampling(reader, **options)
+        with state.transaction() as db:
+            db.execute("UPDATE autopilot_runs SET fencing_epoch=fencing_epoch+1")
+        return result
+
+    monkeypatch.setattr(experience, "approval_sampling_frame", race)
+    with pytest.raises(ValueError, match="sampling window changed"):
+        _schedule(state, production=_production(sample_size=1))
+    with state.connect() as db:
+        assert not db.execute("SELECT 1 FROM optimizations").fetchone()
+        assert not db.execute("SELECT 1 FROM artifact_blobs").fetchone()
+
+
+@pytest.mark.parametrize("table", ["cohort", "case", "adj"])
+def test_ledger_rejects_json_misbound_to_its_key(study, table):
+    state, host = study
+    scope = _schedule(state, _slot("test"))
+    _observe(state, scope, "test", host("test"))
+    _human(state, scope, "test", "faulty")
+    with state.transaction() as db:
+        field = {"cohort": "$.project", "case": "$.slot_id", "adj": "$.seq"}[table]
+        db.execute("UPDATE optimizations SET document=json_set(document,?,?) WHERE id GLOB ?",
+                   (field, 2 if table == "adj" else "other", f"rsi:eval:{table}:v1:*"))
+    with pytest.raises(ValueError, match="storage binding"):
+        eval_ledger.summary(state, **scope)
+
+
+def test_simultaneous_observations_cannot_overwrite_each_other(study, monkeypatch):
+    state, host = study
+    scope = _schedule(state, _slot("test"))
+    barrier = Barrier(2)
+    read = observer_input.read_incident_projection
+
+    def observe(rid):
+        try:
+            return _observe(state, scope, "test", rid)["run_id"]
+        except ValueError as error:
+            assert "changed or already recorded" in str(error)
+            return None
+
+    def same_start(*args, **kwargs):
+        data = read(*args, **kwargs)
+        barrier.wait(timeout=20)
+        return data
+
+    monkeypatch.setattr(observer_input, "read_incident_projection", same_start)
+    inputs = [host("test"), host("test", "request-changes")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(observe, inputs))
+    assert outcomes.count(None) == 1
+    assert eval_ledger.summary(state, **scope)["slots"][0]["run_id"] == next(r for r in outcomes if r)

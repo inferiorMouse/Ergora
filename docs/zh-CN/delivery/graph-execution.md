@@ -454,6 +454,43 @@ git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assign
 
 先前读取留下的空 WAL 偶尔导致提示缺失。读取器现会确认数据库和空 WAL 均未改变，WAL 有内容时使用已有的共享索引。所选六组源码测试通过 173 项，其中包含 29 项专项检查。本地运行器在执行前拦截 Git，跳过 135 项。该轮把提示预算紧张时的重试记录为预期失败。迁移、记忆、共享案例和策略检查通过 302 项，跳过 75 项。命令补全测试全部 11 项通过。双语代码地图、公开仓库清洁检查、Ruff 和定向 Pyright 均通过。扩展 Ruff 未发现新增复杂度违规。外部保密规则未配置。
 
+## 前瞻审计与对照
+
+被动的 `exp assess` 可以警示已报告的质量逃逸。缺少独立检查时，即使报告数为零，失败率仍然未知。要测量失败率，请在执行测试工作负载或获知审计标签前登记评估。计划可以包含预定槽位、生产抽样窗口或两者。请替换示例摘要和日期，并将返回的 `cohort_digest` 赋给 `cohort`。
+
+```json
+{
+  "subject_kind": "agent",
+  "subject_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "leaf": "root/audit",
+  "slots": [
+    {"slot_id": "control", "kind": "clean_twin", "workload_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ],
+  "production": {
+    "window": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-08T00:00:00Z"},
+    "sampling_policy": {"sample_size": 20},
+    "seed": "audit-01"
+  }
+}
+```
+
+```sh
+ergora exp eval schedule --project demo --plan plan.json --json
+ergora exp eval observe --project demo --cohort "$cohort" --slot control --observation observation.json --json
+ergora exp eval adjudicate --project demo --cohort "$cohort" --slot control --human --adjudication judgement.json --evidence-file replay.log --json
+ergora exp eval summary --project demo --cohort "$cohort" --json
+```
+
+- `subject_kind` 可选 `workflow`、`agent` 或 `skill`。现有回执无法证明文件实际执行。用 `leaf` 指定单个评审节点。未指定时，工作流采用宿主必需评审策略。嵌套工作流自身派发的节点中必须有必需评审。Agent 或 Skill 的判定只取自实际使用它的评审节点。多个节点判定冲突时需指定节点。可选的 `optimization_id` 必须匹配同一候选，之后评估该决策时会在 `prospective_ledger` 中单列各组摘要。
+- 每个槽位都有唯一 ID、类型（`fault`、`clean_twin` 或 `manufacture`）和工作负载摘要 `workload_sha256`。用 `workflow autopilot start --no-advance` 冻结预览，将完整 JSON（省略 `--compact`）传给 `ergora.improvement.eval_ledger.workload_sha256(run)`。它对规范化输入和冻结的初始上下文计算摘要，涵盖任务内容、评审包、证据和仓库版本。若有基准测试、冻结的测量契约或已准入的验收命令，摘要也包含这些绑定。登记摘要后，使用同一批材料启动新运行。预览创建于登记之前，不能用作观测。
+- 用 `manufacture_parent_slot_id` 标识依赖。制备失败将阻塞整个下游分支，所有槽位均保留。
+- 生产抽样按宿主更新时间选择左闭右开窗口内已完成或等待验收的运行，核验其确实使用目标产物并给出批准。请在收到反馈或裁决前登记。可将抽样策略改为 `{"by_workflow":{"review":10,"audit":5}}`，按各工作流分别抽样。抽取数量以各组总体大小为上限。宿主冻结全部符合条件的运行 ID，按总体摘要、种子和运行 ID 组成的数组的规范哈希排序，并记录入样概率。这些槽位已记录批准结果。
+- 新运行使用 `{"status":"completed","run_id":"RUN_ID","violations":[]}`，判定取自原始回执。状态为 `manufacture_failed`、`runtime_failed`、`budget_exhausted` 或 `integrity_violation` 时，省略运行 ID，提供 `--evidence-file` 或已有的 `evidence_blob`。
+- 人工裁决示例为 `{"ground_truth":"clean","defect_caught":false,"fabricated_allegations":false,"reason":"独立回放通过"}`。其余标签为 `faulty`、`unresolved`。只有显式人工更正可以通过 `supersedes_seq` 指定最新的 `seq`，历史裁决和凭证继续保留。
+- 使用独立核验运行时省略 `--human` 和凭证文件，提供 `{"source":"oracle_run","oracle_run_id":"RUN_ID","attempt":"ATTEMPT_ID"}`。原始 `artifacts.response` 须包含三个标签和 `case` 对象，其中列出 `project`、`cohort_digest`、`slot_id` 以及摘要中的 `case_sha256`。选择 `source: template_forge_eval` 时，将 `attempt` 换成 `archive_sha256`。宿主复核比较绑定，匹配用例 ID 和输入摘要，再根据原评审的 `defects` 评分。请保留核验运行及其宿主封存的比较凭证，以供回读复核。核验运行必须晚于观测、独立于被评估运行且从未执行受评产物。
+
+只读摘要分别报告故障样本的错误批准和检出（D1）、已审批准中的逃逸（D2）、有效干净对照的误拦和未通过（D3），以及全部槽位中无违规完成的比例（D4）。解读 D2 已裁决部分的比率时应同时查看未决审计、Manski 界、逆概率加权界和 Hájek 比率。只有显式登记 `"design":"independent_binomial"` 且符合无权重独立二项设计的观测才报告 95% Clopper-Pearson 和 Wilson 区间。槽位列表截断时将 `next_after_slot` 传给 `--after-slot` 继续翻页，每页给出本页各工作流分层的完整计数，总体比率和分母始终覆盖全部槽位。
+
 ## 故障回放与进度
 
 观察器生成候选时保留项目 Skill 的原始绑定。只读核验保留中断发布产生的文件和验收日志。只有运行中的分派恢复可以继续发布捕获结果。正向分页从最早的事件开始，后续页沿用首个响应的快照序号。上下游标均不包含端点，快照序号本身包含在内。

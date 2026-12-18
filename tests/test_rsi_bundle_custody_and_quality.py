@@ -18,8 +18,8 @@ from ergora.autopilot.coordination import _incident_projection, engine, observer
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import agents, skills, workflows
-from ergora.identity import canonical_json_bytes, sha256_bytes
-from ergora.improvement import incident_clusters, rsi_artifacts
+from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
+from ergora.improvement import eval_ledger, incident_clusters, rsi_artifacts
 from ergora.interfaces import cli
 from ergora.operations import experience
 from ergora.runtime import landlock
@@ -64,7 +64,8 @@ if "Target Leaf: root/second" in task and ("Drop stream" in task or "Hit quota" 
 print(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':300,'output_tokens':40}}}}))
 data = {{'summary':'Checked','artifacts':{{'response':'Evidence'}}}}
 if 'decision' in json.loads(pathlib.Path(sys.argv[sys.argv.index('--output-schema')+1]).read_text())['properties']:
-    data['decision'] = 'request-changes' if 'Reject patch' in task else 'approve'
+    reject = 'Reject patch' in task or 'Target Leaf: root/panel/advice' in task or 'Target Leaf: root/blocker' in task
+    data['decision'] = 'request-changes' if reject else 'approve'
 if 'Invalid reply' in task or ('Fail second' in task and 'Target Leaf: root/second' in task):
     data = {{}}
 pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(data))
@@ -127,6 +128,85 @@ def _bundles(lab):
                                   "digest": assets.digest_tree(inherited)[0]})
     updated = wf.write_bundle(folder / "workflow", workflow)
     return {"workflow": (folder / "review-1.0.0", updated), "agent": (old, new), "skill": (old / skill, new / skill)}
+
+
+def test_nested_evaluation_uses_only_dispatched_required_reviews_within_the_subject(lab, capsys):
+    state, reviewer, folder = lab
+    advice = {**wf.leaf("advice", reviewer), "review_requirement": "advisory"}
+    panel = wf.imported(lab, wf.definition("panel", [wf.leaf("check", reviewer), advice]))
+    optional = wf.imported(lab, wf.definition("optional", [advice]))
+    wf.imported(lab, wf.definition("outer", [wf.child("panel", wf.ref(panel, "workflow")),
+                                            wf.child("optional", wf.ref(optional, "workflow")),
+                                            wf.leaf("blocker", reviewer)]))
+    first = _run(state, workflow="outer", accept=False)
+    assert first["acceptance_report"]["all_reviews_approved"] is False
+    assert {r["node"]: r["verdict"] for r in first["acceptance_report"]["review_verdicts"]} == {
+        "panel/check": "approve", "panel/advice": "request-changes", "optional/advice": "approve",
+        "blocker": "request-changes"}
+    path = folder / "plan.json"
+    plan = {"subject_kind": "workflow", "subject_digest": optional["digest"],
+            "production": {"window": {"start": "2000-01-01T00:00:00+00:00", "end": now()},
+                           "sampling_policy": {"sample_size": 1}, "seed": "nested"}}
+    path.write_bytes(canonical_json_bytes(plan))
+    schedule = ("eval", "schedule", "--project", "demo", "--plan", path)
+    assert _exp(state, capsys, *schedule)["scheduled"] == 0
+    slot = {"slot_id": "probe", "kind": "fault", "workload_sha256": eval_ledger.workload_sha256(first)}
+    path.write_bytes(canonical_json_bytes({**plan, "subject_digest": panel["digest"], "slots": [slot]}))
+    header = _exp(state, capsys, *schedule)
+    assert set(header["slot_ids"]) == {"audit-" + first["run_id"], "probe"}
+    second = _run(state, workflow="outer", accept=False)
+    path.write_bytes(canonical_json_bytes({"status": "completed", "run_id": second["run_id"], "violations": []}))
+    scope = ("--project", "demo", "--cohort", header["cohort_digest"])
+    observed = _exp(state, capsys, "eval", "observe", *scope, "--slot", "probe", "--observation", path)
+    assert observed["decision"] == "approve"
+    assert _exp(state, capsys, "eval", "summary", *scope)["d4"]["k"] == 2
+
+
+def test_prospective_audit_and_original_oracle_cli(lab, capsys):
+    state, reviewer, folder = lab
+    production = _run(state)
+    task = folder / "repo" / "task.txt"
+    task.write_bytes(b"Inspect the registered defect")
+    config = {"project": "demo", "workflow": "review", "workflow_version": "1.0.0", "goal": "Reject patch",
+              "mode": "text-only", "inputs": {"task_file": "task.txt"},
+              "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+    preview = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "leaf": _LEAF,
+            "slots": [{"slot_id": "probe", "kind": "fault",
+                       "workload_sha256": eval_ledger.workload_sha256(preview)}],
+            "production": {"window": {"start": "2000-01-01T00:00:00+00:00", "end": now()},
+                           "sampling_policy": {"sample_size": 1}, "seed": "audit"}}
+    path = folder / "plan.json"
+    path.write_bytes(canonical_json_bytes({**plan, "subject_kind": "file"}))
+    assert "file execution witnesses" in _exp(state, capsys, "eval", "schedule", "--project", "demo", "--plan", path, code=2)
+    path.write_bytes(canonical_json_bytes(plan))
+    cohort = _exp(state, capsys, "eval", "schedule", "--project", "demo", "--plan", path)
+    scope = ["--project", "demo", "--cohort", cohort["cohort_digest"]]
+    assert set(cohort["slot_ids"]) == {"probe", "audit-" + production["run_id"]}
+    task.write_bytes(b"Different material at the same path")
+    different = engine.start_run(state, raw_config=config)
+    path.write_bytes(canonical_json_bytes({"status": "completed", "run_id": different["run_id"], "violations": []}))
+    assert "registered workload" in _exp(state, capsys, "eval", "observe", *scope, "--slot", "probe", "--observation", path, code=2)
+    task.write_bytes(b"Inspect the registered defect")
+    probe = engine.start_run(state, raw_config=config)
+    path.write_bytes(canonical_json_bytes({"status": "completed", "run_id": probe["run_id"], "violations": []}))
+    observed = _exp(state, capsys, "eval", "observe", *scope, "--slot", "probe", "--observation", path)
+    assert observed["decision"] == "request-changes"
+    oracle = wf.ref(agents.import_bundle(state, _bundles(lab)["agent"][1]), "agent")
+    wf.imported(lab, wf.definition("oracle", [wf.leaf("audit", oracle)]))
+    binding = {"project": "demo", "cohort_digest": cohort["cohort_digest"], "slot_id": "probe",
+               "case_sha256": canonical_sha256(observed)}
+    claim = {"case": binding, "ground_truth": "faulty", "defect_caught": True, "fabricated_allegations": False}
+    program = folder / "codex"
+    program.write_text(program.read_text().replace("'response':'Evidence'", f"'response':{json.dumps(claim)!r}"))
+    checked = _run(state, workflow="oracle")
+    path.write_bytes(canonical_json_bytes({"source": "oracle_run", "oracle_run_id": checked["run_id"],
+                                          "attempt": checked["node_states"][_LEAF]["last_run_id"]}))
+    entry = _exp(state, capsys, "eval", "adjudicate", *scope, "--slot", "probe", "--adjudication", path)
+    assert entry["seq"] == 1 and entry["ground_truth"] == "faulty"
+    summary = _exp(state, capsys, "eval", "summary", *scope)
+    assert summary["d1"]["fault_catch_rate"] == 1 and summary["d2"]["unresolved_audits"] == 1
+    assert summary["d4"]["k"] == summary["d4"]["n"] == 2
 
 
 def _propose(state, packet, kind, digest, ratio, *, node=_LEAF, sweep="Checked inherited and embedded instructions"):
@@ -230,7 +310,12 @@ def test_full_bundle_proposal_can_be_assessed_reverted_and_listed(lab, capsys):
     adopted = _exp(state, capsys, *adopt)
     assert adopted["status"] == "adopted"
     key = ["--id", adopted["id"]]
+    plan = {"subject_kind": "agent", "subject_digest": adopted["selected_digest"], "optimization_id": adopted["id"],
+            "slots": [{"kind": "clean_twin", "slot_id": "control", "workload_sha256": canonical_sha256("control")}]}
+    for _ in range(4):
+        experience.schedule_evaluation(state, project="demo", plan=plan)
     assessed = _exp(state, capsys, "assess", *key)
+    assert assessed["prospective_ledger"]["truncated"] and len(canonical_json_bytes(assessed)) < 65536
     reverted = _exp(state, capsys, "revert", *key, "--expected-revision", assessed["revision"], "--reason", "x" * 2048)
     assert reverted["status"] == "reverted" and reverted["selected_digest"] == digest
     assert json.loads(blobs.get_blob(state, reverted["verification_blob"])) == receipt
@@ -257,7 +342,16 @@ def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
     assert "parent definition" in guidance["next"] and guidance["unavailable"][0]["ref"]["id"] == "architecture-evidence"
     spoof = _run(state, inputs={"extra": {"selected_digest": docs[0]["selected_digest"]}})
     assert spoof["status"] == "completed"
-    assert not _exp(state, capsys, "assess", "--id", docs[0]["id"])["eligible_exposures"]
+    plan = {"subject_kind": "workflow", "subject_digest": docs[0]["selected_digest"], "optimization_id": docs[0]["id"],
+            "slots": [{"kind": "clean_twin", "slot_id": "control", "workload_sha256": canonical_sha256("control")}]}
+    with pytest.raises(ValueError, match="optimization candidate"):
+        experience.schedule_evaluation(state, project="demo", plan={**plan, "subject_digest": "0" * 64})
+    schedule = experience.schedule_evaluation(state, project="demo", plan=plan)
+    empty = _exp(state, capsys, "assess", "--id", docs[0]["id"])
+    assert not empty["eligible_exposures"]
+    cohort, = empty["prospective_ledger"]["cohorts"]
+    assert cohort["cohort_digest"] == schedule["cohort_digest"] and cohort["d3"]["clean_non_pass"] == 1
+    assert all("prospective_ledger" not in decision for decision in _exp(state, capsys, "decisions")["decisions"])
     agents.import_bundle(state, pairs["agent"][1])
     workflows.import_bundle(state, pairs["workflow"][1])
     completed = _run(state, workflow_version="2.0.0")

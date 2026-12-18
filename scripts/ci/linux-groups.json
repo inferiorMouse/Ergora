@@ -24,6 +24,7 @@
       "tests/test_cli_hygiene.py",
       "tests/test_cluster_allocators.py",
       "tests/test_document_corrections.py",
+      "tests/test_eval_ledger.py",
       "tests/test_exp_custody_hardening.py",
       "tests/test_experience_lake_and_lessons.py",
       "tests/test_kernel_safety_matrix.py",

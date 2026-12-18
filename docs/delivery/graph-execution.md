@@ -454,6 +454,43 @@ Source checks exercised missing sidecars, early failures, dismissal, snapshot dr
 
 An empty WAL left by an earlier reader caused an intermittent missed hint. The reader now checks that the database and empty WAL stayed unchanged and uses the live index for populated WALs. The six selected source suites passed 173 cases, including 29 focused checks. The local runner blocked Git before execution, skipping 135 cases. That run recorded the tight-budget retry as an expected failure. Migration, memory, shared case and policy checks passed 302 cases with 75 skips. All 11 command completion tests passed. Both code maps, public hygiene, Ruff and targeted Pyright passed. Extended Ruff found no new complexity violations. External confidentiality patterns were unavailable.
 
+## Prospective audits and controls
+
+Passive `exp assess` can flag a reported quality escape. Without independent inspections the failure rate is unknown, including when the count is zero. To measure it, register an evaluation before running the test workloads or learning audit labels. A plan can contain scheduled slots, a production window or both. Replace the example digests and dates, and set `cohort` to the returned `cohort_digest`.
+
+```json
+{
+  "subject_kind": "agent",
+  "subject_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "leaf": "root/audit",
+  "slots": [
+    {"slot_id": "control", "kind": "clean_twin", "workload_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ],
+  "production": {
+    "window": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-08T00:00:00Z"},
+    "sampling_policy": {"sample_size": 20},
+    "seed": "audit-01"
+  }
+}
+```
+
+```sh
+ergora exp eval schedule --project demo --plan plan.json --json
+ergora exp eval observe --project demo --cohort "$cohort" --slot control --observation observation.json --json
+ergora exp eval adjudicate --project demo --cohort "$cohort" --slot control --human --adjudication judgement.json --evidence-file replay.log --json
+ergora exp eval summary --project demo --cohort "$cohort" --json
+```
+
+- Choose `workflow`, `agent` or `skill` for `subject_kind`. Current receipts cannot prove file execution. Use `leaf` to select one reviewer. Without it, each workflow follows the host’s required-review policy. A nested workflow needs a required reviewer within its own dispatched leaves. An Agent or Skill needs a verdict from a reviewer that used it. Specify the leaf if those verdicts conflict. An optional `optimization_id` must match the exact candidate. Assessments return separate cohort summaries under `prospective_ledger`.
+- Each slot has a unique ID, a kind (`fault`, `clean_twin` or `manufacture`) and a `workload_sha256`. Freeze a preview with `workflow autopilot start --no-advance` and pass its full JSON (omit `--compact`) to `ergora.improvement.eval_ledger.workload_sha256(run)`. This hashes the normalized inputs and frozen initial context, including the actual task, packet, evidence and repository revision. It also binds any benchmark, frozen measurement contract and admitted acceptance command. Register the digest, then start a fresh run with those materials. The preview itself predates registration.
+- Use `manufacture_parent_slot_id` for dependencies. A failed parent blocks its entire branch, preserving every slot.
+- Production sampling uses verified approvals of the subject from completed runs or runs awaiting acceptance, by host update time in the half-open window. Register before feedback or adjudications. Use `{"by_workflow":{"review":10,"audit":5}}` in place of the sample size to draw separately in each eligible workflow. Each draw is capped by the population. The host freezes all eligible IDs, ranks each run by the canonical hash of the population digest, seed and run ID, and records the inclusion probability. These slots already have an observed approval.
+- For a new run use `{"status":"completed","run_id":"RUN_ID","violations":[]}`. The original receipts supply the decision. For `manufacture_failed`, `runtime_failed`, `budget_exhausted` or `integrity_violation`, omit the run ID and supply `--evidence-file` or a stored `evidence_blob`.
+- A human judgement can be `{"ground_truth":"clean","defect_caught":false,"fabricated_allegations":false,"reason":"Independent replay passed"}`. The other labels are `faulty` and `unresolved`. Only an explicit human correction can supersede the latest `seq`, by adding `supersedes_seq`. Earlier evidence stays verifiable.
+- For an independent oracle omit `--human` and the evidence file. Supply `{"source":"oracle_run","oracle_run_id":"RUN_ID","attempt":"ATTEMPT_ID"}`. Its original `artifacts.response` must provide the three labels and a `case` object with `project`, `cohort_digest`, `slot_id` and the summary's `case_sha256`. For `source: template_forge_eval`, replace `attempt` with `archive_sha256`. The host reopens the comparison binding and matches case ID and input digest before grading the original reviewer's `defects`. Keep the oracle run and its comparison seal available for replay. The oracle must be a distinct, later run that never executed the evaluated subject.
+
+The read-only summary reports faulty approvals and catches (D1), audited approval escapes (D2), valid clean false blocks and non-passes (D3), and completion without violations across all scheduled slots (D4). Read D2's resolved rate alongside unresolved audits, Manski bounds, inverse-probability weighted bounds and the Hájek ratio. Only explicitly registered `"design":"independent_binomial"` observations with a supported unweighted design receive 95% Clopper-Pearson and Wilson intervals. Continue a truncated slot list with `--after-slot` and `next_after_slot`. Each page includes the full counts for its workflow strata. Overall rates and denominators cover the entire cohort.
+
 ## Incident replay and progress
 
 Observer candidates retain the original project Skill bindings. Capture inspection leaves interrupted publication and acceptance journals intact. Only active dispatch recovery may resume an unpublished capture. Forward event readers start at the oldest event and pass the returned snapshot sequence to later pages. The lower and upper cursors are exclusive. The snapshot sequence itself is inclusive.
