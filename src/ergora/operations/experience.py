@@ -814,9 +814,13 @@ def _forge_oracle(state, case, projection, archive_sha256, subject_digest, *, re
         result = {"cost_micros": 0, "violations": case["violations"], "decision": case["decision"],
                   "defects": response["defects"]}
         grade = template_forge_eval.grade_observation(gold, result)
-        if not grade["resolved"]:
+        # A retired control cannot pass Forge qualification, but a real finding still counts.
+        findings = {name.strip() for name in result["defects"]}
+        required = {name.strip() for name in gold.oracle.get("required_defects", [])}
+        valid = {name.strip() for name in gold.oracle.get("adjudicated_valid_defects", required)}
+        if not grade["resolved"] or (grade["inconclusive"] and not grade["fabricated_allegations"] and findings - valid):
             rating["ground_truth"] = "unresolved"
-        rating.update(defect_caught=case["decision"] == "request-changes" and bool(grade["passed"] and faulty),
+        rating.update(defect_caught=faulty and not grade["approved"] and bool(findings) and required <= findings <= valid,
                       fabricated_allegations=bool(grade["fabricated_allegations"]))
     binding = {"host_check": {k: check[k] for k in ("archive_sha256", "comparison_manifest_sha256", "run_id")}}
     return eval_ledger.OracleEvidence(rating, raw, binding, documents)

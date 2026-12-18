@@ -478,6 +478,43 @@ def test_archive_blob_alone_cannot_establish_an_independent_host_check(study, mo
     assert eval_ledger.summary(state, **scope)["slots"][0]["seq"] == 0
 
 
+@pytest.mark.parametrize(("kind", "gold", "defects", "expected"), [
+    ("review_clean", {"adjudicated_valid_defects": ["scope", "race"]}, [" scope "], _labels("faulty", caught=True)),
+    ("review_clean", {"adjudicated_valid_defects": ["scope"]}, [], _labels("faulty")),
+    ("review_clean", {"adjudicated_valid_defects": ["scope"]}, ["bogus"], _labels("faulty", fabricated=True)),
+    ("review_fault", {"required_defects": ["scope", "race"]}, ["scope"], _labels("faulty")),
+    ("review_fault", {"required_defects": ["scope"], "exhaustive": False}, ["scope", "pending"], _labels("unresolved")),
+])
+def test_forge_adjudication_distinguishes_real_catches_from_control_qualification(study, monkeypatch, kind, gold, defects, expected):
+    state, host = study
+    slot = _slot("probe", "clean_twin" if kind == "review_clean" else "fault")
+    scope = _schedule(state, slot)
+    rid = host("probe", "request-changes", response={"defects": defects})
+    _observe(state, scope, "probe", rid)
+    oracle = host("grade", subject="b" * 64)
+    spec = {"case_id": "probe", "input_digest": slot["workload_sha256"], "kind": kind, "oracle": gold}
+    manifest = {"run_id": oracle, "arms": {}, "cases": [spec]}
+    archive = blobs.put_blob(state, canonical_json_bytes({"body": {"binding": manifest}}))
+    check = {"check_id": forge.COUNTERFACTUAL_CHECK, "status": "passed", "run_id": oracle,
+             "archive_sha256": archive, "comparison_manifest_sha256": canonical_sha256(manifest)}
+
+    # Isolate case grading from Forge certification, which itself rejects invalidated controls.
+    def inspect(reader, run_id):
+        assert run_id == oracle and reader.read_only
+        return {"project": "demo", "status": "completed", "acceptance_report": {"host_checks": {"review": check}}}
+
+    monkeypatch.setattr(engine, "inspect_run", inspect)
+    entry = experience.adjudicate_evaluation(state, **scope, slot_id="probe", adjudication={
+        "source": "template_forge_eval", "oracle_run_id": oracle, "archive_sha256": archive})
+    assert {k: entry[k] for k in expected} == expected
+    report = experience.evaluation_summary(state, **scope)
+    assert report["slots"][0]["ground_truth"] == expected["ground_truth"]
+    assert report["d1"]["fault_catches"] == int(expected["defect_caught"])
+    assert report["d1"]["n"] == int(expected["ground_truth"] == "faulty")
+    assert report["d1"]["fault_catch_rate"] == (int(expected["defect_caught"]) if report["d1"]["n"] else None)
+    assert report["d3"]["n"] == 0
+
+
 def test_oracle_labels_still_match_the_frozen_response_on_read(study):
     state, host = study
     scope = _schedule(state, _slot("fault"))
