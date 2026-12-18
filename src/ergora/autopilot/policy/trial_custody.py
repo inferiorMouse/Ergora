@@ -25,7 +25,7 @@ _OPTIONAL = {
     *_SCORE, "paired_samples", "quality_passed", "peak_hbm_gib", "warning_signatures", "cleanup_confirmed",
     "comparison_policy_digest", "profiled", "controls", "failed_comparison",
 }
-_SHOT_PINS = ("round", "ordinal", "candidate_ref", "op_id", "producer_kind", "request_sha256", "package_sha256")
+_SHOT_PINS = ("candidate_commit", "comparator_commit", "op_id", "producer_kind", "request_sha256", "package_sha256")
 
 
 def _line(value: object) -> bool:
@@ -212,17 +212,12 @@ def authenticated_measurement(receipt: dict, *, admitted_contract: dict) -> bool
     except ValueError:
         return False
     return (_authenticated(observed, canonical_sha256(observed), admitted_contract)
-            and observed["candidate_commit"] == admitted_contract.get("candidate_commit")
-            and observed["comparator_commit"] == admitted_contract.get("comparator_commit")
-            and observed["op_id"] == admitted_contract.get("op_id")
-            and observed["request_sha256"] == admitted_contract.get("request_sha256")
-            and observed["package_sha256"] == admitted_contract.get("package_sha256")
-            and all(observed[key] == admitted_contract.get(key) for key in _SCIENCE)
+            and all(observed[key] == admitted_contract.get(key) for key in (*_SHOT_PINS, *_SCIENCE))
             and _policy_digest(observed) == _policy_digest(admitted_contract)
             and all(observed[key] == admitted_contract.get(key) for key in _SCORE if key in observed)
             and admitted_contract.get("operation_key") == observed["op_id"]
             and all(type(observed[key]) is type(admitted_contract[key]) and observed[key] == admitted_contract[key]
-                    for key in _SHOT_PINS if key in admitted_contract))
+                    for key in ("round", "ordinal", "candidate_ref") if key in admitted_contract))
 
 
 def measurement_exclusions(observed: dict, *, admitted_contract: dict) -> dict:

@@ -288,6 +288,40 @@ def test_sibling_lookup_uses_sealed_spilled_log_and_respects_attachment_policy(l
     assert not run["node_states"][leaf["path"]]["sibling_pointers"]
 
 
+@pytest.mark.parametrize(("media", "position", "expected"), [
+    ("text/plain; charset=utf-8", "head", True),
+    ("application/x-ndjson", "tail", True),
+    ("text/plain", "middle", False),
+    ("application/octet-stream", "head", False),
+])
+def test_sibling_lookup_samples_sealed_text_and_skips_binary(library, tmp_path, monkeypatch, media, position, expected):
+    _publish(library, "encoder-case")
+    run, leaf = _prompt_run(tmp_path)
+    ctx = run["initial_context"]
+    ctx["extra"]["shared_library"] = str(library)
+    root = tmp_path / "artifacts/context"
+    root.mkdir(parents=True)
+    noise = "INFO unrelated\n" * 50000
+    log = noise.join("WARNING: " + _OBSERVED + "\n" if part == position else "" for part in ("head", "middle", "tail"))
+    (root / "0000").write_text(log, encoding="utf-8")
+    (root / "0000").chmod(0o400)
+    handle = LocalReadOnlyArtifactStore().register(
+        root, "0000", block_table_dir=root.parent / "blocks", sealed_readonly=True,
+        media_type=media, provenance={"source": "worker.log"},
+    )
+    ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": handle}]
+    original = LocalReadOnlyArtifactStore.read_slice
+
+    def read_sample(store, artifact, **kwargs):
+        assert media != "application/octet-stream"
+        assert kwargs["max_bytes"] < artifact["size_bytes"]
+        return original(store, artifact, **kwargs)
+
+    monkeypatch.setattr(LocalReadOnlyArtifactStore, "read_slice", read_sample)
+    _task_context.freeze_actor_context(run, leaf, tmp_path)
+    assert bool(run["node_states"][leaf["path"]]["sibling_pointers"]) is expected
+
+
 @pytest.mark.parametrize(("workflow", "name", "role", "mode"), [
     ("engineering-review", "correctness", "reviewer", None),
     *((workflow, "review", "reviewer", "reviewer_factual_manifest")

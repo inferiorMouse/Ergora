@@ -375,6 +375,7 @@ def diagnostic_evidence_refs(run: dict, leaf: dict, original: _agent_receipts.Ve
 
 _DIAGNOSTIC_LINE = re.compile(r"warn(?:ing)?|error|exception|fatal|fall(?:ing)?[ -]?back|failed|traceback", re.I)
 _LEVEL = re.compile(r"^\[?(?:warn(?:ing)?|error|fatal)\]?\s*[:\-]?\s+", re.I)
+_DIAGNOSTIC_SAMPLE_BYTES = 256 * 1024
 
 
 def _diagnostics(text: str) -> set[str]:
@@ -384,6 +385,29 @@ def _diagnostics(text: str) -> set[str]:
             stable = shared_cases.normalize_diagnostic_signature(line)
             signatures.update((stable, _LEVEL.sub("", stable)))
     return signatures - {""}
+
+
+def _spilled_diagnostics(grant: dict) -> set[str]:
+    """Sample startup and terminal diagnostics without joining unrelated lines across a gap."""
+    handle = grant["handle"]
+    media = handle["media_type"].partition(";")[0].strip().lower()
+    if not (media.startswith("text/") or media in ("application/json", "application/x-ndjson")
+            or media.endswith("+json")):
+        return set()
+    size = handle["size_bytes"]
+    half = _DIAGNOSTIC_SAMPLE_BYTES // 2
+    spans = [(0, size)] if size <= _DIAGNOSTIC_SAMPLE_BYTES else [(0, half), (size - half, half)]
+    signatures = set()
+    store = LocalReadOnlyArtifactStore()
+    for offset, length in spans:
+        raw = store.read_slice(handle, grant_root=Path(grant["grant_root"]),
+                               block_table_dir=Path(grant["block_table_dir"]), offset=offset, max_bytes=length)
+        if offset:
+            raw = raw.partition(b"\n")[2]
+        if offset + length < size:
+            raw = raw.rpartition(b"\n")[0]
+        signatures.update(_diagnostics(raw.decode("utf-8", errors="replace")))
+    return signatures
 
 
 def _sibling_pointers(run: dict, leaf: dict, directory: Path) -> list[dict]:
@@ -413,12 +437,7 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path) -> list[dict]:
         if not item or not _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
             continue
         if grant := grants.get(item.get("uri")):
-            handle = grant["handle"]
-            raw = LocalReadOnlyArtifactStore().read_slice(
-                handle, grant_root=Path(grant["grant_root"]), block_table_dir=Path(grant["block_table_dir"]),
-                offset=0, max_bytes=handle["size_bytes"],
-            )
-            signatures.update(_diagnostics(raw.decode("utf-8", errors="replace")))
+            signatures.update(_spilled_diagnostics(grant))
         elif item.get("text"):
             signatures.update(_diagnostics(item["text"]))
     facts = scope.get("applicability") or {}

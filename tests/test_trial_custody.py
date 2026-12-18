@@ -38,7 +38,7 @@ def _shot(ordinal=1, *, number=1, candidate=_REQUEST["candidate_commit"], status
 
 def _admission(*shots, **pins):
     bindings = {s["op_id"]: canonical_sha256(s) for s in shots}
-    reserved = {key: shots[-1].get(key) for key in ("op_id", "request_sha256", "package_sha256")} if shots else {}
+    reserved = {key: shots[-1].get(key) for key in ("op_id", "request_sha256", "package_sha256", "producer_kind")} if shots else {}
     return {**_CONTRACT, "authenticated_receipts": bindings, "operation_key": reserved.get("op_id"), **reserved, **pins}
 
 
@@ -179,7 +179,7 @@ def test_every_frozen_identity_or_scoring_mismatch_blocks_gain(field):
     assert not custody.is_promotion_eligible_measurement(shot, admitted_contract=_admission(shot, **{field: "f" * 64}))
 
 
-@pytest.mark.parametrize("field", ["op_id", "operation_key", "request_sha256", "package_sha256"])
+@pytest.mark.parametrize("field", ["op_id", "operation_key", "request_sha256", "package_sha256", "producer_kind"])
 def test_missing_shot_pin_never_authenticates_a_receipt(field):
     win = _shot()
     contract = _admission(win)
