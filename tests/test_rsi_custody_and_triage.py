@@ -393,7 +393,9 @@ def test_triage_selects_only_the_escalating_retry(state):
     refs = incident_clusters.verify_triage_evidence(
         state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
     assert refs == [ref["ref_id"] for ref in packet["evidence_refs"] if ref["key"] == 4]
-    group.update(taxonomy="infra_agent_caused", cluster_key=canonical_sha256(["infra_agent_caused", _NODE, "signature", "invalid tool"]))
+    forged_family = canonical_sha256(["review", "infra_agent_caused", _NODE, "signature", "invalid tool"])
+    group.update(taxonomy="infra_agent_caused", family_key=forged_family,
+                 cluster_key=canonical_sha256(["demo", forged_family, None, None]))
     with pytest.raises(ValueError, match="Failure absent"):
         incident_clusters.verify_triage_evidence(
             state, packet, group["cluster_key"], read_projection=observer_input.read_incident_projection)
@@ -703,7 +705,8 @@ def test_read_only_verification_and_decision_inventory(state, packet):
 def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(state, packet):
     digest = sha256_bytes(b"measured")
     doc = {"project": "demo", "adopted_at": now(), "artifact_kind": "file", "selected_digest": digest, "applicability_scope": {},
-           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"],
+           "target_family_key": packet["incidents"][0]["family_key"]}
     for letter, error in zip("bcd", ("guard rejected", "gateway 503", "budget exhausted"), strict=True):
         _seed(state, letter * 16, code=b"measured", failure=error)
     metrics = incident_clusters.adoption_metrics(state, doc, None, observer_input.read_incident_projection)
@@ -716,7 +719,8 @@ def test_only_budget_regression_surfaces_alongside_denials_and_provider_outages(
 def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, packet):
     rid, digest = "c" * 16, sha256_bytes(b"measured")
     doc = {"project": "demo", "adopted_at": now(), "artifact_kind": "file", "selected_digest": digest, "applicability_scope": {},
-           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"]}
+           "cluster_key": packet["incidents"][0]["cluster_key"], "failure_classes": ["infra_host_defect"],
+           "target_family_key": packet["incidents"][0]["family_key"]}
     _seed(state, rid, code=b"measured")
     with state.transaction() as db:
         db.execute("DELETE FROM autopilot_events WHERE run_id=? AND seq=2", (rid,))
@@ -733,11 +737,14 @@ def test_recovered_transport_retry_does_not_add_unknown_failure_class(state, pac
 
 def test_recovered_cross_leaf_event_still_counts_during_acceptance_and_after_completion(state):
     rid, digest = "b" * 16, sha256_bytes(b"writer")
-    key = incident_clusters.incident_key({"taxonomy": "behavioral", "node": _NODE, "signature": "invalid response"})
+    family = canonical_sha256(["review", "behavioral", _NODE, "signature", "invalid response"])
     doc = {"project": "demo", "adopted_at": now(), "artifact_kind": "agent", "selected_digest": digest,
-           "applicability_scope": {"node": "root/write"}, "cluster_key": key, "failure_classes": ["behavioral"]}
+           "applicability_scope": {"node": "root/write"}, "target_family_key": family,
+           "cluster_key": canonical_sha256(["demo", family, "1.0.0", "1" * 64]), "failure_classes": ["behavioral"]}
     _seed(state, rid)
     with state.transaction() as db:
+        db.execute("""UPDATE autopilot_runs SET document=json_set(document, '$.workflow.version','2.0.0',
+                   '$.admission.coverage.root_digest',?) WHERE run_id=?""", ("2" * 64, rid))
         db.execute("DELETE FROM autopilot_events WHERE run_id=?", (rid,))
         for seq, kind in enumerate(("leaf_dispatched", "leaf_completed", "leaf_dispatched", "leaf_failed",
                                     "leaf_dispatched", "leaf_completed"), 1):

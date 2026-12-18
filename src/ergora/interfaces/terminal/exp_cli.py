@@ -62,8 +62,10 @@ def register_exp_parser(commands):
     show.add_argument("--attempt")
 
     failures = action("failures", "Group failures from the forward event stream")
-    failures.add_argument("--window-runs", type=int, default=30)
-    failures.add_argument("--group-by", choices=("signature", "failure_kind", "node"), default="signature")
+    failures.add_argument("--window-runs", type=int, default=30, help="Number of recent runs to inspect (1 to 1000, default %(default)s)")
+    failures.add_argument("--group-by", choices=incident_clusters.GROUPINGS, default="signature",
+                          help="Group failures within each workflow version by this field (default %(default)s)")
+    failures.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
 
     diff = action("diff", "Compare two run snapshots")
     diff.add_argument("run_a")
@@ -87,8 +89,9 @@ def register_exp_parser(commands):
     _feedback_arguments(action("feedback", "Attach independent evidence to a verified outcome"))
 
     dismiss = action("dismiss", "Dismiss a project cluster for this version of Ergora")
-    dismiss.add_argument("--cluster", dest="cluster_key", required=True)
-    dismiss.add_argument("--reason")
+    dismiss.add_argument("--cluster", dest="cluster_key", required=True, help="Cluster key from exp failures")
+    dismiss.add_argument("--run", dest="run_id", help="Verify this specific witness, including outside the recent window")
+    dismiss.add_argument("--reason", help="Record why this advisory was dismissed")
 
     triage = action("triage", "Reserve a sealed incident and record a read-only triage decision")
     triage.add_argument("--packet", type=Path, required=True)
@@ -192,7 +195,7 @@ def render_advisory(hint, *, home=None):
             "triage_command": shlex.join([*command, "exp", "triage", "--packet", f"{directory}/incident-packet.json",
                                           "--project", triage["project"]]),
             "dismiss_command": shlex.join([*command, "exp", "dismiss", "--project", dismiss["project"],
-                                           "--cluster", dismiss["cluster_key"]])}
+                                           "--cluster", dismiss["cluster_key"], "--run", dismiss["run_id"]])}
 
 
 def _decision(doc, home):

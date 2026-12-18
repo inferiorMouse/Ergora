@@ -84,14 +84,10 @@ def list_runs(state, **options: Unpack[Inventory]) -> dict:
 
 
 def _run_fence(state, rid, project):
-    row = state.read_query(lambda db: db.execute("""
-            SELECT project, status, fencing_epoch, updated_at, json_extract(document,'$.manifest_digest') AS manifest_digest,
-            coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?),0) AS latest_seq
-            FROM autopilot_runs WHERE run_id=?""", (rid, rid)).fetchone())
-    if not row or (project is not None and row["project"] != project):
-        raise ValueError("Unknown run in selected project")
-    feedback = state.read_query(lambda db: rsi_feedback.inventory(db, rid))
-    return {**dict(row), "run_id": rid, "feedback_digest": feedback}
+    def query(db):
+        db.execute("BEGIN")
+        return incident_clusters.run_fence(db, rid, project)
+    return state.read_query(query)
 
 
 def _display(state, doc):
@@ -99,7 +95,8 @@ def _display(state, doc):
         db.execute("BEGIN")
         ops = db.execute("SELECT op_id,leaf_path,attempt_id,provider,state,fencing_epoch,updated_at FROM external_operations "
                          "WHERE run_id=? ORDER BY op_id LIMIT ?", (doc["run_id"], MAX_ROWS + 1))
-        keys = [incident_clusters.incident_key(item) for item in doc["incidents"]]
+        keys = [incident_clusters.incident_key(item, mode) for item in doc["incidents"]
+                for mode in incident_clusters.GROUPINGS]
         refs = [item["ref_id"] for item in doc["evidence_refs"]]
         # Reservation and NoChange records identify the run only through their sealed packet.
         prior = db.execute("""
@@ -138,11 +135,12 @@ def _events(state, snap):
             yield event
 
 
-def _streams(state, ids, project):
-    for rid in ids:
-        snap = _run_fence(state, rid, project)
-        yield rid, _quality_stream(state, rid, incident_clusters.failures(_events(state, snap)), snap)
-        _recheck(state, snap)
+def _failure_stream(state, snap, *, feedback_only=False):
+    rid = snap["run_id"]
+    stream = () if feedback_only else incident_clusters.failures(_events(state, snap))
+    for item in _quality_stream(state, rid, stream, snap):
+        yield incident_clusters.attributed(item, snap)
+    _recheck(state, snap)
 
 
 def _quality_stream(state, rid, stream, snap):
@@ -164,50 +162,68 @@ def _advisory_streams(db, ids, deadline):
     for rid in ids:
         if monotonic() >= deadline:
             raise TimeoutError("Advisory budget exhausted")
+        snap = incident_clusters.run_fence(db, rid, None, include_feedback=False)
         _, rows = next(incident_clusters.indexed(db, [rid], deadline))
-        yield rid, (item for item in rows if item["taxonomy"] != "quality_non_convergence")
+        yield rid, (incident_clusters.attributed(item, snap) for item in rows
+                    if item["taxonomy"] != "quality_non_convergence")
 
 
-def _window(state, project, limit):
+def _window(state, project, limit, workflow=None):
     return state.read_query(lambda db: [row[0] for row in db.execute(
-        "SELECT run_id FROM autopilot_runs WHERE ? IS NULL OR project=? ORDER BY updated_at DESC,run_id DESC LIMIT ?",
-        (project, project, _limit(limit)),
+        """SELECT run_id FROM autopilot_runs WHERE (? IS NULL OR project=?)
+           AND (? IS NULL OR json_extract(document,'$.workflow.id')=?) ORDER BY updated_at DESC,run_id DESC LIMIT ?""",
+        (project, project, workflow, workflow, _limit(limit)),
     )], timeout=0.03)
 
 
-def cluster_failures(state, *, project=None, window_runs=30, group_by="signature") -> dict:
+def cluster_failures(state, *, project=None, window_runs=30, group_by="signature", workflow=None) -> dict:
     state = _reader(state)
-    ids = _window(state, project, window_runs)
-    groups = incident_clusters.clusters(_streams(state, ids, project), group_by)
+    ids = _window(state, project, window_runs, workflow)
+    streams = ((rid, _failure_stream(state, _run_fence(state, rid, project))) for rid in ids)
+    groups = incident_clusters.clusters(streams, group_by)
 
     def annotate(db):
-        projects = dict(db.execute("SELECT run_id, project FROM autopilot_runs WHERE run_id IN (SELECT value FROM json_each(?))",
-                                   (json.dumps(ids),)))
         for group in groups:
-            owners = {projects[rid] for rid in group["run_ids"]}
-            dismissed = [owner for owner in owners if rsi_custody.is_advisory_dismissed(db, owner, group["cluster_key"])]
-            group["dismissed"] = len(dismissed) == len(owners)
-            if len(owners) > 1:
-                group["dismissed_projects"] = sorted(dismissed)
-        return incident_clusters.bounded_lists({"clusters": groups, "execution_authorized": False})
+            group["witness_run_id"] = group["run_ids"][0]
+            group["dismissed"] = rsi_custody.is_advisory_dismissed(db, group["project"], group["cluster_key"])
+        return incident_clusters.bounded_lists({"clusters": groups, "version_rollups": incident_clusters.version_rollups(groups),
+                                                "execution_authorized": False})
 
     return state.read_query(annotate)
 
 
-def dismiss_advisory(state, *, project, cluster_key, reason=None) -> dict:
-    if not isinstance(cluster_key, str) or not re.fullmatch("[a-f0-9]{64}", cluster_key):
-        raise ValueError("Invalid cluster key")
-    return rsi_custody.dismiss_advisory(state, project=project, cluster_key=cluster_key, reason=reason)
+def find_observed_cluster(state, *, project, cluster_key, run_id=None, max_runs=MAX_ROWS):
+    """Find an actual event or active feedback witness before any display limits."""
+    state = _reader(state)
+    ids = [run_id] if run_id is not None else _window(state, project, max_runs)
+    recent = set(ids)
+    if run_id is None:
+        ids.extend(rid for rid in rsi_feedback.run_ids(state, project) if rid not in recent)
+    for rid in ids:
+        snap = _run_fence(state, rid, project)
+        for item in _failure_stream(state, snap, feedback_only=rid not in recent):
+            for mode in incident_clusters.GROUPINGS:
+                if incident_clusters.incident_key(item, mode) == cluster_key:
+                    witness = {**snap, "group_by": mode, "seq": item["seq"], "cluster_key": cluster_key}
+                    witness["sha256"] = state.read_query(lambda db, w=witness: incident_clusters.witness_digest(db, w))
+                    return witness
+    return None
+
+
+def dismiss_advisory(state, *, project, cluster_key, reason=None, run_id=None) -> dict:
+    return rsi_custody.dismiss_advisory(state, project=project, cluster_key=cluster_key, reason=reason,
+                                       run_id=run_id, find_observed_cluster=find_observed_cluster)
 
 
 def _hint(group, project, rid):
     key, tag, count = group["cluster_key"], group["taxonomy"], group["distinct_runs"]
     if not project.isprintable() or len(project) > 128:
         return None
-    return {"cluster_key": key, "taxonomy": tag, "distinct_runs": count, "ergora_version": __version__,
+    return {"cluster_key": key, "family_key": group["family_key"], "taxonomy": tag, "distinct_runs": count,
+            **{k: group[k] for k in incident_clusters.WORKFLOW_FIELDS}, "ergora_version": __version__,
             "summary": f"{tag} in {count} run(s)",
             "actions": {"inspect": {"project": project, "run_ids": group["run_ids"][:2], "milestone": rid},
-                        "triage": {"project": project}, "dismiss": {"project": project, "cluster_key": key}}}
+                        "triage": {"project": project}, "dismiss": {"project": project, "cluster_key": key, "run_id": rid}}}
 
 
 def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None:
@@ -327,7 +343,8 @@ def _view(state, rid, options):
     if not (selected or incidents or captures) and any(options.get(k) is not None for k in ("round_number", "leaf", "attempt")):
         projected["warnings"] = ["No evidence matches the requested round, leaf or attempt"]
     return {"evidence_refs": refs, **snap, **projected, "execution_authorized": False, "attempts": selected,
-            "settlements": settlements, "captures": captures, "incidents": incidents}
+            "settlements": settlements, "captures": captures,
+            "incidents": [incident_clusters.attributed(item, snap) for item in incidents]}
 
 
 def show_run(state, run_id, *, summarize_sources: bool = False, **options: Unpack[Selection]) -> dict:
@@ -536,7 +553,8 @@ def inspect_incidents(state, *, project, run_ids, milestone, out_dir=None) -> di
     refs = [{"run_id": rid, **ref} for rid, doc in views.items() for ref in doc["evidence_refs"]]
     for doc in views.values():
         _recheck(state, doc)
-    snapshots = [{k: doc.get(k) for k in ("run_id", "fencing_epoch", "latest_seq", "completeness", "feedback_digest", *incident_clusters.INVENTORY)}
+    snapshots = [{k: doc.get(k) for k in ("run_id", "project", "fencing_epoch", "latest_seq", "completeness",
+                                         "feedback_digest", *incident_clusters.WORKFLOW_FIELDS, *incident_clusters.INVENTORY)}
                  for doc in views.values()]
     for snapshot in snapshots:
         if errors := views[snapshot["run_id"]].get("integrity_errors"):

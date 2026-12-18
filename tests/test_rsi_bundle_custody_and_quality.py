@@ -85,6 +85,22 @@ def _run(state, goal="Review", *, accept=True, **overrides):
     return run
 
 
+def test_workflow_stratum_requires_manifest_identity(lab):
+    state, _, _ = lab
+    run = _run(state)
+    rid = run["run_id"]
+    original = experience.show_run(state, rid)
+    assert original["workflow_root_digest"] == original["workflow_digest"] == run["admission"]["coverage"]["root_digest"]
+    assert original["workflow_version"] == "1.0.0" and original["workflow_id"] == "review"
+    with state.connect() as db:
+        raw = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (rid,)).fetchone()[0]
+    for field, forged in (("$.workflow.version", "2.0.0"), ("$.workflow.id", "other"),
+                          ("$.admission.coverage.root_digest", "0" * 64)):
+        with state.transaction() as db:
+            db.execute("UPDATE autopilot_runs SET document=json_set(?,?,?) WHERE run_id=?", (raw, field, forged, rid))
+        assert experience.show_run(state, rid)["completeness"] == "incomplete"
+
+
 def _bundles(lab):
     _, _, folder = lab
     old = wf.EXAMPLES / "agents/architecture-reviewer"
@@ -259,6 +275,18 @@ def test_witnessed_bundle_upgrade_and_unrelated_declaration(lab, capsys):
          "--leaf", _LEAF, "--defect-class", "missing_validation", "--summary", "Incorrectly approved", "--evidence-file", evidence)
     assessed = _exp(state, capsys, "assess", "--id", docs[0]["id"])
     assert assessed["status"] == "demotion_recommended" and assessed["new_failure_classes"] == ["quality_escape"]
+    failed_upgrade = _run(state, "Invalid reply", workflow_version="2.0.0")
+    result = _exp(state, capsys, "failures", "--project", "demo", "--workflow", "review")
+    target = packet["incidents"][0]
+    strata = [g for g in result["clusters"] if g["family_key"] == target["family_key"]]
+    assert {g["workflow_version"] for g in strata} == {"1.0.0", "2.0.0"}
+    assert {g["cluster_key"] for g in strata} == {
+        target["cluster_key"], next(g["cluster_key"] for g in strata if failed_upgrade["run_id"] in g["run_ids"])}
+    assert result["version_rollups"][0]["distinct_runs"] == 3
+    for doc in docs:
+        assert doc["target_family_key"] == target["family_key"] and doc["cluster_key"] == target["cluster_key"]
+        recurrence = _exp(state, capsys, "assess", "--id", doc["id"])
+        assert recurrence["target_recurrences"] == 1 and recurrence["status"] == "demotion_recommended"
 
 
 def test_indexed_body_requires_verified_positive_coverage(monkeypatch):
@@ -338,7 +366,7 @@ def test_snapshot_inventory_pins_modes_directories_and_dependencies(lab):
 def _metrics(state, run, digest, group):
     doc = {"project": "demo", "adopted_at": "2000-01-01T00:00:00+00:00", "artifact_kind": "agent",
            "selected_digest": digest, "applicability_scope": {}, "cluster_key": group["cluster_key"],
-           "target_taxonomy": group["taxonomy"], "failure_classes": []}
+           "target_taxonomy": group["taxonomy"], "target_family_key": group["family_key"], "failure_classes": []}
     return incident_clusters.adoption_metrics(state, doc, run, observer_input.read_incident_projection)
 
 
@@ -496,6 +524,8 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
     assert "Conflicting" in record(targets[0], "run", oracle, summary="changed", code=2)
     single, = experience.cluster_failures(state)["clusters"]
     assert single["distinct_runs"] == 1 and not single["actionable"]
+    older = experience.find_observed_cluster(state, project="demo", cluster_key=single["cluster_key"], max_runs=1)
+    assert older and older["seq"] == first["id"]
     file = record(targets[1], "file", regression, summary="Different prose")
     record(targets[2], "commit", commit)
     packet = experience.inspect_incidents(state, project="demo", run_ids=targets, milestone="post")
@@ -522,6 +552,10 @@ def test_feedback_cli_seals_three_evidence_sources_and_rechecks(lab, capsys):
     options = engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"])
     engine.decide_run(state, oracle, "abort", options)
     assert not experience.show_run(state, targets[0])["quality_feedback"]
+    assert experience.find_observed_cluster(state, project="demo", cluster_key=group["cluster_key"],
+                                            run_id=targets[0]) is None
+    dismissed = _exp(state, capsys, "dismiss", "--project", "demo", "--cluster", group["cluster_key"], "--run", targets[1])
+    assert dismissed["observed_in"]["seq"] == file["id"]
     replacement = record(targets[0], "commit", commit)
     assert experience.show_run(state, targets[0])["quality_feedback"] == [replacement]
     record(targets[2], "run", oracle, kind="escaped_defect")
@@ -659,7 +693,7 @@ def test_decision_pauses_and_aborts_require_a_dispatched_artifact(base):
     state, reviewer, _ = base
     digest = reviewer["digest"]
     doc = {"project": "demo", "adopted_at": "2000-01-01T00:00:00+00:00", "artifact_kind": "agent",
-           "selected_digest": digest, "applicability_scope": {}, "cluster_key": incident_clusters.incident_key(
+           "selected_digest": digest, "applicability_scope": {}, "target_family_key": incident_clusters.incident_family_key(
                {"taxonomy": "budget_exhausted", "node": _LEAF, "signature": "wall timeout"}), "failure_classes": []}
     with state.transaction() as db:
         db.execute("INSERT INTO projects VALUES(?,?)", ("demo", '{"id":"demo"}'))

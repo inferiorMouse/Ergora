@@ -28,6 +28,13 @@ def inventory(db, rid):
     return canonical_sha256(_rows(db, rid))
 
 
+def run_ids(state, project):
+    """Enumerate potential feedback owners. verified() excludes superseded snapshots."""
+    return state.read_query(lambda db: [rid for rid, in db.execute("""
+        SELECT DISTINCT json_extract(document,'$.run_id') AS rid FROM optimizations
+        WHERE id GLOB 'rsi:feedback:v1:*' AND project=? ORDER BY rid""", (project,))])
+
+
 def _execution(db, project, rid):
     row = db.execute("""SELECT status, fencing_epoch, json_extract(document,'$.round'),
         json_extract(document,'$.node_states'),

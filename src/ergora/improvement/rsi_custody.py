@@ -40,16 +40,25 @@ def _dismiss_id(project, key):
     return "rsi:dismiss:v1:" + canonical_sha256([project, key, __version__])
 
 
-def dismiss_advisory(state, *, project, cluster_key, reason=None) -> dict:
-    if (not re.fullmatch("[a-f0-9]{64}", cluster_key) or not project or len(project.encode()) > 128
-            or len((reason or "").encode()) > 2048):
-        raise ValueError("Invalid project, cluster or dismissal reason")
-    state.project(project)
+def dismiss_advisory(state, *, project, cluster_key, find_observed_cluster, reason=None, run_id=None) -> dict:
+    if not isinstance(cluster_key, str) or not re.fullmatch("[a-f0-9]{64}", cluster_key):
+        raise ValueError("Invalid cluster key")
+    if not project or len(project.encode()) > 128 or len((reason or "").encode()) > 2048:
+        raise ValueError("Invalid project or dismissal reason")
+    local = State(state.root, read_only=True)
+    local.project(project)
+    witness = find_observed_cluster(local, project=project, cluster_key=cluster_key, run_id=run_id)
+    if (not witness or witness["cluster_key"] != cluster_key or witness["project"] != project
+            or (run_id is not None and witness["run_id"] != run_id)):
+        raise ValueError("Cluster not observed in this project. Supply --run with a witness run ID")
     row = {"id": _dismiss_id(project, cluster_key), "project": project, "cluster_key": cluster_key,
-           "ergora_version": __version__, "decision": "dismissed", "reason": reason}
+           "ergora_version": __version__, "decision": "dismissed", "reason": reason,
+           "observed_in": witness}
     with state.transaction() as db:
+        if incident_clusters.witness_digest(db, witness) != witness["sha256"]:
+            raise ValueError("Dismissal witness changed")
         db.execute("INSERT INTO optimizations VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document",
-                   (row["id"], project, canonical_json_bytes(row).decode()))
+                   (row["id"], project, _encode(row).decode()))
     return row
 
 
@@ -449,7 +458,8 @@ def _decision_fields(state, packet, decision, read_projection):
     fields = _proposal(packet, decision["proposal"])
     fields["evidence_refs"] = incident_clusters.verify_triage_evidence(
         state, packet, fields["cluster_key"], read_projection=read_projection)
-    fields["target_taxonomy"] = next(g["taxonomy"] for g in packet["incidents"] if g["cluster_key"] == fields["cluster_key"])
+    target = next(g for g in packet["incidents"] if g["cluster_key"] == fields["cluster_key"])
+    fields.update(target_taxonomy=target["taxonomy"], target_family_key=target["family_key"])
     fields["failure_classes"] = sorted({item["taxonomy"] for item in packet["incidents"]})
     return {"decision_kind": kind, **fields}
 

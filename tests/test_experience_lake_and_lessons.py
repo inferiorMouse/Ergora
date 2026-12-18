@@ -168,7 +168,8 @@ def test_advisory_budget_json_and_versioned_dismissal(lake, capsys, monkeypatch)
     assert row in experience.show_run(lake, _HOST)["decisions"]
     assert rsi_custody.is_advisory_dismissed(lake, _PROJECT, key)
     with pytest.raises(ValueError, match="project"):
-        rsi_custody.dismiss_advisory(lake, project="absent", cluster_key=key)
+        rsi_custody.dismiss_advisory(lake, project="absent", cluster_key=key,
+                                     find_observed_cluster=experience.find_observed_cluster)
     monkeypatch.setattr(rsi_custody, "__version__", "next")
     assert experience.advisory_hint(lake, _HOST)
 
@@ -404,6 +405,87 @@ def test_identical_retry_and_agent_clusters(tmp_path):
     result = experience.cluster_failures(state, group_by="node")
     assert any(group["node"] == _NODE and group["taxonomy"] == "infra_agent_caused" and group["actionable"]
                for group in result["clusters"])
+
+
+def test_cluster_isolation_by_project_workflow_version_and_root(lake, capsys):
+    event = ("leaf_failed", {"node": _NODE, "error": "invalid response"})
+    cases = [("1", "1.0.0", "a"), ("2", "2.0.0", "b"), ("3", "2.0.0", "c"), ("4", "2.0.0", "c")]
+    for rid, version, digest in cases:
+        _seed(lake, rid * 16, "failed", [event], workflow={"id": "scan", "version": version},
+              admission={"coverage": {"root_digest": digest * 64}})
+    _seed(lake, "5" * 16, "failed", [event], workflow={"id": "other", "version": "1.0.0"},
+          admission={"coverage": {"root_digest": "a" * 64}})
+    _seed(lake, "6" * 16, "failed", [event], workflow={"id": "scan", "version": "1.0.0"},
+          admission={"coverage": {"root_digest": "a" * 64}})
+    with lake.transaction() as db:
+        db.execute("INSERT INTO projects VALUES ('other','{}')")
+        db.execute("UPDATE autopilot_runs SET project='other',document=json_set(document,'$.project','other') WHERE run_id=?",
+                   ("6" * 16,))
+    result = _cli(lake, capsys, "failures", "--project", _PROJECT, "--workflow", "scan", "--window-runs", "4")
+    family = canonical_sha256(["scan", "behavioral", _NODE, "signature", "invalid response"])
+    assert len(result["clusters"]) == 3
+    rollup, = result["version_rollups"]
+    assert rollup["family_key"] == family and rollup["distinct_runs"] == 4 and len(rollup["versions"]) == 3
+    for group in result["clusters"]:
+        assert group["family_key"] == family and not group["workflow_unattributed"]
+        assert group["cluster_key"] == canonical_sha256(
+            [_PROJECT, family, group["workflow_version"], group["workflow_root_digest"]])
+        assert group["actionable"] == (group["workflow_root_digest"] == "c" * 64)
+    groups = experience.cluster_failures(lake)["clusters"]
+    assert any(g["workflow_unattributed"] and g["workflow_id"] == "probe" for g in groups)
+    foreign, = [g for g in groups if g["project"] == "other"]
+    assert foreign["family_key"] == family and not foreign["actionable"]
+    with pytest.raises(ValueError, match="not observed"):
+        experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=foreign["cluster_key"])
+    assert experience.advisory_hint(lake, "1" * 16) is None
+    hint = experience.advisory_hint(lake, "4" * 16)
+    assert hint and hint["distinct_runs"] == 2 and hint["actions"]["dismiss"]["run_id"] == "4" * 16
+
+
+@pytest.mark.parametrize("group_by", ["signature", "failure_kind", "node"])
+def test_dismiss_matches_untruncated_witness_and_exact_run(lake, capsys, group_by):
+    rid = "1" * 16
+    events = [("leaf_failed", {"node": f"root/{n}", "error": f"sqlite failure {n}"}) for n in range(220)]
+    _seed(lake, rid, "failed", events)
+    result = experience.cluster_failures(lake, project=_PROJECT, group_by=group_by, window_runs=1)
+    assert result["truncated"] and not any(g["node"] == "root/219" for g in result["clusters"])
+    value = {"signature": "sqlite failure 219", "failure_kind": "leaf_failed", "node": "root/219"}[group_by]
+    family = canonical_sha256(["probe", "infra_host_defect", "root/219", group_by, value])
+    key = canonical_sha256([_PROJECT, family, None, None])
+    with pytest.raises(ValueError, match="not observed"):
+        experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=key, run_id=_HEALTHY)
+    before = _files(lake.root)
+    witness = experience.find_observed_cluster(lake, project=_PROJECT, cluster_key=key)
+    assert witness is not None and witness["group_by"] == group_by
+    assert before == _files(lake.root)
+    row = _cli(lake, capsys, "dismiss", "--cluster", key, "--project", _PROJECT, "--run", rid)
+    assert row["observed_in"]["run_id"] == rid and row["observed_in"]["seq"] == 220
+    assert row["observed_in"]["group_by"] == group_by
+
+
+@pytest.mark.parametrize("change", ["epoch", "event", "feedback"])
+def test_dismiss_rechecks_witness_inside_commit(lake, change):
+    hint = experience.advisory_hint(lake, _HOST)
+    assert hint is not None
+    key = hint["cluster_key"]
+
+    def race(reader, **options):
+        assert reader.read_only
+        witness = experience.find_observed_cluster(reader, **options)
+        with lake.transaction() as db:
+            if change == "epoch":
+                db.execute("UPDATE autopilot_runs SET fencing_epoch=7 WHERE run_id=?", (_HOST,))
+            elif change == "event":
+                db.execute("""UPDATE autopilot_events SET document=json_set(document,'$.details.error','other')
+                              WHERE run_id=? AND seq=2""", (_HOST,))
+            else:
+                db.execute("INSERT INTO optimizations VALUES (?,?,?)",
+                           ("rsi:feedback:v1:" + "f" * 64, _PROJECT, json.dumps({"run_id": _HOST})))
+        return witness
+
+    with pytest.raises(ValueError, match="changed"):
+        rsi_custody.dismiss_advisory(lake, project=_PROJECT, cluster_key=key, run_id=_HOST, find_observed_cluster=race)
+    assert not rsi_custody.is_advisory_dismissed(lake, _PROJECT, key)
 
 
 @pytest.mark.parametrize("kind", ["result", "workspace"])

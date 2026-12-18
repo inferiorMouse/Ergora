@@ -14,6 +14,8 @@ from ergora.storage.state import State
 _FAILURES = ("leaf_failed", "run_failed", "reconciliation_required", "guard_rejected", "transport_retry", "run_expired",
              "checkpoint_waiting", "budget_exhausted")
 PASSIVE_TAXONOMIES = {"guard_worked", "infra_external"}
+GROUPINGS = ("signature", "failure_kind", "node")
+WORKFLOW_FIELDS = ("workflow_id", "workflow_version", "workflow_root_digest", "workflow_unattributed")
 _BUDGET = {"budget_exhausted", "wall_timeout", "InsufficientHeadroom", "PromptCapacityError",
            "insufficient_leaf_headroom", "prompt_capacity_error"}
 _SEVERITY = ("unknown", "guard_worked", "infra_external", "behavioral", "budget_exhausted",
@@ -158,20 +160,71 @@ def _actionable(tag, count):
     return tag == "infra_host_defect" or (count >= 2 and tag in {"behavioral", "infra_agent_caused", "budget_exhausted", "quality_non_convergence", "quality_escape"})
 
 
+def run_fence(db, rid, project, *, include_feedback=True):
+    row = db.execute("""
+        SELECT run_id, project, status, fencing_epoch, updated_at,
+               json_extract(document,'$.manifest_digest') AS manifest_digest,
+               json_extract(document,'$.workflow.id') AS workflow_id,
+               json_extract(document,'$.workflow.version') AS workflow_version,
+               json_extract(document,'$.admission.coverage.root_digest') AS workflow_root_digest,
+               coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?),0) AS latest_seq
+        FROM autopilot_runs WHERE run_id=?""", (rid, rid)).fetchone()
+    if not row or (project is not None and row["project"] != project):
+        raise ValueError("Unknown run in selected project")
+    snap = dict(row)
+    snap["workflow_unattributed"] = not all(snap[k] for k in WORKFLOW_FIELDS[:-1])
+    if include_feedback:
+        snap["feedback_digest"] = rsi_feedback.inventory(db, rid)
+    return snap
+
+
+def attributed(item, run):
+    return {**item, **{k: run[k] for k in ("project", *WORKFLOW_FIELDS)}}
+
+
+def witness_digest(db, witness):
+    """Recheck the original run, event or active feedback, including any oracle run."""
+    rid, project, seq = witness["run_id"], witness["project"], witness["seq"]
+    if any(witness[k] != v for k, v in run_fence(db, rid, project).items()):
+        raise ValueError("Run or feedback changed during dismissal")
+    if type(seq) is int:
+        row = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=?", (rid, seq)).fetchone()
+    else:
+        row = db.execute("""SELECT document FROM optimizations
+                            WHERE id=? AND id GLOB 'rsi:feedback:v1:*' AND project=?""", (seq, project)).fetchone()
+    if not row:
+        raise ValueError("Missing dismissal witness")
+    doc = json.loads(row[0])
+    if doc["run_id"] != rid or doc.get("seq", doc.get("id")) != seq:
+        raise ValueError("Invalid dismissal witness")
+    if type(seq) is not int:
+        rsi_feedback.check_fences(db, doc)
+    return canonical_sha256(doc)
+
+
+def incident_family_key(item, group_by="signature"):
+    return canonical_sha256([item.get("workflow_id"), item["taxonomy"], item["node"], group_by, item[group_by]])
+
+
 def incident_key(item, group_by="signature"):
-    return canonical_sha256([item["taxonomy"], item["node"], group_by, item[group_by]])
+    return canonical_sha256([item.get("project"), incident_family_key(item, group_by),
+                             item.get("workflow_version"), item.get("workflow_root_digest")])
 
 
 def clusters(events, group_by):
-    if group_by not in {"signature", "failure_kind", "node"}:
+    if group_by not in GROUPINGS:
         raise ValueError("Invalid failure grouping")
     groups = {}
     for rid, stream in events:
         for item in stream:
             tag = item["taxonomy"]
             key = incident_key(item, group_by)
-            group = groups.setdefault(key, {"cluster_key": key, "taxonomy": tag, "node": item["node"],
-                                            group_by: item[group_by], "run_ids": []})
+            if key not in groups:
+                groups[key] = {"cluster_key": key, "family_key": incident_family_key(item, group_by),
+                               "taxonomy": tag, "node": item["node"], group_by: item[group_by], "run_ids": [],
+                               **{k: item.get(k) for k in ("project", *WORKFLOW_FIELDS[:-1])},
+                               "workflow_unattributed": item.get("workflow_unattributed", True)}
+            group = groups[key]
             if rid not in group["run_ids"]:
                 group["run_ids"].append(rid)
             if item.get("operator_tightened"):
@@ -179,6 +232,20 @@ def clusters(events, group_by):
             count = group["distinct_runs"] = len(group["run_ids"])
             group["actionable"] = _actionable(tag, count) and not group.get("operator_tightened")
     return list(groups.values())
+
+
+def version_rollups(groups):
+    families = {}
+    for group in groups:
+        if group["workflow_unattributed"]:
+            continue
+        families.setdefault((group["project"], group["family_key"]), []).append(group)
+    for (project, family), strata in families.items():
+        if len(strata) >= 2:
+            yield {"project": project, "family_key": family, "workflow_id": strata[0]["workflow_id"],
+                   "distinct_runs": sum(g["distinct_runs"] for g in strata),
+                   "versions": [{k: g[k] for k in ("workflow_version", "workflow_root_digest", "cluster_key",
+                                                   "distinct_runs")} for g in strata]}
 
 
 def _timed_events(rows, deadline):
@@ -210,7 +277,7 @@ def _read_feedback(db, packet, group, run, witness):
             continue
         item, = rsi_feedback.incidents([doc])
         refs = feedback_refs(doc)
-        if (incident_key(item) != group["cluster_key"] or refs[0]["ref_id"] != witness["ref_id"]
+        if (incident_key(attributed(item, run)) != group["cluster_key"] or refs[0]["ref_id"] != witness["ref_id"]
                 or any({"run_id": rid, **ref} not in packet["evidence_refs"] for ref in refs)):
             raise ValueError("Missing sealed feedback references")
         rsi_feedback.check_fences(db, doc)
@@ -220,11 +287,11 @@ def _read_feedback(db, packet, group, run, witness):
 
 def _read_failure(db, packet, group, run, deadline):
     rid = run["run_id"]
-    row = db.execute("""SELECT fencing_epoch, coalesce((SELECT max(seq) FROM autopilot_events WHERE run_id=?), 0)
-        FROM autopilot_runs WHERE project=? AND run_id=?""", (rid, packet["project"], rid)).fetchone()
-    if not row or tuple(row) != (run["fencing_epoch"], run["latest_seq"]) or run["completeness"] != "verified":
+    current = run_fence(db, rid, packet["project"])
+    if (run["completeness"] != "verified" or any(run[k] != current[k] for k in ("fencing_epoch", "latest_seq"))
+            or any(current[k] != run[k] or current[k] != group[k] for k in ("project", *WORKFLOW_FIELDS))):
         raise ValueError("Incident snapshot changed")
-    if rsi_feedback.inventory(db, rid) != run["feedback_digest"]:
+    if current["feedback_digest"] != run["feedback_digest"]:
         raise ValueError("Feedback inventory changed")
     witness = group["witnesses"][rid]
     if group["taxonomy"] == "quality_escape":
@@ -281,7 +348,7 @@ def verify_triage_evidence(state, packet, cluster_key, *, read_projection):
     if not group or group["decision"] != "admitted" or not group["actionable"]:
         raise ValueError("Proposal requires an admitted incident")
     count = len(set(group["run_ids"]))
-    if (cluster_key != incident_key(group)
+    if (cluster_key != incident_key(group) or group["family_key"] != incident_family_key(group)
             or set(group.get("witnesses", {})) != set(group["run_ids"])
             or count != len(group["run_ids"]) or count != group["distinct_runs"] or not _actionable(group["taxonomy"], count)):
         raise ValueError("Invalid incident cluster")
@@ -395,24 +462,28 @@ def _evaluate(local, snapshot, doc, read_projection, deadline):
 
     def query(db):
         db.execute("BEGIN")
-        if (not db.execute("SELECT 1 FROM autopilot_runs WHERE run_id=? AND updated_at=? AND fencing_epoch=?",
-                           (rid, stamp, epoch)).fetchone() or rsi_feedback.inventory(db, rid) != digest):
+        current = run_fence(db, rid, doc["project"])
+        if (current["updated_at"], current["fencing_epoch"], current["feedback_digest"]) != (stamp, epoch, digest):
             raise ValueError("Run changed during exposure inspection")
         for item in feedback:
             rsi_feedback.check_fences(db, item)
-        return _outcome(db, rid, deadline, projection)
+        return current, _outcome(db, rid, deadline, projection)
 
-    incidents = local.read_query(query)
+    current, incidents = local.read_query(query)
     incidents.extend(rsi_feedback.incidents(feedback))
+    incidents = [attributed(i, current) for i in incidents]
     # The intervention leaf can be upstream of the targeted failure.
     if node := doc["applicability_scope"].get("node"):
-        incidents = [i for i in incidents if i["node"] in (None, node) or incident_key(i) == doc["cluster_key"]]
+        incidents = [i for i in incidents if i["node"] in (None, node)
+                     or incident_family_key(i) == doc["target_family_key"]]
     return _eligibility(status, run, projection.get("outcome", {}), incidents), incidents
 
 
 def adoption_metrics(state, doc, after_runs, read_projection):
     """Count one settled observation per witnessed run and keep unresolved waits separate."""
     require_projection_reader(read_projection)
+    if not doc.get("target_family_key"):
+        raise ValueError("Assessment requires a recorded target workflow family")
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
     observed, escapes = set(), set()
@@ -423,8 +494,9 @@ def adoption_metrics(state, doc, after_runs, read_projection):
         if (evaluated := _evaluate(local, snapshot, doc, read_projection, deadline)) is None:
             continue
         success, incidents = evaluated
-        escapes.update({incident_key(i) for i in incidents if i["taxonomy"] == "quality_escape"} - {doc["cluster_key"]})
-        recurred = any(incident_key(i) == doc["cluster_key"] for i in incidents)
+        families = {incident_family_key(i): i["taxonomy"] for i in incidents}
+        escapes.update(k for k, tag in families.items() if tag == "quality_escape" and k != doc["target_family_key"])
+        recurred = doc["target_family_key"] in families
         hits += recurred
         if success is None:
             pending += 1

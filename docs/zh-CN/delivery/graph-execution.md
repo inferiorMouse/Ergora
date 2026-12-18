@@ -119,7 +119,7 @@ rg -n 'REVIEW_OPTIONS|review_tier|triage_prepass|re_review_mode' src/ergora/{aut
 
 对已核验的批准结果，可用 `ergora exp feedback RUN --project PROJECT --kind false_approval --defect-class missing_check --leaf root/audit --evidence-file regression.txt --summary "已复现回归"` 提交反馈。也可用 `--evidence-run RUN` 指定另一次已结算的运行，或用 `--evidence-commit SHA` 指定项目已有提交。操作者提供归因，宿主核验来源、结论和快照。两个不同运行可证明问题复现。补充证据或推进检查点后应重新检查。
 
-`exp assess` 核实所选叶节点实际使用了候选后，即使目标故障发生在另一个叶节点，也会按同一故障簇统计复发。例如，对 `root/write` 的改动可以针对 `root/audit` 的故障。其他叶节点的无关故障仍排除在外。等待验收时已核实的复发计入复发次数，等待本身不计为完成。若启动前耗尽运行时间预算，暂停期间和中止后，已完成的同级节点仍计入评估。经核实的预留前失败不产生尝试记录，已预留但未启动的尝试不计入使用次数。
+`exp assess` 核实所选叶节点实际使用了候选后，即使目标故障发生在另一个叶节点，也会按同一故障族统计复发。例如，对 `root/write` 的改动可以针对 `root/audit` 的故障。其他叶节点的无关故障仍排除在外。等待验收时已核实的复发计入复发次数，等待本身不计为完成。若启动前耗尽运行时间预算，暂停期间和中止后，已完成的同级节点仍计入评估。经核实的预留前失败不产生尝试记录，已预留但未启动的尝试不计入使用次数。
 
 追加备注、未解除暂停的检查点修改和宿主检查回执都保留原反馈。目标运行或证据运行因重试、进入新轮次或执行决策而推进后，旧反馈失效。此时可为同一观察提交新证据。只追加的反馈记录按全部存储行数计算上限。重复提交时会重新核验已存证据。用 Git 提交作为证据时，必须按项目仓库的哈希格式提供完整的小写对象 ID。
 
@@ -444,7 +444,9 @@ git grep -nE 'CLEARED_STATES|\blatest\(|_brief_findings\(|ledger\.(append|assign
 
 用 `ergora exp list` 定位运行，使用 `show` 检查快照，使用 `read` 和返回的引用分页读取证据，使用 `diff` 比较尝试和结算。读取后再次核对运行与事件标识。证据不足时不能授权执行。已关闭的数据库不会新增 WAL 附属文件。读取使用中的 WAL 需要已有的共享索引。
 
-`ergora exp failures` 从首条事件起归类故障。人类可读摘要会提示确定性宿主缺陷和跨运行重复的行为或智能体故障。`ergora exp inspect` 核验回执，可按需发布封存包。`ergora exp dismiss` 在现有优化表中按项目、故障簇和版本记录决定。封存包可用于[故障决策](#故障决策)。
+`ergora exp failures --workflow ID` 按工作流筛选最近的运行。每个故障簇限定在同一项目、工作流版本和根摘要内，元数据缺失时标记为 `workflow_unattributed`。`version_rollups` 按故障族汇总不同版本的记录，各簇分别计算准入次数。`exp assess` 先核验所选产物确已使用，再跨版本追踪目标故障族。未记录故障族的旧决策无法做这项比较。
+
+`ergora exp inspect` 核验回执，可按需发布[故障决策](#故障决策)所用的封存包。关闭提示时，将列表中的 `witness_run_id` 传给 `ergora exp dismiss --project PROJECT --cluster KEY --run WITNESS`。省略 `--run` 时查询项目最近 1,000 次运行和仍有效的反馈。关闭操作记录原始凭证，仅影响该故障簇在当前 Ergora 版本的提示。
 
 工作区诊断经验要求在 `falsified_constraints` 中提供结构化假设和反证。必选的独立审核者必须确认生产方的观测并给出捕获产物的摘要，或提供经核验的原始试验反证。经验绑定捕获结束时的提交。跨提交召回需要匹配的环境事实，且目标环境独立提供的见证须与存储的见证一致。更正不能将召回期延长到记录的终止时间后 30 天以外。
 

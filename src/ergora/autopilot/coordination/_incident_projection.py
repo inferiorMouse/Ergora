@@ -335,6 +335,11 @@ def _attempts(result, receipts, failures, leaves):
 def _verify_attempts(state, directory, run, result, readers):
     absent = _inventory(directory, run, result)
     checked = workflows.inspect_manifest(directory / "manifest", material=True, include_inventory=True)
+    root = checked["manifest"]["root"]
+    workflow = run["workflow"]
+    if (any(workflow.get(k, root[k]) != root[k] for k in ("id", "version"))
+            or run["admission"].get("coverage", {}).get("root_digest", root["digest"]) != root["digest"]):
+        raise ValueError("Run workflow identity differs from the frozen manifest")
     leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True, checked=checked)
     _scheduler.verify_dispatch_leaves(checked, run, leaves)
     _artifacts(result, checked)
