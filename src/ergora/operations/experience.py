@@ -842,14 +842,14 @@ def read_evaluation_oracle(state, *, case, projection, adjudication, subject_dig
         raise ValueError("Expected a completed oracle run in the selected project")
     if subject_digest in engine.comparison_arm_digests(state, run):
         raise ValueError("Oracle comparison arms must be independent of the evaluated subject")
+    if replay:
+        snap, projection = eval_ledger.verified_run(state, case["project"], adjudication["oracle_run_id"],
+                                                    observer_input.read_incident_projection, since=case["observed_at"])
+        original = json.loads(blobs.get_blob(state, adjudication["oracle_projection_blob"]))
+        if (projection is None or snap["created_at"] != adjudication["oracle_started_at"]
+                or {**projection, "fencing_epoch": original["fencing_epoch"]} != original):
+            raise ValueError("Oracle differs from the verified run")
     if adjudication["source"] == "template_forge_eval":
-        if replay:
-            snap, projection = eval_ledger.verified_run(state, case["project"], adjudication["oracle_run_id"],
-                                                        observer_input.read_incident_projection, since=case["observed_at"])
-            original = json.loads(blobs.get_blob(state, adjudication["oracle_projection_blob"]))
-            if (projection is None or snap["created_at"] != adjudication["oracle_started_at"]
-                    or {**projection, "fencing_epoch": original["fencing_epoch"]} != original):
-                raise ValueError("Counterfactual oracle differs from the verified run")
         digest = (adjudication["host_check"] if replay else adjudication)["archive_sha256"]
         return _forge_oracle(state, case, run, digest, replay=replay)
     raw = (blobs.get_blob(state, adjudication["evidence_blob"]) if replay

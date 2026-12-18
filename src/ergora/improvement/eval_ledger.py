@@ -577,6 +577,8 @@ def observe(state, *, project, cohort_digest, slot_id, observation, read_project
                 AND json_extract(document,'$.run_id')=?""", (_key("case", project, cohort_digest) + ":*", rid)).fetchone():
             raise ValueError("Duplicate execution in evaluation cohort")
         stamp = now()
+        if _stamp(stamp) <= _stamp(ledger.header["registered_at"]):
+            raise ValueError("Observation predates prospective registration")
         row = _store_record(state, db, {**case, "status": status, "run_id": rid, "violations": violations,
                                         "decision": decision, "observed_at": stamp}, raw)
         _replace(db, case, row)

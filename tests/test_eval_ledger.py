@@ -933,3 +933,47 @@ def test_simultaneous_observations_cannot_overwrite_each_other(study, monkeypatc
         outcomes = list(pool.map(observe, inputs))
     assert outcomes.count(None) == 1
     assert eval_ledger.summary(state, **scope)["slots"][0]["run_id"] == next(r for r in outcomes if r)
+
+
+def test_oracle_run_replay_rejects_stored_projection_omitting_subject(study):
+    state, host = study
+    scope = _schedule(state, _slot("test"))
+    case = _observe(state, scope, "test", host("test"))
+    binding = {**scope, "slot_id": "test", "case_sha256": canonical_sha256(case)}
+    response = {"case": binding, **_labels("faulty")}
+    # Real oracle run that dispatched the evaluated subject ("a"*64), plus an independent template projection.
+    tainted_oracle = host("grade", subject="a" * 64, response=response)
+    clean_oracle = host("grade", subject="b" * 64, response=response)
+    entry = experience.adjudicate_evaluation(
+        state, **scope, slot_id="test",
+        adjudication={"source": "oracle_run", "oracle_run_id": clean_oracle, "attempt": clean_oracle},
+    )
+    # Forge a misbound stored projection: points at tainted_oracle (which ran subject "a"*64)
+    # while storing clean_oracle's projection with its run_id rewritten to tainted_oracle.
+    stored_proj = json.loads(blobs.get_blob(state, entry["oracle_projection_blob"]))
+    stored_proj["run_id"] = tainted_oracle
+    for att in stored_proj["attempts"]:
+        if att["attempt"] == clean_oracle:
+            att["attempt"] = tainted_oracle
+    with state.transaction() as db:
+        tainted_created = db.execute("SELECT json_extract(document,'$.created_at') FROM autopilot_runs WHERE run_id=?", (tainted_oracle,)).fetchone()[0]
+        proj_blob = blobs.put_blob(state, canonical_json_bytes(stored_proj), "application/json", db=db)
+        rebound = {**entry, "oracle_run_id": tainted_oracle, "attempt": tainted_oracle,
+                   "oracle_started_at": tainted_created, "oracle_projection_blob": proj_blob}
+        rebound.pop("record_blob", None)
+        rebound["record_blob"] = blobs.put_blob(state, canonical_json_bytes(rebound), "application/json", db=db)
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (canonical_json_bytes(rebound).decode(), entry["id"]))
+    with pytest.raises(ValueError, match="Oracle differs from the verified run"):
+        experience.evaluation_summary(state, **scope)
+
+
+def test_observe_rejects_decreasing_clock_without_mutating_slot(study, monkeypatch):
+    state, host = study
+    scope = _schedule(state, _slot("test"))
+    registered_at = eval_ledger.summary(state, **scope)["registered_at"]
+    monkeypatch.setattr(eval_ledger, "now", lambda: registered_at)
+    with pytest.raises(ValueError, match="predates prospective registration"):
+        experience.observe_evaluation(state, **scope, slot_id="test",
+                                      observation={"status": "runtime_failed", "violations": ["timeout"]},
+                                      evidence=b"runtime failure proof")
+    assert eval_ledger.summary(state, **scope)["slots"][0]["status"] == "scheduled"
