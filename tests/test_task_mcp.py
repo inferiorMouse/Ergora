@@ -2629,7 +2629,7 @@ def test_oversized_review_packet_spills_to_sealed_artifact_handle_readable_and_q
     async def exercise_mcp(server, stderr):
         async with stdio_session(server, stderr) as session:
             tool_names = sorted(session.tools)
-            assert tool_names == ["list", "query", "read"]
+            assert tool_names == ["list", "outline", "query", "read"]
             listing = await session.attachments(sources_only=True)
             entry = next(entry for entry in listing if entry["uri"] == "evidence/0000")
             assert entry["size"] == diff_item["size"]
@@ -6075,12 +6075,12 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sta
     notes.unlink()
     grants = _grants.external_context(_store.run_dir(state, run["run_id"]), run["initial_context"], verify=True)
     scope = {"schema_version": 1, "kind": "task-mcp-scope", "run_id": "a" * 32, "input_digest": "b" * 64,
-             "instance": leaf["path"], "tools": ["list", "query", "read"], "files": {}, "external_artifacts": grants}
+             "instance": leaf["path"], "tools": ["list", "outline", "query", "read"], "files": {}, "external_artifacts": grants}
     with ResourceView(scope) as view:
         tools = asyncio.run(task_mcp._build_server(view).list_tools())
         description = next(tool.description or "" for tool in tools if tool.name == "read")
         assert description.count("Use symbol") == 1 and "context/" in description
-        assert "outline" not in description and "repo/" not in description and "packet/" not in description
+        assert "outline" in description and "repo/" not in description and "packet/" not in description
         assert view.read("context/0000", symbol="Model.forward")["content"] == "    def forward(self):\n        return 7\n"
         assert view.read("context/0001", start_line=3)["content"] == "## Method\n"
     raw = _read_json(config)
@@ -6139,7 +6139,7 @@ def test_optional_packet_sides_bind_divergent_commits_and_never_cover_required_b
         assert "symbol" in tool.input_schema["properties"] and "packet/" in (tool.description or "")
         description = tool.description or ""
         assert description.count("Use symbol") == 1
-        assert "outline" not in description and "repo/" not in description
+        assert "outline" in description and "repo/" not in description
         result = loads(tool_text(asyncio.run(server.call_tool("read", {"path": path, "symbol": "total"}))))
         _assert_fields(
             result,
