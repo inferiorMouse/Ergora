@@ -474,8 +474,11 @@ def build_acceptance_report(
         by_path = {row["node"]: row for row in leaf_rows}
         receipt = run["node_states"][slots.writer].get("workspace_receipt") or {}
         report.update(trial_exclusion(by_path[slots.writer], by_path[slots.reviewer], receipt))
-    if failure := _completion.required_host_check_failure(run, leaves):
-        report["host_check_failure"] = failure
+    try:
+        if checks := _completion.verify_required_host_checks(ctx.run_dir, run, leaves):
+            report["host_checks"] = checks
+    except (ValueError, OSError) as error:
+        report["host_check_failure"] = str(error)
     if exclusion and not findings.triage_rejected(leaf_rows[0]):
         raise ValueError("Triage exclusion requires a verified rejection")
     if history := _provenance.review_ledger(run, leaf_rows, review_provenance):

@@ -374,6 +374,7 @@ def _run_acceptance_command(
     )
     receipt: dict[str, Any] = {
         **base,
+        "workspace_sha256": canonical_sha256(mat_manifest),
         "executed": executed,
         "passed": passed,
         "reason": reason,
@@ -393,6 +394,17 @@ def _run_acceptance_command(
         "stdout_truncated": res.out_trunc,
         "stderr_truncated": res.err_trunc,
     }
+    if passed and not res.out_trunc and res.out_bytes.lstrip().startswith(b"{"):
+        # A detached packaging verifier may attest the installed inventory without exposing its stdout.
+        with suppress(ValueError, RecursionError):
+            observation = decode_record(res.out_bytes)
+            inventory = observation.get("product_inventory")
+            pin = observation.get("product_inventory_sha256")
+            if (isinstance(inventory, dict) and inventory and all(sha256(v) for v in inventory.values())
+                    and pin in (None, canonical_sha256(inventory))):
+                receipt["product_inventory_sha256"] = canonical_sha256(inventory)
+            elif inventory is None and sha256(pin):
+                receipt["product_inventory_sha256"] = pin
     if verifier is not None:
         # An abort is evidence about the attempt even when the process reports no gain.
         verified = passed and not res.out_trunc

@@ -961,6 +961,8 @@ def _case_measurement(observation, case, graph, limits, latency, *, host_receipt
     measurements: dict[str, Any] = {"measurement_context": {}}
     receipts = None
     if host is not None:
+        if checks := host.get("host_checks"):
+            measurements["counterfactual"] = forge.winning_comparison(checks[forge.COUNTERFACTUAL_CHECK])
         receipts = forge.ExecutionReceipts(observation["workspace"]["after"], case_input_sha256(case["input"]), host_receipts or {})
     required, required_failure = _output_matches(outputs, case["required"], host=host, measurements=measurements,
                                                  interpreted=interpreted, receipts=receipts)
@@ -1071,7 +1073,8 @@ def _verify_workspace_archive(directory: Path, evidence: dict, *, key: bytes | N
 class WorkspaceRunner:
     """A live host executor and independent grader. Only the host can authenticate counterfactuals.
 
-    The executor records the run, round, writer agent_run_id and reviewer's dispatch archive_sha256.
+    The executor records the run, round, writer agent_run_id, detached product inventory digest
+    and reviewer's dispatch archive_sha256.
     The grader returns the real host_checks receipt and counterfactual_archive bytes separately.
     """
 
@@ -1174,10 +1177,12 @@ def _host_evidence(observation, case, leaves, limits):
             check = evidence.get("host_checks", {}).get(name)
             writer = node["host_check_writer"]
             attempt = observation["leaves"][writer].get("agent_run_id")
+            product = observation["leaves"][writer].get("product_inventory_sha256")
             archive_sha = observation["leaves"][path].get("archive_sha256")
             if (not isinstance(check, dict) or check.get("check_id") != name or check.get("status") != "passed"
                     or check.get("subject_digest") != workspace.get("head") or check.get("workspace_sha256") != workspace["after"]
                     or not attempt or check.get("writer_leaf") != writer or check.get("writer_attempt") != attempt
+                    or not product or check.get("writer_product_inventory_sha256") != product
                     or not observation.get("run_id") or check.get("run_id") != observation["run_id"]
                     or type(observation.get("round")) is not int or check.get("round") != observation["round"]
                     or not archive_sha or check.get("archive_sha256") != archive_sha):
@@ -1394,6 +1399,8 @@ def _measured_arm(directory: Path, arm: dict, checked: dict, spec: dict, limits:
               "measurement_context": {r["id"]: r["measurement_context"] for r in rows if r["measurement_context"]},
               "scores": {r["id"]: r["score"] for r in rows},
               "required_failures": [r["id"] for r in rows if r["reason"]]}
+    if pins := {r["id"]: r["counterfactual"] for r in rows if "counterfactual" in r}:
+        result["counterfactuals"] = pins
     if "pairs" in spec:
         faulty, controls = zip(*spec["pairs"], strict=True)
         hits = [i for i in faulty if i in correct]
@@ -1673,24 +1680,28 @@ def _ablation_index(archive: Path, archive_sha256: str) -> dict:
     return parse_json(raw.decode(), "Ablation archive", finite=True, bounded=True)
 
 
-def verify_promotion_archive(suite: Path, archive: Path, archive_sha256: str, certificate: dict) -> None:
+def verify_promotion_archive(suite: Path, archive: Path, archive_sha256: str, certificate: dict) -> dict:
     """Check the original evidence chain without issuing a new verdict under today's code."""
     index = _ablation_index(archive, archive_sha256)
     _, spec = _frozen_suite(suite, index["suite_sha256"])
     if (index["evaluator_sha256"] != spec["evaluator_sha256"]
             or any(index[key] != certificate[key] for key in ("suite_sha256", "evaluator_sha256", "oracle_sha256"))):
         raise ValueError("Archive differs from the certified suite, evaluator or oracle")
+    comparisons = {}
     for label, arm in index["arms"].items():
         directory = check_input_path(archive.parent / label, archive.parent)
         _trial_manifest(directory / "manifest", arm)
         for sample in ("replay", "repeat") if "repeat_sha256" in arm else ("replay",):
             replay = {"path": directory / sample / "result.json", "ref": arm[sample + "_sha256"]}
-            for case_dir, _, observation in _confirmed_cases(replay, spec, arm["root"]["digest"], arm["manifest_sha256"]):
+            for case_dir, row, observation in _confirmed_cases(replay, spec, arm["root"]["digest"], arm["manifest_sha256"]):
                 if "host_checks" in observation.get("host_observation", {}):
                     receipt = observation["host_observation"]["host_checks"][forge.COUNTERFACTUAL_CHECK]
                     raw = read_raw(case_dir / "counterfactual.json", 16_777_216)
-                    if hashlib.sha256(raw).hexdigest() != receipt["archive_sha256"]:
+                    if (hashlib.sha256(raw).hexdigest() != receipt["archive_sha256"]
+                            or row["counterfactual"]["archive_sha256"] != receipt["archive_sha256"]):
                         raise ValueError("Historical counterfactual archive authentication failed")
+                    comparisons.setdefault(label, {}).setdefault(sample, {})[row["id"]] = row["counterfactual"]
+    return comparisons
 
 
 def ablation_report(suite: Path, archive: Path, archive_sha256: str) -> dict:

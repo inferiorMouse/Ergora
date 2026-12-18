@@ -325,12 +325,21 @@ def _confirm_replay_selection(owner: Path, row: dict) -> None:
     if (certificate["selection_sha256"] != canonical_sha256(row) or certificate["suite_sha256"] != document["suite"]
             or certificate["oracle_sha256"] != document["oracle_sha256"]):
         raise ValueError("Historical promotion receipt differs from the original winning selection")
-    evaluation.verify_promotion_archive(suite, archive, row["ablation"]["sha256"], certificate)
+    comparisons = evaluation.verify_promotion_archive(suite, archive, row["ablation"]["sha256"], certificate)
+    label = _WINNER_LABEL[row["winner_arm"]]
+    if row["replay_selection"]["counterfactuals"] != comparisons.get(label, {}):
+        raise ValueError("Historical selection differs from the winning counterfactual archives")
 
 
 def _selection_receipt(owner, archive, label, report) -> dict:
+    arm = report["arms"][label]
+    samples = {"replay": arm, "repeat": arm.get("repeat", {})}
     return {"path": (archive.parent / label / "manifest").relative_to(owner).as_posix(),
-            "sha256": report["receipts"][label]["manifest_sha256"]}
+            "sha256": report["receipts"][label]["manifest_sha256"],
+            "tree_sha256": report["receipts"][label]["tree_sha256"],
+            "archive_sha256": report["archive_sha256"], "winner_arm": report["winner_arm"],
+            "comparative_verdict": report["comparative_verdict"],
+            "counterfactuals": {name: sample["counterfactuals"] for name, sample in samples.items() if "counterfactuals" in sample}}
 
 
 def _arm_receipt(owner, archive, label, report) -> dict:
@@ -651,9 +660,14 @@ def _check_verify_retry(prior: dict, document: dict, proposal: str, verification
             or prior["run"] != document["run"] or prior["snapshot"] != document["snapshot"] or prior["workflow"] != candidate["id"]):
         raise ValueError("Verification retry conflicts with the settled proposal")
     if prior["verdict"] == "promote":
-        selected = document.get(_WINNER_LABEL.get(prior.get("winner_arm", ""), ""))
+        label = _WINNER_LABEL.get(prior.get("winner_arm", ""), "")
+        selected = document.get(label)
+        replay = prior.get("replay_selection") or {}
         patch = document.get("simplified_patch" if prior.get("winner_arm") == "simplified" else "patch")
         if (not selected or prior["selected_digest"] != selected["digest"] or prior["version"] != selected["version"]
+                or replay.get("winner_arm") != prior["winner_arm"] or replay.get("comparative_verdict") != prior["comparative_verdict"]
+                or replay.get("archive_sha256") != prior["ablation"]["sha256"] or replay.get("sha256") != document[label + "_sha256"]
+                or replay.get("tree_sha256") != document[label + "_tree_sha256"]
                 or prior.get("patch") != canonical_sha256(patch)
                 or ("frozen_incumbent" in prior) != ("frozen_incumbent" in document)
                 or prior.get("frozen_incumbent") != document.get("frozen_incumbent")):

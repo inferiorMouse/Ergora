@@ -266,7 +266,8 @@ def test_adoption_requires_matching_original_evaluation_archive(skill_project, m
 @pytest.mark.parametrize("drift", [None, "provider", "model", "cost_unit", "missing"])
 def test_pinned_rsi_execution_identity_gates_adoption_and_cost_units(skill_project, monkeypatch, drift):
     state, repo, source, baseline, _ = skill_project
-    identity = {"provider": "controlled-provider", "model": "controlled-model", "cost_unit": "USD"}
+    identity = {"provider": "controlled-provider", "model": "controlled-model", "cost_unit": "USD",
+                "reasoning_mode": "fixed", "effort": "high"}
     scorer = repo / "identity-scorer.py"
     scorer.write_text(f'''
 import json, pathlib, sys
@@ -1182,7 +1183,7 @@ def _install_observer_workflow(state, tmp_path, variant):
     if variant == "benchmark":
         from fixtures.autopilot_support import install_benchmark
 
-        return install_benchmark(state, tmp_path), {}
+        return install_benchmark(state, tmp_path, expose_plan=True), {}
     if variant == "template-forge":
         return workflows.install_preset(state, "template-forge")["root"], {}
 
@@ -1249,6 +1250,9 @@ def _install_observer_workflow(state, tmp_path, variant):
         "explain": {"node": optional, "consumers": consumers, "ports": ports}}
 
 
+_REPLAY_IDENTITY = {"model_revision": "fixed-test-revision", "reasoning_mode": "fixed", "effort": "high"}
+
+
 @pytest.fixture
 def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     import hashlib
@@ -1264,7 +1268,7 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     variant = getattr(request, "param", None)
     if variant == "template-forge":
         request.getfixturevalue("source_task_mcp")
-    head = init_git_repo(repo, {"model.py": "value = 1\n"}, message="init")
+    init_git_repo(repo, {"model.py": "value = 1\n"}, message="init")
     projects.create(state, "demo", repo)
     installed, optional_nodes = _install_observer_workflow(state, tmp_path, variant)
     selected_benchmark = variant == "benchmark"
@@ -1341,15 +1345,9 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
         options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if variant == "template-forge":
         config["workspace_dir"] = str(repo)
-        writer = "root/author-and-pack"
-        config["checkpoints"] = {writer: {"mode": "human", "when": "after"}}
-        paused = engine.start_run(state, raw_config=config, options=options)
-        capture = paused["node_states"][writer]["workspace_receipt"]
-        check = persistence.forge_check(head, writer_leaf=writer, writer_attempt=capture["agent_run_id"])
-        engine.record_host_check_receipt(state, paused["run_id"], check)
-        run = engine.decide_run(state, paused["run_id"], "approve", engine.DecisionOptions(
-            expected_decision_id=paused["pending_decision"]["decision_id"], clock=options.clock,
-        ))
+        host = request.getfixturevalue("forge_host")
+        options = engine.StartOptions(clock=options.clock, acceptance_command=host.command, counterfactual_provider=host)
+        run = engine.start_run(state, raw_config=config, options=options)
     else:
         config["mode"] = "text-only"
         run = engine.start_run(state, raw_config=config, options=options)
@@ -1358,12 +1356,14 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
                                 options=engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
     assert run["status"] == "completed", run.get("stop_reason")
     suite = tmp_path / "suite.json"
+    # Independent approval is a required control. Prove the objective on the actual producer port.
+    answer = {"artifacts": {"response": "design retained 42" if has_job else "valid"}}
     spec = {"format": "workflow-replay", "workflow": installed["id"], "editable_text": ["instructions.md"],
-            "optional_nodes": optional_nodes,
+            "optional_nodes": optional_nodes, **_REPLAY_IDENTITY,
             "evaluator_sha256": hashlib.sha256(Path(evaluation.__file__).read_bytes()).hexdigest(),
             "replay_endpoint": "https://replay.invalid/model", "max_leaf_tokens": 100, "score_tolerance": 0, "latency_tolerance_seconds": 30,
             "cases": [{"id": s, "lineage": s, "split": s, "input": {"repo": s, "task": s},
-                       "required": {"result": result}, "quality": {"result": result}}
+                       "required": {"result": result}, "quality": {"answer": answer}}
                       for s in ("train", "validation", "holdout")]}
     digest = installed["digest"]
     if selected_benchmark:
@@ -1399,7 +1399,10 @@ def _patch_inference_connection(monkeypatch, cli, send):
             data = json.loads(payload)
             host = "observer.invalid" if data["operation"] == "observe" else "replay.invalid"
             assert self.url.hostname == host
-            self.body = BytesIO(json.dumps(send(f"https://{host}{path}", data), allow_nan=False).encode())
+            reply = send(f"https://{host}{path}", data)
+            if data["operation"] == "replay-leaf":
+                reply = {**_REPLAY_IDENTITY, **reply}
+            self.body = BytesIO(json.dumps(reply, allow_nan=False).encode())
 
         def getresponse(self):
             return SimpleNamespace(status=200, read=self.body.read)
@@ -1443,7 +1446,8 @@ def _ratchet_inference(run, digest, change, seen):
                 response = {"summary": "produced-value", "artifacts": {"response": "malformed-value" if malformed else "valid"}}
                 if "Use the correct answer." in prompt:
                     response["artifacts"]["response"] = "correct answer"
-        return {"response": response, "tokens": data["max_total_tokens"] if change == "over-budget" and seen else 10}
+        meter = _REPLAY_IDENTITY if data["operation"] == "replay-leaf" else {}
+        return {**meter, "response": response, "tokens": data["max_total_tokens"] if change == "over-budget" and seen else 10}
 
     return send
 
@@ -1602,7 +1606,8 @@ def test_observer_workflow_ratchet(observer_run, change, verdict, monkeypatch):
     else:
         assert decided["selected_digest"] == incumbent
         if change == "break":
-            assert seen.count("root/review") == 6 and "holdout" in decided["reason"]
+            failed = json.loads((ledger.parent / decided["candidate_replay"]["path"]).read_bytes())
+            assert any(case["id"] == "holdout" and case["reason"] for case in failed["cases"])
         if change == "changed-telemetry":
             assert not seen and "telemetry changed" in decided["reason"]
         if change == "over-budget":
@@ -1921,8 +1926,9 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeyp
 
     def send(_endpoint, data):
         if data["operation"] == "observe":
-            patch = {"path": "instructions.md", "before": "The author packages or verifies reuse.",
-                     "after": "The author packages or verifies reuse and records the evidence."}
+            before = next(item["text"] for path, item in data["files"].items()
+                          if path.endswith("/instructions.md") and digest in path)
+            patch = {"path": "instructions.md", "before": before, "after": before + "\nRecord the evidence."}
             return {"response": {"run": run["run_id"], "snapshot": digest, "patch": patch}, "tokens": 10}
         return {"response": cases[0]["required"]["result"], "tokens": 10, "model_revision": data["model_revision"]}
 
@@ -1931,17 +1937,11 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeyp
                      "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1"]) == 0
     observed = json.loads(capsys.readouterr().out)
-    assert observed["proposal"]
+    assert observed["proposal"], observed
     assert cli.main(["--home", str(state.root), "run", "retrospective", "verify", "demo",
-                     "--proposal", observed["proposal"], "--suite", str(suite)]) == 0
-    verified = json.loads(capsys.readouterr().out)
-    ledger, = state.root.rglob("observer-results.jsonl")
-    archive = verified["ablation"]
-    assert cli.main(["--home", str(state.root), "run", "retrospective", "ablate", "--suite", str(suite),
-                     "--archive", str(ledger.parent / archive["path"]),
-                     "--archive-sha256", archive["sha256"]]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert "capabilities outside data-only replay" in report["arms"]["baseline"]["error"]
+                     "--proposal", observed["proposal"], "--suite", str(suite)]) != 0
+    assert not list(state.root.rglob(observed["proposal"] + "-replay"))
+    assert not list(state.root.rglob("observer-results.jsonl"))
 
 
 def _prepare_readonly_pair(observer_run, monkeypatch, port):

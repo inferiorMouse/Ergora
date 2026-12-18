@@ -725,6 +725,7 @@ class HostRunner:
     timeout: float
     grader_files: tuple[Path, ...] = ()
     execution_receipts: Mapping[str, str] = field(default_factory=dict, repr=False)
+    stop_requested: Callable[[], bool] | None = field(default=None, repr=False)
 
     def grader_sha256(self) -> str:
         """Bind argv, executable and explicitly supplied grader assets, without publishing their bytes."""
@@ -749,6 +750,7 @@ class HostRunner:
         argv = landlock.wrap_command([program, *self.command[1:]], policy, policy_file=policy_file,
                                      isolated_python=True, python_executable=sys.executable, seccomp_profile="acceptance")
         result = processes.run(argv, work, output, timeout, stdin=canonical_json_bytes(request).decode(),
+                               stop_requested=self.stop_requested,
                                env={"HOME": str(work), "TMPDIR": str(work), "ERGORA_HOME": request["state"]})
         if result.get("subtree_cleanup") or result["status"] not in {"succeeded", "failed", "timed_out"}:
             raise ValueError("Interrupted downstream check or unconfirmed cleanup")
@@ -802,6 +804,8 @@ class HostRunner:
         spent = 0
         interrupted = False
         for arm, case, _, pin in _slots(identity, bundles):
+            if self.stop_requested and self.stop_requested():
+                raise ValueError("Stopped during counterfactual comparison")
             stage = stages[arm]
             if interrupted:
                 results[arm].setdefault(case.case_id, []).append({
@@ -842,6 +846,17 @@ class HostRunner:
         archive = {"body": body, "hmac": _sign(body, key)}
         assets.check_document_tree(archive, "Counterfactual")
         return canonical_json_bytes(archive)
+
+
+@dataclass(frozen=True)
+class HostComparison:
+    """Independent authorization and staged packages supplied by a trusted host, outside the agent graph."""
+
+    manifest: ComparisonManifest
+    stages: Mapping[str, StagedArm]
+    key: bytes = field(repr=False)
+    runner: HostRunner | None = None
+    archive: bytes | None = field(default=None, repr=False)
 
 
 def _request(stage: StagedWorkflow | StagedArm, binding: dict, pins: dict) -> dict:
@@ -1190,9 +1205,28 @@ def host_check_receipt(archive: bytes, staged: StagedWorkflow | StagedArm | Mapp
 
 def verify_host_check_receipt(archive: bytes, receipt: dict, **trust: Unpack[_TrustAnchor]) -> None:
     """Verify the full dispatch receipt with the host key or a previously sealed archive digest."""
-    body = _authenticate(archive, None, **trust)
-    if canonical_json_bytes(_host_receipt(body, sha256_bytes(archive))) != canonical_json_bytes(receipt):
+    if canonical_json_bytes(replay_host_check(archive, **trust)) != canonical_json_bytes(receipt):
         raise ValueError("Host check receipt differs from the authenticated counterfactual archive")
+
+
+def replay_host_check(archive: bytes, **trust: Unpack[_TrustAnchor]) -> dict:
+    """Recompute selection from every scheduled result, including controls, on a cold host."""
+    return _host_receipt(_authenticate(archive, None, **trust), sha256_bytes(archive))
+
+
+def winning_comparison(receipt: dict) -> dict:
+    """Identify an authenticated writer comparison without disclosing hidden cases or runtime settings."""
+    writer, winner = receipt.get("writer_arm"), receipt.get("winner_arm")
+    pins = receipt.get("winner_arm_digests") or {}
+    inventory = receipt.get("winner_product_inventory")
+    if (receipt["status"] != "passed" or writer not in ("simplified", "proposed") or winner not in (writer, "incumbent")
+            or not inventory or pins.get("role") != winner or pins.get("product_inventory") != inventory
+            or canonical_sha256(inventory) != receipt.get("writer_product_inventory_sha256")
+            or receipt["product_inventory_sha256"] != receipt["writer_product_inventory_sha256"]):
+        raise ValueError("Counterfactual winner does not certify the measured writer product")
+    return {**{k: receipt[k] for k in ("archive_sha256", "comparison_manifest_sha256", "writer_arm",
+                                        "winner_arm", "comparative_verdict", "product_inventory_sha256")},
+            "arm_sha256": canonical_sha256(pins)}
 
 
 def _host_receipt(body: dict, archive_sha: str) -> dict:
@@ -1224,7 +1258,11 @@ def _host_receipt(body: dict, archive_sha: str) -> dict:
         scope = {"subject_digest": binding["head"], "writer_leaf": binding["leaf"], "writer_attempt": binding["attempt"]}
         if binding.get("workspace_sha256"):
             scope.update(workspace_sha256=binding["workspace_sha256"], run_id=binding["run_id"])
+    if writer := binding.get("writer_arm"):
+        scope.update(writer_arm=writer,
+                     writer_product_inventory_sha256=canonical_sha256(pins[writer]["product_inventory"]))
     return {"check_id": COUNTERFACTUAL_CHECK, "round": binding["round"], **scope,
+            "comparison_manifest_sha256": canonical_sha256(binding),
             "status": "passed" if passed else "failed", "exit_code": int(not passed),
             "archive_sha256": archive_sha, "winner_arm": winner, "winner_product_inventory": inventory,
             "comparative_verdict": verdict, "arm_summaries": summaries, "paired_deltas": comparisons,

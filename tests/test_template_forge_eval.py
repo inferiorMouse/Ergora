@@ -76,7 +76,10 @@ def test_paired_host_receipt_and_offline_predicate(paired):
     assert not verify_counterfactual_archive(archive, before, binding, expected_role="before", key=key)
     receipt = host_check_receipt(archive, after, binding, key=key)
     projected = _project(receipt)
-    assert projected["certifies_candidate"] is True
+    # A Step 5B repair does not authorize a V3 writer comparison.
+    assert projected["certifies_candidate"] is False
+    assert projected["comparative_verdict"] == "repair_passed"
+    assert projected["archive_sha256"] == receipt["archive_sha256"]
     assert projected["writer_leaf"] == binding.leaf and projected["writer_attempt"] == binding.attempt
     assert _project(receipt)["product_inventory_sha256"] == sha256_bytes(canonical_json_bytes(binding.product_inventory))
     assert receipt["archive_sha256"] == sha256_bytes(archive)
@@ -157,7 +160,7 @@ def test_reuse_requires_both_identical_arms_to_pass(paired, tmp_path):
     runner = HostRunner((sys.executable, "-I", "-c", _GRADER), tmp_path / "reuse", 10)
     archive = runner.run(after, after, binding, key=key)
     assert verify_counterfactual_archive(archive, after, binding, expected_role="after", key=key)
-    assert _project(host_check_receipt(archive, after, binding, key=key))["certifies_candidate"]
+    assert not _project(host_check_receipt(archive, after, binding, key=key))["certifies_candidate"]
     body = json.loads(archive)["body"]
     body["results"]["before"]["fault"][0]["stdout"] = body["results"]["before"]["clean"][0]["stdout"]
     assert not verify_counterfactual_archive(_signed(body, key), after, binding, expected_role="after", key=key)

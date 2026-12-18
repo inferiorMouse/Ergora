@@ -20,8 +20,6 @@ from typing import Any
 import pytest
 from fixtures import workflow_support as wf
 from fixtures.autopilot_support import (
-    forge_check,
-    forge_writer_check,
     measure_request,
     measurement_check,
     measurement_contract,
@@ -49,7 +47,7 @@ from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.inputs import _admission, _grants, _views
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.prompts import _tasks, _tickets
-from ergora.autopilot.state import _store
+from ergora.autopilot.state import _projections, _store
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import helper as ws_helper
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
@@ -1114,51 +1112,48 @@ def test_unborn_repo_first_commit_diff_and_multibyte_utf8_boundary_receipt(tmp_p
 @pytest.mark.parametrize("late,expected", [
     ({"status": "failed", "exit_code": 1}, "awaiting_acceptance"),
     ({"product_inventory_sha256": "c" * 64}, "awaiting_acceptance"),
-    (None, "awaiting_acceptance"),
+    ({"archive_sha256": "b" * 64}, "awaiting_acceptance"),
+    ({"comparison_manifest_sha256": "a" * 64}, "awaiting_acceptance"),
+    ({"winner_arm": "simplified"}, "awaiting_acceptance"),
     ({"check_id": "other", "status": "failed", "exit_code": 1}, "completed"),
     ({"subject_digest": "b" * 40, "status": "failed", "exit_code": 1}, "completed"),
 ])
-def test_template_forge_host_check_after_reviewer_dispatch(tmp_path, late, expected):
-    state = State(tmp_path / "state")
-    repo = tmp_path / "repo"
-    head = init_git_repo(repo)
-    _register_project(state, repo)
+def test_template_forge_host_check_after_reviewer_dispatch(workspace_project, forge_host, late, expected):
+    state, repo, _ = workspace_project
+    seen = {}
 
     def runner(req):
         if req["leaf"]["role"] != "reviewer":
             return {"status": "succeeded", "summary": "Reuse existing workflow"}
-        assert '"certifies_candidate": true' in req["task_text"]
-        engine.record_host_check_receipt(state, req["run_id"], {**passed, **late})
+        manifest = json.loads(req["task_text"].split(_projections.REVIEWER_MANIFEST_HEADING)[1].strip().splitlines()[0])
+        active, = [row for row in manifest["checks"] if row["certifies_candidate"]]
+        assert active["winner_product_inventory"] == forge_host.inventory and active["winner_arm_digests"]["arm_sha256"]
+        assert "hidden-behavior" not in req["task_text"]
+        _, current = _store.load_run_state(state, req["run_id"])
+        seen.update(current["host_check_receipts"][-1])
+        assert all(seen[k] == active[k] for k in ("archive_sha256", "comparison_manifest_sha256", "winner_arm"))
+        if late.get("status") == "failed":
+            engine.record_host_check_receipt(state, req["run_id"], {**seen, **late})
+        else:
+            mutate_run(state, req["run_id"], lambda doc: doc["host_check_receipts"].append({**seen, **late}))
         return {"status": "succeeded", "summary": "Reviewed dispatched evidence", "verdict": "approve"}
 
-    paused = engine.start_run(state, raw_config={
+    run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": "template-forge", "workspace_dir": str(repo),
         "goal": "Review existing workflow", "auto_accept": True,
-        "checkpoints": {"root/author-and-pack": {"mode": "human", "when": "after"}},
-    }, options=engine.StartOptions(leaf_runner=runner))
-    rid = paused["run_id"]
-    capture = paused["node_states"]["root/author-and-pack"]["workspace_receipt"]
-    passed = forge_check(head, writer_leaf=capture["instance"], writer_attempt=capture["agent_run_id"])
-    if late is None:
-        passed.pop("product_inventory_sha256")
-        late = {}
-    recorded = engine.record_host_check_receipt(state, rid, passed)
-    run = engine.decide_run(state, rid, "approve", engine.DecisionOptions(
-        expected_decision_id=paused["pending_decision"]["decision_id"], leaf_runner=runner,
-    ))
+    }, options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=forge_host))
     assert run["status"] == expected, run.get("pending_decision")
     assert run["acceptance_report"]["all_reviews_approved"]
     attempt = run["node_states"]["root/adversarial-stress-auditor"]["last_run_id"]
     snapshot = run["dispatched_host_checks_by_attempt"][attempt]
-    assert run["host_check_snapshots"][snapshot] == recorded["host_check_receipts"]
-    assert len(run["host_check_receipts"]) == 2
+    assert run["host_check_snapshots"][snapshot] == [seen]
     if expected == "awaiting_acceptance":
-        assert passed["check_id"] in run["pending_decision"]["summary"]
+        assert run["acceptance_report"]["host_check_failure"]
         assert "approve" not in run["pending_decision"]["options"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Antigravity workspace-task-mcp and frozen repo_view require Linux")
-def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tmp_path: Path) -> None:
+def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tmp_path: Path, forge_host) -> None:
     """Downstream read-only reviewers automatically get repo_view at round_end_head for untouched-file grep."""
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
@@ -1169,8 +1164,7 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
     def runner(req: dict[str, Any]) -> dict[str, Any]:
         if req["leaf"]["path"] == "root/author-and-pack":
             ws = req["workspace_dir"]
-            head = commit_files(ws, "add caller", {"forked_caller.py": "def duplicate_resolver(x):\n    return x * 2\n"})
-            engine.record_host_check_receipt(state, req["run_id"], forge_writer_check(req, head))
+            commit_files(ws, "add caller", {"forked_caller.py": "def duplicate_resolver(x):\n    return x * 2\n"})
             return {"status": "succeeded", "summary": "Committed caller", "response": "done"}
         return {"status": "succeeded", "summary": "Audited", "verdict": "approve", "response": "ok"}
 
@@ -1184,7 +1178,7 @@ def test_workspace_capture_freezes_readonly_repo_view_for_downstream_reviewer(tm
             "workspace_dir": str(repo),
             "auto_accept": True,
         },
-        options=engine.StartOptions(leaf_runner=runner),
+        options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=forge_host),
     )
     assert run["status"] == "completed"
     run_dir = _store.run_dir(state, run["run_id"])
@@ -1516,24 +1510,22 @@ def _install_composition(state, tmp_path, nodes):
 
 @_LINUX_WORKSPACE
 @pytest.mark.parametrize("redirect", [False, True], ids=["valid", "redirect-after-failure"])
-def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_path, redirect):
-    state, repo, baseline = workspace_project
+def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_path, redirect, forge_host):
+    state, repo, _ = workspace_project
     workflow = _compose_forge(state, tmp_path, dev=True)
-    checks = {}
 
     def runner(req):
         path = req["leaf"]["path"]
         if req["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
-        head = baseline if path == "root/dev/develop" else commit_files(repo, "Pack", {"proposal.txt": "Pack"})
-        checks[path] = forge_writer_check(req, head)
-        engine.record_host_check_receipt(state, req["run_id"], checks[path])
+        if path != "root/dev/develop":
+            commit_files(repo, "Pack", {"proposal.txt": "Pack"})
         return {"status": "succeeded", "summary": "Done"}
 
     paused = engine.start_run(state, raw_config={
         "project": "demo", "workflow": workflow, "goal": "Review both branches",
         "workspace_dir": str(repo), "auto_accept": False,
-    }, options=engine.StartOptions(leaf_runner=runner))
+    }, options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=forge_host))
     assert paused["status"] == "awaiting_acceptance", paused.get("pending_decision")
     assert len(paused["acceptance_report"]["review_verdicts"]) == 2
     assert "approve" in paused["pending_decision"]["options"]
@@ -1546,7 +1538,7 @@ def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_pa
         assert engine.decide_run(state, rid, "approve", options)["status"] == "completed"
         return
 
-    failed = {**checks["root/forge/author-and-pack"], "status": "failed", "exit_code": 1}
+    failed = {**paused["host_check_receipts"][-1], "status": "failed", "exit_code": 1}
     engine.record_host_check_receipt(state, rid, failed)
 
     def redirect_auditor(doc):
@@ -1562,9 +1554,9 @@ def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_pa
 
 
 @_LINUX_WORKSPACE
-@pytest.mark.parametrize("late_failure", [True, False], ids=["same-inventory-late-failure", "distinct-inventories"])
-def test_dual_forge_same_head_isolates_writer_checks(workspace_project, tmp_path, late_failure):
-    state, repo, head = workspace_project
+@pytest.mark.parametrize("late_failure", [True, False], ids=["same-inventory-late-failure", "distinct-writer-attempts"])
+def test_dual_forge_same_head_isolates_writer_checks(workspace_project, tmp_path, late_failure, forge_host):
+    state, repo, _ = workspace_project
     root = workflow_definitions.install_preset(state, "template-forge")["root"]
     workflow = _install_composition(state, tmp_path, [wf.child(name, root) for name in ("a", "b")])
     checks, reviews = {}, []
@@ -1572,6 +1564,8 @@ def test_dual_forge_same_head_isolates_writer_checks(workspace_project, tmp_path
     def runner(req):
         branch = req["leaf"]["path"].split("/")[1]
         if req["leaf"]["role"] == "reviewer":
+            _, current = _store.load_run_state(state, req["run_id"])
+            checks[branch] = current["host_check_receipts"][-1]
             reviews.append((branch, req["task_text"]))
             return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
         if branch == "b":
@@ -1579,15 +1573,12 @@ def test_dual_forge_same_head_isolates_writer_checks(workspace_project, tmp_path
             if late_failure:
                 failed = {**checks["a"], "status": "failed", "exit_code": 1}
                 engine.record_host_check_receipt(state, req["run_id"], failed)
-        inventory = "a" if late_failure else branch
-        checks[branch] = forge_writer_check(req, head, product_inventory_sha256=inventory * 64)
-        engine.record_host_check_receipt(state, req["run_id"], checks[branch])
         return {"status": "succeeded", "summary": "Reuse clean HEAD"}
 
     run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": workflow, "goal": "Audit independent products",
         "workspace_dir": str(repo), "auto_accept": True,
-    }, options=engine.StartOptions(leaf_runner=runner))
+    }, options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=forge_host))
     assert [branch for branch, _ in reviews] == ["a", "b"]
     assert run["acceptance_report"]["all_reviews_approved"]
     if late_failure:
@@ -1607,8 +1598,8 @@ def test_dual_forge_same_head_isolates_writer_checks(workspace_project, tmp_path
 
 @_LINUX_WORKSPACE
 @pytest.mark.usefixtures("source_task_mcp")
-def test_dual_forge_handoff_rejects_shadow_dependencies(workspace_project, tmp_path, monkeypatch):
-    state, repo, head = workspace_project
+def test_dual_forge_handoff_rejects_shadow_dependencies(workspace_project, tmp_path, monkeypatch, forge_host):
+    state, repo, _ = workspace_project
     root = workflow_definitions.install_preset(state, "template-forge")["root"]
     workflow = _install_composition(state, tmp_path, [wf.child(name, root) for name in ("a", "b")])
     writers = ["root/a/author-and-pack", "root/b/author-and-pack"]
@@ -1621,17 +1612,14 @@ def test_dual_forge_handoff_rejects_shadow_dependencies(workspace_project, tmp_p
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config={
-        **native_development_config(repo), "workflow": workflow,
+        **native_development_config(repo), "workflow": workflow, "acceptance_command": forge_host.command,
         "checkpoints": {path: {"mode": "human", "when": "after"} for path in writers},
     })
     rid = run["run_id"]
     for path in writers:
         assert run["pending_decision"]["node"] == path
-        capture = run["node_states"][path]["workspace_receipt"]
-        check = forge_check(head, writer_leaf=path, writer_attempt=capture["agent_run_id"])
-        engine.record_host_check_receipt(state, rid, check)
         run = engine.decide_run(state, rid, "approve", engine.DecisionOptions(
-            expected_decision_id=run["pending_decision"]["decision_id"],
+            expected_decision_id=run["pending_decision"]["decision_id"], counterfactual_provider=forge_host,
         ))
     assert run["status"] == "completed", run.get("stop_reason")
     exported = handoff.export_execution_handoff(state, rid, kind="development-work")
@@ -1660,7 +1648,7 @@ def test_dual_forge_handoff_rejects_shadow_dependencies(workspace_project, tmp_p
 
 @_LINUX_WORKSPACE
 @pytest.mark.parametrize("retry", [False, True], ids=["unscoped-before-dispatch", "same-round-writer-retry"])
-def test_single_forge_requires_current_writer_attempt(workspace_project, retry):
+def test_single_forge_requires_current_writer_attempt(workspace_project, retry, forge_host):
     state, repo, head = workspace_project
     writer = "root/author-and-pack"
     attempts, checks = [], []
@@ -1669,7 +1657,10 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry):
         if req["leaf"]["path"] == writer:
             attempts.append(req["agent_run_id"])
             if retry and len(attempts) == 1:
-                engine.record_host_check_receipt(state, req["run_id"], forge_writer_check(req, head))
+                engine.record_host_check_receipt(state, req["run_id"], {
+                    "check_id": "template-forge.counterfactual", "status": "failed", "round": 1,
+                    "subject_digest": head, "writer_leaf": writer, "writer_attempt": req["agent_run_id"],
+                })
                 return {"status": "timed_out", "error": "Leaf timed out", "timeout_reason": "leaf_timeout"}
             return {"status": "succeeded", "summary": "Reuse clean HEAD"}
         manifest = json.loads(req["task_text"].split("Reviewer Factual Manifest (Host-Projected):\n")[1].splitlines()[0])
@@ -1679,10 +1670,13 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry):
     admitted = engine.start_run(state, raw_config={
         "project": "demo", "workflow": "template-forge", "workspace_dir": str(repo),
         "goal": "Review existing workflow", "auto_accept": True,
-    }, options=engine.StartOptions(auto_advance=False, leaf_runner=runner))
+    }, options=engine.StartOptions(auto_advance=False, leaf_runner=runner, acceptance_command=forge_host.command))
     rid = admitted["run_id"]
     if not retry:
-        engine.record_host_check_receipt(state, rid, forge_check(head))
+        with pytest.raises(ValueError, match="archive"):
+            engine.record_host_check_receipt(state, rid, {
+                "check_id": "template-forge.counterfactual", "status": "passed", "round": 1, "subject_digest": head,
+            })
         engine.record_host_check_receipt(state, rid, {
             "check_id": "packaging", "round": 1, "subject_digest": head, "status": "passed",
         })
@@ -1695,15 +1689,93 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry):
         assert run["host_check_receipts"][0]["writer_attempt"] == attempts[0]
     capture = run["node_states"][writer]["workspace_receipt"]
     assert capture["agent_run_id"] == attempts[-1] and capture["round_end_head"] == head
-    assert run["round"] == 1 and run["acceptance_report"]["all_reviews_approved"]
-    certified = {check["check_id"]: check["certifies_candidate"] for check in checks}
-    if retry:
-        assert "template-forge.counterfactual" not in certified
-    else:
-        assert certified == {"template-forge.counterfactual": False, "packaging": True}
-    assert run["status"] == "awaiting_acceptance"
-    assert writer in run["acceptance_report"]["host_check_failure"]
-    assert "approve" not in run["pending_decision"]["options"]
+    assert run["status"] == "awaiting_decision" and not checks
+    pending = run["pending_decision"]
+    assert pending["kind"] == "host_check_required" and "approve" not in pending["options"]
+    assert not run["node_states"][pending["node"]].get("last_run_id")
+    assert not run.get("dispatched_host_checks_by_attempt")
+    options = engine.DecisionOptions(expected_decision_id=pending["decision_id"], leaf_runner=runner,
+                                      counterfactual_provider=forge_host)
+    with pytest.raises(ValueError, match="host check|unavailable|not allowed"):
+        engine.decide_run(state, rid, "approve", options)
+    run = engine.decide_run(state, rid, "retry", options)
+    assert run["status"] == "completed" and run["round"] == 1
+    certified, = [row for row in checks if row["check_id"] == "template-forge.counterfactual"]
+    assert certified["certifies_candidate"] and certified["writer_attempt"] == attempts[-1]
+
+
+@_LINUX_WORKSPACE
+def test_failed_forge_comparison_requires_revision_before_auditing(workspace_project, forge_host):
+    state, repo, _ = workspace_project
+    reviewed = []
+
+    def runner(request):
+        if request["leaf"].get("required_host_check"):
+            reviewed.append(request["agent_run_id"])
+            return {"status": "succeeded", "verdict": "approve", "summary": "Package verified"}
+        return {"status": "succeeded", "summary": "Deliver unchanged product"}
+
+    passed = forge_host.grader
+    forge_host.grader = passed.replace("new_behavior=True", "new_behavior=False")
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Verify package", "workspace_dir": str(repo),
+        "auto_accept": True,
+    }, options=engine.StartOptions(max_rounds=2, leaf_runner=runner, acceptance_command=forge_host.command,
+                                   counterfactual_provider=forge_host))
+    pending = run["pending_decision"]
+    assert not reviewed and pending["kind"] == "host_check_required" and pending["host_check_status"] == "failed"
+    assert "revise" in pending["options"] and not {"approve", "retry"}.intersection(pending["options"])
+    failed = run["host_check_receipts"][-1]
+    assert failed["status"] == "failed" and failed["archive_sha256"]
+    assert not run["node_states"][pending["node"]].get("last_input_digest")
+    forge_host.grader = passed
+    options = engine.DecisionOptions(expected_decision_id=pending["decision_id"], leaf_runner=runner,
+                                     counterfactual_provider=forge_host, note="Resolve the failed control")
+    run = engine.decide_run(state, run["run_id"], "revise", options)
+    assert run["status"] == "completed" and reviewed
+    assert run["round_history"][-1]["host_check_receipts"][-1] == failed
+    selection = run["acceptance_report"]["host_checks"][pending["node"]]
+    assert selection["writer_attempt"] != failed["writer_attempt"] and selection["archive_sha256"] != failed["archive_sha256"]
+    assert engine.inspect_run(state, run["run_id"])["status"] == "completed"
+
+
+@_LINUX_WORKSPACE
+def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(workspace_project, forge_host):
+    state, repo, _ = workspace_project
+    reviewed = []
+
+    def runner(request):
+        if request["leaf"].get("required_host_check"):
+            reviewed.append(request["agent_run_id"])
+            return {"status": "succeeded", "verdict": "approve", "summary": "Verified"}
+        return {"status": "succeeded", "summary": "Reuse"}
+
+    def mismatch(subject):
+        plan = forge_host(subject)
+        return replace(plan, manifest=replace(plan.manifest, attempt="previous"))
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Review existing workflow",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=mismatch))
+    rid = run["run_id"]
+    pending = run["pending_decision"]
+    assert not reviewed and not run.get("host_check_receipts") and "retry" in pending["options"]
+    plan = forge_host(forge_host.requests[-1])
+    archive = plan.runner.compare(plan.stages, plan.manifest, key=plan.key)
+    imported = replace(plan, runner=None, archive=archive)
+    for source in (replace(imported, archive=archive + b" "), imported):
+        run = engine.decide_run(state, rid, "retry", engine.DecisionOptions(
+            expected_decision_id=run["pending_decision"]["decision_id"], leaf_runner=runner, counterfactual_provider=lambda _, plan=source: plan))
+        if source is not imported:
+            assert run["pending_decision"]["kind"] == "host_check_required" and not reviewed
+    assert run["status"] == "completed" and reviewed
+    receipt = run["host_check_receipts"][-1]
+    assert receipt["archive_sha256"] == hashlib.sha256(archive).hexdigest()
+    substitute = {**receipt, "archive_sha256": "e" * 64}
+    mutate_run(state, rid, lambda doc: doc["host_check_receipts"].append(substitute))
+    with pytest.raises(ValueError):
+        engine.inspect_run(state, rid)
 
 
 def test_composed_forge_rejects_two_transitive_writers(workspace_project, tmp_path):
@@ -1768,21 +1840,19 @@ def test_forge_rejects_partial_revision_at_admission(workspace_project, tmp_path
 
 
 @_LINUX_WORKSPACE
-def test_forge_node_revision_cannot_retain_completed_host_review(workspace_project, tmp_path):
-    state, repo, head = workspace_project
+def test_forge_node_revision_cannot_retain_completed_host_review(workspace_project, tmp_path, forge_host):
+    state, repo, _ = workspace_project
     workflow = _compose_forge(state, tmp_path)
 
     def runner(req):
         if req["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
-        if req["leaf"]["path"] == "root/forge/author-and-pack":
-            engine.record_host_check_receipt(state, req["run_id"], forge_writer_check(req, head))
         return {"status": "succeeded", "summary": "Done"}
 
     paused = engine.start_run(state, raw_config={
         "project": "demo", "workflow": workflow, "goal": "Review both branches", "workspace_dir": str(repo),
         "budget": {"max_rounds": 2}, "checkpoints": {"root/review-notes": {"mode": "human", "when": "after"}},
-    }, options=engine.StartOptions(leaf_runner=runner))
+    }, options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=forge_host))
     reviewer = "root/forge/adversarial-stress-auditor"
     assert paused["node_states"][reviewer]["status"] == "completed"
     pending = paused["pending_decision"]

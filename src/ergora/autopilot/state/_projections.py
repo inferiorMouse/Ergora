@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ergora.autopilot.state import _rounds
+from ergora.autopilot.state import _counterfactual, _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report
 from ergora.definitions import workflows as workflow_definitions
@@ -1453,6 +1453,8 @@ def normalize_host_check_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(inventory, str) or not _SHA256_RE.fullmatch(inventory):
             raise ValueError("Invalid host check product inventory SHA-256")
         normalized["product_inventory_sha256"] = inventory
+    if check_id == _counterfactual.CHECK:
+        normalized.update({k: receipt[k] for k in _counterfactual.IDENTITY if k in receipt})
     _normalize_optional_host_check_fields(receipt, normalized)
     if normalized["status"] == "passed" and "exit_code" in normalized and normalized["exit_code"] != 0:
         raise ValueError(
@@ -1562,6 +1564,11 @@ def _project_check_receipt(
         return _stale_check_entry(check_id, reason, candidate_digest, observed_digest, rec_round)
     source = _sanitize_check_source(receipt.get("source"), host_verified=host_verified)
     certifies = host_verified and candidate_attested and not superseded and status == "passed"
+    if check_id == _counterfactual.CHECK:
+        certifies = (certifies and all(k in receipt for k in _counterfactual.IDENTITY)
+                     and receipt.get("run_id") == run.get("run_id")
+                     and receipt.get("product_inventory_sha256") == receipt.get("writer_product_inventory_sha256")
+                     == canonical_sha256(receipt.get("winner_product_inventory")))
     projected: dict[str, Any] = {
         "check_id": check_id,
         "status": status,
@@ -1583,6 +1590,8 @@ def _project_check_receipt(
         projected["evidence_ref"] = ev_ref
     if host_verified:
         projected.update({k: receipt[k] for k in ("writer_leaf", "writer_attempt", "product_inventory_sha256") if k in receipt})
+        if check_id == _counterfactual.CHECK:
+            projected.update({k: receipt[k] for k in _counterfactual.IDENTITY if k in receipt})
     if host_verified and isinstance(receipt.get("diagnostic"), str) and receipt["diagnostic"].strip():
         projected["diagnostic"] = receipt["diagnostic"]
     return projected

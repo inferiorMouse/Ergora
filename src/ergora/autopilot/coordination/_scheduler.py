@@ -36,7 +36,7 @@ from ergora.autopilot.policy._types import (
 from ergora.autopilot.prompts import _feedback, _tickets
 from ergora.autopilot.prompts._feedback import FlowMapBlockError
 from ergora.autopilot.settlement import _pauses, _preverify, _progression, _settlement
-from ergora.autopilot.state import _checkpoints, _events, _measurements, _records, _store, external_ops
+from ergora.autopilot.state import _checkpoints, _counterfactual, _events, _measurements, _records, _store, external_ops
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -1072,7 +1072,8 @@ def _gated_batch(ctx, run, ready, *, publish_gate, active_paths=()):
     batch = []
     originals = {leaf["path"]: leaf for leaf in run["leaves"]}
     def exclusive(leaf):
-        return tool_nodes.detached(run, leaf["path"]) or ws_identity.workspace_authorized(run["config"], leaf)
+        return (leaf.get("required_host_check") == _counterfactual.CHECK
+                or tool_nodes.detached(run, leaf["path"]) or ws_identity.workspace_authorized(run["config"], leaf))
     if any(path in originals and exclusive(originals[path]) for path in active_paths):
         return []
     for leaf, _ in ready:
@@ -1586,6 +1587,40 @@ class _RoundWindow:
         self.tickets.extend(tickets)
         return kernel.Reservation([kernel.Ticket(ticket.leaf["path"], ticket) for ticket in tickets])
 
+    def _reserve_auditor(self, ready, snapshot, auditor):
+        # The writer and any concurrent work have already settled. Keep expensive hashing
+        # and the trusted grader outside the coordinator lock, then fence the result.
+        ctx = self.ctx
+        started = measure_tick(ctx.clock)
+        check, error = None, None
+        try:
+            check = _preverify.prepare_counterfactual(ctx, snapshot, auditor, _tickets.remaining_wall_seconds(snapshot, ctx))
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            error = str(exc)
+        with _store.state_lock(ctx.run_dir):
+            run, batch, early = self._select_batch_locked(ready)
+            if early is not None:
+                return early
+            if run["fencing_epoch"] != snapshot["fencing_epoch"] or batch != [auditor]:
+                # Do not overwrite a concurrent failure or decision. The immutable seal can be reopened.
+                return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
+            _charge_window(run, max(0.0, measure_tick(ctx.clock) - started))
+            changes = []
+            if check is not None:
+                run.setdefault("host_check_receipts", []).append({**check, "recorded_at": now()})
+                changes.append(("host_check_recorded", {k: check[k] for k in (
+                    "round", "check_id", "status", "subject_digest", "writer_leaf", "writer_attempt",
+                    "archive_sha256", "comparison_manifest_sha256", "winner_arm", "comparative_verdict")}))
+                if check["status"] != "passed":
+                    error = f"Counterfactual failed ({check['comparative_verdict']})"
+            if error is not None:
+                changes.extend(_pauses.pause_at_leaf(ctx, run, auditor, kind="host_check_required", phase="before",
+                                                    check_failure=error, check_failed=check is not None))
+            _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+            if error is not None:
+                return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
+            return self._book_batch_reservation(run, batch)
+
     def reserve(self, ready):
         # Phase 1: select the eligible batch under the coordinator lock BEFORE touching workspace_lock,
         # so a gated run never contends with or fails another run's active writer.
@@ -1595,14 +1630,17 @@ class _RoundWindow:
                 return early
             ws_leaf = next((leaf for leaf in batch if ws_identity.workspace_authorized(run["config"], leaf)), None)
             if ws_leaf is None:
-                return self._book_batch_reservation(run, batch)
-            ws_probe_target = (
-                Path(run["config"]["workspace_dir"]),
-                (run.get("initial_context") or {}).get("workspace_identity"),
-                _external_wait.expected_paused_head(run, ws_leaf["path"]),
-            )
+                if batch[0].get("required_host_check") != _counterfactual.CHECK:
+                    return self._book_batch_reservation(run, batch)
+                if self.tickets:
+                    return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
+        if ws_leaf is None:
+            return self._reserve_auditor(ready, run, batch[0])
         # Phase 2: acquire workspace lock and run git checks OUTSIDE the coordinator lock ONLY for the selected writer.
-        probed = self._probe_workspace_leaf_unlocked(*ws_probe_target)
+        probed = self._probe_workspace_leaf_unlocked(
+            Path(run["config"]["workspace_dir"]), (run.get("initial_context") or {}).get("workspace_identity"),
+            _external_wait.expected_paused_head(run, ws_leaf["path"]),
+        )
         ws_stack, _, _, _, _, from_preheld = probed
         consumed_stack = False
         try:

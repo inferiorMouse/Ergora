@@ -56,6 +56,14 @@ def registration(tmp_path: Path, installation: Path):
 
 
 @pytest.fixture
+def forge_host(tmp_path, monkeypatch):
+    from fixtures.autopilot_support import ForgeHost, use_host_acceptance_abi
+
+    use_host_acceptance_abi(monkeypatch)
+    return ForgeHost(tmp_path / "comparison")
+
+
+@pytest.fixture
 def base(tmp_path: Path):
     return make_base(tmp_path)
 

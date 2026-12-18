@@ -3006,15 +3006,14 @@ def _forge_project(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
-def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(tmp_path):
-    state, repo, head = _forge_project(tmp_path)
+def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(tmp_path, forge_host):
+    state, repo, _ = _forge_project(tmp_path)
     mixed_calls: list[tuple[int, str]] = []
 
     def mixed_review(attempt):
         mixed_calls.append((attempt["round"], attempt["leaf"]["path"]))
         if attempt["leaf"]["role"] == "reviewer":
             return {"status": "succeeded", "result": {"summary": "blocked", "verdict": "request-changes"}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         return {"status": "succeeded", "result": {"summary": "authored"}}
 
     mixed_run = engine.start_run(
@@ -3028,7 +3027,7 @@ def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(t
             "loop": {"revise_from": "root/adversarial-stress-auditor"},
             "budget": {"max_rounds": 3},
         },
-        options=engine.StartOptions(leaf_runner=mixed_review),
+        options=engine.StartOptions(acceptance_command=forge_host.command, counterfactual_provider=forge_host, leaf_runner=mixed_review),
     )
     assert mixed_run["status"] == "awaiting_acceptance"
     assert mixed_run["round"] == 1
@@ -3037,9 +3036,9 @@ def test_mixed_workspace_workflow_revise_from_reviewer_only_does_not_auto_loop(t
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
-def test_revision_feedback_and_operator_notes_replay_at_their_original_round(tmp_path):
+def test_revision_feedback_and_operator_notes_replay_at_their_original_round(tmp_path, forge_host):
 
-    state, repo, head = _forge_project(tmp_path)
+    state, repo, _ = _forge_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
 
     def runner(attempt):
@@ -3048,14 +3047,13 @@ def test_revision_feedback_and_operator_notes_replay_at_their_original_round(tmp
         if attempt["leaf"]["role"] == "reviewer":
             verdict = "request-changes" if attempt["round"] == 1 else "approve"
             return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} verdict", "verdict": verdict}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         return {"status": "succeeded", "result": {"summary": f"round {attempt['round']} proposal"}}
 
     run = engine.start_run(
         state,
         raw_config={"project": "demo-proj", "workflow": "template-forge", "workspace_dir": str(repo),
                     "goal": "Harden loop", "auto_accept": True, "budget": {"max_rounds": 2}},
-        options=engine.StartOptions(leaf_runner=runner),
+        options=engine.StartOptions(acceptance_command=forge_host.command, counterfactual_provider=forge_host, leaf_runner=runner),
     )
     assert run["status"] == "completed" and run["round"] == 2
     author_path = "root/author-and-pack"
@@ -3172,9 +3170,9 @@ def test_auto_accept_matrix_for_reviewerless_and_reviewed_workflows(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Stage-2 workspace-task-mcp requires Linux")
-def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path):
+def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tmp_path, forge_host):
 
-    state, repo, head = _forge_project(tmp_path)
+    state, repo, _ = _forge_project(tmp_path)
     seen_tasks: dict[tuple[int, str], str] = {}
     detailed_finding = "BLOCKER: src/core.py:42 leaks state across rounds.\n" + ("evidence-line\n" * 1000)
 
@@ -3191,7 +3189,6 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
                     },
                 }
             return {"status": "succeeded", "result": {"summary": "Fix verified", "decision": "approve", "artifacts": {"response": "OK"}}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         return {"status": "succeeded", "result": {"summary": f"proposal r{attempt['round']}"}}
 
     run = engine.start_run(
@@ -3204,7 +3201,7 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
             "auto_accept": True,
             "budget": {"max_rounds": 2},
         },
-        options=engine.StartOptions(leaf_runner=runner),
+        options=engine.StartOptions(acceptance_command=forge_host.command, counterfactual_provider=forge_host, leaf_runner=runner),
     )
     assert run["status"] == "completed" and run["round"] == 2
     note = run["feedback_notes"][0]["note"]
@@ -3242,8 +3239,8 @@ def test_reviewer_rejection_feedback_includes_bounded_excerpt_and_receipt_ref(tm
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires a workspace writer")
 @pytest.mark.parametrize("case", ["late", "metric", "mixed", "oversize"])
-def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_path, case):
-    state, repo, head = _forge_project(tmp_path)
+def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_path, case, forge_host):
+    state, repo, _ = _forge_project(tmp_path)
     config = {"project": "demo-proj", "workflow": "template-forge", "workspace_dir": str(repo),
               "goal": "Preserve blockers", "budget": {"max_rounds": 2}, "auto_accept": True}
     if case == "metric":
@@ -3271,11 +3268,10 @@ def test_revision_preserves_full_priority_finding_before_display_clipping(tmp_pa
             return {"status": "succeeded", "result": {"summary": "Reviewed",
                     "decision": "request-changes" if number == 1 else "approve",
                     "artifacts": {"response": response if number == 1 else "Cleared"}}}
-        engine.record_host_check_receipt(state, attempt["run_id"], persistence.forge_writer_check(attempt, head))
         feedback = {"metrics": {"checks": number}, "experiment_cards": [], "falsified_constraints": []}
         return {"status": "succeeded", "result": {"summary": "Written", "artifacts": {"response": json.dumps(feedback)}}}
 
-    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(acceptance_command=forge_host.command, counterfactual_provider=forge_host, leaf_runner=runner))
     if case == "oversize":
         assert not seen and run["status"] == "failed" and "capacity" in run["stop_reason"]
         return

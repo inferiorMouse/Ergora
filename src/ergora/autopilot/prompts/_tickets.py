@@ -21,12 +21,12 @@ from ergora.autopilot.policy._types import (
     measure_tick,
 )
 from ergora.autopilot.prompts import _task_context
-from ergora.autopilot.state import _projections, _records, _rounds, _store
+from ergora.autopilot.state import _counterfactual, _projections, _records, _rounds, _store
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as worktree
 from ergora.configuration import catalog
-from ergora.definitions import evidence_report
+from ergora.definitions import evidence_report, graph_contracts
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import now
 
@@ -278,6 +278,15 @@ class TicketBinding(NamedTuple):
     timeouts: dict
 
 
+def verify_auditor_checks(run_dir: Path, run: dict, leaves: list[dict]) -> None:
+    """Guard both fresh inputs and recovery of a prepared but unsent reservation."""
+    for leaf in leaves:
+        if leaf.get("required_host_check") == _counterfactual.CHECK:
+            writer = graph_contracts.resolve_host_check_writers(run["leaves"])[leaf["path"]]
+            scope = _counterfactual.scope(run, writer, _completion.load_admitted_acceptance_command(run_dir, run))
+            _counterfactual.require_current(run_dir, scope, run.get("host_check_receipts", []))
+
+
 def bind_tickets(run: dict, run_dir: Path, leaves: list[dict], manifest: dict) -> dict[str, TicketBinding]:
     """Resolve the batch from one frozen timeout record and the inspected manifest."""
     record = _read_frozen_timeout_record(run, run_dir)
@@ -526,6 +535,7 @@ def _book_prepared_tickets(
     wall_deadline: float,
     bindings: dict[str, TicketBinding],
 ) -> list[DispatchTicket]:
+    verify_auditor_checks(ctx.run_dir, run, [item[0] for item in prepared_items])
     in_flight_entries: list[dict[str, Any]] = []
     tickets: list[DispatchTicket] = []
     dispatched_at = now()

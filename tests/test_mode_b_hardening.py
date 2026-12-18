@@ -14,7 +14,6 @@ import pytest
 from fixtures import workflow_support
 from fixtures.autopilot_support import (
     analysis_agent,
-    forge_writer_check,
     install_reader,
     measure_request,
     measurement_check,
@@ -1390,7 +1389,8 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
     workflows.prepare_manifest(state.root, document["id"], document["version"], grant, destination)
     composition = workflows.inspect_manifest(destination, material=True)["composition"]
     leaves = _scheduler.extract_leaves(composition)
-    assert graph_contracts.resolve_trial_roles(list(reversed(leaves)), declared=roles).bindings() == roles
+    resolved = graph_contracts.resolve_trial_roles(list(reversed(leaves)), declared=roles)
+    assert resolved is not None and resolved.bindings() == roles
     assert graph_contracts.compiled_semantic_summary(composition)["trial_slots"] == roles
     historical = {key: value for key, value in composition.items() if key != "trial_roles"}
     replay = engine._admission_stub_run({}, leaves, admission={"coverage": {"kind": "custom-unclassified"}})
@@ -1948,7 +1948,7 @@ def test_blockers_keep_nested_sections_and_literal_reproduction_steps(title, fen
 
 
 @pytest.mark.parametrize("workflow", ["dev-loop", "template-forge"])
-def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_static_essays(campaign, workflow):
+def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_static_essays(campaign, workflow, forge_host):
     state, repo, config = campaign
     config.update(workflow=workflow, auto_accept=True, budget={"max_rounds": 2})
     prompts = {}
@@ -1959,16 +1959,17 @@ def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_st
         number, path = attempt["round"], attempt["leaf"]["path"]
         prompts[number, path] = attempt["task_text"]
         if attempt["workspace_dir"] is not None:
-            head = commit(repo, number)
-            if workflow == "template-forge":
-                engine.record_host_check_receipt(state, attempt["run_id"], forge_writer_check(attempt, head))
+            commit(repo, number)
             return {"status": "succeeded", "result": {"summary": "Updated candidate"}}
         return {"status": "succeeded", "result": {
             "summary": "Reviewed", "decision": "request-changes" if number == 1 else "approve",
             "artifacts": {"response": ("Context\n" * 1800 + finding + "\n\nP2 Optional refactor") if number == 1 else "Fixed"},
         }}
 
-    finished = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    options = engine.StartOptions(leaf_runner=runner)
+    if workflow == "template-forge":
+        options = replace(options, acceptance_command=forge_host.command, counterfactual_provider=forge_host)
+    finished = engine.start_run(state, raw_config=config, options=options)
     directory, run = _store.load_run_state(State(state.root), finished["run_id"])
     assert run["status"] == "completed" and run["round"] == 2, run.get("stop_reason")
     bound, = [item["note"] for item in run["feedback_notes"] if _projections.binding_note(item)]

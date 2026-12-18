@@ -3,14 +3,13 @@
 import json
 import secrets
 import shutil
-import sys
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from fixtures import workflow_support as wf
-from fixtures.autopilot_support import analysis_agent, install_training_dag
+from fixtures.autopilot_support import ForgeHost, analysis_agent, install_training_dag
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.review_support import install_review_fork
 
@@ -1153,28 +1152,15 @@ def test_physical_execution_identity_is_rechecked_across_structural_arms_and_rep
             evaluation.ablation_report(suite, archive, sha256_bytes(archive.read_bytes()))
 
 
-def _forge_certificates(base, candidate, head, key):
-    """Issue two real host receipts for the same product, writer and Git checkout."""
-    _, reviewer, folder = base
-    deps = folder / "dependencies"
-    shutil.copytree(wf.EXAMPLES / "agents/architecture-reviewer", deps / "agent" / reviewer["digest"])
-    doc = wf.definition("review", [wf.leaf("audit", reviewer)])
-    before = forge.StagedWorkflow(wf.write_bundle(folder / "old", doc), deps)
-    after = forge.StagedWorkflow(wf.write_bundle(folder / "new", doc, "Check all peers."), deps)
-    inventory = {"workflow/review/1.0.0": workflows.inspect_bundle(after.candidate)["digest"],
-                 f"agent/{reviewer['id']}/{reviewer['version']}": reviewer["digest"]}
-    command = (sys.executable, "-I", "-c", """
-import json, sys
-fault = json.load(sys.stdin)["case"] == "fault"
-print(json.dumps({"decision": "request-changes" if fault else "approve",
-                  "defects": ["missing-peer"] if fault else [], "violations": [], "cost_micros": 42}))
-""")
+def _forge_certificates(host, candidate, head):
+    scope = {"run_id": "run", "leaf": "root/author-and-pack", "attempt": "attempt", "round": 2,
+             "head": head, "workspace_sha256": evaluation.workspace_digest(candidate)}
+    plan = host(scope)
     for workload in ("dispatch", "other"):
-        binding = forge.Binding("run", "root/author-and-pack", "attempt", 2, head, inventory,
-                                workload, "model", "route", "grader", "missing-peer",
-                                workspace_sha256=evaluation.workspace_digest(candidate))
-        archive = forge.HostRunner(command, folder / workload, 10).run(before, after, binding, key=key)
-        receipt = forge.host_check_receipt(archive, after, binding, key=key)
+        manifest = replace(plan.manifest, objective=workload)
+        runner = replace(plan.runner, logs=host.root / workload)
+        archive = runner.compare(plan.stages, manifest, key=host.key)
+        receipt = forge.host_check_receipt(archive, plan.stages, manifest, key=host.key)
         yield {"host_checks": {forge.COUNTERFACTUAL_CHECK: receipt}, "counterfactual_archive": archive}
 
 
@@ -1185,8 +1171,9 @@ def certified_workspace(base, tmp_path):
     digest = evaluation.workspace_digest(fixture)
     candidate = shutil.copytree(fixture, tmp_path / "product")
     head = commit_files(candidate, "measured product", {"value": "new behavior"})
-    key = secrets.token_bytes(32)
-    dispatched, substitute = _forge_certificates(base, candidate, head, key)
+    host = ForgeHost(tmp_path / "host")
+    key = host.key
+    dispatched, substitute = _forge_certificates(host, candidate, head)
     archive_sha = sha256_bytes(dispatched["counterfactual_archive"])
     evidence = deepcopy(dispatched)
     paths = []
@@ -1199,7 +1186,8 @@ def certified_workspace(base, tmp_path):
         if any("required_host_check" in n for n in manifest["composition"]["instances"]):
             work.rename(work.with_name("original"))
             shutil.copytree(candidate, work).chmod(0o700)
-            observed["leaves"]["root/author-and-pack"]["agent_run_id"] = "attempt"
+            observed["leaves"]["root/author-and-pack"].update(agent_run_id="attempt",
+                                                             product_inventory_sha256=canonical_sha256(host.inventory))
             observed["leaves"]["root/adversarial-stress-auditor"]["archive_sha256"] = archive_sha
         return {**observed, "round": 2, "run_id": "run"}
 
@@ -1260,7 +1248,8 @@ def test_workspace_certification_authenticates_the_dispatched_archive_live_and_c
 
     assert measure()["metrics"]["score"] == 1
     for section, field, value in (("workspace", "head", "a" * 40), ("workspace", "after", "b" * 64),
-                                  (writer, "agent_run_id", "different"), (reviewer, "archive_sha256", "f" * 64),
+                                  (writer, "product_inventory_sha256", "f" * 64), (writer, "agent_run_id", "different"),
+                                  (reviewer, "archive_sha256", "f" * 64),
                                   (None, "round", 3), (None, "run_id", "other")):
         changed = deepcopy(observed)
         target = changed if section is None else changed["workspace"] if section == "workspace" else changed["leaves"][section]
@@ -1326,6 +1315,11 @@ def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_
     assert not list(state.root.rglob(proposal["proposal"] + "-replay"))
     row = verify(runner)
     assert row["verdict"] == "promote" and row["winner_arm"] == "simplified", row
+    selection = row["replay_selection"]
+    assert selection["archive_sha256"] == row["ablation"]["sha256"]
+    assert selection["winner_arm"] == row["winner_arm"]
+    assert selection["counterfactuals"]["replay"]["train"] == forge.winning_comparison(
+        certified_workspace[4]["host_checks"][forge.COUNTERFACTUAL_CHECK])
     monkeypatch.setattr(forge, "workload_oracle_sha256", lambda: "a" * 64)
     assert verify(None) == row and len(paths) == 2 * 3 * len(_SPLITS)
     ledger, = state.root.rglob("observer-results.jsonl")

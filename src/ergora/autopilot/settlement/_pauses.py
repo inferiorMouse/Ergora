@@ -328,10 +328,18 @@ def pause_at_leaf(
     *,
     kind: str,
     phase: str,
+    check_failure: str | None = None,
+    check_failed: bool = False,
 ) -> list[tuple[str, dict]]:
     nstate = run["node_states"][leaf["path"]]
     run["status"] = "awaiting_decision"
     summary, options, extra_fields = _pause_summary_and_options(ctx, run, leaf, kind, phase)
+    if kind == "host_check_required":
+        summary = f"{leaf['required_host_check']} required before {leaf['path']}. {check_failure}"
+        options = ["abort"] if check_failed else ["retry", "abort"]
+        extra_fields["host_check_status"] = "failed" if check_failed else "unavailable"
+        if run["round"] < run["config"]["budget"]["max_rounds"]:
+            options.insert(0, "revise")
     expires_epoch, expires_iso = _checkpoints.checkpoint_expiry(run, ctx.clock)
     decision_id = _checkpoints.new_decision_id(run, leaf["path"], phase)
     action_fields = {}

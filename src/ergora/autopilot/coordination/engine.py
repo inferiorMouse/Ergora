@@ -20,7 +20,7 @@ import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
-from ergora.autopilot.attempts import _agent_receipts, _receipts, _routing, tool_nodes
+from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, _routing, tool_nodes
 from ergora.autopilot.coordination import _review_planning, _scheduler, observer_input
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _snapshots, _sources, _views
 from ergora.autopilot.policy import _isolation_hints, benchmark, profiles, slice_metrics
@@ -37,6 +37,7 @@ from ergora.autopilot.policy._types import (
     AutopilotNotFoundError,
     CheckpointOptions,
     ClockFn,
+    CounterfactualProvider,
     DecisionOptions,
     EventCallback,
     ExecContext,
@@ -46,7 +47,16 @@ from ergora.autopilot.policy._types import (
 )
 from ergora.autopilot.prompts import _capacity, _feedback, _project_skills
 from ergora.autopilot.settlement import _acceptance, _decisions, _preverify, _progression
-from ergora.autopilot.state import _checkpoints, _events, _evidence, _owner_receipts, _projections, _records, _store
+from ergora.autopilot.state import (
+    _checkpoints,
+    _counterfactual,
+    _events,
+    _evidence,
+    _owner_receipts,
+    _projections,
+    _records,
+    _store,
+)
 from ergora.autopilot.state._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -1153,7 +1163,7 @@ def start_run(
         if not opts.auto_advance:
             return _after_transition(state, persisted)
         ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,
-                          measurement_provider=opts.measurement_provider)
+                          measurement_provider=opts.measurement_provider, counterfactual_provider=opts.counterfactual_provider)
         return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
         if run_dir is not None and not state_persisted:
@@ -1334,6 +1344,7 @@ def _prepare_advance_context(
     *,
     leaf_runner: LeafRunner | None = None,
     measurement_provider: MeasurementProvider | None = None,
+    counterfactual_provider: CounterfactualProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> ExecContext:
@@ -1344,7 +1355,8 @@ def _prepare_advance_context(
     _grants.external_context(run_dir, run["initial_context"], verify=True)
     _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
     _progression.verify_benchmark_history(state, run_dir, run)
-    return ExecContext(state, run_dir, leaf_runner, clock, on_event, measurement_provider=measurement_provider)
+    return ExecContext(state, run_dir, leaf_runner, clock, on_event, measurement_provider=measurement_provider,
+                                   counterfactual_provider=counterfactual_provider)
 
 
 def advance_run(
@@ -1353,12 +1365,14 @@ def advance_run(
     *,
     leaf_runner: LeafRunner | None = None,
     measurement_provider: MeasurementProvider | None = None,
+    counterfactual_provider: CounterfactualProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
     """Continue a runnable Autopilot run until completion, checkpoint, or reconciliation."""
     ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event,
-                                   measurement_provider=measurement_provider)
+                                   measurement_provider=measurement_provider,
+                                   counterfactual_provider=counterfactual_provider)
     return _after_transition(state, _scheduler.drive_run(ctx, run_id))
 
 
@@ -1368,12 +1382,14 @@ def retry_failed_run(
     *,
     leaf_runner: LeafRunner | None = None,
     measurement_provider: MeasurementProvider | None = None,
+    counterfactual_provider: CounterfactualProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
     """Retry failed read-only or authorized workspace Agent leaves in a failed Autopilot run while preserving verified siblings."""
     ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event,
-                                   measurement_provider=measurement_provider)
+                                   measurement_provider=measurement_provider,
+                                   counterfactual_provider=counterfactual_provider)
     return _after_transition(state, _scheduler.drive_run(ctx, run_id, retry_failed=True))
 
 
@@ -1676,6 +1692,8 @@ def record_host_check_receipt(
 ) -> dict[str, Any]:
     """Durably record a host-verified fixed-check receipt onto an active or paused Autopilot run."""
     normalized = _projections.normalize_host_check_receipt(receipt)
+    if normalized["check_id"] == _counterfactual.CHECK and normalized["status"] == "passed":
+        raise ValueError("Counterfactual certification requires an authenticated archive from the host provider")
     if expected_round is not None and (type(expected_round) is not int or expected_round < 1):
         raise ValueError(f"Host check expected_round must be a positive integer, got {expected_round!r}")
     if expected_round is not None and "round" in normalized and normalized["round"] != expected_round:
@@ -1722,7 +1740,7 @@ def decide_run(
     for _attempt in range(3):
         directory, snapshot = _store.load_run_state(state, run_id)
         ctx = ExecContext(state, directory, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,
-                          measurement_provider=opts.measurement_provider)
+                          measurement_provider=opts.measurement_provider, counterfactual_provider=opts.counterfactual_provider)
         preverified_captures: dict[str, Any] | None = None
         final = (snapshot.get("pending_decision") or {}).get("kind") == "final_acceptance"
         if final and action in ("approve", "extend", "retry", *CARD_ACTIONS):
@@ -1754,6 +1772,11 @@ def decide_run(
 def inspect_run(state: State, run_id: str, *, clock: ClockFn | None = None) -> dict[str, Any]:
     """Read the verified run and flag an overdue decision against its stored deadline."""
     directory, run = _store.load_run_state(state, run_id)
+    if run["status"] == "completed" and (run.get("host_check_receipts") or any(
+            leaf.get("required_host_check") for leaf in run["leaves"])):
+        leaves = _admission.bind_frozen_review_requirements(directory, run, complete=True)
+        _completion.verify_completed_acceptance_command(directory, run, leaves=leaves)
+        _completion.verify_report_host_checks(directory, run, leaves, run["acceptance_report"])
     if (committed := _progression.verify_benchmark_history(state, directory, run)) is not None:
         run["committed_loop_round"] = committed
     if advisory := slice_metrics.status_advisory(run):

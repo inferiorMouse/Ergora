@@ -130,6 +130,7 @@ def export_execution_handoff(
             "acceptance_note": run.get("acceptance_note"),
             "finished_at": run.get("finished_at"),
             "report_sha256": canonical_sha256(acceptance.report),
+            **({"host_checks": report["host_checks"]} if "host_checks" in report else {}),
         },
         "notes": cleaned_notes,
         "receipts_sha256": receipts_sha256,
@@ -240,6 +241,7 @@ def _acceptance_matches(record: dict, acceptance: _handoff_acceptance._VerifiedR
         and _review_fields_match(record, acceptance)
         and canonical_json_bytes(recorded.get("review_provenance")) == canonical_json_bytes(list(acceptance.verified_review_provenance))
         and recorded.get("report_sha256") == canonical_sha256(acceptance.report)
+        and canonical_json_bytes(recorded.get("host_checks")) == canonical_json_bytes(acceptance.report.get("host_checks"))
     )
 
 

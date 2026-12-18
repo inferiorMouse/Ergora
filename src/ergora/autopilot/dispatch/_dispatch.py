@@ -220,6 +220,7 @@ def prepare_tickets_locked(
     _feedback._verify_frozen_flow_map_bindings(composition, leaves)
     _projections.validate_manifest_projections(run, composition, manifest["manifest"]["root"])
     leaves = verified_leaves
+    _tickets.verify_auditor_checks(ctx.run_dir, run, leaves)
     for leaf in leaves:
         if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf, native=False):
             raise ValueError(f"{leaf['path']}: frozen Task MCP resources require the native runner")

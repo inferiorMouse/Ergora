@@ -21,7 +21,7 @@ from ergora.autopilot.dispatch import _dispatch, _external_wait
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _sources
 from ergora.autopilot.policy import benchmark
 from ergora.autopilot.settlement import _progression
-from ergora.autopilot.state import _owner_receipts, _rounds, _store
+from ergora.autopilot.state import _owner_receipts, _projections, _rounds, _store
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources, mcp_cleanup
@@ -224,6 +224,7 @@ def _completed(state, directory, run, frozen, *, verified_excerpts=False):
         raise ValueError("Original run changed during observation")
     return {"project": project, "run": run_id, "fencing_epoch": run["fencing_epoch"], "root": root,
             "manifest": str(directory / "manifest"), "manifest_digest": checked["digest"],
+            "leaf_projections": _projections.validate_run_projections(run),
             **({"frozen_incumbent": root["digest"]} if selected_benchmark else {}),
             "events": events, "attempts": attempts, **({"failed_attempts": failed_attempts} if failed_attempts else {}), "context": run["initial_context"],
             "wall_seconds": _seconds(run["execution_elapsed_seconds"]), "tokens": tokens if metered_agents and not has_jobs else None,

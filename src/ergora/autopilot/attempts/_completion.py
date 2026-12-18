@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 from ergora.autopilot.attempts import _receipts
 from ergora.autopilot.inputs import _admission, _provenance, _views
 from ergora.autopilot.policy import profiles, slice_metrics, trial_custody
-from ergora.autopilot.state import _events, _projections, _records, _rounds
+from ergora.autopilot.state import _counterfactual, _events, _projections, _records, _rounds
 from ergora.autopilot.state._rounds import (
     has_triage_exclusion as has_triage_exclusion,
 )
@@ -192,8 +192,9 @@ def requires_workspace_verification(run: dict) -> bool:
     )
 
 
-def required_host_check_failure(run: dict, leaves: Sequence[dict]) -> str | None:
+def verify_required_host_checks(run_dir: Path, run: dict, leaves: Sequence[dict]) -> dict[str, dict]:
     """Compare the reviewer's attested product with the active check on the sealed writer HEAD."""
+    verified = {}
     writers = graph_contracts.resolve_host_check_writers(leaves)
     for reviewer in leaves:
         if "required_host_check" not in reviewer:
@@ -201,20 +202,32 @@ def required_host_check_failure(run: dict, leaves: Sequence[dict]) -> str | None
         check_id = reviewer["required_host_check"]
         writer = writers[reviewer["path"]]
         if not ws_identity.workspace_authorized(run["config"], writer):
-            return f"Required host check {check_id} lacks an authorized workspace writer"
+            raise ValueError(f"Required host check {check_id} lacks an authorized workspace writer")
         node = run["node_states"][writer["path"]]
         receipt = node.get("workspace_receipt") or {}
         if (receipt.get("instance") != writer["path"] or not node.get("last_run_id")
                 or receipt.get("agent_run_id") != node["last_run_id"]):
-            return f"Required host check {check_id} lacks a matching capture for writer {writer['path']}"
+            raise ValueError(f"Required host check {check_id} lacks a matching capture for writer {writer['path']}")
         attempt = run["node_states"][reviewer["path"]]["last_run_id"]
         snapshot = _records.frozen_host_checks(run, attempt)
+        if check_id == _counterfactual.CHECK:
+            try:
+                scope = _counterfactual.scope(run, writer, load_admitted_acceptance_command(run_dir, run))
+                verified[reviewer["path"]] = _counterfactual.require_current(run_dir, scope, run.get("host_check_receipts", []), frozen=snapshot or [])
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                raise ValueError(f"Required host check {check_id} does not certify {writer['path']}: {error}") from error
         reviewed = _certifying_check(run, reviewer, receipt, snapshot or [])
         current = _certifying_check(run, reviewer, receipt, run.get("host_check_receipts", []))
         if (reviewed is None or current is None or not reviewed.get("product_inventory_sha256")
                 or reviewed["product_inventory_sha256"] != current.get("product_inventory_sha256")):
-            return f"Required host check {check_id} does not certify the reviewed product from {writer['path']} at this round and HEAD"
-    return None
+            raise ValueError(f"Required host check {check_id} does not certify the reviewed product from {writer['path']} at this round and HEAD")
+    return verified
+
+
+def verify_report_host_checks(run_dir: Path, run: dict, leaves: Sequence[dict], report: dict) -> None:
+    verified = verify_required_host_checks(run_dir, run, leaves)
+    if canonical_json_bytes(report.get("host_checks", {})) != canonical_json_bytes(verified):
+        raise ValueError("Acceptance report differs from the reviewed counterfactual selection")
 
 
 def _certifying_check(run: dict, reviewer: dict, receipt: dict, checks: list[dict]) -> dict | None:
@@ -577,8 +590,7 @@ def verify_completed_final_decision(
     provenance = tuple(_provenance.verify_report_review_provenance(run_dir, run, report, verified_receipts))
     acc_passed = verify_completed_acceptance_command(run_dir, run, leaves=leaves, safe_run_id=label_id)
     verify_settled_incumbent(run, report, automatic=not approval.human)
-    if failure := required_host_check_failure(run, leaves):
-        raise ValueError(failure)
+    verify_report_host_checks(run_dir, run, leaves, report)
     if slice_metrics.budget_exceeded(run) and not _has_human_final_approval(run, require_waiver=True):
         raise ValueError("Binding slice budget requires audited final waiver")
     readonly_reviewless_auto = (

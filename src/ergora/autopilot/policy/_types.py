@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ergora.identity import RUN_ID_RE as RUN_ID_RE
+from ergora.improvement.template_forge_eval import HostComparison
 from ergora.runtime.jobs import JobHandle
 from ergora.storage.state import State
 
@@ -50,6 +51,7 @@ REQUEST_CHANGES_TOKENS = frozenset({
 })
 APPROVE_TOKENS = frozenset({"approve", "approved", "pass", "passed", "accept", "accepted"})
 
+CounterfactualProvider = Callable[[dict[str, Any]], HostComparison | None]
 LeafRunner = Callable[[dict[str, Any]], dict[str, Any]]
 ClockFn = Callable[[], float]
 EventCallback = Callable[[dict[str, Any]], None]
@@ -117,6 +119,7 @@ class StartOptions:
     acceptance_command: dict[str, Any] | None = None
     codex_config: str | None = None
     measurement_provider: MeasurementProvider | None = None
+    counterfactual_provider: CounterfactualProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,7 @@ class DecisionOptions:
     slice_budget_waiver: str | None = None
     finding_adjudications: Sequence[dict[str, Any]] | None = None
     measurement_provider: MeasurementProvider | None = None
+    counterfactual_provider: CounterfactualProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +169,7 @@ class ExecContext:
     preverified_captures: dict[str, Any] | None = None
     advance_fd: int | None = None
     measurement_provider: MeasurementProvider | None = None
+    counterfactual_provider: CounterfactualProvider | None = None
 
 
 @dataclass(frozen=True)

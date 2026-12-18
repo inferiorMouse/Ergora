@@ -562,6 +562,17 @@ def _apply_transition(
         run["pending_decision"] = None
         run["finished_at"] = now()
         return "run_aborted", {"reason": run["stop_reason"], "round": run["round"]}
+    if kind == "host_check_required":
+        if request.action not in ("retry", "revise") or request.action not in pending["options"]:
+            raise ValueError("A required host check cannot be replaced by operator approval")
+        if request.fallback_backend or request.fallback_model:
+            raise ValueError("Host checks have no agent fallback")
+        run.update(status="running", pending_decision=None)
+        if request.action == "retry":
+            return None
+        details = _progression.begin_next_round(run, source="host-check", note=request.note or "Revisit package acceptance and comparison",
+                                                carryover_blockers=request.carryover_blockers)
+        return "round_started", details
     if request.action == "retry" and not final:
         return _apply_quota_retry_decision(ctx, run, request, leaves, entry)
     if kind == _provenance.QUOTA_DECISION_KIND:

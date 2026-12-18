@@ -13,11 +13,11 @@ from ergora.agents.attempts import run_records
 from ergora.autopilot.attempts import _completion, _receipts
 from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy._types import ExecContext
-from ergora.autopilot.state import _events, _store
+from ergora.autopilot.state import _counterfactual, _events, _store
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
-from ergora.definitions.graph_contracts import ancestors_map
+from ergora.definitions.graph_contracts import ancestors_map, resolve_host_check_writers
 from ergora.evidence import agent_sources
 from ergora.storage.assets import canonical_sha256
 
@@ -138,6 +138,42 @@ def _workspace_capture_state_key(run_dir: Path, run: dict[str, Any], leaf: dict[
         "repo_view_gen": rv_gen,
         "acceptance_record_gen": _file_generation(run_dir / "acceptance-command.json"),
     })
+
+
+
+def _require_clean_subject(workspace: Path, run: dict, subject: dict) -> None:
+    ws_identity.verify_workspace_identity(workspace, run["initial_context"]["workspace_identity"])
+    ok, changes, _ = ws_identity._porcelain_status_lines(workspace, deadline=None, stop_requested=None)
+    if not ok or changes or ws_identity.git_head(workspace) != subject["head"]:
+        raise ValueError("Current workspace differs from the clean writer HEAD")
+
+
+def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, remaining: float) -> dict | None:
+    """Outside the coordinator lock, authenticate the detached writer and execute or reopen its one check."""
+    writer = resolve_host_check_writers(run["leaves"])[reviewer["path"]]
+    _completion.verify_completed_workspace_leaf(ctx.run_dir, run, writer)
+    command = _completion.load_admitted_acceptance_command(ctx.run_dir, run)
+    subject = _counterfactual.scope(run, writer, command)
+    current = _counterfactual.latest(run.get("host_check_receipts", []), subject)
+    workspace = Path(run["config"]["workspace_dir"])
+
+    def stopped():
+        return _store.stop_flag_present(ctx.run_dir)
+
+    with ws_identity.workspace_lock(workspace):
+        _require_clean_subject(workspace, run, subject)
+        if current is not None:
+            _counterfactual.require_current(ctx.run_dir, subject, [current])
+            return None
+        if _counterfactual.has_seal(ctx.run_dir, subject):
+            return _counterfactual.replay(ctx.run_dir, subject)
+        plan = ctx.counterfactual_provider(dict(subject)) if ctx.counterfactual_provider and not stopped() else None
+        if plan is None:
+            raise ValueError("No matching independent counterfactual comparison is available")
+        receipt = _counterfactual.evaluate(ctx.state, ctx.run_dir, subject, plan, stop_requested=stopped,
+                                           remaining=remaining)
+        _require_clean_subject(workspace, run, subject)
+        return receipt
 
 
 def _prepared_input_generations(runs_dir: Path, agent_run_id: str, input_dir_raw: Any) -> dict[str, Any] | None:

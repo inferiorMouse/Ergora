@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from fixtures import workflow_support
 from ergora.autopilot.state import _projections
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
+from ergora.improvement import template_forge_eval as forge
 from ergora.storage.state import State
 
 RUN_FORMAT = {
@@ -38,14 +40,36 @@ REPORT_RESPONSE = json.dumps({"markdown": "Results", "html": "", "sources": [], 
 CLEAN_REVIEW = {"response": json.dumps({"findings": [], "evidence": [], "limitations": []})}
 
 
-def forge_check(head, number=1, **changes):
-    return {"check_id": "template-forge.counterfactual", "round": number, "subject_digest": head,
-            "status": "passed", "exit_code": 0, "product_inventory_sha256": DEMO_SOURCE_SHA, **changes}
+class ForgeHost:
+    """Independent detached verifier and scheduled comparison for workspace integration tests."""
 
+    def __init__(self, root: Path):
+        self.root = root
+        root.mkdir()
+        manifest = workflow_support.readonly_proposal_manifest(State(root / "library"), root / "manifest")
+        self.arms = {role: forge.StagedArm(role, role, manifest) for role in ("incumbent", "proposed")}
+        self.inventory = self.arms["proposed"].digests()["product_inventory"]
+        output = json.dumps({"product_inventory": self.inventory})
+        self.command = {"argv": [sys.executable, "-I", "-c", f"print({output!r})"], "isolation": "detached-worktree"}
+        self.key = secrets.token_bytes(32)
+        self.requests = []
+        self.grader = """import json, sys
+r = json.load(sys.stdin)
+print(json.dumps(dict(violations=[], cost_micros=1, new_behavior=True, protected_behavior=True, regressions=[])))
+"""
 
-def forge_writer_check(req, head, **changes):
-    return forge_check(head, req["round"], writer_leaf=req["leaf"]["path"],
-                       writer_attempt=req["agent_run_id"], **changes)
+    def __call__(self, scope):
+        self.requests.append(scope)
+        runner = forge.HostRunner((sys.executable, "-I", "-c", self.grader), self.root / scope["attempt"], 10)
+        manifest = forge.ComparisonManifest(
+            **{k: v for k, v in scope.items() if k != "product_inventory_sha256"},
+            objective="Check downstream delivery", environment="cpu",
+            cases=(forge.CaseSpec("hidden-behavior", "9" * 64, "development"),),
+            arms={role: stage.digests() for role, stage in self.arms.items()}, grant=workflow_support.grant(),
+            grader_sha256=runner.grader_sha256(), model_id="test", routing_id="offline", reasoning_mode="fixed",
+            effort="high", sampling={}, budget_micros=10, wall_seconds=30,
+        )
+        return forge.HostComparison(manifest, self.arms, self.key, runner=runner)
 
 
 def report_document(**updates):
@@ -167,7 +191,7 @@ def install_job_workflow(base, provider, *, agents, identity="measure-workflow")
 
 
 def install_benchmark(state: State, stage: Path, capability: str = "job.local", *,
-                      names=("benchmark", "plan", "review", "benchmark-request")) -> dict:
+                      names=("benchmark", "plan", "review", "benchmark-request"), expose_plan=False) -> dict:
     measure, design, audit, port = names
     loop = workflows.install_preset(state, "training-optimization-loop")
     planner, reviewer = analysis_agent(state, stage, "experiment-planner"), loop["agents"][-1]
@@ -177,6 +201,8 @@ def install_benchmark(state: State, stage: Path, capability: str = "job.local", 
     review = {**workflow_support.leaf(audit, reviewer), "depends_on": [measure, design],
               "review_requirement": "required"}
     doc = workflow_support.definition("measure-" + capability.split(".")[-1], [job, plan, review])
+    if expose_plan:
+        doc["outputs"]["answer"] = {"node": design, "output": "result"}
     doc["permissions"]["shell"] = True
     doc["inputs"].append(port)
     source = workflow_support.write_bundle(stage / doc["id"], doc, "Review original measurements.\nRedundant rule.\n")
