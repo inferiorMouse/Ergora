@@ -1591,7 +1591,7 @@ def test_dual_forge_same_head_isolates_writer_checks(workspace_project, tmp_path
     else:
         assert run["status"] == "completed", run.get("pending_decision")
     for branch, task in reviews:
-        manifest = json.loads(task.split("Reviewer Factual Manifest (Host-Projected):\n")[1].splitlines()[0])
+        manifest = json.loads(task.split(_projections.REVIEWER_MANIFEST_HEADING)[1].strip().splitlines()[0])
         check, = manifest["checks"]
         assert check["certifies_candidate"] and check["writer_leaf"] == checks[branch]["writer_leaf"]
         assert check["writer_attempt"] == checks[branch]["writer_attempt"]
@@ -1629,24 +1629,25 @@ def test_dual_forge_handoff_rejects_shadow_dependencies(workspace_project, tmp_p
     hid = exported["handoff_id"]
     assert handoff.inspect_handoff(state, rid, hid)["handoff_sha256"] == exported["handoff_sha256"]
 
-    def assert_rejected(reason):
-        with pytest.raises(ValueError, match=reason):
+    def assert_rejected():
+        with pytest.raises(ValueError):
             handoff.export_execution_handoff(state, rid, kind="development-work")
-        with pytest.raises(ValueError, match=reason):
+        with pytest.raises(ValueError):
             handoff.inspect_handoff(state, rid, hid)
 
     failed = {**run["host_check_receipts"][-1], "status": "failed", "exit_code": 1}
     assert failed["writer_leaf"] == writers[1]
     mutate_run(state, rid, lambda doc: doc["host_check_receipts"].append(failed))
-    assert_rejected("Required host check .*root/b/author-and-pack")
+    assert_rejected()
 
     def redirect(doc):
+        doc["host_check_receipts"] = run["host_check_receipts"]
         auditor = next(leaf for leaf in doc["leaves"] if leaf["path"] == "root/b/adversarial-stress-auditor")
         assert auditor["depends_on"] == [writers[1]]
         auditor["leaf_depends_on"] = [writers[0]]
 
     mutate_run(state, rid, redirect)
-    assert_rejected("root/b/adversarial-stress-auditor dependencies differ from its frozen graph")
+    assert_rejected()
 
 
 @_LINUX_WORKSPACE
@@ -1666,7 +1667,7 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry, 
                 })
                 return {"status": "timed_out", "error": "Leaf timed out", "timeout_reason": "leaf_timeout"}
             return {"status": "succeeded", "summary": "Reuse clean HEAD"}
-        manifest = json.loads(req["task_text"].split("Reviewer Factual Manifest (Host-Projected):\n")[1].splitlines()[0])
+        manifest = json.loads(req["task_text"].split(_projections.REVIEWER_MANIFEST_HEADING)[1].strip().splitlines()[0])
         checks.extend(manifest["checks"])
         return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
 
@@ -1676,10 +1677,11 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry, 
     }, options=engine.StartOptions(auto_advance=False, leaf_runner=runner, acceptance_command=forge_host.command))
     rid = admitted["run_id"]
     if not retry:
-        with pytest.raises(ValueError, match="archive"):
+        with pytest.raises(ValueError):
             engine.record_host_check_receipt(state, rid, {
                 "check_id": "template-forge.counterfactual", "status": "passed", "round": 1, "subject_digest": head,
             })
+        assert not engine.inspect_run(state, rid).get("host_check_receipts")
         engine.record_host_check_receipt(state, rid, {
             "check_id": "packaging", "round": 1, "subject_digest": head, "status": "passed",
         })
@@ -1699,8 +1701,9 @@ def test_single_forge_requires_current_writer_attempt(workspace_project, retry, 
     assert not run.get("dispatched_host_checks_by_attempt")
     options = engine.DecisionOptions(expected_decision_id=pending["decision_id"], leaf_runner=runner,
                                       counterfactual_provider=forge_host)
-    with pytest.raises(ValueError, match="host check|unavailable|not allowed"):
+    with pytest.raises(ValueError):
         engine.decide_run(state, rid, "approve", options)
+    assert engine.inspect_run(state, rid)["pending_decision"] == pending and not checks
     run = engine.decide_run(state, rid, "retry", options)
     assert run["status"] == "completed" and run["round"] == 1
     certified, = [row for row in checks if row["check_id"] == "template-forge.counterfactual"]

@@ -1274,8 +1274,12 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     selected_benchmark = variant == "benchmark"
     has_job = variant == "job"
     result = {"summary": "verified", "artifacts": {"response": "valid"}, "decision": "approve"}
+    now = 1_000_000.0
 
     def native(binding, role, prompt, cwd, output, *args, **kwargs):
+        # Charge the simulated model call once. Polling the clock must not consume a grader grant.
+        nonlocal now
+        now += 120.0
         output.mkdir()
         protocol = output.with_suffix(".protocol")
         protocol.mkdir()
@@ -1320,14 +1324,10 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
         )
 
     monkeypatch.setattr(invocation, "invoke", native)
-    # Simulate a long completed production task with a deterministic advancing clock,
-    # independent of host OS timer resolution or replay speed.
     monkeypatch.setattr(run_admission, "preflight_graph_leaf", lambda *a, **k: None)
     config = {"project": "demo", "workflow": installed["id"], "goal": "Return JSON", "auto_accept": True}
-    options = engine.StartOptions(clock=itertools.count(1_000_000.0, 20.0).__next__)
     if has_job:
         config["inputs"] = {"extra": {"request": {"command": [sys.executable, "-c", "print(42)"], "timeout_seconds": 10}}}
-        options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if selected_benchmark:
         driver = repo / "measure.py"
         driver.write_text('import json, sys\nprint(json.dumps({"parameters": json.loads(sys.argv[-1]), '
@@ -1342,15 +1342,14 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
                                "allow_provider_switch": True, "backend_reason": "Offline replay fixture"},
                       loop={"benchmark": grant, "metric": "rate", "comparison": "at_least", "target": 42,
                             "feedback_node": "root/review"})
-        options = engine.StartOptions(allowed_tools=("job.local",), clock=itertools.count(1_000_000.0, 20.0).__next__)
     if variant == "template-forge":
         config["workspace_dir"] = str(repo)
         host = request.getfixturevalue("forge_host")
-        options = engine.StartOptions(clock=options.clock, acceptance_command=host.command, counterfactual_provider=host)
-        run = engine.start_run(state, raw_config=config, options=options)
+        options = engine.StartOptions(clock=lambda: now, acceptance_command=host.command, counterfactual_provider=host)
     else:
         config["mode"] = "text-only"
-        run = engine.start_run(state, raw_config=config, options=options)
+        options = engine.StartOptions(clock=lambda: now, allowed_tools=("job.local",) if has_job or selected_benchmark else ())
+    run = engine.start_run(state, raw_config=config, options=options)
     if run["status"] == "awaiting_acceptance":
         run = engine.decide_run(state, run["run_id"], "approve",
                                 options=engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]))
