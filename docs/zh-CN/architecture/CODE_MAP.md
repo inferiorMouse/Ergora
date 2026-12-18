@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`316` 个文件（`123,779` 行）
+- **追踪 Python 模块**：`316` 个文件（`123,780` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，90 行）
@@ -184,13 +184,13 @@
 - **`src/ergora/autopilot/attempts/tool_nodes.py`**（575 行）
   - 公开符号：`class ToolEnded` (L38), `grant_clock()` (L53), `remaining_budget()` (L59), `submit_exploratory_probe()` (L72), `selection()` (L118), `request()` (L125)，…（另 11 项）
 
-## `autopilot/coordination`（7 个文件，6,464 行）
+## `autopilot/coordination`（7 个文件，6,465 行）
 
 - **`src/ergora/autopilot/coordination/_council.py`**（222 行）
   - 公开符号：`recommendation()` (L37), `require_ordinary_feedback()` (L159), `prepare()` (L165), `admit_writer()` (L206)
 - **`src/ergora/autopilot/coordination/_dossier.py`**（197 行）
   - 公开符号：`research_evidence()` (L22), `inspect()` (L125), `verify_import()` (L131), `read_opening()` (L142), `require_ordinary_inputs()` (L163), `import_evidence()` (L180)
-- **`src/ergora/autopilot/coordination/_incident_projection.py`**（710 行）
+- **`src/ergora/autopilot/coordination/_incident_projection.py`**（711 行）
   - 公开符号：`class IncidentProjection` (L38), `verify_cancelled()` (L134), `failure_observation()` (L147), `raw_events()` (L192), `interrupted_reads()` (L219), `project_indexed_skills()` (L257)，…（另 11 项）
 - **`src/ergora/autopilot/coordination/_review_planning.py`**（129 行）
   - 公开符号：`verified_review_history()` (L40), `validate_candidate()` (L57), `class ReviewSelection` (L67), `select()` (L111)

@@ -438,6 +438,66 @@ def test_triage_contract_gap_blocks_and_clean_pass_dispatches(review, gap):
         assert len(engine.verified_review_history(state, run)[0][0]["reviews"]) == 5
 
 
+def test_production_sampling_skips_real_contract_gap_pause_and_rejects_tampering(review):
+    from datetime import datetime, timedelta
+
+    from ergora.operations import experience
+
+    state, start, _calls = review
+    gap_run = start(review_tier="full", triage_prepass="on", replies={"root/triage": None})
+    clean_run = start(review_tier="full", triage_prepass="on", replies={"root/triage": []})
+    assert gap_run["status"] == "awaiting_acceptance" and clean_run["status"] == "completed"
+    # Real unmocked incident projection still marks contract-gap pause incomplete.
+    gap_proj = observer_input.read_incident_projection(state, gap_run["run_id"], project=gap_run["project"])
+    assert gap_proj["completeness"] == "incomplete"
+    clean_proj = observer_input.read_incident_projection(state, clean_run["run_id"], project=clean_run["project"])
+    triage_digest = clean_proj["agent_digests"]["root/triage"]
+    with state.connect() as db:
+        stamps = [r[0] for r in db.execute(
+            "SELECT updated_at FROM autopilot_runs WHERE run_id IN (?,?)",
+            (gap_run["run_id"], clean_run["run_id"]),
+        ).fetchall()]
+    earlier = (datetime.fromisoformat(min(stamps)) - timedelta(seconds=5)).isoformat()
+    window_end = (datetime.fromisoformat(min(stamps)) - timedelta(seconds=1)).isoformat()
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET updated_at=? WHERE run_id IN (?,?)",
+                   (earlier, gap_run["run_id"], clean_run["run_id"]))
+    plan = {
+        "subject_kind": "agent",
+        "subject_digest": triage_digest,
+        "leaf": "root/triage",
+        "production": {
+            "window": {"start": (datetime.fromisoformat(earlier) - timedelta(seconds=1)).isoformat(), "end": window_end},
+            "sampling_policy": {"sample_size": 1},
+            "seed": "contract-gap-seed",
+        },
+    }
+    scheduled = experience.schedule_evaluation(state, project=clean_run["project"], plan=plan)
+    assert scheduled["slot_ids"] == ["audit-" + clean_run["run_id"]]
+    # Now tamper the contract-gap run's acceptance_report.manifest_digest in SQLite -> MUST fail closed!
+    with state.transaction() as db:
+        doc = json.loads(db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (gap_run["run_id"],)).fetchone()[0])
+        orig_doc = json.dumps(doc)
+        doc["acceptance_report"]["manifest_digest"] = "0" * 64
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), gap_run["run_id"]))
+    try:
+        with pytest.raises(ValueError, match="verified original receipts"):
+            experience.schedule_evaluation(state, project=clean_run["project"], plan=plan)
+    finally:
+        with state.transaction() as db:
+            db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (orig_doc, gap_run["run_id"]))
+    # Also tamper the contract-gap run's reopened triage receipt result.json on disk -> MUST fail closed!
+    triage_aid = gap_run["node_states"]["root/triage"]["last_run_id"]
+    result_file = state.root / "runs" / triage_aid / "result.json"
+    saved = result_file.read_bytes()
+    result_file.write_bytes(b"{}")
+    try:
+        with pytest.raises(ValueError, match="verified original receipts"):
+            experience.schedule_evaluation(state, project=clean_run["project"], plan=plan)
+    finally:
+        result_file.write_bytes(saved)
+
+
 @pytest.mark.parametrize(("tier", "edit", "active"), [
     ("full", "tests/test_new.py", {"root/test-quality"}),
     ("full", "docs/guide.md", {"root/architecture", "root/code-quality"}),

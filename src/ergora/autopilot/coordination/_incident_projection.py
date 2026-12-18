@@ -292,15 +292,12 @@ def _outcome(directory, run, leaves, receipts, result, review):
             raise ValueError("Missing acceptance report")
         outcome.update(verdicts=verdicts or None)
         return
+    contract_gap: _completion.ReviewContractGapError | None = None
     if run["status"] != "completed":
         try:
             _completion.verify_report_reviewer_verdicts(run, report, specs, final)
-        except _completion.ReviewContractGapError:
-            _provenance.verify_report_review_provenance(directory, run, report, final)
-            _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
-            if review is not None and run["status"] == "awaiting_acceptance":
-                review.contract_gap = True
-            raise
+        except _completion.ReviewContractGapError as error:
+            contract_gap = error
         _provenance.verify_report_review_provenance(directory, run, report, final)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
     facts = _pauses.quality_facts(run, report, leaves)
@@ -311,6 +308,10 @@ def _outcome(directory, run, leaves, receipts, result, review):
         raise ValueError("Uncorroborated round exhaustion")
     if not run["config"].get("acceptance_command") and facts["acceptance_command_passed"] is not None:
         raise ValueError("Unexpected acceptance command")
+    if contract_gap is not None:
+        if review is not None and run["status"] == "awaiting_acceptance":
+            review.contract_gap = True
+        raise contract_gap
     outcome.update(**facts, all_reviews_approved=_completion.review_outcome(rows).approved if verdicts else None,
                    verdicts=verdicts or None)
     if history := report.get("review_ledger"):
