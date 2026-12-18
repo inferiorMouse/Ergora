@@ -161,8 +161,15 @@ def handle_remote_github(args: Any) -> int:
 def register_gpu_pool_parser(commands) -> None:
     pool = commands.add_parser("gpu-pool", help="Manage local GPU leases")
     pool_operations = pool.add_subparsers(dest="operation", required=True)
-    for name in ("inspect", "request", "cancel", "release", "reconcile", "close"):
-        operation = pool_operations.add_parser(name)
+    for name, description in (
+        ("inspect", "Inspect pool status or a specific lease"),
+        ("request", "Submit a GPU lease request"),
+        ("cancel", "Cancel a pending request by ID and origin"),
+        ("release", "Release a lease with supporting proof"),
+        ("reconcile", "Reconcile a lease by ID"),
+        ("close", "Close the GPU pool session"),
+    ):
+        operation = pool_operations.add_parser(name, help=description)
         operation.add_argument("--config", required=True)
         if name == "inspect":
             operation.add_argument("--session-id", help="Inspect a lease in this original closed session")

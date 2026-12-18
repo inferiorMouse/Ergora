@@ -991,7 +991,7 @@ def test_cli_api_import_preview_agree_and_only_explicit_approved_apply_writes(le
     state, specification, _ = legacy_registration
     path = tmp_path / "import.json"
     path.write_text(json.dumps(specification), encoding="utf-8")
-    argv = [sys.executable, "-m", "ergora", "--home", str(state.root), "project", "import-reference", str(path), "--revision", "0"]
+    argv = [sys.executable, "-m", "ergora", "--home", str(state.root), "project", "memory", "import-reference", str(path), "--revision", "0"]
     cli = subprocess.run(argv, capture_output=True, text=True)
     assert cli.returncode == 0, cli.stderr
     preview = json.loads(cli.stdout)

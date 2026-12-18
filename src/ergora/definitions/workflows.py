@@ -264,7 +264,7 @@ def _validate_preset_leaf_projections(
     return dict(sorted(validated.items()))
 
 
-def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
+def inspect_preset_catalog(directory: Path, catalog: dict, *, skills: bool = True) -> list[dict]:
     """Verify the selected catalog, materialized bundles and leaf projections."""
     shared_skills = bundled_skill_ids(directory)
     items: list[dict] = []
@@ -275,11 +275,12 @@ def inspect_preset_catalog(directory: Path, catalog: dict) -> list[dict]:
             item: dict[str, Any] = {
                 "id": identity,
                 "description": entry["description"],
-                "available_shared_skills": shared_skills.copy(),
                 "runtime": entry["runtime"],
                 "root": _reference(root, "workflow"),
                 "workflows": [_reference(doc, "workflow") for doc in wf_docs],
             }
+            if skills:
+                item["available_shared_skills"] = shared_skills.copy()
             leaf_nodes = _preset_workflow_leaf_nodes(
                 {doc["definition"]["id"]: doc for doc in agent_docs},
                 {doc["definition"]["id"]: doc for doc in wf_docs}, root)
@@ -394,9 +395,9 @@ def preset_leaf_projections_for_root(
     return _active_shipped_root_projections(identity, _preset_catalog(), leaves or [])
 
 
-def presets() -> list[dict]:
+def presets(*, skills: bool = True) -> list[dict]:
     """List shipped recipes without creating State or probing execution tools."""
-    return inspect_preset_catalog(_PRESETS, _preset_catalog())
+    return inspect_preset_catalog(_PRESETS, _preset_catalog(), skills=skills)
 
 
 def presets_by_id() -> dict[str, dict]:

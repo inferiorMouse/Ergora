@@ -113,9 +113,9 @@ Optional `bindings` select roles/support tools. Omission retains existing contro
 
 ```bash
 # Read-only preview by default; revision0 for a new control project, current revision for a lightweight one.
-ergora project import-reference import.json --revision 0
+ergora project memory import-reference import.json --revision 0
 # Review definition, changes, files and target control_home, then supply that preview_sha256.
-ergora project import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256
+ergora project memory import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256
 ```
 
 Preview `changes` use JSON Pointer. `files` lists each `adopt/create` action, raw source-byte SHA and expected projection-semantic SHA. `preview_sha256` binds the target control directory, revision, definition and file intent. Apply rereads and verifies the source: even whitespace changes require a new preview. Compatible old files retain their original bytes; only missing policies and ownership records are created. Import does not scan or migrate in-flight tasks.

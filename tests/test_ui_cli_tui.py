@@ -85,6 +85,9 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
     state = State(tmp_path)
     session = tui.TuiSession(state, tui.TuiLaunchConfig(), color=False)
 
+    assert "project add <id> --repo <repo-path>" in session.handle_line("/dag").output
+    assert "ergora run review --help" in session.handle_line("/review").output
+
     # Shift+Tab cycles view mode without mutating Goal Lock state
     assert session.mode == "guided"
     assert session.cycle_mode() == "goal_lock"
@@ -363,7 +366,7 @@ def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsy
     banner_raw = capsys.readouterr().out
     assert banner_raw.strip() == brand.GLYPH_COMPACT_ASCII and not _CONTROL_RE.search(banner_raw)
 
-    assert cli.main(["--home", str(tmp_path), "ui", "theme", "keymap", "--set", "mode.cycle=Alt+M"]) == 0
+    assert cli.main(["--home", str(tmp_path), "ui", "keymap", "--set", "mode.cycle=Alt+M"]) == 0
     keymap_doc = json.loads(capsys.readouterr().out)
     assert any(b["action"] == "mode.cycle" and b["keys"] == "Alt+M" for b in keymap_doc["bindings"])
 

@@ -59,7 +59,7 @@ Autopilot 在准入时固定渲染策略和投影策略。每个叶节点收到�
 ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora-pretraining-reviewer
 ```
 
-运行 `ergora workflow presets` 或 `ergora project skill list PROJECT` 可查看所有内置共享 Skill 的 ID。
+运行 `ergora workflow presets --skills` 或 `ergora project skill list PROJECT` 可查看所有内置共享 Skill 的 ID。
 
 配置文件和已保存的配置档都支持 `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`。键为 Agent 叶节点的完整路径，值为单个选择器或选择器列表。可重复使用该命令行选项，向配置追加 Skill。每个叶节点按选择器排序并去重后加载。
 

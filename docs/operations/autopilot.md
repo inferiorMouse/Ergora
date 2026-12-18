@@ -59,7 +59,7 @@ For `engineering-review`, attach a bundled domain Skill to the correctness revie
 ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora-pretraining-reviewer
 ```
 
-Run `ergora workflow presets` or `ergora project skill list PROJECT` to see the available shared Skill IDs.
+Run `ergora workflow presets --skills` or `ergora project skill list PROJECT` to see the available shared Skill IDs.
 
 In a config or saved profile, use `"leaf_skills": {"root/correctness": "ergora-pretraining-reviewer"}`. Each full Agent leaf path accepts one selector or a list. Repeating the flag adds to the configured selection. Each leaf loads its distinct selectors in sorted order.
 

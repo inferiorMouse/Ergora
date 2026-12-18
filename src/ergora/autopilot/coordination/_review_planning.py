@@ -121,6 +121,7 @@ def select(state: State, config: dict, opts: StartOptions, presets: dict, instal
     plan, diagnostics = tiering.select_review_plan(
         packet, review_tier=selection[0], triage_prepass=selection[1],
         prior_rounds=context.get("prior_review", ()),
+        security_skill_selected=any("ergora-security-review" in ids for ids in config.get("leaf_skills", {}).values()),
     )
     if opts.prior_review is None and routing.get("re_review_mode", "auto") != "auto":
         diagnostics.append(tiering.diagnostic("review_re_review_mode_ignored", "Ignoring --re-review-mode",

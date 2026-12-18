@@ -75,7 +75,7 @@ Type a unique slash-command prefix, such as `/stat` for `/status`. Press Enter t
 | `/autopilot` | Converse with the persistent Autopilot Template Supervisor (`profiles`, `use profile`, `start`, `status`, `pause`, `auto`, `approve`, `revise`, `stop`) |
 | `/plan`, `/permissions`, `/backend`, `/model` | Switch to readonly Plan mode, check boundaries, preview or apply role backends and models (`preview_sha256`), or inspect bindings and set session model |
 | `/goal`, `/approve`, `/stop` | Draft, confirm, pause, resume, or stop a Goal Lock persisted to the Autopilot Supervisor session |
-| `/dag`, `/agents`, `/review`, `/evidence`, `/diff` | Inspect tasks, agent runs, review queue, evidence, and working-tree diff |
+| `/dag`, `/agents`, `/review`, `/evidence`, `/diff` | Inspect registered projects, agent runs, review commands and Goal Lock status, evidence, and working-tree diff |
 | `/context`, `/compact`, `/rewind`, `/clear` | Inspect pinned context, compact history, rewind checkpoints, or clear transcript |
 | `/theme`, `/keymap`, `/console`, `/help`, `/exit` | Manage themes, shortcuts, web console URL, help, and exit |
 

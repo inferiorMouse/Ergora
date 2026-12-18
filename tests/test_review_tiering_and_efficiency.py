@@ -64,7 +64,8 @@ def test_packet_thresholds_and_explanations(count, paths, workflow):
     assert diagnostics[0]["code"] == "review_tier_selected"
     assert diagnostics[1]["code"] == "review_triage_skipped" and not plan["triage"]
     assert "large untested drafts" in diagnostics[1]["reason"] and "--triage-prepass on" in diagnostics[1]["reason"]
-    assert all(row["reason"] and row["override_hint"].startswith("--") and "Override with --" in row["message"] for row in diagnostics)
+    assert all(row["reason"] and row["override_hint"].startswith("--") and "Override with --" in row["message"] for row in diagnostics[:2])
+    assert any(d["code"] == "security_review_recommended" for d in diagnostics) == ("src/auth.py" in paths)
 
 
 @pytest.mark.parametrize(("files", "lines", "subsystems", "warn"), [
@@ -119,7 +120,11 @@ def test_scope_and_explicit_policy():
         "security_hits": [{"path": "src/pkg/auth.py", "reasons": ["authorization"]}],
     }
     assert tiering.select_review_plan(None)[0]["workflow_id"] == tiering.FULL_WORKFLOW_ID
-    assert tiering.select_review_plan(packet, review_tier="small")[0]["tier"] == "small"
+    for tier, leaf in [("small", "correctness-and-tests"), ("full", "correctness")]:
+        plan, diagnostics = tiering.select_review_plan(packet, review_tier=tier)
+        assert plan["tier"] == tier
+        hint, = [d for d in diagnostics if d["code"] == "security_review_recommended"]
+        assert hint["severity"] == "info" and f"--leaf-skill root/{leaf}=ergora-security-review" in hint["message"]
     previous = [{"specialist_routing": True, "reviews": [{"reviewer_instance": path} for path in tiering.COMPACT_LEAVES]}]
     assert tiering.select_review_plan(packet, prior_rounds=previous)[0]["tier"] == "small"
     with pytest.raises(ValueError, match="requires --review-tier full"):

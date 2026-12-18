@@ -2794,6 +2794,7 @@ def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leave
                      "--review-packet", str(packet), "--preflight", str(output), "--no-advance",
                      "--leaf-skill", "root/correctness=ergora-security-review"]) == 0
     run = json.loads(capsys.readouterr().out)
+    assert all(d["code"] != "security_review_recommended" for d in run["admission"]["diagnostics"])
     assert run["admission"]["security_surface_touched"] == [
         {"path": "src/auth_api.py", "reasons": ["authorization", "external input"]}]
     assert run["admission"]["preflight_sha256"] == bundle["bundle_sha256"]

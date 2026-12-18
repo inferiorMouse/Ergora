@@ -75,7 +75,7 @@ TUI 输入框支持 5 种快捷前缀：
 | `/autopilot` | 与持久化的 Autopilot 模板监管者对话（`profiles`、`use profile`、`start`、`status`、`pause`、`auto`、`approve`、`revise`、`stop`） |
 | `/plan`、`/permissions`、`/backend`、`/model` | 切换只读规划模式、核查权限边界、按 `preview_sha256` 预览或应用角色后端与模型，或查看绑定与设置会话模型 |
 | `/goal`、`/approve`、`/stop` | 起草、确认、暂停、恢复或停止持久化至 Autopilot 监管者会话的目标锁定契约 |
-| `/dag`、`/agents`、`/review`、`/evidence`、`/diff` | 查看任务图、Agent 运行、审查队列、证据与工作区差异 |
+| `/dag`、`/agents`、`/review`、`/evidence`、`/diff` | 查看已注册项目、Agent 运行、审查命令与目标锁状态、证据与工作区差异 |
 | `/context`、`/compact`、`/rewind`、`/clear` | 查看固定上下文、压缩历史、回溯检查点或清空对话记录 |
 | `/theme`、`/keymap`、`/console`、`/help`、`/exit` | 管理主题、快捷键、Web 控制台地址、帮助与退出 |
 

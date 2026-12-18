@@ -149,7 +149,7 @@ def diagnostic(code: str, decision: str, reason: str, hint: str | None = None, *
 
 
 def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage_prepass: str = "auto",
-                       prior_rounds: Sequence[dict] = ()) -> tuple[dict, list[dict]]:
+                       prior_rounds: Sequence[dict] = (), security_skill_selected: bool = False) -> tuple[dict, list[dict]]:
     validate_option("review_tier", review_tier)
     validate_option("triage_prepass", triage_prepass)
     scope = analyze_packet_scope(packet) if packet is not None else None
@@ -163,6 +163,10 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
     diagnostics.append(diagnostic(f"review_triage_{outcome}", f"Triage {outcome}", triage_reason,
                                   "--triage-prepass off|on (on requires --review-tier full)", enabled=enabled))
     if scope:
+        if scope["security_hits"] and not security_skill_selected:
+            leaf = "root/correctness-and-tests" if tier == "small" else "root/correctness"
+            diagnostics.append({"code": "security_review_recommended", "severity": "info",
+                                "message": f"Security-sensitive paths detected. Consider --leaf-skill {leaf}=ergora-security-review."})
         files, lines, subsystems = scope["changed_files"], scope["changed_lines"], len(scope["prod_subsystems"])
         if files >= 30 or (subsystems >= 3 and lines >= 1500):
             diagnostics.append(diagnostic(

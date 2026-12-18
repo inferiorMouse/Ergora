@@ -181,7 +181,7 @@ class TuiSession:
             marker = "*" if item.get("id") == self.project else " "
             lines.append(f"  {marker} {item.get('id')} -> {item.get('repo')}")
         if not items:
-            lines.append("  (none yet — register a project via `ergora project add <id> <repo>`)")
+            lines.append("  (none yet — register a project via `ergora project add <id> --repo <repo-path>`)")
         return CommandResult(output="\n".join(lines), data={"projects": projects.project_output(items)})
 
     def _cmd_agents(self, _args: str) -> CommandResult:
@@ -237,7 +237,7 @@ class TuiSession:
         return CommandResult(
             output=(
                 "Independent verification & review gates:\n"
-                "  - Review packets  : ergora run review ...\n"
+                "  - Review packets  : ergora run review --help\n"
                 f"  - Goal Lock       : {self.goal_state.status} (autopilot-supervisor session={self.supervisor_session_id})"
             )
         )

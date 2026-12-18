@@ -245,11 +245,15 @@ def test_preset_listing_and_installation_are_offline_cli_operations(tmp_path, ca
     command = ['--home', str(home), 'workflow']
     assert main([*command, 'presets']) == 0
     listed = json.loads(capsys.readouterr().out)
-    assert listed == workflows.presets()
+    assert listed and all("available_shared_skills" not in item for item in listed)
+    assert main([*command, 'presets', '--skills']) == 0
+    detailed = json.loads(capsys.readouterr().out)
+    assert detailed == workflows.presets()
+    assert listed == [{k: v for k, v in item.items() if k != "available_shared_skills"} for item in detailed]
     available = sorted(path.name for path in (_PRESETS_ROOT / "skills").iterdir() if (path / "SKILL.md").is_file())
     assert "ergora-rsi-triage" in available
     assert {"ergora-security-review", "ergora-mr-compaction", "ergora-optimization-report", "ergora-training-flow-map"} <= set(available)
-    assert all(item["available_shared_skills"] == available for item in listed)
+    assert all(item["available_shared_skills"] == available for item in detailed)
     assert not home.exists()
     assert main([*command, 'install-preset', 'evidence-report']) == 0
     assert json.loads(capsys.readouterr().out)['runtime'] == 'proposal-leaves'

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import errno
 import io
 import json
@@ -17,6 +18,26 @@ import pytest
 from ergora.agents.workflows import graphs
 from ergora.interfaces import cli
 from ergora.operations import tools
+
+
+def test_non_exp_subcommands_have_help() -> None:
+    def check(parser: argparse.ArgumentParser) -> None:
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                described = {entry.dest for entry in action._choices_actions if (entry.help or "").strip()}
+                for name, child in action.choices.items():
+                    if name != "exp":
+                        assert name in described, child.prog
+                        check(child)
+
+    check(cli.parser())
+
+
+@pytest.mark.parametrize("argv", [["ui", "theme", "keymap"], ["project", "import-reference", "spec", "--revision", "0"]])
+def test_removed_duplicate_paths_are_rejected(argv):
+    with pytest.raises(SystemExit) as error:
+        cli.parser().parse_args(argv)
+    assert error.value.code == 2
 
 
 class _BrokenPipeStream(io.StringIO):

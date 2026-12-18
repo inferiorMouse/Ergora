@@ -68,7 +68,7 @@ def _register_tui_and_shortcuts(commands: Any) -> None:
 
 
 def _register_theme_parser(commands: Any) -> None:
-    theme = commands.add_parser("theme", help="Brand palette, CI banners, and keybindings")
+    theme = commands.add_parser("theme", help="Brand palette and CI banners")
     theme_ops = theme.add_subparsers(dest="operation", required=True)
 
     show_op = theme_ops.add_parser("show", help="Show Obsidian Minimal palette and Convergent Prism brand metadata")
@@ -76,11 +76,6 @@ def _register_theme_parser(commands: Any) -> None:
 
     banner_op = theme_ops.add_parser("banner", help="Render one CI-safe plain-text character banner")
     banner_op.add_argument("--json", action="store_true", dest="as_json")
-
-    keymap_op = theme_ops.add_parser("keymap", help="Inspect, customize, or reset TUI keybindings")
-    keymap_op.add_argument("--set", dest="set_binding", metavar="ACTION=KEYS", help="Override one keybinding")
-    keymap_op.add_argument("--reset", action="store_true", help="Reset custom keybindings to defaults")
-    keymap_op.add_argument("--json", action="store_true", dest="as_json")
 
 
 def register_doctor_parser(commands: Any) -> None:
@@ -232,11 +227,6 @@ def handle_resume(args: Any) -> int:
     return 0
 
 
-def handle_keymap(args: Any) -> int:
-    state = State(args.home)
-    return _theme_keymap(state, args)
-
-
 def _theme_show(args: Any) -> int:
     payload = brand_payload()
     if args.as_json:
@@ -254,7 +244,8 @@ def _theme_banner(args: Any) -> int:
     return 0
 
 
-def _theme_keymap(state: State, args: Any) -> int:
+def handle_keymap(args: Any) -> int:
+    state = State(args.home)
     if args.reset:
         removed = reset_keybindings(state.root)
         return _emit_json({"reset": True, "removed": removed, "bindings": keybindings_payload(state.root)["bindings"]})
@@ -278,11 +269,9 @@ def _theme_keymap(state: State, args: Any) -> int:
 
 
 def handle_theme(args: Any) -> int:
-    state = State(args.home)
     handlers = {
         "show": lambda: _theme_show(args),
         "banner": lambda: _theme_banner(args),
-        "keymap": lambda: _theme_keymap(state, args),
     }
     handler = handlers.get(args.operation)
     if handler is None:

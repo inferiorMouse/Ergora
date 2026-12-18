@@ -86,7 +86,7 @@ Read [Register a project](../projects/registration.md) and [Project issues](../p
 | `ergora workflow autopilot init` | Write starter YAML to stdout or create a new config file | `--workflow PRESET`, `--out FILE` |
 | `ergora workflow autopilot decide` | Record evidence-backed decisions at final approval | `--adjudicate` JSON, `--adjudicate-file` FILE |
 | `ergora workflow agents list` | List stored Agent definitions | `--role`, `--specialty` |
-| `ergora workflow presets` | List the bundled composition presets | — |
+| `ergora workflow presets` | List bundled workflow presets | `--skills` includes all shared Skill IDs per preset |
 | `ergora workflow lock` | Write the exact package digests and grant for a bundled preset or installed workflow | `--preset PRESET` or `ID VERSION --grant FILE`, `-o LOCKFILE` |
 | `ergora workflow sync` | Verify a lock and install its missing packages offline | `LOCKFILE`, `--source MANIFEST_DIR_OR_ZIP`, `--check` to verify without installing |
 | `ergora workflow install-preset` | Import a preset workflow and its versioned specialist agents | Preset ID |
@@ -129,6 +129,7 @@ Use `ergora workflow run` or `ergora workflow autopilot start` to dispatch a gra
 | `ergora run retrospective` | `prepare`, `prepare-memory`, `prepare-workflow`, `prepare-document`, `check*`, `export*`, `apply-document` | Convert checked findings into source-bound Skill, memory, workflow, or doc candidates |
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | Request one bounded hypothesis from a completed run. |
 | `ergora run retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | Replay both immutable workflows and record the selection. [Observer and replay](../improvement/retrospectives.md) |
+| `ergora project memory import-reference` | `SPECIFICATION --revision N` | Preview a reference configuration import. Apply the reviewed preview with `--apply --preview-sha256 DIGEST` |
 | `ergora project memory` | `list`, `catalog`, `search`, `save`, `history`, `delete`, `restore`, `sync`, `shared` | Store and retrieve project memory in SQLite or optional ReMe HTTP |
 | `ergora project skill` | `import`, `list`, `export`, `adopt`, `rollback` | Manage versioned Skills and list bundled shared Skill IDs |
 | `ergora run evaluation` | `register`, `run`, `list`, `show`, `compare` | Run paired evaluation suites and compare candidate metrics |

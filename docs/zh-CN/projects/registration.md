@@ -113,9 +113,9 @@ ergora project resume-registration my-project --revision CURRENT_REVISION
 
 ```bash
 # 默认只读预览；新控制项目用 revision 0，已有轻量项目用当前 revision。
-ergora project import-reference import.json --revision 0
+ergora project memory import-reference import.json --revision 0
 # 审阅 definition、changes、files 与目标 control_home 后，填入该 preview_sha256。
-ergora project import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256
+ergora project memory import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256
 ```
 
 预览 `changes` 采用 JSON Pointer，`files` 列出每项 `adopt`/`create` 动作、源原始字节 SHA 与预期投影语义 SHA。`preview_sha256` 绑定目标控制目录、修订、定义与文件意图。应用时会重读并校验源文件，即便只改空白字符也须重新预览。兼容旧文件保留原始字节，仅补建缺失策略与归属记录；导入不扫描或迁移在途任务。

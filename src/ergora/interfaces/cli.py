@@ -127,8 +127,11 @@ def _register_retrospective_document_parsers(operations) -> None:
 def _register_handoff_parser(commands) -> None:
     handoff = commands.add_parser("handoff", help="Verify or read a portable Job handoff ZIP")
     operations = handoff.add_subparsers(dest="operation", required=True)
-    for name in ("verify", "read"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("verify", "Verify a Job handoff archive"),
+        ("read", "Read the handoff index or selected Job files"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("path", type=Path, help="Job handoff ZIP file")
         operation.add_argument("--sha256", help="Independently obtained whole-packet SHA256")
         if name == "read":
@@ -207,14 +210,18 @@ def _register_retrospective_parser(commands) -> None:
 def _register_state_parser(commands) -> None:
     maintenance = commands.add_parser("state", help="Inspect, back up, verify or restore offline local state")
     operations = maintenance.add_subparsers(dest="operation", required=True)
-    operations.add_parser("info")
+    operations.add_parser("info", help="Show local state and storage information")
     recovery_scope = operations.add_parser("recovery-scope", help="Inspect one stopped registered local task stack")
     recovery_scope.add_argument("project")
     recovery_scope.add_argument("--task", metavar="TASK", help="Read one original formal task's local submission")
     recovery_scope.add_argument("--expected", type=Path, metavar="FILE",
                                 help="Compare restored paths with a trusted original recovery scope observation")
-    for name in ("backup", "verify-backup", "restore"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("backup", "Back up offline state to a new directory"),
+        ("verify-backup", "Verify a backup and its contents"),
+        ("restore", "Restore offline state from a verified backup"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("directory", type=Path)
         if name != "verify-backup":
             operation.add_argument("--offline", action="store_true", required=True,
@@ -332,8 +339,15 @@ def _register_graph_history_parser(commands) -> None:
 
 
 def _register_composition_manifest_parsers(operations) -> None:
-    for name in ("show", "export", "preview", "prepare", "prepare-manifest", "freeze-manifest"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("show", "Show one installed workflow version"),
+        ("export", "Export a workflow bundle to a directory"),
+        ("preview", "Preview the composition under an explicit grant"),
+        ("prepare", "Prepare one Agent input from a workflow"),
+        ("prepare-manifest", "Write a static composition package"),
+        ("freeze-manifest", "Freeze an accepted preview in the control directory"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("id")
         operation.add_argument("version")
         if name == "show":
@@ -362,8 +376,11 @@ def _register_composition_manifest_parsers(operations) -> None:
     frozen = operations.add_parser("show-manifest", help="Verify an original saved package by preview SHA256; no live admission")
     frozen.add_argument("preview_sha256")
     frozen.add_argument("--material", action="store_true")
-    for name in ("verify-input", "verify-manifest"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("verify-input", "Verify a prepared Agent input"),
+        ("verify-manifest", "Verify a static composition package"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("directory", type=Path)
         operation.add_argument("--material", action="store_true")
 
@@ -377,7 +394,8 @@ def _register_composition_parser(commands) -> None:
     _definition_edit_parsers(operations, workflow=True)
     revision_plan = operations.add_parser("plan-revisions", help="Prepare exact parent drafts from published replacements")
     revision_plan.add_argument("selection", type=Path, help="Pinned roots, published replacements and next versions in JSON")
-    operations.add_parser("presets", help="List bundled domain recipes and their actual execution scope")
+    presets = operations.add_parser("presets", help="List bundled workflow presets and execution scope")
+    presets.add_argument("--skills", action="store_true", help="Include all shared Skill IDs for each preset")
     preset = operations.add_parser("install-preset", help="Install a bundled workflow recipe")
     preset.add_argument("id", help="Recipe ID from workflow presets")
     lock = operations.add_parser("lock", help="Write exact workflow dependencies")
@@ -390,8 +408,11 @@ def _register_composition_parser(commands) -> None:
     sync.add_argument("lockfile", type=Path)
     sync.add_argument("--source", type=Path, help="Complete local composition manifest directory or ZIP")
     sync.add_argument("--check", action="store_true", help="Check availability before installation")
-    for name in ("check", "import"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("check", "Validate a workflow bundle offline"),
+        ("import", "Install a workflow bundle"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("directory", type=Path)
         if name == "check":
             operation.add_argument("--material", action="store_true")
@@ -426,12 +447,7 @@ def _register_project_parser(commands) -> None:
     registration = operations.add_parser("resume-registration", help="Resume the saved publication intent")
     registration.add_argument("id")
     registration.add_argument("--revision", type=int, required=True)
-    importing = operations.add_parser("import-reference", help="Preview legacy adoption; applying requires the preview digest")
-    importing.add_argument("specification", type=Path)
-    importing.add_argument("--revision", type=int, required=True)
-    importing.add_argument("--apply", action="store_true")
-    importing.add_argument("--preview-sha256", help="Required with --apply; from the reviewed dry-run")
-    bind = operations.add_parser("bind")
+    bind = operations.add_parser("bind", help="Set a project tool binding at the specified revision")
     bind.add_argument("id")
     bind.add_argument("layer")
     bind.add_argument("--binding", type=Path, required=True, help="JSON tool binding")
@@ -559,8 +575,11 @@ def _register_candidate_check_parser(commands) -> None:
     check_candidate.add_argument("--request-sha256", required=True, help="Digest of the exact confirmed request file")
     check_candidate.add_argument("--revision", type=int, required=True)
     check_candidate.add_argument("--confirm", action="store_true")
-    for name in ("status", "stop"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("status", "Inspect a candidate check by operation ID"),
+        ("stop", "Request stop for the specified candidate check Job"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         operation.add_argument("operation_id")
         operation.add_argument("--job-sha256", required=name == "stop")
@@ -576,10 +595,14 @@ def _register_candidate_check_parser(commands) -> None:
 def _register_services_parser(commands) -> None:
     service = commands.add_parser("services", help="Manage local services")
     operations = service.add_subparsers(dest="operation", required=True)
-    status = operations.add_parser("status")
+    status = operations.add_parser("status", help="Show local service status for a project")
     status.add_argument("project")
-    for name in ("start", "stop", "shutdown"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("start", "Start selected project services"),
+        ("stop", "Stop selected project services"),
+        ("shutdown", "Shut down all local services for the project"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         if name != "shutdown":
             operation.add_argument("names", nargs="+", choices=services.NAMES)
@@ -587,7 +610,7 @@ def _register_services_parser(commands) -> None:
         operation.add_argument("--timeout", type=int, default=30)
         if name != "start":
             operation.add_argument("--confirm", action="store_true", required=True)
-    logs = operations.add_parser("logs")
+    logs = operations.add_parser("logs", help="Read a page of service output")
     logs.add_argument("project")
     logs.add_argument("name", choices=services.NAMES)
     logs.add_argument("--offset", type=int, default=0)
@@ -600,16 +623,22 @@ def _register_agent_definition_parsers(operations) -> None:
     definition.set_defaults(command="agent-definitions")
     definitions = definition.add_subparsers(dest="definition_operation", required=True)
     _definition_edit_parsers(definitions)
-    for name in ("check", "import"):
-        operation = definitions.add_parser(name)
+    for name, description in (
+        ("check", "Validate an Agent bundle offline"),
+        ("import", "Install an Agent bundle"),
+    ):
+        operation = definitions.add_parser(name, help=description)
         operation.add_argument("directory", type=Path)
         if name == "check":
             operation.add_argument("--material", action="store_true", help="Include full instruction, context and SKILL.md text")
-    listing = definitions.add_parser("list")
+    listing = definitions.add_parser("list", help="List installed Agents by role or specialty")
     listing.add_argument("--role", help="Filter stored role labels, including roles no longer available for execution")
     listing.add_argument("--specialty")
-    for name in ("show", "export"):
-        operation = definitions.add_parser(name)
+    for name, description in (
+        ("show", "Show one installed Agent version"),
+        ("export", "Export an Agent bundle to a directory"),
+    ):
+        operation = definitions.add_parser(name, help=description)
         operation.add_argument("id")
         operation.add_argument("version")
         if name == "export":
@@ -621,7 +650,7 @@ def _register_agent_definition_parsers(operations) -> None:
 def _register_agent_parser(commands) -> None:
     agent = commands.add_parser("agent", help="Run or resume an Agent")
     operations = agent.add_subparsers(dest="operation", required=True)
-    run = operations.add_parser("run")
+    run = operations.add_parser("run", help="Invoke a project role with a prompt file")
     run.add_argument("project")
     run.add_argument("role", choices=list(agents.ROLE_CAPABILITIES))
     run.add_argument("--prompt", type=Path, metavar="FILE", required=True, help="Path to UTF-8 prompt file")
@@ -664,9 +693,9 @@ def _register_agent_parser(commands) -> None:
     stop.add_argument("id")
     stop.add_argument("--run", required=True)
     stop.add_argument("--intent", required=True)
-    listing = operations.add_parser("runs")
+    listing = operations.add_parser("runs", help="List recorded Agent runs for a project")
     listing.add_argument("project")
-    preview = operations.add_parser("output")
+    preview = operations.add_parser("output", help="Read saved output or native history for an Agent run")
     preview.add_argument("project")
     preview.add_argument("id")
     preview.add_argument("--native-history", action="store_true", help="Read a page of saved native history without starting the backend")
@@ -680,8 +709,14 @@ def _register_tool_operations(commands) -> None:
     native.set_defaults(command="native-tool")
     native.add_argument("tool", metavar="TOOL")
     operations = native.add_subparsers(dest="operation", required=True, metavar="ACTION")
-    for name in ("plan", "prepare", "list", "run", "status"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("plan", "Preview a native tool run"),
+        ("prepare", "Prepare a native tool run"),
+        ("list", "List recorded native tool runs"),
+        ("run", "Execute a prepared native tool run"),
+        ("status", "Inspect a native tool run by ID"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         if name in ("run", "status"):
             operation.add_argument("id")
@@ -695,8 +730,17 @@ def _register_memory_parser(commands) -> None:
     memories = commands.add_parser("memory", help="Project memory and the explicit local shared case library")
     memories.set_defaults(command="memory")
     operations = memories.add_subparsers(dest="operation", required=True)
-    for name in ("list", "catalog", "sync", "search", "save", "history", "delete", "restore"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("list", "List currently valid project memories"),
+        ("catalog", "Show the latest revision and validity of each memory"),
+        ("sync", "Synchronize project memory projections"),
+        ("search", "Search project memories by query"),
+        ("save", "Create or update a memory with its source"),
+        ("history", "Show the revision history of a memory"),
+        ("delete", "Delete a memory at the specified revision"),
+        ("restore", "Restore a memory from an earlier revision"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         if name in ("history", "delete", "restore"):
             operation.add_argument("id")
@@ -719,6 +763,11 @@ def _register_memory_parser(commands) -> None:
             operation.add_argument("--revision", type=int, default=0 if name == "save" else None, required=name != "save")
         if name == "restore":
             operation.add_argument("--from-revision", type=int, required=True)
+    importing = operations.add_parser("import-reference", help="Preview legacy adoption; applying requires the preview digest")
+    importing.add_argument("specification", type=Path)
+    importing.add_argument("--revision", type=int, required=True)
+    importing.add_argument("--apply", action="store_true")
+    importing.add_argument("--preview-sha256", help="Required with --apply; from the reviewed dry-run")
     shared = operations.add_parser("shared", help="Look up shared cases independently of project state")
     shared_operations = shared.add_subparsers(dest="shared_operation", required=True)
     search_cases = shared_operations.add_parser("search", help="Rank current shared cases by symptom or error")
@@ -746,8 +795,16 @@ def _register_skill_parser(commands) -> None:
     skill = commands.add_parser("skill", help="Import, evaluate, adopt and roll back Agent Skills")
     skill.set_defaults(command="skill")
     operations = skill.add_subparsers(dest="operation", required=True)
-    for name in ("import", "list", "export", "adopt", "rollback", "activate", "deactivate"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("import", "Import a Skill candidate from a directory"),
+        ("list", "List project Skills and shared Skill IDs"),
+        ("export", "Export a Skill version by digest"),
+        ("adopt", "Adopt a Skill after comparing evaluation runs"),
+        ("rollback", "Restore a previous Skill version by digest"),
+        ("activate", "Activate a project Skill"),
+        ("deactivate", "Deactivate a project Skill"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         if name == "import":
             operation.add_argument("directory", type=Path)
@@ -773,8 +830,14 @@ def _register_skill_parser(commands) -> None:
 def _register_evaluation_parser(commands) -> None:
     evaluations = commands.add_parser("evaluation", help="Frozen inputs, trusted evaluators and evidence")
     operations = evaluations.add_subparsers(dest="operation", required=True)
-    for name in ("register", "run", "list", "show", "compare"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("register", "Register an evaluation manifest"),
+        ("run", "Run a suite against a registered evaluation"),
+        ("list", "List project evaluation records"),
+        ("show", "Show an evaluation run by ID"),
+        ("compare", "Compare baseline and candidate runs"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         if name == "register":
             operation.add_argument("manifest", type=Path)
@@ -792,8 +855,16 @@ def _register_research_parser(commands) -> None:
     sources = commands.add_parser("research", help="Bounded source snapshots and proposal review")
     sources.set_defaults(command="research")
     operations = sources.add_subparsers(dest="operation", required=True)
-    for name in ("run", "query", "list", "show", "cancel", "proposal", "review"):
-        operation = operations.add_parser(name)
+    for name, description in (
+        ("run", "Capture bounded snapshots of supplied URLs"),
+        ("query", "Search configured sources or retrieve specified URLs"),
+        ("list", "List project research runs"),
+        ("show", "Inspect a research run by ID"),
+        ("cancel", "Request cancellation of a research run"),
+        ("proposal", "Read the proposal for a research run"),
+        ("review", "Mark a proposal reviewed or dismissed"),
+    ):
+        operation = operations.add_parser(name, help=description)
         operation.add_argument("project")
         if name == "query":
             request = operation.add_mutually_exclusive_group(required=True)
@@ -1149,7 +1220,6 @@ def _handle_project(args) -> int:
         "register": lambda: registrations.register(state, _read_utf8_json(args.definition), args.revision),
         "registration": lambda: registrations.status(state, args.id),
         "resume-registration": lambda: registrations.resume(state, args.id, args.revision),
-        "import-reference": lambda: _project_import_reference(state, args),
         "bind": lambda: projects.bind(state, args.id, args.layer, _read_utf8_json(args.binding), args.revision),
         "role-bindings": lambda: routing_cli.role_matrix(state, args),
         "bind-roles": lambda: routing_cli.bind_roles(state, args, _read_utf8_json),
@@ -1382,7 +1452,7 @@ def _handle_composition(args) -> int:
     if args.operation == "run":
         return _handle_composition_graph(args)
     operations = {
-        "presets": workflow_definitions.presets,
+        "presets": lambda: workflow_definitions.presets(skills=args.skills),
         "install-preset": lambda: workflow_definitions.install_preset(State(args.home), args.id),
         "lock": lambda: _composition_lock(args),
         "sync": lambda: workflow_packages.sync(
@@ -1504,6 +1574,7 @@ def _handle_memory(args) -> int:
         return _handle_memory_shared(args)
     state = State(args.home)
     operations = {
+        "import-reference": lambda: projects.project_output(_project_import_reference(state, args)),
         "list": lambda: memory.records(state, args.project),
         "catalog": lambda: memory.catalog(state, args.project),
         "search": lambda: memory.search(state, args.project, args.query, args.limit),

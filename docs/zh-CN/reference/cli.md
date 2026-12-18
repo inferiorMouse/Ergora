@@ -86,7 +86,7 @@ ergora --help
 | `ergora workflow autopilot init` | 将起始 YAML 写到标准输出，或创建配置文件 | `--workflow PRESET`、`--out FILE` |
 | `ergora workflow autopilot decide` | 最终批准时记录有证据的裁决 | `--adjudicate` JSON、`--adjudicate-file` FILE |
 | `ergora workflow agents list` | 列出已保存的 Agent 定义 | `--role`、`--specialty` |
-| `ergora workflow presets` | 列出内置工作流组合预设 | — |
+| `ergora workflow presets` | 列出内置工作流预设 | 用 `--skills` 为每个预设列出完整共享技能 ID |
 | `ergora workflow lock` | 为随包预设或已安装工作流写入精确的包摘要与授权 | `--preset PRESET` 或 `ID VERSION --grant FILE`，`-o LOCKFILE` |
 | `ergora workflow sync` | 核验锁文件并离线安装缺少的包 | `LOCKFILE`、`--source MANIFEST_DIR_OR_ZIP`，`--check` 仅核验 |
 | `ergora workflow install-preset` | 导入预设工作流及其版本化专家 Agent | 预设 ID |
@@ -129,6 +129,7 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 | `ergora run retrospective` | `prepare`、`prepare-memory`、`prepare-workflow`、`prepare-document`、`check*`、`export*`、`apply-document` | 将经核验的结论转化为来源绑定的 Skill、记忆、工作流或文档候选 |
 | `ergora run retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |
 | `ergora run retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | 回放两个不可变工作流并记录选择结果。[观察与回放](../improvement/retrospectives.md) |
+| `ergora project memory import-reference` | `SPECIFICATION --revision N` | 预览已有配置的导入，用 `--apply --preview-sha256 DIGEST` 应用已核对的预览 |
 | `ergora project memory` | `list`、`catalog`、`search`、`save`、`history`、`delete`、`restore`、`sync`、`shared` | 在 SQLite 或可选 ReMe HTTP 中存取与检索项目记忆 |
 | `ergora project skill` | `import`、`list`、`export`、`adopt`、`rollback` | 管理版本化 Skill 并列出内置共享 Skill ID |
 | `ergora run evaluation` | `register`、`run`、`list`、`show`、`compare` | 运行配对评测套件并对比候选指标 |
