@@ -60,14 +60,14 @@ from ergora.autopilot.state import (
 from ergora.autopilot.state._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
-from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import graph_contracts
 from ergora.evidence.mcp_cleanup import require_same_git_repository
-from ergora.execution.capabilities import execution_capability_matrix
+from ergora.execution.capabilities import acceptance_capability, execution_capability_matrix
 from ergora.graph.kernel import RoundPlan, root_input_port
 from ergora.improvement import lessons, rsi_policy
 from ergora.review import findings, hotspot_tool, packets, preflight, tiering
+from ergora.runtime import landlock
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -792,17 +792,22 @@ def _format_spilled_admission_error(error: ValueError, initial_context: dict[str
     return ValueError(f"{error}. {'; '.join(details)}") if details else error
 
 
-def _freeze_execution_capabilities(admission: dict, bound: graph_bindings.BoundRoundOptions) -> None:
+def _freeze_execution_capabilities(admission: dict, bound: graph_bindings.BoundRoundOptions | None) -> None:
     rows = {}
+    if command := admission.get("acceptance_command"):
+        profile = command["acceptance_profile"]
+        rows[profile] = acceptance_capability(
+            landlock.probe_landlock().abi_version or 0, read_only=profile != "strict_acceptance", probed_floor=command["min_abi"],
+        )
+        if "packager_sha256" in command:
+            rows[profile]["packager_sha256"] = command["packager_sha256"]
+    if bound is None:
+        if rows:
+            admission["execution_capabilities"] = rows
+        return
     operations = set()
     if admission.get("workspace_dir"):
         operations.update(("workspace_shell", "resource_limits"))
-    if command := admission.get("acceptance_command"):
-        profile = ws_sandbox.acceptance_profile(command, measurement_inputs="measurement_contract" in admission)
-        if profile == "pinned_offline_verifier":
-            rows[profile] = ws_sandbox.admitted_offline_capability()
-        else:
-            operations.add(profile)
     for path, pin in bound.leaf_bindings.items():
         adapter = backends.for_binding(pin["binding"])
         capabilities = adapter.composition_policy(pin["mode"])["capabilities"]
@@ -816,7 +821,7 @@ def _freeze_execution_capabilities(admission: dict, bound: graph_bindings.BoundR
             rows[path] = {"requested": intent.get("isolation"), "effective": intent.get("qualified_cpu_profile", "host")}
             operations.add("resource_limits")
     if operations:
-        matrix = execution_capability_matrix(strict_acceptance_enforced="strict_acceptance" in operations)
+        matrix = execution_capability_matrix()
         rows.update({name: matrix[name] for name in sorted(operations)})
     if rows:
         admission["execution_capabilities"] = rows
@@ -891,6 +896,11 @@ def _prepare_start_admission(
     _projections.validate_run_projections(stub_run)
     stub_run["workflow"] = {"id": root_id, "version": root_version, "preset": bundled.get("id"),
                             **findings.response_binding(previewed)}
+    # Gate candidate reads (including source excerpts) and any composed council spend.
+    initial_context = review.context
+    _admission.attach_workspace_admission(
+        state, config, initial_context, admission_meta, workspace_authorized=bool(slots and config.get("workspace_dir")),
+    )
     council = bool(bundled.get("common_premise"))
     if council:
         config["inputs"]["extra"] = _projections.council_facts(config["inputs"]["extra"])
@@ -901,7 +911,6 @@ def _prepare_start_admission(
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
     artifacts = scratch / "artifacts" if scratch else None
     # Select carry from the same frozen material that will be delivered and replayed.
-    initial_context = review.context
     frozen = None
     if opts.prior_review:
         frozen = _freeze_start_context(config, project, stub_run, opts, artifacts)
@@ -912,7 +921,6 @@ def _prepare_start_admission(
     _admission.validate_loop_controls(stub_run, effective_leaves)
     profiles.bind_workflow_budget(config, kind, default_concurrency=_review_concurrency(stub_run, previewed))
     benchmark_grant = config.get("loop", {}).get("benchmark")
-    _admission.admit_workspace_dir(state, config, check_git_root=(config.get("acceptance_command") is None))
     _check_review_inputs(stub_run, opts)
     frozen = frozen or _freeze_start_context(config, project, stub_run, opts, artifacts)
     _council.prepare(state, stub_run, opts, staging, start_run, bundled, frozen)
@@ -979,13 +987,10 @@ def _prepare_start_admission(
     _admission.record_skill_attachments(admission, mandatory_skills, optional_skills)
     admission.update(configured_max_concurrency=config["budget"]["max_concurrency"], effective_max_concurrency=bound.concurrency)
     admission["resolved_timeouts"] = bound.resolved_timeouts
-    _admission.attach_workspace_admission(state, config, initial_context, admission,
-                                workspace_authorized=bool(slots and config.get("workspace_dir")))
     scope = _sources.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
     _freeze_lessons(state, stub_run, initial_context, scope, admission, neutral=council and opts.council_neutral_lessons)
     _admit_slice_policy(admission, config, project, initial_context, effective_leaves)
-    if opts.leaf_runner is None:
-        _freeze_execution_capabilities(admission, bound)
+    _freeze_execution_capabilities(admission, bound if opts.leaf_runner is None else None)
     repo_paths = _admit_repo_view_paths(
         _admission_stub_run(config, effective_leaves, initial_context, admission=admission), repo_paths, project,
     )
@@ -1087,12 +1092,14 @@ def _write_admitted_acceptance_record(
 ) -> str | None:
     if admission.get("workspace_dir") is None and admission.get("acceptance_command") is None:
         return None
+    command = admission.get("acceptance_command")
     acc_record = {
         "schema_version": 1,
         "run_id": run_id,
         "manifest_digest": manifest_digest,
         "workspace_dir": admission.get("workspace_dir"),
-        "acceptance_command": admission.get("acceptance_command"),
+        "acceptance_command": command,
+        "acceptance_capability": admission["execution_capabilities"][command["acceptance_profile"]] if command else None,
         "measurement_contract_sha256": (canonical_sha256(admission["measurement_contract"])
                                         if "measurement_contract" in admission else None),
         "slice_policy": admission.get("slice_policy"),

@@ -336,11 +336,12 @@ def _writable_checkout_launch(argv, launch, *, ack_fd=None, **_extra):
     """Allow writes only to the isolated checkout so the post-run verifier gets a real mutation."""
     checkout, scratch = launch.exec_cwd, launch.scratch_dir
     checkout.chmod(0o700)
+    abi = landlock.probe_landlock().abi_version or 1
     policy = landlock.build_acceptance_policy(
         scratch,
         extra_readonly_paths=tuple(landlock.executable_readonly_roots(argv[0])),
-        min_abi=int(landlock.probe_landlock().abi_version or 1),
-        restrict_tcp_network=False,
+        min_abi=4 if abi >= 4 else 1,
+        restrict_tcp_network=abi >= 4,
     )
     writable = replace(policy, writable_paths=(*policy.writable_paths, checkout.resolve()))
     path = scratch / ".landlock-policy.json"
@@ -349,7 +350,7 @@ def _writable_checkout_launch(argv, launch, *, ack_fd=None, **_extra):
         argv, writable, policy_file=path, chdir=checkout, isolated_python=True,
         start_gate_stdin=True, seccomp_profile="acceptance", subreaper=True, ack_fd=ack_fd,
     )
-    return wrapped, True, None
+    return wrapped, landlock.acceptance_controls(abi, writable.min_abi, len(writable.writable_paths)), None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sandboxed host acceptance_command requires Linux Landlock")

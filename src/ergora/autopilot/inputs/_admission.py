@@ -10,7 +10,7 @@ from typing import Any
 
 import ergora.agents.mcp.scope as mcp_scope
 from ergora.autopilot.inputs import _grants, _provenance, _snapshots
-from ergora.autopilot.policy import trial_custody
+from ergora.autopilot.policy import profiles, trial_custody
 from ergora.autopilot.policy._types import MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_FILES
 from ergora.autopilot.state import _projections, _rounds
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
@@ -656,8 +656,15 @@ def attach_workspace_admission(
         resolved = admit_workspace_dir(state, config, check_git_root=False)
         if resolved is None:
             raise ValueError("acceptance_command requires workspace_dir")
-        command = dict(config["acceptance_command"])
-        if admission.get("trial_roles") and (verifier := ws_sandbox.measurement_verifier_digest(command["argv"], resolved)):
+        command = profiles._normalize_acceptance_command(config["acceptance_command"])
+        if command["read_only_detached"]:
+            if "trial_roles" in admission or "measurement_contract" in config or "measurement_contract" in admission:
+                raise ValueError("read_only_detached cannot be combined with trial_roles or a measurement contract")
+            packager = ws_sandbox.host_script_digest(command["argv"], resolved, packager=True)
+            if not packager:
+                raise ValueError("read_only_detached requires the host interpreter, -I -B and an absolute external script")
+            command["packager_sha256"] = packager
+        elif admission.get("trial_roles") and (verifier := ws_sandbox.host_script_digest(command["argv"], resolved)):
             command["verifier_sha256"] = verifier
         if "measurement_contract" in config:
             if not command.get("verifier_sha256"):
@@ -667,12 +674,13 @@ def attach_workspace_admission(
             for content in (*grant["configurations"].values(), admission["measurement_contract"]):
                 blobs.put_blob(state, canonical_json_bytes(content), "application/json")
         profile = ws_sandbox.acceptance_profile(command, measurement_inputs="measurement_contract" in admission)
-        offline = profile == "pinned_offline_verifier"
-        sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved, offline=offline)
+        floor = ws_sandbox.selected_abi(profile)
+        command.update(acceptance_profile=profile, min_abi=floor)
+        sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved, profile=profile, min_abi=floor)
         if not sandbox_ok:
             reason = sandbox_err or "sandbox_unavailable"
-            requirement = ("Pinned offline verification requires Linux with Landlock ABI >= 1 and acceptance seccomp."
-                           if offline else "Strict acceptance requires Linux with Landlock ABI >= 4 and acceptance seccomp.")
+            name = "Strict acceptance" if profile == "strict_acceptance" else profile
+            requirement = f"{name} requires Linux with Landlock ABI >= {floor} and acceptance seccomp."
             raise ValueError(f"Host cannot enforce acceptance_command sandbox ({reason}). {requirement}")
         ws_identity.verify_workspace_identity(resolved, check_git_root=True)
         admission["acceptance_command"] = command

@@ -19,9 +19,11 @@ from ergora.agents.backend_adapters import antigravity, grant_walk
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.mcp import audit, resources, scope, server
 from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _completion
 from ergora.autopilot.coordination import engine, observer_input
-from ergora.autopilot.policy import trial_custody
-from ergora.autopilot.state import _events, _measurements, _store, external_ops
+from ergora.autopilot.inputs import _admission
+from ergora.autopilot.policy import profiles, trial_custody
+from ergora.autopilot.state import _events, _measurements, _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback, sandbox
 from ergora.autopilot.workspace.git import identity
 from ergora.autopilot.workspace.receipts import acceptance, capture, catalog, seal
@@ -35,6 +37,289 @@ from ergora.runtime.jobs import JobHandle
 from ergora.storage import blobs
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.state import State
+
+
+@pytest.mark.parametrize(("override", "message"), [
+    ({"read_only_detached": 1}, "boolean"), ({"read_only_detached": "true"}, "boolean"),
+    ({"read_only_detached": None}, "boolean"), ({"isolation": "workspace"}, "detached-worktree"),
+    ({"packager_sha256": "a" * 64}, "packager_sha256"), ({"verifier_sha256": "a" * 64}, "verifier_sha256"),
+    ({"acceptance_profile": "read_only_detached"}, "acceptance_profile"), ({"min_abi": 1}, "min_abi"),
+])
+def test_detached_opt_in_has_no_operator_control_over_derived_fields(override, message):
+    assert profiles._normalize_acceptance_command({"argv": ["true"]})["read_only_detached"] is False
+    with pytest.raises(ValueError, match=message):
+        profiles._normalize_acceptance_command({"argv": ["true"], "read_only_detached": True, **override})
+
+
+@pytest.fixture
+def packaging_workspace(tmp_path):
+    state, repo = State(tmp_path / "state"), tmp_path / "candidate"
+    head = init_git_repo(repo, {"product": "contents"})
+    script = tmp_path / "check.py"
+    script.write_text("from pathlib import Path\nassert Path('product').read_text() == 'contents'\n")
+    config = {"workspace_dir": str(repo), "acceptance_command": {
+        "read_only_detached": True, "isolation": "detached-worktree", "argv": [sys.executable, "-I", "-B", str(script)],
+    }}
+    return state, repo, head, script, config
+
+
+@pytest.mark.parametrize("invalid", ["trial", "measurement", "interpreter", "no-I", "no-B", "relative", "candidate",
+                                     "symlink", "directory"])
+def test_detached_packager_rejects_incompatible_authority_before_git(packaging_workspace, monkeypatch, invalid):
+    state, repo, _, script, config = packaging_workspace
+    argv = config["acceptance_command"]["argv"]
+    admission = {}
+    if invalid == "trial":
+        admission["trial_roles"] = {"writer": "execute"}
+    elif invalid == "measurement":
+        admission["measurement_contract"] = {}
+    elif invalid == "interpreter":
+        argv[0] = "python"
+    elif invalid in ("no-I", "no-B"):
+        argv.remove(invalid[2:])
+    elif invalid == "relative":
+        argv[3] = script.name
+    elif invalid == "candidate":
+        argv[3] = str(repo / "product")
+    elif invalid == "symlink":
+        link = script.with_name("symlink.py")
+        try:
+            link.symlink_to(script)
+        except OSError as error:
+            if sys.platform == "win32" and error.winerror == 1314:
+                pytest.skip("Creating a symlink requires a Windows symlink grant")
+            raise
+        argv[3] = str(link)
+    else:
+        argv[3] = str(script.parent)
+    monkeypatch.setattr(identity, "_run_git", lambda *a, **kw: pytest.fail("inspected candidate"))
+    with pytest.raises(ValueError, match="read_only_detached|ordinary files"):
+        _admission.attach_workspace_admission(state, config, {}, admission)
+
+
+@pytest.mark.parametrize("abi", [1, 2, 3, 4, 6])
+def test_detached_tier_is_frozen_and_failed_probe_never_retries(packaging_workspace, monkeypatch, abi):
+    state, repo, _, script, config = packaging_workspace
+    probe = landlock.LandlockProbe(True, abi, "linux", "x86_64", landlock._abi_fs_mask(abi), "")
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
+    attempted = []
+
+    def deny(*, min_abi, read_only, excluded_roots):
+        attempted.append((min_abi, read_only, excluded_roots))
+        return False, "installation failed"
+
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", deny)
+    monkeypatch.setattr(identity, "_run_git", lambda *a, **kw: pytest.fail("inspected candidate"))
+    floor = 4 if abi >= 4 else 1
+    with pytest.raises(ValueError, match="installation failed"):
+        _admission.attach_workspace_admission(state, config, {}, {})
+    assert attempted == [(floor, True, (repo,))]
+    spec = {**config["acceptance_command"], "min_abi": 4 if floor == 1 else 1,
+            "packager_sha256": hashlib.sha256(script.read_bytes()).hexdigest(), "acceptance_profile": "read_only_detached"}
+    assert sandbox.should_skip_candidate_git_for_acceptance(repo, spec)
+    assert len(attempted) == 1
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_detached_default_keeps_strict_abi_before_git(packaging_workspace, monkeypatch):
+    state, repo, _, _, config = packaging_workspace
+    del config["acceptance_command"]["read_only_detached"]
+    if (landlock.probe_landlock().abi_version or 0) >= 4:
+        monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 8191, ""))
+    monkeypatch.setattr(identity, "_run_git", lambda *a, **kw: pytest.fail("inspected candidate"))
+    with pytest.raises(ValueError, match="requires Linux Landlock ABI >= 4"):
+        _admission.attach_workspace_admission(state, config, {}, {})
+    assert sandbox.should_skip_candidate_git_for_acceptance(repo, config["acceptance_command"])
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.parametrize("stage", ["post-tree", "registration", "publication"])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_detached_journal_recovery_requires_completed_observation(packaging_workspace, tmp_path, monkeypatch, stage, exit_code):
+    state, repo, head, script, config = packaging_workspace
+    script.write_text(script.read_text() + f"raise SystemExit({exit_code})\n")
+    admission = {}
+    _admission.attach_workspace_admission(state, config, {}, admission)
+    spec = admission["acceptance_command"]
+    directory = tmp_path / "run"
+    directory.mkdir()
+    request = identity.CaptureRequest("root/pack", "packaging", 1, head, head, None, acceptance_command=spec)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    post_observed = stage != "post-tree"
+    with monkeypatch.context() as crash_point:
+        if stage == "publication":
+            crash_point.setattr(seal.ws_evidence, "_link_exclusive_sealed", crash)
+        elif post_observed:
+            crash_point.setattr(seal, "_register_workspace_capture", crash)
+        else:
+            crash_point.setattr(acceptance.ws_manifest, "_observe_post_tree", crash)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            capture.capture_round_evidence(directory, repo, request)
+    path = acceptance._acceptance_outcome_path(directory, "packaging")
+    journal = json.loads(path.read_bytes())
+    assert journal["post_observed"] is post_observed and journal["executed"]
+    assert journal["exit_code"] == exit_code
+    assert journal["packager_sha256"] == hashlib.sha256(script.read_bytes()).hexdigest()
+    if post_observed:
+        assert journal["capture_context"]["post_acceptance_status_ok"] is True
+        for altered in ({"writable_grants": 1}, {"exit_code": 1 - exit_code}, {"sandbox_err": "unconfirmed"},
+                        {"capture_context": {**journal["capture_context"], "git_status_short": None}}):
+            path.write_bytes(canonical_json_bytes({**journal, **altered}))
+            with pytest.raises(ValueError, match="differs from the observed execution"):
+                seal.recover_and_load_round_capture(directory, instance="root/pack", agent_run_id="packaging")
+        path.write_bytes(canonical_json_bytes(journal))
+    script.unlink()
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: pytest.fail("probed kernel during recovery"))
+    receipt, artifact = seal.recover_and_load_round_capture(directory, instance="root/pack", agent_run_id="packaging")
+    assert not path.exists()
+    check = receipt["acceptance_check"]
+    assert all(check[key] == journal[key] for key in (
+        "isolation", "packager_sha256", "requested_isolation", *acceptance.CONTROL_FIELDS,
+    ))
+    verdict = ("passed" if exit_code == 0 else "rejected") if post_observed else "inconclusive"
+    assert check["passed"] is (verdict == "passed")
+    assert acceptance.producer_acceptance_verdict(receipt, spec, "packaging") == verdict
+    assert seal.load_verified_round_capture(directory, instance="root/pack", agent_run_id="packaging") == (receipt, artifact)
+    if stage == "publication":
+        assert receipt["workspace_repo_view"] == journal["prepared_receipt"]["workspace_repo_view"]
+        assert "workspace_repo_view_skipped" not in receipt
+        node = {"workspace_receipt": receipt, "workspace_artifact": artifact, "last_run_id": "packaging", "completed_round": 1}
+        run = {"node_states": {"root/pack": node}, "config": {"workspace_dir": str(repo)}}
+        leaf = {"path": "root/pack", "permissions": {"write": ["workspace"], "shell": True}}
+        assert _completion.verify_completed_workspace_leaf(directory, run, leaf) == (receipt, artifact)
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.parametrize("stage", ["snapshot", "publication"])
+@pytest.mark.parametrize("dirty", [True, False])
+def test_detached_journal_keeps_later_dirty_or_failed_git_status(packaging_workspace, tmp_path, monkeypatch, dirty, stage):
+    state, repo, head, _, config = packaging_workspace
+    admission = {}
+    _admission.attach_workspace_admission(state, config, {}, admission)
+    spec = admission["acceptance_command"]
+    directory = tmp_path / "run"
+    directory.mkdir()
+    request = identity.CaptureRequest("root/pack", "packaging", 1, head, head, None, acceptance_command=spec)
+    execute = acceptance._run_acceptance_command
+    publish = seal.ws_evidence._link_exclusive_sealed
+
+    def after_observation(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        assert result[0]["passed"]
+        if dirty:
+            (repo / "late-change").write_text("changed after the command")
+        else:
+            cut.setattr(identity, "_run_git", lambda *a, **kw: (False, "", False, "unavailable"))
+        return result
+
+    def crash_before_report(path, *args, **kwargs):
+        if stage == "snapshot" or path.name == "ws-packaging.md":
+            raise RuntimeError("interrupted before report")
+        return publish(path, *args, **kwargs)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(acceptance, "_run_acceptance_command", after_observation)
+        if stage == "snapshot":
+            cut.setattr(capture, "_snapshot", crash_before_report)
+        else:
+            cut.setattr(seal.ws_evidence, "_link_exclusive_sealed", crash_before_report)
+        with pytest.raises(RuntimeError, match="interrupted before report"):
+            capture.capture_round_evidence(directory, repo, request)
+    recovered, _ = seal.recover_and_load_round_capture(directory, instance="root/pack", agent_run_id="packaging")
+    assert bool(recovered["git_status_short"]) is dirty
+    assert recovered["post_acceptance_status_ok"] is dirty
+    assert not recovered["acceptance_check"]["passed"]
+    assert not acceptance.producer_acceptance_passed(recovered, spec, "packaging")
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.parametrize("change", ["original", "argv", "mode", "staged", "verifier_inputs", "reused_check"])
+def test_detached_packager_rechecks_frozen_script_and_grants(packaging_workspace, tmp_path, monkeypatch, change):
+    state, repo, head, script, config = packaging_workspace
+    admission = {}
+    _admission.attach_workspace_admission(state, config, {}, admission)
+    spec = admission["acceptance_command"]
+    if change == "original":
+        script.write_text("print('changed')\n")
+    elif change in ("verifier_inputs", "reused_check"):
+        spec[change] = {"head": head, "post_head": head}
+    execute = sandbox._execute_acceptance_subprocess
+
+    def tamper(launch, argv):
+        if change == "argv":
+            argv.append("unexpected")
+        else:
+            launch.packager.chmod(0o600)
+            if change == "staged":
+                launch.packager.write_text("print('changed')\n")
+                launch.packager.chmod(0o400)
+        return execute(launch, argv)
+
+    monkeypatch.setattr(sandbox, "_execute_acceptance_subprocess", tamper)
+    monkeypatch.setattr(sandbox._Launcher, "run", lambda *a: pytest.fail("launched changed package check"))
+    directory = tmp_path / "run"
+    directory.mkdir()
+    request = identity.CaptureRequest("root/pack", "packaging", 1, head, head, None, acceptance_command=spec)
+    with pytest.raises(ValueError, match="frozen admission|admitted launcher|pinned bytes|without measurement"):
+        capture.capture_round_evidence(directory, repo, request)
+
+
+@pytest.mark.parametrize(("profile", "abi", "floor"), [
+    ("strict_acceptance", 4, 4), ("read_only_detached", 1, 1), ("read_only_detached", 2, 1),
+    ("read_only_detached", 3, 1), ("read_only_detached", 4, 4), ("read_only_detached", 6, 4),
+    ("pinned_offline_verifier", 1, 1), ("pinned_offline_verifier", 6, 4),
+])
+def test_producer_rejects_missing_or_contradictory_isolation(tmp_path, profile, abi, floor):
+    packaging = profile == "read_only_detached"
+    read_only = profile != "strict_acceptance"
+    spec = {"argv": [sys.executable, "-I", "-B", str(tmp_path / "check.py")], "acceptance_profile": profile,
+            "isolation": "detached-worktree", "read_only_detached": packaging, "min_abi": floor,
+            "expose_output": False, "timeout_seconds": 3}
+    if read_only:
+        spec["packager_sha256" if packaging else "verifier_sha256"] = "a" * 64
+    staged = {**spec, "verifier_inputs": {"contract": "c" * 64}} if profile == "pinned_offline_verifier" else spec
+    head = "f" * 40
+    receipt = {"round_end_head": head, "git_status_ok": True, "git_status_short": [], "post_acceptance_status_ok": True}
+    check = {
+        **acceptance._acceptance_base_receipt(staged, head),
+        "passed": True, "executed": True, "sandboxed": True, "tree_clean": True, "wall_timed_out": False, "exit_code": 0,
+        "workspace_sha256": "d" * 64, "post_head": head, "observed_abi": abi, "min_abi": floor,
+        "read_only_seccomp": read_only, "writable_grants": 0 if read_only else 3,
+        "network_enforcement": "landlock_tcp+seccomp" if floor == 4 else "seccomp",
+        "handled_access_fs": 0x1fff if abi == 1 else 0x3fff if abi == 2 else 0x7fff,
+        "handled_access_net": 3 if floor == 4 else 0, "effective_isolation": f"landlock_v{floor}_seccomp",
+    }
+
+    def passed(observed):
+        return acceptance.producer_acceptance_passed({**receipt, "acceptance_check": observed}, spec, "writer")
+
+    assert passed(check)
+    if profile == "strict_acceptance":
+        run = {"admission": {"acceptance_command": spec}}
+        rejected = {**check, "passed": False, "exit_code": 1, "reason": "nonzero_exit:1"}
+        candidate = {**receipt, "round_start_head": "e" * 40, "acceptance_check": rejected, "workspace_repo_view": {"commit": head}}
+        _rounds.require_conclusive_check(run, candidate, {})
+        rejected["effective_isolation"] = "landlock_v1_seccomp"
+        with pytest.raises(ValueError, match="Inconclusive"):
+            _rounds.require_conclusive_check(run, candidate, {})
+    for key in ("requested_isolation", *acceptance.CONTROL_FIELDS):
+        assert not passed({k: v for k, v in check.items() if k != key}), key
+    for key, value in (
+        ("effective_isolation", "landlock_v1_seccomp" if floor == 4 else "landlock_v4_seccomp"),
+        ("requested_isolation", "unknown"), ("read_only_seccomp", not read_only), ("writable_grants", 1 if read_only else 0),
+        ("network_enforcement", "unknown"), ("handled_access_fs", 0), ("handled_access_net", 1), ("observed_abi", True),
+        ("min_abi", True), ("tree_clean", False), ("limit_reason", "max_pids"), ("wall_timed_out", True),
+        ("post_head", "other"), ("exit_code", False),
+    ):
+        assert not passed({**check, key: value}), key
+    if packaging:
+        assert not passed({**check, "writable_grants": False})
+        assert not passed({**check, "measurement_ref": "c" * 64})
+        with pytest.raises(ValueError, match="lacks matching"):
+            passed({**check, "packager_sha256": "b" * 64})
 
 
 @pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux Landlock")
@@ -78,7 +363,7 @@ assert digest == json.loads(contract.read_bytes())['authenticated_receipts'][obs
 print(json.dumps({{"measurement_ref": digest}}))
 """)
     argv = [sys.executable, "-I", "-B", str(verifier)]
-    pin = sandbox.measurement_verifier_digest(argv, repo)
+    pin = sandbox.host_script_digest(argv, repo)
     assert pin == hashlib.sha256(verifier.read_bytes()).hexdigest()
     request = trial_custody.validate_measure_request(
         {"candidate_commit": candidate, "configuration_ref": "control", "purpose": "milestone"},
@@ -161,12 +446,12 @@ print(json.dumps(shot))
 
 @pytest.mark.parametrize(("abi", "expected"), [
     (1, "landlock_v1_seccomp"), (2, "landlock_v1_seccomp"), (3, "landlock_v1_seccomp"),
-    (4, "landlock-v4+seccomp"), (6, "landlock-v4+seccomp"),
+    (4, "landlock_v4_seccomp"), (6, "landlock_v4_seccomp"),
 ])
 def test_startup_reports_admitted_offline_verifier(sprint, monkeypatch, abi, expected):
     state, repo, _, config = sprint
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, abi, "linux", "", 0, ""))
-    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (offline, None))
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", lambda **kw: (kw["read_only"], None))
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     admission = run["admission"]
     rows = admission["execution_capabilities"]
@@ -189,7 +474,7 @@ def test_startup_keeps_strict_warning_without_measurement_contract(sprint, monke
         config["acceptance_command"]["argv"] = ["true"]
     monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 0, ""))
     # Simulate a successful admission followed by an unavailable strict profile at startup.
-    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (not offline, None))
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", lambda **kw: (not kw["read_only"], None))
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     admission = run["admission"]
     assert "pinned_offline_verifier" not in admission["execution_capabilities"]
@@ -197,7 +482,7 @@ def test_startup_keeps_strict_warning_without_measurement_contract(sprint, monke
     warning, = (item for item in admission["diagnostics"] if item["code"] == "isolation_degraded")
     assert "strict_acceptance" in warning["message"] and "network isolation lost" in warning["message"]
     # Losing strict isolation must block trial Git inspection even for a pinned script.
-    monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda workspace, *, offline: (offline, None))
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", lambda **kw: (kw["read_only"], None))
     stopped = engine.advance_run(state, run["run_id"], leaf_runner=lambda req: pytest.fail("Writer dispatched"))
     assert stopped["status"] == "needs_reconciliation", stopped.get("stop_reason")
 

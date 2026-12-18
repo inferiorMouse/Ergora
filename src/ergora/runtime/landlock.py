@@ -1,8 +1,7 @@
-"""Optional Linux Landlock LSM filesystem isolation without network restrictions.
+"""Optional Linux Landlock filesystem isolation and confined acceptance launch.
 
 Pure-stdlib implementation targeting Linux 5.13+ (Landlock ABI v1+) via raw
-syscalls so restricted containers without ``bubblewrap`` or user namespaces can
-enforce explicit read/write allowlists while keeping networking unrestricted.
+syscalls. Acceptance adds seccomp and, at ABI 4+, Landlock TCP restrictions.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import platform
@@ -780,7 +780,7 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
 
 
 @lru_cache(maxsize=4)
-def _probe_acceptance_child(min_abi: int) -> tuple[bool, str | None]:
+def _probe_acceptance_child(min_abi: int, read_only: bool) -> tuple[bool, str | None]:
     """Verify in a disposable -I -B -S isolated child that Landlock ABI >= min_abi and seccomp-BPF install."""
     try:
         with tempfile.TemporaryDirectory(prefix="ergora-ll-probe-") as tmp:
@@ -792,6 +792,7 @@ def _probe_acceptance_child(min_abi: int) -> tuple[bool, str | None]:
                     "--probe-acceptance",
                     "--min-abi",
                     str(min_abi),
+                    *(["--read-only"] if read_only else []),
                     "--workspace",
                     tmp,
                 ],
@@ -810,7 +811,9 @@ def _probe_acceptance_child(min_abi: int) -> tuple[bool, str | None]:
     return True, None
 
 
-def _check_acceptance_prerequisites(min_abi: int, excluded_roots: Sequence[str | Path]) -> str | None:
+def _check_acceptance_prerequisites(min_abi: int, excluded_roots: Sequence[str | Path], read_only: bool) -> str | None:
+    if type(min_abi) is not int or min_abi < 1 or type(read_only) is not bool:
+        return "sandbox_unavailable: invalid acceptance ABI or filter mode"
     if sys.platform != "linux":
         return f"sandbox_unavailable: acceptance_command requires Linux Landlock ABI >= {min_abi} and seccomp-BPF"
     runtime_ok, runtime_err = validate_acceptance_launcher_runtime(excluded_roots)
@@ -831,6 +834,7 @@ def _check_acceptance_prerequisites(min_abi: int, excluded_roots: Sequence[str |
                 excluded_roots=excluded_roots,
                 min_abi=min_abi,
                 restrict_tcp_network=min_abi >= 4,
+                read_only=read_only,
             )
         except ValueError as error:
             return f"sandbox_unavailable: {error}"
@@ -841,9 +845,10 @@ def probe_acceptance_sandbox(
     min_abi: int = 4,
     *,
     excluded_roots: Sequence[str | Path] = (),
+    read_only: bool = False,
 ) -> tuple[bool, str | None]:
-    """Probe whether this host supports and can install Landlock ABI >= min_abi + default-deny seccomp-BPF."""
-    prereq_err = _check_acceptance_prerequisites(min_abi, excluded_roots)
+    """Install the requested ABI tier and exact seccomp filter in a disposable child."""
+    prereq_err = _check_acceptance_prerequisites(min_abi, excluded_roots, read_only)
     if prereq_err is not None:
         return False, prereq_err
     try:
@@ -854,7 +859,7 @@ def probe_acceptance_sandbox(
     if libc.prctl(_PR_GET_SECCOMP, 0, 0, 0, 0) < 0:
         err = ctypes.get_errno()
         return False, f"sandbox_unavailable: kernel seccomp unavailable ({os.strerror(err) if err else 'unsupported'})"
-    return _probe_acceptance_child(min_abi)
+    return _probe_acceptance_child(min_abi, read_only)
 
 
 def _bpf_stmt(code: int, k: int) -> bytes:
@@ -1075,7 +1080,7 @@ def apply_acceptance_seccomp(*, read_only: bool = False) -> dict[str, Any]:
     if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0) != 0:
         err = ctypes.get_errno()
         raise OSError(err, f"prctl(PR_SET_SECCOMP) failed: {os.strerror(err)}")
-    return {"enforced": True, "profile": "acceptance", "machine": machine, "instructions": count}
+    return {"enforced": True, "profile": "acceptance", "machine": machine, "instructions": count, "read_only": read_only}
 
 
 def apply_landlock(policy: LandlockPolicy) -> dict[str, Any]:
@@ -1108,6 +1113,34 @@ def make_preexec_fn(policy: LandlockPolicy) -> Callable[[], None] | None:
     return _apply
 
 
+def acceptance_tier(observed_abi: int) -> int:
+    """Select TCP controls whenever available for operations authorized on ABI 1+."""
+    return 4 if observed_abi >= 4 else 1
+
+
+def acceptance_controls(observed_abi: int, min_abi: int, writable_grants: int) -> dict[str, Any]:
+    """Describe the exact kernel controls for a tier, without probing the inspecting host."""
+    if (type(observed_abi) is not int or type(min_abi) is not int or not 1 <= min_abi <= observed_abi
+            or type(writable_grants) is not int or writable_grants < 0):
+        raise ValueError("Invalid acceptance ABI or writable grant count")
+    return {
+        "observed_abi": observed_abi,
+        "min_abi": min_abi,
+        "handled_access_fs": _abi_fs_mask(observed_abi),
+        "handled_access_net": _ABI_V4_NET_MASK if min_abi >= 4 else 0,
+        "read_only_seccomp": writable_grants == 0,
+        "writable_grants": writable_grants,
+        "network_enforcement": "landlock_tcp+seccomp" if min_abi >= 4 else "seccomp",
+        "effective_isolation": f"landlock_v{min_abi}_seccomp",
+    }
+
+
+def _acceptance_binding(policy: LandlockPolicy, controls: dict) -> str:
+    """Bind the launcher's ACK to the parent's exact grants and expected installation."""
+    raw = json.dumps([policy.to_dict(), controls], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class SubreaperLimits:
     max_scratch_bytes: int = _ACCEPTANCE_DEFAULT_MAX_SCRATCH_BYTES
@@ -1123,6 +1156,7 @@ class WrapOptions(TypedDict, total=False):
     isolated_python: bool
     start_gate_stdin: bool
     seccomp_profile: str | None
+    acceptance_controls: dict[str, Any]
     subreaper: bool
     ack_fd: int | None
     timeout_seconds: int | None
@@ -1188,6 +1222,8 @@ def wrap_command(
         launcher = [python_executable or sys.executable, "-m", "ergora.runtime.landlock"]
     _append_policy_flags(launcher, policy, options.get("policy_file"))
     _append_runtime_flags(launcher, options)
+    if "acceptance_controls" in options:
+        launcher.extend(["--acceptance-binding", _acceptance_binding(policy, options["acceptance_controls"])])
     launcher.append("--")
     launcher.extend(command)
     return launcher
@@ -1198,6 +1234,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--probe", action="store_true", help="Print kernel Landlock probe JSON and exit.")
     parser.add_argument("--probe-acceptance", action="store_true", help="Verify acceptance Landlock+seccomp install in self and exit.")
     parser.add_argument("--min-abi", type=int, default=4, help="Minimum Landlock ABI version for --probe-acceptance.")
+    parser.add_argument("--read-only", action="store_true", help="Probe acceptance without writable grants.")
+    parser.add_argument("--acceptance-binding", help="Expected digest of the acceptance policy and controls.")
     parser.add_argument("--policy-json", help="Path to a serialized LandlockPolicy JSON file.")
     parser.add_argument("--mode", choices=ISOLATION_MODES, default="off", help="Isolation mode.")
     parser.add_argument("--workspace", help="Primary writable workspace path.")
@@ -1469,9 +1507,34 @@ def _status_to_exit_code(status: int) -> int:
 class _ConfinedLaunchConfig:
     chdir: str | None = None
     seccomp_profile: str | None = None
+    acceptance_binding: str | None = None
     ack_fd: int | None = None
     timeout_seconds: int | None = None
     limits: SubreaperLimits | None = None
+
+
+def _install_confinement(policy: LandlockPolicy, config: _ConfinedLaunchConfig) -> None:
+    applied = apply_landlock(policy)
+    if config.chdir:
+        os.chdir(config.chdir)
+    if config.seccomp_profile != "acceptance":
+        if config.acceptance_binding is not None:
+            raise ValueError("Missing acceptance seccomp profile")
+        return
+    max_pids = config.limits.max_pids if config.limits is not None else None
+    apply_acceptance_rlimits(timeout_seconds=config.timeout_seconds, max_pids=max_pids)
+    seccomp = apply_acceptance_seccomp(read_only=not policy.writable_paths)
+    controls = acceptance_controls(applied["abi_version"], policy.min_abi, len(policy.writable_paths))
+    if (applied.get("enforced") is not True or applied.get("mode") != policy.mode
+            or applied.get("handled_access_fs") != controls["handled_access_fs"]
+            or applied.get("handled_access_net") != controls["handled_access_net"]
+            or applied.get("tcp_network_restricted") is not (policy.min_abi >= 4)
+            or applied.get("writable_paths") != list(map(str, policy.writable_paths))
+            or applied.get("readonly_paths") != list(map(str, policy.readonly_paths))
+            or seccomp.get("enforced") is not True or seccomp.get("profile") != "acceptance"
+            or seccomp.get("read_only") is not controls["read_only_seccomp"]
+            or (config.acceptance_binding is not None and config.acceptance_binding != _acceptance_binding(policy, controls))):
+        raise RuntimeError("Installed acceptance controls differ from the requested policy")
 
 
 def _exec_confined_payload(
@@ -1481,13 +1544,7 @@ def _exec_confined_payload(
 ) -> int:
     if config.ack_fd is not None:
         os.set_inheritable(config.ack_fd, False)
-    apply_landlock(policy)
-    if config.chdir:
-        os.chdir(config.chdir)
-    if config.seccomp_profile == "acceptance":
-        max_pids = config.limits.max_pids if config.limits is not None else None
-        apply_acceptance_rlimits(timeout_seconds=config.timeout_seconds, max_pids=max_pids)
-        apply_acceptance_seccomp(read_only=not policy.writable_paths)
+    _install_confinement(policy, config)
     if config.ack_fd is not None:
         os.write(config.ack_fd, b"E")
     try:
@@ -1621,6 +1678,7 @@ def _fork_subreaper_child(
         child_cfg = _ConfinedLaunchConfig(
             chdir=config.chdir,
             seccomp_profile=config.seccomp_profile,
+            acceptance_binding=config.acceptance_binding,
             ack_fd=inner_w,
             timeout_seconds=config.timeout_seconds,
             limits=config.limits,
@@ -1714,11 +1772,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             scratch,
             min_abi=args.min_abi,
             restrict_tcp_network=args.min_abi >= 4,
-            read_only=args.min_abi < 4,
+            read_only=args.read_only,
         )
-        apply_landlock(policy)
-        apply_acceptance_rlimits(timeout_seconds=10)
-        apply_acceptance_seccomp(read_only=not policy.writable_paths)
+        if args.read_only != (not policy.writable_paths) or policy.min_abi != args.min_abi:
+            raise ValueError("Probe policy differs from the requested ABI or filter mode")
+        _install_confinement(policy, _ConfinedLaunchConfig(seccomp_profile="acceptance", timeout_seconds=10))
         return 0
     command = list(args.command)
     if command and command[0] == "--":
@@ -1744,6 +1802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = _ConfinedLaunchConfig(
         chdir=args.chdir,
         seccomp_profile=args.seccomp_profile,
+        acceptance_binding=args.acceptance_binding,
         ack_fd=args.ack_fd,
         timeout_seconds=args.timeout_seconds,
         limits=limits,

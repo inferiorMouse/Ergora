@@ -171,7 +171,7 @@ routing:
 
 将 `acceptance_command.argv` 设为运行 Ergora 的 Python 绝对路径、`-I`、`-B` 和检出目录外无符号链接的 `.py` 脚本绝对路径。离线脚本读取 `ERGORA_MEASUREMENT_CONTRACT` 指向的冻结输入。默认的 `pinned_local_verifier` 在标准输出返回完整的测量 JSON。远端 `provider` 需要宿主注入同名 `MeasurementProvider`，由它按原作业 UID 采集。脚本另读 `ERGORA_MEASUREMENT_RECEIPT`，核验后输出 `{"measurement_ref":"<SHA-256>"}`。仅指定提供方名称不会创建远端作业。
 
-离线脚本和输入均为只读，无法访问候选工作树。检查回执中的 `requested_isolation` 和 `effective_isolation`。Linux 的 `landlock_v1_seccomp` 仅用于固定的离线验证器，禁止套接字、写入和截断。执行任意候选代码要求 Landlock ABI 4 或更高版本和 seccomp。
+检查回执中的 `requested_isolation` 和 `effective_isolation`。`pinned_offline_verifier` 仅读取已暂存的测量输入，无法访问候选工作树。[`read_only_detached` 打包脚本](../delivery/bundled-presets.md#模板工坊与宿主检查)可以检查独立快照。两种配置在 Linux 上都禁止套接字、写入和截断，包括使用 `landlock_v1_seccomp` 时。普通验收要求 Landlock ABI 4 或更高版本和 seccomp。
 
 执行节点在 `artifacts.response` 字符串内交回 `{"measure_request":{"candidate_commit":"<完整提交 ID>","configuration_ref":"<配置名>","purpose":"trial"}}`。主机核验干净的提交，在 `refs/ergora/trials/<run_id>/r<round>/m<ordinal>` 固定它，并在发送前原子记录扣减、待处理测量与操作意图。效果不明时，按原操作核对，不能重发。`external_wait` 只记录已知句柄，无法证明测量结果。
 

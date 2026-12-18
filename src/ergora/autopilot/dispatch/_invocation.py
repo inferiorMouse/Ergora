@@ -519,13 +519,15 @@ def _dispatch_leaf_body(
 ) -> LeafOutcome:
     stop_fn = monitor.stop_requested
     if current_ticket.workspace_dir is not None:
-        check_git = not ws_sandbox.should_skip_candidate_git_for_acceptance(
+        if ws_sandbox.should_skip_candidate_git_for_acceptance(
             current_ticket.workspace_dir, current_ticket.acceptance_command,
             measurement_inputs=current_ticket.measurement_enabled,
-        )
+        ):
+            reason = "sandbox_unavailable: host cannot enforce the admitted acceptance profile"
+            return LeafOutcome(status="failed", summary=reason, error=reason, launched=False)
         try:
             ws_identity.verify_workspace_identity(
-                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=check_git,
+                current_ticket.workspace_dir, current_ticket.workspace_identity, check_git_root=True,
             )
         except (OSError, ValueError) as error:
             return LeafOutcome(

@@ -289,28 +289,28 @@ def sync(home: Path, lockfile: Path, *, source: Path | None = None, check: bool 
     missing = _missing_packages(libraries, lock)
     root = lock["root"]
     installed: list[dict] = []
-    with TemporaryDirectory(prefix="ergora-workflow-sync-") as location:
-        scratch = Path(location)
-        if source is not None:
-            source_home = _manifest_source(source, scratch, lock)
-        elif not missing:
-            composition = workflows.preview(home, root["id"], root["version"], lock["grant"])
-            _check_lock(home, composition, lock)
-            source_home = home
-        elif "preset" in lock:
-            source_home = scratch / "preset"
-            composition = _preset_preview(source_home, lock["preset"])
-            _check_lock(source_home, composition, lock)
-        else:
-            return {"status": "missing", "root": root, "missing": missing, "installed": [],
-                    "execution_authorized": False}
-        if not check and missing:
-            source_libraries = _libraries(source_home)
-            home.mkdir(parents=True, exist_ok=True, mode=0o700)
-            for ref in missing:
-                library = source_libraries[ref["kind"]]
-                package = library.get(ref["id"], ref["version"])
-                libraries[ref["kind"]].import_bundle(Path(package["path"]), expected_digest=ref["digest"])
-                installed.append(ref)
+    if source is None and not missing:
+        composition = workflows.preview(home, root["id"], root["version"], lock["grant"])
+        _check_lock(home, composition, lock)
+    elif source is None and "preset" not in lock:
+        return {"status": "missing", "root": root, "missing": missing, "installed": [],
+                "execution_authorized": False}
+    else:
+        with TemporaryDirectory(prefix="ergora-workflow-sync-") as location:
+            scratch = Path(location)
+            if source is not None:
+                source_home = _manifest_source(source, scratch, lock)
+            else:
+                source_home = scratch / "preset"
+                composition = _preset_preview(source_home, lock["preset"])
+                _check_lock(source_home, composition, lock)
+            if not check and missing:
+                source_libraries = _libraries(source_home)
+                home.mkdir(parents=True, exist_ok=True, mode=0o700)
+                for ref in missing:
+                    library = source_libraries[ref["kind"]]
+                    package = library.get(ref["id"], ref["version"])
+                    libraries[ref["kind"]].import_bundle(Path(package["path"]), expected_digest=ref["digest"])
+                    installed.append(ref)
     return {"status": "ready" if check else "installed", "root": root,
             "missing": missing if check else [], "installed": installed, "execution_authorized": False}

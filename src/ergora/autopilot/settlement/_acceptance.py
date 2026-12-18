@@ -360,9 +360,7 @@ def _verify_acceptance_command_report(
             integrity_errors.append(integrity_err)
     passed_all = not integrity_errors and bool(checks) and all(item["passed"] for item in checks)
     return {
-        "argv": list(expected["argv"]),
-        "isolation": expected["isolation"],
-        "timeout_seconds": expected["timeout_seconds"],
+        **expected,
         "passed": passed_all,
         "integrity_errors": integrity_errors,
         "checks": checks,

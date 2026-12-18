@@ -9,7 +9,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ergora.autopilot.policy import benchmark, trial_custody
 from ergora.autopilot.workspace.execution import cleanup as ws_cleanup
@@ -28,6 +28,9 @@ from ergora.storage.assets import (
     fixed_file,
     write_atomic_bytes,
 )
+
+CONTROL_FIELDS = ("effective_isolation", "observed_abi", "min_abi", "handled_access_fs", "handled_access_net",
+                  "read_only_seccomp", "writable_grants", "network_enforcement")
 
 
 def seal_verifier_inputs(run_dir: Path, *, admitted_contract: dict, host_receipt: dict | None = None) -> dict[str, str]:
@@ -121,32 +124,72 @@ def _stage_verifier_inputs(run_dir: Path, policy_dir: Path, spec: dict, request:
 def producer_acceptance_passed(
     receipt: dict[str, Any], expected_acc: dict[str, Any], label: str,
 ) -> bool:
+    return producer_acceptance_verdict(receipt, expected_acc, label) == "passed"
+
+
+def producer_acceptance_verdict(
+    receipt: dict[str, Any], expected_acc: dict[str, Any], label: str,
+) -> Literal["passed", "rejected", "inconclusive"]:
+    """Only a verified, completed product check can establish a conclusive rejection."""
     acc = receipt.get("acceptance_check")
     end_head = receipt.get("round_end_head")
     if (
         not isinstance(acc, dict)
         or acc.get("argv") != expected_acc["argv"]
         or acc.get("isolation") != expected_acc["isolation"]
-        or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
-        or bool(acc.get("expose_output", False)) != bool(expected_acc.get("expose_output", False))
+        or type(acc.get("timeout_seconds")) is not int or acc.get("timeout_seconds") != expected_acc["timeout_seconds"]
+        or acc.get("expose_output") is not expected_acc.get("expose_output", False)
         or acc.get("head") != end_head
         or acc.get("verifier_sha256") != expected_acc.get("verifier_sha256")
+        or acc.get("packager_sha256") != expected_acc.get("packager_sha256")
         or (acc.get("measured_gain") and not expected_acc.get("verifier_sha256"))
     ):
         raise ValueError(f"{label} lacks matching sealed acceptance_command receipt")
     if acc.get("needs_reconciliation"):
         raise ValueError(f"{label} has unresolved acceptance_command cleanup reconciliation")
-    return (
+    profile = ws_sandbox.acceptance_profile(
+        expected_acc, measurement_inputs=expected_acc.get("acceptance_profile") == "pinned_offline_verifier",
+    )
+    if (acc.get("requested_isolation") != profile or type(expected_acc.get("min_abi")) is not int
+            or type(acc.get("observed_abi")) is not int or type(acc.get("writable_grants")) is not int):
+        return "inconclusive"
+    if profile == "read_only_detached" and any(key in acc for key in (
+        "verifier_sha256", "verifier_inputs", "measurement_ref", "measurement_status", "producer_kind",
+        "reused_check", "reused_attempt", "measured_gain", "is_promotion_eligible_measurement",
+    )):
+        return "inconclusive"
+    try:
+        controls = ws_sandbox.acceptance_controls(profile, acc["observed_abi"], acc["writable_grants"])
+    except ValueError:
+        return "inconclusive"
+    if (controls["min_abi"] != expected_acc.get("min_abi")
+            or any(type(acc.get(k)) is not type(v) or acc[k] != v for k, v in controls.items())):
+        return "inconclusive"
+    code = acc.get("exit_code")
+    if not (
         acc.get("executed") is True
         and acc.get("sandboxed") is True
-        and acc.get("passed") is True
-        and acc.get("exit_code") == 0
+        and acc.get("tree_clean") is True
+        and acc.get("wall_timed_out") is False
+        and acc.get("limit_reason") is None
+        and type(code) is int
         and acc.get("timed_out") is False
         and acc.get("mutated_workspace") is False
+        and not acc.get("post_status_lines")
+        and ws_identity.verified_clean(receipt)
+        and receipt.get("post_acceptance_status_ok") is True
+        and sha256(acc.get("workspace_sha256"))
         and isinstance(end_head, str)
         and bool(end_head)
         and acc.get("post_head") == end_head
-    )
+    ):
+        return "inconclusive"
+    if code == 0 and acc.get("passed") is True:
+        return "passed"
+    if (code > 0 and acc.get("passed") is False and acc.get("reason") == f"nonzero_exit:{code}"
+            and not expected_acc.get("verifier_sha256")):
+        return "rejected"
+    return "inconclusive"
 
 
 def _acceptance_outcome_path(run_dir: Path, agent_run_id: str) -> Path:
@@ -162,20 +205,20 @@ def _persist_acceptance_outcome(
     agent_run_id = capture_context["agent_run_id"]
     path = _acceptance_outcome_path(run_dir, agent_run_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    expose = bool(
-        (acceptance_receipt or {}).get("expose_output")
-        or ((capture_context or {}).get("acceptance_spec") or {}).get("expose_output")
-    )
+    spec = capture_context["acceptance_spec"]
     payload: dict[str, Any] = {
         "schema_version": 2,
         "agent_run_id": agent_run_id,
         "head": head,
+        "isolation": spec.get("isolation", "detached-worktree"),
+        "requested_isolation": ws_sandbox.acceptance_profile(spec),
+        **{k: spec[k] for k in ("min_abi", "packager_sha256", "verifier_sha256") if k in spec},
         "exit_code": res.exit_code,
         "timed_out": res.timed_out,
         "wall_timed_out": res.wall_timed_out,
         "elapsed": res.elapsed,
         "sandboxed": res.sandboxed,
-        "effective_isolation": res.effective_isolation,
+        **(res.controls or {"effective_isolation": None}),
         "executed": res.executed,
         "tree_clean": res.tree_clean,
         "spawn_err": res.spawn_err,
@@ -192,7 +235,7 @@ def _persist_acceptance_outcome(
     payload["capture_context"] = capture_context
     if acceptance_receipt is not None:
         payload["acceptance_receipt"] = acceptance_receipt
-    if expose:
+    if spec.get("expose_output"):
         payload["stdout_text"] = res.out_bytes.decode("utf-8", errors="replace")
         payload["stderr_text"] = res.err_bytes.decode("utf-8", errors="replace")
     write_atomic_bytes(path, canonical_json_bytes(payload), mode=0o600, exclusive=False)
@@ -202,7 +245,7 @@ def _persist_acceptance_outcome(
 def _acceptance_base_receipt(spec: dict[str, Any], end_head: str | None) -> dict[str, Any]:
     return {
         "argv": list(spec["argv"]),
-        **({"verifier_sha256": spec["verifier_sha256"]} if "verifier_sha256" in spec else {}),
+        **{k: spec[k] for k in ("verifier_sha256", "packager_sha256", "min_abi") if k in spec},
         "isolation": str(spec.get("isolation") or "detached-worktree"),
         "timeout_seconds": int(spec["timeout_seconds"]),
         "expose_output": bool(spec.get("expose_output", False)),
@@ -292,7 +335,7 @@ def _run_acceptance_command(
     resolved_ws: Path,
     end_head: str | None,
     capture_context: dict,
-) -> tuple[dict[str, Any], str, str]:
+) -> tuple[dict[str, Any], ws_sandbox._AcceptanceExecResult | None]:
     """Execute host-owned acceptance_command at round_end_head against verified read-only materialization under Landlock."""
     agent_run_id, deadline, stop_requested = request.agent_run_id, request.deadline, request.stop_requested
     spec = capture_context["acceptance_spec"]
@@ -302,15 +345,15 @@ def _run_acceptance_command(
     base = _acceptance_base_receipt(spec, end_head)
     # Gate unsupported hosts BEFORE inspecting candidate HEAD, status, tree paths, or materializing files.
     host_sandbox_ok, host_sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(
-        resolved_ws, offline=base["requested_isolation"] == "pinned_offline_verifier",
+        resolved_ws, profile=base["requested_isolation"], min_abi=spec.get("min_abi"),
     )
     if not host_sandbox_ok:
-        return {**base, "reason": host_sandbox_err or "sandbox_unavailable"}, "", ""
+        return {**base, "reason": host_sandbox_err or "sandbox_unavailable"}, None
     if end_head is None:
-        return {**base, "reason": "no_commit_head"}, "", ""
+        return {**base, "reason": "no_commit_head"}, None
     rejected, pre_ignored = _check_candidate(resolved_ws, end_head, isolation, request)
     if rejected:
-        return {**base, **rejected}, "", ""
+        return {**base, **rejected}, None
 
     mutated = False
     post_head: str | None = end_head
@@ -330,19 +373,24 @@ def _run_acceptance_command(
                 resolved_ws, end_head, mat_dir, deadline=deadline, stop_requested=stop_requested,
             )
         except ws_identity.CaptureTimeoutError:
-            return {**base, "timed_out": True, "reason": "wall_timeout"}, "", ""
+            return {**base, "timed_out": True, "reason": "wall_timeout"}, None
         if not mat_ok:
-            return {**base, "reason": f"materialization_failed: {mat_err[:160]}"}, "", ""
-        verifier = None
-        if "verifier_sha256" in spec:
-            verifier = policy_dir / "verifier.py"
-            digest = ws_sandbox.measurement_verifier_digest(argv, resolved_ws, stage=verifier, request=request)
-            if not digest or digest != spec["verifier_sha256"]:
-                raise ValueError("Measurement verifier differs from frozen admission")
-            argv[ws_sandbox.verifier_script_index(argv)] = str(verifier)
+            return {**base, "reason": f"materialization_failed: {mat_err[:160]}"}, None
+        capture_context["workspace_sha256"] = canonical_sha256(mat_manifest)
+        packaging = base["requested_isolation"] == "read_only_detached"
+        script = None
+        if packaging or "verifier_sha256" in spec:
+            role = "packager" if packaging else "verifier"
+            script = policy_dir / f"{role}.py"
+            digest = ws_sandbox.host_script_digest(argv, resolved_ws, packager=packaging, stage=script, request=request)
+            if not digest or digest != spec[f"{role}_sha256"]:
+                raise ValueError(f"Host {role} differs from frozen admission")
+            argv[ws_sandbox.host_script_index(argv)] = str(script)
         inputs = _stage_verifier_inputs(run_dir, policy_dir, spec, request, end_head)
         launch = ws_sandbox.AcceptanceLaunch(
-            run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head, verifier,
+            run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head,
+            verifier=None if packaging else script,
+            packager=script if packaging else None,
             measurement_contract=policy_dir / "contract.json" if "contract" in inputs else None,
             measurement_receipt=policy_dir / "receipt.json" if "receipt" in inputs else None,
         )
@@ -353,6 +401,8 @@ def _run_acceptance_command(
             capture_context=capture_context,
         )
         try:
+            if packaging and res.executed and not res.timed_out:
+                launch.validate_staged(argv)
             mutated, post_head, post_dirty, post_err = ws_manifest._observe_post_tree(
                 (resolved_ws, end_head), isolation, pre_ignored, (mat_dir, mat_manifest), stop_requested,
             )
@@ -368,12 +418,14 @@ def _run_acceptance_command(
         and cleanup_ok
         and not mutated
         and not res.timed_out
+        and not res.wall_timed_out
+        and res.controls is not None
         and res.limit_reason is None
         and res.exit_code == 0
     )
     receipt: dict[str, Any] = {
         **base,
-        "workspace_sha256": canonical_sha256(mat_manifest),
+        "workspace_sha256": capture_context["workspace_sha256"],
         "executed": executed,
         "passed": passed,
         "reason": reason,
@@ -385,7 +437,8 @@ def _run_acceptance_command(
         "post_head": post_head,
         "elapsed_seconds": res.elapsed,
         "sandboxed": res.sandboxed,
-        "effective_isolation": res.effective_isolation,
+        "limit_reason": res.limit_reason,
+        **(res.controls or {}),
         "stdout_sha256": hashlib.sha256(res.out_bytes).hexdigest(),
         "stderr_sha256": hashlib.sha256(res.err_bytes).hexdigest(),
         "stdout_bytes": len(res.out_bytes),
@@ -393,18 +446,18 @@ def _run_acceptance_command(
         "stdout_truncated": res.out_trunc,
         "stderr_truncated": res.err_trunc,
     }
-    if passed and not res.out_trunc and res.out_bytes.lstrip().startswith(b"{"):
+    if passed and isolation == "detached-worktree" and launch.verifier is None and not res.out_trunc and res.out_bytes.lstrip().startswith(b"{"):
         # A detached packaging verifier may attest the installed inventory without exposing its stdout.
         with suppress(ValueError, RecursionError):
             observation = decode_record(res.out_bytes)
             inventory = observation.get("product_inventory")
             pin = observation.get("product_inventory_sha256")
-            if (isinstance(inventory, dict) and inventory and all(sha256(v) for v in inventory.values())
-                    and pin in (None, canonical_sha256(inventory))):
+            if (isinstance(inventory, dict) and inventory and all(k.strip() and sha256(v) for k, v in inventory.items())
+                    and ("product_inventory_sha256" not in observation or pin == canonical_sha256(inventory))):
                 receipt["product_inventory_sha256"] = canonical_sha256(inventory)
-            elif inventory is None and sha256(pin):
+            elif "product_inventory" not in observation and sha256(pin):
                 receipt["product_inventory_sha256"] = pin
-    if verifier is not None:
+    if launch.verifier is not None:
         # An abort is evidence about the attempt even when the process reports no gain.
         verified = passed and not res.out_trunc
         observations = benchmark.verifier_observations(
@@ -431,14 +484,7 @@ def _run_acceptance_command(
         receipt["needs_reconciliation"] = True
     if post_dirty:
         receipt["post_status_lines"] = post_dirty[:ws_manifest._MAX_ACCEPTANCE_STATUS_LINES]
-    _persist_acceptance_outcome(
-        run_dir, res, end_head,
-        capture_context=capture_context, acceptance_receipt=receipt,
-    )
-    expose = bool(base.get("expose_output"))
-    out_text = res.out_bytes.decode("utf-8", errors="replace") if expose else ""
-    err_text = res.err_bytes.decode("utf-8", errors="replace") if expose else ""
-    return receipt, out_text, err_text
+    return receipt, res
 
 
 def _acceptance_result_reason(

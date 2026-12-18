@@ -30,7 +30,7 @@ from ergora.autopilot.policy import profiles
 from ergora.autopilot.settlement import _acceptance
 from ergora.autopilot.state import _events, _rounds, _store
 from ergora.configuration import projects
-from ergora.definitions import skills, workflows
+from ergora.definitions import agents, skills, workflows
 from ergora.improvement import lessons
 from ergora.interfaces import cli
 from ergora.interfaces.terminal import autopilot_cli
@@ -50,20 +50,43 @@ def _packet(count, paths):
     (399, ["src/a/x.py"] + [f"tests/t{i}.py" for i in range(5)], tiering.COMPACT_WORKFLOW_ID),
     (400, ["x.py"], tiering.FULL_WORKFLOW_ID),
     (500, ["x.py"], tiering.FULL_WORKFLOW_ID),
-    (501, ["x.py"], tiering.TRIAGED_WORKFLOW_ID),
+    (501, ["x.py"], tiering.FULL_WORKFLOW_ID),
     (3, ["src/auth.py"], tiering.FULL_WORKFLOW_ID),
     (3, ["a/main.py", "b/lib.py"], tiering.FULL_WORKFLOW_ID),
     (3, [f"a/t{i}.py" for i in range(7)], tiering.FULL_WORKFLOW_ID),
     (3, [f"a/t{i}.py" for i in range(12)], tiering.FULL_WORKFLOW_ID),
-    (3, ["b/x.py"] + [f"a/t{i}.py" for i in range(11)], tiering.TRIAGED_WORKFLOW_ID),
+    (3, ["b/x.py"] + [f"a/t{i}.py" for i in range(11)], tiering.FULL_WORKFLOW_ID),
 ])
 def test_packet_thresholds_and_explanations(count, paths, workflow):
     packet = _packet(count, paths)
     plan, diagnostics = tiering.select_review_plan(packet)
     assert plan["workflow_id"] == workflow
     assert diagnostics[0]["code"] == "review_tier_selected"
-    assert diagnostics[1]["code"] == ("review_triage_enabled" if workflow == tiering.TRIAGED_WORKFLOW_ID else "review_triage_skipped")
+    assert diagnostics[1]["code"] == "review_triage_skipped" and not plan["triage"]
+    assert "large untested drafts" in diagnostics[1]["reason"] and "--triage-prepass on" in diagnostics[1]["reason"]
     assert all(row["reason"] and row["override_hint"].startswith("--") and "Override with --" in row["message"] for row in diagnostics)
+
+
+@pytest.mark.parametrize(("files", "lines", "subsystems", "warn"), [
+    (29, 1499, 3, False), (30, 100, 1, True), (3, 1500, 3, True), (3, 1500, 2, False),
+])
+def test_large_scope_advises_without_overriding_tier_or_triage(files, lines, subsystems, warn):
+    packet = _packet(lines, [f"src/module{i % subsystems}/lib{i}.py" for i in range(files)])
+    for options, expected in [
+        ({}, tiering.FULL_WORKFLOW_ID),
+        ({"review_tier": "small"}, tiering.COMPACT_WORKFLOW_ID),
+        ({"triage_prepass": "on"}, tiering.TRIAGED_WORKFLOW_ID),
+    ]:
+        plan, diagnostics = tiering.select_review_plan(packet, **options)
+        assert plan["workflow_id"] == expected
+        notices = [row for row in diagnostics if row["code"] == "review_large_multimodule_scope"]
+        assert len(notices) == int(warn)
+        for notice in notices:
+            assert notice["severity"] == "info"
+            assert (notice["changed_files"], notice["changed_lines"], notice["production_subsystems"]) == (files, lines, subsystems)
+            assert all(term in notice["message"] for term in (
+                "--review-tier full", "--review-tier small", "dilute coverage", "module or file cluster",
+            ))
 
 
 @pytest.mark.parametrize(("prior_count", "removed", "expected"), [
@@ -314,7 +337,7 @@ def test_triage_stops_then_graduates_to_every_responsible_owner(review):
     assert "Skipped by triage" in rendered and tiering.TRIAGED_WORKFLOW_ID in rendered
     rounds, _ = engine.verified_review_history(state, first)
     original = rounds[0]["reviews"][0]
-    assert original["effort"] == "high" and len(original["findings"]) == 4
+    assert original["effort"] == "xhigh" and len(original["findings"]) == 4
     for row in original["findings"]:
         assert f"(root/triage [{row['axis']}] | {row['run_id']}) finding_id={row['finding_id']}" in rendered
     for key, value in [("skipped_by_triage", []), ("triage_short_circuited", False)]:
@@ -2699,10 +2722,17 @@ def test_large_git_packet_admits_five_four_or_two_reviewers(tmp_path):
     state = State(tmp_path / "home")
     projects.create(state, REVIEW_CONFIG["project"], repo)
     for overrides, expected in [
-        ({}, tiering.FULL_LEAVES | {tiering.TRIAGE_LEAF}),
+        ({}, tiering.FULL_LEAVES),
+        ({"triage_prepass": "on"}, tiering.FULL_LEAVES | {tiering.TRIAGE_LEAF}),
         ({"triage_prepass": "off"}, tiering.FULL_LEAVES),
         ({"review_tier": "small"}, tiering.COMPACT_LEAVES),
     ]:
         launch = engine.StartOptions(review_packet=packet, auto_advance=False, mode="text-only", **overrides)
         run = engine.start_run(state, raw_config=REVIEW_CONFIG, options=launch)
         assert set(run["node_states"]) == expected == {route["path"] for route in run["admission"]["routes"]}
+        if tiering.TRIAGE_LEAF in expected:
+            ref = next(item["ref"] for item in run["leaves"] if item["path"] == tiering.TRIAGE_LEAF)
+            triage = agents.get(state, ref["id"], ref["version"])["definition"]
+            assert triage["backend"] == triage["invocation_minimum"] == {
+                "tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+            }

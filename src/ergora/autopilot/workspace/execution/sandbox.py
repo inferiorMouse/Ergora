@@ -94,41 +94,52 @@ def _resolve_acceptance_command_argv(
     return list(argv), roots
 
 
-def verifier_script_index(argv: list[str]) -> int:
+def host_script_index(argv: list[str]) -> int:
     return 3 if argv[2:3] == ["-B"] else 2
 
 
-def pinned_offline_verifier(command: dict) -> bool:
-    """The relaxed ABI floor is reserved for the host interpreter and pinned isolated script."""
-    argv = command.get("argv")
-    return (sha256(command.get("verifier_sha256")) and isinstance(argv, list)
-            and len(argv) >= 4 and argv[:3] == [sys.executable, "-I", "-B"])
-
-
 def acceptance_profile(command: dict, *, measurement_inputs: bool | None = None) -> str:
-    """Use staged inputs at capture. Earlier probes must supply the admitted contract state."""
+    """Resolve authority from the operator choice and host pins, independently of kernel support."""
     if measurement_inputs is None:
-        measurement_inputs = bool(command.get("verifier_inputs"))
-    if measurement_inputs and pinned_offline_verifier(command):
-        return "pinned_offline_verifier"
-    return "strict_acceptance"
+        measurement_inputs = bool(command.get("verifier_inputs") or command.get("reused_check"))
+    argv = command.get("argv")
+    isolated = (isinstance(argv, list) and len(argv) >= 4 and argv[1:3] == ["-I", "-B"]
+                and isinstance(argv[3], str) and Path(argv[3]).is_absolute())
+    packaging = command.get("read_only_detached", False)
+    if type(packaging) is not bool:
+        raise ValueError("read_only_detached must be a boolean")
+    if packaging:
+        if (command.get("isolation") != "detached-worktree" or not isolated or not sha256(command.get("packager_sha256"))
+                or measurement_inputs or any(key in command for key in ("verifier_sha256", "verifier_inputs", "reused_check"))):
+            raise ValueError("read_only_detached requires a pinned detached packager without measurement authority")
+        profile = "read_only_detached"
+    elif "packager_sha256" in command:
+        raise ValueError("Unexpected packager pin without read_only_detached")
+    elif measurement_inputs and isolated and sha256(command.get("verifier_sha256")):
+        profile = "pinned_offline_verifier"
+    else:
+        profile = "strict_acceptance"
+    if command.get("acceptance_profile", profile) != profile:
+        raise ValueError("Acceptance profile differs from frozen admission")
+    return profile
 
 
-def measurement_verifier_digest(
-    argv: list[str], workspace: Path, *, stage: Path | None = None, request: ws_identity.CaptureRequest | None = None,
+def host_script_digest(
+    argv: list[str], workspace: Path, *, packager: bool = False, stage: Path | None = None,
+    request: ws_identity.CaptureRequest | None = None,
 ) -> str | None:
-    """Recognize the optional local verifier without mistaking another venv for the host."""
-    index = verifier_script_index(argv)
+    """Pin the same external regular script that will be copied into the private policy directory."""
+    index = host_script_index(argv)
     # Distinct virtual environments can symlink to the same Python binary.
-    if len(argv) <= index or argv[1] != "-I" or argv[0] != sys.executable:
+    if len(argv) <= index or argv[1] != "-I" or argv[0] != sys.executable or (packager and index != 3):
         return None
     script = Path(argv[index])
-    if (not script.is_absolute() or script.suffix != ".py" or script.is_relative_to(workspace)
-            or script != script.resolve() or Path(argv[0]).is_relative_to(workspace)):
+    if (not script.is_absolute() or (not packager and script.suffix != ".py") or script.is_relative_to(workspace)
+            or script != script.resolve() or Path(argv[0]).is_relative_to(workspace) or (packager and not script.is_file())):
         return None
     digest = hashlib.sha256()
     with (
-        fixed_file(script.parent, script.name, "Measurement verifier") as (source, info),
+        fixed_file(script.parent, script.name, "Host acceptance script") as (source, info),
         stage.open("xb") if stage else nullcontext() as output,
     ):
         remaining = info.st_size
@@ -137,13 +148,13 @@ def measurement_verifier_digest(
                 ws_identity._check_capture_controls(request.deadline, request.stop_requested)
             block = source.read(min(remaining, 65_536))
             if not block:
-                raise ValueError("Measurement verifier truncated during capture")
+                raise ValueError("Host acceptance script truncated during capture")
             remaining -= len(block)
             digest.update(block)
             if output:
                 output.write(block)
         if source.read(1):
-            raise ValueError("Measurement verifier changed during capture")
+            raise ValueError("Host acceptance script changed during capture")
     if stage:
         stage.chmod(0o400)
     return digest.hexdigest()
@@ -162,45 +173,60 @@ class AcceptanceLaunch:
     verifier: Path | None = None
     measurement_contract: Path | None = None
     measurement_receipt: Path | None = None
+    packager: Path | None = None
 
-    def offline(self, argv: list[str]) -> bool:
+    def validate_staged(self, argv: list[str]) -> str:
         spec = self.request.acceptance_command or {}
-        if acceptance_profile(spec, measurement_inputs=self.measurement_contract is not None) != "pinned_offline_verifier":
-            return False
-        script = self.policy_dir / "verifier.py"
-        if self.verifier != script or argv != [*spec["argv"][:3], str(script), *spec["argv"][4:]]:
-            raise ValueError("Offline verifier differs from the admitted launcher")
+        profile = acceptance_profile(spec, measurement_inputs=self.measurement_contract is not None)
+        if profile == "strict_acceptance":
+            if self.packager is not None:
+                raise ValueError("Unexpected packager for strict acceptance")
+            return profile
+        packaging = profile == "read_only_detached"
+        if packaging and (self.verifier or self.measurement_contract or self.measurement_receipt):
+            raise ValueError("read_only_detached cannot access measurement inputs")
+        role = "packager" if packaging else "verifier"
+        script = self.policy_dir / f"{role}.py"
+        if ((self.packager if packaging else self.verifier) != script or (not packaging and self.packager is not None)
+                or spec["argv"][:3] != [sys.executable, "-I", "-B"]
+                or argv != [*spec["argv"][:3], str(script), *spec["argv"][4:]]):
+            raise ValueError(f"Staged {role} differs from the admitted launcher")
         refs = spec.get("verifier_inputs") or {}
         for name, path, digest in (
-            ("verifier.py", self.verifier, spec["verifier_sha256"]),
+            (script.name, script, spec[f"{role}_sha256"]),
             ("contract.json", self.measurement_contract, refs.get("contract")),
             ("receipt.json", self.measurement_receipt, refs.get("receipt")),
         ):
             if digest is None and path is None:
                 continue
             if path != self.policy_dir / name or not sha256(digest):
-                raise ValueError("Offline verifier requires frozen host inputs")
-            with fixed_file(self.policy_dir, name, "Offline verifier") as (stream, info):
+                raise ValueError("Read-only acceptance requires frozen host inputs")
+            with fixed_file(self.policy_dir, name, "Host acceptance input") as (stream, info):
                 observed = hashlib.sha256()
                 for block in iter(lambda: stream.read(65536), b""):
+                    ws_identity._check_capture_controls(self.request.deadline, self.request.stop_requested)
                     observed.update(block)
                 if info.st_mode & 0o7777 != 0o400 or observed.hexdigest() != digest:
-                    raise ValueError(f"Offline verifier requires exact mode 0400 and pinned bytes for {name}")
-        return True
+                    raise ValueError(f"Read-only acceptance requires exact mode 0400 and pinned bytes for {name}")
+        return profile
 
 
 def _acceptance_launch_argv(
     argv: list[str], launch: AcceptanceLaunch, *, ack_fd: int | None, safe_path: str, reap_receipt: Path,
-) -> tuple[list[str] | None, int | None, str | None]:
+) -> tuple[list[str] | None, dict[str, Any] | None, str | None]:
     """Build a fail-closed Landlock and seccomp launcher with a trusted subreaper."""
     exec_cwd, scratch_dir, workspace_dir = launch.exec_cwd, launch.scratch_dir, launch.workspace
     excluded = (workspace_dir.resolve(),)
-    offline = launch.offline(argv)
-    abi = _acceptance_abi(offline)
-    supported, sandbox_err = probe_acceptance_host_sandbox(workspace_dir, offline=offline)
+    profile = launch.validate_staged(argv)
+    spec = launch.request.acceptance_command or {}
+    observed = landlock.probe_landlock().abi_version or 0
+    abi = _acceptance_abi(profile, observed)
+    if spec.get("min_abi", abi) != abi:
+        return None, None, "sandbox_unavailable: acceptance ABI tier changed since admission"
+    supported, sandbox_err = probe_acceptance_host_sandbox(workspace_dir, profile=profile, min_abi=abi)
     if not supported:
         return None, None, sandbox_err or "sandbox_unavailable"
-    if offline:
+    if profile == "pinned_offline_verifier":
         # No candidate code, live checkout or materialized checkout in this profile.
         exec_cwd = scratch_dir
     try:
@@ -208,6 +234,8 @@ def _acceptance_launch_argv(
     except ValueError as error:
         return None, None, f"unsafe_acceptance_executable: {error}"
     extra_ro: list[Path] = [exec_cwd, *exe_roots]
+    if launch.packager is not None:
+        extra_ro.append(launch.packager)
     if launch.verifier is not None:
         extra_ro.append(launch.verifier)
         for name, path in (("contract", launch.measurement_contract), ("receipt", launch.measurement_receipt)):
@@ -227,8 +255,9 @@ def _acceptance_launch_argv(
             excluded_roots=excluded,
             min_abi=abi,
             restrict_tcp_network=abi >= 4,
-            read_only=offline,
+            read_only=profile != "strict_acceptance",
         )
+        controls = acceptance_controls(profile, observed, len(policy.writable_paths))
     except ValueError as error:
         return None, None, f"sandbox_unavailable: {error}"
     policy_path = launch.policy_dir / f".landlock-policy-{uuid.uuid4().hex[:12]}.json"
@@ -243,12 +272,13 @@ def _acceptance_launch_argv(
         isolated_python=True,
         start_gate_stdin=True,
         seccomp_profile="acceptance",
+        acceptance_controls=controls,
         subreaper=True,
         ack_fd=ack_fd,
         timeout_seconds=launch.timeout_seconds,
         limits=landlock.SubreaperLimits(reap_receipt=reap_receipt),
     )
-    return wrapped, abi, None
+    return wrapped, controls, None
 
 
 def _wait_acceptance_process(
@@ -330,27 +360,38 @@ class _AcceptanceExecResult:
     executed: bool = False
     sandbox_err: str | None = None
     limit_reason: str | None = None
-    effective_isolation: str | None = None
+    controls: dict[str, Any] | None = None
 
 
-def _acceptance_abi(offline: bool) -> int:
-    if offline and (landlock.probe_landlock().abi_version or 0) < _ACCEPTANCE_MIN_LANDLOCK_ABI:
-        return 1
-    return _ACCEPTANCE_MIN_LANDLOCK_ABI
+def _acceptance_abi(profile: str, observed_abi: int) -> int:
+    if profile == "strict_acceptance":
+        return _ACCEPTANCE_MIN_LANDLOCK_ABI
+    if profile in ("pinned_offline_verifier", "read_only_detached"):
+        return landlock.acceptance_tier(observed_abi)
+    raise ValueError("Unknown acceptance profile")
 
 
-def admitted_offline_capability() -> dict[str, str]:
-    """Report the sandbox selected after the offline Landlock and seccomp probe passed."""
-    abi = _acceptance_abi(offline=True)
-    return {"requested": "landlock ABI >= 1 and seccomp",
-            "effective": "landlock_v1_seccomp" if abi == 1 else "landlock-v4+seccomp",
-            "network": "seccomp"}
+def acceptance_controls(profile: str, observed_abi: int, writable_grants: int) -> dict[str, Any]:
+    """Validate the same control tuple at launch and on cold read."""
+    controls = landlock.acceptance_controls(observed_abi, _acceptance_abi(profile, observed_abi), writable_grants)
+    if controls["read_only_seccomp"] != (profile != "strict_acceptance"):
+        raise ValueError("Writable grants differ from the selected acceptance profile")
+    return controls
 
 
-def probe_acceptance_host_sandbox(workspace: Path, *, offline: bool = False) -> tuple[bool, str | None]:
+def selected_abi(profile: str) -> int:
+    return _acceptance_abi(profile, landlock.probe_landlock().abi_version or 0)
+
+
+def probe_acceptance_host_sandbox(
+    workspace: Path, *, profile: str = "strict_acceptance", min_abi: int | None = None,
+) -> tuple[bool, str | None]:
     """Exclude candidate paths when selecting tools for the required sandbox ABI."""
+    selected = selected_abi(profile)
+    if min_abi is not None and (type(min_abi) is not int or min_abi != selected):
+        return False, "sandbox_unavailable: acceptance ABI tier changed since admission"
     return landlock.probe_acceptance_sandbox(
-        min_abi=_acceptance_abi(offline), excluded_roots=(workspace.resolve(),),
+        min_abi=selected, read_only=profile != "strict_acceptance", excluded_roots=(workspace.resolve(),),
     )
 
 
@@ -360,8 +401,13 @@ def should_skip_candidate_git_for_acceptance(
     """Return True when acceptance_command is configured on a host unable to enforce the acceptance sandbox."""
     if acceptance_command is None:
         return False
-    profile = acceptance_profile(acceptance_command, measurement_inputs=measurement_inputs)
-    ok, _ = probe_acceptance_host_sandbox(workspace, offline=profile == "pinned_offline_verifier")
+    try:
+        profile = acceptance_profile(acceptance_command, measurement_inputs=measurement_inputs)
+    except ValueError:
+        return True
+    if profile != "strict_acceptance" and acceptance_command["argv"][0] != sys.executable:
+        return True
+    ok, _ = probe_acceptance_host_sandbox(workspace, profile=profile, min_abi=acceptance_command.get("min_abi"))
     return not ok
 
 
@@ -549,13 +595,13 @@ def _execute_acceptance_subprocess(launch: AcceptanceLaunch, argv: list[str]) ->
     if os.name == "posix":
         launcher.ack_r, launcher.ack_w = os.pipe()
     try:
-        args, abi, error = _acceptance_launch_argv(
+        args, controls, error = _acceptance_launch_argv(
             argv, launch, ack_fd=launcher.ack_w, safe_path=env.get("PATH", ""), reap_receipt=receipt,
         )
-        if args is None or not abi:
+        if args is None or not controls:
             return _AcceptanceExecResult(None, False, False, launcher.elapsed(), b"", False, b"", False, None,
                                          True, False, False, sandbox_err=error or "sandbox_unavailable")
         result = launcher.run(args, env)
-        return replace(result, effective_isolation=f"landlock_v{abi}_seccomp") if result.sandboxed else result
+        return replace(result, controls=controls) if result.sandboxed else result
     finally:
         launcher.close_pipe()

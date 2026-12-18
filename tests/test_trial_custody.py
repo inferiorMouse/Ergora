@@ -464,7 +464,7 @@ for path in paths:
 print(json.dumps({"measurement_ref": digest}))
 """)
     argv = [sys.executable, "-I", "-B", str(verifier)]
-    pin = sandbox.measurement_verifier_digest(argv, repo)
+    pin = sandbox.host_script_digest(argv, repo)
     shot = _shot(candidate=candidate, comparator_commit=base, cleanup_confirmed=cleanup_confirmed)
     contract = _admission(shot, round=1, comparator_commit=base, candidate_commit=candidate, verifier_sha256=pin)
     refs = acceptance.seal_verifier_inputs(directory, admitted_contract=contract, host_receipt=shot)

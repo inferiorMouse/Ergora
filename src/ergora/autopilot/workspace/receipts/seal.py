@@ -184,6 +184,22 @@ def _load_validated_outcome_journal(root: Path, agent_run_id: str) -> dict[str, 
         raise ValueError("Unsupported acceptance outcome journal version")
     if not isinstance(parsed.get("head"), str) or not isinstance(parsed.get("stdout_sha256"), str) or not isinstance(parsed.get("stderr_sha256"), str):
         return None
+    check = parsed.get("acceptance_receipt")
+    # A completed nonzero exit can reject a package just as conclusively as a pass can accept it.
+    if isinstance(check, dict) and (check.get("passed") is True or (
+        check.get("executed") is True and check.get("tree_clean") is True and check.get("mutated_workspace") is False
+    )):
+        observed = ("head", "isolation", "requested_isolation", "packager_sha256", "verifier_sha256",
+                    *ws_acceptance.CONTROL_FIELDS, "executed", "tree_clean", "sandboxed", "exit_code", "limit_reason",
+                    "timed_out", "wall_timed_out", "stdout_truncated", "stderr_truncated", "stdout_bytes", "stderr_bytes",
+                    "stdout_sha256", "stderr_sha256")
+        if (parsed.get("post_observed") is not True or not isinstance(parsed.get("capture_context"), dict)
+                or parsed.get("spawn_err") is not None or parsed.get("sandbox_err") is not None
+                or parsed["capture_context"].get("post_acceptance_status_ok") is not True
+                or parsed["capture_context"].get("git_status_short") != []
+                or any(canonical_json_bytes(check.get(k)) != canonical_json_bytes(parsed.get(k)) for k in observed)
+                or check.get("workspace_sha256") != parsed["capture_context"].get("workspace_sha256")):
+            raise ValueError("Acceptance receipt differs from the observed execution or post-tree journal")
     return parsed
 
 
@@ -230,7 +246,9 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
             "post_head": None,
             "elapsed_seconds": float(outcome.get("elapsed", 0.0)),
             "sandboxed": sandboxed,
-            "effective_isolation": outcome.get("effective_isolation"),
+            **{k: outcome[k] for k in ws_acceptance.CONTROL_FIELDS if k in outcome},
+            "limit_reason": outcome.get("limit_reason"),
+            "workspace_sha256": ctx.get("workspace_sha256"),
             "wall_timed_out": bool(outcome.get("wall_timed_out")),
             "tree_clean": bool(outcome.get("tree_clean")),
             "stdout_sha256": outcome["stdout_sha256"],
@@ -251,6 +269,9 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
         expected_identity=ws_ident,
         acceptance_command=spec,
     )
+    status = ctx.get("git_status_short")
+    post_ok = (outcome.get("post_observed") is True and ctx.get("post_acceptance_status_ok") is True
+               and isinstance(status, list))
     recovered_receipt: dict[str, Any] = {
         "round": round_num,
         "instance": instance,
@@ -263,9 +284,9 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
         "change_metrics": ctx.get("change_metrics"),
         "git_status_ok": True,
         "git_observations_ok": False,
-        "post_acceptance_status_ok": False,
+        "post_acceptance_status_ok": post_ok,
         "git_errors": ["recovered_from_outcome_journal"],
-        "git_status_short": [],
+        "git_status_short": status if post_ok else [],
         "round_commits": [],
         "commits_since_baseline": [],
         "round_diff_stat": "",
@@ -276,6 +297,21 @@ def _seal_capture_from_outcome_journal(run_dir: Path, agent_run_id: str, outcome
         "acceptance_check": acc,
         "workspace_repo_view_skipped": "recovered_from_outcome",
     }
+    if acc.get("passed") and not ws_acceptance.producer_acceptance_passed(recovered_receipt, spec, instance):
+        raise ValueError("Acceptance outcome lacks a verified post-tree observation and matching isolation")
+    # A prepared view is immutable and will be verified against its original HEAD on consumption.
+    if "prepared_receipt" in outcome:
+        prepared = outcome["prepared_receipt"]
+        if (not isinstance(prepared, dict) or not isinstance(prepared.get("git_status_short"), list)
+                or prepared.get("post_acceptance_status_ok") is not post_ok
+                or bool(prepared["git_status_short"]) != bool(recovered_receipt["git_status_short"])
+                or any(prepared.get(k) != recovered_receipt[k] for k in ("instance", "agent_run_id", "round", "round_end_head"))):
+            raise ValueError("Prepared workspace observation differs from the acceptance attempt")
+        if (view := prepared.get("workspace_repo_view")) is not None:
+            if not isinstance(view, dict) or view.get("commit") != outcome["head"]:
+                raise ValueError("Prepared workspace snapshot differs from the acceptance attempt")
+            recovered_receipt["workspace_repo_view"] = view
+            del recovered_receipt["workspace_repo_view_skipped"]
     out_text = outcome.get("stdout_text", "") if isinstance(outcome.get("stdout_text"), str) else ""
     err_text = outcome.get("stderr_text", "") if isinstance(outcome.get("stderr_text"), str) else ""
     header_reserve = len(ws_report._format_capture_header(req, recovered_receipt).encode("utf-8")) + 1 + ws_report._index_reserve(req, 0)

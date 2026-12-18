@@ -186,19 +186,14 @@ def require_conclusive_check(run: dict, receipt: dict, trial: dict, report: dict
     command = run.get("admission", {}).get("acceptance_command")
     if not command or not check or check.get("producer_kind") == "unverified_observation":
         raise ValueError("unverified_observation: preserve candidate without a verified paired measurement")
-    passed = ws_acceptance.producer_acceptance_passed(receipt, command, "Trial writer")
+    result = ws_acceptance.producer_acceptance_verdict(receipt, command, "Trial writer")
+    if result == "inconclusive":
+        raise ValueError("Inconclusive acceptance failure: preserve candidate for reconciliation")
+    passed = result == "passed"
     if report is not None and (verdict.get("passed") is not passed or not verdict.get("checks") or verdict.get("integrity_errors")):
         raise ValueError("Missing or inconsistent acceptance receipt: preserve candidate for reconciliation")
-    if not passed:
-        # An admitted, completed product check can conclusively reject a candidate.
-        # A verifier crash or incomplete check cannot establish a scientific loss.
-        code = check.get("exit_code")
-        if (command.get("verifier_sha256") or check.get("executed") is not True or check.get("sandboxed") is not True
-                or check.get("tree_clean") is not True or check.get("post_head") != receipt["round_end_head"]
-                or type(code) is not int or code <= 0 or check.get("reason") != f"nonzero_exit:{code}"):
-            raise ValueError("Inconclusive acceptance failure: preserve candidate for reconciliation")
-    elif (not sha256(check.get("measurement_ref")) or not command.get("verifier_sha256")
-          or check.get("measurement_status") not in ("measured", "oom", "numerical_rejected")):
+    if passed and (not sha256(check.get("measurement_ref")) or not command.get("verifier_sha256")
+                   or check.get("measurement_status") not in ("measured", "oom", "numerical_rejected")):
         raise ValueError("unverified_observation: preserve candidate without a verified paired measurement")
     if trial.get("measurement_ref") != check.get("measurement_ref"):
         raise ValueError("Trial measurement_ref differs from the host's verified paired measurement")

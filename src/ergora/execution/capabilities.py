@@ -192,7 +192,23 @@ def _cgroup_delegation() -> dict[str, bool]:
     return dict.fromkeys(controllers, False)
 
 
-def execution_capability_matrix(*, deadline: float | None = None, strict_acceptance_enforced: bool = False) -> dict:
+def acceptance_capability(abi: int, *, read_only: bool, probed_floor: int | None = None) -> dict:
+    """A successful installation probe describes availability. Only a launch receipt proves execution."""
+    floor = landlock.acceptance_tier(abi) if read_only else 4
+    available = abi >= floor and probed_floor in (None, floor)
+    verified = available and probed_floor is not None
+    return {
+        "requested": "landlock ABI >= 1 and read-only seccomp" if read_only else "landlock ABI >= 4 and seccomp",
+        "effective": f"landlock_v{floor}_seccomp" if verified else "unverified" if available else "unavailable",
+        "observed_abi": abi,
+        "min_abi": floor,
+        "installation_probed": verified,
+        "network": ("landlock_tcp+seccomp" if floor >= 4 else "seccomp") if available else "unavailable",
+        **({"network_isolated": True} if verified else {}),
+    }
+
+
+def execution_capability_matrix(*, deadline: float | None = None) -> dict:
     """Distinguish host prerequisites, qualified profiles and controls on a specific execution."""
     probe = landlock.probe_landlock()
     abi = (probe.abi_version or 0) if probe.supported else 0
@@ -211,7 +227,6 @@ def execution_capability_matrix(*, deadline: float | None = None, strict_accepta
         container = Sandbox().probe()
     except (OSError, ValueError, RuntimeError):
         container = {"available": False}
-    strict = "unavailable" if abi < 4 else "enforced" if strict_acceptance_enforced else "unverified"
     return {
         "task_mcp_filesystem": {"requested": "landlock ABI >= 1", "effective": f"landlock-v{abi}" if abi else "unavailable",
                                 "network": "inference allowed", "truncation": bool(probe.handled_access_fs & landlock.FS_TRUNCATE)},
@@ -221,8 +236,8 @@ def execution_capability_matrix(*, deadline: float | None = None, strict_accepta
         "local_blackbox": {"requested": "bwrap or landlock", "effective": profile, "bwrap_installed": bwrap,
                            "network_isolated": profile == "bwrap" if profile in ("bwrap", "landlock") else None,
                            "device_control": "verify Job receipt"},
-        "strict_acceptance": {"requested": "landlock ABI >= 4 and seccomp", "effective": strict,
-                              "network": strict},
+        "strict_acceptance": acceptance_capability(abi, read_only=False),
+        "read_only_detached": acceptance_capability(abi, read_only=True),
         "current_container": {"requested": "acknowledged container", "effective": "trusted" if container["available"] else "unavailable",
                               "inter_agent_isolation": False},
         "workspace_shell": {"requested": "trusted user", "effective": "advisory", "network": "advisory",

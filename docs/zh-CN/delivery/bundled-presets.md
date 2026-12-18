@@ -21,6 +21,9 @@ Forge 和[结构化 RSI](../improvement/retrospectives.md#评估故障用例与�
 安装 `template-forge`，向[自动驾驶](../operations/autopilot.md)提供干净的 Git 工作区。离线作者 `root/author-and-pack` 可以证明原样复用、精简现有包或交付固定依赖闭包的产品。把设计理由放在证据目录的 `notes/` 下。独立离线审计者 `root/adversarial-stress-auditor` 首先只看到宿主观测和匿名提交清单，可按需申请查看指定原件。作者测试仅作探索。作者评论和审查批准都不能认证产品。
 
 1. 启动时配置可信的 `acceptance_command`，使用 `isolation: detached-worktree`，在作者的干净提交上核验实际包、依赖、锁定信息和有效权限。成功后向标准输出写入未截断的 JSON 对象，包含 `product_inventory`（已安装产品的固定版本与摘要映射）或其规范摘要 `product_inventory_sha256`。
+
+    仅检查数据时，可在 `acceptance_command` 内设置 `read_only_detached: true`。`argv` 依次使用宿主的 `sys.executable` 原路径、`-I`、`-B` 和工作区外 Python 脚本的绝对路径。准入时固定脚本摘要。所有路径均不可写，请预先备齐本地依赖库。Landlock ABI 1–3 依靠只读 seccomp 禁止联网，ABI 4 及以上同时启用 Landlock TCP 限制。普通验收仍要求 ABI 4 及以上。打包验收不能授权试验测量。
+
 2. 通过自动驾驶 `StartOptions` 或推进、决策、重试接口提供可信的 Python `counterfactual_provider(scope)`。宿主传入 `run_id`、`round`、写入叶 `leaf`、`attempt`、`head`、`workspace_sha256` 和 `product_inventory_sha256`。依据这些身份及独立暂存的各实验组、冻结用例、授权、运行配置、评分器和预算构造 [`ComparisonManifest`](../../../src/ergora/improvement/template_forge_eval.py)。返回 `HostComparison(manifest, stages, key, runner=runner)`，也可用 `archive=original_bytes` 提供对应执行的认证归档。密钥、隐藏对照和评分器始终留在 Agent 授权范围之外。[宿主测试夹具](../../../tests/fixtures/autopilot_support.py)用合成负载演示该接口。
 3. 调度器在预订审计票据和冻结审计输入之前核验独立工作树的证据与当前干净 HEAD，执行比较前先持久化请求并预留运行时间。命令行运行缺少宿主提供方和匹配的已封存检查时，会停在 `host_check_required`。通过宿主接口补充检查。比较失败后需要修订或中止，普通人工批准不能替代 `template-forge.counterfactual`。
 

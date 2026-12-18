@@ -27,10 +27,12 @@ Autopilot selects a workflow inside the `engineering-review` preset. Use `--no-a
 | Start option | Automatic behavior | Explicit selection |
 |---|---|---|
 | `--review-tier` | A first packet with fewer than 400 added and removed lines, at most six files, at most one production subsystem and no security, CI, build or configuration changes gets two reviewers. Each covers two axes. Other first reviews use four specialists. | `small` pairs architecture with code quality and correctness with test quality. `full` assigns one specialist per axis. |
-| `--triage-prepass` | On the first full packet review, triage runs above 500 changed lines or at 12 or more files across at least two production subsystems. | `on` requires the full tier. `off` starts the specialists directly. |
+| `--triage-prepass` | Start the selected reviewers directly, including on large diffs. | Use `on` with the full tier to screen large untested drafts for blockers. `off` skips triage. |
 | `--re-review-mode` | A follow-up can reuse unaffected approvals for a test-only or documentation-only change. | `targeted` uses the same safety checks. `full` runs every axis in the selected tier. |
 
 All three options default to `auto`. Profiles use `routing.review_tier`, `routing.triage_prepass` and `routing.re_review_mode`. HTTP start requests accept the same field names at the top level. Setting `workflow_version` pins the requested workflow ID and version. For a preset this pins its root. Admission rejects a tier or triage selection that would change either value.
+
+For large changes across subsystems, prefer `--review-tier full` to give each axis a dedicated reviewer. The `review_large_multimodule_scope` advisory leaves your selection intact. For deeper review, scope packets by module or file cluster and cover shared boundaries together.
 
 Triage should request changes only for deterministic defects provable from the repository alone. Specialists assess receipt gaps under the [verification scope](../operations/autopilot.md#route-and-recover-review-leaves). They may report an incidental blocker found in files already under review using an assigned axis.
 

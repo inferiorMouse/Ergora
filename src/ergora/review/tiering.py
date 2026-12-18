@@ -25,8 +25,6 @@ ALLOWED_AXES_BY_LEAF_ID = {
 }
 SMALL_TIER_MAX_CHANGED_LINES = 400
 SMALL_TIER_MAX_FILES = 6
-TRIAGE_MIN_CHANGED_LINES = 500
-TRIAGE_MIN_FILES = 12
 
 
 def bundled(workflow: object) -> bool:
@@ -134,18 +132,12 @@ def _select_tier(request: str, scope: dict | None, prior: Sequence[dict]) -> tup
     return ("full", ", ".join(reasons)) if reasons else ("small", "within size and subsystem limits, no security hits")
 
 
-def _triage(request: str, tier: str, scope: dict | None, followup: bool) -> tuple[bool, str]:
+def _triage(request: str, tier: str) -> tuple[bool, str]:
     if request == "on" and tier != "full":
         raise ValueError("--triage-prepass on requires --review-tier full")
     if request != "auto":
         return request == "on", f"explicit triage setting {request}"
-    if followup or tier != "full" or scope is None:
-        return False, "automatic triage applies only to first-round full packet reviews"
-    if scope["changed_lines"] > TRIAGE_MIN_CHANGED_LINES:
-        return True, f"more than {TRIAGE_MIN_CHANGED_LINES} changed lines"
-    if scope["changed_files"] >= TRIAGE_MIN_FILES and len(scope["prod_subsystems"]) >= 2:
-        return True, f"at least {TRIAGE_MIN_FILES} files across multiple production subsystems"
-    return False, "below both triage thresholds"
+    return False, "triage is opt-in for large untested drafts via --triage-prepass on"
 
 
 def diagnostic(code: str, decision: str, reason: str, hint: str | None = None, **details) -> dict:
@@ -162,7 +154,7 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
     validate_option("triage_prepass", triage_prepass)
     scope = analyze_packet_scope(packet) if packet is not None else None
     tier, reason = _select_tier(review_tier, scope, prior_rounds)
-    enabled, triage_reason = _triage(triage_prepass, tier, scope, bool(prior_rounds))
+    enabled, triage_reason = _triage(triage_prepass, tier)
     workflow = COMPACT_WORKFLOW_ID if tier == "small" else TRIAGED_WORKFLOW_ID if enabled else FULL_WORKFLOW_ID
     plan = {"tier": tier, "triage": enabled, "workflow_id": workflow}
     diagnostics = [diagnostic("review_tier_selected", f"Selected {tier} review", reason,
@@ -170,6 +162,16 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
     outcome = "enabled" if enabled else "skipped"
     diagnostics.append(diagnostic(f"review_triage_{outcome}", f"Triage {outcome}", triage_reason,
                                   "--triage-prepass off|on (on requires --review-tier full)", enabled=enabled))
+    if scope:
+        files, lines, subsystems = scope["changed_files"], scope["changed_lines"], len(scope["prod_subsystems"])
+        if files >= 30 or (subsystems >= 3 and lines >= 1500):
+            diagnostics.append(diagnostic(
+                "review_large_multimodule_scope",
+                f"Review spans {files} files, {lines} changed lines and {subsystems} production subsystems",
+                "--review-tier small pairs two axes per reviewer, which can dilute coverage across subsystems",
+                "use --review-tier full for four specialists and scope very large diffs by module or file cluster for deeper review",
+                changed_files=files, changed_lines=lines, production_subsystems=subsystems,
+            ))
     if prior_rounds and packet is not None:
         prior_changes = prior_rounds[-1].get("changes") or {}
         if isinstance(prior_changes, dict):

@@ -11,7 +11,7 @@ from typing import Any
 
 from ergora.agents.attempts import run_records
 from ergora.autopilot.attempts import _completion, _receipts
-from ergora.autopilot.inputs import _provenance
+from ergora.autopilot.inputs import _provenance, _receipt_inputs
 from ergora.autopilot.policy._types import ExecContext
 from ergora.autopilot.state import _counterfactual, _events, _store
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
@@ -151,7 +151,7 @@ def _require_clean_subject(workspace: Path, run: dict, subject: dict) -> None:
 def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, reserve: _counterfactual.Reserve) -> dict | None:
     """Outside the coordinator lock, authenticate the detached writer and execute or reopen its one check."""
     writer = resolve_host_check_writers(run["leaves"])[reviewer["path"]]
-    _completion.verify_completed_workspace_leaf(ctx.run_dir, run, writer)
+    verified = _completion.verify_completed_workspace_leaf(ctx.run_dir, run, writer)
     command = _completion.load_admitted_acceptance_command(ctx.run_dir, run)
     subject = _counterfactual.scope(run, writer, command)
     current = _counterfactual.latest(run.get("host_check_receipts", []), subject)
@@ -169,6 +169,9 @@ def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, reserve:
             return None
         if _counterfactual.has_seal(ctx.run_dir, subject):
             return _counterfactual.replay(ctx.run_dir, subject)
+        if (ctx.leaf_runner is None and _receipt_inputs.requires_candidate_repo_view(run, reviewer)
+                and (not verified or not isinstance(verified[0].get("workspace_repo_view"), dict))):
+            raise ValueError("Counterfactual reviewer lacks the original candidate repository view")
         plan = ctx.counterfactual_provider(dict(subject)) if ctx.counterfactual_provider and not stopped() else None
         if plan is None:
             raise ValueError("No matching independent counterfactual comparison is available")

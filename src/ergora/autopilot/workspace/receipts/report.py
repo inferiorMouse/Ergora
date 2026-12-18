@@ -140,6 +140,12 @@ def _build_body_sections(
             f"passed: {acc_receipt['passed']} (reason={acc_receipt['reason']})",
             f"exit_code: {acc_receipt['exit_code']} timed_out={acc_receipt['timed_out']} mutated_workspace={acc_receipt['mutated_workspace']}",
         ]
+        if "observed_abi" in acc_receipt:
+            summary_lines.append(
+                f"Landlock ABI {acc_receipt['observed_abi']} (minimum {acc_receipt['min_abi']}) "
+                f"read_only_seccomp={acc_receipt['read_only_seccomp']} writable_grants={acc_receipt['writable_grants']} "
+                f"network={acc_receipt['network_enforcement']}"
+            )
         if measurement := _measurement_summary(acc_receipt):
             summary_lines.append(measurement)
         _append_section("## Host Acceptance Command Summary", "text", "\n".join(summary_lines), False)

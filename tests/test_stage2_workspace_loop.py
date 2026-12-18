@@ -44,7 +44,7 @@ from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.autopilot import handoff, supervisor
-from ergora.autopilot.attempts import _agent_receipts, _outcomes, _routing
+from ergora.autopilot.attempts import _agent_receipts, _completion, _outcomes, _routing
 from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.inputs import _admission, _grants, _views
 from ergora.autopilot.policy import profiles
@@ -55,6 +55,7 @@ from ergora.autopilot.workspace.execution import helper as ws_helper
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.git import repository as ws_repository
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import evidence as ws_evidence
 from ergora.autopilot.workspace.receipts import report as ws_report
@@ -63,7 +64,9 @@ from ergora.configuration import projects
 from ergora.definitions import agents as agent_definitions
 from ergora.definitions import graph_contracts
 from ergora.definitions import workflows as workflow_definitions
+from ergora.identity import canonical_sha256
 from ergora.interfaces.cli import main as cli_main
+from ergora.runtime import landlock
 from ergora.runtime.process import subreaper
 from ergora.storage import git
 from ergora.storage.state import State
@@ -1732,7 +1735,7 @@ def test_forge_negative_results_cannot_be_retried_as_unavailable(workspace_proje
 
     command = forge_host.command
     if failure == "packaging":
-        command = {**command, "argv": [sys.executable, "-I", "-c", "raise SystemExit(1)"]}
+        Path(command["argv"][3]).write_text("raise SystemExit(1)\n", encoding="utf-8")
     run = engine.start_run(state, raw_config={
         "project": "demo", "workflow": "template-forge", "goal": "Verify reuse",
         "workspace_dir": str(repo), "auto_accept": True,
@@ -1742,6 +1745,15 @@ def test_forge_negative_results_cannot_be_retried_as_unavailable(workspace_proje
     assert pending["kind"] == "host_check_required" and pending["host_check_status"] == "failed"
     assert "revise" in pending["options"] and not {"approve", "retry"}.intersection(pending["options"])
     assert not forge_host.requests and not run.get("dispatched_host_checks_by_attempt")
+    if failure == "packaging":
+        leaf = run["leaves"][0]
+        node = run["node_states"][leaf["path"]]
+        check = node["workspace_receipt"]["acceptance_check"]
+        forged = {**check, "writable_grants": 1}
+        receipt = {**node["workspace_receipt"], "acceptance_check": forged}
+        altered = {**run, "node_states": {leaf["path"]: {**node, "workspace_receipt": receipt}}}
+        with pytest.raises(ValueError, match="unavailable"):
+            _counterfactual.scope(altered, leaf, run["admission"]["acceptance_command"])
     for action in ("approve", "retry"):
         with pytest.raises(ValueError):
             engine.decide_run(state, run["run_id"], action, engine.DecisionOptions(
@@ -1955,10 +1967,244 @@ def test_forge_stop_requires_original_grader_cleanup(workspace_project, forge_ho
     assert run["status"] == "stopped" and "pending_counterfactual" not in run
 
 
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.parametrize("rejection", ["strict", "unavailable", "unpinned"])
+def test_forge_rejects_before_source_excerpts_or_council(workspace_project, forge_host, monkeypatch, rejection):
+    state, repo, _ = workspace_project
+    command = forge_host.command
+    if rejection == "strict":
+        del command["read_only_detached"]
+        if (landlock.probe_landlock().abi_version or 0) >= 4:
+            monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(True, 1, "linux", "", 8191, ""))
+        error = "Landlock ABI >= 4"
+    elif rejection == "unpinned":
+        command["argv"][3] = str(repo / "model.py")
+        error = "absolute external script"
+    else:
+        monkeypatch.setattr(landlock, "probe_acceptance_sandbox", lambda **kw: (False, "no confinement"))
+        error = "no confinement"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("read candidate Git or started a council critic before acceptance admission")
+
+    monkeypatch.setattr(ws_identity, "git_head", unexpected)
+    monkeypatch.setattr(ws_identity, "_run_git", unexpected)
+    monkeypatch.setattr(git.GitMaterials, "read", unexpected)
+    with pytest.raises(ValueError, match=error):
+        engine.start_run(state, raw_config={
+            "project": "demo", "workflow": "template-forge", "goal": "Inspect package", "workspace_dir": str(repo),
+            "inputs": {"source_excerpts": [{"path": "model.py", "start_line": 1, "end_line": 1}]},
+            "acceptance_command": command,
+        }, options=engine.StartOptions(with_design_council=True, leaf_runner=unexpected))
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_forge_cannot_dispatch_after_admitted_tier_changes(workspace_project, forge_host, monkeypatch):
+    state, repo, _ = workspace_project
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Inspect package", "workspace_dir": str(repo),
+        "acceptance_command": forge_host.command,
+    }, options=engine.StartOptions(auto_advance=False))
+    floor = run["admission"]["acceptance_command"]["min_abi"]
+    changed = 4 if floor == 1 else 1
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: landlock.LandlockProbe(
+        True, changed, "linux", "x86_64", landlock._abi_fs_mask(changed), "",
+    ))
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", lambda **kw: pytest.fail("retried a different tier"))
+    stopped = engine.advance_run(state, run["run_id"], leaf_runner=lambda req: pytest.fail("writer dispatched"))
+    assert stopped["status"] == "failed"
+    assert "sandbox_unavailable" in stopped["node_states"]["root/author-and-pack"]["summary"]
+    assert not forge_host.requests
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("prepared", [False, True])
+def test_forge_native_review_after_interrupted_packaging_seal(workspace_project, forge_host, monkeypatch, prepared):
+    state, repo, _ = workspace_project
+    capture = ws_capture.capture_round_evidence
+    prepare = ws_seal._prepare_recovery
+    calls = []
+
+    def command(self, request):
+        calls.append(request.role)
+        reply = {"summary": "Reuse clean HEAD", "artifacts": {"response": "No changes"}}
+        if request.role == "reviewer":
+            reply.update(summary="Reviewed", decision="approve")
+        return (codex_workspace_reply if isinstance(self, backends.CodexBackend) else workspace_reply)(request, reply)
+
+    def interrupt(*args, **kwargs):
+        if prepared:
+            prepare(*args, **kwargs)
+        raise RuntimeError("publication interrupted")
+
+    def recover(directory, workspace, request):
+        with monkeypatch.context() as cut:
+            if prepared:
+                cut.setattr(ws_seal, "_prepare_recovery", interrupt)
+            else:
+                cut.setattr(ws_capture, "_snapshot", interrupt)
+            with pytest.raises(RuntimeError, match="publication interrupted"):
+                capture(directory, workspace, request)
+        return ws_seal.recover_and_load_round_capture(directory, instance=request.instance, agent_run_id=request.agent_run_id)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    monkeypatch.setattr(backends.CodexBackend, "command", command)
+    monkeypatch.setattr(ws_capture, "capture_round_evidence", recover)
+    run = engine.start_run(state, raw_config={
+        **native_development_config(repo), "workflow": "template-forge", "routing": {}, "acceptance_command": forge_host.command,
+    }, options=engine.StartOptions(counterfactual_provider=forge_host))
+    receipt = run["node_states"]["root/author-and-pack"]["workspace_receipt"]
+    assert receipt["acceptance_check"]["passed"]
+    assert ("workspace_repo_view" in receipt) is prepared
+    if not prepared:
+        assert run["pending_decision"]["kind"] == "host_check_required"
+        assert run["pending_decision"]["host_check_status"] == "unavailable"
+        assert len(calls) == 1 and not forge_host.requests and not run.get("pending_counterfactual")
+        return
+    assert run["status"] == "completed", run.get("pending_decision")
+    assert len(calls) == 2 and calls[-1] == "reviewer" and len(forge_host.requests) == 1
+    cold = engine.inspect_run(State(state.root, read_only=True), run["run_id"])
+    assert cold["acceptance_report"]["host_checks"]["root/adversarial-stress-auditor"]["status"] == "passed"
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_read_only_detached_forge_from_real_installation_to_cold_completion(workspace_project, forge_host, monkeypatch):
+    state, repo, _ = workspace_project
+    script = Path(forge_host.command["argv"][3])
+    outside = script.with_name("private")
+    outside.write_text("original")
+    script.write_text(f"""
+import ctypes, errno, json, os, socket, sys
+from pathlib import Path
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert Path(__file__).stat().st_mode & 0o777 == 0o400
+assert not Path(".git").exists() and Path("product.json").stat().st_mode & 0o777 == 0o444
+assert not any(key.startswith("ERGORA_MEASURE") for key in os.environ)
+def denied(operation):
+    try:
+        operation()
+    except PermissionError as error:
+        assert error.errno in (errno.EPERM, errno.EACCES)
+    else:
+        raise AssertionError("unexpected grant")
+outside = Path({str(outside)!r})
+denied(outside.read_bytes)
+denied(Path({str(repo / "product.json")!r}).read_bytes)
+denied(lambda: Path("new-file").touch())
+denied(lambda: Path(os.environ["TMPDIR"], "scratch").touch())
+denied(lambda: Path("product.json").write_bytes(b""))
+denied(lambda: os.open(os.devnull, os.O_WRONLY))
+denied(lambda: os.truncate(outside, 0))
+denied(lambda: os.open(outside, os.O_RDONLY | os.O_TRUNC))
+with open("product.json") as product:
+    denied(lambda: os.ftruncate(product.fileno(), 0))
+    inventory = json.load(product)
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.creat(b"new-file", 0o600) == -1 and ctypes.get_errno() == errno.EPERM
+assert libc.syscall(437, -100, b"new-file", None, 0) == -1 and ctypes.get_errno() == errno.EPERM
+for family in (socket.AF_INET, socket.AF_UNIX):
+    denied(lambda: socket.socket(family))
+print(json.dumps(dict(product_inventory=inventory, measured_gain=True, private="hidden-packager-output")))
+""", encoding="utf-8")
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    calls = []
+
+    def runner(request):
+        calls.append(request["leaf"]["path"])
+        if request["leaf"].get("required_host_check"):
+            return {"status": "succeeded", "verdict": "approve", "summary": "Audited"}
+        commit_files(repo, "Pack", {"product.json": json.dumps(forge_host.inventory)})
+        return {"status": "succeeded", "summary": "Packaged"}
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Verify detached package",
+        "workspace_dir": str(repo), "auto_accept": True, "acceptance_command": forge_host.command,
+    }, options=engine.StartOptions(leaf_runner=runner, counterfactual_provider=forge_host))
+    assert run["status"] == "completed", run.get("pending_decision")
+    assert calls == ["root/author-and-pack", "root/adversarial-stress-auditor"]
+    assert outside.read_text() == "original"
+    admission = run["admission"]
+    command = admission["acceptance_command"]
+    abi = landlock.probe_landlock().abi_version
+    assert abi is not None
+    floor = 4 if abi >= 4 else 1
+    expected = {
+        "requested_isolation": "read_only_detached", "effective_isolation": f"landlock_v{floor}_seccomp",
+        "isolation": "detached-worktree", "observed_abi": abi, "min_abi": floor, "packager_sha256": digest,
+        "handled_access_fs": 8191 if abi == 1 else 16383 if abi == 2 else 32767,
+        "handled_access_net": 3 if abi >= 4 else 0, "read_only_seccomp": True, "writable_grants": 0,
+        "network_enforcement": "landlock_tcp+seccomp" if abi >= 4 else "seccomp",
+        "product_inventory_sha256": canonical_sha256(forge_host.inventory),
+    }
+    assert command["acceptance_profile"] == "read_only_detached" and command["packager_sha256"] == digest
+    assert command["min_abi"] == floor and admission["acceptance_command_sha256"] == canonical_sha256(command)
+    capability = admission["execution_capabilities"]["read_only_detached"]
+    assert capability["installation_probed"] and capability["packager_sha256"] == digest
+    assert capability["effective"] == expected["effective_isolation"] and capability["network"] == expected["network_enforcement"]
+    receipt = run["node_states"][calls[0]]["workspace_receipt"]
+    check = receipt["acceptance_check"]
+    assert check["passed"] and check["executed"] and check["sandboxed"] and check["tree_clean"]
+    assert not {"verifier_sha256", "measurement_ref", "measured_gain"}.intersection(check)
+    assert {k: check[k] for k in expected} == expected
+    assert ws_acceptance.producer_acceptance_passed(receipt, command, calls[0])
+    assert forge_host.requests == [_counterfactual.scope(run, run["leaves"][0], command)]
+    assert forge_host.requests[0]["workspace_sha256"] == check["workspace_sha256"]
+    assert run["host_check_receipts"][-1]["check_id"] == "template-forge.counterfactual"
+    assert run["host_check_receipts"][-1]["status"] == "passed"
+    directory = _store.run_dir(state, run["run_id"])
+    assert "hidden-packager-output" not in (directory / "artifacts" / receipt["artifact_uri"]).read_text()
+    script.unlink()
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: pytest.fail("re-probed the inspecting kernel"))
+    cold = engine.inspect_run(State(state.root, read_only=True), run["run_id"])
+    row, = cold["acceptance_report"]["acceptance_command"]["checks"]
+    assert {k: row[k] for k in expected} == expected
+    assert _completion.verify_completed_acceptance_command(directory, run)
+    for key, replacement in (("packager_sha256", "f" * 64), ("acceptance_profile", "strict_acceptance"),
+                             ("min_abi", 4 if floor == 1 else 1)):
+        changed = {**command, key: replacement}
+        forged = {**admission, "acceptance_command": changed, "acceptance_command_sha256": canonical_sha256(changed)}
+        with pytest.raises(ValueError, match="frozen admission"):
+            _completion.load_admitted_acceptance_command(directory, {**run, "admission": forged})
+
+
 @_LINUX_WORKSPACE
-def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(workspace_project, forge_host):
+@pytest.mark.parametrize("invalid", ["empty", "conflict", "truncated", "trailing"])
+def test_forge_rejects_incomplete_or_conflicting_package_inventory(workspace_project, forge_host, invalid):
+    state, repo, _ = workspace_project
+    inventory = {} if invalid == "empty" else forge_host.inventory
+    document = {"product_inventory": inventory,
+                "product_inventory_sha256": "0" * 64 if invalid == "conflict" else canonical_sha256(inventory)}
+    suffix = {"truncated": " " * 65536, "trailing": "{}"}.get(invalid, "")
+    Path(forge_host.command["argv"][3]).write_text(f"print({json.dumps(document) + suffix!r})\n")
+
+    def writer(request):
+        assert not request["leaf"].get("required_host_check")
+        return {"status": "succeeded", "summary": "Reuse"}
+
+    run = engine.start_run(state, raw_config={
+        "project": "demo", "workflow": "template-forge", "goal": "Verify inventory", "workspace_dir": str(repo),
+        "acceptance_command": forge_host.command, "auto_accept": True,
+    }, options=engine.StartOptions(leaf_runner=writer, counterfactual_provider=forge_host))
+    check = run["node_states"]["root/author-and-pack"]["workspace_receipt"]["acceptance_check"]
+    assert check["exit_code"] == 0 and check["stdout_truncated"] is (invalid == "truncated")
+    assert "product_inventory_sha256" not in check
+    assert run["pending_decision"]["kind"] == "host_check_required" and not forge_host.requests
+    assert not run.get("host_check_receipts")
+
+
+@_LINUX_WORKSPACE
+@pytest.mark.parametrize("strict", [False, pytest.param(True, marks=pytest.mark.skipif(
+    (landlock.probe_landlock().abi_version or 0) < 4, reason="Ordinary detached Forge needs Landlock ABI 4+",
+))])
+def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(workspace_project, forge_host, monkeypatch, strict):
     state, repo, _ = workspace_project
     reviewed = []
+    pin = json.dumps({"product_inventory_sha256": canonical_sha256(forge_host.inventory)})
+    if strict:
+        forge_host.command = {"argv": [sys.executable, "-I", "-B", "-c", f"print({pin!r})"], "isolation": "detached-worktree"}
+    else:
+        Path(forge_host.command["argv"][3]).write_text(f"print({pin!r})\n")
 
     def runner(request):
         if request["leaf"].get("required_host_check"):
@@ -1977,19 +2223,37 @@ def test_forge_archive_import_is_bound_to_detached_package_and_cold_inspection(w
     rid = run["run_id"]
     pending = run["pending_decision"]
     assert not reviewed and not run.get("host_check_receipts") and "retry" in pending["options"]
-    plan = forge_host(forge_host.requests[-1])
+    capture = run["node_states"]["root/author-and-pack"]["workspace_receipt"]
+    assert capture["acceptance_check"]["requested_isolation"] == ("strict_acceptance" if strict else "read_only_detached")
+    subject = forge_host.requests[-1]
+    plan = forge_host(subject)
     archive = plan.runner.compare(plan.stages, plan.manifest, key=plan.key)
     imported = replace(plan, runner=None, archive=archive)
+    directory = _store.run_dir(state, rid)
+    probe = landlock.probe_acceptance_sandbox
+    denied = []
+
+    def without_grader(*, min_abi, read_only=False, **kwargs):
+        if read_only:
+            return probe(min_abi=min_abi, read_only=True, **kwargs)
+        denied.append(min_abi)
+        return False, "writable profile unavailable"
+
+    monkeypatch.setattr(landlock, "probe_acceptance_sandbox", without_grader)
+    with pytest.raises(ValueError, match="writable profile unavailable"):
+        _counterfactual.evaluate(state, directory, subject, plan, stop_requested=lambda: False,
+                                 reserve=lambda *_: pytest.fail("consumed a reservation before the writable probe"))
+    assert denied == [4 if (landlock.probe_landlock().abi_version or 0) >= 4 else 1]
+    assert not (_counterfactual._root(directory, subject) / "request.json").exists()
     for source in (replace(imported, archive=archive + b" "), imported):
         run = engine.decide_run(state, rid, "retry", engine.DecisionOptions(
             expected_decision_id=run["pending_decision"]["decision_id"], leaf_runner=runner, counterfactual_provider=lambda _, plan=source: plan))
         if source is not imported:
             assert run["pending_decision"]["kind"] == "host_check_required" and not reviewed
-    assert run["status"] == "completed" and reviewed
+    assert run["status"] == "completed" and reviewed and len(denied) == 1
     receipt = run["host_check_receipts"][-1]
     assert receipt["archive_sha256"] == hashlib.sha256(archive).hexdigest()
     auditor = "root/adversarial-stress-auditor"
-    directory = _store.run_dir(state, rid)
     original = autopilot_support.document(directory)
     cold = State(state.root, read_only=True)
     assert engine.inspect_run(cold, rid)["acceptance_report"]["host_checks"][auditor]["archive_sha256"] == receipt["archive_sha256"]

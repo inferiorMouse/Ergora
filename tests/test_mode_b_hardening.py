@@ -49,6 +49,7 @@ from ergora.definitions import workflows
 from ergora.evidence import experiments
 from ergora.improvement import memory
 from ergora.interfaces import cli
+from ergora.runtime import landlock
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.state import State
 
@@ -1444,14 +1445,17 @@ def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_wr
                                      "workspace_repo_view": {"commit": "new"}},
                "workspace_artifact": {"sha256": "artifact", "run_id": "a" * 16}}
     run["admission"]["acceptance_command"] = {
-        "verifier_sha256": "f" * 64, "argv": ["python", "-I", "/verifier.py"], "timeout_seconds": 5,
-        "isolation": "detached-worktree",
+        "verifier_sha256": "f" * 64, "argv": [sys.executable, "-I", "-B", str(directory / "verifier.py")],
+        "timeout_seconds": 5, "isolation": "detached-worktree", "expose_output": False,
+        "acceptance_profile": "pinned_offline_verifier", "min_abi": 1,
     }
     run["run_id"] = "b" * 16
-    capture["workspace_receipt"].update(round=1, agent_run_id="a" * 32)
+    capture["workspace_receipt"].update(round=1, agent_run_id="a" * 32, post_acceptance_status_ok=True)
     capture["workspace_artifact"]["run_id"] = capture["workspace_receipt"]["agent_run_id"]
     capture["workspace_receipt"]["acceptance_check"] = {
         **run["admission"]["acceptance_command"], "head": "new", "passed": True, "measured_gain": True,
+        **landlock.acceptance_controls(1, 1, 0), "requested_isolation": "pinned_offline_verifier",
+        "tree_clean": True, "wall_timed_out": False, "workspace_sha256": "d" * 64,
         "op_id": f"measurement:{run['run_id']}:1:1", "ordinal": 1, "measurement_status": "measured",
         "contract_sha256": "1" * 64, "package_sha256": "2" * 64, "request_sha256": "3" * 64,
         "verifier_inputs": {"contract": "4" * 64},
@@ -1758,6 +1762,10 @@ def test_workspace_writer_reservation_arithmetic(remaining, hard, downstream, co
 def test_workspace_writer_budget_reaches_prompt_ticket_and_invocation(campaign, monkeypatch, workflow, done, verification):
     state, workspace, config = campaign
     config.update(workflow=workflow, budget={"wall_seconds": 2400, "leaf_timeout_seconds": 60})
+    script = workspace.parent / "inspect.py"
+    script.write_text("pass\n")
+    config["acceptance_command"] = {"argv": [sys.executable, "-I", "-B", str(script)],
+                                    "read_only_detached": True, "timeout_seconds": 10}
     if workflow == "template-forge":
         config.pop("routing")  # Preserve the preset's independent writer and auditor families.
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
@@ -1770,8 +1778,6 @@ def test_workspace_writer_budget_reaches_prompt_ticket_and_invocation(campaign, 
         run["node_states"][reviewer["path"]].update(status="completed", completed_round=run["round"])
     policies = run["admission"]["resolved_timeouts"]
     policy = policies[writer["path"]]
-    run["config"]["acceptance_command"] = {"timeout_seconds": 10}
-    monkeypatch.setattr(_completion, "load_admitted_acceptance_command", lambda _path, run: run["config"]["acceptance_command"])
     _staging._sample_campaign_time(run, ctx, writer, policy, now)
     _staging._sample_campaign_time(run, ctx, reviewer, policies[reviewer["path"]], now)
     assert "campaign_time" not in run["node_states"][reviewer["path"]]

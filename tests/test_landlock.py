@@ -18,6 +18,7 @@ import pytest
 from ergora.agents.backend_adapters import antigravity, grant_walk
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import supervision as ws_supervision
+from ergora.definitions import packages
 from ergora.runtime import landlock
 
 _CHILD_PROBE_SCRIPT = """
@@ -365,6 +366,131 @@ def test_enforce_rejects_symlinks_and_missing_directly_constructed_workspace(tmp
         landlock.apply_landlock(unlisted)
 
 
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux kernel with Landlock LSM")
+def test_acceptance_probe_installs_each_filter_once_at_the_same_floor(monkeypatch, tmp_path):
+    run = subprocess.run
+    requests = []
+
+    def observe(argv, **options):
+        if "--probe-acceptance" in argv:
+            requests.append((argv[argv.index("--min-abi") + 1], "--read-only" in argv))
+        return run(argv, **options)
+
+    monkeypatch.setattr(subprocess, "run", observe)
+    landlock._probe_acceptance_child.cache_clear()
+    for _ in range(2):
+        assert landlock.probe_acceptance_sandbox(min_abi=1) == (True, None)
+        assert landlock.probe_acceptance_sandbox(min_abi=1, read_only=True, excluded_roots=(tmp_path,)) == (True, None)
+    assert requests == [("1", False), ("1", True)]
+    assert not landlock.probe_acceptance_sandbox(min_abi=1, excluded_roots=(Path(sys.prefix),), read_only=True)[0]
+
+
+@pytest.mark.parametrize("floor", [1, 4])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_acceptance_probe_tier_is_independent_of_write_permissions(tmp_path, monkeypatch, floor, read_only):
+    installed = []
+    monkeypatch.setattr(landlock, "_install_confinement", lambda policy, config: installed.append(policy))
+    args = ["--probe-acceptance", "--min-abi", str(floor), "--workspace", str(tmp_path)]
+    assert landlock.main(args + (["--read-only"] if read_only else [])) == 0
+    policy, = installed
+    assert policy.min_abi == floor and policy.restrict_tcp_network is (floor == 4)
+    assert (not policy.writable_paths) is read_only
+
+
+@pytest.mark.parametrize(("component", "field", "value"), [
+    ("landlock", "enforced", False), ("landlock", "handled_access_fs", 8191), ("landlock", "handled_access_net", 0),
+    ("landlock", "tcp_network_restricted", False), ("landlock", "writable_paths", ["unexpected"]),
+    ("landlock", "readonly_paths", []), ("seccomp", "enforced", False), ("seccomp", "read_only", False),
+])
+def test_probe_and_launch_reject_incomplete_installation(tmp_path, monkeypatch, component, field, value):
+    def apply(policy):
+        installed = {"mode": policy.mode, "enforced": True, "abi_version": 4, "handled_access_fs": 32767,
+                     "handled_access_net": 3, "tcp_network_restricted": True, "writable_paths": [],
+                     "readonly_paths": list(map(str, policy.readonly_paths))}
+        if component == "landlock":
+            installed[field] = value
+        return installed
+
+    def seccomp(*, read_only):
+        assert read_only
+        installed = {"profile": "acceptance", "enforced": True, "read_only": True}
+        if component == "seccomp":
+            installed[field] = value
+        return installed
+
+    monkeypatch.setattr(landlock, "apply_landlock", apply)
+    monkeypatch.setattr(landlock, "apply_acceptance_rlimits", lambda **kw: None)
+    monkeypatch.setattr(landlock, "apply_acceptance_seccomp", seccomp)
+    with pytest.raises(RuntimeError, match="Installed acceptance controls differ"):
+        landlock.main(["--probe-acceptance", "--min-abi", "4", "--read-only", "--workspace", str(tmp_path)])
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux kernel with Landlock LSM")
+def test_complete_locked_library_checks_without_any_writable_grant(tmp_path):
+    library, lock = tmp_path / "library", tmp_path / "lock.json"
+    packages.write_preset_lock("template-forge", lock)
+    assert packages.sync(library, lock)["installed"]
+    abi = landlock.probe_landlock().abi_version
+    assert abi is not None
+    floor = 4 if abi >= 4 else 1
+    source = Path(landlock.__file__).resolve().parents[2]
+    policy = landlock.build_acceptance_policy(
+        tmp_path, extra_readonly_paths=(source, *landlock.executable_readonly_roots(sys.executable)),
+        min_abi=floor, restrict_tcp_network=floor == 4, read_only=True,
+    )
+    assert not policy.writable_paths
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps(policy.to_dict()))
+    script = """
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from ergora.definitions import packages
+try:
+    tempfile.TemporaryDirectory()
+except OSError:
+    pass
+else:
+    raise AssertionError("scratch available")
+result = packages.sync(Path("library"), Path("lock.json"), check=True)
+assert result["status"] == "ready" and not result["installed"] and not result["missing"]
+"""
+    argv = landlock.wrap_command(
+        [sys.executable, "-I", "-B", "-c", script, str(source)], policy, policy_file=policy_file,
+        isolated_python=True, seccomp_profile="acceptance", acceptance_controls=landlock.acceptance_controls(abi, floor, 0),
+    )
+    result = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Requires Linux kernel with Landlock LSM")
+@pytest.mark.parametrize("same_mode", [True, False])
+def test_changed_grants_cannot_earn_exec_ack(tmp_path, same_mode):
+    abi = landlock.probe_landlock().abi_version
+    assert abi is not None
+    floor = 4 if abi >= 4 else 1
+    original = tmp_path / "original"
+    original.mkdir()
+    policy = landlock.build_acceptance_policy(original, min_abi=floor, restrict_tcp_network=floor == 4, read_only=True)
+    policy_file = tmp_path / "policy.json"
+    read, write = os.pipe()
+    argv = landlock.wrap_command(
+        [sys.executable, "-I", "-B", "-c", "print('payload')"], policy, policy_file=policy_file,
+        isolated_python=True, seccomp_profile="acceptance", subreaper=True, ack_fd=write, start_gate_stdin=True,
+        acceptance_controls=landlock.acceptance_controls(abi, floor, 0),
+    )
+    substituted = landlock.build_acceptance_policy(tmp_path, min_abi=floor, restrict_tcp_network=floor == 4, read_only=same_mode)
+    if same_mode:
+        assert policy.writable_paths == substituted.writable_paths == ()
+        assert len(policy.readonly_paths) == len(substituted.readonly_paths) and policy.readonly_paths != substituted.readonly_paths
+    policy_file.write_text(json.dumps(substituted.to_dict()))
+    with os.fdopen(read, "rb") as ack:
+        with os.fdopen(write, "wb"):
+            result = subprocess.run(argv, cwd=tmp_path, capture_output=True, input=b"G", pass_fds=(write,), timeout=10)
+        assert result.returncode != 0 and not result.stdout and b"controls differ" in result.stderr
+        assert ack.read(64).splitlines() == [b"F", b"R"]
+
+
 def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restriction(tmp_path):
     """Acceptance Landlock policy uses minimal RO roots, isolated -I launcher, --chdir, and ABI v4 TCP deny."""
     scratch = tmp_path / "scratch"
@@ -706,7 +832,7 @@ def test_fcntl_filter_launcher_overlap_aggregate_limits_and_subreaper_loss(tmp_p
         scratch,
         extra_readonly_paths=(checkout, *landlock.executable_readonly_roots(sys.executable)),
         min_abi=abi,
-        restrict_tcp_network=False,
+        restrict_tcp_network=abi >= 4,
     )
     pfile = tmp_path / "seccomp-policy.json"
     pfile.write_text(json.dumps(policy.to_dict()), encoding="utf-8")

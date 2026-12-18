@@ -101,14 +101,15 @@ def _accept(run_dir: Path, resolved_ws: Path, changes: _Changes, base_receipt: d
         )}
         capture_context["acceptance_spec"] = dict(request.acceptance_command)
         if previous := request.acceptance_command.get("reused_check"):
+            ws_sandbox.acceptance_profile(request.acceptance_command, measurement_inputs=True)
             if previous["head"] != base_receipt["round_end_head"] or previous["post_head"] != previous["head"]:
                 raise ValueError("Reused measurement differs from captured candidate")
-            acceptance_output = previous, "", ""
+            check, result = previous, None
         else:
-            acceptance_output = ws_acceptance._run_acceptance_command(
+            check, result = ws_acceptance._run_acceptance_command(
                 run_dir, request, resolved_ws, base_receipt["round_end_head"], capture_context,
             )
-        base_receipt["acceptance_check"] = acceptance_output[0]
+        base_receipt["acceptance_check"] = check
         # Refresh post-command status with bounded grace; record failure so reviewers never see stale clean text.
         post_grace = time.monotonic() + ws_manifest._ACCEPTANCE_POST_GRACE_SECONDS
         try:
@@ -126,6 +127,22 @@ def _accept(run_dir: Path, resolved_ws: Path, changes: _Changes, base_receipt: d
         if not post_ok:
             changes.summary.errors.append(f"post-acceptance git status failed: {post_err[:160]}")
             base_receipt["git_observations_ok"] = False
+        out_text = err_text = ""
+        if result is not None:
+            # Only a durable final live status can complete the initial process outcome.
+            status = changes.summary.status[:ws_manifest._MAX_ACCEPTANCE_STATUS_LINES]
+            if not post_ok or status:
+                if check["passed"]:
+                    check["reason"] = "workspace_mutated" if post_ok else "post_status_failed"
+                check.update(passed=False, mutated_workspace=True)
+            capture_context.update(post_acceptance_status_ok=post_ok, git_status_short=status)
+            ws_acceptance._persist_acceptance_outcome(
+                run_dir, result, check["head"], capture_context=capture_context, acceptance_receipt=check,
+            )
+            if check["expose_output"]:
+                out_text = result.out_bytes.decode("utf-8", errors="replace")
+                err_text = result.err_bytes.decode("utf-8", errors="replace")
+        acceptance_output = check, out_text, err_text
         if request.stop_requested is not None and request.stop_requested():
             raise ws_identity.CaptureStoppedError("Stopped after acceptance_command execution")
     else:

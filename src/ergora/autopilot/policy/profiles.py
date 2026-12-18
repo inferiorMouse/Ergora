@@ -1086,7 +1086,8 @@ MAX_ACCEPTANCE_COMMAND_BYTES = 32_768
 def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("acceptance_command must be a mapping")
-    _check_allowed_keys(raw, frozenset({"argv", "timeout_seconds", "isolation", "expose_output"}), "acceptance_command")
+    _check_allowed_keys(raw, frozenset({"argv", "timeout_seconds", "isolation", "expose_output", "read_only_detached"}),
+                        "acceptance_command")
     raw_argv = raw.get("argv")
     if not isinstance(raw_argv, list) or not raw_argv or len(raw_argv) > MAX_ACCEPTANCE_ARGV:
         raise ValueError(f"acceptance_command.argv must be a non-empty list of 1..{MAX_ACCEPTANCE_ARGV} strings")
@@ -1107,7 +1108,11 @@ def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
             f"acceptance_command.isolation must be one of {sorted(VALID_ACCEPTANCE_ISOLATIONS)}"
         )
     expose_output = _require_bool(raw.get("expose_output", False), "acceptance_command.expose_output")
-    normalized = {"argv": argv, "timeout_seconds": timeout, "isolation": isolation, "expose_output": expose_output}
+    read_only = _require_bool(raw.get("read_only_detached", False), "acceptance_command.read_only_detached")
+    if read_only and isolation != "detached-worktree":
+        raise ValueError("acceptance_command.read_only_detached requires isolation: detached-worktree")
+    normalized = {"argv": argv, "timeout_seconds": timeout, "isolation": isolation, "expose_output": expose_output,
+                  "read_only_detached": read_only}
     if len(canonical_json_bytes(normalized)) > MAX_ACCEPTANCE_COMMAND_BYTES:
         raise ValueError(f"acceptance_command exceeds maximum serialized size ({MAX_ACCEPTANCE_COMMAND_BYTES} bytes)")
     return normalized

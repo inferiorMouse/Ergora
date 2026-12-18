@@ -21,11 +21,13 @@ from ergora.autopilot.state._rounds import (
     triage_ready as triage_ready,
 )
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
+from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import evidence_report, graph_contracts
 from ergora.evidence.workspace import evidence_exclusion
+from ergora.identity import sha256
 from ergora.review import findings, ledger, tiering
 from ergora.storage import blobs
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_regular_bytes
@@ -116,14 +118,30 @@ def _verify_acceptance_command_record(
     admitted = record.get("acceptance_command")
     if admitted is not None and not isinstance(admitted, dict):
         raise ValueError("Frozen acceptance-command admission record is malformed")
-    # The verifier pin is derived at admission and covered by the immutable opening witness.
-    original = {key: value for key, value in admitted.items() if key != "verifier_sha256"} if admitted else admitted
-    if configured != original or admission_map.get("acceptance_command") != admitted:
+    if canonical_json_bytes(admission_map.get("acceptance_command")) != canonical_json_bytes(admitted):
         raise ValueError("Configured acceptance_command differs from frozen admission")
     if admitted is not None:
         if admission_map.get("acceptance_command_sha256") != canonical_sha256(admitted):
             raise ValueError("acceptance_command digest differs from frozen admission")
+        # Verify host-derived values against the opening witnesses before comparing operator fields.
+        profile = ws_sandbox.acceptance_profile(admitted, measurement_inputs=grant is not None)
+        capability = record.get("acceptance_capability")
+        floor = admitted.get("min_abi")
+        if (admitted.get("acceptance_profile") != profile or type(floor) is not int or floor not in (1, 4)
+                or (profile == "strict_acceptance" and floor != 4)
+                or ("verifier_sha256" in admitted and not sha256(admitted["verifier_sha256"]))
+                or (profile == "read_only_detached" and "trial_roles" in admission_map)
+                or not isinstance(capability, dict) or capability.get("min_abi") != floor
+                or capability.get("packager_sha256") != admitted.get("packager_sha256")
+                or canonical_json_bytes(capability) != canonical_json_bytes(admission_map.get("execution_capabilities", {}).get(profile))):
+            raise ValueError("Acceptance profile or script pin differs from frozen admission")
+        derived = {"verifier_sha256", "packager_sha256", "acceptance_profile", "min_abi"}
+        original = {key: value for key, value in admitted.items() if key not in derived}
+        if canonical_json_bytes(configured) != canonical_json_bytes(original):
+            raise ValueError("Configured acceptance_command differs from frozen admission")
         return dict(admitted)
+    if configured is not None:
+        raise ValueError("Configured acceptance_command differs from frozen admission")
     if "acceptance_command_sha256" in admission_map:
         raise ValueError("Unexpected acceptance_command_sha256 when no acceptance_command was admitted")
     return None
@@ -153,8 +171,10 @@ def load_admitted_acceptance_command(run_dir: Path, run: dict[str, Any]) -> dict
 
 
 def acceptance_report_matches(report: dict, expected: dict) -> bool:
-    return (not report.get("integrity_errors")
-            and all(key in expected and report.get(key) == expected[key] for key in ("argv", "isolation", "timeout_seconds")))
+    binding = {k: v for k, v in report.items() if k not in ("integrity_errors", "passed", "checks")}
+    return (report.get("integrity_errors") == []
+            and all(key in expected for key in ("argv", "isolation", "timeout_seconds"))
+            and canonical_json_bytes(binding) == canonical_json_bytes(expected))
 
 
 def acceptance_check_row(receipt: dict, path: str, passed: bool) -> dict:
@@ -170,7 +190,8 @@ def acceptance_check_row(receipt: dict, path: str, passed: bool) -> dict:
         "reason": str(acc.get("reason") or ("passed" if passed else "failed")),
         "head": acc.get("head"),
         "isolation": acc.get("isolation"),
-        **{k: acc[k] for k in ("requested_isolation", "effective_isolation", "wall_timed_out", "tree_clean") if k in acc},
+        **{k: acc[k] for k in ("requested_isolation", *ws_acceptance.CONTROL_FIELDS, "wall_timed_out", "tree_clean",
+                              "limit_reason", "packager_sha256", "workspace_sha256", "product_inventory_sha256") if k in acc},
         **evidence_exclusion(acc),
         **({"verifier_sha256": acc["verifier_sha256"]} if "verifier_sha256" in acc else {}),
         **({"measurement_sha256": acc["measurement_ref"]} if passed and acc.get("measurement_ref") else {}),

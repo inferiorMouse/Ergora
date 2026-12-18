@@ -11,6 +11,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256
 from ergora.improvement import template_forge_eval as forge
+from ergora.runtime import landlock
 from ergora.storage import assets, blobs
 from ergora.storage.state import State
 
@@ -37,13 +38,15 @@ def scope(run: dict, writer: dict, command: dict | None) -> dict:
             or capture.get("instance") != path or not node.get("last_run_id")
             or capture.get("agent_run_id") != node["last_run_id"] or not ws_identity.verified_clean(capture)):
         raise ValueError("Missing clean writer capture for this round and attempt")
-    if not command or command["isolation"] != "detached-worktree":
+    if not command or command["isolation"] != "detached-worktree" or "verifier_sha256" in command:
         raise ValueError("A detached-worktree packaging check is required")
-    if not acceptance.producer_acceptance_passed(capture, command, path):
-        if check.get("executed") is True:
-            raise CheckFailed("Detached package acceptance failed")
+    verdict = acceptance.producer_acceptance_verdict(capture, command, path)
+    if verdict == "rejected":
+        raise CheckFailed("Detached package acceptance failed")
+    if verdict != "passed":
         raise ValueError("Detached package acceptance was unavailable")
-    if not sha256(check.get("workspace_sha256")) or not sha256(check.get("product_inventory_sha256")):
+    if (check.get("stdout_truncated") is not False or not sha256(check.get("workspace_sha256"))
+            or not sha256(check.get("product_inventory_sha256"))):
         raise ValueError("Detached acceptance lacks a workspace or product inventory digest")
     return {"run_id": run["run_id"], "round": run["round"], "leaf": path, "attempt": node["last_run_id"],
             "head": capture["round_end_head"], "workspace_sha256": check["workspace_sha256"],
@@ -122,6 +125,11 @@ def evaluate(state: State, run_dir: Path, subject: dict, plan: forge.HostCompari
     if archive is None:
         if plan.runner is None or stop_requested():
             raise ValueError("Counterfactual grader unavailable")
+        # Match HostRunner's independent writable policy before consuming its one reservation.
+        abi = landlock.probe_landlock().abi_version or 0
+        available, reason = landlock.probe_acceptance_sandbox(min_abi=landlock.acceptance_tier(abi), read_only=False)
+        if not available:
+            raise ValueError(f"Counterfactual grader unavailable ({reason})")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if (root / "request.json").exists():
             raise ValueError("Reconcile the original counterfactual reservation before continuing")

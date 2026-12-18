@@ -3091,7 +3091,12 @@ def test_execution_capability_matrix_distinguishes_operations(abi, monkeypatch):
     matrix = tools.execution_capability_matrix()
     assert (matrix["task_mcp_filesystem"]["effective"] != "unavailable") == bool(abi)
     assert (matrix["blackbox_landlock"]["effective"] == "supported") == (abi >= 3)
-    assert (matrix["strict_acceptance"]["effective"] == "unverified") == (abi >= 4)
+    assert matrix["strict_acceptance"]["effective"] == ("unverified" if abi >= 4 else "unavailable")
+    packaging = matrix["read_only_detached"]
+    assert packaging["effective"] == ("unverified" if abi else "unavailable")
+    assert not packaging["installation_probed"]
+    assert packaging["min_abi"] == (4 if abi >= 4 else 1)
+    assert packaging["network"] == ("landlock_tcp+seccomp" if abi >= 4 else "seccomp" if abi else "unavailable")
     assert matrix["workspace_shell"]["effective"] == "advisory"
     assert not any(matrix["resource_limits"]["delegated"].values())
 

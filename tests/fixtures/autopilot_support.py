@@ -50,7 +50,10 @@ class ForgeHost:
         self.arms = {role: forge.StagedArm(role, role, manifest) for role in ("incumbent", "proposed")}
         self.inventory = self.arms["proposed"].digests()["product_inventory"]
         output = json.dumps({"product_inventory": self.inventory})
-        self.command = {"argv": [sys.executable, "-I", "-c", f"print({output!r})"], "isolation": "detached-worktree"}
+        packager = root / "package.py"
+        packager.write_text(f"print({output!r})\n", encoding="utf-8")
+        self.command = {"argv": [sys.executable, "-I", "-B", str(packager)], "isolation": "detached-worktree",
+                        "read_only_detached": True}
         self.key = secrets.token_bytes(32)
         self.requests = []
         self.grader = """import json, sys
@@ -100,7 +103,8 @@ def patch_supported_task_mcp_preflight(
 
 
 def use_host_acceptance_abi(monkeypatch):
-    """Exercise the launcher on ABI 1–3 without qualifying production network isolation."""
+    """Test strict workflow plumbing with simulated v4 receipts and a real, lower-ABI child."""
+    from ergora.autopilot.workspace.execution import sandbox
     from ergora.runtime import landlock
 
     probe = landlock.probe_landlock()
@@ -109,6 +113,8 @@ def use_host_acceptance_abi(monkeypatch):
         return
     probe_sandbox = landlock.probe_acceptance_sandbox
     build = landlock.build_acceptance_policy
+    wrap = landlock.wrap_command
+    controls = sandbox.acceptance_controls
 
     def probe_host(**kwargs):
         return probe_sandbox(**{**kwargs, "min_abi": abi})
@@ -116,8 +122,19 @@ def use_host_acceptance_abi(monkeypatch):
     def build_host(*args, **kwargs):
         return build(*args, **{**kwargs, "min_abi": abi, "restrict_tcp_network": False})
 
+    def wrap_host(argv, policy, **kwargs):
+        # The child still has to attest its actual grants before acknowledging exec.
+        if "acceptance_controls" in kwargs:
+            kwargs["acceptance_controls"] = landlock.acceptance_controls(abi, policy.min_abi, len(policy.writable_paths))
+        return wrap(argv, policy, **kwargs)
+
+    def simulated_controls(profile, observed, grants):
+        return controls(profile, 4 if profile == "strict_acceptance" else observed, grants)
+
     monkeypatch.setattr(landlock, "probe_acceptance_sandbox", probe_host)
     monkeypatch.setattr(landlock, "build_acceptance_policy", build_host)
+    monkeypatch.setattr(landlock, "wrap_command", wrap_host)
+    monkeypatch.setattr(sandbox, "acceptance_controls", simulated_controls)
 
 
 def make_project(tmp_path: Path, project_id: str = "demo-proj", *, notes="Step latency baseline: 420ms.\n") -> tuple[State, Path]:
@@ -431,7 +448,11 @@ def measurement_check(monkeypatch, *, verifier=None, **overrides):
                             profiled=False, paired_samples=[[20, 18], [21, 19]])
             document.update(overrides)
         raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
-        return sandbox._AcceptanceExecResult(0, False, False, 0.1, raw, False, b"", False, None, True, True, True)
+        spec = launch.request.acceptance_command
+        profile = spec["acceptance_profile"]
+        controls = sandbox.acceptance_controls(profile, spec["min_abi"], 1 if profile == "strict_acceptance" else 0)
+        return sandbox._AcceptanceExecResult(0, False, False, 0.1, raw, False, b"", False, None, True, True, True,
+                                             controls=controls)
 
     monkeypatch.setattr(sandbox, "probe_acceptance_host_sandbox", lambda _, **kw: (True, None))
     monkeypatch.setattr(sandbox, "_execute_acceptance_subprocess", measure)
