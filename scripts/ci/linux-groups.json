@@ -85,6 +85,7 @@
       "tests/test_deepseek_backend.py",
       "tests/test_docs_terminal_demos.py",
       "tests/test_job_runners.py",
+      "tests/test_pi_backend.py",
       "tests/test_presets.py",
       "tests/test_processes.py",
       "tests/test_projects_tools.py",

@@ -58,14 +58,14 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 |层|可选实现|实际消费者|
 |---|---|---|
-|盘点 / 规划 / 实现 / 审查及训练提案角色|Codex、Claude Code、自定义协议；实现也可使用 mini-swe-agent|独立调用与可选六阶段桥接|
+|盘点 / 规划 / 实现 / 审查及训练提案角色|Codex、Claude Code、Antigravity CLI、[pi](backends.md#通过-pi-调用-gemini) 和自定义命令。运行 `ergora project role-bindings PROJECT_ID`，可在 `compatible_tools` 中查看各角色的可选后端，例如实现角色可用的 mini-swe-agent。|独立调用与可选六阶段桥接|
 |原生 Kernel 生成|手动、ForgeKernel|本地原生 campaign；独立可信复验另行进行|
 |记忆|SQLite、ReMe HTTP|保存、修订、检索、同步|
 |Skill 候选|手动导入|可信评价与显式采用|
 |资料来源|明确 URL|有界观察、快照与审阅|
 |项目工单|本地手动、GitHub、GitLab|通过 CLI/HTTP 读取来源、冻结快照、显式评论已导出候选；GitHub 可按原生 ID 追加一个已有候选标签|
 
-认证沿用各工具自身的登录或环境变量。配置只保存凭据变量名，不在网页填写密钥。Codex 和 Claude Code 分别选择模型；实现与审查默认均使用 Codex。自定义命令通过 stdin 接收 prompt，以 argv 启动，不经 shell 拼接。已安装、已连通、已认证与通过任务验收是彼此独立的状态。
+认证沿用各工具自身的登录或环境变量。配置只保存凭据变量名，不在网页填写密钥。各角色分别选择模型。pi 需要指定 `provider/model`。实现与审查默认均使用 Codex。自定义命令通过 stdin 接收 prompt，以 argv 启动，不经 shell 拼接。已安装、已连通、已认证与通过任务验收是彼此独立的状态。
 
 ## 有效绑定与运行快照
 

@@ -27,16 +27,7 @@
           "type": "object", "additionalProperties": false,
           "required": ["tool", "model", "effort"],
           "properties": {
-            "tool": {"const": "claude-code"},
-            "model": {"$ref": "#/$defs/non_empty_model"},
-            "effort": {"enum": ["medium", "high", "xhigh", "max"]}
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false,
-          "required": ["tool", "model", "effort"],
-          "properties": {
-            "tool": {"const": "antigravity-cli"},
+            "tool": {"enum": ["claude-code", "antigravity-cli", "pi"]},
             "model": {"$ref": "#/$defs/non_empty_model"},
             "effort": {"enum": ["medium", "high", "xhigh", "max"]}
           }

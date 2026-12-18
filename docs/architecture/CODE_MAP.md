@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `310` files (`120,873` lines)
+- **Tracked Python modules**: `311` files (`121,389` lines)
 - **Packages**: `(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)` (5 files, 90 lines)
@@ -29,10 +29,10 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/runs.py`** (476 lines) — Invoke an admitted Agent, account for time and settle its original result.
   - Public: `run_agent()` (L38), `run_input()` (L184), `run_workspace()` (L270)
 
-## `agents/attempts` (5 files, 2,035 lines)
+## `agents/attempts` (5 files, 2,096 lines)
 
-- **`src/ergora/agents/attempts/invocation.py`** (1136 lines) — Agent capabilities and native invocations, independent of workflow templates.
-  - Public: `validate_stage_timing()` (L147), `write_stage_timing()` (L163), `build_pre_launch_stage_timing()` (L170), `binding_for()` (L889), `validate_binding()` (L895), `executable()` (L899), ... (+3 more)
+- **`src/ergora/agents/attempts/invocation.py`** (1197 lines) — Agent capabilities and native invocations, independent of workflow templates.
+  - Public: `validate_stage_timing()` (L149), `write_stage_timing()` (L165), `build_pre_launch_stage_timing()` (L172), `binding_for()` (L930), `validate_binding()` (L936), `executable()` (L940), ... (+4 more)
 - **`src/ergora/agents/attempts/report_sources.py`** (99 lines) — Rebuild report provenance from the original prompt and its authenticated read grants.
   - Public: `assess()` (L61), `project_observation()` (L76)
 - **`src/ergora/agents/attempts/run_admission.py`** (287 lines) — Prepare role input and validate composition permissions, backend binding and workspace.
@@ -42,11 +42,11 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/attempts/run_records.py`** (157 lines) — Publish native attempt artifacts, durable session packets and interrupted outcomes.
   - Public: `attempt_artifact_paths()` (L34), `record_interrupted_attempt()` (L120)
 
-## `agents/backend_adapters` (11 files, 4,421 lines)
+## `agents/backend_adapters` (12 files, 4,864 lines)
 
 - **`src/ergora/agents/backend_adapters/antigravity.py`** (1637 lines) — Antigravity CLI and restricted invocation policy.
   - Public: `cleanup_workspace_scratch_dir()` (L656), `class ReadonlyToolAudit` (L1001), `class AntigravityBackend` (L1060)
-- **`src/ergora/agents/backend_adapters/base.py`** (350 lines) — Shared native Agent backend invocation contract.
+- **`src/ergora/agents/backend_adapters/base.py`** (354 lines) — Shared native Agent backend invocation contract.
   - Public: `class ProgressEvent` (L23), `class TokenUsage` (L34), `class ProviderMetrics` (L50), `class AdapterTelemetry` (L91), `token()` (L101), `complete_sum()` (L107), ... (+6 more)
 - **`src/ergora/agents/backend_adapters/claude.py`** (165 lines) — Claude Code commands and structured result decoding.
   - Public: `class ClaudeCodeBackend` (L41)
@@ -62,10 +62,12 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `read_events()` (L14), `transcript_events()` (L21), `headless_turn()` (L35), `check_headless_cwd()` (L55), `class HeadlessCliBackend` (L60)
 - **`src/ergora/agents/backend_adapters/miniswe.py`** (57 lines) — Native mini-swe-agent driver commands.
   - Public: `class MiniSweBackend` (L14)
+- **`src/ergora/agents/backend_adapters/pi.py`** (438 lines) — Native pi JSONL invocations with scoped, direct Task MCP tools.
+  - Public: `class PiBackend` (L234)
 - **`src/ergora/agents/backend_adapters/quota.py`** (478 lines) — Narrow explicit provider quota / usage-limit / rate-limit failure classifier.
   - Public: `sanitize_excerpt()` (L167), `read_bounded_tail()` (L198), `read_bounded_file()` (L218), `iter_json_lines()` (L234), `match_quota_text()` (L289), `has_diagnostic_payload()` (L317), ... (+2 more)
-- **`src/ergora/agents/backend_adapters/registry.py`** (100 lines) — Resolve registered Agent tools to their native backend implementations.
-  - Public: `supported_modes()` (L21), `enrich_model_catalog()` (L30), `supports_mode()` (L36), `scoped_mode()` (L41), `for_binding()` (L64), `effective_leaf_binding()` (L75), ... (+1 more)
+- **`src/ergora/agents/backend_adapters/registry.py`** (101 lines) — Resolve registered Agent tools to their native backend implementations.
+  - Public: `supported_modes()` (L22), `enrich_model_catalog()` (L31), `supports_mode()` (L37), `scoped_mode()` (L42), `for_binding()` (L65), `effective_leaf_binding()` (L76), ... (+1 more)
 
 ## `agents/checks` (3 files, 754 lines)
 
@@ -366,7 +368,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/autopilot/workspace/receipts/seal.py`** (520 lines) — Publish sealed captures, recover interrupted outcomes and verify receipts.
   - Public: `class CaptureExpectations` (L375), `recover_and_load_round_capture()` (L403), `inspect_round_capture_readonly()` (L413), `load_verified_round_capture()` (L434), `verify_saved_workspace_capture_matches()` (L498)
 
-## `configuration` (10 files, 2,314 lines)
+## `configuration` (10 files, 2,326 lines)
 
 - **`src/ergora/configuration/bindings.py`** (137 lines) — Validate project layer bindings using their component and domain contracts.
   - Public: `validate_agent_binding()` (L26), `validate_kernel_binding()` (L48), `validate_tracker_binding()` (L61), `development_snapshot()` (L88), `validate_binding()` (L114)
@@ -382,8 +384,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `publication_files()` (L118), `published_project()` (L150), `publication_identity()` (L198), `register()` (L387), `preview_import()` (L480), `apply_import()` (L485), ... (+2 more)
 - **`src/ergora/configuration/role_contracts.py`** (14 lines) — Role requirements for project registrations and standalone agent runs.
   - Public: `agent_contract()` (L10)
-- **`src/ergora/configuration/routing.py`** (432 lines) — Multi-agent backend & model routing matrix, previews, and atomic switching.
-  - Public: `model_family()` (L80), `model_catalog()` (L93), `template_roles()` (L108), `apply_tool_effort()` (L118), `parse_tool_kv()` (L132), `parse_role_spec()` (L145), ... (+6 more)
+- **`src/ergora/configuration/routing.py`** (444 lines) — Multi-agent backend & model routing matrix, previews, and atomic switching.
+  - Public: `model_family()` (L86), `model_catalog()` (L99), `template_roles()` (L114), `apply_tool_effort()` (L124), `parse_tool_kv()` (L138), `parse_role_spec()` (L151), ... (+6 more)
 - **`src/ergora/configuration/validation.py`** (308 lines) — Shared JSON structures; domain checks and content identities stay with their owners.
   - Public: `validate()` (L304)
 - **`src/ergora/configuration/verification.py`** (195 lines) — Registration-owned fixed CPU verification check declarations and snapshots.

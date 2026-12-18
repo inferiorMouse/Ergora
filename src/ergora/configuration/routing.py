@@ -62,6 +62,12 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         supports_model=True,
         suggested_models=[_DEFAULT_ANTIGRAVITY_MODEL, "gemini-2.5-pro", "gemini-2.5-flash"],
     ),
+    "pi": _model_catalog_entry(
+        "pi",
+        provider_family="multi",
+        supports_model=True,
+        suggested_models=components.COMPONENTS["pi"]["configuration"]["properties"]["model"]["examples"],
+    ),
     "deepseek-cli": _model_catalog_entry(
         "deepseek-cli",
         provider_family="deepseek",
@@ -150,15 +156,21 @@ def parse_role_spec(spec: str) -> tuple[str, dict[str, Any]]:
     role = role.strip()
     if role not in components.ROLE_CAPABILITIES:
         raise ValueError(f"Unknown agent role: {role!r}; choices: {sorted(components.ROLE_CAPABILITIES)}")
-    parts = raw_target.split(":", 2)
-    tool = parts[0].strip()
+    raw_tool, _, target = raw_target.partition(":")
+    tool = raw_tool.strip()
     if not tool:
         raise ValueError(f"Missing backend tool in role specification: {spec!r}")
     binding: dict[str, Any] = {"tool": tool}
-    if len(parts) >= 2 and parts[1].strip():
-        binding["model"] = parts[1].strip()
-    if len(parts) == 3 and parts[2].strip():
-        binding = apply_tool_effort(binding, parts[2].strip())
+    model, _, effort = target.partition(":")
+    if tool == "pi" and effort:
+        # Custom pi IDs can include a colon, e.g. a router's ":free" model variant.
+        model, _, effort = target.rpartition(":")
+        if effort.strip() and effort.strip() not in MODEL_CATALOG[tool]["effort_choices"]:
+            model, effort = target, ""
+    if model.strip():
+        binding["model"] = model.strip()
+    if effort.strip():
+        binding = apply_tool_effort(binding, effort.strip())
     layer_bindings.validate_agent_binding(role, binding)
     return role, binding
 

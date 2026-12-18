@@ -310,6 +310,71 @@
         "url": "https://code.claude.com/docs/en/setup"
       }
     },
+    "pi": {
+      "kind": "agent",
+      "implementation": "pi",
+      "layers": [],
+      "capabilities": [
+        "baseline-inspection",
+        "experiment-design",
+        "independent-candidate-review",
+        "kernel-generation",
+        "performance-analysis",
+        "plan-write",
+        "repository-read",
+        "scoped-code-write",
+        "test-execution"
+      ],
+      "operations": {
+        "*": [
+          "agent.run",
+          "composition.run-input"
+        ]
+      },
+      "platforms": [],
+      "probe": "agent",
+      "configuration": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "const": "pi"
+          },
+          "model": {
+            "type": "string",
+            "title": "pi 模型 ID（provider/model）",
+            "pattern": "^(?!-)[^/\\s\\u0000]+/(?![-/])[^\\s\\u0000]+$",
+            "examples": [
+              "google-ai-ultra/gemini-4-neon",
+              "google-ai-ultra/gemini-4-carbon",
+              "google-ai-ultra/gemini-4-hydrogen",
+              "google-ai-ultra/gemini-3.5-flash-lite"
+            ]
+          },
+          "effort": {
+            "type": "string",
+            "title": "推理强度（按所选模型支持）",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "x-ergora-empty-label": "使用 pi 原有推理设置"
+          }
+        },
+        "required": [
+          "tool",
+          "model"
+        ],
+        "additionalProperties": false
+      },
+      "note": "使用 pi 的原生认证。只读组合调用仅载入认证和模型配置，禁用项目上下文与用户扩展。",
+      "installation": {
+        "kind": "external",
+        "url": "https://pi.dev/"
+      }
+    },
     "mini-swe-agent": {
       "kind": "agent",
       "implementation": "mini-swe-agent",

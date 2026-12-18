@@ -26,7 +26,7 @@ ergora run agent output my-project RUN_ID
 
 ### Set reasoning effort for each Agent
 
-Add `reasoning_effort` to a Codex binding or `effort` to a Claude Code or Antigravity CLI binding. For example, use one of these bindings.
+Add `reasoning_effort` to a Codex binding or `effort` to a Claude Code, Antigravity CLI or pi binding. For example, use one of these bindings.
 
 ```json
 {"tool":"codex","model":"YOUR_MODEL_ID","reasoning_effort":"high"}
@@ -46,9 +46,33 @@ Antigravity CLI 1.5.22 and Claude Code 2.1.312 list `low/medium/high/xhigh/max` 
 
 See [official Codex configuration](https://developers.openai.com/codex/config-reference/), [Claude CLI flags](https://code.claude.com/docs/en/cli-reference#cli-flags) and [Claude model configuration](https://code.claude.com/docs/en/model-config). Binding validation refuses unsupported fields. Whether an accepted field works at the model still needs an actual invocation.
 
+### Run Gemini through pi
+
+Install [pi](https://pi.dev/) on the service PATH and configure the provider with `/login` in pi or its environment credentials. Ergora invokes `pi` directly. The binding requires a `provider/model` ID and accepts custom models.
+
+```json
+{"tool":"pi","model":"google-ai-ultra/gemini-4-neon","effort":"xhigh"}
+```
+
+With `project bind-roles --set`, `reviewer=pi:provider/org/model:free:high` selects `provider/org/model:free` at `high`. Use a JSON binding to disambiguate a model ID that ends with an effort name.
+
+To switch a prepared reviewer from Antigravity, check the route before calling `run-input` with the same options.
+
+```sh
+ergora workflow check-input demo ./review-input --mode task-mcp \
+  --backend pi --model google-ai-ultra/gemini-4-neon --effort xhigh \
+  --allow-provider-switch --backend-reason "Use the configured pi provider"
+```
+
+The reviewer’s original minimum still applies. An `xhigh` floor excludes `high`. Ergora passes optional `effort` as `--thinking` and checks the provider, model and requested level on completed assistant turns. Some models limit the supported levels. A silent change by pi fails validation.
+
+For each call, Ergora stages only the available `auth.json` and `models.json` from `PI_CODING_AGENT_DIR` (default `~/.pi/agent`) in a private temporary directory and removes it after the call. pi's automatic context, Skill and extension discovery are disabled. The system prompt carries the result schema so the user message stays unchanged.
+
+`text-only` and `task-mcp` run in an empty working directory. Only `task-mcp` exposes the frozen tools. Ergora limits their responses to 20 KiB for pi 1.10.0 and verifies the read content delivered to the model. In `native`, implementers use pi’s workspace tools and read-only roles receive `read,grep,find,ls` with MCP disabled. pi records the workspace path in native session events. Use a neutral checkout path for shareable evidence. pi does not support `workspace-task-mcp`.
+
 ### Current configuration evidence and pending capabilities
 
-The frozen binding records the requested effort. The native arguments record what Ergora sent, using `-c model_reasoning_effort=...` for Codex and `--effort` for Claude and Antigravity. Applied effort remains unknown unless reported by the native CLI or service. Process success and structured output establish completion and result shape.
+The frozen binding records the requested effort. The native arguments record what Ergora sent, using `-c model_reasoning_effort=...` for Codex, `--effort` for Claude and Antigravity, and `--thinking` for pi. Applied effort remains unknown unless reported by the native CLI or service. Process success and structured output establish completion and result shape.
 
 Codex retains the original result schema for local validation. For a local bounded-array reference with only a `minItems` sibling, the backend can expand the complete array definition and conjoin its lower bounds in a separate native schema. Item, upper-bound, uniqueness and object constraints remain intact. Unsafe expansion fails before starting the CLI with the schema location and reason; unrelated schemas keep their existing behavior. This conversion does not establish provider support for every remaining keyword or model, and a provider rejection does not trigger a retry or a weaker schema.
 
@@ -140,7 +164,7 @@ To reuse the existing `command` driver, add a packaged component with `implement
 
 Forms currently support string, number, integer, array and enum. `x-ergora-*` fields supply only form enum labels, platform defaults, project task-queue defaults and input steps. Descriptions are not injected into saved bindings/run snapshots and do not change Agent runtime defaults. Core structural validation uses the same configuration JSON Schema; business owners retain role, path, URL and trusted-gate checks. See [contracts and identities](../architecture/contracts/formats.md) for types, error paths and compatibility. The catalog loads no user Python plugins or key values.
 
-Claude Code and Antigravity CLI support `text-only` and `task-mcp` for independent composition leaves. Task MCP reads only the selected leaf's and ancestors' fixed resources, mounted external artifacts, and any frozen repository view. Claude uses bare-mode authentication, while Antigravity confines the subprocess with Linux Landlock. [Fixed attachments through task MCP](../definitions/workflows/leaf-calls.md#read-fixed-attachments-through-task-mcp)
+The `model_catalog` in `ergora project role-bindings PROJECT_ID` lists supported invocation modes, including `text-only` and `task-mcp` for pi. Task MCP reads only the selected leaf's and ancestors' fixed resources, mounted external artifacts, and any frozen repository view. Claude uses bare-mode authentication, while Antigravity confines the subprocess with Linux Landlock. [Fixed attachments through task MCP](../definitions/workflows/leaf-calls.md#read-fixed-attachments-through-task-mcp)
 
 Before independent composition calls, use `workflow check-input` to inspect [capabilities and permission chains](../definitions/workflows/leaf-calls.md#inspect-capabilities-and-permissions-before-invocation). The report combines current backend contracts with original admission. The actual call repeats admission and saves a policy with the same structure. A new restricted backend must implement `composition_policy` for its mode.
 

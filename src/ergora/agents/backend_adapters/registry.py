@@ -11,11 +11,12 @@ from ergora.agents.backend_adapters.codex import CodexBackend
 from ergora.agents.backend_adapters.command import CommandBackend
 from ergora.agents.backend_adapters.deepseek import DeepSeekCliBackend, DeepSeekHarnessBackend
 from ergora.agents.backend_adapters.miniswe import MiniSweBackend
+from ergora.agents.backend_adapters.pi import PiBackend
 from ergora.configuration import catalog as components
 
 _BACKENDS = {"codex": CodexBackend, "claude-code": ClaudeCodeBackend,
              "mini-swe-agent": MiniSweBackend, "deepseek-harness": DeepSeekHarnessBackend, "command": CommandBackend,
-             "antigravity-cli": AntigravityBackend, "deepseek-cli": DeepSeekCliBackend}
+             "antigravity-cli": AntigravityBackend, "deepseek-cli": DeepSeekCliBackend, "pi": PiBackend}
 
 
 def supported_modes(tool: str) -> tuple[str, ...]:

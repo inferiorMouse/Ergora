@@ -26,7 +26,7 @@ ergora run agent output my-project RUN_ID
 
 ### 为每个 Agent 设置思考强度
 
-Codex 的绑定可添加 `reasoning_effort`，Claude Code 或 Antigravity CLI 的绑定可添加 `effort`。以下是两个绑定示例。
+Codex 的绑定可添加 `reasoning_effort`，Claude Code、Antigravity CLI 或 pi 的绑定可添加 `effort`。以下是两个绑定示例。
 
 ```json
 {"tool":"codex","model":"YOUR_MODEL_ID","reasoning_effort":"high"}
@@ -46,9 +46,33 @@ Antigravity CLI 1.5.22 与 Claude Code 2.1.312 的帮助均列出 `low/medium/hi
 
 参数说明见 [Codex 官方配置](https://developers.openai.com/codex/config-reference/)、[Claude CLI 参数](https://code.claude.com/docs/en/cli-reference#cli-flags) 和 [Claude 模型配置](https://code.claude.com/docs/en/model-config)。绑定校验会拒绝不支持的字段；已接受字段在模型端能否工作，仍需通过实际调用确认。
 
+### 通过 pi 调用 Gemini
+
+在服务的 PATH 中安装 [pi](https://pi.dev/)，在 pi 中用 `/login` 登录，或配置提供方的环境凭据。Ergora 直接调用 `pi`。绑定必须指定 `provider/model`，也可使用自定义模型。
+
+```json
+{"tool":"pi","model":"google-ai-ultra/gemini-4-neon","effort":"xhigh"}
+```
+
+在 `project bind-roles --set` 中，`reviewer=pi:provider/org/model:free:high` 选择 `provider/org/model:free`，强度为 `high`。如果模型 ID 本身以强度名结尾，可用 JSON 绑定消除歧义。
+
+将已准备好的审查节点从 Antigravity 切换到 pi 时，先检查路由，再用相同选项调用 `run-input`。
+
+```sh
+ergora workflow check-input demo ./review-input --mode task-mcp \
+  --backend pi --model google-ai-ultra/gemini-4-neon --effort xhigh \
+  --allow-provider-switch --backend-reason "使用已配置的 pi 提供方"
+```
+
+原有的最低强度仍然生效。要求 `xhigh` 的节点不能使用 `high`。Ergora 将可选的 `effort` 传给 `--thinking`，并逐轮核对助手完成消息中的提供方、模型与指定强度。部分模型支持的档位有限，pi 自动改档时校验会失败。
+
+每次调用时，Ergora 只从 `PI_CODING_AGENT_DIR`（默认 `~/.pi/agent`）复制已有的 `auth.json` 和 `models.json` 到私有临时目录，调用结束后删除该目录。pi 不会自动加载上下文文件、Skill 或用户扩展。结果 schema 随系统提示单独发送，用户消息保持原样。
+
+`text-only` 和 `task-mcp` 使用空的临时工作目录，只有 `task-mcp` 暴露冻结的工具。针对 pi 1.10.0，Ergora 将单次工具响应限制为 20 KiB，并核验模型收到的读取内容。在 `native` 模式下，实施者使用 pi 的工作区工具，只读角色仅能使用 `read,grep,find,ls`，且禁用 MCP。pi 会在原生会话事件中记录工作区路径。需要分享证据时，请使用不含个人信息的仓库路径。pi 不支持 `workspace-task-mcp`。
+
 ### 当前配置证据与待交付能力
 
-冻结绑定记录请求强度。原生参数记录 Ergora 发送的值，Codex 使用 `-c model_reasoning_effort=...`，Claude 和 Antigravity 使用 `--effort`。只有原生 CLI 或服务报告的值才能认定为实际强度，否则保持未知。进程成功与结构化输出分别证明调用完成和结果结构。
+冻结绑定记录请求强度。原生参数记录 Ergora 发送的值，Codex 使用 `-c model_reasoning_effort=...`，Claude 和 Antigravity 使用 `--effort`，pi 使用 `--thinking`。只有原生 CLI 或服务报告的值才能认定为实际强度，否则保持未知。进程成功与结构化输出分别证明调用完成和结果结构。
 
 Codex 保留原始结果 schema 用于本地校验。对于仅带 `minItems` 同级关键字的本地有界数组引用，后端可在单独的原生 schema 中展开完整数组定义并合并其下界约束，同时保留元素、上界、唯一性与对象约束。不安全的展开会在启动 CLI 前失败并给出 schema 位置和原因；无关 schema 保持既有行为。该转换不证明 provider 支持其余所有关键字或模型，provider 拒绝也不会触发重试或降级 schema。
 
@@ -140,7 +164,7 @@ DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生
 
 表单目前支持 string、number、integer、array 和 enum。`x-ergora-*` 字段仅提供表单枚举标签、平台默认值、项目 task queue 默认值与输入步长。描述不会注入已保存绑定或运行快照，也不改变 Agent 运行时默认值。核心使用同一配置 JSON Schema 进行结构校验，既有角色、路径、URL 和可信门禁继续由业务所有者负责；具体类型、错误路径及兼容规则见[结构化格式合同](../architecture/contracts/formats.md)。目录不加载用户 Python 插件，也不保存密钥值。
 
-Claude Code 与 Antigravity CLI 的独立组合叶均支持 `text-only` 和 `task-mcp`。任务 MCP 仅读取所选叶及其祖先的固定资源、挂载的外部制品与冻结仓库视图；Claude 使用 bare 模式认证，Antigravity 通过 Linux Landlock 隔离进程。[通过任务 MCP 读取固定附件](../definitions/workflows/leaf-calls.md#通过任务-mcp-读取固定附件)
+运行 `ergora project role-bindings PROJECT_ID`，可在 `model_catalog` 中查看各后端支持的调用模式，包括 pi 的 `text-only` 和 `task-mcp`。任务 MCP 仅读取所选叶及其祖先的固定资源、挂载的外部制品与冻结仓库视图；Claude 使用 bare 模式认证，Antigravity 通过 Linux Landlock 隔离进程。[通过任务 MCP 读取固定附件](../definitions/workflows/leaf-calls.md#通过任务-mcp-读取固定附件)
 
 独立组合调用前可用 `workflow check-input` 检查[能力与权限链](../definitions/workflows/leaf-calls.md#调用前查看能力与权限)。报告结合当前后端合同与原准入规则生成。实际调用会重复准入检查并保存相同结构的 policy。新增受限后端必须为对应模式实现 `composition_policy`。
 

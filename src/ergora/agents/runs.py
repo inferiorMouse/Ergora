@@ -69,11 +69,11 @@ def run_agent(state: State, project_id: str, role: str, prompt: str, timeout: in
         document.update(agents.invoke(document['binding'], role, prepared, cwd, output, timeout, schema,
                                       codex_config=codex_config))
     except (OSError, ValueError) as error:
-        document.update(status='failed', error=str(error))
+        document.update(status='failed', error=agents.invocation_error(error))
         run_records._record_pre_launch_stage_timing(document, output, 'native', error_kind=type(error).__name__)
     except BaseException as error:
         escaping = error
-        document.update(status='unknown' if invocation_entered else 'failed', error=f'{type(error).__name__}: {error}')
+        document.update(status='unknown' if invocation_entered else 'failed', error=f'{type(error).__name__}: {agents.invocation_error(error)}')
         raise
     finally:
         with run_records._preserve_escaping_error(escaping, 'Could not store original Agent outcome'):
@@ -438,7 +438,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
     except (OSError, ValueError) as error:
         # A provider completion followed by an unreadable audit or result is indeterminate.
         uncertain = invocation_entered and document.get("status") == "succeeded"
-        document.update(status="unknown" if uncertain else "failed", error=str(error))
+        document.update(status="unknown" if uncertain else "failed", error=agents.invocation_error(error))
         if not uncertain:
             run_records._record_pre_launch_stage_timing(document, output, mode, error_kind=type(error).__name__)
     except BaseException as error:
@@ -448,7 +448,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             run_records._record_pre_launch_stage_timing(document, output, mode)
         else:
             escaping = error
-            document.update(status='unknown' if invocation_entered else 'failed', error=f'{type(error).__name__}: {error}')
+            document.update(status='unknown' if invocation_entered else 'failed', error=f'{type(error).__name__}: {agents.invocation_error(error)}')
             raise
     finally:
         if not invocation_entered:

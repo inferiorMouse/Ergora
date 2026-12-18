@@ -58,14 +58,14 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 |Layer|Available implementations|Actual consumers|
 |---|---|---|
-|Inventory / planning / implementation / review and training proposal roles|Codex, Claude Code, custom protocol; implementation can also use mini-swe-agent|Standalone invocations and the optional six-stage bridge|
+|Inventory / planning / implementation / review and training proposal roles|Codex, Claude Code, Antigravity CLI, [pi](backends.md#run-gemini-through-pi) and custom commands. See `compatible_tools` in `ergora project role-bindings PROJECT_ID` for role-specific options such as mini-swe-agent for implementation.|Standalone invocations and the optional six-stage bridge|
 |Native kernel generation|Manual, ForgeKernel|Local native campaigns; independent trusted revalidation is separate|
 |Memory|SQLite, ReMe HTTP|Save, revise, retrieve, synchronize|
 |Skill candidates|Manual import|Trusted evaluation and explicit adoption|
 |Source material|Explicit URL|Bounded observation, snapshots and review|
 |Project issues|Local manual, GitHub, GitLab|Read sources through CLI/HTTP, freeze snapshots, explicitly comment on exported candidates; GitHub can add one existing candidate label by native ID|
 
-Authenticate using each tool's login or environment variables. Configuration stores only credential variable names; do not enter secrets on the page. Select models separately for Codex and Claude Code; both implementation and review default to Codex. Custom commands receive prompts on stdin and start through argv, without shell concatenation. Installed, connected, authenticated and accepted through a task are distinct states.
+Authenticate using each tool's login or environment variables. Configuration stores only credential variable names; do not enter secrets on the page. Select the model for each role separately. pi requires a `provider/model` ID. Implementation and review default to Codex. Custom commands receive prompts on stdin and start through argv, without shell concatenation. Installed, connected, authenticated and accepted through a task are distinct states.
 
 ## Effective bindings and run snapshots
 

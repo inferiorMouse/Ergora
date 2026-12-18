@@ -22,6 +22,7 @@ from ergora.agents.backend_adapters.base import (
     ProgressKind,
     TerminationReason,
 )
+from ergora.agents.backend_adapters.pi import TASK_PREFIX as _PI_TASK_PREFIX
 from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, classify_provider_quota_failure
 from ergora.configuration import bindings as layer_bindings
 from ergora.configuration import catalog as components
@@ -53,10 +54,11 @@ _STAGE_TIMING_TOP_KEYS = frozenset({
     "terminal_stage", "terminal_error", "error_reference", "stages", "events",
 })
 _STAGE_TIMING_SOURCES = frozenset({"live_stream", "post_run_fallback", "pre_launch"})
-_PROTOCOL_BACKENDS = frozenset({"codex", "claude-code", "antigravity-cli", "deepseek-cli"})
+_PROTOCOL_BACKENDS = frozenset({"codex", "claude-code", "antigravity-cli", "deepseek-cli", "pi"})
 _MAX_EVENT_LINE_BYTES = 1_048_576
 _MAX_TOKEN_CHARS = 128
 _MAX_TRACKED_READS = 1024
+_CLEANUP_WARNING = "Agent invocation scratch cleanup is unconfirmed"
 _CODEX_READ_TOOLS = frozenset({"read", "read_mcp_resource", "read_file"})
 _CODEX_ROUTING_FAILURE = "workspace routing discovery failed"
 _CLAUDE_READ_TOOLS = frozenset({"mcp__ergora_task__read", "Read"})
@@ -494,6 +496,8 @@ class _StageTimingTracker:
             self._observe_antigravity_event(event, stamp)
         elif self.backend == "deepseek-cli":
             self._observe_deepseek_event(event, stamp)
+        elif self.backend == "pi":
+            self._observe_pi_event(event, stamp)
         if self.progress and stamp[1] is not None:
             self.progress.provider_event(event, (self.successful_reads, self.successful_lists, self.failed_reads))
 
@@ -592,6 +596,43 @@ class _StageTimingTracker:
                 self.failed_reads += 1
             else:
                 self._record_read_completion({"server": server, "tool": tool, "item_id": item_id}, stamp)
+
+    def _observe_pi_event(self, event: dict[str, Any], stamp: _Stamp) -> None:
+        kind = event.get("type")
+        if kind in ("agent_start", "turn_start"):
+            self._record_first_model_event(kind, stamp, turn_started=kind == "turn_start")
+        elif kind == "message_end":
+            message = event.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                if message.get("stopReason") in ("stop", "toolUse"):
+                    self.non_error_model_items += 1
+                    self.terminal_error_event = None
+                else:
+                    self.terminal_error_event = "message_end"
+        elif kind == "agent_settled":
+            self.terminal_event = {"type": kind, "at": stamp[0], "offset_seconds": stamp[1],
+                                   "sequence_index": self.event_sequence}
+            if event.get("aborted") is not False:
+                self.terminal_error_event = kind
+        elif kind in ("tool_execution_start", "tool_execution_end") and self.mode != "text-only":
+            name, call = event.get("toolName"), _safe_token(event.get("toolCallId"))
+            task = self.mode == "task-mcp"
+            if call is None:
+                return
+            if task and name == _PI_TASK_PREFIX + "list" and kind == "tool_execution_end" and event.get("isError") is False:
+                self.successful_lists += 1
+            if name != (_PI_TASK_PREFIX + "read" if task else "read"):
+                return
+            if kind == "tool_execution_start":
+                if len(self._in_progress_reads) < _MAX_TRACKED_READS:
+                    self._in_progress_reads.add(call)
+            else:
+                self._in_progress_reads.discard(call)
+                if event.get("isError") is False:
+                    server = "ergora_task" if task else "pi"
+                    self._record_read_completion({"server": server, "tool": "read", "item_id": call}, stamp)
+                else:
+                    self.failed_reads += 1
 
     def _observe_claude_event(self, event: dict[str, Any], stamp: _Stamp) -> None:
         kind = _safe_token(event.get("type"))
@@ -904,11 +945,26 @@ def available(binding: dict, cwd: Path) -> bool:
     return agent_backends.for_binding(binding).available(cwd)
 
 
-def _cleanup_invocation(backend: AgentBackend, request: Invocation) -> None:
+def invocation_error(error: BaseException) -> str:
+    """Keep our cleanup warning in the receipt without copying arbitrary exception notes."""
+    if _CLEANUP_WARNING in getattr(error, "__notes__", ()):
+        return f"{error}\n{_CLEANUP_WARNING}"
+    return str(error)
+
+
+def _cleanup_invocation(backend: AgentBackend, request: Invocation, outcome: dict | None) -> None:
+    escaping = sys.exception()
     try:
         backend.cleanup_invocation(request)
     except Exception:
-        return
+        # Keep the provider outcome and any original exception. Scratch can contain credentials.
+        if outcome is not None:
+            if outcome["status"] == "succeeded":
+                outcome["status"] = "unknown"
+            previous = outcome.get("error")
+            outcome["error"] = f"{previous}\n{_CLEANUP_WARNING}" if previous else _CLEANUP_WARNING
+        elif escaping is not None:
+            escaping.add_note(_CLEANUP_WARNING)
 
 
 def _apply_quota_classification(
@@ -941,8 +997,10 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
            on_progress: Callable[[ProgressEvent], None] | None = None) -> dict:
     """Invoke the selected backend. Live progress subscribers run synchronously and must return promptly."""
     validate_binding(role, binding, formal=bool(schema))
-    backend = agent_backends.for_binding(binding, {"codex": {
-        "arguments": codex_options, "executable": codex_bin, "config": codex_config}})
+    backend = agent_backends.for_binding(binding, {
+        "codex": {"arguments": codex_options, "executable": codex_bin, "config": codex_config},
+        "pi": {"env": env},
+    })
     if session is None:
         backend.check_invocation()
     else:
@@ -958,8 +1016,9 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
     if binding.get("reasoning_effort") == "persistent" and inactivity_timeout is None and not supervised:
         inactivity_timeout = timeout
     request = Invocation(role, prompt, cwd, protocol, timeout, schema, mode, task_mcp, session)
+    outcome = None
     try:
-        return _invoke_body(
+        outcome = _invoke_body(
             binding,
             backend,
             request,
@@ -969,8 +1028,9 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
                 payload_executable, allow_omitted_response, inactivity_timeout, on_progress,
             ),
         )
+        return outcome
     finally:
-        _cleanup_invocation(backend, request)
+        _cleanup_invocation(backend, request, outcome)
 
 
 def _termination_reason(document: dict, policy_stop: bool) -> TerminationReason:
@@ -1020,8 +1080,8 @@ def _invoke_body(
     request: Invocation,
     options: tuple[Any, ...],
 ) -> dict:
-    cwd, protocol, timeout, schema, mode, session = (
-        request.cwd, request.protocol, request.timeout, request.schema, request.mode, request.session,
+    protocol, timeout, schema, mode, session = (
+        request.protocol, request.timeout, request.schema, request.mode, request.session,
     )
     (
         output, env, supervised, lock_fd, stop_requested, record_lifecycle,
@@ -1029,6 +1089,7 @@ def _invoke_body(
         payload_executable, allow_omitted_response, inactivity_timeout, on_progress,
     ) = options
     argv, stdin = backend.command(request)
+    cwd = backend.invocation_cwd(request)
     if launch_prefix is not None:
         if session is None or on_start is None or payload_executable is None:
             raise ValueError('Protected launch requires one original native continuation and its payload witness')

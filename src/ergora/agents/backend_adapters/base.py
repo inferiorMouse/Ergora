@@ -248,6 +248,10 @@ class AgentBackend(ABC):
     def command(self, request: Invocation) -> tuple[list[str], str]:
         """Prepare the native command and stdin in an existing protocol directory."""
 
+    def invocation_cwd(self, request: Invocation) -> Path:
+        """Return the working directory prepared for the native command."""
+        return request.cwd
+
     def read_result(self, output: Path, request: Invocation) -> dict:
         return json.loads((output / "stdout.txt").read_text(encoding="utf-8"))
 
