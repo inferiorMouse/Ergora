@@ -709,6 +709,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
                 run,
                 leaf,
                 extra_grants=(spilled_upstream, workspace_artifacts),
+                attempt_run_id=run_id,
                 verify=bool(spilled_upstream or workspace_artifacts),
             )
         except (OSError, ValueError) as error:

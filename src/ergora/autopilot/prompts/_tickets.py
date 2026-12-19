@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -471,8 +472,8 @@ def _mark_reserved_leaf(
     node["last_run_id"] = entry["agent_run_id"]
     if run["admission"].get("measurement_contract") and _views.receives_trial_ledger(run, leaf):
         run.setdefault("trial_openings", {})[entry["agent_run_id"]] = _rounds.trial_opening(run)
-    if pointers := node.get("sibling_pointers"):
-        run.setdefault("dispatched_siblings_by_attempt", {})[entry["agent_run_id"]] = pointers
+    if _projections.mode_b_actor(run, leaf):
+        run.setdefault("dispatched_siblings_by_attempt", {})[entry["agent_run_id"]] = deepcopy(node.get("sibling_pointers", []))
     node["last_input_digest"] = entry["input_digest"]
     for key in ("campaign_time", "grant_sha256", "prompt_bytes", "timeout_sources", "timeout_grant"):
         if key in entry:

@@ -343,7 +343,10 @@ def _sibling_candidates(library: Path, signatures: set[str], words: set[str], ha
 
 
 def sibling_resource_uri(item: dict) -> str:
-    return f"advisory/shared-cases/{validate_id(item['case_id'])}/{item['revision']}.md"
+    revision = item.get("revision")
+    if type(revision) is not int or not 1 <= revision <= MAX_REVISION:
+        raise ValueError("Invalid shared case revision")
+    return f"advisory/shared-cases/{validate_id(item.get('case_id'))}/{revision}.md"
 
 
 def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):

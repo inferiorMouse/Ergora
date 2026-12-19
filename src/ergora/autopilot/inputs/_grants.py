@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -14,6 +15,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import evidence
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
+from ergora.identity import sha256
 from ergora.improvement import shared_cases
 from ergora.review import ledger
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -112,6 +114,8 @@ def freeze_sibling(directory: Path, library: Path, pointer: dict) -> dict:
     """Seal the exact published Markdown without granting access to the library."""
     digest = pointer["sha256"]
     case = shared_cases.show(library, pointer["case_id"], revision=pointer["revision"], sha256=digest)
+    if case["record"]["status"] != "verified":
+        raise ValueError("Only verified shared cases may be frozen")
     root = directory / "artifacts/shared-cases"
     uri = shared_cases.sibling_resource_uri(pointer)
     name = digest + ".md"
@@ -125,15 +129,41 @@ def freeze_sibling(directory: Path, library: Path, pointer: dict) -> dict:
     return {**pointer, "uri": uri, "handle": handle}
 
 
-def sibling_grants(directory: Path, pointers: list[dict]) -> dict:
+def sibling_pointers(run: dict, node: dict, attempt_run_id: str | None = None) -> list[dict]:
+    """Resolve both the prompt and grants from the same dispatch snapshot."""
+    if attempt_run_id is None and node.get("status") in ("dispatched", "completed"):
+        attempt_run_id = node.get("last_run_id")
+    pointers = node.get("sibling_pointers", [])
+    if attempt_run_id is not None:
+        dispatched = run.get("dispatched_siblings_by_attempt", {})
+        if not isinstance(dispatched, dict):
+            raise ValueError("Invalid dispatched sibling pointers")
+        if attempt_run_id in dispatched:
+            pointers = dispatched[attempt_run_id]
+        elif node.get("last_run_id") != attempt_run_id or node.get("status") not in ("dispatched", "completed"):
+            # A legacy reservation may have only its own node snapshot, including after completion.
+            pointers = []
+    if not isinstance(pointers, list) or not all(isinstance(item, dict) for item in pointers):
+        raise ValueError("Invalid dispatched sibling pointers")
+    return pointers
+
+
+def sibling_grants(directory: Path, pointers: Sequence[object]) -> dict:
     root, tables = directory / "artifacts/shared-cases", directory / "artifacts/blocks"
     grants = {}
+    seen = set()
     for pointer in pointers:
+        if not isinstance(pointer, dict) or not sha256(pointer.get("sha256")):
+            raise ValueError("Invalid shared case pointer or digest")
+        uri = shared_cases.sibling_resource_uri(pointer)
+        if uri in seen:
+            raise ValueError("Duplicate shared case URI")
+        seen.add(uri)
         if "handle" not in pointer:
             continue
-        uri = shared_cases.sibling_resource_uri(pointer)
         handle = experiments.sealed_handle(pointer)
-        if (pointer["uri"] != uri or handle["provenance"] != {"uri": uri}
+        if (pointer.get("uri") != uri or handle["provenance"] != {"uri": uri}
+                or handle["media_type"] != "text/markdown; charset=utf-8"
                 or handle["sha256"] != pointer["sha256"] or handle["locator"] != pointer["sha256"] + ".md"
                 or handle["size_bytes"] > shared_cases.MAX_MARKDOWN_BYTES):
             raise ValueError("Shared case grant differs from its pinned revision")

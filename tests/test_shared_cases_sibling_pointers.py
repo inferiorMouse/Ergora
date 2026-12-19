@@ -63,6 +63,46 @@ def test_signature_removes_runtime_noise_but_keeps_case_and_operative_digits(mes
     assert shared_cases.normalize_diagnostic_signature(message) == stable
 
 
+@pytest.mark.parametrize("revision", [True, 0, -1, 1.0, "1", shared_cases.MAX_REVISION + 1])
+def test_sibling_uri_requires_bounded_integer_revision(revision):
+    with pytest.raises(ValueError, match="revision"):
+        shared_cases.sibling_resource_uri({"case_id": "case", "revision": revision})
+
+
+def test_sibling_grant_requires_verified_case_and_unique_authenticated_markdown(library, tmp_path):
+    record = _publish(library, "pending", status="unresolved")
+    with pytest.raises(ValueError, match="verified"):
+        _grants.freeze_sibling(tmp_path, library, {"case_id": "pending", "revision": 1, "sha256": record["sha256"]})
+    _publish(library, "ready")
+    pointer, = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
+    frozen = _grants.freeze_sibling(tmp_path, library, pointer)
+    for invalid in ([None], [{"sha256": "A" * 64}], [{**frozen, "sha256": "a" * 63}], [frozen, frozen],
+                    [{**frozen, "handle": {**frozen["handle"], "media_type": "text/plain"}}]):
+        with pytest.raises(ValueError):
+            _grants.sibling_grants(tmp_path, invalid)
+
+
+def test_sibling_grants_follow_attempt_across_rounds_and_legacy_dispatch(library, tmp_path):
+    run, leaf = _prompt_run(tmp_path)
+    node = run["node_states"][leaf["path"]]
+    original, current = [], []
+    for revision, target in enumerate((original, current), 1):
+        _publish(library, "ready", revision=revision)
+        pointer, = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
+        target.append(_grants.freeze_sibling(tmp_path, library, pointer))
+    node.update(status="dispatched", last_run_id="current", sibling_pointers=current)
+    run["round"] = 2
+    assert _grants.sibling_pointers(run, node, "current") == current
+    assert not _grants.sibling_pointers(run, node, "original")
+    node["status"] = "completed"
+    assert _grants.sibling_pointers(run, node, "current") == current
+    assert not _grants.sibling_pointers(run, node, "original")
+    run["dispatched_siblings_by_attempt"] = {"original": original, "current": current, "empty": []}
+    for attempt, expected in (("original", original), ("current", current), ("empty", [])):
+        grant, _ = _views.leaf_read_grants(tmp_path, run, leaf, attempt_run_id=attempt, verify=True)
+        assert (grant or {}) == _grants.sibling_grants(tmp_path, expected)
+
+
 def test_exact_warning_recalls_encoder_before_hardware_keyword_hits_without_claims(library):
     _publish(library, "a-nearby", aliases=["causal_conv1d_fn"], error_signatures=["causal_conv1d_fn is falling back slowly"])
     original = _publish(library, "encoder-case", environment="A100")

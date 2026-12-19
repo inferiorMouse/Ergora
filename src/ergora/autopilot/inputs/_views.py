@@ -367,6 +367,7 @@ def leaf_read_grants(
     leaf: dict,
     *,
     extra_grants: tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None] | None = None,
+    attempt_run_id: str | None = None,
     verify: bool = False,
 ) -> tuple[dict | None, dict | None]:
     projection = _projections.effective_run_projection(run, leaf)
@@ -386,7 +387,7 @@ def leaf_read_grants(
     node = (run.get("node_states") or {}).get(leaf["path"], {})
     for extra in (
         _continuations.read_grants(directory, run, leaf, projection),
-        _grants.sibling_grants(directory, node.get("sibling_pointers", [])) if audience == "writer" else {},
+        _grants.sibling_grants(directory, _grants.sibling_pointers(run, node, attempt_run_id)) if audience == "writer" else {},
         _grants.verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
         _grants.verify_workspace_artifact_grants(directory, workspace_artifacts, receipts=views.receipts,
                                                  audience=audience),

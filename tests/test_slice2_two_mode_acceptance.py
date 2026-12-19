@@ -1663,6 +1663,13 @@ def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint,
     node = run["node_states"][writer["path"]]
     pointer, = node["sibling_pointers"]
     assert pointer["match"] == "error_signature" and pointer["uri"] == uri
+    dispatched = run["dispatched_siblings_by_attempt"]
+    assert dispatched[node["last_run_id"]] == node.pop("sibling_pointers")
+    _agent_receipts.verify_agent_leaf(cold, run, writer)
+    dispatched[node["last_run_id"]] = []
+    with pytest.raises(ValueError, match="grant differs"):
+        _agent_receipts.verify_agent_leaf(cold, run, writer)
+    dispatched[node["last_run_id"]] = [pointer]
     events = audit.read_audit(state.root / "runs" / (node["last_run_id"] + ".mcp-native.jsonl"))
     read, = [e["read"] for e in mcp_cleanup.parse_audit_events(events, "test") if e.get("read", {}).get("uri") == uri]
     assert read["sha256"] == read["slice_sha256"] == digest

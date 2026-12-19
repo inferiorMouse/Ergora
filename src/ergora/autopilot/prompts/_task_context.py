@@ -489,10 +489,8 @@ def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
         if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):
             lines.extend(["", advice])
     node = _round_node_states(run, dispatch_round).get(path, {})
-    pointers = node.get("sibling_pointers")
-    if attempt_run_id:
-        pointers = run.get("dispatched_siblings_by_attempt", {}).get(attempt_run_id, [])
-    if text := shared_cases.render_sibling_pointers(pointers or ()):
+    pointers = _grants.sibling_pointers(run, node, attempt_run_id)
+    if text := shared_cases.render_sibling_pointers(pointers):
         lines.extend(["", text])
     return lines
 
