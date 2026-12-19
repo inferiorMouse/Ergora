@@ -1220,6 +1220,24 @@ def test_submission_hint_uses_bounded_nofollow_reads_and_matching_terminal_recei
     assert not (drop.parent / f"r0002-{attempt}").exists()
 
 
+@pytest.mark.parametrize("indicator", [
+    {"cleanup_confirmed": False}, {"reconciliation_required": True}, {"owned_workers_reaped": False},
+    {"gpu_release_confirmed": False}, {"teardown_verified": False}, {"cleanup_confirmed": 1},
+    {"reconciliation_required": 0}, {"teardown_verified": None},
+])
+def test_pending_submission_requires_terminal_watchdog_and_complete_teardown(tmp_path, indicator):
+    attempt = "pending"
+    drop = ws_drops.round_evidence_dir(tmp_path, 1, attempt)
+    (drop / "submit_intent.json").write_text('{"state":"submit_pending"}')
+    assert ws_drops.unresolved_submission(tmp_path, 1, attempt)
+    receipt = drop / "watchdog_receipt.json"
+    for terminal in ("Completed", "SUCCEEDED", "failed", "Cancelled", "canceled", "Stopped", "Timed_Out"):
+        receipt.write_text(json.dumps({"terminal_state": terminal, "reconciliation_required": False}))
+        assert not ws_drops.unresolved_submission(tmp_path, 1, attempt)
+    receipt.write_text(json.dumps({"terminal_state": "Completed", **indicator}))
+    assert ws_drops.unresolved_submission(tmp_path, 1, attempt)
+
+
 def test_invalid_external_wait_persists_failure_without_operation(campaign):
     raw_response = '{"external_wait": null}'
     state, _, config = campaign

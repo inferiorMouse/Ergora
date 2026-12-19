@@ -93,13 +93,19 @@ def unresolved_submission(run_dir: Path, round_num: int, attempt: str) -> bool:
     job = intent.get("job_id")
     if type(job) not in (int, str):
         job = None
-    if not job and intent.get("state") not in ("submitted", "submitting", "pending", "running"):
+    if not job and intent.get("state") not in ("submit_pending", "submitted", "submitting", "pending", "running"):
         return False
     receipt = read("watchdog_receipt.json")
-    status = receipt.get("state", receipt.get("status"))
-    return not (isinstance(status, str) and status.lower() in ("completed", "succeeded", "failed", "cancelled", "timed_out")
-                and (not job or (type(receipt.get("job_id")) is type(job) and receipt["job_id"] == job))
-                and receipt.get("cleanup_confirmed", True) is True)
+    status = receipt.get("state", receipt.get("status", receipt.get("terminal_state")))
+    if not isinstance(status, str) or status.lower() not in (
+        "completed", "succeeded", "failed", "cancelled", "canceled", "stopped", "timed_out",
+    ):
+        return True
+    if job and (type(receipt.get("job_id")) is not type(job) or receipt["job_id"] != job):
+        return True
+    confirmed = ("cleanup_confirmed", "owned_workers_reaped", "gpu_release_confirmed", "teardown_verified")
+    return (receipt.get("reconciliation_required", False) is not False
+            or any(receipt.get(key, True) is not True for key in confirmed))
 
 
 def _verify_drop_dir_identity(resolved: Path, root_fd: int | None, expected: dict[str, Any] | None) -> None:
