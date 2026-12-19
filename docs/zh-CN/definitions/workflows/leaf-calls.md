@@ -109,6 +109,10 @@ ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend
 
 若已授权冻结仓库，可用 `list(path="repo/src/")` 查看目录。同一仓库的多条文件记录共享顶层 `kind` 和 `commit`，可用 `compact=false` 逐条获取。先用 `outline(path="repo/src/app.py")` 查询声明及行号，再用 `read(path="repo/src/app.py", symbol="Worker.run")` 读取原文。名称不唯一时使用完整限定名或行范围。也可用 `outline` 查看授权的 `packet/`、`context/` 文件。读取 Python 符号时，翻页要保留 `symbol`，并使用 `next_line` 或 `next_offset`。大纲按 `next_offset` 翻页，词法回退只定位声明行。大纲不计入交付，读取只按实际返回字节计数。
 
+Python 使用内置 AST。对不超过 256 KiB 的 Rust、C++、CUDA、TypeScript、JavaScript 和 Go 文件，主机可通过标准输入把授权字节传给 `ast-grep outline`。CUDA 使用 C++ 语法。工具缺失或解析失败时，`parser` 显示 `lexical`。
+
+用 `grep(literal="compute", path="repo/src", path_glob="src/*.rs")` 缩小搜索范围。`path_glob` 对仓库相对路径使用区分大小写的 fnmatch 匹配，最多 256 个字符，`*` 可跨越目录分隔符。每次翻页保留全部筛选条件并传入 `cursor=next_cursor`。偏移量以字节计，匹配允许重叠。
+
 ### 核验附件完整读取
 
 当任务要求逐层完整检查时，在任务文件中显式要求：分页列出全部 URI，再将每个文件从偏移 0 读到 `next_offset:null`，涵盖所有祖先 instructions/context、每个 Skill 的 `SKILL.md` 及全部引用附件。若 UTF-8 窗口切开多字节字符而返回 base64，可在同一偏移处缩小 `max_bytes` 重读，再沿成功文本页继续推进。真正的二进制附件按完整 base64 字节处理而不执行。空目录留在完整包中但不会成为可读文件；未声明的普通附件不会自动进入任务 scope。

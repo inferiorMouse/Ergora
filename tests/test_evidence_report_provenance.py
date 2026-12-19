@@ -276,7 +276,7 @@ def test_standalone_cli_only_credits_original_task_and_ignores_untrusted_envelop
                     "inputs_extra": {}, "upstream": [], "public_audience": False,
                     "report_sources": [{"aliases": ["private-alias"], "sha256": "a" * 64}]}
     workflows.prepare_input_from_manifest(manifest, "root/author", task, source, 100_000, leaf_envelope=envelope)
-    reply = {"summary": "Observations", **report_document(sources=evidence)}
+    reply = {"summary": "Observations", **report_document(sources=evidence, html="<p>Observations</p>")}
     monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, reply))
     home = ["--home", str(state.root)]
     assert cli.main([*home, "workflow", "run-input", "demo", str(source), "--mode", "text-only"]) == 0
@@ -285,6 +285,9 @@ def test_standalone_cli_only_credits_original_task_and_ignores_untrusted_envelop
     assert cli.main([*home, "run", "graph", "leaf", "demo", live["id"]]) == 0
     cold = json.loads(capsys.readouterr().out)
     assert cold["result"]["document"] == reply
+    rendered = cold["result"]["report_html"]
+    assert rendered.startswith("<!doctype html>") and "<main><p>Observations</p></main>" in rendered
+    assert rendered == evidence_report.validate_evidence_report_document(reply)["html"]
     assert evidence_report.provenance(live) == evidence_report.provenance(cold["run"]) == evidence_report.provenance(cold["result"])
 
 

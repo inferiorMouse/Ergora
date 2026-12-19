@@ -18,6 +18,7 @@ from typing import Any, cast
 import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
+import ergora.agents.mcp.search as mcp_search
 import ergora.agents.mcp.view as mcp_view
 from ergora.agents.repository import git_blobs, git_proxy
 from ergora.evidence import mcp_cleanup
@@ -76,6 +77,7 @@ class _GrepArguments:
     """Flat input schema advertised to MCP clients."""
     literal: str
     path: str = ""
+    path_glob: str | None = None
     ignore_case: bool = False
     cursor: int = 0
     max_scan_bytes: int = git_blobs._SCAN_BYTES
@@ -144,6 +146,8 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     if symbol_roots:
         description += f" Use symbol (e.g. Class.method) for Python files under {symbol_roots} with absolute lines or a byte offset."
         description += " Find symbols with outline."
+        if has_repo or view.packet_files:
+            description += " Exact ast-grep names also work for repository or packet files."
         description += " Repeat symbol with next_line or next_offset while truncated=true. eof refers to the entire file."
     listing = _LIST_TOOL_DESCRIPTION
     if view.experiments.descriptor is not None:
@@ -154,6 +158,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
         server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations,
                         description=f"On large code files under {symbol_roots}, use outline(path) before read "
                                     "to save context. Pick a qualified symbol or start_line/end_line from the returned spans. "
+                                    "Python uses AST. Rust, C++, CUDA (C++ grammar), TS, JS and Go use ast-grep when available. "
                                     "Lexical results cover one line. Continue with offset=next_offset. No delivery credit.")
 
     if has_repo:
@@ -164,7 +169,9 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
         server.add_tool(_client_errors(grep_resource), name="grep", annotations=annotations, structured_output=False,
                         description="Search a UTF-8 literal (1–1024 bytes) in pinned repository files. Optional path restricts search to "
                                     "a repo file or directory prefix (e.g. 'repo/src' or 'repo/src/app.py'); omit or pass '' "
-                                    "for all repo/ files. Optional ASCII case folding. Resume the same search with "
+                                    "for all repo/ files. path_glob further filters repository-relative paths "
+                                    f"(case-sensitive fnmatch, up to {mcp_search.MAX_PATH_GLOB} characters, '*' spans '/', "
+                                    "e.g. 'src/*.rs'). Optional ASCII case folding. Resume the same search with "
                                     "cursor=next_cursor. Each hit returns uri, byte offset, 1-based line number, and a bounded "
                                     "single-line preview. Files with NUL in the first 64 KiB are listed in skipped_files.")
 

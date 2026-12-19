@@ -9,7 +9,7 @@ Use this guide to diagnose installation and runtime failures in Ergora `0.2.0`.
 ### `ergora ui web` fails after bare `pip install .`
 
 - **Symptom**: Running `ergora ui web` reports missing `fastapi` or `uvicorn`.
-- **Cause**: Core `[project].dependencies` installs only `PyYAML` and `jsonschema`. Bare `pip install .` omits the `web` extra, while `bash scripts/install.sh` installs `web` by default.
+- **Cause**: Bare `pip install .` omits the `web` extra, while `bash scripts/install.sh` installs `web` by default.
 - **Fix**: Install the `web` extra in the same virtual environment:
 
 ```bash

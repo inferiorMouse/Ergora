@@ -24,7 +24,7 @@ flowchart TD
 
 ## 权限字段与静态预算
 
-在 `demo-opt` 中，`$WORK_DIR/grant.json` 将 `ergora-evidence-report@1.0.10` 约束在只读上限与有界静态展开内：
+在 `demo-opt` 中，`$WORK_DIR/grant.json` 将 `ergora-evidence-report@1.0.13` 约束在只读上限与有界静态展开内：
 
 ```json
 {

@@ -239,11 +239,11 @@ class _CommandPipes:
 
 
 def _linux_command(command: list[str], env: dict[str, str], limits: GitLimits,
-                   input_data: bytes | None) -> tuple[int, bytes, bytes]:
+                   input_data: bytes | None, cwd: Path | None) -> tuple[int, bytes, bytes]:
     deadline = time.monotonic() + limits.timeout
     proc, control_w, cleanup_r, startup_outcome, _, _, _ = subreaper.spawn_linux_subreaper_process(
         command,
-        Path.cwd(),
+        cwd or Path.cwd(),
         env,
         stdin_handle=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
         stdout_handle=subprocess.PIPE,
@@ -276,12 +276,12 @@ def _linux_command(command: list[str], env: dict[str, str], limits: GitLimits,
 
 
 def run(command: list[str], env: dict[str, str], limits: GitLimits, *,
-        input_data: bytes | None = None) -> tuple[int, bytes, bytes]:
-    """Run a bounded Git read with descendant ownership and an authenticated exit status."""
+        input_data: bytes | None = None, cwd: Path | None = None) -> tuple[int, bytes, bytes]:
+    """Run a bounded read with descendant ownership and an authenticated exit status."""
     if limits.check is not None or limits.strict_stderr:
         raise ValueError("Owned Git reads require a wall deadline and truncatable diagnostics")
     if sys.platform == "linux":
-        return _linux_command(command, env, limits, input_data)
+        return _linux_command(command, env, limits, input_data, cwd)
     if os.name == "posix" and hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
         raise ValueError("Git subprocess exit status unavailable (reaped externally or SIGCHLD ignored)")
     deadline = time.monotonic() + limits.timeout
@@ -289,6 +289,7 @@ def run(command: list[str], env: dict[str, str], limits: GitLimits, *,
         lambda flags: subprocess.Popen(
             command,
             env=env,
+            cwd=cwd,
             stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -17,7 +17,7 @@ Recompute headline metrics from immutable originals. Withhold unsupported claims
 
 ## Optional HTML
 
-Default to Markdown only: always populate `markdown` and keep `html` as `""` unless the operator explicitly requests HTML. When HTML is requested, match numbers, findings, sources, and limits across views using complete offline HTML (charset, viewport, title, inline CSS, system fonts, semantic headings, responsive printable tables, native details, text equivalents for diagrams, restrictive CSP, escaped content, zero scripts/handlers/frames/forms/external assets; redact credentials, private paths, and unrelated code in public views).
+Always populate `markdown` and keep `html` as `""` unless the operator explicitly requests HTML. Then supply an attribute-free HTML body fragment with matching numbers, findings, sources and limits. Use headings, paragraphs, lists, tables, code and native details with summaries. Escape source text and cite sources by plain text ID. Omit document tags, styles, links, assets, SVG, scripts and forms. The host supplies the complete offline page, styling and restrictive CSP.
 
 ## Response
 

@@ -6,7 +6,7 @@ Ergora 提供全屏终端界面（`ergora ui terminal`）、可自定义快捷�
 
 ## 1. 安装可选 TUI 扩展
 
-核心 CLI 仅依赖 `PyYAML` 与 `jsonschema`。如需行编辑补全和快捷键交互，请安装可选扩展 `tui`：
+如需行编辑补全和快捷键交互，请安装可选扩展 `tui`：
 
 ```bash
 pip install '.[tui]'

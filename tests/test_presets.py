@@ -1,5 +1,6 @@
 """Shipped workflow presets retain exact references and freeze complete resources."""
 
+import base64
 import json
 import os
 import shutil
@@ -1227,13 +1228,50 @@ _OFFLINE_HEAD = """<html><head>
 _OFFLINE_END = "</body></html>"
 
 
-@pytest.mark.parametrize("html", [
-    "", _OFFLINE_HEAD + '<a href="https://example.org/paper" style="color: blue">Source</a>' + _OFFLINE_END,
-])
-def test_report_accepts_markdown_and_passive_offline_citations(html):
+def test_html_dependencies_are_lazy_at_startup_and_for_plain_text(source_interpreter):
+    script = """
+import sys
+from ergora.interfaces import cli
+from ergora.definitions import evidence_report
+from ergora.improvement import research
+assert research.text_content(b'plain text') == 'plain text'
+evidence_report.validate_evidence_report_document({"artifacts": {"response": sys.argv[1]}})
+assert 'nh3' not in sys.modules and 'justhtml' not in sys.modules
+"""
+    subprocess.run([source_interpreter, "-I", "-B", "-c", script, REPORT_RESPONSE], check=True)
+
+
+def test_report_accepts_markdown_without_rendering_html():
     source = {"id": "A", "reference": "paper", "identity": "not supplied", "coverage": "abstract"}
-    doc = report_document(html=html, sources=[source], limitations=["Abstract only"])
+    doc = report_document(sources=[source], limitations=["Abstract only"])
     assert evidence_report.validate_evidence_report_document(doc) == json.loads(doc["artifacts"]["response"])
+
+
+def test_report_renders_deterministic_offline_html_without_changing_the_author_response():
+    from justhtml import JustHTML
+
+    fragment = ("<h1>Results</h1><table><tr><th>Device</th><td>27</td></tr></table>"
+                "<details><summary>Source A</summary><pre><code>&lt;script&gt; &amp; a &lt; b</code></pre></details>")
+    doc = report_document(html=fragment)
+    original = deepcopy(doc)
+    render = evidence_report.validate_evidence_report_document
+    html = render(doc)["html"]
+    assert doc == original and render(doc)["html"] == html
+    assert html.startswith("<!doctype html>") and html.endswith("</body></html>")
+    page = JustHTML(html, sanitize=False)
+    assert page.query("head > meta[charset=utf-8]")
+    viewport, = page.query("head > meta[name=viewport]")
+    assert viewport.attrs and viewport.attrs["content"] == "width=device-width, initial-scale=1"
+    csp, = page.query("head > meta[http-equiv]")
+    assert csp.attrs and csp.attrs["http-equiv"] == "Content-Security-Policy"
+    style, = page.query("style")
+    digest = base64.b64encode(sha256(style.to_text(strip=False).encode()).digest()).decode()
+    assert csp.attrs["content"] == f"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{digest}'"
+    assert html.index("Content-Security-Policy") < html.index("<style>") < html.index("<body>")
+    assert page.query("body > main table td")[0].to_text() == "27"
+    assert page.query("details summary")[0].to_text() == "Source A"
+    assert page.query("pre code")[0].to_text() == "<script> & a < b"
+    assert not page.query("script, svg, a, link, [style], [src], [href]")
 
 
 @pytest.mark.parametrize("response", [
@@ -1260,6 +1298,15 @@ def test_report_checks_each_field_and_nested_source_shape(updates):
 
 
 @pytest.mark.parametrize("insert", [
+    '<p>before</p><script>run()</script><p>after</p>', '<img src=x onerror=alert(1)>',
+    '<svg><animate attributeName="href" values="javascript:run()"/></svg>',
+    '<svg><foreignObject><p onmouseover="run()">event</p></foreignObject></svg>',
+    '<math><mtext><table><mglyph><style><!--</style><img title="--><img src=x onerror=run()>">',
+    '<p style="background:url(data:image/png;base64,AA==)">text</p>',
+    '<picture><source srcset="//example.org 1x"><img src="data:,x"></picture>',
+    '<a href="https://example.org/paper">Source</a>', '<a href="#id">Source</a>',
+    '<a href="&#106;avascript:run()">Link</a>', '<details open ontoggle="run()">text</details>',
+    '<p>safe</p>\0<script>', '<p>ok</p></main></body></html>', '<p>ok</p><!-- hidden -->',
     "<SCRIPT></SCRIPT>", "< script>", "<iframe>", "<form>", "<object>", "<embed>", "<base>",
     '<meta http-equiv="Refresh" content="0">', '<meta http-equiv=" Refresh " content="0">',
     "<p onClick='x'>", "<svg onload>",
@@ -1274,12 +1321,12 @@ def test_report_checks_each_field_and_nested_source_shape(updates):
 ])
 def test_report_denies_active_markup_and_external_assets(insert):
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="html"):
-        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+        evidence_report.validate_evidence_report_document(report_document(html="<p>Results</p>" + insert))
 
 
 @pytest.mark.parametrize("remove", ["<html>", "</head>", "<body>", "</body>", "</html>", "charset", "viewport",
                                     "width=device-width", "Content-Security-Policy", "default-src 'none'"])
-def test_report_requires_complete_offline_document(remove):
+def test_report_rejects_incomplete_author_shell(remove):
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="html"):
         evidence_report.validate_evidence_report_document(report_document(html=(_OFFLINE_HEAD + _OFFLINE_END).replace(remove, "")))
 
@@ -1287,7 +1334,7 @@ def test_report_requires_complete_offline_document(remove):
 @pytest.mark.parametrize("unsafe", ["*", "https://site", "//site", "'unsafe-eval'", "'unsafe-inline'", "http:", "data:"])
 def test_report_denies_unsafe_script_sources(unsafe):
     html = _OFFLINE_HEAD.replace("style-src", f"script-src {unsafe}; style-src") + _OFFLINE_END
-    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="unsafe_csp"):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="expected_passive_fragment"):
         evidence_report.validate_evidence_report_document(report_document(html=html))
 
 
@@ -1302,15 +1349,15 @@ def test_report_denies_unsafe_script_sources(unsafe):
         "worker-src ws:", "media-src wss:", "img-src data:,", r"img-src d\ata:", "base-uri data:",
     ]),
 ])
-def test_report_requires_offline_csp_allowlist(policy):
+def test_report_rejects_author_csp(policy):
     head = _OFFLINE_HEAD.replace("default-src 'none'; style-src 'unsafe-inline'", policy)
-    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="csp"):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="expected_passive_fragment"):
         evidence_report.validate_evidence_report_document(report_document(html=head + _OFFLINE_END))
 
 
-def test_report_requires_exact_csp_http_equiv():
+def test_report_rejects_disguised_csp_http_equiv():
     head = _OFFLINE_HEAD.replace("Content-Security-Policy", " content-security-policy")
-    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="missing_csp"):
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="expected_passive_fragment"):
         evidence_report.validate_evidence_report_document(report_document(html=head + _OFFLINE_END))
 
 
@@ -1320,8 +1367,8 @@ def test_report_requires_exact_csp_http_equiv():
     "<math><style>mi{color:red}</style></math>",
 ])
 def test_report_forbids_style_elements_in_foreign_content(insert):
-    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="forbidden_foreign_style"):
-        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+    with pytest.raises(evidence_report.InvalidEvidenceReportError, match="expected_passive_fragment"):
+        evidence_report.validate_evidence_report_document(report_document(html="<p>Results</p>" + insert))
 
 
 @pytest.mark.parametrize("insert", [
@@ -1359,10 +1406,10 @@ def test_report_forbids_style_elements_in_foreign_content(insert):
 ])
 def test_report_denies_local_assets_or_hidden_external_references(insert):
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="html"):
-        evidence_report.validate_evidence_report_document(report_document(html=_OFFLINE_HEAD + insert + _OFFLINE_END))
+        evidence_report.validate_evidence_report_document(report_document(html="<p>Results</p>" + insert))
 
 
-def test_report_allows_embedded_images_fonts_fragments_and_citations():
+def test_report_rejects_author_shell_and_embedded_images_fonts_and_links():
     head = _OFFLINE_HEAD.replace("style-src 'unsafe-inline'", "style-src 'unsafe-inline'; img-src data:; font-src DATA:")
     head = head.replace("</style>", "svg path{fill:url(#icon)}</style>")
     body = """<style>p{content:"/* @import */";background:image-set("data:image/png;base64,AA==" 1x,url(#icon) 2x)}
@@ -1371,39 +1418,41 @@ def test_report_allows_embedded_images_fonts_fragments_and_citations():
     <link rel="preload" as="image" imagesrcset="data:image/png;base64,AA== 1x, data:image/jpeg;base64,AQ== 2x">
     <svg><use href="#icon"></use><rect fill="url(#grad)"/></svg>
     <a href="https://example.com/pr/1">PR</a><a href="http://example.org">Site</a><a href="#findings">Findings</a>"""
-    assert evidence_report.validate_evidence_report_document(report_document(html=head + body + _OFFLINE_END))["html"]
+    for markup in (head + body + _OFFLINE_END, _OFFLINE_HEAD + "<p>Results</p>" + _OFFLINE_END, *body.splitlines()):
+        with pytest.raises(evidence_report.InvalidEvidenceReportError, match="expected_passive_fragment"):
+            evidence_report.validate_evidence_report_document(report_document(html=markup))
 
 
 @pytest.mark.parametrize("insert", [
-    "<code>&#47;home&#47;alice&#47;secret.py</code>",
-    '<span title="&#47;home&#47;alice&#47;secret.py">Details</span>',
-    '<img title="&#47;home&#47;alice&#47;secret.py"/>',
+    "<code>&#47;home&#47;user&#47;secret.py</code>",
+    '<span title="&#47;home&#47;user&#47;secret.py">Details</span>',
+    '<img title="&#47;home&#47;user&#47;secret.py"/>',
 ])
 def test_report_checks_decoded_html_paths_for_public_audiences(insert):
-    html = _OFFLINE_HEAD + insert + _OFFLINE_END
-    document = report_document(html=html)
+    document = report_document(html=insert)
     validate = evidence_report.validate_evidence_report_document
-    assert validate(document, public_audience=False)["html"] == html
+    if insert.startswith("<code>"):
+        assert "/home/user/secret.py" in validate(document, public_audience=False)["html"]
+    else:
+        with pytest.raises(evidence_report.InvalidEvidenceReportError, match="expected_passive_fragment"):
+            validate(document, public_audience=False)
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report") as caught:
         validate(document, public_audience=True)
     assert caught.value.field == "html"
 
 
 @pytest.mark.parametrize("public", [False, True])
-@pytest.mark.parametrize("insert", ["<code>{}</code>", '<img title="{}"/>'])
+@pytest.mark.parametrize("insert", ["<code>{}</code>", '<img title="{}"/>', "g<strong>hp</strong>&#95;" + "a" * 20])
 def test_report_rejects_decoded_html_secrets_for_every_audience(insert, public):
-    html = _OFFLINE_HEAD + insert.format("ghp&#95;" + "a" * 20) + _OFFLINE_END
+    html = insert.format("ghp&#95;" + "a" * 20)
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="leaked_secret"):
         evidence_report.validate_evidence_report_document(report_document(html=html), public_audience=public)
 
 
-def test_report_checks_adjacent_decoded_chunks_through_eof():
-    parser = evidence_report._OfflineHTML(public_audience=True)
-    parser.feed(_OFFLINE_HEAD + "&#47;<code>home/alice/secret.py</code>" + _OFFLINE_END)
-    parser.feed("&#47;")
-    parser.feed("home/alice/secret.py")
+@pytest.mark.parametrize("fragment", ["&#47;<code>home/user/secret.py</code>", "<p>ok</p>&#47;home/user/secret.py"])
+def test_report_checks_adjacent_decoded_chunks_through_eof(fragment):
     with pytest.raises(evidence_report.InvalidEvidenceReportError, match="private_path_in_public_report"):
-        parser.close()
+        evidence_report.validate_evidence_report_document(report_document(html=fragment), public_audience=True)
 
 
 @pytest.mark.parametrize("task,extra,public", [
@@ -1498,7 +1547,7 @@ def test_report_redaction_covers_every_text_field_for_each_audience(field):
             source[field.split(".")[1]] = value
         return {"summary": value if field == "summary" else "safe", **report_document(
             markdown=value if field == "markdown" else "safe",
-            html=_OFFLINE_HEAD + (value if field == "html" else "safe") + _OFFLINE_END,
+            html=value if field == "html" else "safe",
             sources=[source], limitations=[value if field == "limitations[0]" else "safe"],
         )}
 

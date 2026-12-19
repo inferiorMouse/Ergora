@@ -15,7 +15,6 @@ import unicodedata
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
@@ -202,45 +201,40 @@ def _download(transfer, check, progress):
             receiver.close()
 
 
+_MAX_SOURCE_BYTES = 10_000_000
+
+
 def validate_request(urls: list[str], max_bytes: int, timeout: int):
-    if not 1 <= len(urls) <= 10 or len(set(urls)) != len(urls) or not 1 <= max_bytes <= 10_000_000 or not 1 <= timeout <= 300:
+    if not 1 <= len(urls) <= 10 or len(set(urls)) != len(urls) or not 1 <= max_bytes <= _MAX_SOURCE_BYTES or not 1 <= timeout <= 300:
         raise ValueError("Require 1–10 unique URLs, 1–10000000 total bytes and 1–300 seconds")
 
 
-_HIDDEN = {"script", "style", "noscript", "template", "svg", "math", "iframe"}
+_HIDDEN = "script, style, noscript, template, svg, math, iframe, [hidden]"
 _CSI = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
 _BRIEF_CHARS = 8192
 _BRIEF_ITEMS = 10
 _PROVENANCE = {"source_trust": "untrusted_external_evidence", "execution_authorized": False}
 
 
-class _Text(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.hidden = []
-        self.parts = []
-
-    def handle_starttag(self, tag, attrs):
-        if not self.hidden and tag in ("p", "div", "li", "pre", "br", "code"):
-            self.parts.append("\n")
-        if tag in _HIDDEN:
-            self.hidden.append(tag)
-
-    def handle_endtag(self, tag):
-        if self.hidden and tag == self.hidden[-1]:
-            self.hidden.pop()
-
-    def handle_data(self, data):
-        if not self.hidden:
-            self.parts.append(data)
-
-
 def text_content(raw: bytes) -> str:
-    """Treat markup and invisible controls identically regardless of the supplied MIME type."""
-    parser = _Text()
-    parser.feed(_visible(raw.decode("utf-8", errors="replace")))
-    parser.close()
-    text = _visible("".join(parser.parts))
+    """Extract inert text under the same controls regardless of the supplied MIME type."""
+    if len(raw) > _MAX_SOURCE_BYTES:
+        raise ValueError("Research byte budget exhausted")
+    text = _visible(raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n"))
+    if "<" in text or "&" in text:
+        from justhtml import Decide, Drop, JustHTML
+
+        def aria_hidden(node):
+            return Decide.DROP if (node.attrs.get("aria-hidden") or "").strip().lower() == "true" else Decide.KEEP
+
+        # HTML5 drops leading whitespace before the body. Preserve indentation for text-first
+        # diffs and commands, but keep full document parsing so html/body can be hidden.
+        content = text.lstrip(" \n\t")
+        indent = "" if content.startswith("<") else text[:len(text) - len(content)]
+        document = JustHTML(content, sanitize=False, transforms=[Drop(_HIDDEN), Decide("[aria-hidden]", aria_hidden)])
+        text = _visible(document.to_text(separator="\n", strip=False, separator_blocks_only=True))
+        if text:
+            text = indent + text
     return re.sub(r"<<<(?=BEGIN|END)", "&lt;&lt;&lt;", text, flags=re.I)
 
 
@@ -281,7 +275,7 @@ def proposal(state: State, project_id: str, proposal_id: str) -> dict:
     if row is None:
         raise ValueError("Unknown research proposal in this project")
     document = json.loads(row[0])
-    raw = _verified_snapshot(state, project_id, document["sha"], 10_000_000)
+    raw = _verified_snapshot(state, project_id, document["sha"], _MAX_SOURCE_BYTES)
     return {**document, "text": text_content(raw)}
 
 
@@ -323,7 +317,7 @@ def _start(state, project_id, run_id, request):
 
 
 def _snapshot(state, project_id, partial):
-    raw = read_raw(partial, 10_000_000)
+    raw = read_raw(partial, _MAX_SOURCE_BYTES)
     sha = hashlib.sha256(raw).hexdigest()
     sources = state.root / "sources"
     destination = sources / project_id / f"{sha}.raw"
@@ -331,7 +325,7 @@ def _snapshot(state, project_id, partial):
     try:
         write_atomic_bytes(destination, raw, exclusive=True)
     except FileExistsError:
-        _verified_snapshot(state, project_id, sha, 10_000_000)
+        _verified_snapshot(state, project_id, sha, _MAX_SOURCE_BYTES)
     partial.unlink()
     for directory in (destination.parent, sources, state.root):
         fsync_directory(directory)

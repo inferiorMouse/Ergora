@@ -9,7 +9,7 @@
 ### 裸装 `pip install .` 后运行 `ergora ui web` 失败
 
 - **现象**：运行 `ergora ui web` 提示缺少 `fastapi` 或 `uvicorn`。
-- **原因**：核心 `[project].dependencies` 仅包含 `PyYAML` 与 `jsonschema`。裸跑 `pip install .` 不会安装 `web` 扩展，而 `bash scripts/install.sh` 默认会安装 `web`。
+- **原因**：裸跑 `pip install .` 不会安装 `web` 扩展，而 `bash scripts/install.sh` 默认会安装 `web`。
 - **修复**：在同一虚拟环境中补装 `web` 扩展：
 
 ```bash

@@ -4,9 +4,14 @@ import ast
 import base64
 import hashlib
 import io
+import json
+import os
 import re
+import shutil
+import subprocess
 import warnings
 from array import array
+from bisect import bisect_right
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
@@ -14,8 +19,9 @@ import ergora.definitions.bundles as definition_bundles
 from ergora.agents.repository import git_blobs, git_object_store, git_proxy, repo_views
 from ergora.configuration import validation as contracts
 from ergora.definitions.workflows import operator_evidence_uri
-from ergora.evidence import experiments, mcp_cleanup
+from ergora.evidence import experiments, git_commands, mcp_cleanup
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
+from ergora.storage.git import GitLimits
 
 _MAX_RESOURCE_BYTES = 10_000_000
 
@@ -382,6 +388,14 @@ MAX_CONTEXT_ARTIFACT_BYTES = 8 * 1024 * 1024
 _MAX_OUTLINE_BYTES = 256 * 1024
 _MAX_SYMBOLS = 512
 _MAX_SYMBOL_LENGTH = 256
+_OUTLINE_LANGUAGES = {
+    ".py": "python", ".pyi": "python", ".rs": "rust", ".go": "go",
+    **dict.fromkeys((".cpp", ".cxx", ".cc", ".hpp", ".hxx", ".hh", ".h", ".C"), "cpp"),
+    ".cu": "cuda", ".cuh": "cuda",
+    **dict.fromkeys((".ts", ".mts", ".cts"), "typescript"), ".tsx": "tsx",
+    **dict.fromkeys((".js", ".jsx", ".cjs", ".mjs"), "javascript"),
+}
+_OUTLINE_LIMITS = GitLimits(stdout=512 * 1024, timeout=2, stderr=0)
 _LEXICAL_DECLARATION = re.compile(
     r"^[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?(def|class|function|fn|struct|interface|func)[ \t]+([^\W\d]\w*)"
 )
@@ -417,24 +431,74 @@ def _lexical_declarations(text: str):
             yield {"name": match[2], "kind": match[1], "start_line": number, "end_line": number}
 
 
-def _declarations(raw: bytes, python: bool) -> tuple[str, list[dict]]:
+def _outline_parser(source: str, size: int) -> tuple[str, str]:
+    language = _OUTLINE_LANGUAGES.get(Path(source).suffix, "text")
+    if size > _MAX_OUTLINE_BYTES or language == "text":
+        return language, "lexical"
+    if language == "python":
+        return language, "python"
+    # Never let a relative PATH entry select a program in the task working directory.
+    search = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p))
+    executable = shutil.which("ast-grep", path=search)
+    return language, executable if executable and os.path.isabs(executable) else "lexical"
+
+
+def _ast_grep_declarations(raw: bytes, language: str, executable: str) -> list[dict]:
+    # ast-grep 0.51 uses the C++ grammar for kernel declarations. Ignore project configuration.
+    grammar = "cpp" if language == "cuda" else language
+    command = [executable, "outline", "--json=stream", "--stdin", "--lang", grammar, "--config", os.devnull]
+    code, output, _ = git_commands.run(command, {}, _OUTLINE_LIMITS, input_data=raw, cwd=Path(os.sep))
+    if code:
+        raise ValueError("Outline unavailable")
+    document = json.loads(output)
+    if document["path"] != "STDIN" or document["language"].lower() != grammar or not isinstance(document["items"], list):
+        raise ValueError("Unexpected outline response")
+    # Use the same CR, LF and CRLF boundaries as read(). Never project a file path or signature.
+    breaks = array("I", (match.end() for match in git_blobs._LINE_BREAK_RE.finditer(raw)))
+    rows = []
+
+    def append(item: dict, prefix: str = "") -> None:
+        span = item["range"]["byteOffset"]
+        start, end = span["start"], span["end"]
+        name, kind = item["name"], item["symbolType"]
+        if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(raw)
+                or not isinstance(name, str) or not name or len(prefix + name) > _MAX_SYMBOL_LENGTH
+                or raw.find(name.encode(), start, end) < 0 or not re.fullmatch("[a-z_]{1,32}", kind)):
+            raise ValueError("Invalid outline declaration")
+        rows.append({"name": prefix + name, "kind": kind, "start_line": 1 + bisect_right(breaks, start),
+                     "end_line": 1 + bisect_right(breaks, end - 1)})
+
+    for item in document["items"]:
+        append(item)
+        for member in item.get("members", ()):
+            append(member, item["name"] + ".")
+    return rows
+
+
+def _declarations(raw: bytes, language: str, parser: str) -> tuple[str, list[dict]]:
     if b"\0" in raw:
         raise ValueError("Outline requires a text file")
     text = raw.decode("utf-8-sig")
-    tree = None
-    if python:
+    nodes = _lexical_declarations(text)
+    used = "lexical"
+    if parser == "python":
         with suppress(SyntaxError, ValueError, RecursionError), warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             warnings.simplefilter("ignore", DeprecationWarning)
             tree = ast.parse(text, filename="<task-mcp>")
-    nodes = _python_declarations(tree) if tree is not None else _lexical_declarations(text)
+            nodes = _python_declarations(tree)
+            used = "python"
+    elif parser != "lexical":
+        with suppress(OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            nodes = _ast_grep_declarations(raw, language, parser)
+            used = "ast-grep"
     symbols = []
     for row in nodes:
         if len(symbols) >= _MAX_SYMBOLS:
             raise ValueError("Symbol count exceeds outline limit. Use grep and line ranges.")
         symbols.append(row)
     symbols.sort(key=lambda row: row["start_line"])
-    return ("python" if tree is not None else "lexical"), symbols
+    return used, symbols
 
 
 def context_preview(source: str, raw: bytes) -> str:
@@ -447,7 +511,7 @@ def context_preview(source: str, raw: bytes) -> str:
         raise ValueError(f"Context file must be UTF-8: {source}") from error
     if source.endswith((".py", ".pyi")):
         try:
-            parser, rows = _declarations(raw, len(raw) <= _MAX_OUTLINE_BYTES)
+            parser, rows = _declarations(raw, *_outline_parser(source, len(raw)))
         except ValueError:
             return "Too many declarations for a symbol index."
         note = " (declaration lines only)" if parser == "lexical" else ""

@@ -109,6 +109,10 @@ Each call freezes a [Task MCP scope](../../../src/ergora/data/schemas/task-mcp-s
 
 With a frozen repository grant, try `list(path="repo/src/")`. Pages of multiple repository files share top-level `kind` and `commit` fields. Pass `compact=false` to repeat them per file. Use `outline(path="repo/src/app.py")` to see declarations and line ranges, then `read(path="repo/src/app.py", symbol="Worker.run")` for the original source. For ambiguous names, qualify the symbol or select explicit lines. You can also outline authorized files under `packet/` and `context/`. To page a Python symbol, repeat `symbol` with `next_line` or `next_offset`. Page outlines with `next_offset`. Lexical fallback locates only declaration lines. Outlines earn no delivery credit. Reads count only returned bytes.
 
+Python uses the built-in AST. For Rust, C++, CUDA, TypeScript, JavaScript and Go files up to 256 KiB, the host can pipe the granted bytes to `ast-grep outline`. CUDA uses the C++ grammar. If the executable is absent or fails, `parser` reports `lexical`.
+
+Use `grep(literal="compute", path="repo/src", path_glob="src/*.rs")` to narrow a search. The optional `path_glob` matches repository-relative paths using case-sensitive fnmatch patterns of up to 256 characters. A star can span slashes. Keep the same filters and pass `cursor=next_cursor` for the next page. Hits include overlapping matches and use byte offsets.
+
 ### Verify complete attachment reads
 
 When a task requires complete inspection at every level, explicitly require it in the task file: page through every URI, then read each from offset 0 to `next_offset:null`, including all ancestor instructions/context, every Skill's `SKILL.md` and every referenced attachment. If a UTF-8 window splits a multibyte character and returns base64, reread the same offset with smaller `max_bytes`, then advance through successful text pages. Handle actual binary attachments as complete base64 bytes without executing them. Empty directories remain in the complete bundle without becoming readable files; ordinary undeclared attachments do not automatically enter task scope.

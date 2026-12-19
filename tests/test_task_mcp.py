@@ -4245,13 +4245,16 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
         cfg = launch_server({"path": str(scope_path), "sha256": scope_sha}, audit_path)
         async with stdio_session(cfg, stderr) as session:
             tools = session.tools
-            assert "path" in tools["grep"].input_schema["properties"]
+            assert {"path", "path_glob"} <= tools["grep"].input_schema["properties"].keys()
+            assert "path_glob" in tools["grep"].description
             assert "symbol" in tools["read"].input_schema["properties"]
             assert (await session.call("outline", path="repo/nav.py"))["symbols"][0]["name"] == "f"
             assert (await session.read("repo/nav.py", symbol="f"))["content"] == "def f():\n    return 1\n"
             assert (await session.call("grep", literal="TOKEN", path="repo/src/sub"))["hits"] == file_hits
             assert (await session.call("grep", literal="TOKEN", path=""))["hits"]
+            assert (await session.call("grep", literal="TOKEN", path="repo/src", path_glob="src/*/b.py"))["hits"] == file_hits
             await session.error("grep", literal="TOKEN", path="../escape")
+            assert "path_glob" in await session.error("grep", literal="TOKEN", path_glob="../*")
 
     run_client(exercise, tmp_path / "scoped-grep.stderr")
 
@@ -4270,7 +4273,9 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
     assert [(op["success"], op["uri"]) for op in grep_ops] == [
         (True, "repo/src/sub"),
         (True, "repo"),
+        (True, "repo/src"),
         (False, "../escape"),
+        (False, "repo"),
     ]
     assert verify_native(audit_path, scope_sha, expected_tools=scope_doc["tools"])["ready"]
     assert verify_cleanup(audit_raw, scope_sha)["state"] == "closed"
@@ -6333,3 +6338,41 @@ def test_claude_restricted_command_keeps_exact_tools_without_turn_cap(prepared, 
             assert argv[argv.index("--allowedTools") + 1:] == ["mcp__ergora_task__list", "mcp__ergora_task__read"]
         else:
             assert "--safe-mode" in argv
+
+
+@mark.parametrize("git", [False, True])
+def test_path_glob_preserves_overlap_and_filtered_cold_cursors(scoped, tmp_path, git):
+    files = {"src/a.rs": b"aaaa", "src/b.py": b"\0aaaa", "src/sub/c.rs": b"xaaa",
+             "src_more/a.rs": b"aaaa", "src/d.RS": b"aaaa"}
+    with grep_view(scoped, tmp_path, "filtered", files, git) as view:
+        options = {"path": "repo/src/", "path_glob": "src/*.[r]s", "max_scan_bytes": 4}
+        first = view.grep("aa", **options)
+        assert first["next_cursor"] == 4 and first["scanned_bytes"] == 4
+        assert [(h["uri"], h["offset"]) for h in first["hits"]] == [("repo/src/a.rs", i) for i in (0, 1, 2)]
+        with ResourceView(view.document) as cold:
+            last = cold.grep("aa", cursor=first["next_cursor"], **options)
+            assert last["next_cursor"] is None and "skipped_files" not in last
+            assert [(h["uri"], h["offset"]) for h in last["hits"]] == [("repo/src/sub/c.rs", i) for i in (1, 2)]
+        hits, _, pages = _collect_grep(view, "aa", limit=65536, max_hits=1, **options)
+        assert pages > 2 and hits == first["hits"] + last["hits"]
+        assert view.grep("aa", path_glob="repo/src/?.rs")["hits"] == first["hits"]
+        with raises(ValueError, match="Search cursor"):
+            view.grep("aa", cursor=9, **options)
+
+
+def test_path_glob_filters_only_granted_uris_before_reads(tmp_path, monkeypatch):
+    document = seal_repo_view(tmp_path, "filtered", {"src/a.rs": b"public", "notes.txt": b"secret"})
+    with ResourceView(document) as view:
+        (tmp_path / "filtered" / "unlisted.rs").write_bytes(b"secret")
+        monkeypatch.setattr(view.contents["repo/notes.txt"], "read", lambda *args: pytest.fail("filtered file opened"))
+        assert view.grep("secret", path_glob="*.rs") == {"hits": [], "scanned_bytes": 6, "next_cursor": None}
+        assert view.grep("secret", path_glob="unlisted*") == {"hits": [], "scanned_bytes": 0, "next_cursor": None}
+
+
+@mark.parametrize("pattern", [
+    "", "../*", "repo/../x", "./x", "/etc/*", "repo//*.rs", "src/./*.rs", "src/..",
+    "src\\*", "C:/*", "*.rs\x00", "*\n", "*" * 257, False, [],
+])
+def test_path_glob_rejects_non_relative_or_oversized_patterns(tmp_path, pattern):
+    with ResourceView(seal_repo_view(tmp_path, "invalid-globs", {})) as view, raises(ValueError, match="path_glob"):
+        view.grep("x", path_glob=pattern)

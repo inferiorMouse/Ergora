@@ -54,7 +54,7 @@ class ResourceView:
         self._query_slots = count()
         self.contents: dict[str, bytes | mcp_resources._SnapshotResource | mcp_resources._GitBlobResource] = {}
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
-        self._symbol_indexes: dict[tuple[str, bool], tuple[str, list[dict]]] = {}
+        self._symbol_indexes: dict[tuple[str, str, str], tuple[str, list[dict]]] = {}
         self._line_indexes: dict[str, git_blobs._LineIndex] = {}
         try:
             if "repo_view" in document:
@@ -214,7 +214,7 @@ class ResourceView:
             entry = self.packet_files[path]
             if entry["size"] > mcp_resources._MAX_OUTLINE_BYTES:
                 raise ValueError("Packet file exceeds outline limit. Use line ranges.")
-            return self._cached_declarations(self._content(path), entry["size"], entry["sha256"], path.endswith((".py", ".pyi")))
+            return self._cached_declarations(self._content(path), entry["size"], entry["sha256"], path)
         if path in self.external and path.startswith("context/"):
             resource = self.external[path]
             source = resource.handle["provenance"].get("source")
@@ -224,20 +224,20 @@ class ResourceView:
                 raise ValueError("Context symbol reads require a sealed Python file")
             if size > mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES:
                 raise ValueError("Context file exceeds outline limit. Use line ranges.")
-            return self._cached_declarations(resource, size, resource.handle["sha256"], python and size <= mcp_resources._MAX_OUTLINE_BYTES)
+            return self._cached_declarations(resource, size, resource.handle["sha256"], source if isinstance(source, str) else "")
         if path not in self.repo_files:
             raise ValueError("Structural navigation requires an authorized frozen repo/ file, packet/ file or context/ file")
         resource = mcp_resources.repo_resource(self.contents, path)
         if resource.size > mcp_resources._MAX_OUTLINE_BYTES:
             raise ValueError("File exceeds outline limit. Use grep and line ranges.")
-        python = path.endswith((".py", ".pyi"))
         identity = self.repo_files[path]
-        return self._cached_declarations(resource, resource.size, identity.get("git_object") or identity["sha256"], python)
+        return self._cached_declarations(resource, resource.size, identity.get("git_object") or identity["sha256"], path)
 
-    def _cached_declarations(self, resource, size: int, digest: str, python: bool) -> tuple[str, list[dict]]:
-        key = (digest, python)
+    def _cached_declarations(self, resource, size: int, digest: str, source: str) -> tuple[str, list[dict]]:
+        language, parser = mcp_resources._outline_parser(source, size)
+        key = (digest, language, parser)
         if key not in self._symbol_indexes:
-            index = mcp_resources._declarations(resource.read(0, size), python)
+            index = mcp_resources._declarations(resource.read(0, size), language, parser)
             if len(self._symbol_indexes) >= 32:
                 del self._symbol_indexes[next(iter(self._symbol_indexes))]
             self._symbol_indexes[key] = index
@@ -260,12 +260,13 @@ class ResourceView:
         return result
 
     def _symbol_range(self, path: str, symbol: str) -> tuple[int, int]:
-        if not isinstance(symbol, str) or not 0 < len(symbol) <= mcp_resources._MAX_SYMBOL_LENGTH or not all(
-            part.isidentifier() for part in symbol.split(".")
-        ):
+        if not isinstance(symbol, str) or not 0 < len(symbol) <= mcp_resources._MAX_SYMBOL_LENGTH:
             raise ValueError("Expected a qualified symbol name")
-        _, rows = self._symbols(path, for_read=True)
-        matches = [row for row in rows if row["name"] == symbol or row["name"].rsplit(".", 1)[-1] == symbol]
+        parser, rows = self._symbols(path, for_read=True)
+        simple = all(part.isidentifier() for part in symbol.split("."))
+        if not simple and parser != "ast-grep":
+            raise ValueError("Expected a qualified symbol name")
+        matches = [row for row in rows if row["name"] == symbol or (simple and row["name"].rsplit(".", 1)[-1] == symbol)]
         if not matches:
             raise ValueError("Unknown symbol. Call outline(path) to inspect declarations.")
         if len(matches) != 1:
@@ -534,6 +535,8 @@ class ResourceView:
         if not 1 <= len(needle) <= 1024 or type(ignore_case) is not bool:
             raise ValueError("Expected a literal of 1–1024 bytes and a boolean case option")
         selected_uris = mcp_search._select_grep_uris(self.repo_files, mcp_resources._directory_path(path))
+        if (pattern := options.get("path_glob")) is not None:
+            selected_uris = mcp_search._filter_grep_uris(selected_uris, pattern)
         contracts.validate(max_scan_bytes, {"type": "integer", "minimum": len(needle), "maximum": git_blobs._SCAN_BYTES}, "Scan bytes")
         contracts.validate(max_hits, {"type": "integer", "minimum": 1, "maximum": 100}, "Hit count")
         total = sum(self.repo_files[uri]["size"] for uri in selected_uris)

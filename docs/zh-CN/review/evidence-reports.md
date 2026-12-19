@@ -2,7 +2,7 @@
 
 [English](../../review/evidence-reports.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.9`、工作流根 `ergora-evidence-report@1.0.10` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为简洁的 Markdown，仅在明确要求时附上静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
+`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.12`、工作流根 `ergora-evidence-report@1.0.13` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为简洁的 Markdown，仅在明确要求时附上静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
 
 ## 优化报告
 
@@ -27,7 +27,7 @@ ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-opti
 ```text
 请根据以下材料为维护者撰写一份证据报告。先直接回答问题，为每条主张引用来源 ID，
 区分原始记录、推论、建议与未验证范围。保留失败、反对意见与缺失覆盖。
-同时返回 Markdown 与完整静态 HTML；缺少测量数据时使用说明图或表格。
+同时返回 Markdown 和不含属性的 HTML 片段。可用表格展示对比。
 仅使用下方实际提供的材料，不得编造未读来源或实测数字。
 ```
 
@@ -39,7 +39,7 @@ ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-opti
 
 ```bash
 ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.10 --material
+ergora workflow show ergora-evidence-report 1.0.13 --material
 ```
 
 按新根的精确只读上限保存 `report-grant.json`：
@@ -53,7 +53,7 @@ ergora workflow show ergora-evidence-report 1.0.10 --material
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.10 \
+ergora workflow prepare-manifest ergora-evidence-report 1.0.13 \
   --grant ./report-grant.json --directory ./report-manifest
 ergora workflow prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
@@ -72,7 +72,7 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 |字段|作者输出|
 |---|---|
 |`markdown`|含来源与限制的完整 Markdown 报告|
-|`html`|默认为空字符串。仅在明确要求时提供结论、数值、来源与限制一致的完整静态 HTML|
+|`html`|默认为空字符串。仅在明确要求时提供结论、数值、来源与限制一致的 HTML 正文片段|
 |`sources`|包含 `id`/`reference`/`identity`/`coverage` 字符串字段的对象数组，记录实际读取与身份核验覆盖|
 |`limitations`|缺失、未读、未验证或不适用范围的字符串数组|
 
@@ -80,7 +80,7 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 
 自动驾驶收到格式错误的 JSON 或响应结构不符时，默认每轮对每个只读报告作者或试验审查者重试一次。`budget.max_retries` 可设为非负整数，设为 0 即禁用这类重试。重试沿用原截止时间和剩余运行预算。新尝试会收到失败尝试的 ID 以及字段或解析位置。被拒的响应保留在原始记录中，不能作为验收结果。
 
-内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。非空 HTML 必须包含完整文档结构、字符集、视口和离线内容安全策略，例如 `default-src 'none'; style-src 'unsafe-inline'; img-src data:`。资源只能使用文档内片段或允许的内联位图和字体。脚本、事件处理器、表单、框架、相对路径资源及外部加载均禁止。引用可以使用普通 HTTP、HTTPS 和页内链接。
+内层 JSON 必须恰好包含上述四个字段，不能加代码围栏。可选 HTML 片段仅使用无属性的标题、段落、列表、表格、代码和折叠详情等标签。请转义原文，用纯文本来源 ID 引用证据。主机拒绝作者提供的文档外壳、样式、链接、资源、SVG 和脚本。校验通过后，主机使用 nh3 清理片段并在 `result.report_html` 中提供完整离线页面。页面的内容安全策略只允许主机样式表的哈希值。
 
 主机在调用、回执检查和冷回放时重新计算 `evidentiary_status`。可查看原始叶观测的 `run` 和 `result`，或自动驾驶 `acceptance_report.leaf_results` 中对应的行。仅当引用列表非空、每项唯一解析到获授权的冻结原件且提供的身份均匹配时，状态才是 `verified_refs`。可引用授权范围内的 URI、稳定别名、SHA-256 或 `<commit>:path`。对 `README.md#L2-L4` 这类内联选段，摘要对应实际提供的摘录。主机不追踪实时链接或可变 HEAD。
 
@@ -107,13 +107,11 @@ destination.mkdir()
 (destination / "report.json").write_bytes(response.encode("utf-8"))
 (destination / "report.md").write_bytes(report["markdown"].encode("utf-8"))
 if report["html"]:
-    (destination / "report.html").write_bytes(report["html"].encode("utf-8"))
+    (destination / "report.html").write_bytes(observation["result"]["report_html"].encode("utf-8"))
 PY
 ```
 
-导出仅解码原模型字符串，既不覆盖原件，也不手工改写 HTML 冒充 Agent 输出。打开 HTML 前须检查来源与摘录均已转义，不含脚本、事件处理器、远端样式/图片/字体、iframe 或表单；完整自包含页面应包含严格的 meta CSP。Markdown、来源表与 HTML 必须在结论、失败与限制上保持一致，量化图表须引用真实原始数据。若输出不合适，保留首次结果并显式发起新调用另存新版本；导出不是自动批准或重试机制。
-
-HTML 导航、表格、内联 SVG 与原生折叠元素仅为阅读辅助，页面本身不具执行、批准、采用或发布效力。静态检查、模型建议与实际证据验收须分开记录；对外发布、训练、候选采用与人工放行沿用各自既有授权与所有者。
+`report.json` 保留作者的原始响应。只打开主机生成的 `report.html`，并核对 Markdown、来源表与页面中的结论、失败和限制。报告本身不具执行、批准、采用或发布效力。若输出不合适，保留首次结果并显式发起新调用，另存新版本。
 
 随包[证据报告 Skill](../../../src/ergora/data/presets/skills/ergora-evidence-report/SKILL.md) 定义了作者方法与输出义务。
 

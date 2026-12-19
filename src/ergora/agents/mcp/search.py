@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import Any, TypedDict
 
 import ergora.agents.mcp.paging as mcp_paging
@@ -10,9 +11,11 @@ import ergora.definitions.bundles as definition_bundles
 from ergora.agents.repository import git_blobs
 
 _GREP_PREVIEW_BYTES = 160
+MAX_PATH_GLOB = 256
 
 
 class GrepOptions(TypedDict, total=False):
+    path_glob: str | None
     ignore_case: bool
     cursor: int
     max_scan_bytes: int
@@ -229,6 +232,16 @@ def _select_grep_uris(repo_files: dict[str, dict], path: str) -> list[str]:
         f"Unknown repository path: {display!r}. Repository paths start with 'repo/'. "
         "Call list(path='repo') to inspect valid repository URIs."
     )
+
+
+def _filter_grep_uris(uris: list[str], pattern: str) -> list[str]:
+    """Match repository-relative names only. Wildcards can span slashes."""
+    if (not isinstance(pattern, str) or not 1 <= len(pattern) <= MAX_PATH_GLOB
+            or any(part in ("", ".", "..") for part in pattern.split("/"))
+            or any(ord(char) < 32 or char in "\\:" for char in pattern)):
+        raise ValueError(f"Expected a relative path_glob of 1-{MAX_PATH_GLOB} characters without traversal")
+    pattern = pattern.removeprefix("repo/")
+    return [uri for uri in uris if fnmatchcase(uri.removeprefix("repo/"), pattern)]
 
 
 @dataclass

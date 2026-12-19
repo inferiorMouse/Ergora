@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/review/evidence-reports.md) · [Documentation](../README.md)
 
-The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.9`, workflow root `ergora-evidence-report@1.0.10`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
+The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.12`, workflow root `ergora-evidence-report@1.0.13`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
 
 ## Optimization reports
 
@@ -28,9 +28,8 @@ You can end the task with:
 Write an evidence report for maintainers from this material. Answer the question first,
 reference source IDs for each claim, and distinguish original records, inferences,
 recommendations and unverified scope. Preserve failures, objections and missing coverage.
-Return both Markdown and complete static HTML. Without measurement data, use an
-explanatory diagram or table. Use only the material actually supplied below;
-do not invent unread sources or measured numbers.
+Return Markdown and an attribute-free HTML fragment. Use a table for comparisons.
+Use only the material actually supplied below. Do not invent sources or measurements.
 ```
 
 For public output, prepare shareable source content and logical identifiers first; private originals retain their access boundaries. This read-only leaf does not automatically read a repository, fetch websites, execute a parser/profiler or run workflow predecessors.
@@ -41,7 +40,7 @@ Reuse the [complete manifest and single-leaf input](../definitions/workflows/lea
 
 ```bash
 ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.10 --material
+ergora workflow show ergora-evidence-report 1.0.13 --material
 ```
 
 Save `report-grant.json` with the new root's exact read-only ceiling:
@@ -55,7 +54,7 @@ Save `report-grant.json` with the new root's exact read-only ceiling:
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.10 \
+ergora workflow prepare-manifest ergora-evidence-report 1.0.13 \
   --grant ./report-grant.json --directory ./report-manifest
 ergora workflow prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
@@ -74,7 +73,7 @@ Inspect `run.status` plus `input.available`, `prompt.available` and `result.avai
 |Field|Author output|
 |---|---|
 |`markdown`|Complete Markdown report with sources and limits|
-|`html`|Empty string by default. When explicitly requested, complete static HTML with matching conclusions, numbers, sources and limits|
+|`html`|Empty string by default. When explicitly requested, an HTML body fragment with matching conclusions, numbers, sources and limits|
 |`sources`|Array of objects with string fields `id/reference/identity/coverage`, recording actual reading and identity-verification coverage|
 |`limitations`|String array of missing, unread, unverified or inapplicable scope|
 
@@ -86,7 +85,7 @@ The host recomputes `evidentiary_status` at invocation, receipt inspection and c
 
 Empty, ambiguous, mismatched or mixed lists yield `unverified`. Inspect `resolved_sources` and `unresolved_sources` by zero-based index and failure reason, without disclosing input names. A structurally valid report stays available without automatic retries. Resolution alone establishes neither reading coverage nor accuracy or authority to act.
 
-The inner JSON must contain exactly the four fields above without code fences. Nonempty HTML requires a complete document with charset, viewport and an offline content security policy such as `default-src 'none'; style-src 'unsafe-inline'; img-src data:`. Assets must use same-document fragments or permitted inline bitmap and font data. Scripts, event handlers, forms, frames, relative assets and external loads are forbidden. Citations may use ordinary HTTP, HTTPS and fragment links.
+The inner JSON must contain exactly the four fields above without code fences. Use attribute-free headings, paragraphs, lists, tables, code and disclosure elements in the optional fragment. Escape source text and cite plain source IDs. The host rejects document wrappers, styles, links, assets, SVG and scripts. After validation, the host sanitizes the fragment with nh3 and supplies the complete offline page in `result.report_html`. The page’s content security policy permits only the host stylesheet by hash.
 
 The host checks the summary and every report field for recognizable credentials. Public and external reports must also omit private local paths. Specify `audience: public` or `audience: internal` in the task. Structured audience parameters take precedence. Unspecified reports default to internal use.
 
@@ -109,13 +108,11 @@ destination.mkdir()
 (destination / "report.json").write_bytes(response.encode("utf-8"))
 (destination / "report.md").write_bytes(report["markdown"].encode("utf-8"))
 if report["html"]:
-    (destination / "report.html").write_bytes(report["html"].encode("utf-8"))
+    (destination / "report.html").write_bytes(observation["result"]["report_html"].encode("utf-8"))
 PY
 ```
 
-Export decodes the original model string without overwriting originals or manually rewriting HTML as purported Agent output. Before opening HTML, check that source text/excerpts are escaped, with no scripts, event handlers, remote styles/images/fonts, iframes or forms. A complete self-contained page should include a restrictive meta CSP. Markdown, source tables and HTML must agree on conclusions, failures and limits; quantitative charts must cite real original data. If output is unsuitable, retain the first result and explicitly make another call into a new version. Export is not an automatic approval/retry mechanism.
-
-HTML navigation, tables, inline SVG and native disclosure elements are reading aids. The page has no execution, approval, adoption or release status. Record static checks, model recommendations and actual evidence acceptance separately. External publication, training, candidate adoption and human release use their existing authorization and owners.
+Keep the original author response in `report.json`. Open only the host-generated `report.html` and compare its conclusions, failures and limits with the Markdown and source table. A report grants no execution, approval, adoption or release authority. If the output is unsuitable, retain the first result and make another call into a new version.
 
 The bundled [report Skill](../../src/ergora/data/presets/skills/ergora-evidence-report/SKILL.md) defines the author's method and output obligations.
 

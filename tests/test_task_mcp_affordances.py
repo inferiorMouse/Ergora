@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import socket
 import sys
 import threading
@@ -10,14 +11,15 @@ import time
 from pathlib import Path
 
 import pytest
-from fixtures.task_mcp_support import external_grant, make_scoped, run_client, stdio_session
+from fixtures.task_mcp_support import external_grant, make_scoped, run_client, seal_repo_view, stdio_session
 
 import ergora.agents.mcp.server as task_mcp
 from ergora.agents.mcp import search_host, web_search
 from ergora.agents.mcp.audit import summarize_read_coverage, verify_native, verify_reads
 from ergora.agents.mcp.scope import freeze
 from ergora.agents.mcp.server import launch as launch_server
-from ergora.evidence import experiments, mcp_cleanup
+from ergora.agents.mcp.view import ResourceView
+from ergora.evidence import experiments, git_commands, mcp_cleanup
 from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV
 from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.runtime.budget_clock import LeafClock
@@ -544,3 +546,107 @@ def test_public_search_reaps_all_blocked_workers_on_leaf_exit(monkeypatch, sourc
             with pytest.raises(ValueError, match="unavailable"):
                 result.result(timeout=2)
     assert [worker.returncode for worker in workers] == [-signal.SIGKILL] * 4
+
+
+_OUTLINE_CASES = [
+    ("rs", "fn compute() {\n}", "fn"),
+    ("cpp", "int compute() {\n}", None),
+    ("cu", "__global__ void compute() {\n}", None),
+    ("ts", "export function compute(): void {\n}", "function"),
+    ("js", "export function compute() {\n}", "function"),
+    ("go", "func compute() {\n}", "func"),
+]
+
+
+@pytest.mark.parametrize(("extension", "snippet", "lexical_kind"), _OUTLINE_CASES)
+def test_outline_without_ast_grep(tmp_path, monkeypatch, extension, snippet, lexical_kind):
+    file = "unit." + extension
+    document = seal_repo_view(tmp_path, "view", {file: ("// header\n" + snippet).encode()})
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(git_commands, "run", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+    with ResourceView(document) as view:
+        page = view.outline("repo/" + file)
+        assert page["parser"] == "lexical"
+        assert page["symbols"] == ([] if lexical_kind is None else [
+            {"name": "compute", "kind": lexical_kind, "start_line": 2, "end_line": 2},
+        ])
+
+
+@pytest.mark.skipif(not shutil.which("ast-grep"), reason="Live structural navigation requires ast-grep outline")
+@pytest.mark.parametrize(("extension", "snippet", "_lexical_kind"), _OUTLINE_CASES)
+def test_outline_with_live_ast_grep(tmp_path, extension, snippet, _lexical_kind):
+    raw = ("// π\n" + snippet + "\n").replace("\n", "\r\n").encode()
+    file = "unit." + extension
+    document = seal_repo_view(tmp_path, "view", {file: raw})
+    uri = "repo/" + file
+    with ResourceView(document) as view:
+        page = view.outline(uri)
+        assert page["parser"] == "ast-grep"
+        assert page["symbols"] == [{"name": "compute", "kind": "function", "start_line": 2, "end_line": 3}]
+        assert not view._read_spans
+        assert view.read(uri, symbol="compute")["content"].encode() == raw.split(b"\n", 1)[1]
+
+
+@pytest.mark.skipif(not shutil.which("ast-grep"), reason="Live structural navigation requires ast-grep outline")
+def test_outline_ast_grep_uses_only_scoped_stdin_and_caches_by_digest_language_parser(tmp_path, monkeypatch):
+    raw = b"export class Batch {\n  run() { return 1; }\n}\n"
+    doc = seal_repo_view(tmp_path, "view", dict.fromkeys(("a.ts", "b.ts", "a.js"), raw))
+    run = git_commands.run
+    calls = []
+
+    def record(command, env, limits, *, input_data, cwd):
+        assert Path(command[0]).name in ("ast-grep", "ast-grep.exe")
+        assert command[1:5] == ["outline", "--json=stream", "--stdin", "--lang"]
+        assert command[6:] == ["--config", os.devnull]
+        assert input_data == raw and not env and cwd == Path(cwd.anchor)
+        assert 0 < limits.timeout <= 5 and 0 < limits.stdout <= 1024 * 1024
+        calls.append(command[5])
+        return run(command, env, limits, input_data=input_data, cwd=cwd)
+
+    monkeypatch.setattr(git_commands, "run", record)
+    with ResourceView(doc) as view:
+        with pytest.raises(ValueError, match="authorized"):
+            view.outline("repo/unlisted.ts")
+        with monkeypatch.context() as patch:
+            patch.setenv("PATH", str(tmp_path))
+            assert view.outline("repo/a.ts")["parser"] == "lexical"
+        page = view.outline("repo/a.ts")
+        assert [row["name"] for row in page["symbols"]] == ["Batch", "Batch.run"]
+        assert str(tmp_path) not in json.dumps(page) and "return 1" not in json.dumps(page)
+        page["symbols"][0]["name"] = "mutated"
+        assert view.outline("repo/b.ts")["symbols"][0]["name"] == "Batch"
+        assert view.outline("repo/a.js")["parser"] == "ast-grep"
+        assert calls == ["typescript", "javascript"]
+
+
+@pytest.mark.skipif(not shutil.which("ast-grep"), reason="Live structural navigation requires ast-grep outline")
+@pytest.mark.parametrize(("file", "raw", "name", "expected"), [
+    ("impl.rs", b"impl<T> Work<T> {\n fn add() {}\n}\n", "Work<T>.add", " fn add() {}\n"),
+    ("main.js", b"export function $make() {\n}\n", "$make", "export function $make() {\n}\n"),
+])
+def test_outline_ast_grep_names_can_be_read_verbatim(tmp_path, file, raw, name, expected):
+    with ResourceView(seal_repo_view(tmp_path, "view", {file: raw})) as view:
+        uri = "repo/" + file
+        assert name in [row["name"] for row in view.outline(uri)["symbols"]]
+        assert view.read(uri, symbol=name)["content"] == expected
+        with pytest.raises(ValueError, match="Unknown symbol"):
+            view.read(uri, symbol="../" + name)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local executable fixture")
+@pytest.mark.parametrize("action", [
+    "raise SystemExit(2)", "print('invalid JSON')", "print('x' * 600000)", "import time; time.sleep(30)",
+    """print('{"path":"STDIN","language":"Rust","items":[{"name":"private","symbolType":"function","range":{"byteOffset":{"start":0,"end":11}}}]}')""",
+])
+def test_outline_ast_grep_failure_is_bounded_and_lexical(tmp_path, monkeypatch, action):
+    tool = tmp_path / "ast-grep"
+    marker = tmp_path / "started"
+    tool.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n{action}\n")
+    tool.chmod(0o700)
+    doc = seal_repo_view(tmp_path, "view", {"a.rs": b"fn work() {\n}\n"})
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with ResourceView(doc) as view:
+        page = view.outline("repo/a.rs")
+        assert marker.exists()
+        assert page["parser"] == "lexical"
+        assert page["symbols"] == [{"name": "work", "kind": "fn", "start_line": 1, "end_line": 1}]

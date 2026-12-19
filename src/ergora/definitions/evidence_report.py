@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
-from html.parser import HTMLParser
+from html import unescape
 from typing import Any
 
 from ergora.definitions.agents import MAX_RESULT_BYTES, SUMMARY_FIELDS, response_text
@@ -15,11 +17,6 @@ from ergora.storage.assets import parse_json
 
 INVALID_EVIDENCE_REPORT = "invalid_evidence_report"
 PROVENANCE_FIELDS = ("evidentiary_status", "resolved_sources", "unresolved_sources")
-_FORBIDDEN = {"script", "iframe", "form", "object", "embed", "base"}
-_RAW_TAG = re.compile(r"<\s*(?:script|iframe|form|object|embed|base)\b", re.I)
-_ASSETS = {"link", "script", "style", "img", "image", "use", "source", "audio", "video", "track",
-           "feimage", "iframe", "object", "embed"}
-_STRUCTURE = ("html", "head", "/head", "body", "/body", "/html")
 _SOURCE_FIELDS = {"id", "reference", "identity", "coverage"}
 
 
@@ -120,243 +117,44 @@ def public_audience_from_input(task: str | bytes, envelope: dict[str, Any] | Non
     return public_audience_from_task(task, inputs_extra=(envelope or {}).get("inputs_extra"))
 
 
-_CSP = {
-    **dict.fromkeys(("default-src", "script-src", "script-src-elem", "script-src-attr", "object-src", "frame-src",
-                     "child-src", "worker-src", "connect-src", "media-src", "base-uri", "form-action", "manifest-src",
-                     "frame-ancestors", "navigate-to"), ("'none'",)),
-    **dict.fromkeys(("style-src", "style-src-elem", "style-src-attr"), ("'none'", "'unsafe-inline'")),
-    **dict.fromkeys(("img-src", "font-src"), ("'none'", "data:")),
+_REPORT_TAGS = {
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "hr", "blockquote", "pre", "code", "kbd", "samp",
+    "strong", "em", "b", "i", "small", "sub", "sup", "mark", "del", "ins", "ul", "ol", "li", "dl", "dt", "dd",
+    "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "details", "summary", "section", "div", "span",
 }
+_REPORT_MARKUP = re.compile(r"</?(?:" + "|".join(sorted(_REPORT_TAGS)) + r")\s*/?>", re.I | re.ASCII)
+_REPORT_STYLE = """body{max-width:72rem;margin:auto;padding:1rem;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+pre{white-space:pre-wrap}table{display:block;overflow-x:auto;border-collapse:collapse}
+th,td{border:1px solid #888;padding:.4rem;text-align:left}summary{cursor:pointer}
+@media print{table{display:table;overflow:visible}tr,pre{break-inside:avoid}}"""
 
 
-def _check_csp(content: str) -> None:
-    if not content.isascii():
-        raise InvalidEvidenceReportError("html", "unsafe_csp")
-    seen = set()
-    for directive in content.lower().split(";"):
-        parts = [token for token in re.split(r"[ \t\n\f\r]+", directive) if token]
-        if not parts:
-            continue
-        name = parts[0]
-        if name in seen or len(parts) != 2 or parts[1] not in _CSP.get(name, ()):
-            raise InvalidEvidenceReportError("html", "unsafe_csp")
-        seen.add(name)
-    if "default-src" not in seen:
-        raise InvalidEvidenceReportError("html", "missing_default_deny_csp")
+def _render_html(fragment: str, public: bool) -> str:
+    """Only the host supplies document structure, policy and styles."""
+    import nh3
 
-
-def _compact(value: str) -> str:
-    return re.sub(r"[\x00-\x20]+", "", value.lower()).replace("\\", "/")
-
-
-_INLINE = re.compile(r"data:(?:image/(?:png|jpeg|webp|gif)|font/(?:woff2?|ttf|otf));")
-
-
-def _safe_asset(value: str, *, css: bool = False) -> bool:
-    target = _compact(value)
-    if target.startswith("#"):
-        return len(target) > 1
-    return bool(_INLINE.match(target)) or (not css and target.startswith("data:image/jpg;"))
-
-
-_SRCSET_CANDIDATE = re.compile(r"\s*((?:data:[^\s,]+,)?[^\s,]+)(?:\s+[^,]*)?(?:,|\Z)", re.I)
-
-
-def _srcset_targets(value: str) -> list[str]:
-    # Capture one URL token per candidate, including the comma after a data header.
-    targets = []
-    start = 0
-    while start < len(value):
-        match = _SRCSET_CANDIDATE.match(value, start)
-        if not match or (_compact(match[1]).startswith("data:") and "," not in match[1]):
-            raise InvalidEvidenceReportError("html", "external_asset")
-        targets.append(match[1])
-        start = match.end()
-    return targets
-
-
-_CSS_QUOTE_OR_COMMENT = re.compile(r"""'[^'\r\n\f]*'|"[^"\r\n\f]*"|/\*.*?\*/|['"]|/\*""", re.S)
-_CSS_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|@import|url\s*\(|image-set\s*\(|[(),]""", re.I)
-
-
-def _without_css_comments(css: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        token = match[0]
-        if token in {"/*", "'", '"'}:
-            raise InvalidEvidenceReportError("html", "unsafe_css")
-        return "" if token.startswith("/*") else token
-
-    return _CSS_QUOTE_OR_COMMENT.sub(replace, css)
-
-
-def _check_css_url(argument: str) -> None:
-    target = argument.strip()
-    if len(target) >= 2 and target[0] in {"'", '"'} and target[0] == target[-1]:
-        target = target[1:-1]
-    if not _safe_asset(target, css=True):
-        raise InvalidEvidenceReportError("html", "unsafe_css")
-
-
-_IMAGE_SOURCE = re.compile(r"""\s*(?:('[^']*'|"[^"]*")|url\s*\()""", re.I)
-
-
-def _check_image_source(css: str, offset: int) -> None:
-    source = _IMAGE_SOURCE.match(css, offset)
-    if not source:
-        raise InvalidEvidenceReportError("html", "unsafe_css")
-    if source[1]:
-        _check_css_url(source[1])
-
-
-def _check_css(css: str) -> None:
-    if "\\" in css:
-        raise InvalidEvidenceReportError("html", "unsafe_css")
-    css = _without_css_comments(css)
-    # Nested url() calls are checked separately from direct image-set strings.
-    stack: list[tuple[str, int]] = []
-    for match in _CSS_TOKEN.finditer(css):
-        part = match[0].lower()
-        if part == "@import":
-            raise InvalidEvidenceReportError("html", "unsafe_css")
-        if part.endswith("("):
-            function = part[:-1].strip()
-            if function == "image-set":
-                _check_image_source(css, match.end())
-            stack.append((function, match.end()))
-        elif part == "," and stack and stack[-1][0] == "image-set":
-            _check_image_source(css, match.end())
-        elif stack and part == ")":
-            function, start = stack.pop()
-            if function == "url":
-                _check_css_url(css[start:match.start()])
-    if stack:
-        raise InvalidEvidenceReportError("html", "unsafe_css")
-
-
-_SVG_URL_ATTRIBUTES = {
-    "fill", "stroke", "filter", "clip-path", "mask", "marker-start", "marker-mid", "marker-end", "cursor",
-}
-
-
-def _check_attribute(tag: str, name: str, value: str) -> None:
-    if name.startswith("on"):
-        raise InvalidEvidenceReportError("html", "event_handler")
-    if name == "ping":
-        raise InvalidEvidenceReportError("html", "external_asset")
-    compact = _compact(value)
-    href = name in {"href", "xlink:href"}
-    if any(token in compact for token in ("javascript:", "vbscript:", "data:text/html")) or (
-        href and tag in {"a", "area"} and compact.startswith("data:")
-    ):
-        raise InvalidEvidenceReportError("html", "active_uri")
-    if name == "style" or name in _SVG_URL_ATTRIBUTES:
-        _check_css(value)
-    if name in _SVG_URL_ATTRIBUTES and compact != value and ("url(" in compact or "image-set(" in compact):
-        _check_css(compact)
-    if name in {"srcset", "imagesrcset"}:
-        targets = _srcset_targets(value)
-    elif name in {"src", "poster", "background"} or (href and tag in _ASSETS):
-        targets = [value]
-    else:
-        return
-    if not targets or not all(map(_safe_asset, targets)):
-        raise InvalidEvidenceReportError("html", "external_asset")
-
-
-class _OfflineHTML(HTMLParser):
-    def __init__(self, public_audience: bool) -> None:
-        super().__init__()
-        self.public_audience = public_audience
-        self.structure: list[str] = []
-        self.metadata: set[str] = set()
-        self.foreign_depth = 0
-        self.in_style = False
-        self._text_chunks: list[str] = []
-
-    def _flush_text(self) -> None:
-        if self._text_chunks:
-            text = "".join(self._text_chunks)
-            self._text_chunks.clear()
-            _check_text("html", text, self.public_audience)
-            if self.in_style:
-                _check_css(text)
-
-    def _meta(self, attrs: dict[str, str]) -> None:
-        raw_equiv = attrs.get("http-equiv", "").lower()
-        if raw_equiv.strip() == "refresh":
-            raise InvalidEvidenceReportError("html", "refresh")
-        if self.structure != ["html", "head"]:
-            return
-        content = attrs.get("content", "")
-        if attrs.get("charset", "").strip():
-            self.metadata.add("charset")
-        if attrs.get("name", "").strip().lower() == "viewport" and content.strip():
-            self.metadata.add("viewport")
-        if raw_equiv == "content-security-policy":
-            _check_csp(content)
-            self.metadata.add("csp")
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self._flush_text()
-        if tag in {"svg", "math"}:
-            self.foreign_depth += 1
-        if tag == "style" and self.foreign_depth > 0:
-            raise InvalidEvidenceReportError("html", "forbidden_foreign_style")
-        if tag in _FORBIDDEN:
-            raise InvalidEvidenceReportError("html", "forbidden_tag")
-        if tag in _STRUCTURE:
-            self.structure.append(tag)
-        values = {}
-        for name, value in attrs:
-            if name in values:
-                raise InvalidEvidenceReportError("html", "duplicate_attribute")
-            attr_val = value or ""
-            _check_text("html", attr_val, self.public_audience)
-            _check_attribute(tag, name, attr_val)
-            values[name] = attr_val
-        if tag == "meta":
-            self._meta(values)
-        if tag == "style":
-            self.in_style = True
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _STRUCTURE or tag == "style":
-            raise InvalidEvidenceReportError("html", "self_closing_container")
-        super().handle_startendtag(tag, attrs)
-
-    def handle_endtag(self, tag: str) -> None:
-        self._flush_text()
-        if tag in {"svg", "math"} and self.foreign_depth:
-            self.foreign_depth -= 1
-        if tag in _STRUCTURE:
-            self.structure.append("/" + tag)
-        if tag == "style":
-            self.in_style = False
-
-    def handle_data(self, data: str) -> None:
-        self._text_chunks.append(data)
-
-    def close(self) -> None:
-        super().close()
-        self._flush_text()
-
-
-def _check_html(html: str, public_audience: bool) -> None:
-    if _RAW_TAG.search(html):
-        raise InvalidEvidenceReportError("html", "forbidden_tag")
-    parser = _OfflineHTML(public_audience)
+    # Check the original (including rejected attributes) and text joined across inline markup.
+    _check_text("html", fragment, public)
     try:
-        parser.feed(html)
-        parser.close()
-    except AssertionError as error:
-        raise InvalidEvidenceReportError("html", "malformed_document") from error
-    if parser.in_style:
-        raise InvalidEvidenceReportError("html", "unclosed_style")
-    if tuple(parser.structure) != _STRUCTURE:
-        raise InvalidEvidenceReportError("html", "incomplete_document")
-    for key in ("charset", "viewport", "csp"):
-        if key not in parser.metadata:
-            raise InvalidEvidenceReportError("html", f"missing_{key}")
+        decoded = unescape(fragment)
+    except ValueError:
+        raise InvalidEvidenceReportError("html", "malformed_entity") from None
+    _check_text("html", decoded, public)
+    body = nh3.clean(fragment, tags=_REPORT_TAGS, attributes={}, url_schemes=set(), url_relative="deny", link_rel=None)
+    text = nh3.clean(body, tags=set(), attributes={})
+    _check_text("html", unescape(text), public)
+    # Reject unsupported author markup rather than silently deleting reported evidence.
+    if not text.strip() or "<" in _REPORT_MARKUP.sub("", fragment) or "\x00" in fragment:
+        raise InvalidEvidenceReportError("html", "expected_passive_fragment")
+    digest = base64.b64encode(hashlib.sha256(_REPORT_STYLE.encode()).digest()).decode("ascii")
+    return f"""<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{digest}'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evidence report</title>
+<style>{_REPORT_STYLE}</style>
+</head><body><main>{body}</main></body></html>"""
 
 
 def _nonempty(value: Any) -> bool:
@@ -435,9 +233,8 @@ def validate_evidence_report_document(
     html = payload["html"]
     if html != "":
         if not _nonempty(html):
-            raise InvalidEvidenceReportError("html", "expected_document_or_empty_string")
-        _check_text("html", html, public_audience)
-        _check_html(html, public_audience)
+            raise InvalidEvidenceReportError("html", "expected_fragment_or_empty_string")
+        payload["html"] = _render_html(html, public_audience)
     _check_sources(payload["sources"], public_audience)
     limitations = payload["limitations"]
     if not isinstance(limitations, list) or not all(map(_nonempty, limitations)):

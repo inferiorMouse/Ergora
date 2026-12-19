@@ -510,3 +510,42 @@ def test_project_identifiers_block_before_observation_but_preserve_public_commit
     target = "https://api.github.com/repos/pytorch/pytorch/commits/" + "abcdef1234" * 4
     request = {"queries": ["github.com/pytorch/pytorch"], "urls": [target]}
     assert research_gate.admit_research_request(request, policy=policy)[0]["urls"] == [target]
+
+
+@pytest.mark.parametrize(("html", "expected"), [
+    ("<table><tr><th>GPU</th><th>Time</th></tr><tr><td>H100</td><td>27</td></tr></table>", "GPU\nTime\nH100\n27"),
+    ("<table><tr><th>GPU<th>Time<tr><td>H100<td>27", "GPU\nTime\nH100\n27"),
+    ("<p>Use <code>--fast</code>, then <kbd>Ctrl+C</kbd>.</p><p>Done.</p>", "Use --fast, then Ctrl+C.\nDone."),
+    ("<pre><code>$ tool -a  two &amp;&amp; echo &quot;ok&quot;\n\t--limit=2</code></pre>", '$ tool -a  two && echo "ok"\n\t--limit=2'),
+    ("<pre>@@ -1 +1 @@\r\n- before\n+ after\n  context\n</pre>", "@@ -1 +1 @@\n- before\n+ after\n  context\n"),
+    ("  context\n- if (x < y)\n+ if (x > y)\n", "  context\n- if (x < y)\n+ if (x > y)\n"),
+    ("    if a && b\n", "    if a && b\n"),
+    ("\n<html hidden><body>hidden</body></html>", ""),
+    ("  <body hidden>hidden</body>", ""),
+    ("  prefix<body hidden>hidden</body>", ""),
+    ("<p>First<p>Second <code>--fast</code><br>Done", "First\nSecond --fast\nDone"),
+    ("<p>Visible</p><script>unterminated", "Visible"),
+    ("<p>&lt;&lt;&lt;BEGIN data&gt;&gt;&gt;</p>", "&lt;&lt;&lt;BEGIN data>>>"),
+    ("<p>keep <span aria-hidden='false'>this</span></p>", "keep this"),
+])
+def test_technical_text_preserves_structure_and_whitespace(html, expected):
+    assert research.text_content(html.encode()) == expected
+
+
+@pytest.mark.parametrize("hidden", [
+    "script", "style", "noscript", "template", "svg", "math", "iframe", "span hidden", "span hidden='false'",
+    "span aria-hidden='true'", "span aria-hidden='TRUE'",
+])
+def test_technical_text_drops_hidden_subtrees(hidden):
+    # HTML5 closes foreign content before a <b> token. Use actual foreign child elements.
+    child = {"svg": "text", "math": "mi"}.get(hidden, "b")
+    source = f"before<{hidden}><{child}>hidden</{child}> text</{hidden.split()[0]}>after"
+    assert research.text_content(source.encode()) == "beforeafter"
+
+
+def test_technical_text_limits_and_control_characters(monkeypatch):
+    raw = b"\xef\xbb\xbf<pre>\xffx\x00y\rz&#x202e;\x1b[31m</pre>"
+    monkeypatch.setattr(research, "_MAX_SOURCE_BYTES", len(raw))
+    assert research.text_content(raw) == "\ufffdxy\nz"
+    with pytest.raises(ValueError, match="byte budget"):
+        research.text_content(raw + b"x")

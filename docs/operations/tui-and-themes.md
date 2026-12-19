@@ -6,7 +6,7 @@ Ergora provides a full-screen terminal console (`ergora ui terminal`), customiza
 
 ## 1. Install Optional TUI Extras
 
-The core CLI runs with only `PyYAML` and `jsonschema`. For rich line editing and keyboard completion, install the optional `tui` extra:
+For rich line editing and keyboard completion, install the optional `tui` extra:
 
 ```bash
 pip install '.[tui]'

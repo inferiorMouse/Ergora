@@ -8,7 +8,7 @@
 
 每个 Agent 定义都拥有不可变的 `id`、`version` 与内容摘要，并绑定三类版本化资源：
 
-- **说明（`instructions`）**：角色契约与输出格式约束（例如 `ergora-evidence-report-author@1.0.9` 的 `evidence-report` 契约）。
+- **说明（`instructions`）**：角色契约与输出格式约束（例如 `ergora-evidence-report-author@1.0.12` 的 `evidence-report` 契约）。
 - **Skill（`skill`）**：包含 `SKILL.md` 及可选参考资料或脚本的领域目录。
 - **上下文（`context`）**：每次调用均附加的固定背景文档（例如 `environment-change-record.md`）。
 
@@ -16,8 +16,8 @@
 
 ```mermaid
 flowchart TD
-  Root["根工作流：ergora-evidence-report@1.0.10"] --> Res["继承工作流说明"]
-  Res --> Leaf["叶节点 Agent：ergora-evidence-report-author@1.0.9"]
+  Root["根工作流：ergora-evidence-report@1.0.13"] --> Res["继承工作流说明"]
+  Res --> Leaf["叶节点 Agent：ergora-evidence-report-author@1.0.12"]
   Binding["后端绑定：antigravity-cli / codex / claude-code / 自定义供应商"] --> Leaf
   Leaf --> Prompt["冻结编译提示词与 SHA-256 摘要"]
 ```
@@ -28,14 +28,14 @@ Ergora 将专家角色定义和后端 CLI 绑定分为两个独立层次。
 
 | 层次 | 定义内容 | `demo-opt` 示例 |
 |---|---|---|
-| 专家 Agent | 领域角色、说明、Skill 与输出契约 | `ergora-evidence-report-author@1.0.9`（`role: inspector`） |
+| 专家 Agent | 领域角色、说明、Skill 与输出契约 | `ergora-evidence-report-author@1.0.12`（`role: inspector`） |
 | 后端绑定 | CLI 可执行文件、模型 ID、推理力度与认证路径 | `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: xhigh`），或通过 `--allow-provider-switch` 显式切换 |
 
 切换后端时必须重新选择目标后端支持的模型。任一后端失败时，Ergora 不会静默回退到其他供应商。
 
 ## `demo-opt` 实操示例
 
-`evidence-report` 安装独立版本的 `ergora-evidence-report-author@1.0.9`。该 Agent 负责 `inspector` 角色，使用声明的 Antigravity CLI 后端。修订 Agent 时发布新版本，旧清单继续绑定原版本。
+`evidence-report` 安装独立版本的 `ergora-evidence-report-author@1.0.12`。该 Agent 负责 `inspector` 角色，使用声明的 Antigravity CLI 后端。修订 Agent 时发布新版本，旧清单继续绑定原版本。
 
 ## Agent 定义不授予哪些权限
 
