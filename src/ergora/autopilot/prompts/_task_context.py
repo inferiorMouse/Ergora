@@ -14,6 +14,7 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.inputs import _grants, _views
 from ergora.autopilot.policy import benchmark
+from ergora.autopilot.prompts._patch_history import patch_history_notice
 from ergora.autopilot.state import _projections, _records
 from ergora.autopilot.state._rounds import trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -484,6 +485,8 @@ def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
     if run.get("_omit_optional_advice"):
         return []
     lines = []
+    if notice := patch_history_notice(run.get("round_history", []), path, dispatch_round or run["round"]):
+        lines.extend(["", notice])
     if recalled:
         route = _routing._selected_route(run, path)
         if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):

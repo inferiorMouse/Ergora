@@ -1,0 +1,321 @@
+"""Read-only trace windows, native receipts and archived writer context."""
+
+import json
+import os
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fixtures import autopilot_support as support
+from fixtures import workflow_support as wf
+from fixtures.git_support import commit_files, init_git_repo
+
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.autopilot.coordination import engine
+from ergora.autopilot.prompts import _task_context
+from ergora.autopilot.prompts._patch_history import patch_history_notice
+from ergora.autopilot.state import _projections
+from ergora.configuration import projects
+from ergora.identity import sha256_bytes
+from ergora.operations import experience, rsi_observability
+from ergora.operations.rsi_observability import bucketed_telemetry, passive_affordance_audit, trajectory_view
+from ergora.storage.state import State, now
+
+_WRITER = "root/author"
+_REVIEW = "root/audit"
+
+
+def _files(root):
+    return {p.relative_to(root): (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+
+
+def _seed(state, number, status="completed", *, files=None, seconds=10, project="demo", workflow="test-loop",
+          events=(), **fields):
+    rid = f"{number:016x}"
+    start = datetime(2025, 1, 1, tzinfo=UTC) + timedelta(days=number)
+    end = (start + timedelta(seconds=seconds)).isoformat()
+    context = {} if files is None else {"review_packet": {"changed_paths": [f"{i}.py" for i in range(files)]}}
+    doc = {"project": project, "run_id": rid, "status": status, "workflow": {"id": workflow}, "round": 1,
+           "created_at": start.isoformat(), "finished_at": end, "initial_context": context, **fields}
+    with state.transaction() as db:
+        db.execute("INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
+                   (rid, project, status, json.dumps(doc), end))
+        for seq, (name, details) in enumerate(events, 1):
+            item = {"event": name, "details": details, "timestamp": end, "seq": seq, "run_id": rid}
+            db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, seq, name, end, json.dumps(item)))
+    return rid
+
+
+def test_windows_and_bucket_boundaries(tmp_path):
+    state = State(tmp_path / "state")
+    _seed(state, 1, files=41)
+    _seed(state, 2, files=40)
+    _seed(state, 3, files=11)
+    _seed(state, 4, files=10, seconds=6)
+    stopped = _seed(state, 5, "stopped", files=1, seconds=27)
+    failed = _seed(state, 6, "failed", files=1, seconds=4)
+    success = _seed(state, 7, files=2, seconds=2, round=3)
+    _seed(state, 8, workflow="other", leaves=[{"path": _WRITER}])
+    _seed(state, 9, project="other", files=2)
+    before = _files(state.root)
+    rows = bucketed_telemetry(state, project="demo")["buckets"]
+    assert [(row["workflow_id"], row["scale_bucket"], row["total"]) for row in rows] == [
+        ("other", "unclassified", 1), ("test-loop", "small", 4), ("test-loop", "medium", 2), ("test-loop", "large", 1)]
+    small = rows[1]
+    assert (small["completed"], small["failed"], small["cancelled"], small["completion_rate"]) == (2, 1, 1, 0.5)
+    assert small["wall_s"] == {"samples": 4, "median": 5, "p95": 27}
+    assert small["tokens"] == {"input_tokens": None, "output_tokens": None}
+    assert small["review_blockers"] is None
+    options = {"window_runs": 3, "project": "demo", "workflow": "test-loop"}
+    traces = trajectory_view(state, **options)["trajectories"]
+    assert [row["run_id"] for row in traces] == [success, failed, stopped]
+    assert traces[0]["rounds"] == 3 and traces[0]["scale_bucket"] == "small"
+    assert trajectory_view(state, include_success=False, **options)["trajectories"] == traces[1:]
+    assert bucketed_telemetry(state, **options)["buckets"][0]["total"] == 3
+    assert trajectory_view(state, project="absent")["trajectories"] == []
+    assert before == _files(state.root)
+
+
+@pytest.mark.parametrize("view", [trajectory_view, passive_affordance_audit, bucketed_telemetry])
+@pytest.mark.parametrize("bad", [0, -1, 1001, True])
+def test_window_bound(tmp_path, view, bad):
+    state = State(tmp_path / "state")
+    with pytest.raises(ValueError, match="1 to 1000"):
+        view(state, window_runs=bad)
+
+
+def test_retries_cumulative_heartbeats_and_privileges_across_runs(tmp_path):
+    state = State(tmp_path / "state")
+    leaves = [{"path": _WRITER, "permissions": {"shell": True, "write": ["workspace"], "network": ["web_search"]}},
+              {"path": "root/check", "capability": "job.local"}]
+
+    def attempt(aid, number=1, path=_WRITER):
+        return {"node": path, "agent_run_id": aid, "round": number, "used_custom_runner": True}
+
+    first = attempt("a")
+    second = attempt("b")
+    third = attempt("c", 2)
+    check = attempt("d", path="root/check")
+    events = [
+        ("leaf_dispatched", first),
+        *(("leaf_heartbeat", {**first, "failed_reads": count}) for count in (1, 2, 2)),
+        ("leaf_failed", {**first, "error": "Permission denied while opening a path"}),
+        ("leaf_dispatched", second), ("leaf_completed", second),
+        ("leaf_dispatched", third), ("leaf_heartbeat", {**third, "failed_reads": 1}),
+        ("leaf_completed", third), ("leaf_dispatched", check), ("leaf_completed", check),
+    ]
+    rid = _seed(state, 1, leaves=leaves, round=2, events=events)
+    _seed(state, 2, "failed", leaves=leaves, events=[
+        ("leaf_dispatched", first), ("leaf_heartbeat", {**first, "failed_reads": 2}),
+        ("leaf_failed", {**first, "failure_kind": "isolation_denied"})],
+        node_states={_WRITER: {"workspace_receipt": {"round_diff_stat": "x.py | 1 +"}}})
+    before = _files(state.root)
+    row = trajectory_view(state)["trajectories"][1]
+    assert row["retries"] == 1 and row["mcp_errors"] == 3
+    bucket, = bucketed_telemetry(state)["buckets"]
+    assert bucket["mcp_errors"] == 5 and bucket["retries"] == 1
+    report = passive_affordance_audit(state)
+    assert not report["execution_authorized"]
+    assert [(s["status"], s["errors"]) for s in report["tool_error_bursts"]] == [("failed", 2), ("completed", 3)]
+    denial, = report["permission_denials"]
+    assert (denial["run_id"], denial["leaf"], denial["count"]) == (rid, _WRITER, 1)
+    slack = report["unobserved_in_window"]
+    assert {s["grant"] for s in slack} == {"network:web_search", "shell"}
+    assert all(s["declared_runs"] == s["dispatched_runs"] == 2 for s in slack)
+    latest = passive_affordance_audit(state, window_runs=1)
+    assert "capability:job.local" in {s["grant"] for s in latest["unobserved_in_window"]}
+    assert before == _files(state.root)
+
+
+@pytest.fixture
+def review(base):
+    state, reviewer, folder = base
+    repo = folder / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    wf.imported(base, wf.definition("review", [wf.leaf("audit", reviewer)]))
+    return {"project": "demo", "workflow": "review", "workflow_version": "1.0.0", "goal": "Review",
+            "mode": "text-only", "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}
+
+
+def _finish(state, run):
+    if run["status"] == "awaiting_acceptance":
+        options = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"])
+        run = engine.decide_run(state, run["run_id"], "approve", options)
+    assert run["status"] == "completed", run.get("stop_reason")
+    return run["run_id"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_original_tokens_feedback_and_separate_evaluation_populations(base, review, monkeypatch):
+    state, reviewer, folder = base
+    support.write_stub_cli(folder, "codex", """
+import json, pathlib, sys
+failed = "Invalid reply" in sys.stdin.read()
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":40}}))
+result = {} if failed else {"summary":"Checked", "decision":"approve", "artifacts":{"response":"Evidence"}}
+pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(json.dumps(result))
+""")
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
+    rid = _finish(state, engine.start_run(state, raw_config=review))
+    plan = {"subject_kind": "agent", "subject_digest": reviewer["digest"], "leaf": _REVIEW,
+            "production": {"window": {"start": "2000-01-01T00:00:00+00:00", "end": now()},
+                           "sampling_policy": {"sample_size": 1}, "seed": "audit"}}
+    cohort = experience.schedule_evaluation(state, project="demo", plan=plan)
+    scope = {"project": "demo", "cohort_digest": cohort["cohort_digest"]}
+    experience.adjudicate_evaluation(state, **scope, slot_id="audit-" + rid, human=True,
+        adjudication={"ground_truth": "faulty", "defect_caught": False, "fabricated_allegations": False,
+                      "reason": "Independent reproduction"}, evidence=b"Independent regression")
+    witness = folder / "regression.txt"
+    witness.write_text("Assertion failed")
+    experience.record_feedback(state, project="demo", run_id=rid, leaf=_REVIEW, kind="false_approval",
+                               defect_class="regression", summary="Observed regression", evidence_file=witness)
+    failed = engine.start_run(state, raw_config={**review, "goal": "Invalid reply"})
+    assert failed["status"] == "failed"
+    before = _files(state.root)
+    bucket, = bucketed_telemetry(state)["buckets"]
+    assert bucket["tokens"] == {"input_tokens": 600, "output_tokens": 80}
+    assert bucket["quality_escapes"] == bucket["feedback"]["false_approval"] == 1
+    assert bucket["full_evaluation_cohorts"] == [{**scope, "d1": {"k": 0, "n": 0}, "d2": {"k": 1, "n": 1},
+                                                  "d3": {"k": 0, "n": 0}, "d4": {"k": 1, "n": 1}}]
+    rows = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
+    assert rows[rid]["quality_escapes"] == 1 and rows[rid]["review_blockers"] == 0
+    assert rows[failed["run_id"]]["quality_escapes"] == 0
+    assert rows[rid]["summary"]["manifest_digest"] and rows[rid]["summary"]["latest_seq"] > 0
+    assert before == _files(state.root)
+
+
+def test_native_mcp_server_and_audit_digest(base, review, monkeypatch, source_task_mcp):
+    state, _, folder = base
+    evidence = folder / "evidence.txt"
+    evidence.write_bytes(b"review material")
+
+    def command(self, request):
+        reply = {"summary": "Checked", "decision": "approve", "artifacts": {"response": "Evidence"}}
+        cmd, stdin = support.workspace_reply(request, reply, usage={"input_tokens": 75, "output_tokens": 8, "total_tokens": 83})
+        reads = json.loads(cmd[4])
+        cmd[4] = json.dumps([{"path": "missing"}] * 2 + reads * 2)
+        return cmd, stdin
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    routing = {"backend": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh",
+               "allow_provider_switch": True, "backend_reason": "Exercise scoped native review"}
+    run = engine.start_run(state, raw_config={**review, "mode": "task-mcp", "routing": routing},
+                           options=engine.StartOptions(evidence_files=(evidence,)))
+    rid = _finish(state, run)
+    row, = trajectory_view(state)["trajectories"]
+    assert row["mcp_read_bytes"] == len(evidence.read_bytes()) * 2
+    assert row["mcp_errors"] == 2 and row["tokens"]["input_tokens"] == 75
+    report = passive_affordance_audit(state)
+    burst, = report["tool_error_bursts"]
+    slack = {s["grant"] for s in report["unobserved_in_window"]}
+    assert "mcp:list" in slack and "mcp:read" not in slack
+    assert burst["run_id"] == rid and burst["errors"] == 2
+    attempt = run["node_states"][_REVIEW]["last_run_id"]
+    (state.root / "runs" / f"{attempt}.mcp-native.jsonl").write_bytes(b"{}\n")
+    damaged, = trajectory_view(state)["trajectories"]
+    assert damaged["incomplete_attempts"] == 1 and damaged["mcp_read_bytes"] is None
+
+
+def test_provider_denials_exclude_prose_and_successful_output(tmp_path):
+    state = State(tmp_path / "state")
+    folder = state.root / "runs" / ("a" * 32)
+    folder.mkdir(parents=True)
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Permission denied"}},
+        {"type": "item.completed", "item": {"type": "command_execution", "status": "completed",
+                                            "aggregated_output": "EACCES"}},
+        {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1,
+                                            "aggregated_output": "Permission denied"}},
+        {"type": "item.completed", "item": {"type": "file_change", "status": "completed"}},
+        {"type": "item.completed", "item": {"type": "mcp_tool_call", "tool": "grep",
+                                            "result": {"isError": True, "content": "Sandbox denied"}}},
+        {"type": "item.completed", "item": {"type": "web_search", "status": "completed"}},
+    ]
+    raw = b"".join(json.dumps(event).encode() + b"\n" for event in events)
+    (folder / "stdout.txt").write_bytes(raw)
+    telemetry = {"attempt_id": folder.name, "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}
+    signals = rsi_observability._Leaf()
+    errors = rsi_observability._native_tools(state, telemetry, signals)
+    assert errors == {"grep": 1}
+    assert signals.denials == 2 and signals.other_errors == 1
+    assert signals.used == {"shell", "write:workspace", "network:web_search"}
+
+
+def _round(number, stat="src/core.py | 4 +++-", note="BLOCKER src/core.py:31"):
+    return {"round": number, "node_states": {
+        _WRITER: {"completed_round": number, "workspace_receipt": {"round": number, "round_diff_stat": stat}},
+        _REVIEW: {"completed_round": number, "verdict": "request-changes", "response_excerpt": note},
+    }}
+
+
+@pytest.mark.parametrize("stat,note", [
+    ("src/core.py | 4 ++--", "src/core.py"), ("src/core.py | 5 +----", "src/core.py"),
+    ("src/core.py | 500 +++-", "src/core.py"), (".../core.py | 2 ++", ".../core.py"),
+    ("lib/core.py | 4 +++-", "lib/core.py"), ("src/core.py | 2 ++", "sub/src/core.py:2"),
+    ("src/core.py | 2 ++", "src/core.py.bak"), ("src/core.py | 2 ++", "other/core.py"),
+])
+def test_notice_needs_exact_feedback_and_net_growth_in_both_rounds(stat, note):
+    assert patch_history_notice([_round(1), _round(2, stat, note)], _WRITER, 3) is None
+
+
+def test_notice_streaks_archived_blockers_and_partial_revisions():
+    recent = _round(3, "src/core.py | 4 +++-\n a.py | 2 ++", "a.py:5")
+    recent["advisory_blocker_handoffs"] = [{"round": 3, "source": "current_round", "blocker": "src/core.py:31"}]
+    prior = _round(2, "src/core.py | 4 +++-\n a.py | 2 ++", "src/core.py and a.py")
+    history = [_round(1, "src/core.py | 100 +++--\n 1 file changed, 59 insertions(+), 41 deletions(-)"), prior, recent]
+    notice = patch_history_notice(history, _WRITER, 4)
+    assert notice and len(notice.splitlines()) == 1
+    assert '"a.py" (rounds 2-3, +4/-0)' in notice and '"src/core.py" (rounds 1-3, +65/-43)' in notice
+    assert patch_history_notice(history, _WRITER, 5) is None
+    assert patch_history_notice(history[::2], _WRITER, 4) is None
+    recent["advisory_blocker_handoffs"][0]["source"] = "carryover"
+    assert "core.py" not in str(patch_history_notice(history, _WRITER, 4))
+    recent["node_states"][_WRITER]["completed_round"] = 2
+    assert patch_history_notice(history, _WRITER, 4) is None
+
+
+def test_archived_writer_notice_cold_replay(tmp_path):
+    state, repo = support.make_project(tmp_path)
+    init_git_repo(repo)
+    tasks = {}
+
+    def runner(request):
+        number, leaf = request["round"], request["leaf"]
+        tasks[number, leaf["path"]] = request["task_text"]
+        if leaf["role"] == "implementer":
+            commit_files(repo, f"round {number}", {"src/core.py": "pass\n" * number})
+            return {"status": "succeeded", "result": {"summary": "Candidate"}}
+        return {"status": "succeeded", "result": {"summary": "Checked",
+                "decision": "request-changes" if number < 4 else "approve",
+                "artifacts": {"response": "BLOCKER src/core.py:1" if number < 4 else "OK"}}}
+
+    config = {"project": "demo-proj", "workflow": "dev-loop", "workspace_dir": str(repo),
+              "goal": "Exercise archived review feedback", "auto_accept": True}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed" and run["round"] == 4, run.get("stop_reason")
+    writer = "root/develop"
+    for (number, path), task in tasks.items():
+        assert task.count("Patch history") == int(number >= 3 and path == writer)
+    assert '"src/core.py" (rounds 1-2, +2/-0)' in tasks[3, writer]
+    assert '"src/core.py" (rounds 1-3, +3/-0)' in tasks[4, writer]
+    cold = engine.inspect_run(State(state.root, read_only=True), run["run_id"])
+    repo.rename(tmp_path / "offline")
+    for number in range(1, 5):
+        prefix = _task_context.shared_task_prefix(cold, writer, dispatch_round=number)
+        assert tasks[number, writer].encode().startswith(prefix)
+    assert b"Patch history" not in _task_context.shared_task_prefix({**cold, "_omit_optional_advice": True}, writer)
+
+
+def test_blind_brief_never_consults_archived_feedback(base, review, monkeypatch):
+    state, _, folder = base
+    role = "performance-analyst"
+    node = {**wf.leaf("audit", wf.analysis_agent(state, folder, role)), "role": role}
+    wf.imported(base, wf.definition("blind-review", [node]))
+    inputs = {"extra": {"leaf_projections": {_REVIEW: "blind_problem_brief"},
+                        "problem_brief": {"measured_target": "Check correctness"}}}
+    run = engine.start_run(state, raw_config={**review, "workflow": "blind-review", "inputs": inputs}, options=engine.StartOptions(auto_advance=False))
+    assert _projections.effective_run_projection(run, run["leaves"][0]).mode == "blind_problem_brief"
+    before = _task_context.shared_task_prefix(run, _REVIEW)
+    monkeypatch.setattr(_task_context, "patch_history_notice", lambda *_: pytest.fail("opened history for blind leaf"))
+    run.update(round=3, round_history=[_round(1), _round(2)])
+    assert _task_context.shared_task_prefix(run, _REVIEW) == before

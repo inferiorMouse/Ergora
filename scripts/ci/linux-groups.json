@@ -13,6 +13,7 @@
       "tests/test_research_egress_and_clustering.py",
       "tests/test_round_offload.py",
       "tests/test_rsi_incident_replay.py",
+      "tests/test_rsi_observability.py",
       "tests/test_rsi_policy.py",
       "tests/test_slice2_two_mode_acceptance.py",
       "tests/test_structural_rsi_unshackled.py",
