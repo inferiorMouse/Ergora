@@ -172,7 +172,7 @@ def test_sigint_leaves_a_terminal_run(state_project):
     projects.bind(state, "demo", "implementer", {"tool": "command", "argv": [sys.executable, "-c", code]}, 1)
     prompt = repo / "prompt.txt"
     prompt.write_text("interrupt me")
-    process = subprocess.Popen([sys.executable, "-m", "ergora", "--home", str(state.root), "run", "agent", "run", "demo",
+    process = subprocess.Popen([sys.executable, "-m", "ergora", "--home", str(state.root), "workflow", "plumbing", "agent", "run", "demo",
                                 "implementer", "--prompt", str(prompt)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         for _ in range(100):

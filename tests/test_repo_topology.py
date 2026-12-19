@@ -652,7 +652,7 @@ def test_churn_is_commit_relative_and_replayable_with_shallow_disclosure(tmp_pat
     monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-01-04T00:00:00Z")
     revision = commit_files(repo, "anchor", {"code.py": "def f(a, b):\n    if a or b: return b\n"})
     commit_files(repo, "later", {"code.py": "new = 1"})
-    args = ["run", "review", "repo-health", "--repo", str(repo), "--rev", revision, "--json", "--churn-days", "1"]
+    args = ["review", "repo-health", "--repo", str(repo), "--rev", revision, "--json", "--churn-days", "1"]
     assert cli.main(args) == 0
     first = capsys.readouterr().out
     assert cli.main(args) == 0
@@ -713,7 +713,7 @@ def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path
     init_git_repo(repo, {"settings.toml": "enabled = true"})
     for start in range(0, len(names), 100):
         commit_files(repo, "add peers", dict(list(files.items())[start:start + 100]))
-    args = ["run", "review", "repo-health", "--repo", str(repo), "--out", str(out), "--json"]
+    args = ["review", "repo-health", "--repo", str(repo), "--out", str(out), "--json"]
     assert cli.main(args) == 0
     raw = (out / "repo-health.json").read_bytes()
     assert raw == capsys.readouterr().out.encode() and len(raw) <= 65536

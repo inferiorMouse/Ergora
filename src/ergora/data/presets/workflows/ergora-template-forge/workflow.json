@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-forge",
-  "version": "2.0.13",
+  "version": "2.0.14",
   "description": "Author or reuse a workflow or Skill and independently audit the frozen product and host checks.",
   "resources": [
     {
@@ -14,7 +14,7 @@
       "id": "ergora-template-forge-skill",
       "kind": "skill",
       "path": "skills/ergora-template-forge",
-      "digest": "daf0f75b1fffe63517ccf966225c5e1dfe71535c7cc23ba3f1fe86b7afce3146"
+      "digest": "69347c562dbf2298bb81c4cbea1f1bc361dfb8a174325836defff09cfcc046d7"
     }
   ],
   "permissions": {

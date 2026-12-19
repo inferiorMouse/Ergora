@@ -272,7 +272,7 @@ def doctor(state: State, project: str | dict, *, probe: bool = False, timeout: i
                            "configuration_valid": False, "error": resolved["validation"]["error"],
                            "version": "not_checked", "authentication": "not_checked", "connectivity": "not_checked",
                            "task_availability": "blocked", "probe_status": "not_requested",
-                           "remediation": ["Save an explicit compatible binding for this layer; inspect project config for its source."]})
+                           "remediation": ["Save an explicit compatible binding for this layer; inspect ergora project show PROJECT --effective for its source."]})
             continue
         key = json.dumps(binding, sort_keys=True)
         if key not in local_results:

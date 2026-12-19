@@ -44,7 +44,7 @@ python3 -m venv .venv
 |`development`|Web 控制台|所选开发工具与凭据|
 |`research`|Web 控制台|可信评价器。按选定负载配置 GPU 工具。|
 
-安装后运行 `ergora tools profiles` 查看同源配方（本地 API：`GET /api/installation-profiles`）。该描述仅是安装配方，实际状态需另行通过 `ergora tools check PROJECT` 与任务验收核查。安装 profile 不会启动服务、登录模型或运行训练；SDK 已安装不证明服务连通、工具已认证或结果已验证。
+安装后运行 `ergora tools profiles` 查看同源配方（本地 API：`GET /api/installation-profiles`）。该描述仅是安装配方，实际状态需另行通过 `ergora doctor --project PROJECT` 与任务验收核查。安装 profile 不会启动服务、登录模型或运行训练；SDK 已安装不证明服务连通、工具已认证或结果已验证。
 
 ### 准备离线依赖
 

@@ -46,7 +46,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "13e419d6ef36373745da984e3e4af77cfee0c2da846042d6ac75b32b23f7b346"
+      "bundle_sha256": "58db9a4e6eb5311c2f7b508f8c6538d6988b2b424863571b915af09f1b0c2bd6"
     },
     "training-optimization-loop": {
       "revise_from": "root/execute",

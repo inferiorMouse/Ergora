@@ -97,7 +97,7 @@ def test_crash_matrix(storage, phase, lookup, capsys):
         assert op["owner_epoch"][0] != owner_epoch()[0]
     op_id = op["op_id"]
     recovered = external_ops.reconcile_external_operation(state, op_id, runner, lookup_interval_seconds=0)
-    args = ["--home", str(state.root), "resolve", op_id, "--note", "verified", "--json"]
+    args = ["--home", str(state.root), "run", "resolve", op_id, "--note", "verified", "--json"]
     if phase == "post_phase_a_pre_send" or not lookup:
         assert recovered["state"] == "unknown_resolution_required"
         assert not provider.observed
@@ -134,7 +134,7 @@ def test_resolution_epoch_and_identity_guards(storage, capsys):
     with pytest.raises(ValueError, match="state"):
         external_ops.resolve_external_operation(storage, op["op_id"], action="confirm_absent")
     external_ops.reconcile_external_operation(storage, op["op_id"], object())
-    command = ["--home", str(storage.root), "resolve", op["op_id"]]
+    command = ["--home", str(storage.root), "run", "resolve", op["op_id"]]
     assert cli.main([*command, "--attach", " "]) == 2
     assert "handle" in capsys.readouterr().err
     assert cli.main([*command, "--abandon"]) == 0
@@ -237,11 +237,11 @@ def test_unknown_stops_dispatch_until_operator_confirms_absence(base, monkeypatc
         run = engine.start_run(state, raw_config=config, options=options)
     rid = run["run_id"]
     run = engine.advance_run(state, rid)
-    assert run["status"] == "needs_reconciliation" and "ergora resolve" in run["stop_reason"]
+    assert run["status"] == "needs_reconciliation" and "ergora run resolve" in run["stop_reason"]
     original = run["in_flight"]["agent_run_id"]
     op = external_ops.operation_for_attempt(state, rid, original)
     assert op and op["state"] == "unknown_resolution_required"
-    assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--confirm-absent", "--json"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "resolve", op["op_id"], "--confirm-absent", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "confirmed_absent"
     (repo / "finish").touch()
     run = engine.advance_run(state, rid)
@@ -415,7 +415,7 @@ def test_lost_local_ack_restores_original_receipts(base, monkeypatch, discovery)
         if not discovery:
             op = external_ops.operation_for_attempt(state, rid, sent[0].run_id)
             assert op and op["state"] == "unknown_resolution_required"
-            args = ["--home", str(state.root), "resolve", op["op_id"], "--attach"]
+            args = ["--home", str(state.root), "run", "resolve", op["op_id"], "--attach"]
             assert cli.main([*args, json.dumps({**asdict(sent[0]), "run_id": "foreign"})]) == 2
             assert cli.main([*args, sent[0].uid]) == 0
             run = engine.advance_run(state, rid)
@@ -512,7 +512,7 @@ def test_resolve_complete_rejects_provider_owned_local_job(storage, capsys):
         external_ops.resolve_external_operation(storage, op["op_id"], action="complete")
     with pytest.raises(ValueError, match="attach"):
         external_ops.resolve_external_operation(storage, op["op_id"], action="complete", handle="unexpected")
-    assert cli.main(["--home", str(storage.root), "resolve", op["op_id"], "--complete"]) == 2
+    assert cli.main(["--home", str(storage.root), "run", "resolve", op["op_id"], "--complete"]) == 2
     assert "only agent external waits support --complete" in capsys.readouterr().err
 
 

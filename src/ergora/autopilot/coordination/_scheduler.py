@@ -58,7 +58,7 @@ from ergora.storage.state import State, now
 def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
     if fixed_check_review(composition) is not None:
         raise ValueError(
-            "Autopilot does not execute fixed-check-review gated graphs directly; run via `ergora workflow run`"
+            "Autopilot does not execute fixed-check-review gated graphs directly; run via `ergora workflow plumbing run`"
         )
     instances = list(composition["instances"])
     unsupported = sorted({
@@ -69,7 +69,7 @@ def extract_leaves(composition: dict[str, Any]) -> list[dict[str, Any]]:
     if unsupported:
         raise ValueError(
             f"Autopilot does not support workflow graph constructs ({', '.join(unsupported)}); "
-            "run via `ergora workflow run`"
+            "run via `ergora workflow plumbing run`"
         )
     agent_items = [item for item in instances if item.get("kind") in {"agent", "tool"}]
     if not agent_items:

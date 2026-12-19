@@ -660,7 +660,7 @@ def test_cluster_and_github_use_their_public_cli_groups(
     assert cli.main(["ops", "cluster", "list", "--plugin-dir", "/tmp"]) == 2
     assert "--enable-plugins" in capsys.readouterr().err
 
-    assert cli.main(["tools", "remote-github", "diagnostics", "--repo", "inferiorMouse/Ergora"]) == 0
+    assert cli.main(["ops", "github", "diagnostics", "--repo", "org/project"]) == 0
     diag = json.loads(capsys.readouterr().out)
     assert diag["mode"] == "read-only"
     assert diag["read_access_mode"] == "anonymous_public_read"

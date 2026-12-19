@@ -25,7 +25,7 @@ flowchart TD
 
 First [collect and read the complete evidence](retrospectives.md#select-complete-offline-evidence-for-a-retrospective), retaining the original task, run, receipts, file digests, failures, and unknown costs. Authors and reviewers can use different backends; static graphs with dependency edges still require complete predecessor handoffs using the template's [single-leaf invocation steps](retrospectives.md#generate-a-provenance-bound-skill-retrospective-candidate). The graph itself does not mean those leaves have executed.
 
-In the console's “Retrospective improvement”, select the project and candidate direction, prepare complete inputs, explicitly invoke the selected leaves, then inspect the original results and export. The CLI uses `retrospective prepare` / `prepare-memory` / `prepare-workflow`, with inspection and export commands for the same direction. The table below links complete fields and examples. Save the input digest, original result SHA256, candidate digest, and export directory returned each time; they identify this selection and do not certify quality.
+In the console's “Retrospective improvement”, select the project and candidate direction, prepare complete inputs, explicitly invoke the selected leaves, then inspect the original results and export. The CLI uses `ergora workflow plumbing retrospective prepare` / `prepare-memory` / `prepare-workflow`, with inspection and export commands for the same direction. The table below links complete fields and examples. Save the input digest, original result SHA256, candidate digest, and export directory returned each time; they identify this selection and do not certify quality.
 
 |Candidate|Instructions|Original interface for explicit adoption|
 |---|---|---|
@@ -39,10 +39,10 @@ In the console's “Retrospective improvement”, select the project and candida
 
 ```bash
 ergora project skill import my-project ./candidates/my-skill
-ergora run evaluation register my-project ./trusted-suite.json
-ergora run evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation compare my-project BASELINE_RUN CANDIDATE_RUN
+ergora workflow plumbing evaluation register my-project ./trusted-suite.json
+ergora workflow plumbing evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation compare my-project BASELINE_RUN CANDIDATE_RUN
 ergora project skill adopt my-project --baseline-run BASELINE_RUN --candidate-run CANDIDATE_RUN --revision CURRENT_HEAD_REVISION --reason 'Reviewed complete evaluation and applicability scope'
 ```
 

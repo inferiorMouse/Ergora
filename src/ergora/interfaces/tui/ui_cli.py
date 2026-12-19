@@ -21,6 +21,7 @@ from ergora.interfaces.presentation.keybindings import (
     save_keybindings,
 )
 from ergora.interfaces.tui.tui import MODE_ORDER, TuiLaunchConfig, run_tui
+from ergora.operations import tools
 from ergora.stdio import emit_json
 from ergora.storage.state import State
 
@@ -52,10 +53,6 @@ def _register_tui_and_shortcuts(commands: Any) -> None:
     tui.add_argument("--banner", action="store_true", help="Emit a single ANSI-free CI banner when non-interactive")
     tui.add_argument("--allow-shell", action="store_true", help="Allow !command local execution without shell expansion")
 
-    status = commands.add_parser("status", help="Show Ergora workspace, projects, and UI readiness overview")
-    status.add_argument("--project", help="Focus on one project ID")
-    status.add_argument("--json", action="store_true", dest="as_json")
-
     resume = commands.add_parser("resume", help="List recent sessions or resume one in the inline TUI")
     resume.add_argument("session_id", nargs="?", help="Optional session ID to resume")
     resume.add_argument("--project", help="Project ID whose sessions to inspect")
@@ -79,13 +76,16 @@ def _register_theme_parser(commands: Any) -> None:
 
 
 def register_doctor_parser(commands: Any) -> None:
-    doctor = commands.add_parser("doctor", help="Check installation readiness")
+    doctor = commands.add_parser("doctor", help="Check installation, workspace and project readiness")
     doctor.set_defaults(command="doctor")
-    doctor.add_argument("--json", action="store_true", dest="as_json")
+    doctor.add_argument("--project", help="Inspect this project's effective tool bindings and recent runs")
+    doctor.add_argument("--probe", action="store_true", help="With --project, probe versions, credentials and TCP without calling models")
+    doctor.add_argument("--timeout", type=int, help="Total active probe budget in seconds (1–30, default 5)")
+    doctor.add_argument("--json", action="store_true", dest="as_json", help="Include complete diagnostic receipts as JSON")
 
 
 def register_ui_parsers(commands: Any) -> None:
-    """Register ergonomic CLI/TUI, theme, status, resume, and keymap subcommands."""
+    """Register ergonomic CLI/TUI, theme, resume, and keymap subcommands."""
     _register_tui_and_shortcuts(commands)
     _register_theme_parser(commands)
 
@@ -141,9 +141,16 @@ def launch_default_tui(home: Path | None = None) -> int:
 
 
 def handle_doctor(args: Any) -> int:
+    if (args.probe or args.timeout is not None) and not args.project:
+        raise ValueError("--probe and --timeout require --project")
     state = State(args.home)
     extras = {name: importlib.util.find_spec(mod) is not None for name, mod in _OPTIONAL_EXTRAS}
     registered = projects.list_projects(state)
+    active = args.project or (registered[0]["id"] if len(registered) == 1 else None)
+    if args.project is not None:
+        checks = tools.doctor(state, args.project, probe=args.probe, timeout=5 if args.timeout is None else args.timeout)
+    else:
+        checks = {"execution_capabilities": execution_capability_matrix()}
     payload = {
         "version": __version__,
         "python": sys.version.split()[0],
@@ -152,45 +159,31 @@ def handle_doctor(args: Any) -> int:
         "projects_count": len(registered),
         "keybindings_path": str(keybindings_path(state.root)),
         "optional_extras": extras,
-        "execution_capabilities": execution_capability_matrix(),
+        "active_project": active,
+        "projects": [{"id": p["id"], "repo": p["repo"]} for p in registered],
+        "runs_count": run_inspection.recent_run_count(state, active) if active else 0,
+        "theme": "obsidian",
+        **checks,
     }
     if args.as_json:
         return _emit_json(payload)
     print(f"Ergora Doctor v{payload['version']} (Python {payload['python']} on {payload['platform']})")
     print(f"  State directory   : {payload['state_directory']}")
     print(f"  Projects          : {payload['projects_count']}")
+    print(f"  Active project    : {active or '(none)'}")
+    print(f"  Recent Agent runs : {payload['runs_count']}")
+    print(f"  Theme             : {payload['theme']}")
     print(f"  Keybindings       : {payload['keybindings_path']}")
     print("  Optional extras   : " + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in extras.items()))
     print(f"  {'Operation':24} {'Requested':36} Effective")
     for operation, row in payload["execution_capabilities"].items():
         print(f"  {operation:24} {row['requested']:36} {row['effective']}")
-    return 0
-
-
-def handle_status(args: Any) -> int:
-    state = State(args.home)
-    registered = projects.list_projects(state)
-    active = _resolve_project(state, args.project)
-    runs: list[dict[str, Any]] = []
-    if active:
-        try:
-            runs = run_inspection.runs(state, active)
-        except Exception:
-            runs = []
-    payload = {
-        "version": __version__,
-        "state_directory": str(state.root),
-        "active_project": active,
-        "projects": [{"id": p.get("id"), "repo": p.get("repo")} for p in registered],
-        "runs_count": len(runs),
-        "theme": "obsidian",
-    }
-    if args.as_json:
-        return _emit_json(payload)
-    print(f"Ergora v{payload['version']} | state={payload['state_directory']} | theme=obsidian")
-    print(f"  Active project    : {active or '(none)'}")
-    print(f"  Projects          : {len(registered)}")
-    print(f"  Recorded runs     : {len(runs)}")
+    if args.project is not None:
+        print(f"  Project revision  : {checks['project_revision']} ({checks['configuration_sha256']})")
+        for check in checks["checks"]:
+            print(f"  {check['layer']} ({check['tool']}): {check['task_availability']}, probe={check['probe_status']}")
+            for hint in check["remediation"]:
+                print(f"    {hint}")
     return 0
 
 

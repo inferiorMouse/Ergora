@@ -597,7 +597,7 @@ def test_cli_human_hook_and_json_parity(lake, monkeypatch, capsys):
     monkeypatch.setattr(autopilot_cli.supervisor, "summarize_run_handoffs",
                         lambda *args: {"handoffs": [], "evidence": [], "truncated": False})
     monkeypatch.setattr(autopilot_cli, "format_run_human", lambda *args, **kwargs: "Run failed")
-    command = ["--home", str(lake.root), "workflow", "autopilot", "status", _HOST]
+    command = ["--home", str(lake.root), "run", "status", _HOST]
     assert cli.main([*command, "--json"]) == 0
     result = capsys.readouterr()
     assert json.loads(result.out) == run and not result.err

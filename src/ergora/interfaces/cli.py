@@ -32,6 +32,7 @@ import ergora.interfaces.terminal.autopilot_args as autopilot_args
 import ergora.interfaces.terminal.autopilot_cli as autopilot_cli
 import ergora.interfaces.terminal.cluster_cli as cluster_cli
 import ergora.interfaces.terminal.exp_cli as exp_cli
+import ergora.interfaces.terminal.leaf_cli as leaf_cli
 import ergora.interfaces.terminal.review_cli as review_cli
 import ergora.interfaces.terminal.routing_cli as routing_cli
 import ergora.interfaces.tui.ui_cli as ui_cli
@@ -110,8 +111,12 @@ def _register_retrospective_document_parsers(operations) -> None:
         document.add_argument("result", type=Path)
         document.add_argument("--input-digest", required=True)
         document.add_argument("--result-sha256", required=True)
-    for name in ("apply-document", "withdraw-document", "document-status"):
-        document = operations.add_parser(name, help="Use the original authority-owned document candidate; never recreate a missing slot")
+    for name, description in (
+        ("apply-document", "Apply a confirmed correction to the exact original document"),
+        ("withdraw-document", "Withdraw a sealed correction and record the reason"),
+        ("document-status", "Read the current state of a sealed correction"),
+    ):
+        document = operations.add_parser(name, help=description)
         document.add_argument("project")
         document.add_argument("preview", type=Path, help="Saved complete sealed preview")
         if name == "withdraw-document":
@@ -126,6 +131,7 @@ def _register_retrospective_document_parsers(operations) -> None:
 
 def _register_handoff_parser(commands) -> None:
     handoff = commands.add_parser("handoff", help="Verify or read a portable Job handoff ZIP")
+    handoff.set_defaults(command="handoff")
     operations = handoff.add_subparsers(dest="operation", required=True)
     for name, description in (
         ("verify", "Verify a Job handoff archive"),
@@ -140,6 +146,7 @@ def _register_handoff_parser(commands) -> None:
 
 def _register_retrospective_parser(commands) -> None:
     retrospective = commands.add_parser("retrospective", help="Propose or apply project improvements")
+    retrospective.set_defaults(command="retrospective")
     operations = retrospective.add_subparsers(dest="operation", required=True)
     _register_retrospective_document_parsers(operations)
     observe = operations.add_parser("observe", help="Request one bounded post-run workflow hypothesis")
@@ -169,8 +176,10 @@ def _register_retrospective_parser(commands) -> None:
     ablate.add_argument("--suite", type=Path, required=True)
     ablate.add_argument("--archive", type=Path, required=True)
     ablate.add_argument("--archive-sha256", required=True)
-    for name in ("prepare", "prepare-memory", "prepare-workflow"):
-        preparing = operations.add_parser(name, help="Freeze complete evidence and the selected baseline for a proposal-producing leaf")
+    targets = {"": "Skill", "-memory": "memory", "-workflow": "workflow"}
+    for suffix, kind in targets.items():
+        name = "prepare" + suffix
+        preparing = operations.add_parser(name, help=f"Freeze evidence and the baseline for a {kind} proposal")
         preparing.add_argument("project")
         preparing.add_argument("packet", type=Path)
         preparing.add_argument("--selection", type=Path, required=True)
@@ -193,13 +202,13 @@ def _register_retrospective_parser(commands) -> None:
         preparing.add_argument("--instance", required=True)
         preparing.add_argument("--directory", type=Path, required=True)
         preparing.add_argument("--max-prompt-bytes", type=int, required=True)
-    for name in ("check", "check-memory", "check-workflow"):
-        checking = operations.add_parser(name, help="Check a structured result (up to 8 MiB) against its frozen input, offline")
+    for suffix, kind in targets.items():
+        checking = operations.add_parser("check" + suffix, help=f"Check a {kind} proposal against its frozen input offline (up to 8 MiB)")
         checking.add_argument("input", type=Path)
         checking.add_argument("result", type=Path)
         checking.add_argument("--result-sha256")
-    for name in ("export", "export-memory", "export-workflow"):
-        exporting = operations.add_parser(name, help="Explicitly save one checked complete candidate to a new directory; never adopt")
+    for suffix, kind in targets.items():
+        exporting = operations.add_parser("export" + suffix, help=f"Save a checked {kind} candidate to a new directory without adopting it")
         exporting.add_argument("input", type=Path)
         exporting.add_argument("result", type=Path)
         exporting.add_argument("destination", type=Path)
@@ -252,30 +261,8 @@ def _register_composition_execution_parsers(operations) -> None:
         operation.add_argument("project")
         operation.add_argument("directory", type=Path)
         operation.add_argument("--input-digest", help="Require this complete input digest before admission")
-        operation.add_argument("--mode", choices=("text-only", "task-mcp"))
-        operation.add_argument("--backend", choices=sorted({tool for choices in agents.CHOICES.values() for tool in choices}),
-                               help="Registered Agent backend; unsupported role/mode/configuration fails admission")
-        operation.add_argument("--model")
-        operation.add_argument("--effort", help="Reasoning effort level mapped to the backend's native effort field")
-        operation.add_argument("--use-project-bindings", action="store_true",
-                               help="Resolve the leaf backend/model from the project's bound role configuration")
-        operation.add_argument("--allow-provider-switch", action="store_true",
-                               help="Explicitly authorize switching away from an agent's invocation_minimum backend/model (requires --backend-reason)")
-        operation.add_argument("--backend-reason")
-        operation.add_argument(
-            "--codex-config",
-            type=Path,
-            help=(
-                "Inference settings only (required for a custom model_provider because restricted Codex calls "
-                "pass --ignore-user-config); native tool and permission settings are ignored"
-            ),
-        )
-        if name == "run-input":
-            operation.add_argument("--timeout", type=int, help="Maximum backend runtime in seconds")
-            operation.add_argument("--inactivity-timeout", type=int, help=(
-                "Seconds without backend output "
-                f"(default: {run_admission.DEFAULT_LEAF_INACTIVITY_TIMEOUT} when neither limit is set)"))
-    graph = operations.add_parser("run", help="Start a frozen workflow")
+        leaf_cli.add_options(operation, execute=name == "run-input")
+    graph = operations.add_parser("run", help="Run a standalone graph from a frozen manifest")
     graph.add_argument("project")
     graph.add_argument("manifest", type=Path)
     graph.add_argument("--manifest-digest", required=True)
@@ -310,6 +297,7 @@ def _register_composition_execution_parsers(operations) -> None:
 
 def _register_graph_history_parser(commands) -> None:
     graph = commands.add_parser("graph", help="Inspect or recover a workflow run")
+    graph.set_defaults(command="graph")
     operations = graph.add_subparsers(dest="operation", required=True, metavar="ACTION")
     receipts = operations.add_parser("receipts", help="Inspect original task graph receipts and their pinned history")
     receipts.add_argument("project")
@@ -324,7 +312,7 @@ def _register_graph_history_parser(commands) -> None:
     resume.add_argument("project")
     resume.add_argument("directory", type=Path)
     resume.add_argument("--manifest-digest", required=True)
-    resume.add_argument("--route-checkpoint", metavar="SHA256", help="Exact original route checkpoint from run graph inspect")
+    resume.add_argument("--route-checkpoint", metavar="SHA256", help="Exact original route checkpoint from workflow plumbing graph inspect")
     resume.add_argument("--route-action", choices=("follow-up", "finish", "select"),
                         help="Apply the recommendation, finish, or select a frozen Agent branch")
     resume.add_argument("--route-branch", metavar="INSTANCE", help="Exact frozen Agent instance for the select action")
@@ -338,41 +326,26 @@ def _register_graph_history_parser(commands) -> None:
     inspection.add_argument("--max-result-bytes", type=int, default=8_388_608, help="Complete result capacity; excess is reported without truncation")
 
 
+def _workflow_version_parser(operations, name, description, *, grant=False):
+    operation = operations.add_parser(name, help=description)
+    operation.add_argument("id")
+    operation.add_argument("version")
+    if grant:
+        operation.add_argument("--grant", type=Path, required=True, help="Explicit JSON preview permissions and global limits")
+    return operation
+
+
 def _register_composition_manifest_parsers(operations) -> None:
-    for name, description in (
-        ("show", "Show one installed workflow version"),
-        ("export", "Export a workflow bundle to a directory"),
-        ("preview", "Preview the composition under an explicit grant"),
-        ("prepare", "Prepare one Agent input from a workflow"),
-        ("prepare-manifest", "Write a static composition package"),
-        ("freeze-manifest", "Freeze an accepted preview in the control directory"),
-    ):
-        operation = operations.add_parser(name, help=description)
-        operation.add_argument("id")
-        operation.add_argument("version")
-        if name == "show":
-            operation.add_argument("--material", action="store_true")
-        elif name == "export":
-            operation.add_argument("directory", type=Path)
-        else:
-            operation.add_argument("--grant", type=Path, required=True, help="Explicit JSON preview permissions and global limits")
-            if name == "preview":
-                operation.add_argument("--admission", type=Path, help="Exact selected execution route and its input bindings JSON")
-            elif name == "prepare":
-                operation.add_argument("instance", help="Exact Agent leaf path from composition preview")
-                operation.add_argument(
-                    "--task",
-                    type=Path,
-                    metavar="FILE",
-                    required=True,
-                    help="Path to operator-supplied UTF-8 task file; does not execute workflow ports",
-                )
-                operation.add_argument("--directory", type=Path, required=True, help="New complete input bundle directory")
-                operation.add_argument("--max-prompt-bytes", type=int, required=True, help="Complete user prompt limit; not a model token guarantee")
-            elif name == "prepare-manifest":
-                operation.add_argument("--directory", type=Path, required=True, help="New complete static composition directory")
-            elif name == "freeze-manifest":
-                operation.add_argument("--preview-sha256", required=True, help="Accepted exact preview; persists a complete package in the control directory")
+    prepare = _workflow_version_parser(operations, "prepare", "Prepare one Agent input from a workflow", grant=True)
+    prepare.add_argument("instance", help="Exact Agent leaf path from composition preview")
+    prepare.add_argument("--task", type=Path, metavar="FILE", required=True,
+                         help="Path to operator-supplied UTF-8 task file; does not execute workflow ports")
+    prepare.add_argument("--directory", type=Path, required=True, help="New complete input bundle directory")
+    prepare.add_argument("--max-prompt-bytes", type=int, required=True, help="Complete user prompt limit; not a model token guarantee")
+    package = _workflow_version_parser(operations, "prepare-manifest", "Write a static composition package", grant=True)
+    package.add_argument("--directory", type=Path, required=True, help="New complete static composition directory")
+    freeze = _workflow_version_parser(operations, "freeze-manifest", "Freeze an accepted preview in the control directory", grant=True)
+    freeze.add_argument("--preview-sha256", required=True, help="Accepted exact preview digest")
     frozen = operations.add_parser("show-manifest", help="Verify an original saved package by preview SHA256; no live admission")
     frozen.add_argument("preview_sha256")
     frozen.add_argument("--material", action="store_true")
@@ -386,18 +359,34 @@ def _register_composition_manifest_parsers(operations) -> None:
 
 
 def _register_composition_parser(commands) -> None:
-    workflow = commands.add_parser("workflow", help="Manage templates and start workflows")
+    workflow = commands.add_parser("workflow", help="Manage presets, workflows and Agent definitions")
     workflow.set_defaults(command="workflow")
-    operations = workflow.add_subparsers(dest="operation", required=True, metavar="ACTION")
-    autopilot_args.register_autopilot_parser(operations)
-    _register_agent_definition_parsers(operations)
+    daily = workflow.add_subparsers(dest="operation", required=True, metavar="ACTION")
+    presets = daily.add_parser("presets", help="List bundled workflow presets and execution scope")
+    presets.add_argument("--skills", action="store_true", help="Include all shared Skill IDs for each preset")
+    preset = daily.add_parser("install-preset", help="Install a bundled workflow recipe")
+    preset.add_argument("id", help="Recipe ID from workflow presets")
+    daily.add_parser("list", help="List installed workflow definitions")
+    show = _workflow_version_parser(daily, "show", "Show one installed workflow version")
+    show.add_argument("--material", action="store_true")
+    preview = _workflow_version_parser(daily, "preview", "Preview the composition under an explicit grant", grant=True)
+    preview.add_argument("--admission", type=Path, help="Exact selected execution route and its input bindings JSON")
+    _register_agent_definition_parsers(daily)
+    importing = daily.add_parser("import", help="Install a workflow bundle")
+    importing.add_argument("directory", type=Path)
+    export = _workflow_version_parser(daily, "export", "Export a workflow bundle to a directory")
+    export.add_argument("directory", type=Path)
+
+    plumbing = daily.add_parser("plumbing", help="Manage packages, manifests, standalone runs and receipts")
+    operations = plumbing.add_subparsers(dest="operation", required=True, metavar="ACTION")
+    _register_composition_manifest_parsers(operations)
+    _register_composition_execution_parsers(operations)
     _definition_edit_parsers(operations, workflow=True)
     revision_plan = operations.add_parser("plan-revisions", help="Prepare exact parent drafts from published replacements")
     revision_plan.add_argument("selection", type=Path, help="Pinned roots, published replacements and next versions in JSON")
-    presets = operations.add_parser("presets", help="List bundled workflow presets and execution scope")
-    presets.add_argument("--skills", action="store_true", help="Include all shared Skill IDs for each preset")
-    preset = operations.add_parser("install-preset", help="Install a bundled workflow recipe")
-    preset.add_argument("id", help="Recipe ID from workflow presets")
+    check = operations.add_parser("check", help="Validate a workflow bundle offline")
+    check.add_argument("directory", type=Path)
+    check.add_argument("--material", action="store_true")
     lock = operations.add_parser("lock", help="Write exact workflow dependencies")
     lock.add_argument("id", nargs="?", help="Installed Workflow ID")
     lock.add_argument("version", nargs="?", help="Exact Workflow version")
@@ -408,17 +397,11 @@ def _register_composition_parser(commands) -> None:
     sync.add_argument("lockfile", type=Path)
     sync.add_argument("--source", type=Path, help="Complete local composition manifest directory or ZIP")
     sync.add_argument("--check", action="store_true", help="Check availability before installation")
-    for name, description in (
-        ("check", "Validate a workflow bundle offline"),
-        ("import", "Install a workflow bundle"),
+    for register in (
+        _register_graph_history_parser, _register_candidate_check_parser, _register_agent_parser,
+        _register_handoff_parser, _register_evaluation_parser, _register_retrospective_parser,
     ):
-        operation = operations.add_parser(name, help=description)
-        operation.add_argument("directory", type=Path)
-        if name == "check":
-            operation.add_argument("--material", action="store_true")
-    operations.add_parser("list", help="List installed workflow definitions")
-    _register_composition_manifest_parsers(operations)
-    _register_composition_execution_parsers(operations)
+        register(operations)
 
 
 def _register_project_parser(commands) -> None:
@@ -431,10 +414,11 @@ def _register_project_parser(commands) -> None:
     create.add_argument("id")
     create.add_argument("--repo", type=Path, required=True)
     operations.add_parser("list", help="List projects")
-    show = operations.add_parser("show", help="Show project settings")
+    show = operations.add_parser("show", help="Show stored settings and effective bindings for a project")
     show.add_argument("id")
-    configuration = operations.add_parser("config", help="Show effective bindings, sources and project revision")
-    configuration.add_argument("id")
+    view = show.add_mutually_exclusive_group()
+    view.add_argument("--raw", action="store_true", help="Only show the stored project document")
+    view.add_argument("--effective", action="store_true", help="Only show resolved bindings, sources and revision")
     suggestions = operations.add_parser("correction-suggestions", help="Set suggestions for new native sessions; changes the project revision")
     suggestions.add_argument("id")
     suggestions.add_argument("--enabled", choices=("true", "false"), required=True)
@@ -550,23 +534,19 @@ def _register_issue_parser(commands) -> None:
 
 
 def _register_tools_parser(commands) -> None:
-    tool = commands.add_parser("tools", help="Discover, check, and manage tools")
+    tool = commands.add_parser("tools", help="Discover tools and manage native runs")
     tool.set_defaults(command="tools")
     operations = tool.add_subparsers(dest="operation", required=True, metavar="ACTION")
     show = operations.add_parser("show", help="Show a registered tool and its capabilities")
     show.add_argument("tool")
     _register_tool_operations(operations)
-    cluster_cli.register_remote_github_parser(operations)
     operations.add_parser("list", help="List registered tools")
     operations.add_parser("profiles", help="Describe SDK installation combinations and their external requirements")
-    doctor = operations.add_parser("check", help="Check tools for a project")
-    doctor.add_argument("project")
-    doctor.add_argument("--probe", action="store_true", help="Explicit local version/credential status and TCP probes; never calls a model")
-    doctor.add_argument("--timeout", type=int, default=5, help="Total active probe budget in seconds (1–30)")
 
 
 def _register_candidate_check_parser(commands) -> None:
     checks = commands.add_parser("candidate-check", help="Operate independent registered fixed checks")
+    checks.set_defaults(command="candidate-check")
     operations = checks.add_subparsers(dest="operation", required=True)
     check_candidate = operations.add_parser("authorize", help="Authorize one independent registered fixed check run")
     check_candidate.add_argument("project")
@@ -587,7 +567,7 @@ def _register_candidate_check_parser(commands) -> None:
             operation.add_argument("--confirm", action="store_true")
 
 
-    worker = operations.add_parser("worker", help="Process authorized candidate checks for a registered project")
+    worker = operations.add_parser("worker", help="Run the service worker for authorized candidate checks")
     worker.add_argument("project")
     worker.add_argument("--request", type=Path)
 
@@ -649,6 +629,7 @@ def _register_agent_definition_parsers(operations) -> None:
 
 def _register_agent_parser(commands) -> None:
     agent = commands.add_parser("agent", help="Run or resume an Agent")
+    agent.set_defaults(command="agent")
     operations = agent.add_subparsers(dest="operation", required=True)
     run = operations.add_parser("run", help="Invoke a project role with a prompt file")
     run.add_argument("project")
@@ -664,8 +645,11 @@ def _register_agent_parser(commands) -> None:
     run.add_argument("--codex-config", type=Path, help="Trusted Codex configuration for this call, frozen when saving a session")
     run.add_argument("--active-fixed-check", type=Path,
                      help="Deliver one original fixed check on a newly owned read-only Codex App Server turn")
-    for name in ("sessions", "session"):
-        listing = operations.add_parser(name, help="Read original project sessions without invoking an Agent")
+    for name, description in (
+        ("sessions", "List recorded project sessions or look up a creation intent"),
+        ("session", "Read the history of one saved project session"),
+    ):
+        listing = operations.add_parser(name, help=description)
         listing.add_argument("project")
         if name == "session":
             listing.add_argument("id")
@@ -829,6 +813,7 @@ def _register_skill_parser(commands) -> None:
 
 def _register_evaluation_parser(commands) -> None:
     evaluations = commands.add_parser("evaluation", help="Frozen inputs, trusted evaluators and evidence")
+    evaluations.set_defaults(command="evaluation")
     operations = evaluations.add_subparsers(dest="operation", required=True)
     for name, description in (
         ("register", "Register an evaluation manifest"),
@@ -912,7 +897,7 @@ _structured_errors = ContextVar("structured_errors", default=False)
 
 
 def _structured_start(parser, argv: tuple[str, ...]) -> bool:
-    options = completion.command_options(parser, argv, ("workflow", "autopilot", "start"))
+    options = completion.command_options(parser, argv, ("run", "start"))
     return "json" in options or options.get("stream_format") == "ndjson"
 
 
@@ -928,28 +913,15 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--version", action="version", version=__version__)
     result.add_argument("--home", type=Path, help="Set the persistent state directory")
     commands = result.add_subparsers(dest="group", required=True, metavar="COMMAND", title="commands")
-    resolve = commands.add_parser("resolve", help="Resolve an uncertain external Job or agent external wait")
-    resolve.set_defaults(command="resolve")
-    resolve.add_argument("op_id")
-    actions = resolve.add_mutually_exclusive_group(required=True)
-    actions.add_argument("--attach", metavar="HANDLE", help="Bind the original Job handle")
-    actions.add_argument("--confirm-absent", dest="action", action="store_const", const="confirm_absent", help="Confirm no Job was created")
-    actions.add_argument("--abandon", dest="action", action="store_const", const="abandon", help="Stop graph; clean up attached Job (agent waits stay operator-managed)")
-    actions.add_argument("--complete", dest="action", action="store_const", const="complete", help="Mark an agent external wait complete")
-    resolve.add_argument("--note", help="Record the reason for this decision")
-    resolve.add_argument("--json", action="store_true")
+    autopilot_args.register_autopilot_parser(commands)
+    review_cli.register_review_parser(commands)
     _register_project_parser(commands)
     _register_composition_parser(commands)
-    _command_group(commands, "run", "Inspect and manage runs", (
-        _register_graph_history_parser, _register_candidate_check_parser,
-        _register_agent_parser, review_cli.register_review_parser,
-        _register_handoff_parser, _register_evaluation_parser, _register_retrospective_parser,
-    ))
     _register_tools_parser(commands)
     _command_group(commands, "ui", "Open the console and manage its appearance", (_register_web_parser, ui_cli.register_ui_parsers))
     _command_group(commands, "ops", "Manage services, state, and resources", (
         _register_state_parser, _register_services_parser, cluster_cli.register_gpu_pool_parser,
-        cluster_cli.register_cluster_parser, _register_aggregate_evidence,
+        cluster_cli.register_cluster_parser, cluster_cli.register_github_parser, _register_aggregate_evidence,
     ))
     exp_cli.register_exp_parser(commands)
     ui_cli.register_doctor_parser(commands)
@@ -970,19 +942,7 @@ def _handle_review(args) -> int:
     if isinstance(output, str):
         emit_utf8(output)
         return 0
-    return _emit(output)
-
-
-def _handle_resolve(args) -> int:
-    from ergora.autopilot.state.external_ops import resolve_external_operation
-
-    action = "attach" if args.attach is not None else args.action
-    op = resolve_external_operation(State(args.home, existing_only=True), args.op_id, action=action,
-                                    handle=args.attach, note=args.note)
-    if args.json:
-        return _emit(op)
-    print(f"Operation {op['op_id']} is {op['state']}. Continue with ergora workflow autopilot advance {op['run_id']}")
-    return 0
+    return _emit(output, int(args.operation == "run-input" and output["status"] != "succeeded"))
 
 
 def _handle_handoff(args) -> int:
@@ -1208,13 +1168,19 @@ def _project_import_reference(state: State, args):
     return registrations.preview_import(state, specification, args.revision)
 
 
+def _project_view(project: dict, args) -> dict:
+    if args.raw:
+        return project
+    effective = projects.effective_configuration(project)
+    return effective if args.effective else {"raw": project, "effective": effective}
+
+
 def _handle_project(args) -> int:
     state = State(args.home)
     operations = {
         "add": lambda: projects.create(state, args.id, args.repo),
         "list": lambda: projects.list_projects(state),
-        "show": lambda: state.project(args.id),
-        "config": lambda: projects.effective_configuration(state.project(args.id)),
+        "show": lambda: _project_view(state.project(args.id), args),
         "correction-suggestions": lambda: projects.set_correction_suggestions(
             state, args.id, args.enabled == "true", args.revision),
         "register": lambda: registrations.register(state, _read_utf8_json(args.definition), args.revision),
@@ -1271,7 +1237,6 @@ def _handle_tools(args) -> int:
         "profiles": tools.installation_profiles,
         "list": tools.catalog,
         "show": lambda: tools.describe(args.tool),
-        "check": lambda: tools.doctor(State(args.home), args.project, probe=args.probe, timeout=args.timeout),
     }
     return _emit(operations[args.operation]())
 
@@ -1473,13 +1438,7 @@ def _handle_composition(args) -> int:
         "verify-input": lambda: workflow_definitions.inspect_input(args.directory, material=args.material),
         "verify-manifest": lambda: workflow_definitions.inspect_manifest(args.directory, material=args.material),
         "check-input": lambda: _composition_check_input(args),
-        "run-input": lambda: agent_runs.run_input(
-            State(args.home), args.project, args.directory, args.timeout,
-            inactivity_timeout=args.inactivity_timeout,
-            backend=args.backend, model=args.model, effort=args.effort, reason=args.backend_reason,
-            codex_config=args.codex_config, mode=args.mode, input_digest=args.input_digest,
-            use_project_bindings=args.use_project_bindings,
-            allow_provider_switch=args.allow_provider_switch),
+        "run-input": lambda: leaf_cli.run_input(args),
         "import": lambda: workflow_definitions.import_bundle(State(args.home), args.directory),
         "revise": lambda: workflow_definitions.revise(
             State(args.home), args.id, args.version, args.base_digest, **_definition_revision_options(args)),
@@ -1648,13 +1607,12 @@ def _handle_research(args) -> int:
 
 _COMMAND_HANDLERS = {
     "aggregate-evidence": _handle_aggregate_evidence,
-    "autopilot": autopilot_cli.handle_autopilot,
+    "run": autopilot_cli.handle_autopilot,
     "cluster": cluster_cli.handle_cluster,
     "exp": exp_cli.handle_exp,
-    "remote-github": cluster_cli.handle_remote_github,
+    "github": cluster_cli.handle_github,
     "gpu-pool": cluster_cli.handle_gpu_pool,
     "review": _handle_review,
-    "resolve": _handle_resolve,
     "handoff": _handle_handoff,
     "retrospective": _handle_retrospective,
     "state": _handle_state,
@@ -1676,7 +1634,6 @@ _COMMAND_HANDLERS = {
     "terminal": ui_cli.handle_tui,
     "theme": ui_cli.handle_theme,
     "doctor": ui_cli.handle_doctor,
-    "status": ui_cli.handle_status,
     "resume": ui_cli.handle_resume,
     "keymap": ui_cli.handle_keymap,
 }
@@ -1688,7 +1645,7 @@ class _InteractivePipeClosed(Exception):
 
 def _interactive(args: argparse.Namespace) -> bool:
     return args.command == "terminal" or (
-        args.command == "autopilot" and args.operation == "chat"
+        args.command == "run" and args.operation == "chat"
         and args.message is None and args.output_format == "human"
     )
 

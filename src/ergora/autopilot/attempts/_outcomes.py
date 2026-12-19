@@ -215,7 +215,7 @@ def _verified_succeeded_outcome(observed: dict[str, Any], target: LeafVerificati
     if result_document is None:
         msg = (
             f"Original agent run {target.agent_run_id} succeeded without verified structured result/input/policy receipt; "
-            f"inspect via `ergora run graph leaf {target.project_id} {target.agent_run_id}`"
+            f"inspect via `ergora workflow plumbing graph leaf {target.project_id} {target.agent_run_id}`"
         )
         return _reconciliation_outcome("needs_reconciliation", msg)
     summary, verdict, excerpt = _agent_receipts.extract_structured_fields(result_document, target.role)
@@ -371,7 +371,7 @@ def inspect_verified_leaf_outcome(state: State, target: LeafVerificationTarget, 
         return _reconciliation_outcome(
             status,
             f"Original agent run {target.agent_run_id} is non-terminal (status={status}); "
-            f"inspect via `ergora run graph leaf {target.project_id} {target.agent_run_id}`",
+            f"inspect via `ergora workflow plumbing graph leaf {target.project_id} {target.agent_run_id}`",
         )
     if status == "timed_out":
         return replace(_inspected_timeout(run_meta, target), elapsed_seconds=_extract_observed_elapsed_seconds(observed))

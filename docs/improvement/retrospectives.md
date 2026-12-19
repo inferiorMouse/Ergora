@@ -6,7 +6,7 @@ English · [简体中文](../zh-CN/improvement/retrospectives.md) · [Documentat
 
 At start, Autopilot queries local active lesson revisions for the selected project, commit and applicable workflow. It freezes up to three matching handles and the bundle digest alongside the rendered `historical-advisory` text. The 4,096-byte limit measures only that UTF-8 text. Each leaf receives workflow-wide cards and cards matching its admitted backend. Optional advice can be omitted to fit the compiled prompt. Empty recall adds no prompt text. Retrieval performs no remote sync. Reopening the run uses the frozen selection.
 
-Set `distill_lessons: true` in the profile to inspect a committed completion or failure after the run lock is released. To request inspection for an existing run, use `ergora workflow autopilot distill RUN_ID`. Verified contradictions, strict incumbent improvements and failures matched to original attempts can produce one local card. Ineligible or duplicate evidence returns `no-new-lesson` without a model call or a new card. For ambiguous process exits, synthesis requires explicit opt-in with CLI `--backend` or the SDK. An SDK caller can request synthesis by supplying a metered callback and the owner’s remaining observer allowance. Sharing a card remains a separate publication decision.
+Set `distill_lessons: true` in the profile to inspect a committed completion or failure after the run lock is released. To request inspection for an existing run, use `ergora run distill RUN_ID`. Verified contradictions, strict incumbent improvements and failures matched to original attempts can produce one local card. Ineligible or duplicate evidence returns `no-new-lesson` without a model call or a new card. For ambiguous process exits, synthesis requires explicit opt-in with CLI `--backend` or the SDK. An SDK caller can request synthesis by supplying a metered callback and the owner’s remaining observer allowance. Sharing a card remains a separate publication decision.
 
 A workflow can finish without an `acceptance_command`. To earn a `verified_resolution`, a single writer must produce a clean committed change with complete evidence. The host must execute the admitted command in the sandbox and pass it on that same commit without changing the workspace. All required reviews must approve, including an independent downstream review. Human approval and writer logs cannot replace either check. A passing command needs no extra writer log. The claim covers only what that command tested.
 
@@ -32,8 +32,8 @@ The observer verifies the telemetry sealed for each provider attempt, including 
 The [Autopilot observer](../delivery/bundled-presets.md#forge-and-structural-replay-qualification) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
 
 ```bash
-ergora run retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
-ergora run retrospective verify PROJECT --proposal PROPOSAL_DIGEST --suite suite.json --expected-best ROOT_DIGEST
+ergora workflow plumbing retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
+ergora workflow plumbing retrospective verify PROJECT --proposal PROPOSAL_DIGEST --suite suite.json --expected-best ROOT_DIGEST
 ```
 
 Pass the returned `proposal` digest to `verify`. Supply `--expected-best` to require a particular incumbent digest. If omitted, the proposal’s original snapshot must still be current at selection. The verifier runs the baseline and candidate graphs on the same training, validation and holdout cases and checks each manifest. For a benchmark Job, bind the compiled tool path to its original attempt ID in each case’s `tool_receipts`. Preserve the request port and value. Both graphs consume the same verified output without launching a Job. Missing or foreign receipts and changes to the protected tool request block replay.
@@ -61,7 +61,7 @@ For optimization, supply `HostRunner.execution_receipts` or `WorkspaceRunner.exe
 Read the archive path (relative to the ledger directory) and its SHA-256 from the decision’s `ablation` field. Keep the entire trial directory and the original suite. The following command recomputes the report locally without model calls, Jobs or ledger writes.
 
 ```bash
-ergora run retrospective ablate --suite suite.json --archive trial/ablation.json --archive-sha256 INDEX_SHA256
+ergora workflow plumbing retrospective ablate --suite suite.json --archive trial/ablation.json --archive-sha256 INDEX_SHA256
 ```
 
 A complete unfavorable comparison is a readable report. An invalid pin, missing receipt or incomplete capture returns a nonzero exit status.
@@ -73,8 +73,8 @@ Use this explicit path when a behavioral correction should become a persistent p
 Freeze a complete custom read-only author manifest. The commands use `root/propose`; select the actual author instance in your manifest. Its prompt must return the JSON response contract supplied by `prepare-document`.
 
 ```bash
-ergora run retrospective prepare-document my-project --document AGENTS.md --correction ./correction.txt --source "Explicit operator correction" --revision PROJECT_REVISION --manifest ./correction-manifest --instance root/propose --directory ./correction-input --max-prompt-bytes 500000
-ergora workflow run-input my-project ./correction-input --mode text-only --timeout 240
+ergora workflow plumbing retrospective prepare-document my-project --document AGENTS.md --correction ./correction.txt --source "Explicit operator correction" --revision PROJECT_REVISION --manifest ./correction-manifest --instance root/propose --directory ./correction-input --max-prompt-bytes 500000
+ergora workflow plumbing run-input my-project ./correction-input --mode text-only --timeout 240
 ```
 
 `correction.txt` contains the complete UTF-8 correction. Preparation freezes its original bytes, the full current document and governing ancestor rules, repository/HEAD, project revision and original control authority. Uncommitted document content is retained as the before image. `--max-material-bytes` bounds complete correction/document/rule bytes and the replacement; the complete prompt has the separately supplied limit. Oversized, nontext, linked or outside-project targets fail without truncation. Model invocation is the separate explicit `run-input`; missing backend support fails visibly. A one-off or unsupported correction can yield `candidate:null` without a document write.
@@ -82,7 +82,7 @@ ergora workflow run-input my-project ./correction-input --mode text-only --timeo
 Use the original input digest and invocation receipt's result path/SHA to create a complete host-computed preview:
 
 ```bash
-ergora run retrospective preview-document my-project ./correction-input ORIGINAL_RESULT --revision PROJECT_REVISION --input-digest INPUT_DIGEST --result-sha256 RESULT_SHA > ./document-preview.json
+ergora workflow plumbing retrospective preview-document my-project ./correction-input ORIGINAL_RESULT --revision PROJECT_REVISION --input-digest INPUT_DIGEST --result-sha256 RESULT_SHA > ./document-preview.json
 ```
 
 Read `change.before`, `change.after` and `change.diff`, together with the lesson, applicability and `scope`. They contain the full original/replacement text and exact file identities, including original line endings, BOM, final-newline state and mode. `check-document INPUT RESULT --input-digest DIGEST --result-sha256 SHA` computes the same inspection offline; only `preview-document` at the original control home seals an actionable candidate. Neither operation changes the project document or grants consent. Candidate/source text saying that a user agrees is not consent.
@@ -92,8 +92,8 @@ A completed eligible native response supplies this complete object as `correctio
 After reviewing that exact preview, submit a separate explicit decision using its `candidate_digest`, `change.before.sha256` and `scope_sha256`:
 
 ```bash
-ergora run retrospective apply-document my-project ./document-preview.json --revision PROJECT_REVISION --candidate-digest CANDIDATE_DIGEST --base-sha256 BASE_SHA --scope-sha256 SCOPE_SHA --confirm
-ergora run retrospective document-status my-project ./document-preview.json
+ergora workflow plumbing retrospective apply-document my-project ./document-preview.json --revision PROJECT_REVISION --candidate-digest CANDIDATE_DIGEST --base-sha256 BASE_SHA --scope-sha256 SCOPE_SHA --confirm
+ergora workflow plumbing retrospective document-status my-project ./document-preview.json
 ```
 
 Apply supports local Linux/WSL regular files with synchronization/replacement support; preview/status report actual apply availability. This is an explicit same-user operator boundary, not protected-human authentication or OS isolation. Cooperating Ergora writers share the repository mutex. External editors ignoring that mutex can race filesystem replacement; pause such editing during application.
@@ -101,7 +101,7 @@ Apply supports local Linux/WSL regular files with synchronization/replacement su
 The host rechecks original input/result bytes, project revision, repository/HEAD, governing rules, path/inode/mode and before bytes immediately before replacement. Drift refuses the old candidate: prepare again from current content, inspect the new full diff and confirm that new identity. To decline or withdraw an unattempted candidate:
 
 ```bash
-ergora run retrospective withdraw-document my-project ./document-preview.json --reason "Do not persist this lesson"
+ergora workflow plumbing retrospective withdraw-document my-project ./document-preview.json --reason "Do not persist this lesson"
 ```
 
 To edit or supersede a proposal, prepare a fresh one with `--parent-preview ./document-preview.json`, retain its original outcome/authority reference, then obtain and inspect a complete new replacement. The direct parent's original outcome/history is checked again under its lock at final application. A changed parent requires fresh preparation, preview and consent; an explicitly shown unresolved parent remains unknown. Acceptance of the old candidate is never copied. Memory saving, active Skill adoption and code changes remain separate actions.
@@ -115,7 +115,7 @@ The original slot retains a durable record of consumption before issuing a decis
 The basic installation can also read the complete original index without the control database or online services:
 
 ```bash
-ergora run handoff read ./task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
+ergora workflow plumbing handoff read ./task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
 ```
 
 First check the original `job_id`, receipt and artifact `name` in `index.jobs`, then save the explicit selection as a JSON file, for example:
@@ -125,12 +125,12 @@ First check the original `job_id`, receipt and artifact `name` in `index.jobs`, 
 ```
 
 ```bash
-ergora run handoff read ./task-handoff.zip --selection ./selection.json --sha256 EXPECTED_PACKET_SHA256 > ./retrospective-evidence.json
+ergora workflow plumbing handoff read ./task-handoff.zip --selection ./selection.json --sha256 EXPECTED_PACKET_SHA256 > ./retrospective-evidence.json
 ```
 
 Select at most 32 items. Each returns its complete UTF-8 body, original job/receipt/artifact identities and byte count, retaining the complete original index, package/manifest/index digests, original failures, cancellation and unknown costs. Select identically named artifacts from different jobs separately. Omitting selection reads only the index, without prefetching bodies. The complete package is still verified first; bodies come from those same verified bytes, without reopening the source path, extracting or executing the ZIP. Nontext, NUL, missing/duplicate selections or a final canonical JSON result over 1 MiB are explicitly refused; no truncation or partial success is returned. Normal indented CLI output can be larger; a complete Agent input still faces its original capacity admission.
 
-The output is version-1 plain JSON of kind `ergora-handoff-selection`; `sha256` hashes the other fields as canonical UTF-8 JSON with sorted keys and no extra spaces. It can be the explicit material input to the original `ergora workflow prepare --task`. The original `execution_success: null`, `origin_authenticated: false` and package-verification scope remain. It does not update memory or active Skills; retrospective proposals, independent evaluation and explicit adoption are subsequent operations.
+The output is version-1 plain JSON of kind `ergora-handoff-selection`; `sha256` hashes the other fields as canonical UTF-8 JSON with sorted keys and no extra spaces. It can be the explicit material input to the original `ergora workflow plumbing prepare --task`. The original `execution_success: null`, `origin_authenticated: false` and package-verification scope remain. It does not update memory or active Skills; retrospective proposals, independent evaluation and explicit adoption are subsequent operations.
 
 In the page, select “Retrospective improvement”, enter the handoff-package path on the console machine and the full-package SHA checked at download, then “Read handoff index”. Its project ID must match the current project. Nothing is selected by default. Select by original job/material name, then “Read complete selected materials” to display all original text, provenance and selection identity. Download CLI-compatible `selected-artifacts.json` and complete `retrospective-evidence.json`. The latter's internal sha256 remains the canonical identity above, distinct from the JSON file's byte digest. Changing sources or rereading the index invalidates the old selection. Successful rereading clears selections; a failed read retains input and failure status. The original owner refuses binary, NUL and complete over-capacity results; windows or truncation cannot bypass it. Candidate preparation, read-only model invocation and result export each require explicit submission. [Trusted evaluation and explicit adoption](skills-and-evaluation.md) follow separately.
 
@@ -140,7 +140,7 @@ The “Prepare retrospective candidate input” form becomes available only afte
 
 Enter the improvement objective, saved complete author-manifest path, author instance, new input directory and complete-prompt byte limit, then “Save complete candidate input”. Use a custom author manifest with the response schema supplied during preparation. The server rechecks the baseline, evidence and complete permissions/resources/capacity; it does not overwrite an existing directory. Successful saving produces only the complete original input. Use the separate operations on this page for explicit invocation/inspection/export; [trusted evaluation and adoption](skills-and-evaluation.md) remain a separate step.
 
-If preparation fails, a reply is lost or the page has changed, retain the original submitted directory and explicitly read that path in “Reread saved input”. This checks the complete original input/request/inherited materials and owning project. It does not rebuild from a new form or automatically prepare again. A later invalid source head or memory does not rewrite saved input; a new preparation uses currently valid sources. Carry the entire input directory to another machine, rather than just the JSON returned by the page. The original `ergora workflow verify-input INPUT_DIRECTORY --material` verifies the complete directory offline; actual `run-input` rechecks current backend admission.
+If preparation fails, a reply is lost or the page has changed, retain the original submitted directory and explicitly read that path in “Reread saved input”. This checks the complete original input/request/inherited materials and owning project. It does not rebuild from a new form or automatically prepare again. A later invalid source head or memory does not rewrite saved input; a new preparation uses currently valid sources. Carry the entire input directory to another machine, rather than just the JSON returned by the page. The original `ergora workflow plumbing verify-input INPUT_DIRECTORY --material` verifies the complete directory offline; actual `run-input` rechecks current backend admission.
 
 ## Explicitly invoke a frozen read-only leaf in the page
 
@@ -152,7 +152,7 @@ When opened from “Retrospective improvement”, a successful original record c
 
 ## Inspect results and export complete candidates in the page
 
-In “Retrospective improvement” → “Inspect result and export candidate”, choose the result's direction and enter the complete original input directory/digest and original Agent result file/SHA256, then explicitly inspect. Verify input digest through input rereading above or the original `ergora workflow verify-input`; the original model-invocation receipt supplies the result file and SHA. This uses original sources in frozen input, independently of the current evidence selection above.
+In “Retrospective improvement” → “Inspect result and export candidate”, choose the result's direction and enter the complete original input directory/digest and original Agent result file/SHA256, then explicitly inspect. Verify input digest through input rereading above or the original `ergora workflow plumbing verify-input`; the original model-invocation receipt supplies the result file and SHA. This uses original sources in frozen input, independently of the current evidence selection above.
 
 Inspection displays the complete original request and Agent reply and downloads complete `retrospective-checked.json`. Its digest corresponds to the original input/result/candidate; the downloaded JSON file's digest is separate. Changed sources require another inspection. A null candidate needs no export. Otherwise review the complete candidate first, enter a new export directory and explicitly submit. A Skill directory's final name must equal the candidate name.
 
@@ -165,8 +165,8 @@ Start with a registered project, verifiable handoff package and baseline Skill a
 Freeze a custom author workflow with a read-only proposal leaf and a separate optional reviewer. The examples use `root/propose` and `root/review`; substitute your selected paths. The author returns the frozen proposal schema. The reviewer assesses the complete checked proposal.
 
 ```bash
-ergora run retrospective prepare my-project ./task-handoff.zip --selection ./selection.json --packet-sha256 PACKET_SHA --skill SKILL_NAME --digest BASELINE_DIGEST --head-revision HEAD_REVISION --objective ./objective.txt --manifest ./retrospective-manifest --instance root/propose --directory ./retrospective-author-input --max-prompt-bytes 500000
-ergora workflow run-input my-project ./retrospective-author-input --backend codex --mode text-only --timeout 240
+ergora workflow plumbing retrospective prepare my-project ./task-handoff.zip --selection ./selection.json --packet-sha256 PACKET_SHA --skill SKILL_NAME --digest BASELINE_DIGEST --head-revision HEAD_REVISION --objective ./objective.txt --manifest ./retrospective-manifest --instance root/propose --directory ./retrospective-author-input --max-prompt-bytes 500000
+ergora workflow plumbing run-input my-project ./retrospective-author-input --backend codex --mode text-only --timeout 240
 ```
 
 Preparation checks the complete original provenance and current active Skill in the same project, freezing all UTF-8 files and executable bits, exact digest/head revision, original failures/unknown costs, objective and response schema. Original Skill files total at most 1 MiB; the complete prompt has its own supplied limit. Over-capacity input is explicitly refused: reduce explicit selections or use a smaller Skill, without truncating reference materials. Prepared input retains its original snapshot; new preparation rechecks the current head. prepare/check target read-only leaves returning proposal JSON; a custom leaf and supported backend can also be selected.
@@ -174,9 +174,9 @@ Preparation checks the complete original provenance and current active Skill in 
 The invocation receipt supplies the original `result` file path and `result_sha256`. Retain them, then inspect that original result:
 
 ```bash
-ergora run retrospective check ./retrospective-author-input AUTHOR_RESULT --result-sha256 AUTHOR_RESULT_SHA > ./retrospective-checked.json
-ergora workflow prepare-from-manifest ./retrospective-manifest root/review --task ./retrospective-checked.json --directory ./retrospective-review-input --max-prompt-bytes 500000
-ergora workflow run-input my-project ./retrospective-review-input --codex-config ./inference.toml --mode text-only --timeout 600
+ergora workflow plumbing retrospective check ./retrospective-author-input AUTHOR_RESULT --result-sha256 AUTHOR_RESULT_SHA > ./retrospective-checked.json
+ergora workflow plumbing prepare-from-manifest ./retrospective-manifest root/review --task ./retrospective-checked.json --directory ./retrospective-review-input --max-prompt-bytes 500000
+ergora workflow plumbing run-input my-project ./retrospective-review-input --codex-config ./inference.toml --mode text-only --timeout 600
 ```
 
 The author's ordinary `artifacts.response` must be JSON matching the frozen proposal_schema, including the corresponding provenance SHA, baseline digest/revision, exact selected-material references, negative results, costs/uncertainties and complete standard Skill-file suggestions. With insufficient evidence, it can return `candidate:null`. Inspection returns the complete original request and Agent result, checking portable paths, metadata, directory-content identity and references. It operates offline without creating State, and remains possible if the source package or original Skill is later lost. `quality_evaluated:false`, `adoption_authorized:false` and `origin_authenticated:false` remain explicit: structural linkage is not quality evidence.
@@ -186,7 +186,7 @@ check reads at most 8 MiB of the original result, allowing nested JSON escaping 
 With a nonnull candidate and its full content reviewed, take `candidate_digest` from check and explicitly export to a new directory whose final name equals the Skill name:
 
 ```bash
-ergora run retrospective export ./retrospective-author-input AUTHOR_RESULT ./candidates/SKILL_NAME --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
+ergora workflow plumbing retrospective export ./retrospective-author-input AUTHOR_RESULT ./candidates/SKILL_NAME --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
 ergora project skill import my-project ./candidates/SKILL_NAME --hypothesis 'Enter a testable improvement hypothesis'
 ```
 
@@ -195,10 +195,10 @@ Export rechecks original input and both explicit digests, saving complete origin
 Use a maintainer-prepared trusted evaluator and suite to evaluate baseline and candidate with the same suite. A model proposal's evaluation_plan or self-reported score is not a trusted suite:
 
 ```bash
-ergora run evaluation register my-project ./evaluation.json
-ergora run evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation compare my-project BASELINE_RUN_ID CANDIDATE_RUN_ID
+ergora workflow plumbing evaluation register my-project ./evaluation.json
+ergora workflow plumbing evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation compare my-project BASELINE_RUN_ID CANDIDATE_RUN_ID
 ergora project skill adopt my-project --baseline-run BASELINE_RUN_ID --candidate-run CANDIDATE_RUN_ID --revision HEAD_REVISION --reason 'Enter adoption rationale after reviewing evaluation evidence'
 ergora project skill rollback my-project SKILL_NAME BASELINE_DIGEST --revision ADOPTED_HEAD_REVISION --reason 'Enter rollback rationale'
 ```
@@ -211,8 +211,8 @@ Use the same project and complete handoff. Freeze a read-only author manifest fo
 
 ```bash
 ergora project memory catalog my-project
-ergora run retrospective prepare-memory my-project ./task-handoff.zip --selection ./selection.json --packet-sha256 PACKET_SHA --memory-id MEMORY_ID --revision MEMORY_REVISION --objective ./objective.txt --manifest ./memory-retrospective-manifest --instance root/propose --directory ./memory-author-input --max-prompt-bytes 500000
-ergora workflow run-input my-project ./memory-author-input --backend codex --mode text-only --timeout 240
+ergora workflow plumbing retrospective prepare-memory my-project ./task-handoff.zip --selection ./selection.json --packet-sha256 PACKET_SHA --memory-id MEMORY_ID --revision MEMORY_REVISION --objective ./objective.txt --manifest ./memory-retrospective-manifest --instance root/propose --directory ./memory-author-input --max-prompt-bytes 500000
+ergora workflow plumbing run-input my-project ./memory-author-input --backend codex --mode text-only --timeout 240
 ```
 
 A correction must select an exact currently valid ID/revision from catalog. Stale, expired, deleted or other-project records are refused. For a new-memory suggestion, replace `--memory-id MEMORY_ID --revision MEMORY_REVISION` with `--new-memory`; its baseline is explicitly null with revision 0. prepare first verifies complete original evidence, then observes the canonical record and freezes its complete body, provenance, expiry and observation time. That observation does not guarantee future validity. The original prompt capacity is checked separately; over-capacity input explicitly fails without truncating the complete body.
@@ -220,9 +220,9 @@ A correction must select an exact currently valid ID/revision from catalog. Stal
 After obtaining the author's original `result` and `result_sha256` receipt, inspect it offline and pass complete checked JSON to the original review leaf:
 
 ```bash
-ergora run retrospective check-memory ./memory-author-input AUTHOR_RESULT --result-sha256 AUTHOR_RESULT_SHA > ./memory-checked.json
-ergora workflow prepare-from-manifest ./memory-retrospective-manifest root/review --task ./memory-checked.json --directory ./memory-review-input --max-prompt-bytes 500000
-ergora workflow run-input my-project ./memory-review-input --codex-config ./inference.toml --mode text-only --timeout 600
+ergora workflow plumbing retrospective check-memory ./memory-author-input AUTHOR_RESULT --result-sha256 AUTHOR_RESULT_SHA > ./memory-checked.json
+ergora workflow plumbing prepare-from-manifest ./memory-retrospective-manifest root/review --task ./memory-checked.json --directory ./memory-review-input --max-prompt-bytes 500000
+ergora workflow plumbing run-input my-project ./memory-review-input --codex-config ./inference.toml --mode text-only --timeout 600
 ```
 
 The author supplies a complete candidate body (at most 100000 characters), hypothesis, applicability and validation plan under the frozen schema, or returns null. Original failures, unknown costs and exact material references for each observation remain. The model cannot choose provenance, expiry or revision. check's `save` contains only the complete body usable by the original memory interface, fixed provenance derived from package SHA and selection SHA, and original ID/expected_revision. candidate_digest binds complete save content and baseline identity. Offline inspection creates no State, queries no live memory and authenticates no source author; it establishes neither current validity nor quality improvement. The original result limit is 8 MiB, and the complete review prompt has a separate capacity check. If the backend is unavailable, retain the original invocation facts; any explicit override must still satisfy the selected definition minimum.
@@ -230,7 +230,7 @@ The author supplies a complete candidate body (at most 100000 characters), hypot
 After reviewing a nonnull candidate's original evidence and validation plan, explicitly export:
 
 ```bash
-ergora run retrospective export-memory ./memory-author-input AUTHOR_RESULT ./candidates/project-memory --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
+ergora workflow plumbing retrospective export-memory ./memory-author-input AUTHOR_RESULT ./candidates/project-memory --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
 ```
 
 The new directory contains complete original UTF-8 `memory.txt` bytes and `receipt.json`; the command also returns the receipt. Use its `save.source.uri`, `save.source.revision`, `save.memory_id` and `save.expected_revision` in the original save command below. The project must equal receipt.project. `memory save --text` preserves original newlines and all Unicode characters, including an initial U+FEFF; manually written input does not automatically lose that character either. Directory publication refuses existing targets or locations inside frozen input. It does not automatically save, change original memory or update the ReMe projection. On a lost reply, check the original directory/receipt and text SHA before proceeding, without overwriting or exporting again.
@@ -252,16 +252,16 @@ For new memory, omit `--id` and `--revision` and use the new ID returned by the 
 Freeze the read-only author and review manifest separately from `target-manifest`, the exact root that the candidate would improve. Keep the target manifest’s digest. Use the same project, complete handoff, selection and objective as for Skill candidates.
 
 ```bash
-ergora run retrospective prepare-workflow my-project ./task-handoff.zip --selection ./selection.json --packet-sha256 PACKET_SHA --target-manifest ./target-manifest --target-digest TARGET_MANIFEST_DIGEST --next-version 1.0.1 --objective ./objective.txt --manifest ./workflow-retrospective-manifest --instance root/propose --directory ./workflow-author-input --max-prompt-bytes 1000000
-ergora workflow run-input my-project ./workflow-author-input --backend codex --mode text-only --timeout 240
+ergora workflow plumbing retrospective prepare-workflow my-project ./task-handoff.zip --selection ./selection.json --packet-sha256 PACKET_SHA --target-manifest ./target-manifest --target-digest TARGET_MANIFEST_DIGEST --next-version 1.0.1 --objective ./objective.txt --manifest ./workflow-retrospective-manifest --instance root/propose --directory ./workflow-author-input --max-prompt-bytes 1000000
+ergora workflow plumbing run-input my-project ./workflow-author-input --backend codex --mode text-only --timeout 240
 ```
 
 `--next-version` must name an unused immutable root version; existing versions cannot be overwritten. The target package's complete recursive definitions, resource bodies, executable bits and directories, including empty directories, are frozen. Files total at most 1 MiB. Binary, NUL or over-limit content is refused without truncation. target-digest uses the original manifest's file/executable-bit identity; frozen baseline.digest additionally binds complete directories. The export receipt retains both identities and directories. Once preparation succeeds, loss of target sources does not prevent offline inspection. Total prompt capacity remains separate; set `--max-prompt-bytes` for the actual backend's limits.
 
 ```bash
-ergora run retrospective check-workflow ./workflow-author-input AUTHOR_RESULT --result-sha256 AUTHOR_RESULT_SHA > ./workflow-checked.json
-ergora workflow prepare-from-manifest ./workflow-retrospective-manifest root/review --task ./workflow-checked.json --directory ./workflow-review-input --max-prompt-bytes 1000000
-ergora workflow run-input my-project ./workflow-review-input --codex-config ./inference.toml --mode text-only --timeout 600
+ergora workflow plumbing retrospective check-workflow ./workflow-author-input AUTHOR_RESULT --result-sha256 AUTHOR_RESULT_SHA > ./workflow-checked.json
+ergora workflow plumbing prepare-from-manifest ./workflow-retrospective-manifest root/review --task ./workflow-checked.json --directory ./workflow-review-input --max-prompt-bytes 1000000
+ergora workflow plumbing run-input my-project ./workflow-review-input --codex-config ./inference.toml --mode text-only --timeout 600
 ```
 
 Author and reviewer read complete ancestor materials and predecessors. Backend selection/failure preservation follows Skill candidates above; static dependencies do not execute ports automatically. Inspection permits `candidate:null`. Otherwise it checks original preview, complete resources, graph and original grant, writing only in an automatically cleaned private temporary directory without reading/writing active State. The first version permits only root description, NUL-free UTF-8 content in already-declared resources and extra dependency edges. It preserves original nodes/references/ports/permissions/review requirements and existing dependencies. Change those structures through original manual version revisions.
@@ -269,8 +269,8 @@ Author and reviewer read complete ancestor materials and predecessors. Backend s
 After checking complete `revision_preview` and provenance, explicitly select the `candidate_digest` returned by check. A missing candidate cannot be exported.
 
 ```bash
-ergora run retrospective export-workflow ./workflow-author-input AUTHOR_RESULT ./candidates/workflow-root --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST > ./workflow-export-receipt.json
-ergora workflow check ./candidates/workflow-root
+ergora workflow plumbing retrospective export-workflow ./workflow-author-input AUTHOR_RESULT ./candidates/workflow-root --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST > ./workflow-export-receipt.json
+ergora workflow plumbing check ./candidates/workflow-root
 ergora workflow import ./candidates/workflow-root
 ```
 

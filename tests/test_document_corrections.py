@@ -38,7 +38,7 @@ def saved_preview(value, path):
 
 
 def apply_args(state, path, value):
-    return ['--home', str(state.root), 'run', 'retrospective', 'apply-document', 'demo', str(path),
+    return ['--home', str(state.root), 'workflow', 'plumbing', 'retrospective', 'apply-document', 'demo', str(path),
             '--revision', str(value['request']['revision']), '--candidate-digest', value['candidate_digest'],
             '--base-sha256', value['change']['before']['sha256'], '--scope-sha256', value['scope_sha256'], '--confirm']
 
@@ -68,7 +68,7 @@ print('{}')
     manifest = readonly_proposal_manifest(state, tmp_path / 'manifest')
     correction = tmp_path / 'correction.txt'
     correction.write_bytes(b'Verify the current contract; keep this as a reusable project lesson.')
-    assert cli.main(['--home', str(state.root), 'run', 'retrospective', 'prepare-document', 'demo',
+    assert cli.main(['--home', str(state.root), 'workflow', 'plumbing', 'retrospective', 'prepare-document', 'demo',
         '--document', 'AGENTS.md', '--correction', str(correction), '--source', 'explicit fixture correction',
         '--revision', '1', '--manifest', str(manifest), '--instance', 'root/propose',
         '--directory', str(tmp_path / 'input'), '--max-prompt-bytes', '100000']) == 0
@@ -77,7 +77,7 @@ print('{}')
     run = runs.run_input(state, 'demo', tmp_path / 'input', 5, mode='text-only', input_digest=prepared['digest'])
     assert run['status'] == 'succeeded'
     assert (repo / 'AGENTS.md').read_bytes() == before
-    assert cli.main(['--home', str(state.root), 'run', 'retrospective', 'preview-document', 'demo',
+    assert cli.main(['--home', str(state.root), 'workflow', 'plumbing', 'retrospective', 'preview-document', 'demo',
         str(tmp_path / 'input'), str(run['result']), '--revision', '1', '--input-digest', prepared['digest'],
         '--result-sha256', run['result_sha256']]) == 0
     value = json.loads(capsys.readouterr().out)
@@ -414,7 +414,7 @@ raise SystemExit(cli.main(sys.argv[3:]))
             *apply_args(state, child_path, child)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True))
         wait_marker(gate, processes)
         processes.append(subprocess.Popen([sys.executable, '-c', parent_code, str(entering), str(acquired),
-            '--home', str(state.root), 'run', 'retrospective', 'withdraw-document', 'demo', str(parent_path),
+            '--home', str(state.root), 'workflow', 'plumbing', 'retrospective', 'withdraw-document', 'demo', str(parent_path),
             '--reason', 'Cooperating parent decision.'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True))
         wait_marker(entering, processes)
         assert not acquired.exists()

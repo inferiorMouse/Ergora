@@ -29,23 +29,23 @@
 
 ```bash
 REQUEST_SHA256=$(sha256sum ./candidate-check.json | cut -d ' ' -f 1)
-ergora run candidate-check authorize PROJECT OPERATION_ID --request ./candidate-check.json \
+ergora workflow plumbing candidate-check authorize PROJECT OPERATION_ID --request ./candidate-check.json \
   --request-sha256 "$REQUEST_SHA256" --revision CURRENT_REVISION --confirm
-ergora run candidate-check status PROJECT OPERATION_ID
+ergora workflow plumbing candidate-check status PROJECT OPERATION_ID
 ```
 
-已登记执行器监听器可消费已保存请求；直接执行使用同一执行器锁。单请求模式可将 `JOB_ID` 设为返回的 `job_id`，将 `EXECUTION_STATE` 设为 `project show PROJECT` 中的 `registration.definition.execution.state_directory`，就地使用保存的信封：
+已登记执行器监听器可消费已保存请求；直接执行使用同一执行器锁。单请求模式可将 `JOB_ID` 设为返回的 `job_id`，将 `EXECUTION_STATE` 设为 `ergora project show PROJECT --raw` 中的 `registration.definition.execution.state_directory`，就地使用保存的信封：
 
 ```bash
-ergora run candidate-check worker PROJECT \
+ergora workflow plumbing candidate-check worker PROJECT \
   --request "$EXECUTION_STATE/requests/fixed-candidate-check/${JOB_ID%-*}/$JOB_ID.json"
 ```
 
-回复丢失后，用同一操作 ID 运行 `ergora run candidate-check status` 读取原作业，传入返回的 SHA256 固定后续读取或请求停止：
+回复丢失后，用同一操作 ID 运行 `ergora workflow plumbing candidate-check status` 读取原作业，传入返回的 SHA256 固定后续读取或请求停止：
 
 ```bash
-ergora run candidate-check status PROJECT OPERATION_ID --job-sha256 JOB_SHA256
-ergora run candidate-check stop PROJECT OPERATION_ID --job-sha256 JOB_SHA256 --confirm
+ergora workflow plumbing candidate-check status PROJECT OPERATION_ID --job-sha256 JOB_SHA256
+ergora workflow plumbing candidate-check stop PROJECT OPERATION_ID --job-sha256 JOB_SHA256 --confirm
 ```
 
 停止仅围栏该检查作业，`stop_requested` 记录该围栏。最终检查器启动与成功终态发布共用同一作用域准入门禁。若原时钟在工作前不可用，持久的 `body_started: false` 观察支持直接终结该原拒绝，无需重派检查器或宣称子进程清理。若原检查器终态缺失，即便 `outer_cleanup_confirmed: true`，作业仍可保持 `unknown`。以完全相同授权重复既有操作 ID 仅读取原记录（包括已存许可无可见请求时的 `request_not_observed`），原尝试与时钟仍生效。

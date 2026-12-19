@@ -31,7 +31,7 @@ def _canonical(value):
 @pytest.fixture
 def review(capsys):
     def invoke(*args, error=False):
-        status = cli.main(["run", "review", *map(str, args)])
+        status = cli.main(["review", *map(str, args)])
         output = capsys.readouterr()
         assert status == (2 if error else 0), output.err
         return output.err if error else json.loads(output.out)
@@ -84,7 +84,7 @@ def test_exact_patch_and_cross_slice_context_survive_packet_projection(compariso
         out = tmp_path / label
         receipt = _prepare(review, comparison, label, "--head", plan["head"][:9])
         assert receipt["slice_binding"]["packet_sha256"] == _sha((out / "packet.json").read_bytes())
-        assert review("verify", out)["slice_binding"] == receipt["slice_binding"]
+        assert review("inspect", out)["slice_binding"] == receipt["slice_binding"]
         packet = packets.read(out, sha256=receipt["packet_sha256"])["packet"]
         assert packet["source"]["diff"].encode() == (directory / "slices" / f"{label}.patch").read_bytes()
         assert packet["source"]["scope"] == [primary] == [row["path"] for row in packet["changes"]]

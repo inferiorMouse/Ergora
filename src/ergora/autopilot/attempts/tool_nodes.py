@@ -311,7 +311,7 @@ class _PendingJob(Exception):
 def _pending(op):
     op_id = op["op_id"]
     if op["state"] == external_ops.UNKNOWN:
-        return _PendingJob(external_ops.UNKNOWN, f"Run ergora resolve {op_id} --attach HANDLE | --confirm-absent | --abandon")
+        return _PendingJob(external_ops.UNKNOWN, f"Run ergora run resolve {op_id} --attach HANDLE | --confirm-absent | --abandon")
     return _PendingJob(external_ops.WAITING, f"Waiting for external operation {op_id}")
 
 

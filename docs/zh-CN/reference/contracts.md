@@ -8,7 +8,7 @@ Ergora 通过显式 JSON 契约与内容寻址 SHA-256 回执协调多个 Agent 
 
 ## 1. 权限授权文件（`grant.json`）
 
-`ergora workflow preview` 与 `ergora workflow freeze-manifest` 需要一份 `schema_version: 1` 的授权文件，用来设定权限上限与静态展开预算。
+`ergora workflow preview` 与 `ergora workflow plumbing freeze-manifest` 需要一份 `schema_version: 1` 的授权文件，用来设定权限上限与静态展开预算。
 
 ```json
 {
@@ -74,17 +74,17 @@ flowchart LR
   M --> F["flow-prepare.json（path、digest 与 request.prompt_bytes）"]
   F --> A["check-input（composition-admission）"]
   A --> R["run-input（id 与 status）"]
-  R --> I["run graph leaf（input、prompt、result）"]
+  R --> I["workflow plumbing graph leaf（input、prompt、result）"]
 ```
 
 | 阶段命令 | 关键输出字段 | 含义 |
 |---|---|---|
 | `ergora workflow preview` | `preview_sha256`、`instances`、`permissions` | 冻结前展开的静态工作流图与权限 |
-| `ergora workflow freeze-manifest` | `path`、`digest`、`manifest.execution_authorized` | 绑定 `--preview-sha256` 的不可变清单（提案预设为 `execution_authorized: false`） |
-| `ergora workflow prepare-from-manifest` | `path`、`digest`、`request.prompt_bytes` | `path` 指向已准备的目录。`task.txt` 保存原始任务字节，`prompt.txt` 保存编译后的提示词。`request.prompt_bytes` 为该提示词的字节数。 |
-| `ergora workflow check-input` | `kind: "composition-admission"`、`role`、`policy.mode`、`formal_execution_authorized` | 不联网调用模型的静态准入核验 |
-| `ergora workflow run-input` | `id`、`kind`、`status`、`role`、`model`、`input_digest` | 单次叶节点调用回执（其中 `id` 传给 `ergora run graph leaf`） |
-| `ergora run graph leaf` | `run.status`、`input.available`、`prompt.input_compared`、`result.available`、`result.document.artifacts.response` | 离线完整审计记录，核对原始输入、提示词与结构化输出 |
+| `ergora workflow plumbing freeze-manifest` | `path`、`digest`、`manifest.execution_authorized` | 绑定 `--preview-sha256` 的不可变清单（提案预设为 `execution_authorized: false`） |
+| `ergora workflow plumbing prepare-from-manifest` | `path`、`digest`、`request.prompt_bytes` | `path` 指向已准备的目录。`task.txt` 保存原始任务字节，`prompt.txt` 保存编译后的提示词。`request.prompt_bytes` 为该提示词的字节数。 |
+| `ergora workflow plumbing check-input` | `kind: "composition-admission"`、`role`、`policy.mode`、`formal_execution_authorized` | 不联网调用模型的静态准入核验 |
+| `ergora workflow plumbing run-input` | `id`、`kind`、`status`、`role`、`model`、`input_digest` | 单次叶节点调用回执（其中 `id` 传给 `ergora workflow plumbing graph leaf`） |
+| `ergora workflow plumbing graph leaf` | `run.status`、`input.available`、`prompt.input_compared`、`result.available`、`result.document.artifacts.response` | 离线完整审计记录，核对原始输入、提示词与结构化输出 |
 
 对 `root/author`，将 `result.document.artifacts.response` 解析为 JSON，对照原始输入检查 `markdown`、`html`、`sources` 和 `limitations`。
 

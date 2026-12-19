@@ -168,7 +168,7 @@ def test_same_slice_calls_nested_clone_ranking_and_test_wrapper(tmp_path):
 def test_cli_publishes_exact_plan_slices_and_index_once(history, tmp_path, capsys):
     repo, base, head = history
     out = tmp_path / "reports" / "review"
-    args = ["run", "review", "compaction-index", "--repo", str(repo), "--base", base[:12], "--head", "HEAD",
+    args = ["review", "compaction-index", "--repo", str(repo), "--base", base[:12], "--head", "HEAD",
             "--out", str(out), "--max-files", "1", "--json"]
     assert cli.main(args) == 0
     result = json.loads(capsys.readouterr().out)

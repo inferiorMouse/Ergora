@@ -651,7 +651,7 @@ def _format_leaf_summary_lines(run: dict[str, Any], state: State | None = None) 
                 )
             )
         if retry_eligible and (rid := _clean_inline(run.get("run_id"))):
-            lines.append(f"  Retry    : ergora workflow autopilot advance {rid} --retry-failed")
+            lines.append(f"  Retry    : ergora run advance {rid} --retry-failed")
     return [*lines, "Leaves:", *rows]
 
 
@@ -1190,19 +1190,33 @@ def _handle_runs(state: State, args: Any) -> int:
     return _emit_json({"schema_version": 1, "runs": rows})
 
 
+def _handle_resolve(args) -> int:
+    from ergora.autopilot.state.external_ops import resolve_external_operation
+
+    action = "attach" if args.attach is not None else args.action
+    op = resolve_external_operation(State(args.home, existing_only=True), args.op_id, action=action,
+                                    handle=args.attach, note=args.note)
+    if args.json:
+        return _emit_json(op)
+    print(f"Operation {op['op_id']} is {op['state']}. Continue with ergora run advance {op['run_id']}")
+    return 0
+
+
 def handle_autopilot(args: Any) -> int:
-    """Dispatch ``ergora workflow autopilot`` subcommands."""
+    """Dispatch ``ergora run`` subcommands."""
     if args.operation == "start" and args.json:
         if args.output_format == "human":
             raise ValueError("--json conflicts with --format human")
         args.output_format, args.stream_format = "json", "ndjson"
+    if args.operation == "resolve":
+        return _handle_resolve(args)
     if args.operation == "handoff":
         return _handle_handoff(args)
     if args.operation == "init":
         return _handle_init(args)
     if getattr(args, "compact", False) and getattr(args, "output_format", "json") != "json":
         raise ValueError("--compact requires --format json")
-    state = State(resolve_home(getattr(args, "home", None)), read_only=args.operation in ("status", "events", "runs"))
+    state = State(resolve_home(getattr(args, "home", None)), read_only=args.operation in ("status", "show", "events", "list"))
     handlers = {
         "profile": _handle_profile,
         "start": _handle_start,
@@ -1210,7 +1224,9 @@ def handle_autopilot(args: Any) -> int:
         "status": _handle_status,
         "events": _handle_events,
         "advance": _handle_advance,
-        "runs": _handle_runs,
+        "list": _handle_runs,
+        "show": lambda st, a: _emit_json(engine.inspect_run(st, a.run_id)),
+        "pause": lambda st, a: _emit_run(a, engine.pause_run(st, a.run_id)),
         "decide": _handle_decide,
         "note": _handle_note,
         "stop": lambda st, a: _emit_run(a, engine.stop_run(

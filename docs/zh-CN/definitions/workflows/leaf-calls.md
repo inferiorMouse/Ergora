@@ -7,9 +7,9 @@
 使用精确实例路径准备可独立核验的输入包。请先完成 [kernel-delivery 依赖导入](compose.md#运行示例)。从包含[示例授权文件](../../../../examples/composition/preview-grant.json)的源码 checkout 运行以下命令，或将其替换为你明确审阅过的授权文件。创建 UTF-8 任务文件 `review-task.txt` 后执行：
 
 ```bash
-ergora workflow prepare kernel-delivery 1.0.0 root/review/structure/review --grant examples/composition/preview-grant.json --task review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
-ergora workflow verify-input ./prepared-review
-ergora workflow verify-input ./prepared-review --material
+ergora workflow plumbing prepare kernel-delivery 1.0.0 root/review/structure/review --grant examples/composition/preview-grant.json --task review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
+ergora workflow plumbing verify-input ./prepared-review
+ergora workflow plumbing verify-input ./prepared-review --material
 ```
 
 准备步骤仍会校验当前 Agent 准入，但既不调用模型，也不执行前驱/端口或批准工作流。任务由操作员显式提供；例如向审查者交付执行结果时，操作员须自行提供对应任务材料，不得将该输入包当作已验证的自动数据流。
@@ -25,11 +25,11 @@ ergora workflow verify-input ./prepared-review --material
 先完成[项目登记](../../projects/registration.md)并安装认证所选 [Agent CLI](../../agents/configuration.md#安装与认证-agent-cli)。`prepared-review` 即上一步准备的完整输入包：
 
 ```bash
-ergora workflow run-input my-project ./prepared-review
-ergora workflow run-input my-project ./prepared-review --backend codex --backend-reason "Selected Codex for this call" --codex-config /PATH/TO/codex.toml --inactivity-timeout 900
-ergora workflow run-input my-project ./prepared-review --backend claude-code
-ergora run agent runs my-project
-ergora run agent output my-project RUN_ID
+ergora workflow plumbing run-input my-project ./prepared-review
+ergora workflow plumbing run-input my-project ./prepared-review --backend codex --backend-reason "Selected Codex for this call" --codex-config /PATH/TO/codex.toml --inactivity-timeout 900
+ergora workflow plumbing run-input my-project ./prepared-review --backend claude-code
+ergora workflow plumbing agent runs my-project
+ergora workflow plumbing agent output my-project RUN_ID
 ```
 
 精确叶定义提供默认后端；`--backend` 与 `--model` 仅覆盖本次调用。切换后端时须重新选择模型，切勿沿用另一后端的模型名。执行与审查应优先选用不同后端；当 Claude 不可用时，显式选择 Codex/ChatGPT 并通过 `--backend-reason` 记录原因。失败不会暗中切换后端重试。退出码 0 表示成功，1 表示模型失败、超时、启动配置或结构错误，2 表示输入包或模式准入错误。
@@ -44,21 +44,21 @@ ergora run agent output my-project RUN_ID
 
 `text-only` 运行使用全新空工作目录、原生 CLI 规则/工具禁用选项与独立会话。这些限制约束模型可用工具，但不提供操作系统或网络隔离，也不隔离用户进程或模型服务本身的通信。缺少必要选项的后端会显式失败。Codex 受限调用始终传入 `--ignore-user-config`，使用自定义 `model_provider` 的环境必须通过 `--codex-config` 显式提供推理路由：仅消费模型、provider、推理强度、`model_context_window`、服务层级及 provider 传输字段（含 `base_url`、`wire_api`、`supports_websockets` 与凭据环境变量引用），其中的工具、MCP、Skill、审批与 sandbox 设置不会覆盖此模式。使用 Codex 原生登录时可省略该文件；Claude 使用原生认证或对应环境变量。勿将密钥写入定义或任务正文。
 
-每次运行会在 State 的 `runs/` 下保存经完整核验的输入副本、完整 prompt、实际 argv、stdout/stderr 及结构化结果，复用既有 Agent 运行列表/输出与完整备份。记录绑定输入摘要、项目修订、请求/实际绑定及覆盖原因。运行列表仅包含资源身份与来源；如需查看完整正文，可对返回的 `input_path` 运行 `ergora workflow verify-input --material`。读取返回的 `result` 文件可获得 `summary` 与 `artifacts.response`，审查者另提供 `approve`/`request-changes`。进程成功与审查批准需分别判断。
+每次运行会在 State 的 `runs/` 下保存经完整核验的输入副本、完整 prompt、实际 argv、stdout/stderr 及结构化结果，复用既有 Agent 运行列表/输出与完整备份。记录绑定输入摘要、项目修订、请求/实际绑定及覆盖原因。运行列表仅包含资源身份与来源；如需查看完整正文，可对返回的 `input_path` 运行 `ergora workflow plumbing verify-input --material`。读取返回的 `result` 文件可获得 `summary` 与 `artifacts.response`，审查者另提供 `approve`/`request-changes`。进程成功与审查批准需分别判断。
 
 单叶调用的任务由操作员提供，图前驱与端口不会执行。原输入保持 `execution_authorized: false`，本次调用不创建正式候选或批准。正式串并行调度、候选与批准请使用[正式审查端口](https://github.com/inferiorMouse/Ergora/blob/1dc652ec/docs/zh-CN/definitions/workflows/contracts.md#正式只读审查的数据端口)与[专长写者合同](https://github.com/inferiorMouse/Ergora/blob/1dc652ec/docs/zh-CN/definitions/workflows/contracts.md#专长写者与原工作单元)。
 
 ## 按精确 ID 读取原组合运行
 
-`agent runs` 仅列出最近 100 条记录，`agent output` 提供有界 stdout/stderr。要获取原组合运行的完整输入与结构化结果，使用精确 ID：
+`ergora workflow plumbing agent runs` 仅列出最近 100 条记录，`ergora workflow plumbing agent output` 提供有界 stdout/stderr。要获取原组合运行的完整输入与结构化结果，使用精确 ID：
 
 ```bash
-ergora run graph leaf my-project RUN_ID > ./original-run.json
-ergora --home /path/to/control-directory run graph leaf my-project RUN_ID \
+ergora workflow plumbing graph leaf my-project RUN_ID > ./original-run.json
+ergora --home /path/to/control-directory workflow plumbing graph leaf my-project RUN_ID \
   --max-result-bytes 16777216 > ./original-run.json
 ```
 
-该命令按项目与 ID 读取原记录，并从当前控制目录下原 `runs/` 槽位读取完整输入、调用 prompt 与结果，无需源仓库、后端程序、认证或网络。复制完整控制目录后，历史元数据中的绝对路径保持不变，读取则会定位到新控制目录下的原槽位；切勿只复制数据库而丢弃运行文件。普通旧版 `agent run` 继续使用 `agent output`，该完整读取器面向 `ergora workflow run-input` 等原组合运行。
+该命令按项目与 ID 读取原记录，并从当前控制目录下原 `runs/` 槽位读取完整输入、调用 prompt 与结果，无需源仓库、后端程序、认证或网络。复制完整控制目录后，历史元数据中的绝对路径保持不变，读取则会定位到新控制目录下的原槽位；切勿只复制数据库而丢弃运行文件。普通旧版 `ergora workflow plumbing agent run` 继续使用 `ergora workflow plumbing agent output`，该完整读取器面向 `ergora workflow plumbing run-input` 等原组合运行。
 
 返回的 `run` 保留原状态与实际后端/原因。`input.available` 对照原摘要/请求/prompt 身份核验完整输入；`prompt.available` 独立核验原调用 prompt 的 SHA 与字节数。当输入同样可核验时，逐字节比对冻结 prompt 并设置 `prompt.input_compared: true`；输入不可核验时该字段为 false，但不妨碍保留仍与原记录匹配的调用 prompt 身份。`result.available` 核验完整原结果 SHA 并读取其 JSON，将完整正文置于 `result.document` 而不截断为 stdout 预览。默认结果容量为 8,388,608B，超限显式报告不可核验，可用更大的正整数容量重读；原保存内容不变。
 
@@ -73,10 +73,10 @@ ergora --home /path/to/control-directory run graph leaf my-project RUN_ID \
 在实际调用模型前，先对同一输入、后端与模式执行准入检查：
 
 ```bash
-ergora workflow check-input my-project ./prepared-review
-ergora workflow check-input my-project ./prepared-review --mode task-mcp --backend codex
-ergora workflow check-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
-ergora workflow check-input my-project ./prepared-review --mode task-mcp --backend claude-code --backend-reason "Independent review backend"
+ergora workflow plumbing check-input my-project ./prepared-review
+ergora workflow plumbing check-input my-project ./prepared-review --mode task-mcp --backend codex
+ergora workflow plumbing check-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
+ergora workflow plumbing check-input my-project ./prepared-review --mode task-mcp --backend claude-code --backend-reason "Independent review backend"
 ```
 
 该命令与 `run-input` 共用当前准入逻辑。结果中的 `policy.permission_ceilings` 列出从所供授权经根到叶的完整结构权限链，`requested_permissions` 为叶请求，`context.resources` 保留全部祖先与自身资源来源。读取路径表示权限上限，列出 workspace 不会自动提供项目文件工具。完整内联材料与固定附件的支持分别展示，`text-only` 不会宣称附件可读。
@@ -93,8 +93,8 @@ ergora workflow check-input my-project ./prepared-review --mode task-mcp --backe
 
 ```bash
 python -m pip install '.[task-mcp]'
-ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
-ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend claude-code
+ergora workflow plumbing run-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
+ergora workflow plumbing run-input my-project ./prepared-review --mode task-mcp --backend claude-code
 ```
 
 此模式保留祖先指令、上下文与 Skill 说明的完整内联交付，并额外向模型提供 `ergora_task` 服务的 `list` 与 `read` 工具。先用 `list` 查看虚拟 URI，再用 `read` 读取本叶及全部结构祖先声明的材料与 Skill 附件。普通正文仅开放已声明文件，Skill 开放其完整的冻结目录。兄弟模板、未声明邻近文件、整个输入资产库与实时项目文件均不可访问。材料不作为程序执行；write、shell 与任意网络 origin 请求仍在调用前被拒绝。

@@ -28,7 +28,7 @@ ergora workflow preview structure-review 1.0.0 \
   --grant ./preview-grant.json --admission ./execution.json
 ```
 
-对于 `standalone-graph`，使用与 `ergora workflow run` 相同的端口值和上限。同时提供 `manifest` 与 `manifest_digest` 可对照当前预览校验特定冻结目录。可选的 `timeout`、`recoverable`、`pause_before_route` 和 `codex_config` 选择对应图选项。图门禁检查已知后端配置，并编译叶输入直接由根转发的提示；依赖生产者或条件跳过的叶保留其执行期准入检查。报告展示精确静态阻塞点以及已准入叶请求的后端与模式。输出位置、模型认证与后端实时就绪属于实际执行路径。
+对于 `standalone-graph`，使用与 `ergora workflow plumbing run` 相同的端口值和上限。同时提供 `manifest` 与 `manifest_digest` 可对照当前预览校验特定冻结目录。可选的 `timeout`、`recoverable`、`pause_before_route` 和 `codex_config` 选择对应图选项。图门禁检查已知后端配置，并编译叶输入直接由根转发的提示；依赖生产者或条件跳过的叶保留其执行期准入检查。报告展示精确静态阻塞点以及已准入叶请求的后端与模式。输出位置、模型认证与后端实时就绪属于实际执行路径。
 
 图预览支持 `use_project_bindings`、`backend_overrides`、`allow_provider_switch` 和 `backend_reason`，使用与图执行相同的选择规则。CLI 预览受阻时输出 JSON 报告并返回退出码 1。
 
@@ -47,7 +47,7 @@ ergora workflow preview structure-review 1.0.0 \
 创建普通本地项目并使用完整 manifest 及其摘要。提供键名与根输入端口完全一致的 JSON 对象；声明了 `task` 的根可使用 `{"task":"阅读提供的结构并总结依赖关系。"}`。
 
 ```bash
-ergora workflow run my-project ./complete-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing run my-project ./complete-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./original-graph-run --max-prompt-bytes 150000 --timeout 300
 ```
 
@@ -55,9 +55,9 @@ ergora workflow run my-project ./complete-manifest --manifest-digest MANIFEST_DI
 
 图协调器在启动前将每次原 Agent 尝试及 run ID 记录到 `run.json`，然后再次核对当前停止信号、已完成调用与结果容量。在 Agent 运行器启动前被停止的尝试记录为 `not_dispatched`。整张图共用一个截止时间。默认情况下失败会围栏新派发；全局取消或超时也会围栏派发。围栏生效后，协调器等待原进程所有者回收在途调用。Ctrl+C 通过这些所有者请求取消；Linux/WSL2 上的 SIGTERM 沿同一路径处理。
 
-在所选目录读取 `run.json` 可查看原 manifest、输入、已尝试 Agent run ID 与具名输出。用 `ergora run graph leaf` 读取每个原叶，包括失败或中断图中已完成的叶。整图最多保留 8 MiB 完整校验过的叶结果，最终输出上限也为 8 MiB；超过任一上限会使图失败，同时保留原叶记录。`ergora workflow run` 要求尚未使用的新目录；失败、取消或超时的图返回非零退出码。
+在所选目录读取 `run.json` 可查看原 manifest、输入、已尝试 Agent run ID 与具名输出。用 `ergora workflow plumbing graph leaf` 读取每个原叶，包括失败或中断图中已完成的叶。整图最多保留 8 MiB 完整校验过的叶结果，最终输出上限也为 8 MiB；超过任一上限会使图失败，同时保留原叶记录。`ergora workflow plumbing run` 要求尚未使用的新目录；失败、取消或超时的图返回非零退出码。
 
-在图中读取 Python 评审热点时，声明能力为 `review.hotspots` 的 `tool` 节点，将其 `request` 端口绑定到根输入，并传入 `ergora run review prepare` 返回的绝对 `directory` 与 `packet_sha256`。启动 `workflow run` 时传入 `--allow-tool review.hotspots`。`result` 端口返回与 `ergora run review hotspots` 相同的有界报告，`authority_effect` 为 `none`。评审包移走后仍可用 `ergora run graph inspect` 核对原始已保存报告。工具节点走未启用 `--recoverable` 的独立图路径。 [ForgeKernel 能力](../../agents/forgekernel.md#在工作流中生成候选)
+在图中读取 Python 评审热点时，声明能力为 `review.hotspots` 的 `tool` 节点，将其 `request` 端口绑定到根输入，并传入 `ergora review prepare` 返回的绝对 `directory` 与 `packet_sha256`。启动 `workflow plumbing run` 时传入 `--allow-tool review.hotspots`。`result` 端口返回与 `ergora review hotspots` 相同的有界报告，`authority_effect` 为 `none`。评审包移走后仍可用 `ergora workflow plumbing graph inspect` 核对原始已保存报告。工具节点走未启用 `--recoverable` 的独立图路径。 [ForgeKernel 能力](../../agents/forgekernel.md#在工作流中生成候选)
 
 ### 在声明的分支失败后继续独立工作
 
@@ -81,7 +81,7 @@ ergora workflow run my-project ./complete-manifest --manifest-digest MANIFEST_DI
 运行中断或回复丢失后，使用原控制目录、项目、运行目录和 manifest 摘要进行只读检查。命令以只读模式打开现有控制数据库；SQLite 在共享读取期间可能创建或更新 WAL 协调边车文件，但命令不会向项目记录或图回执写入数据，也不会迁移数据库。
 
 ```bash
-ergora --home ROOT run graph inspect PROJECT DIRECTORY --manifest-digest SHA256
+ergora --home ROOT workflow plumbing graph inspect PROJECT DIRECTORY --manifest-digest SHA256
 ```
 
 读取器校验冻结 manifest，并按预留顺序报告根身份、已保存的 `run.json` 状态与摘要、记录的输出端口名以及 Agent 尝试。每条尝试包含预留输入身份以及对原 Agent 运行、输入、提示与结果的独立观察（例如已保存的 `attempted` 条目可能对应已观察到的 `succeeded` Agent 运行，而图回执仍为 `incomplete`）。对省略的可选输出，读取器对照冻结依赖图检查生产者与已记录失败，报告原尝试是否佐证原因。完整结果正文请按原 Agent run ID 读取；见[叶调用指南](leaf-calls.md#按精确-id-读取原组合运行)。
@@ -90,14 +90,14 @@ ergora --home ROOT run graph inspect PROJECT DIRECTORY --manifest-digest SHA256
 
 对可恢复运行，`recovery.authorization.state: corroborated` 表示保存的授权与所选图、原目录、控制目录及锁文件身份一致。`recovery` 段还报告原/当前项目修订、时钟与停止观察，以及已保存的终态。无效时钟数据报告 `recovery.clock.state: invalid`，无法比较当前启动周期时报告 `unknown`。即使无法比较启动周期、已到期或已完成，有效的已保存证据仍可读取。
 
-`recovery.fixed_check` 检查本地尝试与完成见证身份，并报告已保存的 `read_cutoff`。若协调器在无锁读取的两次观察之间推进，其 `recorded_complete` 状态可能与捕获的 `attempted` 进度同时出现。原原生回执为 `not_queried`，`recovery.owner_activity` 保持 `unknown`。`run graph recover` 会在原锁保护下重新检查准入；见[恢复中断的图](#恢复中断的图)。
+`recovery.fixed_check` 检查本地尝试与完成见证身份，并报告已保存的 `read_cutoff`。若协调器在无锁读取的两次观察之间推进，其 `recorded_complete` 状态可能与捕获的 `attempted` 进度同时出现。原原生回执为 `not_queried`，`recovery.owner_activity` 保持 `unknown`。`workflow plumbing graph recover` 会在原锁保护下重新检查准入；见[恢复中断的图](#恢复中断的图)。
 
 ### 恢复中断的图
 
 在 Linux/WSL2 上首次启动时传入 `--recoverable`。该模式支持只读纯文本 Agent 叶、嵌套工作流、all-join、类型化 `choose-agent` 路由以及[固定检查门控审查图](#恢复固定检查门控的审查)。使用 manifest 中的后端绑定并省略 `--codex-config`。首次启动会保存原图输入、manifest 与同启动周期预算，并持有协调器锁。
 
 ```bash
-ergora workflow run PROJECT ./complete-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing run PROJECT ./complete-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./original-graph-run --max-prompt-bytes 150000 \
   --timeout 300 --recoverable
 ```
@@ -105,7 +105,7 @@ ergora workflow run PROJECT ./complete-manifest --manifest-digest MANIFEST_DIGES
 若协调器中断并留下 `incomplete` 状态，先检查原目录，再用相同的控制目录、项目、目录与 manifest 摘要继续；见[观察原图运行](#观察原图运行)。
 
 ```bash
-ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_DIGEST
+ergora workflow plumbing graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_DIGEST
 ```
 
 恢复先获取原协调器锁并校验控制目录，再以可写方式打开 State。它会核对已保存的项目修订、manifest、输入、剩余预算与原叶证据，并将每项预留与持久的发送前记录相互佐证。已验证成功的叶输出由其原尝试和 Agent run ID 重建。对[声明的分支失败](#在声明的分支失败后继续独立工作)，恢复对照原运行、输入与提示核验预留叶，并在图已观察到失败时比对记录摘要。只有此前未预留的叶可以启动，原截止时间与结果上限仍生效。
@@ -116,26 +116,26 @@ ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST
 
 ### 决定是否采用建议的后续专家
 
-在 Linux/WSL2 上，向原 `ergora workflow run --recoverable` 命令添加 `--pause-before-route root/choose`，使用冻结图中某个 `choose-agent` 节点的精确实例路径。当分析器建议启动某位专家时，图会暂停该路由，同时在原权限、并发与截止时间下继续运行独立工作；可运行工作收尾后以退出码 0 返回 `awaiting_route_decision`。若分析器建议 `none`，选择器自动完成。
+在 Linux/WSL2 上，向原 `ergora workflow plumbing run --recoverable` 命令添加 `--pause-before-route root/choose`，使用冻结图中某个 `choose-agent` 节点的精确实例路径。当分析器建议启动某位专家时，图会暂停该路由，同时在原权限、并发与截止时间下继续运行独立工作；可运行工作收尾后以退出码 0 返回 `awaiting_route_decision`。若分析器建议 `none`，选择器自动完成。
 
-用 `run graph inspect` 获取 `recovery.route_checkpoint.sha256` 与原建议，按原 run ID 读取分析器结果后，在原图上记录决定：
+用 `workflow plumbing graph inspect` 获取 `recovery.route_checkpoint.sha256` 与原建议，按原 run ID 读取分析器结果后，在原图上记录决定：
 
 ```bash
-ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_SHA256 \
+ergora workflow plumbing graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_SHA256 \
   --route-checkpoint CHECKPOINT_SHA256 --route-action follow-up
 ```
 
 选择 `follow-up` 采用原建议，选择 `finish` 跳过条件专家；若改选检查点 `eligible` 列表中的其他冻结专家，使用 `--route-action select --route-branch root/structure`。固定的固定检查审查子图仍要求原建议与 `follow-up`。决定沿用原项目、manifest、输入、权限与截止时间；等待期间原时钟持续计时。
 
-回复丢失后先检查原目录。只要原图仍可恢复，`awaiting` 检查点接受相同的动作、分支（若选中）与摘要。`decided` 检查点携带已保存的动作与摘要；若原图仍可恢复，普通 `run graph recover` 可继续恢复该动作。终态图继续通过 `run graph inspect` 读取。
+回复丢失后先检查原目录。只要原图仍可恢复，`awaiting` 检查点接受相同的动作、分支（若选中）与摘要。`decided` 检查点携带已保存的动作与摘要；若原图仍可恢复，普通 `workflow plumbing graph recover` 可继续恢复该动作。终态图继续通过 `workflow plumbing graph inspect` 读取。
 
-对于有界的 Python 跟进，先从 `ergora.agents.workflows.graph_inputs` 导入 `PinnedFixedReview`，再在初次准入时向 `ergora.agents.workflows.graphs.run_graph` 传入 `fixed_follow_up=PinnedFixedReview(branch, manifest, manifest_digest, inputs)`，并配合 `recoverable=True` 与原 `pause_before_route` 实例。选择一个预声明分支、一个精确的固定检查审查 manifest 及其匹配的 `task` 与 `check` 输入；该检查必须已有通过的原回执。同一监督者决定在原授权、截止时间与停止权威下选择该子图。恢复原父图即可找回经佐证的终态子图及其具名输出；用 `run graph inspect` 读取子回执、编译后的输出投影与原 Agent 尝试。已核验的终态失败保留状态，未完成子图保持未决。
+对于有界的 Python 跟进，先从 `ergora.agents.workflows.graph_inputs` 导入 `PinnedFixedReview`，再在初次准入时向 `ergora.agents.workflows.graphs.run_graph` 传入 `fixed_follow_up=PinnedFixedReview(branch, manifest, manifest_digest, inputs)`，并配合 `recoverable=True` 与原 `pause_before_route` 实例。选择一个预声明分支、一个精确的固定检查审查 manifest 及其匹配的 `task` 与 `check` 输入；该检查必须已有通过的原回执。同一监督者决定在原授权、截止时间与停止权威下选择该子图。恢复原父图即可找回经佐证的终态子图及其具名输出；用 `workflow plumbing graph inspect` 读取子回执、编译后的输出投影与原 Agent 尝试。已核验的终态失败保留状态，未完成子图保持未决。
 
 #### 确认一次打包咨询
 
 结合 `--manifest-digest`、`--recoverable` 与指向原路由实例的 `--pause-before-route` 使用 `--packaging-consultation`。自定义只读图在根下选择请求方和接收方两个 reviewer 叶节点，以及单分支的 `choose-agent`。请求方直接读取根 `task`。路由读取请求方的原 `result`，接收方依赖请求方及路由，读取权限不得超出请求方。根任务以字符串提供原 `input_id`、`candidate_id`、`candidate_import` 与 `pyproject_excerpt`。接收方获得经授权的固定问题与有界证据。
 
-通过 `run graph recover` 批准原路由检查点。图对照冻结问题核验请求并确认原输入、提示与结果，再记录请求并预留专家；专家接收所选字段与稳定请求 ID。图确认匹配的原专家证据并记录决定后，才使依赖输出可用。在 `run graph inspect` 的 `packaging_consultation` 中可连同原叶回执一并读取发出的请求与已核验的答复决定。若已完成图的答复回执缺失，检查会将咨询报告为缺失，同时仍展示历史图与叶结果。原专家结果也可通过 `run graph leaf` 读取。原图截止时间与 STOP 覆盖请求、专家与依赖输出。
+通过 `workflow plumbing graph recover` 批准原路由检查点。图对照冻结问题核验请求并确认原输入、提示与结果，再记录请求并预留专家；专家接收所选字段与稳定请求 ID。图确认匹配的原专家证据并记录决定后，才使依赖输出可用。在 `workflow plumbing graph inspect` 的 `packaging_consultation` 中可连同原叶回执一并读取发出的请求与已核验的答复决定。若已完成图的答复回执缺失，检查会将咨询报告为缺失，同时仍展示历史图与叶结果。原专家结果也可通过 `workflow plumbing graph leaf` 读取。原图截止时间与 STOP 覆盖请求、专家与依赖输出。
 
 ### 读取原始固定验证证据
 
@@ -178,12 +178,12 @@ ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST
 }
 ```
 
-使用该门控 manifest 的精确路径与摘要、叶 `root/correctness/review` 以及已导出候选的本地审查包授权固定检查，通过 `ergora run candidate-check authorize` 与已登记执行器单独运行。用同一审查包和 manifest 准备图任务，再按操作 ID 读取原检查状态；见[运行已登记固定检查](../../development/run-and-recover.md)。
+使用该门控 manifest 的精确路径与摘要、叶 `root/correctness/review` 以及已导出候选的本地审查包授权固定检查，通过 `ergora workflow plumbing candidate-check authorize` 与已登记执行器单独运行。用同一审查包和 manifest 准备图任务，再按操作 ID 读取原检查状态；见[运行已登记固定检查](../../development/run-and-recover.md)。
 
 ```bash
-ergora run review prepare-graph-task ./review-packet --source-sha256 PACKET_SHA256 \
+ergora review manual prepare-graph-task ./review-packet --source-sha256 PACKET_SHA256 \
   --manifest ./gated-review-manifest --manifest-digest MANIFEST_DIGEST > ./review-task.json
-ergora run candidate-check status PROJECT OPERATION_ID > ./fixed-check-status.json
+ergora workflow plumbing candidate-check status PROJECT OPERATION_ID > ./fixed-check-status.json
 ```
 
 创建恰好包含两个字段的 `graph-inputs.json`：将返回的 `task` 对象原样写入 `task`；在 `check` 中复制检查状态的原 `operation_id`、`request_file_sha256`、`job_sha256` 与 `candidate_sha`。对于已完成检查，要求 `succeeded`、`cleanup_confirmed: true` 且 `stop_requested: false`，并填入精确的 `receipt_sha256` 与 `fixed_results_sha256`。
@@ -203,18 +203,18 @@ ergora run candidate-check status PROJECT OPERATION_ID > ./fixed-check-status.js
 已登记执行器监听器运行原 Job，门控在原图截止时间与请求等待窗口的较早者前持续观察。该 Job 保留原授权、尝试与时钟；若要停止它，须使用原操作 ID、Job 摘要和 `--confirm` 显式调用 `task candidate-check-stop`。
 
 ```bash
-ergora workflow run PROJECT ./gated-review-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing run PROJECT ./gated-review-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./gated-review-run --max-prompt-bytes 1000000 --timeout 300
 ```
 
-门控对照精确候选、回执、已授权项目修订、manifest、叶以及从保存审查包重建的任务校验原终态证明。超时、停止、未知结果以及缺失或不匹配证据都会阻塞审查者。图的 `proof` 输出记录已核验的回执与固定结果摘要以及审查输入身份；独立的 `result` 输出承载对未改任务的单次建议性审查。用 `ergora run graph leaf` 检查其保存的 Agent 证据。检查启动与恢复权仍归原检查所有者；见[观察原图运行](#观察原图运行)。
+门控对照精确候选、回执、已授权项目修订、manifest、叶以及从保存审查包重建的任务校验原终态证明。超时、停止、未知结果以及缺失或不匹配证据都会阻塞审查者。图的 `proof` 输出记录已核验的回执与固定结果摘要以及审查输入身份；独立的 `result` 输出承载对未改任务的单次建议性审查。用 `ergora workflow plumbing graph leaf` 检查其保存的 Agent 证据。检查启动与恢复权仍归原检查所有者；见[观察原图运行](#观察原图运行)。
 
 #### 恢复固定检查门控的审查
 
 使用上述精确门控 manifest 并以 `--recoverable` 启动，提供含两个终态摘要的已完成 `check` 对象或已授权 Job 的等待定位器。若协调器丢失，可在满足以下条件时于同一控制目录与运行目录中恢复：
 
 ```bash
-ergora run graph recover PROJECT ./gated-review-run --manifest-digest MANIFEST_DIGEST
+ergora workflow plumbing graph recover PROJECT ./gated-review-run --manifest-digest MANIFEST_DIGEST
 ```
 
 若已保存通过证明，恢复会在首次门控观察记录的截止时间与原图截止时间约束下，通过原原生读取器重新校验原 Job、回执、报告、已确认清理以及它们与已授权项目修订、候选、审查包、manifest 与审查任务的绑定。随后未预留的审查者可在剩余原图预算内启动；此前已预留的审查者则须有经校验成功的原结果。
@@ -223,7 +223,7 @@ ergora run graph recover PROJECT ./gated-review-run --manifest-digest MANIFEST_D
 
 原生证明读取器可能在协调器退出后继续存活并持有原图锁，此时恢复可能在该读取器退出前被拒绝，且原截止时间仍然有效。若图进度仍显示 `attempted`，仅当不存在已准备的依赖输入或预留时，恢复才可依据匹配的持久完成见证进行对账。
 
-未完成的等待可在 `run graph recover` 获取原锁后继续。原持久等待尝试必须匹配已保存的 `attempted` 进度，且目录中不得存在完成记录、已准备的依赖输入或预留。恢复在首次观察截止时间与原图截止时间约束下以只读方式观察同一已授权 Job，并在准备审查者前持久记录通过证明。缺失或不匹配的尝试、部分或不匹配的证明、停止或截止时间到期均会阻塞恢复。
+未完成的等待可在 `workflow plumbing graph recover` 获取原锁后继续。原持久等待尝试必须匹配已保存的 `attempted` 进度，且目录中不得存在完成记录、已准备的依赖输入或预留。恢复在首次观察截止时间与原图截止时间约束下以只读方式观察同一已授权 Job，并在准备审查者前持久记录通过证明。缺失或不匹配的尝试、部分或不匹配的证明、停止或截止时间到期均会阻塞恢复。
 
 原执行器保留固定检查 Job 的执行、停止与清理权。正式 `verify-evidence` 使用普通独立执行。见[观察原图运行](#观察原图运行)。
 
@@ -272,9 +272,9 @@ ergora run graph recover PROJECT ./gated-review-run --manifest-digest MANIFEST_D
 ```bash
 ergora workflow import ./conditional-review
 ergora workflow preview conditional-review 1.0.0 --grant ./preview-grant.json
-ergora workflow prepare-manifest conditional-review 1.0.0 --grant ./preview-grant.json --directory ./conditional-review-manifest
-ergora workflow verify-manifest ./conditional-review-manifest
-ergora workflow run my-project ./conditional-review-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing prepare-manifest conditional-review 1.0.0 --grant ./preview-grant.json --directory ./conditional-review-manifest
+ergora workflow plumbing verify-manifest ./conditional-review-manifest
+ergora workflow plumbing run my-project ./conditional-review-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./conditional-review-run --max-prompt-bytes 150000 --timeout 300
 ```
 
@@ -304,7 +304,7 @@ ergora workflow show ergora-orthogonal-review '<version>' --material
 ergora workflow agents show ergora-architecture-reviewer '<version>' --material
 ```
 
-导入后可按[完整清单流程](#保存和分享完整组合)预览并冻结选定工作流，或用 `workflow lock --preset` 锁定依赖，再用 `workflow sync` 在其他环境导入完整闭包。两个报告作者从共享库取得同一 Skill，冻结包各自保留完整资源及摘要。预训练和后训练领域 Skill 可按需加入[自定义审查定义](../../review/training.md)。
+导入后可按[完整清单流程](#保存和分享完整组合)预览并冻结选定工作流，或用 `workflow plumbing lock --preset` 锁定依赖，再用 `workflow plumbing sync` 在其他环境导入完整闭包。两个报告作者从共享库取得同一 Skill，冻结包各自保留完整资源及摘要。预训练和后训练领域 Skill 可按需加入[自定义审查定义](../../review/training.md)。
 
 用 `ergora workflow presets` 列出当前可安装的工作流。
 
@@ -317,7 +317,7 @@ ergora workflow agents import examples/agents/kernel-implementer
 ergora workflow agents import examples/agents/architecture-reviewer
 ergora workflow agents import examples/composition/agents/correctness-reviewer
 ergora workflow agents import examples/composition/agents/test-value-reviewer
-ergora workflow check examples/composition/parallel-review --material
+ergora workflow plumbing check examples/composition/parallel-review --material
 ergora workflow import examples/composition/structure-review
 ergora workflow import examples/composition/correctness-review
 ergora workflow import examples/composition/test-value-review
@@ -340,9 +340,9 @@ ergora workflow export kernel-delivery 1.0.0 ./shared-kernel-delivery
 导入示例后，可将根工作流及所有递归依赖一并保存：
 
 ```bash
-ergora workflow prepare-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --directory ./kernel-delivery-manifest
-ergora workflow verify-manifest ./kernel-delivery-manifest
-ergora workflow verify-manifest ./kernel-delivery-manifest --material
+ergora workflow plumbing prepare-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --directory ./kernel-delivery-manifest
+ergora workflow plumbing verify-manifest ./kernel-delivery-manifest
+ergora workflow plumbing verify-manifest ./kernel-delivery-manifest --material
 ```
 
 分享整个输出目录后，接收方仅需安装基础 Ergora 即可运行 `verify-manifest`，无需预先导入同一组定义、创建项目或启动服务。包内 `manifest.json` 记录根精确版本、所供授权与完整图摘要；`composition.json` 保存全部稳定实例、具名端口、依赖/汇合关系、祖先资源来源、完整静态提示、权限与预算；`assets/` 携带每份精确引用的定义、Skill 目录与上下文。重复引用仅复制一份定义，实例状态仍按路径区分。
@@ -352,7 +352,7 @@ ergora workflow verify-manifest ./kernel-delivery-manifest --material
 要使用其中的叶，准备 UTF-8 任务文件后直接从完整包生成输入：
 
 ```bash
-ergora workflow prepare-from-manifest ./kernel-delivery-manifest root/review/structure/review --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
+ergora workflow plumbing prepare-from-manifest ./kernel-delivery-manifest root/review/structure/review --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
 ```
 
 此步骤重新检查当前定义准入与整图身份；历史包可通过核验并不表示今天仍可调用。生成的输入通过[显式 check-input/run-input](leaf-calls.md#调用准备好的叶)使用，不执行图前驱或端口，也不创建 State 或依赖接收方的原定义库。
@@ -368,8 +368,8 @@ CLI 使用同一用例，并要求显式提交已审阅的预览摘要：
 ```bash
 ergora workflow preview kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json
 # 填入上一步实际返回的 preview_sha256；切勿使用示例占位符创建任务。
-ergora workflow freeze-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --preview-sha256 PREVIEW_SHA256
-ergora workflow show-manifest PREVIEW_SHA256 --material
+ergora workflow plumbing freeze-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --preview-sha256 PREVIEW_SHA256
+ergora workflow plumbing show-manifest PREVIEW_SHA256 --material
 ```
 
 完整包保存于当前控制目录的 `composition-manifests/PREVIEW_SHA256/`，沿用 `--home`/`ERGORA_HOME` 与平台默认持久目录，控制目录完整备份会将其一并包含。首次保存重新执行原准入并核验预览摘要；上限或定义身份变动须重新审阅。以相同摘要重试会校验原完整包而不覆盖已有目录；未通过完整核验的文件/定义/材料身份会被显式拒绝。空目录按原合同复制保留但不计入 digest，增删空目录不改变身份。
@@ -388,7 +388,7 @@ ergora workflow show-manifest PREVIEW_SHA256 --material
 2. 在 Agent/子工作流列表中选择精确版本。详情展示标准定义、自身完整资源、包文件身份与默认后端请求。包含 Skill 附件的完整包请通过 CLI `export` 分享；页面下载的“定义 JSON”仅含定义正文，不能替代完整包。
 3. 选中工作流后检查“静态预览上限 JSON”，再点击“预览完整组合”。初始值取自根定义；修改仅影响本次静态校验，不授予项目权限。错误会直接展示，编辑中的文本保持可继续修改。
 4. 在已发布嵌套关系图中选择实例，或用键盘操作实例表按钮，查看完整祖先资源、来源、权限、端口、预算与装配提示。嵌套框、虚线依赖与蓝色具名数据分别表示三种关系，完整路径区分重复引用。“打开所选精确定义”和“打开结构父定义”回到对应编辑器。可下载精确预览 JSON 用于检查与比较。
-5. 审阅后点击“保存当前预览为完整 manifest”，将当前根与全部定义/Skill 附件保存到持久控制目录。返回的 `path` 与 `digest` 可作为正式任务定义输入；保存不创建或启动任务。回复丢失时先“按当前摘要读取已保存包”；源库不可用时可用 `ergora workflow show-manifest PREVIEW_SHA256` 独立核验，详见[固定当前预览到持久控制目录](#固定当前预览到持久控制目录)。
+5. 审阅后点击“保存当前预览为完整 manifest”，将当前根与全部定义/Skill 附件保存到持久控制目录。返回的 `path` 与 `digest` 可作为正式任务定义输入；保存不创建或启动任务。回复丢失时先“按当前摘要读取已保存包”；源库不可用时可用 `ergora workflow plumbing show-manifest PREVIEW_SHA256` 独立核验，详见[固定当前预览到持久控制目录](#固定当前预览到持久控制目录)。
 
 在展开的预览中检查嵌套路径及其继承资源。
 

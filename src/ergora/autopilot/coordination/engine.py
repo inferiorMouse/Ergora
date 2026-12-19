@@ -119,6 +119,7 @@ __all__ = [
     "inspect_run",
     "is_leaf_retry_eligible",
     "list_runs",
+    "pause_run",
     "preview_start",
     "read_recent_run_events",
     "read_run_events",
@@ -1510,6 +1511,11 @@ def is_run_retry_eligible(state: State, run: dict[str, Any]) -> bool:
     )
 
 
+def pause_run(state: State, run_id: str) -> dict[str, Any]:
+    """Arm a human checkpoint without interrupting or approving any leaf."""
+    return _edit_checkpoint(state, run_id, None, CheckpointOptions())
+
+
 def set_checkpoint(
     state: State,
     run_id: str,
@@ -1519,7 +1525,12 @@ def set_checkpoint(
     options: CheckpointOptions | None = None,
 ) -> dict[str, Any]:
     """Dynamically register a checkpoint change under the original run identity without blocking on live leaves."""
-    opts = options or CheckpointOptions()
+    return _edit_checkpoint(state, run_id, (target, mode), options or CheckpointOptions())
+
+
+def _edit_checkpoint(
+    state: State, run_id: str, edit: tuple[str, str] | None, opts: CheckpointOptions,
+) -> dict[str, Any]:
     for _attempt in range(3):
         run_dir, snapshot = _store.load_run_state(state, run_id)
         preverified: dict[str, Any] | None = None
@@ -1535,8 +1546,15 @@ def set_checkpoint(
                     raise AutopilotConflictError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
                 if run["status"] in NON_EDITABLE_STATUSES:
                     raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
-                canonical = _checkpoints.resolve_checkpoint_target(target, run["leaves"])
-                spec_input: Any = {"mode": mode, **({"when": opts.when} if opts.when is not None else {})}
+                if edit is None:
+                    if run.get("pending_decision"):
+                        return run
+                    canonical, when = _checkpoints.pause_boundary(run)
+                    mode = "human"
+                else:
+                    target, mode = edit
+                    canonical, when = _checkpoints.resolve_checkpoint_target(target, run["leaves"]), opts.when
+                spec_input: Any = {"mode": mode, **({"when": when} if when is not None else {})}
                 spec = profiles.normalize_checkpoint_spec(canonical, spec_input)
                 if "owner_clock" in run and canonical == profiles.FINAL_ACCEPT_GATE:
                     _owner_receipts.require_manual_final(spec)

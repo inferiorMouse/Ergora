@@ -151,7 +151,7 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     if entry == "cli":
         from ergora.interfaces.cli import main
 
-        command = ["--home", str(state.root), "workflow", "run-input", "demo", str(source), "--mode", "text-only"]
+        command = ["--home", str(state.root), "workflow", "plumbing", "run-input", "demo", str(source), "--mode", "text-only"]
         for name, seconds in limits.items():
             command.extend(["--" + name.replace("_", "-"), str(seconds)])
         assert main(command) == (0 if status == "succeeded" else 1)

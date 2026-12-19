@@ -96,7 +96,7 @@ def test_powershell_utf8_bom_inputs_roundtrip(tmp_path, capsys):
     prefix = ['--home', str(state.root)]
     assert cli.main([*prefix, 'project', 'bind', 'demo', 'reviewer', '--binding', str(binding), '--revision', '1']) == 0
     capsys.readouterr()
-    assert cli.main([*prefix, 'run', 'agent', 'run', 'demo', 'reviewer', '--prompt', str(prompt)]) == 0
+    assert cli.main([*prefix, 'workflow', 'plumbing', 'agent', 'run', 'demo', 'reviewer', '--prompt', str(prompt)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert Path(result['output'], 'stdin.txt').read_text(encoding='utf-8') == '中文提示'
     bundle = tmp_path / 'bom-skill'

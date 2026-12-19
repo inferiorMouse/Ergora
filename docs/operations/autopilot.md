@@ -2,11 +2,11 @@
 
 English · [简体中文](../zh-CN/operations/autopilot.md) · [Documentation](../README.md)
 
-`ergora workflow autopilot` lets you start a workflow from a 3–5 line YAML, TOML, or JSON file (or a saved reusable profile), run proposal and independent review nodes automatically under frozen budgets and manifests, insert manual `human` checkpoints on compiled Agent leaves or at `final_accept` before or during a run, observe live execution progress across CLI, TUI, and Web Console, hand accepted proposals to explicit training or development preparation, and converse with a persistent Template Supervisor.
+`ergora run` lets you start a workflow from a 3–5 line YAML, TOML, or JSON file (or a saved reusable profile), run proposal and independent review nodes automatically under frozen budgets and manifests, insert manual `human` checkpoints on compiled Agent leaves or at `final_accept` before or during a run, observe live execution progress across CLI, TUI, and Web Console, hand accepted proposals to explicit training or development preparation, and converse with a persistent Template Supervisor.
 
 ## 1. Quick start
 
-Run `ergora workflow autopilot init --out autopilot.yaml` and edit the project and goal. The default `training-optimization-loop` uses one workspace executor and an independent reviewer for milestones and delivery. Set `WORKTREE` to the absolute path of a clean Git worktree. Passing `--workspace-dir` authorizes the executor to edit files and run commands there.
+Run `ergora run init --out autopilot.yaml` and edit the project and goal. The default `training-optimization-loop` uses one workspace executor and an independent reviewer for milestones and delivery. Set `WORKTREE` to the absolute path of a clean Git worktree. Passing `--workspace-dir` authorizes the executor to edit files and run commands there.
 
 ```yaml
 project: demo-opt
@@ -15,7 +15,7 @@ goal: Reduce training step time while preserving numerical results
 ```
 
 ```bash
-ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
+ergora run start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
 Both optimization presets include `ergora-training-flow-map` for the executor to trace uncertain execution order and resource lifetimes.
@@ -25,14 +25,14 @@ Bundled analysis, planning, and supervision leaves default to `antigravity-cli` 
 Save a reusable profile for read-only reporting. Supply the task and original material before dispatch. Linux owner receipts require a supported read-only workflow and manual final acceptance.
 
 ```bash
-ergora workflow autopilot init --workflow evidence-report --out report.yaml
+ergora run init --workflow evidence-report --out report.yaml
 ```
 
 Set the project and goal in `report.yaml`.
 
 ```bash
-ergora workflow autopilot profile save opt-train ./report.yaml
-ergora workflow autopilot start --profile opt-train --leaf-skill root/author=ergora-optimization-report --no-advance
+ergora run profile save opt-train ./report.yaml
+ergora run start --profile opt-train --leaf-skill root/author=ergora-optimization-report --no-advance
 ```
 
 Use a trusted local control home. New dispatch and reservation recovery require the original Linux boot and monotonic clock domain. You can still inspect the original run and issue STOP after a clock change.
@@ -40,12 +40,12 @@ Use a trusted local control home. New dispatch and reservation recovery require 
 To attach an external operator-selected read-only UTF-8 evidence file at start time (for example, freezing inputs and inspecting admission with `--no-advance` before running leaves):
 
 ```bash
-ergora workflow autopilot start --profile opt-train --evidence-file ./baseline.json --no-advance
+ergora run start --profile opt-train --evidence-file ./baseline.json --no-advance
 ```
 
-Use `--evidence-file` once per local UTF-8 evidence file. Autopilot rejects NUL bytes and symlinks, including symlinked parent directories. It freezes the original bytes, size and SHA-256. Admission displays the portable filename, size and digest. If any Agent leaf inlines evidence, each file must fit 64 KiB and the combined inline context must fit 256 KiB. When every Agent leaf uses Task MCP, it receives an index of up to 32 attachments of at most 64 KiB each. Larger files span ordered UTF-8 parts. The original evidence, packet entries, context files and source excerpts together must fit the 32-input limit. Use repository-relative paths for `inputs.context_files` and use `handoff attach-evidence` for post-execution evidence.
+Use `--evidence-file` once per local UTF-8 evidence file. Autopilot rejects NUL bytes and symlinks, including symlinked parent directories. It freezes the original bytes, size and SHA-256. Admission displays the portable filename, size and digest. If any Agent leaf inlines evidence, each file must fit 64 KiB and the combined inline context must fit 256 KiB. When every Agent leaf uses Task MCP, it receives an index of up to 32 attachments of at most 64 KiB each. Larger files span ordered UTF-8 parts. The original evidence, packet entries, context files and source excerpts together must fit the 32-input limit. Use repository-relative paths for `inputs.context_files` and use `ergora run handoff attach-evidence` for post-execution evidence.
 
-All `ergora workflow autopilot` subcommands support unique prefix completion (for example, `ergora wo au p l` runs `ergora workflow autopilot profile list`).
+All `ergora run` subcommands support unique prefix completion (for example, `ergora ru pr l` runs `ergora run profile list`).
 
 ### Frozen resources for each leaf
 
@@ -56,7 +56,7 @@ A graph can share one digest-addressed copy of each frozen attachment across its
 For `engineering-review`, attach a bundled domain Skill to the correctness reviewer at admission.
 
 ```bash
-ergora workflow autopilot start review.json --leaf-skill root/correctness=ergora-pretraining-reviewer
+ergora run start review.json --leaf-skill root/correctness=ergora-pretraining-reviewer
 ```
 
 Run `ergora workflow presets --skills` or `ergora project skill list PROJECT` to see the available shared Skill IDs.
@@ -82,7 +82,7 @@ Pause automatic selection with `ergora project skill deactivate demo-opt local-g
 Set `DIGEST` to the full `digest` from the import (64 lowercase hex digits) before starting `engineering-review` in the same project.
 
 ```bash
-ergora workflow autopilot start review.json --leaf-skill "root/correctness=project:local-guide@${DIGEST}"
+ergora run start review.json --leaf-skill "root/correctness=project:local-guide@${DIGEST}"
 ```
 
 For a config or profile, replace `<sha256>` with that digest.
@@ -128,21 +128,21 @@ Read-only work and privately staged exploration use the existing round and wall 
 
 For an Autopilot tool node, set `detached` to `true` in the selected Job request. Grant the matching `--allow-tool job.local` or `--allow-tool job.k8s` and approve any external action card. Omitting the option keeps the caller waiting for completion. The host runs `job_submit` with the frozen request. After submission the driver returns with status `waiting_external` (WAITING_EXTERNAL). The model and dispatch worker can exit. A local GPU Job keeps its own guard owner until cleanup.
 
-Run `ergora workflow autopilot advance RUN_ID` to observe the original Job. An active Job leaves the run waiting. Success feeds the original verified output to the next node. Failure, cancellation or timeout settles the attempt under its existing budget. Use `ergora workflow autopilot stop RUN_ID` to request cancellation. Check the resulting status for confirmation.
+Run `ergora run advance RUN_ID` to observe the original Job. An active Job leaves the run waiting. Success feeds the original verified output to the next node. Failure, cancellation or timeout settles the attempt under its existing budget. Use `ergora run stop RUN_ID` to request cancellation. Check the resulting status for confirmation.
 
 If an acknowledgement was lost, Autopilot tries up to three lookups by operation key. An unavailable or inconclusive lookup leaves the operation in `unknown_resolution_required` and the run in `needs_reconciliation`. Find the operation ID in the stop reason. Check the original provider, then choose one command.
 
 ```bash
-ergora resolve OP_ID --attach HANDLE --note "Verified original Job UID"
-ergora resolve OP_ID --confirm-absent --note "Verified no Job was created" --json
-ergora resolve OP_ID --abandon --note "End the run"
-ergora resolve OP_ID --complete --note "External training job finished"
+ergora run resolve OP_ID --attach HANDLE --note "Verified original Job UID"
+ergora run resolve OP_ID --confirm-absent --note "Verified no Job was created" --json
+ergora run resolve OP_ID --abandon --note "End the run"
+ergora run resolve OP_ID --complete --note "External training job finished"
 ```
 
 - Attach the original UID or a quoted JSON `JobHandle` with the original attempt and provider scope. Supply the full handle for a nondefault Kubernetes controller label.
 - Confirm absence only after establishing that no Job was created. Advancing then retries with a fresh key, subject to approval and the remaining budget.
 - Abandon ends the run. On the next advance, Autopilot requests cancellation of an attached provider-owned Job and waits for confirmed cleanup. If no handle is available—or for an agent-reported `external_wait`—external cleanup remains operator-managed; check the provider manually.
-- Complete applies only to a workspace executor's `external_wait` handoff (`waiting_external`). When an executor yields on a queued external job, Autopilot pins the paused workspace commit, carries pre-pause evidence drops forward, and pauses without charging wait wall time. Once the external job finishes, run `ergora resolve OP_ID --complete [--note ...]` and then `ergora workflow autopilot advance RUN_ID` to resume the executor with the bound external-operation diagnostic and verified paused commit. Spent active time and shots stay charged. The writer can read the continuation and operator resolutions in `continuation/resume.json`. Oversized notes carry a digest for verification.
+- Complete applies only to a workspace executor's `external_wait` handoff (`waiting_external`). When an executor yields on a queued external job, Autopilot pins the paused workspace commit, carries pre-pause evidence drops forward, and pauses without charging wait wall time. Once the external job finishes, run `ergora run resolve OP_ID --complete [--note ...]` and then `ergora run advance RUN_ID` to resume the executor with the bound external-operation diagnostic and verified paused commit. Spent active time and shots stay charged. The writer can read the continuation and operator resolutions in `continuation/resume.json`. Oversized notes carry a digest for verification.
 
 Provide a nonempty, single-line `external_wait.summary` of up to 2,000 characters. Put multiline continuation details in `resume_hint`.
 
@@ -191,7 +191,7 @@ For a measured candidate, copy `measurement.receipt_sha256` from the Reviewer Fa
 
 The reviewer supplies `candidate_disposition`, `measurement_ref`, `measured_delta_summary` and `falsified_constraints` in `artifacts.response`. The host verifies the candidate, comparator, workload, quality, unprofiled paired samples and cleanup against the authenticated receipt and computes the gain. A verified gain can `advance_incumbent` with `request-changes` below target. A conclusive failure can `discard_to_incumbent`. Use `diagnostic_only` on unchanged HEAD, with human acceptance at final delivery. A null reference is allowed only without a measurement or advancement. Unverified observations, timeouts, missing receipts and infrastructure failures preserve the candidate for inspection and prevent automatic approval.
 
-In `amendable_rules`, each eligible rule ID declares its `kind` (`comparison_noise` or `parity_tolerance`), `tolerance` and `replacement`. The writer or reviewer can attach an `assumption_challenge` and `salvageable_candidate`. Only authenticated contradictory controls for that rule, contract and candidate can open `pending_decision.decision_card`, at most once per sprint. After inspection, run `ergora workflow autopilot decide RUN_ID amend_contract --decision-id ID` or use `reject_challenge` to keep the verdict. Amendment preserves the observations and creates a versioned contract for regrading or a matched remeasurement within the remaining grant. Safety checks, time and shot limits still apply.
+In `amendable_rules`, each eligible rule ID declares its `kind` (`comparison_noise` or `parity_tolerance`), `tolerance` and `replacement`. The writer or reviewer can attach an `assumption_challenge` and `salvageable_candidate`. Only authenticated contradictory controls for that rule, contract and candidate can open `pending_decision.decision_card`, at most once per sprint. After inspection, run `ergora run decide RUN_ID amend_contract --decision-id ID` or use `reject_challenge` to keep the verdict. Amendment preserves the observations and creates a versioned contract for regrading or a matched remeasurement within the remaining grant. Safety checks, time and shot limits still apply.
 
 ## 2. Default Automation, Concurrency, Timeout Semantics, and Checkpoints
 
@@ -241,7 +241,7 @@ At launch and during a run, specify a full Agent leaf path (`root/execute`), a u
 
 This example uses each leaf's definition-selected backend, model, and effort. Create `docs/perf-notes.md` in the registered checkout or replace it with an existing repository-relative file.
 
-Restricted Codex leaves ignore user configuration. If it selects a custom provider, Autopilot stops before dispatching any leaf, even when `OPENAI_API_KEY` is set. Pass `--codex-config ./inference.toml` to `workflow autopilot start` or set `routing.codex_config` in the saved profile or config. The flag overrides `routing.codex_config` for this run only. The path must agree with `routing.backend_configs.codex` when present. To choose the built-in provider explicitly, use a file containing only `model_provider = "openai"`. Only inference settings apply. The workflow controls tool permissions. [Codex inference settings](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf)
+Restricted Codex leaves ignore user configuration. If it selects a custom provider, Autopilot stops before dispatching any leaf, even when `OPENAI_API_KEY` is set. Pass `--codex-config ./inference.toml` to `run start` or set `routing.codex_config` in the saved profile or config. The flag overrides `routing.codex_config` for this run only. The path must agree with `routing.backend_configs.codex` when present. To choose the built-in provider explicitly, use a file containing only `model_provider = "openai"`. Only inference settings apply. The workflow controls tool permissions. [Codex inference settings](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf)
 
 ## 3. Inspect, Stream Progress, Decide, Adjust Checkpoints, and Stop
 
@@ -249,29 +249,31 @@ Status reports a `fencing_epoch` that advances on every committed run update. Th
 
 Every paused run emits a pending decision card with a unique `decision_id` and optional expiration timestamp (`checkpoint_ttl_seconds`). Chat binds approval to the displayed ID. Owner-backed and external-action decisions require that ID. For ordinary CLI decisions it is optional. Supplying it rejects a decision for a different card. Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are committed to SQLite in per-run sequence order and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
 
+Use `ergora run list --project PROJECT` to find the run ID and `ergora run show RUN_ID` for the verified record alone. `ergora run pause RUN_ID` sets a human checkpoint on the first unfinished leaf, before dispatch or after an approved or running leaf. If all leaves have finished, it gates final acceptance. An existing decision stays in place. The checkpoint takes effect when the scheduler reaches it and remains configured for later rounds. Use `advance` for an idle run, `status` to inspect the pending card and `decide` to continue. Use `checkpoint` to change the policy for a specific node.
+
 ```bash
 # Inspect state, pending decision card, and leaf receipts (optionally with recent events)
-ergora workflow autopilot status RUN_ID --events
+ergora run status RUN_ID --events
 
 # Read structured progress events (dispatch, heartbeats, completions; supports --after and --ndjson)
-ergora workflow autopilot events RUN_ID --after 0
+ergora run events RUN_ID --after 0
 
 # Stream live progress to stderr during start or advance while stdout stays clean JSON
-ergora workflow autopilot start --profile opt-train \
+ergora run start --profile opt-train \
   --inactivity-timeout 600 --max-concurrency 2 --stream --stream-format human
 
 # Approve, request targeted revision, or abort the pending checkpoint
-ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID --note "Proceed"
-ergora workflow autopilot decide RUN_ID revise --decision-id DECISION_ID --note "Include batch=8 variance"
-ergora workflow autopilot decide RUN_ID abort --note "Switching workload"
+ergora run decide RUN_ID approve --decision-id DECISION_ID --note "Proceed"
+ergora run decide RUN_ID revise --decision-id DECISION_ID --note "Include batch=8 variance"
+ergora run decide RUN_ID abort --note "Switching workload"
 
 # Dynamically add or remove a leaf checkpoint under the original run identity
-ergora workflow autopilot checkpoint RUN_ID execute --mode human --when before
-ergora workflow autopilot checkpoint RUN_ID execute --mode auto
+ergora run checkpoint RUN_ID execute --mode human --when before
+ergora run checkpoint RUN_ID execute --mode auto
 
 # Continue a run launched with --no-advance, or halt any active/paused run immediately
-ergora workflow autopilot advance RUN_ID --stream
-ergora workflow autopilot stop RUN_ID --reason "Operator halted experiment"
+ergora run advance RUN_ID --stream
+ergora run stop RUN_ID --reason "Operator halted experiment"
 ```
 
 Exit-code and failure-reporting semantics across `start`, `advance`, and `status`:
@@ -284,13 +286,13 @@ Exit-code and failure-reporting semantics across `start`, `advance`, and `status
 Instead of running individual subcommands, talk directly to the persistent Template Supervisor (`$ERGORA_HOME/autopilot/sessions/`) in English or Chinese:
 
 ```bash
-ergora workflow autopilot chat --profile opt-train
+ergora run chat --profile opt-train
 ```
 
 Or send a single structured turn (JSON-clean when `--json` is passed):
 
 ```bash
-ergora workflow autopilot chat --session sup-opt --profile opt-train -m "start Optimize memory footprint" --json
+ergora run chat --session sup-opt --profile opt-train -m "start Optimize memory footprint" --json
 ```
 
 Inside `ergora ui terminal`, the same Supervisor session backs `/autopilot <message>`, refreshes the TUI live Autopilot status panel during active runs, and persists `/goal` contracts across restarts (`--resume SESSION_ID`).
@@ -315,12 +317,12 @@ All mutating `/api/autopilot/*` requests retain the Web Console's same-origin ch
 Export an accepted proposal and give the receiving project its handoff ID. After authorized work finishes, attach its evidence and verify the returned packet path.
 
 ```bash
-ergora workflow autopilot handoff export RUN_ID --kind training-experiment
-ergora workflow autopilot handoff list RUN_ID
-ergora workflow autopilot handoff inspect RUN_ID HANDOFF_ID
-ergora workflow autopilot handoff attach-evidence RUN_ID HANDOFF_ID \
+ergora run handoff export RUN_ID --kind training-experiment
+ergora run handoff list RUN_ID
+ergora run handoff inspect RUN_ID HANDOFF_ID
+ergora run handoff attach-evidence RUN_ID HANDOFF_ID \
   --evidence-file ./artifacts/paired-ab-report.json --correctness passed
-ergora workflow autopilot handoff verify PACKET_PATH
+ergora run handoff verify PACKET_PATH
 ```
 
 Use `--kind development-work` for a development proposal. The commands return JSON, and `verify` exits 1 if the packet is stale or mismatched. `--correctness passed` records operator attestation. The formal runner's original acceptance remains the source for trusted execution evidence.
@@ -345,7 +347,7 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 
 - **Zero secrets in configs and metrics**: Autopilot rejects credential-named keys (such as `api_key`, `token`, `secret`, `password`, `authorization`) anywhere in configs, saved profiles, or attached evidence metrics, rejects YAML anchors/aliases, rejects non-JSON native types and non-finite `NaN`/`Infinity` numbers, and refuses symlinked paths.
 - **Repository-contained inputs**: `inputs.task_file` and `inputs.context_files` must be ordinary repository-relative paths with no `..` traversal or intermediate symlinks. The limits are 64 KiB per file and 256 KiB total for inline material. Eligible context overflow uses a run-owned artifact handle.
-- **No silent privilege escalation**: By default, Agent calls execute within read-only leaf admission (`task-mcp` when supported, or `text-only` as explicit fallback). If a workflow reaches a leaf requesting workspace `write` or `shell` permissions without explicit `--workspace-dir` authorization on an approved clean Git worktree, Autopilot fails closed with `workspace_handoff_required` and offers the abort action. Passing `--workspace-dir` authorizes only the declared workspace executor leaf under `workspace-task-mcp` while keeping planning and review leaves read-only. Search requires its own [explicit grant](../definitions/workflows/permissions.md) and Task MCP. Review and blind leaves remain offline. A granted job tool can execute its frozen request. Graphs containing `choose-agent`, `verify-evidence`, or `verify-fixed-check` nodes fail closed at start and should run via `ergora workflow run`.
+- **No silent privilege escalation**: By default, Agent calls execute within read-only leaf admission (`task-mcp` when supported, or `text-only` as explicit fallback). If a workflow reaches a leaf requesting workspace `write` or `shell` permissions without explicit `--workspace-dir` authorization on an approved clean Git worktree, Autopilot fails closed with `workspace_handoff_required` and offers the abort action. Passing `--workspace-dir` authorizes only the declared workspace executor leaf under `workspace-task-mcp` while keeping planning and review leaves read-only. Search requires its own [explicit grant](../definitions/workflows/permissions.md) and Task MCP. Review and blind leaves remain offline. A granted job tool can execute its frozen request. Graphs containing `choose-agent`, `verify-evidence`, or `verify-fixed-check` nodes fail closed at start and should run via `ergora workflow plumbing run`.
 - **Handoff authority**. Exports record `execution_authorized: false`. The receiving project authorizes a benchmark Job or candidate check under its own grant.
 - Autopilot and the Supervisor enforce the frozen per-leaf timeouts, run wall budget, concurrency, round count and checkpoint TTL.
 - **Non-blocking live control and lost-parent recovery**: `stop` and `checkpoint` update run control state without waiting on in-flight leaf processes; `stop` signals active leaves through `stop_requested` (`stopping` → `stopped`) and permanently blocks further `advance`. Before spawning any leaf backend, Autopilot persists the exact `agent_run_id` and `input_digest` (`status: dispatched`); if the driver process exits unexpectedly, a later `advance` inspects only that original attempt and holds `needs_reconciliation` rather than blindly dispatching a duplicate backend process.
@@ -369,7 +371,7 @@ Each reviewer returns a JSON object in the `artifacts.response` string with `fin
 
 Set `routing.node_overrides` by compiled leaf path. An entry such as `root/review: {backend: codex, model: YOUR_MODEL_ID}` selects that leaf’s backend and model. Use a path from the expanded workflow and a model supported by the selected backend.
 
-For a preset with runtime `review-leaves`, defaults are 3,600 seconds for the run, 1,200 seconds of inactivity and one round. Use `ergora workflow autopilot start CONFIG --review-packet DIR` with the directory containing `packet.json`. This is the output of `ergora run review prepare`, or the `material/` subdirectory from `ergora run review collect`. Autopilot verifies the packet digest and freezes the requirements, evidence and diff using the evidence limits above. It also freezes the text of each selected unchanged context blob. The packet index records its path, revision, SHA-256 and attachment name. To freeze the packet head’s local Git commit, append `--repo-view` after `CONFIG --review-packet DIR`. Before `CONFIG`, use `--repo-view=packet-head` so the option has an explicit value. A profile can request the same view with `inputs: {repo_view: {commit: packet-head}}`. An explicit `--repo-view COMMIT` accepts a full local commit OID independently of a packet. For PR reviews, keep `inputs.repo_view.paths` omitted when the committed ordinary-file tree fits the repository-view bounds (at most 4,096 files and 128 MiB, excluding symlinks and submodules), or set `paths` broad enough within those bounds to include all relevant source, configuration, and script trees rather than only diff-adjacent directories, so read-only reviewers can `grep` for cross-directory peers and protocol literals.
+For a preset with runtime `review-leaves`, defaults are 3,600 seconds for the run, 1,200 seconds of inactivity and one round. Use `ergora run start CONFIG --review-packet DIR` with the directory containing `packet.json`. This is the output of `ergora review prepare`, or the `material/` subdirectory from `ergora review collect`. Autopilot verifies the packet digest and freezes the requirements, evidence and diff using the evidence limits above. It also freezes the text of each selected unchanged context blob. The packet index records its path, revision, SHA-256 and attachment name. To freeze the packet head’s local Git commit, append `--repo-view` after `CONFIG --review-packet DIR`. Before `CONFIG`, use `--repo-view=packet-head` so the option has an explicit value. A profile can request the same view with `inputs: {repo_view: {commit: packet-head}}`. An explicit `--repo-view COMMIT` accepts a full local commit OID independently of a packet. For PR reviews, keep `inputs.repo_view.paths` omitted when the committed ordinary-file tree fits the repository-view bounds (at most 4,096 files and 128 MiB, excluding symlinks and submodules), or set `paths` broad enough within those bounds to include all relevant source, configuration, and script trees rather than only diff-adjacent directories, so read-only reviewers can `grep` for cross-directory peers and protocol literals.
 
 A reviewer can finish its attempt with an invalid reply. At final acceptance, look for `review_contract_gap` and inspect `review_contract_diagnostic`. A JSON syntax error includes the line, column, character offset and an escaped excerpt. Human status and the standalone report may show `[recovered preview — malformed JSON; non-authorizing]` for a single outer code fence or a literal `\xHH` in prose. A preview supplies no finding ID, cannot establish approval and leaves all prior blockers in place.
 
@@ -378,11 +380,11 @@ If the decision card offers `retry`, use its displayed ID. Autopilot checks the 
 If the replacement hits a provider quota, use the new decision card to authorize a fallback. The replacement keeps the original diagnostic. Replay verifies each attempt against the provider authorization in effect when it was dispatched.
 
 ```sh
-ergora workflow autopilot status RUN_ID --format human
-ergora workflow autopilot decide RUN_ID retry --decision-id DECISION_ID
+ergora run status RUN_ID --format human
+ergora run decide RUN_ID retry --decision-id DECISION_ID
 ```
 
-After a failed read-only Agent leaf, use `ergora workflow autopilot advance RUN_ID --retry-failed` to start a fresh timeout window for each eligible leaf. The remaining run wall budget caps the new window. Verified completed siblings keep their original receipts. A partial review remains incomplete. An intact audit that proves a gap in required workspace reads yields `incomplete_evidence_delivery`. Missing or altered audits place the run in `needs_reconciliation`.
+After a failed read-only Agent leaf, use `ergora run advance RUN_ID --retry-failed` to start a fresh timeout window for each eligible leaf. The remaining run wall budget caps the new window. Verified completed siblings keep their original receipts. A partial review remains incomplete. An intact audit that proves a gap in required workspace reads yields `incomplete_evidence_delivery`. Missing or altered audits place the run in `needs_reconciliation`.
 
 ### Change budgets and interrupted attempts
 
@@ -402,7 +404,7 @@ inputs:
 
 Use `round`, `cumulative` or `mr` (requires `review_base`). For `prod_changed`, `total_changed`, `files` and `patch_bytes`, advisory defaults are 600, 1200, 12 and 100000. Warning defaults are 1500, 2500, 25 and 150000. Exceeding any one triggers the level. A direct scope map in `slice_budget` overrides advisory values. Use named `advisory` and `warning` rows to tune both. Patch bytes include binary patches and full object IDs. Text totals exclude unknown binary line counts. A pure rename contributes zero changed lines. Edits made during a rename count toward the destination path’s category.
 
-Inspect `change_metrics` in the workspace receipt. Warnings and binding violations also surface as `compaction_advisory` in `ergora workflow autopilot status RUN_ID --json`. Only explicit hard caps block acceptance, including when measurement fails. For indivisible work, use `ergora workflow autopilot decide RUN_ID approve --waive-slice-budget "reason"` at final acceptance. The decision records the waiver.
+Inspect `change_metrics` in the workspace receipt. Warnings and binding violations also surface as `compaction_advisory` in `ergora run status RUN_ID --json`. Only explicit hard caps block acceptance, including when measurement fails. For indivisible work, use `ergora run decide RUN_ID approve --waive-slice-budget "reason"` at final acceptance. The decision records the waiver.
 
 Use `workspace/ws-*.md` to check Git facts and command execution metadata. Set `acceptance_command.expose_output` to `true` to include bounded stdout and stderr in the report. Their contents are hidden by default. Exposed output is marked untrusted and cannot certify metrics or clear blockers alone. In the same review turn, list `workspace/evidence-<attempt>/` or `experiments/` with read-only Task MCP and read the raw bytes you need by opaque ID. The inventory omits writer filenames and previews. The reviewer has no access to `notes/`. The host records byte ranges and checks full coverage only for explicitly exhaustive ingestion.
 

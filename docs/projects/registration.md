@@ -39,11 +39,11 @@ Save the following as `project.json`, replacing the paths with actual absolute p
 
 ```bash
 ergora project register project.json --revision 0
-ergora project config my-project
+ergora project show --effective my-project
 ergora project registration my-project
 ```
 
-Use revision0 for a new project. When registering an existing lightweight project, use its current revision from `project show`. An existing project must retain the same Git root; omitted tool bindings remain unchanged. Optional `bindings` use the same format as `project bind`; missing formal role capabilities or the `stage-json` protocol are rejected. Optional `base_sha` pins an existing commit; omission selects HEAD. Unknown fields/versions are rejected, and project definitions do not store API keys.
+Use revision0 for a new project. When registering an existing lightweight project, use its current revision from `ergora project show PROJECT --raw --raw`. An existing project must retain the same Git root; omitted tool bindings remain unchanged. Optional `bindings` use the same format as `project bind`; missing formal role capabilities or the `stage-json` protocol are rejected. Optional `base_sha` pins an existing commit; omission selects HEAD. Unknown fields/versions are rejected, and project definitions do not store API keys.
 
 For `large-change`, include `integration`, `compatibility` and `migration-rollback`. The executor provides `scope` and `baseline-regression`. If several templates are selected, configure the checks required by each development template.
 
@@ -78,7 +78,7 @@ Projects registered with `design_policy` cannot create or execute legacy task in
 Publication across SQLite and multiple files records the intent, saves a pending project, publishes files, then confirms published status. Registration status and file consistency are reported separately; a published registration with `consistent: false` still needs drift investigation.
 
 ```bash
-ergora project show my-project
+ergora project show my-project --raw
 ergora project registration my-project
 ergora project resume-registration my-project --revision CURRENT_REVISION
 ```
@@ -87,7 +87,7 @@ Recovery uses only the saved original intent. Identical files may be retried ide
 
 ## Read the registered configuration
 
-Use `ergora project show PROJECT` for registration and `ergora project config PROJECT` for effective bindings. A [candidate check](../development/run-and-recover.md) uses its recorded project revision and original operation identity.
+Use `ergora project show PROJECT --raw` for registration and `ergora project show --effective PROJECT` for effective bindings. A [candidate check](../development/run-and-recover.md) uses its recorded project revision and original operation identity.
 
 ## Explicit import of an existing registration
 

@@ -173,7 +173,7 @@ def test_cli_and_api_return_the_same_readonly_effective_configuration(legacy_pro
     from ergora.interfaces.http.web import create_app
 
     state, project = legacy_project
-    result = subprocess.run([sys.executable, "-m", "ergora", "--home", str(state.root), "project", "config", "demo"],
+    result = subprocess.run([sys.executable, "-m", "ergora", "--home", str(state.root), "project", "show", "--effective", "demo"],
                             capture_output=True, text=True, encoding="utf-8", check=True)
     configuration = json.loads(result.stdout)
     with TestClient(create_app(state.root), base_url="http://127.0.0.1:8977") as client:
@@ -211,10 +211,11 @@ def test_proxy_inspection_parity_and_digest(legacy_project, capsys, proxy, expec
         assert "synthetic-A95rQ" not in output.out + output.err
         return json.loads(output.out)
 
-    shown = inspect("show", "demo")
+    shown = inspect("show", "demo", "--raw")
     assert shown["bindings"]["research"]["proxy_url"] == expected
     assert inspect("list") == [shown]
-    config = inspect("config", "demo")
+    config = inspect("show", "demo", "--effective")
+    assert inspect("show", "demo") == {"raw": shown, "effective": config}
     assert config["layers"]["research"]["binding"]["proxy_url"] == expected
     if proxy == "http://proxy.example/":
         assert config == projects.effective_configuration(project)
@@ -238,8 +239,8 @@ def test_proxy_inspection_parity_and_digest(legacy_project, capsys, proxy, expec
         applied = client.put(path, json={**payload, "preview_sha256": preview.json()["preview_sha256"]})
         assert applied.status_code == 200
         result = applied.json()
-        assert result["project"] == inspect("show", "demo")
-        assert result["configuration"] == inspect("config", "demo")
+        assert result["project"] == inspect("show", "demo", "--raw")
+        assert result["configuration"] == inspect("show", "demo", "--effective")
         assert result["project"]["bindings"]["research"]["proxy_url"] == expected
         assert result["configuration"]["layers"]["research"]["binding"]["proxy_url"] == expected
         assert result["configuration"]["sha256"] == projects.effective_configuration(state.project("demo"))["sha256"]

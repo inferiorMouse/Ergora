@@ -2,7 +2,7 @@
 
 [English](../../agents/backends.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-用 `ergora project role-bindings PROJECT` 检查项目角色矩阵，为叶节点选择受支持的后端，再用 `ergora tools check PROJECT` 查看配置。身份验证与实际成功的 Agent 运行分别需要证据。[Agent 配置](configuration.md)
+用 `ergora project role-bindings PROJECT` 检查项目角色矩阵，为叶节点选择受支持的后端，再用 `ergora doctor --project PROJECT` 查看配置。身份验证与实际成功的 Agent 运行分别需要证据。[Agent 配置](configuration.md)
 
 ## 项目选择与独立调用
 
@@ -13,11 +13,11 @@
 ```
 
 ```bash
-ergora project show my-project
+ergora project show my-project --raw
 ergora project bind my-project planner --binding planner.json --revision CURRENT_REVISION
-ergora run agent run my-project planner --prompt plan-request.md --template repository-governance
-ergora run agent runs my-project
-ergora run agent output my-project RUN_ID
+ergora workflow plumbing agent run my-project planner --prompt plan-request.md --template repository-governance
+ergora workflow plumbing agent runs my-project
+ergora workflow plumbing agent output my-project RUN_ID
 ```
 
 ![多提供商角色与模型路由预览及原子应用终端演示](../../assets/demos/role-model-routing.svg)
@@ -59,7 +59,7 @@ Antigravity CLI 1.5.22 与 Claude Code 2.1.312 的帮助均列出 `low/medium/hi
 将已准备好的审查节点从 Antigravity 切换到 pi 时，先检查路由，再用相同选项调用 `run-input`。
 
 ```sh
-ergora workflow check-input demo ./review-input --mode task-mcp \
+ergora workflow plumbing check-input demo ./review-input --mode task-mcp \
   --backend pi --model google-ai-ultra/gemini-4-neon --effort xhigh \
   --allow-provider-switch --backend-reason "使用已配置的 pi 提供方"
 ```
@@ -88,11 +88,11 @@ DeepSeek 当前的 `context_window`/`max_tokens` 填充 SDK 模型注册表的�
 
 ```bash
 ergora project add self-review --repo /PATH/TO/REPOSITORY
-ergora project show self-review
+ergora project show self-review --raw
 ergora project bind self-review reviewer --binding reviewer.json --revision CURRENT_REVISION
-ergora run agent run self-review reviewer --prompt review-request.md --template repository-governance --timeout 900
-ergora run agent runs self-review
-ergora run agent output self-review RUN_ID
+ergora workflow plumbing agent run self-review reviewer --prompt review-request.md --template repository-governance --timeout 900
+ergora workflow plumbing agent runs self-review
+ergora workflow plumbing agent output self-review RUN_ID
 ```
 
 在 `review-request.md` 中给出原始需求与精确候选 SHA；未提交工作另列完整差异、新文件及摘要。提供实际验证命令、结果和未验证范围，并指明只读检查边界。若需要专长说明，可从[定义库](../definitions/agents.md)用 `show --material` 取得正文并显式附入请求；此处不会自动加载定义或继承资源。后端保留各自登录与环境变量，不在请求中放入密钥。
@@ -142,8 +142,8 @@ bash scripts/install-agent.sh mini-swe-agent
 
 ```bash
 ergora project bind PROJECT implementer --binding implementer.json --revision CURRENT_REVISION
-ergora tools check PROJECT --probe --timeout 5
-ergora run agent run PROJECT implementer --prompt task.md --timeout 300
+ergora doctor --project PROJECT --probe --timeout 5
+ergora workflow plumbing agent run PROJECT implementer --prompt task.md --timeout 300
 ```
 
 Antigravity 使用原生登录，可在绑定中设置可选的 `model` 和 `effort`。对于原生实现调用，Ergora 通过 `--sandbox` 请求终端沙箱，实际效果取决于 Linux namespace 支持与原生权限。无头模式可能拒绝需要审批的工具请求后仍返回成功答复，须以实际 Git diff 和测试结果确认实现是否完成。[Antigravity 无头模式权限](https://antigravity.google/docs/cli/headless) · [沙箱要求](https://antigravity.google/docs/sandbox/)
@@ -154,7 +154,7 @@ Antigravity CLI 1.5.22 会在封装后的用户正文达到 192,000 个 UTF-8 �
 
 DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生 `workspace-write` 预设运行。Ergora 从 stdin 提供任务，并用最终 CLI 叠加配置选择新会话与 JSON 输出。随附的 DeepSeek Harness CLI 0.2.2-rc.2 无头配置按启动环境变量、工作目录 `.env`、`DSH_HOME/.env` 的顺序解析 API key。使用 GUI 管理的密钥或登录状态需在原生配置中显式启用对应 provider。[DeepSeek 无头凭据](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/packages/bundle/headless/README.md#credentials)
 
-两个适配器均在受信任工作区中执行单次原生实现请求；并发实现任务请各自使用独立 worktree。Ergora 核对工作目录、原生标识与成功完成状态，并在存在阶段 schema 时校验结构化结果。运行记录保留原始 stdout 和 stderr。`ergora tools check PROJECT --probe` 可检查可执行文件版本，并将认证报告为 `not_checked`。受限只读叶继续支持 [DeepSeek Harness SDK 适配器](deepseek-harness.md)。
+两个适配器均在受信任工作区中执行单次原生实现请求；并发实现任务请各自使用独立 worktree。Ergora 核对工作目录、原生标识与成功完成状态，并在存在阶段 schema 时校验结构化结果。运行记录保留原始 stdout 和 stderr。`ergora doctor --project PROJECT --probe` 可检查可执行文件版本，并将认证报告为 `not_checked`。受限只读叶继续支持 [DeepSeek Harness SDK 适配器](deepseek-harness.md)。
 
 ## 维护内置组件描述
 
@@ -166,7 +166,7 @@ DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生
 
 运行 `ergora project role-bindings PROJECT_ID`，可在 `model_catalog` 中查看各后端支持的调用模式，包括 pi 的 `text-only` 和 `task-mcp`。任务 MCP 仅读取所选叶及其祖先的固定资源、挂载的外部制品与冻结仓库视图；Claude 使用 bare 模式认证，Antigravity 通过 Linux Landlock 隔离进程。[通过任务 MCP 读取固定附件](../definitions/workflows/leaf-calls.md#通过任务-mcp-读取固定附件)
 
-独立组合调用前可用 `workflow check-input` 检查[能力与权限链](../definitions/workflows/leaf-calls.md#调用前查看能力与权限)。报告结合当前后端合同与原准入规则生成。实际调用会重复准入检查并保存相同结构的 policy。新增受限后端必须为对应模式实现 `composition_policy`。
+独立组合调用前可用 `workflow plumbing check-input` 检查[能力与权限链](../definitions/workflows/leaf-calls.md#调用前查看能力与权限)。报告结合当前后端合同与原准入规则生成。实际调用会重复准入检查并保存相同结构的 policy。新增受限后端必须为对应模式实现 `composition_policy`。
 
 ## 专长工作实例的可写调用
 
@@ -178,9 +178,9 @@ DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生
 
 绑定 `{"tool":"codex","model":"MODEL_ID"}` 或 `{"tool":"claude-code","model":"MODEL_ID"}`。省略 `model` 字段则使用工具自身配置；认证沿用工具的环境或登录状态。对于自定义工具，使用 `{"tool":"command","argv":["/path/to/tool","arg"]}`：prompt 通过 stdin 传入，工作目录为已登记项目根目录，不进行 shell 拼接；相对可执行路径相对项目根目录解析。
 
-`ergora run agent run` 每次启动独立进程。Codex 使用临时会话，审查者**默认**使用只读 sandbox；已保存绑定可显式覆盖为其他受支持的 sandbox。在 Linux 上，`current-container` 使用当前受信任容器与用户权限。调用前可通过 `ergora project config PROJECT` 查看审查者的有效绑定及其来源；调用记录也会保存该绑定与配置快照。Claude 审查者限制内置读取工具并使用严格空白的 MCP 配置。这些限制仍取决于工具实现与实际用户/容器环境，不能证明操作系统级隔离；新入口不会为求执行成功而自动移除 sandbox。
+`ergora workflow plumbing agent run` 每次启动独立进程。Codex 使用临时会话，审查者**默认**使用只读 sandbox；已保存绑定可显式覆盖为其他受支持的 sandbox。在 Linux 上，`current-container` 使用当前受信任容器与用户权限。调用前可通过 `ergora project show --effective PROJECT` 查看审查者的有效绑定及其来源；调用记录也会保存该绑定与配置快照。Claude 审查者限制内置读取工具并使用严格空白的 MCP 配置。这些限制仍取决于工具实现与实际用户/容器环境，不能证明操作系统级隔离；新入口不会为求执行成功而自动移除 sandbox。
 
-普通 `agent run` 在已登记项目目录中调用工具，不具备正式工作流外层的 checkout 与前后 HEAD 监控。正式六阶段额外检查只读阶段未修改候选工作区，并核验候选与独立审查证据。独立进程、后端只读设置、正式候选门禁与操作系统隔离需分别评估，互不替代证明。
+普通 `ergora workflow plumbing agent run` 在已登记项目目录中调用工具，不具备正式工作流外层的 checkout 与前后 HEAD 监控。正式六阶段额外检查只读阶段未修改候选工作区，并核验候选与独立审查证据。独立进程、后端只读设置、正式候选门禁与操作系统隔离需分别评估，互不替代证明。
 
 退出码、超时和 SIGINT 取消均会保留；命令结束时会清理同进程组的派生子进程。工具必须作为受控前台命令运行。机器故障后遗留的 running 记录不是可靠的恢复终态，需要操作员对账；正式工作流恢复由参考 Temporal 实现承担。返回成功仅证明命令正常退出，不代表正式代码审查批准。
 

@@ -7,7 +7,7 @@ English · [简体中文](../zh-CN/projects/candidate-actions.md) · [Documentat
 Use the exact task, run, commit and export intent recorded by the installation that produced the candidate. Keep these original receipts when observing or writing back to a tracker.
 
 ```bash
-ergora project show PROJECT
+ergora project show PROJECT --raw
 ergora project issue writeback-prepare PROJECT TASK --revision REVISION --run-id RUN_ID --candidate-sha CANDIDATE_SHA
 # Check the complete returned intent: source, actor_id, original task/run/candidate/export, body and intent_sha256.
 ergora project issue writeback-send PROJECT INTENT_SHA --revision REVISION --confirm

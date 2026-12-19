@@ -7,7 +7,7 @@
 使用产出候选的安装所记录的确切任务、运行、提交及导出意图。观测或回写工单时保留这些原始回执。
 
 ```bash
-ergora project show PROJECT
+ergora project show PROJECT --raw
 ergora project issue writeback-prepare PROJECT TASK --revision REVISION --run-id RUN_ID --candidate-sha CANDIDATE_SHA
 # 检查返回的完整 intent：来源、actor_id、原 task/run/candidate/export、body 与 intent_sha256。
 ergora project issue writeback-send PROJECT INTENT_SHA --revision REVISION --confirm

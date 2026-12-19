@@ -546,7 +546,7 @@ def test_decide_extend_recovers_budget_exhausted_and_max_rounds(tmp_path: Path) 
 
     # Commit extend via CLI with --no-advance, then advance with leaf_runner.
     rc = cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "decide",
+        "--home", str(state.root), "run", "decide",
         at_max["run_id"], "extend",
         "--decision-id", at_max["pending_decision"]["decision_id"],
         "--max-rounds", "2",

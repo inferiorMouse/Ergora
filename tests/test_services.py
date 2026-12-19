@@ -118,7 +118,7 @@ def test_selected_start_is_idempotent_and_does_not_autostart_other_programs(stac
     assert all(p["statename"] == "STOPPED" for name, p in states.items() if name != "temporal")
     managed = configparser.ConfigParser(interpolation=None)
     managed.read(runtime / "ergora-services/supervisord.ini")
-    assert "run candidate-check worker demo" in managed["program:candidate-check-worker"]["command"]
+    assert "workflow plumbing candidate-check worker demo" in managed["program:candidate-check-worker"]["command"]
 
     def refuse_launch_check(*_):
         pytest.fail("An existing Supervisor does not bind a temporary socket")

@@ -2,7 +2,7 @@
 
 [English](../../review/evidence-reports.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author@1.0.12`、工作流根 `ergora-evidence-report@1.0.13` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为简洁的 Markdown，仅在明确要求时附上静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
+`evidence-report` preset 提供只读报告作者 `ergora-evidence-report-author`、工作流根 `ergora-evidence-report` 及独立叶 `root/author`。它将操作员完整提供的工程、研究或实验材料整理为简洁的 Markdown，仅在明确要求时附上静态自包含 HTML，附带来源、实际覆盖范围与未验证范围。与不调用 LLM、直接读取原审查运行的程序化命令 [`review report`](materials.md) 不同，该叶是一次显式的报告作者调用，不签发正式批准。
 
 ## 优化报告
 
@@ -11,7 +11,7 @@
 请提供完整原任务、算法/计算/数据流分析（例如原 `ergora-training-flow-map` 结果）、冗余证据、基线以及每次保留试次的完整配置、实际输出路径、原始测量与质量检查。报告依次涵盖范围/目标、源码流与冗余假设、可比基线/候选表格、诊断、决策与剩余瓶颈，完整保留组合配置、负结果、缺失证据以及实测/估算/未验证区分。不同阶段、硬件或有效工作量分表呈现，MFU 按需选用。该作者既不运行流图前驱，也不执行性能测量。
 
 ```bash
-ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-optimization-report
+ergora run start report.yaml --leaf-skill root/author=ergora-optimization-report
 ```
 
 在 `report.yaml` 中指定 `workflow: evidence-report`。下方独立命令用于基础报告作者。
@@ -38,8 +38,9 @@ ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-opti
 复用[完整 manifest 与单叶输入](../definitions/workflows/leaf-calls.md#准备完整的单叶输入)。先完成[项目登记](../projects/registration.md)与实际后端认证；导入定义仅发布到本地定义库，不安装 CLI、不改项目绑定也不授予执行权限。
 
 ```bash
-ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.13 --material
+ergora workflow install-preset evidence-report > ./report-preset.json
+REPORT_VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["root"]["version"])' < ./report-preset.json)"
+ergora workflow show ergora-evidence-report "$REPORT_VERSION" --material
 ```
 
 按新根的精确只读上限保存 `report-grant.json`：
@@ -53,17 +54,17 @@ ergora workflow show ergora-evidence-report 1.0.13 --material
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.13 \
+ergora workflow plumbing prepare-manifest ergora-evidence-report "$REPORT_VERSION" \
   --grant ./report-grant.json --directory ./report-manifest
-ergora workflow prepare-from-manifest ./report-manifest root/author \
+ergora workflow plumbing prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
-ergora workflow verify-input ./report-input --material
-ergora workflow check-input my-project ./report-input --mode text-only
-ergora workflow run-input my-project ./report-input --mode text-only --timeout 300
-ergora run graph leaf my-project RUN_ID > ./report-observation.json
+ergora workflow plumbing verify-input ./report-input --material
+ergora workflow plumbing check-input my-project ./report-input --mode text-only
+ergora workflow plumbing run-input my-project ./report-input --mode text-only --timeout 300
+ergora workflow plumbing graph leaf my-project RUN_ID > ./report-observation.json
 ```
 
-完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2）。`root/author` 使用 `inspector` 角色，最低推理强度为 `xhigh`。覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。独立的 `workflow run-input` 不会自动重试或切换提供方。请保留失败、未知或超时的原运行，并沿原所有者对账。
+完整 Skill 自包含，在 `text-only` 模式下直接内联即可，无需 MCP 附件或新工具授权。`max-prompt-bytes` 约束完整 UTF-8 prompt 长度，不承诺模型上下文容量。内置作者默认使用 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，Linux 或 WSL2）。`root/author` 使用 `inspector` 角色，最低推理强度为 `xhigh`。覆盖须满足该定义下限；切换后端（含原生 Windows 环境）须传入 `--allow-provider-switch`、目标模型、映射后满足下限的推理强度及 `--backend-reason`。切换到自定义 Codex provider 时可通过 `--codex-config` 提供操作员既有配置，模板不存 provider 凭据。准入检查不调用模型，也不证明安装或认证。独立的 `workflow plumbing run-input` 不会自动重试或切换提供方。请保留失败、未知或超时的原运行，并沿原所有者对账。
 
 ## 检查原结果并导出阅读视图
 
@@ -76,7 +77,7 @@ ergora run graph leaf my-project RUN_ID > ./report-observation.json
 |`sources`|包含 `id`/`reference`/`identity`/`coverage` 字符串字段的对象数组，记录实际读取与身份核验覆盖|
 |`limitations`|缺失、未读、未验证或不适用范围的字符串数组|
 
-独立 `workflow run-input` 和自动驾驶在主机记录成功前都执行 `evidence-report-v1`。自动驾驶在回放时再次校验。嵌套报告工作流的作者叶子也受该契约约束。校验失败会记录 `invalid_evidence_report`，并保留提供方的原始结果和遥测数据。
+独立 `workflow plumbing run-input` 和自动驾驶在主机记录成功前都执行 `evidence-report-v1`。自动驾驶在回放时再次校验。嵌套报告工作流的作者叶子也受该契约约束。校验失败会记录 `invalid_evidence_report`，并保留提供方的原始结果和遥测数据。
 
 自动驾驶收到格式错误的 JSON 或响应结构不符时，默认每轮对每个只读报告作者或试验审查者重试一次。`budget.max_retries` 可设为非负整数，设为 0 即禁用这类重试。重试沿用原截止时间和剩余运行预算。新尝试会收到失败尝试的 ID 以及字段或解析位置。被拒的响应保留在原始记录中，不能作为验收结果。
 

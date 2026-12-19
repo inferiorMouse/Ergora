@@ -18,12 +18,12 @@ An ordinary project can read an explicit issue without installing the reference 
 Save it as `tracker.json`, then run:
 
 ```bash
-ergora project show PROJECT
+ergora project show PROJECT --raw
 ergora project bind PROJECT tracker --binding tracker.json --revision 1
 ergora project issue show PROJECT 7
 ```
 
-For `--revision`, use the current value returned by `project show`. A GitHub binding uses `"tool":"github"` and `"project":"owner/repository"`, with API default `https://api.github.com`. The REST version is pinned to `2022-11-28` by default; use `api_version` to explicitly choose a supported date version. GitLab defaults to `https://gitlab.com/api/v4` and supports complete subgroup paths. Self-hosted APIs must use HTTPS; HTTP is supported only for loopback. Public issues can be read anonymously by omitting `token_env`; if a variable name is configured but its environment value is absent, the operation fails visibly. Unknown fields and credentials in URLs are rejected; the interface does not follow redirects.
+For `--revision`, use the current value returned by `ergora project show PROJECT --raw --raw`. A GitHub binding uses `"tool":"github"` and `"project":"owner/repository"`, with API default `https://api.github.com`. The REST version is pinned to `2022-11-28` by default; use `api_version` to explicitly choose a supported date version. GitLab defaults to `https://gitlab.com/api/v4` and supports complete subgroup paths. Self-hosted APIs must use HTTPS; HTTP is supported only for loopback. Public issues can be read anonymously by omitting `token_env`; if a variable name is configured but its environment value is absent, the operation fails visibly. Unknown fields and credentials in URLs are rejected; the interface does not follow redirects.
 
 The `issue show` argument is a GitHub repository issue number or a GitLab project issue iid; the response records the global native ID separately. It returns the complete title/body/labels, native state and update time, ETag if present, raw response SHA256, API address/namespace, project revision/configuration digest and the time of this observation. The body remains text, marked `context_only:true`. `show` does not save it; use `capture` below for persistence. It does not scan remote lists, read comments, dispatch work or write back. ETags, update times and digests are observation clues; they provide neither write CAS nor task approval.
 

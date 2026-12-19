@@ -28,11 +28,11 @@ def test_installed_cli_prefixes_use_the_normal_dispatch(tmp_path, capsys):
     assert capsys.readouterr() == abbreviated
 
     with pytest.raises(SystemExit) as ambiguous:
-        cli.main(["run", "re", "--help"])
+        cli.main(["run", "st", "--help"])
     assert ambiguous.value.code == 2
     captured = capsys.readouterr()
     assert not captured.out
-    assert "Ambiguous command" in captured.err and "review" in captured.err and "retrospective" in captured.err
+    assert "Ambiguous command" in captured.err and "start" in captured.err and "stop" in captured.err
 
 
 def test_terminal_dispatch_completes_unique_commands_and_aliases(tmp_path):
@@ -142,15 +142,15 @@ def _build_grouped_cli_parser() -> argparse.ArgumentParser:
     opt_plan.add_argument("target", nargs="?")
     opt_ops.add_parser("status")
 
-    gh = tools_cmds.add_parser("remote-github")
-    gh_ops = gh.add_subparsers(dest="operation", required=True)
-    gh_ops.add_parser("diagnostics")
-    gh_ops.add_parser("repo")
-
     groups.add_parser("ui")
 
     ops = groups.add_parser("ops")
     ops_cmds = ops.add_subparsers(dest="command", required=True)
+    gh = ops_cmds.add_parser("github")
+    gh_ops = gh.add_subparsers(dest="operation", required=True)
+    gh_ops.add_parser("diagnostics")
+    gh_ops.add_parser("repo")
+
     cluster = ops_cmds.add_parser("cluster")
     cluster_ops = cluster.add_subparsers(dest="operation", required=True)
     list_cmd = cluster_ops.add_parser("list")
@@ -183,14 +183,14 @@ class TestResolveCommandArgv:
 
     def test_handles_equals_abbreviated_short_cluster_and_positional_double_dash(self) -> None:
         root = _build_grouped_cli_parser()
-        res1 = resolve_command_argv(root, ["--home=/tmp/x", "to", "rem", "di"])
-        assert res1.argv == ("--home=/tmp/x", "tools", "remote-github", "diagnostics")
+        res1 = resolve_command_argv(root, ["--home=/tmp/x", "op", "gi", "di"])
+        assert res1.argv == ("--home=/tmp/x", "ops", "github", "diagnostics")
 
         res2 = resolve_command_argv(root, ["--hom", "/tmp/x", "d"])
         assert res2.argv == ("--hom", "/tmp/x", "doctor")
 
         # Short cluster with inline = must NOT swallow following subcommand
-        res_cluster = resolve_command_argv(root, ["-vf=foo", "o", "g"])
+        res_cluster = resolve_command_argv(root, ["-vf=foo", "o", "gp"])
         assert res_cluster.argv == ("-vf=foo", "ops", "gpu-pool")
         parsed_cluster = root.parse_args(list(res_cluster.argv))
         assert (parsed_cluster.verbose, parsed_cluster.file, parsed_cluster.group, parsed_cluster.command) == (
@@ -270,21 +270,21 @@ class TestResolveCommandArgv:
             assert res.expansions == ()
 
         # Space-containing dash value is treated as option value per CPython _parse_optional
-        res_space_dash = resolve_command_argv(root, ["--home", "- my dir", "o", "g"])
+        res_space_dash = resolve_command_argv(root, ["--home", "- my dir", "o", "gp"])
         assert res_space_dash.argv == ("--home", "- my dir", "ops", "gpu-pool")
         assert root.parse_args(list(res_space_dash.argv)).home == "- my dir"
 
         # nargs="?" accepts stdin "-" and negative numbers
-        res_stdin = resolve_command_argv(root, ["-q", "-", "o", "g"])
+        res_stdin = resolve_command_argv(root, ["-q", "-", "o", "gp"])
         assert res_stdin.argv == ("-q", "-", "ops", "gpu-pool")
         assert root.parse_args(list(res_stdin.argv)).query == "-"
 
-        res_neg = resolve_command_argv(root, ["-q", "-1", "o", "g"])
+        res_neg = resolve_command_argv(root, ["-q", "-1", "o", "gp"])
         assert res_neg.argv == ("-q", "-1", "ops", "gpu-pool")
         assert root.parse_args(list(res_neg.argv)).query == "-1"
 
         # nargs="+" consumes negative numbers without stopping early
-        res_items = resolve_command_argv(root, ["--items", "a", "-1", "-v", "o", "g"])
+        res_items = resolve_command_argv(root, ["--items", "a", "-1", "-v", "o", "gp"])
         assert res_items.argv == ("--items", "a", "-1", "-v", "ops", "gpu-pool")
         parsed_items = root.parse_args(list(res_items.argv))
         assert parsed_items.items == ["a", "-1"]
@@ -342,15 +342,15 @@ class TestResolveCommandArgv:
 
         with pytest.raises(CommandCompletionError) as prefix:
             resolve_command_argv(real_parser, ["r"])
-        assert set(prefix.value.candidates) == {"resolve", "run"}
-        result = resolve_command_argv(real_parser, ["ru", "ev", "l", "demo"])
-        assert result.argv == ("run", "evaluation", "list", "demo")
+        assert set(prefix.value.candidates) == {"review", "run"}
+        result = resolve_command_argv(real_parser, ["wo", "pl", "ev", "l", "demo"])
+        assert result.argv == ("workflow", "plumbing", "evaluation", "list", "demo")
         parsed = real_parser.parse_args(list(result.argv))
-        assert (parsed.group, parsed.command, parsed.operation, parsed.project) == ("run", "evaluation", "list", "demo")
+        assert (parsed.group, parsed.command, parsed.operation, parsed.project) == ("workflow", "evaluation", "list", "demo")
         with pytest.raises(CommandCompletionError) as ambiguous:
-            resolve_command_argv(real_parser, ["ru", "re"])
+            resolve_command_argv(real_parser, ["ru", "sta"])
         assert ambiguous.value.kind == "ambiguous"
-        assert set(ambiguous.value.candidates) == {"retrospective", "review"}
+        assert set(ambiguous.value.candidates) == {"start", "status"}
         with pytest.raises(CommandCompletionError) as retired:
             resolve_command_argv(real_parser, ["run", "experiment"])
         assert retired.value.kind == "unknown"

@@ -8,7 +8,7 @@ For internal storage schemas and versioning policies, read [Format schemas](../a
 
 ## 1. Permission Grant (`grant.json`)
 
-`ergora workflow preview` and `ergora workflow freeze-manifest` require a `schema_version: 1` grant file that sets the upper ceiling for permissions and static graph size.
+`ergora workflow preview` and `ergora workflow plumbing freeze-manifest` require a `schema_version: 1` grant file that sets the upper ceiling for permissions and static graph size.
 
 ```json
 {
@@ -74,17 +74,17 @@ flowchart LR
   M --> F["flow-prepare.json (path, digest, request.prompt_bytes)"]
   F --> A["check-input (composition-admission)"]
   A --> R["run-input (id, status)"]
-  R --> I["run graph leaf (input, prompt, result)"]
+  R --> I["workflow plumbing graph leaf (input, prompt, result)"]
 ```
 
 | Stage Command | Key Output Fields | Meaning |
 |---|---|---|
 | `ergora workflow preview` | `preview_sha256`, `instances`, `permissions` | Resolved static graph before freezing |
-| `ergora workflow freeze-manifest` | `path`, `digest`, `manifest.execution_authorized` | Immutable manifest pinned to `--preview-sha256` (`execution_authorized: false` for proposal presets) |
-| `ergora workflow prepare-from-manifest` | `path`, `digest`, `request.prompt_bytes` | `path` names the prepared directory. It contains the original task bytes in `task.txt` and the compiled prompt in `prompt.txt`. `request.prompt_bytes` gives the compiled prompt size in bytes. |
-| `ergora workflow check-input` | `kind: "composition-admission"`, `role`, `policy.mode`, `formal_execution_authorized` | Static admission verification without calling a model API |
-| `ergora workflow run-input` | `id`, `kind`, `status`, `role`, `model`, `input_digest` | Single leaf invocation receipt (`id` feeds `ergora run graph leaf`) |
-| `ergora run graph leaf` | `run.status`, `input.available`, `prompt.input_compared`, `result.available`, `result.document.artifacts.response` | Complete offline audit record comparing original input, prompt, and structured response |
+| `ergora workflow plumbing freeze-manifest` | `path`, `digest`, `manifest.execution_authorized` | Immutable manifest pinned to `--preview-sha256` (`execution_authorized: false` for proposal presets) |
+| `ergora workflow plumbing prepare-from-manifest` | `path`, `digest`, `request.prompt_bytes` | `path` names the prepared directory. It contains the original task bytes in `task.txt` and the compiled prompt in `prompt.txt`. `request.prompt_bytes` gives the compiled prompt size in bytes. |
+| `ergora workflow plumbing check-input` | `kind: "composition-admission"`, `role`, `policy.mode`, `formal_execution_authorized` | Static admission verification without calling a model API |
+| `ergora workflow plumbing run-input` | `id`, `kind`, `status`, `role`, `model`, `input_digest` | Single leaf invocation receipt (`id` feeds `ergora workflow plumbing graph leaf`) |
+| `ergora workflow plumbing graph leaf` | `run.status`, `input.available`, `prompt.input_compared`, `result.available`, `result.document.artifacts.response` | Complete offline audit record comparing original input, prompt, and structured response |
 
 For `root/author`, decode `result.document.artifacts.response` as JSON and verify `markdown`, `html`, `sources` and `limitations` against the original inputs.
 

@@ -1117,7 +1117,7 @@ def test_continuation_cli_waits_for_original_slot_within_turn_timeout(
         session = session_records.sessions(state, 'demo')['sessions'][0]
         root, parent = session['id'], session['latest_run']
         timeout = 1 if end == 'expiry' else 10
-        command = ['--home', str(state.root), 'run', 'agent', 'continue', 'demo', root, '--parent', parent,
+        command = ['--home', str(state.root), 'workflow', 'plumbing', 'agent', 'continue', 'demo', root, '--parent', parent,
                    '--prompt', str(prompt), '--revision', str(revision), '--intent', 'slot-successor',
                    '--wait-for-slot', '--timeout', str(timeout)]
         result = pool.submit(cli.main, command)

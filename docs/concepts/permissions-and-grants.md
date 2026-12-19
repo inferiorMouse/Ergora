@@ -24,7 +24,7 @@ flowchart TD
 
 ## Permission fields and static budgets
 
-In `demo-opt`, `$WORK_DIR/grant.json` restricts `ergora-evidence-report@1.0.13` to read-only ceilings and bounded static expansion:
+In `demo-opt`, `$WORK_DIR/grant.json` restricts `ergora-evidence-report` to read-only ceilings and bounded static expansion:
 
 ```json
 {
@@ -52,7 +52,7 @@ In `demo-opt`, `$WORK_DIR/grant.json` restricts `ergora-evidence-report@1.0.13` 
 
 Read paths in `grant.json` do not automatically expose host files to a model. In `text-only` mode, Ergora disables file, shell, web, and MCP tools, so you pass source text inside `task.json`. In `task-mcp` mode on Linux or WSL2, the base scope grants `list` and `read` over declared frozen attachments. External artifact mounts add `query`, and a frozen repository view adds `grep`. The native receipt must confirm the exact mounted tools.
 
-Check `policy.capabilities` in `ergora workflow check-input` output. It separates controls into three clear buckets:
+Check `policy.capabilities` in `ergora workflow plumbing check-input` output. It separates controls into three clear buckets:
 
 - **`enforced`**: Tool restrictions enforced by the CLI flags or fixed `task-mcp` server.
 - **`advisory`**: Prompt or model-level requests without host enforcement guarantees.

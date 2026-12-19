@@ -26,6 +26,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ergora workflow presets
 ergora workflow install-preset engineering-review
+ergora run --help
+ergora review --help
 ergora ui web
 ```
 
@@ -49,7 +51,7 @@ Before running a graph, [configure and authenticate the selected backend](docs/a
 
 ## Candidate checks and review
 
-Use `ergora run review` to prepare review material for exact commits. Use `ergora run candidate-check` to authorize a registered check against an existing export and read its Job receipt. Earlier development runs remain with the installation that owns them. [Candidate check procedure](docs/development/run-and-recover.md)
+Use `ergora review` to prepare review material for exact commits. Use `ergora workflow plumbing candidate-check` to authorize a registered check against an existing export and read its Job receipt. Earlier development runs remain with the installation that owns them. [Candidate check procedure](docs/development/run-and-recover.md)
 
 Definitions accumulate ancestor Skills and context while narrowing permissions down the structural parent chain. A valid definition or saved manifest does not execute a graph. The [workflow contracts](docs/definitions/workflows/contracts.md) and [permission rules](docs/definitions/workflows/permissions.md) explain supported projections and limits.
 
@@ -65,6 +67,6 @@ Backend availability, supported modes, authentication, actual execution and busi
 
 Start with the [design principles](docs/design/overview.md), [architecture](docs/architecture/current.md), [source ownership map](docs/architecture/module-map.md) and [component change protocols](docs/architecture/component-change-protocols.md). [Format contracts](docs/architecture/contracts/formats.md) and [content identities](docs/architecture/contracts/identities.md) describe distinct persisted inputs and digests. Contributors read the root [cooperation rules](AGENTS.md) and [current plan](docs/PLAN.md).
 
-The separate [editor comparison example](examples/editor-comparison/README.md) has its own Node build requirements. Use `ergora run candidate-check --help` for standalone fixed checks.
+The separate [editor comparison example](examples/editor-comparison/README.md) has its own Node build requirements. Use `ergora workflow plumbing candidate-check --help` for standalone fixed checks.
 
 Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.md).

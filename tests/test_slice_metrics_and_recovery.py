@@ -144,8 +144,8 @@ def test_preflight_compaction_before_dispatch(tmp_path, repo, changed, severity)
     assert advisory["preflight"] and advisory["recommended"] and advisory["severity"] == severity
     assert advisory["reasons"] == [f"mr.{severity}"]
     assert "index_with_compaction_index" in advisory["suggested_actions"]
-    line, = [line for line in autopilot_cli.format_run_human(seen).splitlines() if "ergora run review plan" in line]
-    assert "ergora run review compaction-index" in line and "root/develop=ergora-mr-compaction" in line
+    line, = [line for line in autopilot_cli.format_run_human(seen).splitlines() if "ergora review plan" in line]
+    assert "ergora review compaction-index" in line and "root/develop=ergora-mr-compaction" in line
     assert f"mr.{severity}" in line
     runtime = {"severity": "warning", "reasons": ["round.warning"]}
     seen["node_states"]["root/develop"]["workspace_receipt"] = {"change_metrics": {"compaction_advisory": runtime}}

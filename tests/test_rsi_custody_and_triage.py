@@ -835,7 +835,7 @@ def test_builder_arguments_bind_acceptance_only_with_command(state, capsys, monk
         return {"status": "ready"}
 
     monkeypatch.setattr(engine, "start_run", stage)
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", "config.json", *builder["args"]]
+    command = ["--home", str(state.root), "run", "start", "config.json", *builder["args"]]
     assert cli.main(command) == 0
     assert not calls[-1].auto_advance and calls[-1].acceptance_command is None
     assert not calls[-1].human_gates

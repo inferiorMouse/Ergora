@@ -6,7 +6,7 @@
 
 ## 确定范围并停止写入
 
-将下方 `CONTROL` 设为原数据主目录的实际绝对路径，运行 `ergora --home "$CONTROL" project show PROJECT`，记录项目修订、仓库以及 `registration.definition.execution` 中的 `installation`、`config_directory` 与 `state_directory`。共享同一执行栈的所有项目必须一并纳入；另行记录 Ergora 源码/版本、Python/依赖版本、工具版本与可用认证方式。凭据须私密管理，切勿进入 Git 或公开报告。
+将下方 `CONTROL` 设为原数据主目录的实际绝对路径，运行 `ergora --home "$CONTROL" project show PROJECT --raw`，记录项目修订、仓库以及 `registration.definition.execution` 中的 `installation`、`config_directory` 与 `state_directory`。共享同一执行栈的所有项目必须一并纳入；另行记录 Ergora 源码/版本、Python/依赖版本、工具版本与可用认证方式。凭据须私密管理，切勿进入 Git 或公开报告。
 
 停止写入前核对原始图与作业回执，记录待核对的操作。若旧安装保留了外部训练状态，请在同一次离线备份中纳入操作人持有的相应目录。
 

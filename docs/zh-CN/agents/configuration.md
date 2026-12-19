@@ -30,7 +30,7 @@ claude --version
 claude
 ```
 
-在首次交互会话中完成 [Claude 认证](https://code.claude.com/docs/en/authentication)。上述独立安装器不要求 Node.js；若改用 npm 或其他安装方式，请遵循其官方依赖要求。确认命令在启动 Ergora 的同一 shell 中可用后，再执行 `ergora tools check PROJECT` 并运行一个明确的小任务。安装/版本检查不证明认证成功或模型任务验收；mini-swe-agent 与 ForgeKernel 的固定源码安装、模型与设备要求见[Agent 后端指南](backends.md)。
+在首次交互会话中完成 [Claude 认证](https://code.claude.com/docs/en/authentication)。上述独立安装器不要求 Node.js；若改用 npm 或其他安装方式，请遵循其官方依赖要求。确认命令在启动 Ergora 的同一 shell 中可用后，再执行 `ergora doctor --project PROJECT` 并运行一个明确的小任务。安装/版本检查不证明认证成功或模型任务验收；mini-swe-agent 与 ForgeKernel 的固定源码安装、模型与设备要求见[Agent 后端指南](backends.md)。
 
 ## 配置正式参考执行
 
@@ -69,7 +69,7 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 ## 有效绑定与运行快照
 
-`ergora project config PROJECT_ID` 与 `GET /api/projects/PROJECT_ID/configuration` 返回同一份只读结果，`project show` 仍返回保存的原始文档。轻量项目的有效视图使用 `schema_version: 1`、`resolution_version: 1` 和 `scope: project-bindings`。统一注册项目使用 `scope: registered-project`，并在 `registration` 中包含规范化定义、摘要与发布状态，涵盖模板、执行目录及检查/策略。模板输入、工具内部默认值、认证和服务连接仍由各自入口负责。统一注册、旧注册只读预览/显式导入及恢复命令见[项目登记](../projects/registration.md)。
+`ergora project show --effective PROJECT_ID` 与 `GET /api/projects/PROJECT_ID/configuration` 返回同一份只读结果，`ergora project show PROJECT_ID` 同时返回 `raw` 和 `effective`。只需已保存的文档时加 `--raw`。两个视图都会隐藏代理凭证。轻量项目的有效视图使用 `schema_version: 1`、`resolution_version: 1` 和 `scope: project-bindings`。统一注册项目使用 `scope: registered-project`，并在 `registration` 中包含规范化定义、摘要与发布状态，涵盖模板、执行目录及检查/策略。模板输入、工具内部默认值、认证和服务连接仍由各自入口负责。统一注册、旧注册只读预览/显式导入及恢复命令见[项目登记](../projects/registration.md)。
 
 `project` 包含 ID、Git 根目录和当前 revision；`layers` 中每项含 `binding`、`source` 与 `validation`。来源 `project` 标识已保存字段；`inherited` 表示项目缺少角色时继承 `bindings.implementer`；`default` 表示缺少支持层时采用固定默认值：memory=sqlite、research=urls，其余支持层=manual。新建项目仍保存创建当时生效的完整推荐绑定。
 

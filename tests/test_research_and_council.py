@@ -583,7 +583,7 @@ def test_forge_recommendation_is_visible_before_spend_and_silent_on_minor_edits(
     state = council_project
     config = tmp_path / "start.json"
     config.write_text(json.dumps(_forge(state)))
-    start = ["--home", str(state.root), "workflow", "autopilot", "start", str(config)]
+    start = ["--home", str(state.root), "run", "start", str(config)]
     assert cli.main([*start, "--preview", "--json"]) == 0
     advice = json.loads(capsys.readouterr().out)["diagnostics"]
     assert {row["code"] for row in advice} == {"design_council_recommended"} and not engine.list_runs(state)

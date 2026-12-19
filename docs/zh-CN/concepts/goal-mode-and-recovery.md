@@ -17,7 +17,7 @@ Ergora 所有会产生状态变更的操作都遵循同一模式：**先预览�
 flowchart LR
   Preview["1. 预览（计算精确 SHA-256）"] --> Confirm["2. 显式确认（传入精确摘要）"]
   Confirm --> Run["3. 按原始 ID 与预算执行"]
-  Run -->|"成功"| Inspect["读取原始回执（run graph leaf / 归档）"]
+  Run -->|"成功"| Inspect["读取原始回执（workflow plumbing graph leaf / 归档）"]
   Run -->|"超时 / 中断 / 失败"| Recover["按原始 ID 或 intent_sha256 对账恢复"]
 ```
 
@@ -29,7 +29,7 @@ flowchart LR
 
 当运行超时、崩溃或返回不确定外部状态时，Ergora 会在 `$ERGORA_HOME` 中保留原始任务 ID、运行 ID、`intent_sha256` 与保存的 `runs/` 文件。
 
-- **单叶运行**：离线执行 `ergora run graph leaf PROJECT RUN_ID`。即使 `run.status` 为 `failed`，`run graph leaf` 仍返回退出码 `0`，便于核查 `input.available`、`prompt.available` 与 `result.available`。
+- **单叶运行**：离线执行 `ergora workflow plumbing graph leaf PROJECT RUN_ID`。即使 `run.status` 为 `failed`，`workflow plumbing graph leaf` 仍返回退出码 `0`，便于核查 `input.available`、`prompt.available` 与 `result.available`。
 - **作业和固定检查恢复**使用原操作标识、后端句柄、截止时间与清理状态。请求结果未知时，先核对原提交再决定后续操作。
 
 ## 离线全栈备份

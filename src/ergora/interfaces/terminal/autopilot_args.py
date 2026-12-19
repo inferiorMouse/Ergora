@@ -131,7 +131,7 @@ def _register_start_parser(ops: Any) -> None:
     start_cmd.add_argument("--evidence-file", type=Path, action="append", metavar="PATH",
                            help="Freeze a local UTF-8 evidence file for this run (repeatable)")
     start_cmd.add_argument("--review-packet", type=Path, metavar="DIR",
-                           help="Verify and freeze a local review packet directory (created by ergora run review prepare/collect)")
+                           help="Freeze the packet from ergora review prepare or the material/ directory from ergora review collect")
     start_cmd.add_argument("--repo-view", nargs="?", const="packet-head", metavar="COMMIT",
                            help="Freeze a repository view at a full commit OID (defaults to the review packet head)")
     start_cmd.add_argument("--workspace-dir", type=Path, metavar="DIR",
@@ -164,31 +164,7 @@ def _register_start_parser(ops: Any) -> None:
 
 def _register_run_parsers(ops: Any) -> None:
     _register_start_parser(ops)
-    distill_cmd = ops.add_parser("distill", help="Inspect verified terminal evidence for one local lesson")
-    distill_cmd.add_argument("run_id", help="Autopilot run ID")
-    distill_cmd.add_argument("--backend", help="Opt-in backend for synthesizing an ambiguous terminal signal")
-    distill_cmd.add_argument("--model", help="Optional model when --backend is set")
-    distill_cmd.add_argument(
-        "--effort",
-        choices=sorted(profiles.VALID_EFFORTS),
-        help="Optional reasoning effort when --backend is set",
-    )
-    distill_cmd.add_argument("--codex-config", help="Optional Codex config.toml path when --backend is codex")
-
-    status_cmd = ops.add_parser("status", help="Inspect full state and pending decision card for an Autopilot run")
-    status_cmd.add_argument("run_id", help="Autopilot run ID")
-    status_cmd.add_argument("--events", action="store_true", help="Include recent structured progress events")
-    status_cmd.add_argument("--events-limit", type=int, default=50, help="Max recent events when --events is set")
-    _add_run_output_arguments(status_cmd)
-    status_cmd.add_argument("--json", action="store_const", const="json", dest="output_format")
-
-    events_cmd = ops.add_parser("events", help="Read structured progress events for an Autopilot run")
-    events_cmd.add_argument("run_id", help="Autopilot run ID")
-    events_cmd.add_argument("--after", type=int, default=0, help="Return events with seq strictly greater than SEQ")
-    events_cmd.add_argument("--limit", type=int, default=200, help="Maximum number of events to return (1-1000)")
-    events_cmd.add_argument("--ndjson", action="store_true", help="Emit one JSON event per line instead of an envelope")
-
-    advance_cmd = ops.add_parser("advance", help="Continue a runnable (--no-advance) Autopilot run")
+    advance_cmd = ops.add_parser("advance", help="Continue a runnable workflow or retry eligible failed leaves")
     _add_measurement_arguments(advance_cmd)
     advance_cmd.add_argument("run_id", help="Autopilot run ID")
     advance_cmd.add_argument(
@@ -198,29 +174,6 @@ def _register_run_parsers(ops: Any) -> None:
     )
     _add_run_output_arguments(advance_cmd)
     _add_stream_arguments(advance_cmd)
-
-    runs_cmd = ops.add_parser("runs", help="List recorded Autopilot runs")
-    runs_cmd.add_argument("--project", help="Filter runs by project ID")
-    _add_output_format_argument(runs_cmd)
-
-
-def register_autopilot_parser(commands: Any) -> None:
-    """Register the ``ergora workflow autopilot`` single-command entry point."""
-    ap = commands.add_parser(
-        "autopilot",
-        help="Run config-driven workflows automatically with pluggable checkpoints and Supervisor chat",
-    )
-    ap.set_defaults(command="autopilot")
-    ops = ap.add_subparsers(dest="operation", required=True)
-
-    _register_profile_parser(ops)
-    _register_handoff_parser(ops)
-    _register_run_parsers(ops)
-
-    init_cmd = ops.add_parser("init", help="Write a starter Autopilot YAML config")
-    init_cmd.add_argument("--workflow", default="training-optimization-loop",
-                          help="Default %(default)s needs --workspace-dir at start.")
-    init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
     decide_cmd = ops.add_parser("decide", help="Choose an action offered by a pending Autopilot checkpoint")
     _add_measurement_arguments(decide_cmd)
@@ -256,18 +209,83 @@ def register_autopilot_parser(commands: Any) -> None:
     _add_run_output_arguments(decide_cmd)
     _add_stream_arguments(decide_cmd)
 
-    note_cmd = ops.add_parser("note", help="Append non-blocking operator guidance to an active or paused Autopilot run")
-    note_cmd.add_argument("run_id", help="Autopilot run ID")
-    note_cmd.add_argument("--note", help="Operator guidance text")
-    note_cmd.add_argument("--note-file", type=Path, metavar="PATH", help="Read UTF-8 operator guidance from a file")
-    note_cmd.add_argument("--source", default="operator-guidance", help="Guidance source label")
-    _add_run_output_arguments(note_cmd)
+    pause_cmd = ops.add_parser(
+        "pause", help="Set a human checkpoint on the first unfinished leaf",
+        description="Pause before the first unfinished leaf or after a leaf already approved or running. "
+                    "The scheduler honors the checkpoint on advance and in later rounds. No running work is cancelled.",
+    )
+    pause_cmd.add_argument("run_id", help="Autopilot run ID")
+    _add_output_format_argument(pause_cmd)
 
     stop_cmd = ops.add_parser("stop", help="Stop an active or paused Autopilot run immediately")
     _add_measurement_arguments(stop_cmd)
     stop_cmd.add_argument("run_id", help="Autopilot run ID")
     stop_cmd.add_argument("--reason", help="Explicit operator stop reason")
     _add_output_format_argument(stop_cmd)
+
+    status_cmd = ops.add_parser("status", help="Inspect state, pending decisions and recent events")
+    status_cmd.add_argument("run_id", help="Autopilot run ID")
+    status_cmd.add_argument("--events", action="store_true", help="Include recent structured progress events")
+    status_cmd.add_argument("--events-limit", type=int, default=50, help="Max recent events when --events is set")
+    _add_run_output_arguments(status_cmd)
+    status_cmd.add_argument("--json", action="store_const", const="json", dest="output_format")
+
+    show_cmd = ops.add_parser("show", help="Read the verified run record as JSON")
+    show_cmd.add_argument("run_id", help="Autopilot run ID")
+
+    events_cmd = ops.add_parser("events", help="Read structured progress events for an Autopilot run")
+    events_cmd.add_argument("run_id", help="Autopilot run ID")
+    events_cmd.add_argument("--after", type=int, default=0, help="Return events with seq strictly greater than SEQ")
+    events_cmd.add_argument("--limit", type=int, default=200, help="Maximum number of events to return (1-1000)")
+    events_cmd.add_argument("--ndjson", action="store_true", help="Emit one JSON event per line instead of an envelope")
+
+    runs_cmd = ops.add_parser("list", help="List recorded Autopilot runs")
+    runs_cmd.add_argument("--project", help="Filter runs by project ID")
+    _add_output_format_argument(runs_cmd)
+
+
+def register_autopilot_parser(commands: Any) -> None:
+    """Register the Autopilot execution lifecycle."""
+    ap = commands.add_parser("run", help="Start, inspect and control Autopilot runs")
+    ap.set_defaults(command="run")
+    ops = ap.add_subparsers(dest="operation", required=True, metavar="ACTION")
+    _register_run_parsers(ops)
+    _register_handoff_parser(ops)
+
+    resolve = ops.add_parser("resolve", help="Resolve an uncertain external Job or agent external wait")
+    resolve.add_argument("op_id")
+    actions = resolve.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--attach", metavar="HANDLE", help="Bind the original Job handle")
+    actions.add_argument("--confirm-absent", dest="action", action="store_const", const="confirm_absent", help="Confirm no Job was created")
+    actions.add_argument("--abandon", dest="action", action="store_const", const="abandon", help="Stop graph; clean up attached Job (agent waits stay operator-managed)")
+    actions.add_argument("--complete", dest="action", action="store_const", const="complete", help="Mark an agent external wait complete")
+    resolve.add_argument("--note", help="Record the reason for this decision")
+    resolve.add_argument("--json", action="store_true")
+
+    init_cmd = ops.add_parser("init", help="Write a starter Autopilot YAML config")
+    init_cmd.add_argument("--workflow", default="training-optimization-loop",
+                          help="Default %(default)s needs --workspace-dir at start.")
+    init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
+
+    _register_profile_parser(ops)
+
+    distill_cmd = ops.add_parser("distill", help="Inspect verified terminal evidence for one local lesson")
+    distill_cmd.add_argument("run_id", help="Autopilot run ID")
+    distill_cmd.add_argument("--backend", help="Opt-in backend for synthesizing an ambiguous terminal signal")
+    distill_cmd.add_argument("--model", help="Optional model when --backend is set")
+    distill_cmd.add_argument(
+        "--effort",
+        choices=sorted(profiles.VALID_EFFORTS),
+        help="Optional reasoning effort when --backend is set",
+    )
+    distill_cmd.add_argument("--codex-config", help="Optional Codex config.toml path when --backend is codex")
+
+    note_cmd = ops.add_parser("note", help="Append non-blocking operator guidance to an active or paused Autopilot run")
+    note_cmd.add_argument("run_id", help="Autopilot run ID")
+    note_cmd.add_argument("--note", help="Operator guidance text")
+    note_cmd.add_argument("--note-file", type=Path, metavar="PATH", help="Read UTF-8 operator guidance from a file")
+    note_cmd.add_argument("--source", default="operator-guidance", help="Guidance source label")
+    _add_run_output_arguments(note_cmd)
 
     cp_cmd = ops.add_parser("checkpoint", help="Add or remove a human checkpoint on any DAG node of a run")
     cp_cmd.add_argument("run_id", help="Autopilot run ID")

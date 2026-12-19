@@ -29,23 +29,23 @@ Review the exact request bytes. Hash that file and explicitly confirm one stable
 
 ```bash
 REQUEST_SHA256=$(sha256sum ./candidate-check.json | cut -d ' ' -f 1)
-ergora run candidate-check authorize PROJECT OPERATION_ID --request ./candidate-check.json \
+ergora workflow plumbing candidate-check authorize PROJECT OPERATION_ID --request ./candidate-check.json \
   --request-sha256 "$REQUEST_SHA256" --revision CURRENT_REVISION --confirm
-ergora run candidate-check status PROJECT OPERATION_ID
+ergora workflow plumbing candidate-check status PROJECT OPERATION_ID
 ```
 
-The registered executor watcher can consume the saved request. Direct execution uses the same executor lock. For single-request mode, set `JOB_ID` to the returned `job_id` and `EXECUTION_STATE` to `registration.definition.execution.state_directory` from `project show PROJECT`. Use the saved envelope in place.
+The registered executor watcher can consume the saved request. Direct execution uses the same executor lock. For single-request mode, set `JOB_ID` to the returned `job_id` and `EXECUTION_STATE` to `registration.definition.execution.state_directory` from `ergora project show PROJECT --raw`. Use the saved envelope in place.
 
 ```bash
-ergora run candidate-check worker PROJECT \
+ergora workflow plumbing candidate-check worker PROJECT \
   --request "$EXECUTION_STATE/requests/fixed-candidate-check/${JOB_ID%-*}/$JOB_ID.json"
 ```
 
-After a lost reply, use `ergora run candidate-check status` with the same operation ID to read its original Job. Supply its returned SHA256 to pin subsequent reads or request a stop.
+After a lost reply, use `ergora workflow plumbing candidate-check status` with the same operation ID to read its original Job. Supply its returned SHA256 to pin subsequent reads or request a stop.
 
 ```bash
-ergora run candidate-check status PROJECT OPERATION_ID --job-sha256 JOB_SHA256
-ergora run candidate-check stop PROJECT OPERATION_ID --job-sha256 JOB_SHA256 --confirm
+ergora workflow plumbing candidate-check status PROJECT OPERATION_ID --job-sha256 JOB_SHA256
+ergora workflow plumbing candidate-check stop PROJECT OPERATION_ID --job-sha256 JOB_SHA256 --confirm
 ```
 
 A stop fences only that check Job. `stop_requested` records the fence. The final checker launch and successful terminal publication use the same scoped admission gate. When the original clock is unusable before work, a durable `body_started: false` observation supports finalizing that original refusal without resubmitting a checker or claiming descendant cleanup. If an original checker terminal is missing, the Job can remain `unknown` even with `outer_cleanup_confirmed: true`. Repeating an existing operation ID with the identical authorization only reads the original records, including `request_not_observed` if its saved permit has no visible request. The original attempt and clock still apply.

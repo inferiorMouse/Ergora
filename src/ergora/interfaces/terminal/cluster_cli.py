@@ -59,12 +59,11 @@ def register_cluster_parser(commands: Any) -> None:
     quota_cmd.add_argument("--plugin-dir", type=Path)
 
 
-def register_remote_github_parser(commands: Any) -> None:
+def register_github_parser(commands: Any) -> None:
     gh = commands.add_parser(
-        "remote-github",
+        "github",
         help="Read GitHub repositories, issues, pull requests and refs",
     )
-    gh.set_defaults(command="remote-github")
     gh_ops = gh.add_subparsers(dest="operation", required=True)
     for op_name, op_help in (
         ("diagnostics", "Check the GitHub binding and credential status"),
@@ -133,8 +132,8 @@ def handle_cluster(args: Any) -> int:
     raise ValueError(f"Unsupported cluster operation: {args.operation!r}")
 
 
-def handle_remote_github(args: Any) -> int:
-    """Run GitHub inspection under ``ergora tools remote-github``."""
+def handle_github(args: Any) -> int:
+    """Run GitHub inspection under ``ergora ops github``."""
     binding = build_readonly_binding(
         args.repo,
         api_url=args.api_url,
@@ -145,7 +144,7 @@ def handle_remote_github(args: Any) -> int:
     tool = GitHubReadOnlyTool(binding, token_env_hint=args.token_env)
     if args.operation == "diagnostics":
         result = tool.diagnostics()
-        result["remediation"] = ["Use tools remote-github repo to verify read access."]
+        result["remediation"] = ["Use ergora ops github repo --repo OWNER/REPO to verify read access."]
         return _emit_json(result)
     if args.operation == "repo":
         return _emit_json(tool.inspect_repository())
@@ -155,7 +154,7 @@ def handle_remote_github(args: Any) -> int:
         return _emit_json(tool.inspect_pull_request(args.number))
     if args.operation == "refs":
         return _emit_json(tool.inspect_branch_refs(args.head_branch, args.base))
-    raise ValueError(f"Unsupported remote-github operation: {args.operation!r}")
+    raise ValueError(f"Unsupported github operation: {args.operation!r}")
 
 
 def register_gpu_pool_parser(commands) -> None:

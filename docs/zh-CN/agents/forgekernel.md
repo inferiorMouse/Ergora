@@ -42,7 +42,7 @@ ergora tools native forgekernel run my-project CAMPAIGN_ID --timeout 3600
 }
 ```
 
-声明根端口 `kernel-request`，并在输入文件写入 `{"kernel-request":{"campaign_id":"CAMPAIGN_ID"}}`。选择已准备的原 Campaign，并用 `ergora workflow run PROJECT MANIFEST --manifest-digest SHA256 --inputs FILE --directory RUN_DIR --max-prompt-bytes 100000 --allow-tool kernel.generate` 启动。下游审查可读取 `generate.result` 的候选路径、SHA-256 和 Campaign ID。导出该候选后，通过独立的正确性和性能流程验证。用 `ergora run graph inspect` 找到原回执。运行中断时，使用 `ergora tools native forgekernel status PROJECT CAMPAIGN_ID` 核对原 Campaign。节点沿用本地进程停止机制，清理未确认时显示原运行结果不确定。
+声明根端口 `kernel-request`，并在输入文件写入 `{"kernel-request":{"campaign_id":"CAMPAIGN_ID"}}`。选择已准备的原 Campaign，并用 `ergora workflow plumbing run PROJECT MANIFEST --manifest-digest SHA256 --inputs FILE --directory RUN_DIR --max-prompt-bytes 100000 --allow-tool kernel.generate` 启动。下游审查可读取 `generate.result` 的候选路径、SHA-256 和 Campaign ID。导出该候选后，通过独立的正确性和性能流程验证。用 `ergora workflow plumbing graph inspect` 找到原回执。运行中断时，使用 `ergora tools native forgekernel status PROJECT CAMPAIGN_ID` 核对原 Campaign。节点沿用本地进程停止机制，清理未确认时显示原运行结果不确定。
 
 项目的工具页在“Forge 候选来源”中列出原生 campaign 标识与状态。使用上述 CLI 规划、准备、运行并检查 campaign。准备步骤冻结候选输入。采用前须独立验证生成的代码和测量结果。
 

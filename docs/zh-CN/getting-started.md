@@ -58,7 +58,8 @@ ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 安装预设并保存只读授权。授权允许读取工作区和定义，关闭写入、shell 与网络工具。
 
 ```bash
-ergora workflow install-preset evidence-report
+ergora workflow install-preset evidence-report > "$WORK_DIR/preset.json"
+REPORT_VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["root"]["version"])' < "$WORK_DIR/preset.json")"
 cat > "$WORK_DIR/grant.json" <<'EOF'
 {
   "schema_version": 1,
@@ -66,7 +67,7 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-evidence-report 1.0.13 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-evidence-report "$REPORT_VERSION" --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
@@ -77,11 +78,11 @@ read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-evidence-report 1.0.13 \
+ergora workflow plumbing freeze-manifest ergora-evidence-report "$REPORT_VERSION" \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
-ergora workflow verify-manifest "$MANIFEST_PATH"
+ergora workflow plumbing verify-manifest "$MANIFEST_PATH"
 ```
 
 ### 准备绑定源码的叶节点输入
@@ -137,12 +138,12 @@ PY
 ```
 
 ```bash
-ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/author \
+ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/author \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536 \
   > "$WORK_DIR/flow-prepare.json"
 INPUT_DIGEST="$(read_receipt_field "$WORK_DIR/flow-prepare.json" digest)"
-ergora workflow verify-input "$WORK_DIR/flow-input"
-ergora workflow check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INPUT_DIGEST" --mode text-only
+ergora workflow plumbing verify-input "$WORK_DIR/flow-input"
+ergora workflow plumbing check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INPUT_DIGEST" --mode text-only
 ```
 
 ### 运行叶节点并读取保存的流图
@@ -150,10 +151,10 @@ ergora workflow check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INP
 完成 Antigravity CLI 认证后，运行已准备的检查员叶节点。
 
 ```bash
-ergora workflow run-input demo-opt "$WORK_DIR/flow-input" \
+ergora workflow plumbing run-input demo-opt "$WORK_DIR/flow-input" \
   --input-digest "$INPUT_DIGEST" --mode text-only --timeout 120 > "$WORK_DIR/flow-run.json"
 RUN_ID="$(read_receipt_field "$WORK_DIR/flow-run.json" id)"
-ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
+ergora workflow plumbing graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 ```
 
 检查 `run.status` 为 `succeeded`，且 `input.available`、`result.available`、`prompt.input_compared` 均为 true。将 `result.document.artifacts.response` 解析为 JSON。核对 `sources` 中的标识与原任务是否一致，再阅读 `markdown` 和 `limitations`。
@@ -183,7 +184,7 @@ ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 preview_sha256
   -> manifest digest (execution_authorized: false)
   -> leaf input_digest (pins task.json + prompt + Skills, formal_execution_authorized: false)
-  -> run graph leaf (run.status: succeeded, input.available: true, result.available: true)
+  -> workflow plumbing graph leaf (run.status: succeeded, input.available: true, result.available: true)
 ```
 
 若运行成功，请核对原结果中的源码及基线摘要。
@@ -196,7 +197,7 @@ Ergora 在 `demo-opt` 与真实生产仓库上执行相同的安全规则。
 
 本教程在各步骤之间锁定精确的内容摘要，使每条命令都校验你审查过的冻结输入。
 
-- `ergora workflow freeze-manifest` 要求传入 `--preview-sha256 "$PREVIEW_SHA"`。
+- `ergora workflow plumbing freeze-manifest` 要求传入 `--preview-sha256 "$PREVIEW_SHA"`。
 - 本教程为 `check-input` 和 `run-input` 传入可选参数 `--input-digest "$INPUT_DIGEST"`。两条命令用该摘要校验冻结输入。
 
 编辑源授权文件或任务文件后，冻结副本仍可读取。授权变化时，重新预览并冻结清单。任一源文件变化后，都要重新准备输入包。使用每个重跑步骤返回的摘要。
@@ -242,7 +243,7 @@ Ergora 将三类决定彼此隔离，因此任何 Agent 消息都不会自动授
 控制目录保留定义、原始运行标识与回执。备份时同时保留外部执行状态和业务仓库。
 
 - **中断恢复**：使用原记录 ID 或 `intent_sha256` 恢复，而不是另起重复运行。
-- **失败的叶节点**保留其输入和可用结果。使用 `ergora run graph leaf PROJECT RUN_ID` 读取原始运行。
+- **失败的叶节点**保留其输入和可用结果。使用 `ergora workflow plumbing graph leaf PROJECT RUN_ID` 读取原始运行。
 - **离线备份**：先停止所有写入方，再运行 `ergora ops state backup "$BACKUP/control" --offline` 与 `ergora ops state verify-backup "$BACKUP/control"` 备份 `$ERGORA_HOME`。完整任务恢复还需在同一离线窗口归档外部执行 `STATE`、Temporal 数据库与业务 Git 仓库。
 
 ```mermaid

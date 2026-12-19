@@ -23,13 +23,20 @@ from ergora.storage.assets import inventory_tree
 from ergora.storage.state import State
 
 _PROCESS_START_FIELDS = frozenset({'process_start_receipt', 'process_start_sha256'})
+_RECENT_RUNS = "FROM agent_runs WHERE project=? ORDER BY rowid DESC LIMIT 100"
+
+
+def recent_run_count(state: State, project_id: str) -> int:
+    """Count the same window as runs() without decoding Agent documents during diagnosis."""
+    state.project(project_id)
+    with state.connect() as db:
+        return db.execute(f"SELECT count(*) FROM (SELECT 1 {_RECENT_RUNS})", (project_id,)).fetchone()[0]
 
 
 def runs(state: State, project_id: str) -> list[dict]:
     state.project(project_id)
     with state.connect() as db:
-        return [json.loads(row[0]) for row in db.execute(
-            "SELECT document FROM agent_runs WHERE project=? ORDER BY rowid DESC LIMIT 100", (project_id,))]
+        return [json.loads(row[0]) for row in db.execute(f"SELECT document {_RECENT_RUNS}", (project_id,))]
 
 
 def confirm_original_input(prepared, *, active=lambda: None):

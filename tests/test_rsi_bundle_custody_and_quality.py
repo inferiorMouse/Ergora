@@ -595,7 +595,7 @@ def test_pending_and_completed_target_feedback_with_project_leaf_skill(lab, caps
                                   "mode": "text-only", "routing": {"backend": "codex", "model": "gpt-6.2-sol", "effort": "high"}}))
 
     def start(selector):
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config),
+        assert cli.main(["--home", str(state.root), "run", "start", str(config),
                          "--leaf-skill", f"{node}={selector}"]) == 0
         run = json.loads(capsys.readouterr().out)
         assert run["status"] == "awaiting_acceptance"
@@ -840,7 +840,7 @@ def test_native_failed_reviewer_retry_preserves_receipts(lab, monkeypatch, capsy
         engine.record_host_check_receipt(state, rid, _host_check(), expected_round=1)
     observed = _exp(state, capsys, "diff", rid, oracle)
     assert observed["a"]["quality_feedback"] == [target_feedback] and observed["b"]["quality_feedback"] == [original]
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", rid, "--retry-failed"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "advance", rid, "--retry-failed"]) == 0
     recovered = json.loads(capsys.readouterr().out)
     assert len(calls) == 3 and recovered["status"] == "awaiting_acceptance"
     assert _failed_refs(state, capsys, rid, aid) == refs

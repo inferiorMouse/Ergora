@@ -219,7 +219,7 @@ def test_cli_freezes_operator_evidence_for_later_leaf_dispatch(tmp_path: Path, c
     monkeypatch.chdir(tmp_path)
 
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "start", "--profile", "opt", "--no-advance", "--mode", "text-only",
+        "--home", str(state.root), "run", "start", "--profile", "opt", "--no-advance", "--mode", "text-only",
         "--evidence-file", str(handoff_file), "--evidence-file", str(metrics_file.relative_to(tmp_path)),
     ]) == 0
     run = json.loads(capsys.readouterr().out)
@@ -294,19 +294,19 @@ def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, c
         encoding="utf-8",
     )
 
-    # CLI profile save / list / show --yaml (under `ergora workflow autopilot` + prefix completion)
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "profile", "save", "opt", str(cfg_file)]) == 0
+    # CLI profile save / list / show --yaml (under `ergora run` + prefix completion)
+    assert cli.main(["--home", str(state.root), "run", "profile", "save", "opt", str(cfg_file)]) == 0
     saved_out = json.loads(capsys.readouterr().out)
     assert saved_out["name"] == "opt"
 
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "profile", "list"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "profile", "list"]) == 0
     list_out = json.loads(capsys.readouterr().out)
     assert [p["name"] for p in list_out["profiles"]] == ["opt"]
 
-    assert cli.main(["--home", str(state.root), "wo", "au", "p", "l"]) == 0
+    assert cli.main(["--home", str(state.root), "ru", "pr", "l"]) == 0
     assert json.loads(capsys.readouterr().out) == list_out
 
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "profile", "show", "opt", "--yaml"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "profile", "show", "opt", "--yaml"]) == 0
     assert f"workflow: {wf}" in capsys.readouterr().out
 
     # Conversational Supervisor end-to-end (bilingual EN + ZH)
@@ -345,22 +345,34 @@ def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, c
     assert t5["run_status"] == "completed"
 
     # CLI chat single-turn + status + runs
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "chat", "--session", "chat-demo", "-m", "status", "--json"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "chat", "--session", "chat-demo", "-m", "status", "--json"]) == 0
     chat_out = json.loads(capsys.readouterr().out)
     assert chat_out["run_status"] == "completed"
 
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--project", "demo-proj"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "list", "--project", "demo-proj"]) == 0
     runs_out = json.loads(capsys.readouterr().out)
     assert len(runs_out["runs"]) == 1
 
     # CLI start --no-advance + checkpoint + stop
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "opt", "--goal", "CLI smoke", "--no-advance"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "start", "--profile", "opt", "--goal", "CLI smoke", "--no-advance"]) == 0
     started_run = json.loads(capsys.readouterr().out)
     rid = started_run["run_id"]
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "checkpoint", rid, "analysis/design", "--mode", "human", "--when", "after"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "checkpoint", rid, "analysis/design", "--mode", "human", "--when", "after"]) == 0
     cp_out = json.loads(capsys.readouterr().out)
     assert cp_out["checkpoints"]["root/analysis/design"] == {"mode": "human", "when": "after"}
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "stop", rid, "--reason", "smoke done"]) == 0
+    prefix = ["--home", str(state.root), "run"]
+    assert cli.main([*prefix, "pause", rid]) == 0
+    armed = json.loads(capsys.readouterr().out)
+    first = armed["leaves"][0]["path"]
+    assert armed["checkpoints"][first]["mode"] == "human"
+    assert cli.main([*prefix, "advance", rid]) == 0
+    waiting = json.loads(capsys.readouterr().out)
+    assert waiting["status"] == "awaiting_decision" and waiting["pending_decision"]["node"] == first
+    assert cli.main([*prefix, "pause", rid]) == 0
+    assert json.loads(capsys.readouterr().out)["pending_decision"] == waiting["pending_decision"]
+    assert cli.main([*prefix, "show", rid]) == 0
+    assert json.loads(capsys.readouterr().out) == engine.inspect_run(state, rid)
+    assert cli.main(["--home", str(state.root), "run", "stop", rid, "--reason", "smoke done"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "stopped"
 
     # TUI Goal Lock persists durably into the Autopilot Supervisor session & /autopilot command works
@@ -442,9 +454,9 @@ def test_tui_resume_reload_readonly_error_cli_advance_and_supervisor_edge_cases(
     wf = install_flow_workflow(state, tmp_path)
     cfg_file = tmp_path / "adv.yaml"
     cfg_file.write_text(f"project: demo-proj\nworkflow: {wf}\ngoal: Advance smoke\n", encoding="utf-8")
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--human-gate", "flow/map", "--no-advance"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--human-gate", "flow/map", "--no-advance"]) == 0
     rid = json.loads(capsys.readouterr().out)["run_id"]
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", rid]) == 0
+    assert cli.main(["--home", str(state.root), "run", "advance", rid]) == 0
     adv_out = json.loads(capsys.readouterr().out)
     assert adv_out["status"] == "awaiting_decision"
     assert adv_out["pending_decision"]["short_node"] == "flow/map"
@@ -678,11 +690,11 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
             engine.read_run_events(state, run["run_id"], after_seq=bad_args[0], limit=bad_args[1])
 
     # CLI events (JSON envelope & --ndjson) + status --events + --stream stderr separation
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "events", run["run_id"], "--after", "1", "--limit", "3"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "events", run["run_id"], "--after", "1", "--limit", "3"]) == 0
     ev_cli = json.loads(capsys.readouterr().out)
     assert [ev["seq"] for ev in ev_cli["events"]] == [2, 3, 4]
 
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "events", run["run_id"], "--after", "0", "--limit", "2", "--ndjson"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "events", run["run_id"], "--after", "0", "--limit", "2", "--ndjson"]) == 0
     ndjson_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert len(ndjson_lines) == 2
 
@@ -692,7 +704,7 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
         return {p.relative_to(run_dir): (p.stat().st_mtime_ns, p.stat().st_size) for p in run_dir.rglob("*")}
 
     before_status = run_files()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--events", "--events-limit", "4"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run["run_id"], "--events", "--events-limit", "4"]) == 0
     status_ev = json.loads(capsys.readouterr().out)
     assert len(status_ev["events"]) == 4
     assert status_ev["latest_event_seq"] == seqs[-1]
@@ -708,8 +720,7 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
     assert cli.main([
         "--home",
         str(state.root),
-        "workflow",
-        "autopilot",
+        "run",
         "start",
         str(cfg_file),
         "--stream",
@@ -726,8 +737,7 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
     assert cli.main([
         "--home",
         str(state.root),
-        "workflow",
-        "autopilot",
+        "run",
         "start",
         str(cfg_file),
         "--no-advance",
@@ -736,8 +746,7 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
     assert cli.main([
         "--home",
         str(state.root),
-        "workflow",
-        "autopilot",
+        "run",
         "advance",
         no_adv_id,
         "--stream",
@@ -895,7 +904,7 @@ def test_autopilot_stdout_completes_partial_utf8_json_ndjson_and_text(tmp_path, 
 
     def invoke(*args):
         output.clear()
-        argv = ["--home", str(tmp_path), "workflow", "autopilot", *args]
+        argv = ["--home", str(tmp_path), "run", *args]
         with monkeypatch.context() as capture:
             capture.setattr(sys, "stdout", stream)
             status = cli.main(argv) if guarded else autopilot_cli.handle_autopilot(cli.parser().parse_args(argv))
@@ -918,7 +927,7 @@ def test_autopilot_stdout_refuses_unusable_write_count(monkeypatch, capsys, writ
 
     with monkeypatch.context() as capture:
         capture.setattr(sys, "stdout", BadStream())
-        assert cli.main(["workflow", "autopilot", "init"]) == 2
+        assert cli.main(["run", "init"]) == 2
     assert "writing to stdout" in capsys.readouterr().err
 
 
@@ -931,7 +940,7 @@ def test_event_page_preserves_recorded_sequences_and_journal_order(tmp_path: Pat
     entries = [_events.append_event(run_dir, name, {}) for name in ("first", "second", "third", "last")]
 
     def read_page(after: int, limit: int) -> dict:
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "events", run_id,
+        assert cli.main(["--home", str(state.root), "run", "events", run_id,
                          "--after", str(after), "--limit", str(limit)]) == 0
         return json.loads(capsys.readouterr().out)
 
@@ -1221,14 +1230,14 @@ def test_admission_display_cli(tmp_path, admission_display, capsys):
         encoding="utf-8",
     )
     # Default JSON start & status pass `run.admission` through untouched
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file)]) == 0
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file)]) == 0
     assert json.loads(capsys.readouterr().out)["admission"] == sample_admission
 
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_with_admission["run_id"]]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run_with_admission["run_id"]]) == 0
     assert json.loads(capsys.readouterr().out)["admission"] == sample_admission
 
     # Human format for start & status (including status --events --format human)
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--format", "human"]) == 0
     start_human = capsys.readouterr().out
     assert "Admission:" in start_human
     assert "Evidence (1):" in start_human
@@ -1237,7 +1246,7 @@ def test_admission_display_cli(tmp_path, admission_display, capsys):
     assert "remediation: Pass routing.codex_config to opt in explicitly." in start_human
 
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "status", run_with_admission["run_id"], "--events", "--format", "human"
+        "--home", str(state.root), "run", "status", run_with_admission["run_id"], "--events", "--format", "human"
     ]) == 0
     status_human = capsys.readouterr().out
     assert "Admission:" in status_human
@@ -1246,14 +1255,14 @@ def test_admission_display_cli(tmp_path, admission_display, capsys):
     assert "Events (latest seq #" in status_human
 
     # `--stream` human emits Admission to stderr while keeping stdout clean JSON; `--stream --stream-format ndjson` keeps stderr strict NDJSON
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--stream"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--stream"]) == 0
     stream_human_cap = capsys.readouterr()
     assert json.loads(stream_human_cap.out)["admission"] == sample_admission
     assert "Admission:" in stream_human_cap.err and "codex_ambient_provider_ignored" in stream_human_cap.err
     assert "Evidence (1):" in stream_human_cap.err and "joint-score.json (571 B, sha256=4972feddba67)" in stream_human_cap.err
 
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--stream", "--stream-format", "ndjson"
+        "--home", str(state.root), "run", "start", str(cfg_file), "--stream", "--stream-format", "ndjson"
     ]) == 0
     stream_ndjson_cap = capsys.readouterr()
     assert json.loads(stream_ndjson_cap.out)["admission"] == sample_admission
@@ -1263,9 +1272,9 @@ def test_admission_display_cli(tmp_path, admission_display, capsys):
 
     # Legacy run without `admission`: `--format human` and `--stream` emit no Admission section
     current_run_ref["run"] = legacy_run
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_with_admission["run_id"], "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run_with_admission["run_id"], "--format", "human"]) == 0
     assert "Admission:" not in capsys.readouterr().out
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--stream"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--stream"]) == 0
     legacy_stream = capsys.readouterr()
     assert "admission" not in json.loads(legacy_stream.out)
     assert "Admission:" not in legacy_stream.err
@@ -1331,9 +1340,9 @@ def test_cli_failure_exit_codes_stream_error_and_codex_guidance(
 ):
     from ergora.agents.backend_adapters.codex import CodexBackend
 
-    # 1. CodexBackend guidance uses live `ergora tools check` (never stale `tools doctor`)
+    # 1. CodexBackend guidance uses live `ergora doctor --project` (never stale `tools doctor`)
     guidance_text = " ".join(CodexBackend.guidance)
-    assert "ergora tools check PROJECT --probe" in guidance_text
+    assert "ergora doctor --project PROJECT --probe" in guidance_text
     assert "tools doctor" not in guidance_text
 
     # 2. format_stream_event_line projects bounded, ANSI/control-char-sanitized error on failure/expiry events
@@ -1394,37 +1403,37 @@ def test_cli_failure_exit_codes_stream_error_and_codex_guidance(
         active_run["run"] = {**base_run, "status": terminal_status, "stop_reason": f"Terminal {terminal_status}"}
 
         # start (default json) -> exit 1 + valid stdout JSON
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file)]) == 1
+        assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file)]) == 1
         assert json.loads(capsys.readouterr().out)["status"] == terminal_status
 
         # start (--format human) -> exit 1 + human text
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--format", "human"]) == 1
+        assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--format", "human"]) == 1
         assert f"status={terminal_status}" in capsys.readouterr().out
 
         # advance (default json & --format human) -> exit 1 + valid stdout JSON / human text
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", base_run["run_id"]]) == 1
+        assert cli.main(["--home", str(state.root), "run", "advance", base_run["run_id"]]) == 1
         assert json.loads(capsys.readouterr().out)["status"] == terminal_status
 
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", base_run["run_id"], "--format", "human"]) == 1
+        assert cli.main(["--home", str(state.root), "run", "advance", base_run["run_id"], "--format", "human"]) == 1
         assert f"status={terminal_status}" in capsys.readouterr().out
 
         # status -> pure observation, always exit 0 in both json & human formats
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", base_run["run_id"]]) == 0
+        assert cli.main(["--home", str(state.root), "run", "status", base_run["run_id"]]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == terminal_status
 
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", base_run["run_id"], "--format", "human"]) == 0
+        assert cli.main(["--home", str(state.root), "run", "status", base_run["run_id"], "--format", "human"]) == 0
         assert f"status={terminal_status}" in capsys.readouterr().out
 
     # --stream human projects sanitized error to stderr while stdout stays clean JSON; --stream-format ndjson stays strict NDJSON
     active_run["run"] = {**base_run, "status": "failed", "stop_reason": "Leaf map failed: bad routing"}
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_file), "--stream"]) == 1
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--stream"]) == 1
     cap_human = capsys.readouterr()
     assert json.loads(cap_human.out)["status"] == "failed"
     assert "error=workspace routing failed " in cap_human.err
     assert "\x1b" not in cap_human.err
 
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "advance", base_run["run_id"], "--stream", "--stream-format", "ndjson"
+        "--home", str(state.root), "run", "advance", base_run["run_id"], "--stream", "--stream-format", "ndjson"
     ]) == 1
     cap_ndjson = capsys.readouterr()
     assert json.loads(cap_ndjson.out)["status"] == "failed"
@@ -1779,7 +1788,7 @@ def test_required_flow_map_full_contract(tmp_path, flow_map_backend, capsys):
         }),
         encoding="utf-8",
     )
-    rc = cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(cfg_path)])
+    rc = cli.main(["--home", str(state.root), "run", "start", str(cfg_path)])
     assert rc == 1
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["status"] == "failed"
@@ -1994,7 +2003,7 @@ def test_advisory_blocker_handoffs(advisory_run, capsys):
     selected_id = blockers[0]["id"]
     rc = cli.main([
         "--home", str(state.root),
-        "workflow", "autopilot", "decide", run["run_id"], "revise",
+        "run", "decide", run["run_id"], "revise",
         "--decision-id", run["pending_decision"]["decision_id"],
         "--note", "Focus on overlap blocker",
         "--carryover-blocker", selected_id,
@@ -2662,7 +2671,7 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
     run = engine.start_run(state, raw_config=selected, options=engine.StartOptions(review_packet=directory, auto_advance=False))
     file = tmp_path / "review.json"
     file.write_text(json.dumps(config))
-    args = ["--home", str(state.root), "workflow", "autopilot", "start", str(file), "--no-advance", "--repo-view"]
+    args = ["--home", str(state.root), "run", "start", str(file), "--no-advance", "--repo-view"]
     assert cli.main(args) != 0
     assert "requires --review-packet" in capsys.readouterr().err
     assert cli.main([*args, "--review-packet", str(directory)]) == 0
@@ -2696,7 +2705,7 @@ def test_repo_view_packet_head_config_and_cli(tmp_path, capsys):
                     != (repo / "src/train.py").read_bytes()
                 )
     profiles.save_profile(state, "review", config)
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+    assert cli.main(["--home", str(state.root), "run", "start", "--profile", "review",
                      "--repo-view", anchor, "--no-advance"]) == 0
     assert json.loads(capsys.readouterr().out)["initial_context"]["repo_view"]["commit"] == anchor
     other = tmp_path / "unrelated"
@@ -3394,12 +3403,12 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
 def test_autopilot_runs_human_format_and_acceptance_arg_help(tmp_path, capsys):
     parser = cli.parser()
     with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args(["workflow", "autopilot", "start", "--help"])
+        parser.parse_args(["run", "start", "--help"])
     assert exc_info.value.code == 0
     assert "--acceptance-arg=--flag" in capsys.readouterr().out
 
     state, _ = _make_project(tmp_path)
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "list", "--format", "human"]) == 0
     assert "(no autopilot runs)" in capsys.readouterr().out
 
     run = engine.start_run(
@@ -3407,7 +3416,7 @@ def test_autopilot_runs_human_format_and_acceptance_arg_help(tmp_path, capsys):
         raw_config={"project": "demo-proj", "workflow": "evidence-report", "goal": "List human", "auto_accept": True},
         options=engine.StartOptions(auto_advance=False),
     )
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "list", "--format", "human"]) == 0
     out = capsys.readouterr().out
     assert run["run_id"] in out and "workflow=evidence-report" in out and "project=demo-proj" in out
 
@@ -3506,7 +3515,7 @@ def test_contradictory_engineering_approval_fails_acceptance_and_replay(tmp_path
 
 
 def test_start_stream_format_uses_last_option_on_argument_error(capsys):
-    args = ["workflow", "autopilot", "start", "--stream-format", "ndjson", "--stream-format", "human"]
+    args = ["run", "start", "--stream-format", "ndjson", "--stream-format", "human"]
     with pytest.raises(SystemExit) as exc:
         cli.main([*args, "--max-concurrency", "invalid"])
     assert exc.value.code == 2

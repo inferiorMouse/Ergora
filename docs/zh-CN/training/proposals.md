@@ -8,7 +8,7 @@
 
 ## 记忆、Skill 与来源
 
-- 将经核验的项目约定保存为带出处和修订号的记忆。`ergora run agent run --recall QUERY` 会把选中的项目记忆作为可核验观察传入。
+- 将经核验的项目约定保存为带出处和修订号的记忆。`ergora workflow plumbing agent run --recall QUERY` 会把选中的项目记忆作为可核验观察传入。
 - 将操作性知识保存在标准 Skill 目录中。导入候选后，须在固定的 `train / validation / holdout` 切分上评估正确性、报告成本与泛化边界，再显式采用。这只优化文本资产，不更新模型权重。
 - 可为明确的官方文档或论文来源配置有界 URL 观察；内容变化会生成待审阅提案。
 
@@ -31,7 +31,7 @@ JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-eval
 ## 源码锚定流图
 
 ```bash
-ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
+ergora run start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
 配置档选择 `training-optimization-loop`。执行节点追踪算法、依赖和状态生命周期。正式流图端口仍要求两个原始摘要。

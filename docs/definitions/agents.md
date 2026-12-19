@@ -126,7 +126,7 @@ For stored bundles, `show/list/export` checks versioned structure and complete c
 `list --role` can filter historical role tags even after a role leaves the current runtime catalog. `check/import` also enforces the current role and backend contracts, including renewed admission when importing an identical bundle. Workflow `preview` uses current admission for referenced Agents. A successful historical read therefore does not establish current backend availability or execution authority; an exported old bundle may also fail reimport under current rules. To use an alternative tool, publish an explicit new Agent version and a new workflow version referencing it. Existing versions are not modified.
 
 
-After static workflow preview, the console can explicitly save the current root and every Agent/Skill attachment as a complete manifest, or `ergora workflow freeze-manifest` can bind the original preview digest. Formal admission for different backends and writer trust are still checked at task handoff. See [persistent complete bundles](workflows/compose.md#freeze-the-current-preview-into-the-persistent-control-directory).
+After static workflow preview, the console can explicitly save the current root and every Agent/Skill attachment as a complete manifest, or `ergora workflow plumbing freeze-manifest` can bind the original preview digest. Formal admission for different backends and writer trust are still checked at task handoff. See [persistent complete bundles](workflows/compose.md#freeze-the-current-preview-into-the-persistent-control-directory).
 
 Inspect the leaf path and effective binding before calling the prepared input. [Single-leaf calls](workflows/leaf-calls.md)
 

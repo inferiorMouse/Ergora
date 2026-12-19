@@ -17,7 +17,7 @@ Across Ergora, state-changing actions follow one pattern: **preview first, confi
 flowchart LR
   Preview["1. Preview (compute exact SHA-256)"] --> Confirm["2. Explicit Confirm (pass exact digest)"]
   Confirm --> Run["3. Execute under Original ID + Budget"]
-  Run -->|"Success"| Inspect["Read Original Receipt (run graph leaf / archive)"]
+  Run -->|"Success"| Inspect["Read Original Receipt (workflow plumbing graph leaf / archive)"]
   Run -->|"Timeout / Interrupt / Failure"| Recover["Reconcile by Original ID or intent_sha256"]
 ```
 
@@ -29,7 +29,7 @@ In the terminal, `/goal <objective>` drafts a session goal and `/goal confirm` l
 
 When a run times out, crashes, or returns an uncertain external status, Ergora preserves the original task ID, run ID, `intent_sha256`, and saved `runs/` files in `$ERGORA_HOME`.
 
-- **Leaf runs**: Run `ergora run graph leaf PROJECT RUN_ID` offline. Even when `run.status` is `failed`, `run graph leaf` returns exit `0` so you can read `input.available`, `prompt.available`, and `result.available`.
+- **Leaf runs**: Run `ergora workflow plumbing graph leaf PROJECT RUN_ID` offline. Even when `run.status` is `failed`, `workflow plumbing graph leaf` returns exit `0` so you can read `input.available`, `prompt.available`, and `result.available`.
 - **Job and fixed-check recovery** uses the recorded operation ID, provider handle, deadline and cleanup state. Reconcile an unknown submission before sending another request.
 
 ## Offline stack backups

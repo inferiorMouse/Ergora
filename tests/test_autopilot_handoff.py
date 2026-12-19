@@ -1031,7 +1031,7 @@ def test_handoff_cli_uses_recorded_receipts_and_reports_verification_failure(
     run = _run_accepted_proposal(state)
     run_id = run["run_id"]
     dispatched = prompt_log.read_bytes()
-    prefix = ["--home", str(state.root), "workflow", "autopilot", "handoff"]
+    prefix = ["--home", str(state.root), "run", "handoff"]
     capsys.readouterr()
 
     def invoke(*args: str, code: int = 0) -> dict[str, Any]:
@@ -1658,7 +1658,7 @@ def _start_owner_run(
     config["checkpoints"] = {"analysis/design": {"mode": "human", "when": "after"}}
     source = tmp_path / "proposal.json"
     source.write_text(json.dumps(config), encoding="utf-8")
-    arguments = ["--home", str(state.root), "workflow", "autopilot", "start", str(source), "--owner-receipts"]
+    arguments = ["--home", str(state.root), "run", "start", str(source), "--owner-receipts"]
     if not auto_advance:
         arguments.append("--no-advance")
     assert cli.main(arguments) == 0
@@ -1674,7 +1674,7 @@ def test_proposal_cli_keeps_ordinary_run_when_owner_receipts_are_not_requested(t
     source = tmp_path / "proposal.json"
     source.write_text(json.dumps(_training_run_config(auto_accept=True, workflow=workflow)), encoding="utf-8")
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "start", str(source), "--no-advance",
+        "--home", str(state.root), "run", "start", str(source), "--no-advance",
     ]) == 0
     run = json.loads(capsys.readouterr().out)
     run_dir, persisted = _store.load_run_state(state, run["run_id"])
@@ -1790,7 +1790,7 @@ def test_owner_start_rejects_unsupported_selection_before_run_allocation(tmp_pat
     source = tmp_path / "proposal.json"
     source.write_text(json.dumps(config), encoding="utf-8")
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "start", str(source), "--owner-receipts",
+        "--home", str(state.root), "run", "start", str(source), "--owner-receipts",
     ]) == 2
     message = {"version": "workflow not found", "mode": "mode"}.get(invalid, "owner receipts")
     assert message in capsys.readouterr().err.lower()
@@ -1969,7 +1969,7 @@ def test_owner_run_binds_retained_revision_and_acceptance_after_interruption(tmp
     assert engine.read_run_events(state, run_id)["events"]
 
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "handoff", "export", run_id, "--kind", "training-experiment",
+        "--home", str(state.root), "run", "handoff", "export", run_id, "--kind", "training-experiment",
     ]) == 0
     exported = json.loads(capsys.readouterr().out)
     assert exported["owner_head_sha256"] == canonical_sha256(receipts)
@@ -2386,7 +2386,7 @@ def test_autopilot_leaves_share_frozen_attachments_after_reopen(tmp_path, monkey
     evidence = tmp_path / "metrics.txt"
     metrics = b"frozen metric\r\n" * 2048  # Spans multiple read pages.
     evidence.write_bytes(metrics)
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "panel",
+    assert cli.main(["--home", str(state.root), "run", "start", "--profile", "panel",
                      "--no-advance", "--evidence-file", str(evidence)]) == 0
     opening, = engine.list_runs(state)
     run_id = opening["run_id"]
@@ -2706,7 +2706,7 @@ def test_owner_receipts_follow_the_resolved_workflow(tmp_path, monkeypatch, caps
     config["budget"]["max_concurrency"] = 2
     source = tmp_path / "workflow.json"
     source.write_text(json.dumps(config), encoding="utf-8")
-    arguments = ["--home", str(state.root), "workflow", "autopilot"]
+    arguments = ["--home", str(state.root), "run"]
 
     def run_cli(*command):
         assert cli.main([*arguments, *command]) == 0
@@ -3561,7 +3561,7 @@ print(json.dumps(dict(type="result", structured_output=result, is_error=False)))
         assert len(raw) < 128 * 1024
         logging.getLogger(__name__).info("handoff values=%d bytes=%d", _json_values(json.loads(raw)), len(raw))
     capsys.readouterr()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run_id]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == terminal["status"]
 
 
@@ -3722,7 +3722,7 @@ def test_engineering_review_ledger_adjudication_across_candidates(review_ledger_
     summary = autopilot_cli.format_run_human(first, state=state)
     assert real in summary and disputed in summary
     item = {"finding_id": disputed, "disposition": "dismissed", "reason": "Caller checks sign", "evidence_ref": "caller.py:1"}
-    command = ["--home", str(state.root), "workflow", "autopilot", "decide", run_id, "approve", "--decision-id", decision]
+    command = ["--home", str(state.root), "run", "decide", run_id, "approve", "--decision-id", decision]
     capsys.readouterr()
     assert cli.main([*command, "--adjudicate", json.dumps(item)]) == 0
     accepted = json.loads(capsys.readouterr().out)
@@ -3795,7 +3795,7 @@ def test_engineering_review_ledger_rejects_malformed_plans(review_ledger_candida
     for plan in ([None], {"event": "decision_recorded"}, [{}], [{"event": 1}]):
         mutate_run(state, run_id, lambda doc, value=plan: doc["decision_history"][-1].update(planned_events=value))
         capsys.readouterr()
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id, "--format", "human"]) == 0
+        assert cli.main(["--home", str(state.root), "run", "status", run_id, "--format", "human"]) == 0
         summary = capsys.readouterr().out
         assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
         assert "Reject empty batch" in summary
@@ -3810,7 +3810,7 @@ def test_engineering_review_ledger_status_missing_binding(review_ledger_candidat
     run_id = start(1, None, "open")["run_id"]
     mutate_run(state, run_id, lambda doc: doc["node_states"]["root/correctness"].pop(field))
     capsys.readouterr()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id, "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run_id, "--format", "human"]) == 0
     summary = capsys.readouterr().out
     assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
     assert "Reject empty batch" in summary
@@ -3988,7 +3988,7 @@ def test_engineering_review_ledger_status_preserves_linked_scope(
     other.hardlink_to(scope)
     before = set(scope.parent.iterdir())
     capsys.readouterr()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run_id, "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run_id, "--format", "human"]) == 0
     summary = capsys.readouterr().out
     assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
     assert "Reject empty batch" in summary
@@ -4066,7 +4066,7 @@ def test_engineering_review_ledger_rejects_changed_findings(review_ledger_candid
     directory = _store.run_dir(state, run["run_id"])
     _store.save_run_state(directory, run)
     capsys.readouterr()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "status", run["run_id"], "--format", "human"]) == 0
     summary = capsys.readouterr().out
     assert "Warning: unverified review ledger" in summary and "finding_id=" not in summary
     assert "Reject empty batch" in summary and "Reject negative size" in summary

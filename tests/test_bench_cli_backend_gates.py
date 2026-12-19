@@ -420,10 +420,10 @@ def test_antigravity_invalid_effort_rejected_at_first_admission_gate(tmp_path, m
 @pytest.mark.parametrize(
     "argv, option",
     [
-        (["run", "agent", "run", "--help"], "--prompt FILE"),
-        (["run", "agent", "continue", "--help"], "--prompt FILE"),
-        (["workflow", "prepare", "--help"], "--task FILE"),
-        (["workflow", "prepare-from-manifest", "--help"], "--task FILE"),
+        (["workflow", "plumbing", "agent", "run", "--help"], "--prompt FILE"),
+        (["workflow", "plumbing", "agent", "continue", "--help"], "--prompt FILE"),
+        (["workflow", "plumbing", "prepare", "--help"], "--task FILE"),
+        (["workflow", "plumbing", "prepare-from-manifest", "--help"], "--task FILE"),
     ],
 )
 def test_cli_prompt_and_task_help_explicitly_document_file_path(capsys, argv, option):
@@ -438,12 +438,12 @@ def test_cli_prompt_and_task_help_explicitly_document_file_path(capsys, argv, op
 @pytest.mark.parametrize(
     "make_argv, option",
     [
-        (lambda home, bad: ["--home", str(home), "run", "agent", "run", "demo", "inspector", "--prompt", bad], "--prompt"),
+        (lambda home, bad: ["--home", str(home), "workflow", "plumbing", "agent", "run", "demo", "inspector", "--prompt", bad], "--prompt"),
         (
             lambda home, bad: [
                 "--home",
                 str(home),
-                "run", "agent",
+                "workflow", "plumbing", "agent",
                 "continue",
                 "demo",
                 "sess-1",
@@ -462,8 +462,7 @@ def test_cli_prompt_and_task_help_explicitly_document_file_path(capsys, argv, op
             lambda home, bad: [
                 "--home",
                 str(home),
-                "workflow",
-                "prepare",
+                "workflow", "plumbing", "prepare",
                 "wf",
                 "1.0.0",
                 "root/leaf",
@@ -482,8 +481,7 @@ def test_cli_prompt_and_task_help_explicitly_document_file_path(capsys, argv, op
             lambda home, bad: [
                 "--home",
                 str(home),
-                "workflow",
-                "prepare-from-manifest",
+                "workflow", "plumbing", "prepare-from-manifest",
                 str(home / "manifest"),
                 "root/leaf",
                 "--task",

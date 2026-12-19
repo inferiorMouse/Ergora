@@ -7,9 +7,9 @@ English · [简体中文](../../zh-CN/definitions/workflows/leaf-calls.md) · [D
 Use an exact instance path to prepare an independently verifiable input bundle. First complete the [kernel-delivery dependency imports](compose.md#run-the-example). Run these commands from the source checkout containing [the illustrative grant](../../../examples/composition/preview-grant.json), or replace that grant path with your own explicitly reviewed file. Create your UTF-8 task file `review-task.txt`, then run:
 
 ```bash
-ergora workflow prepare kernel-delivery 1.0.0 root/review/structure/review --grant examples/composition/preview-grant.json --task review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
-ergora workflow verify-input ./prepared-review
-ergora workflow verify-input ./prepared-review --material
+ergora workflow plumbing prepare kernel-delivery 1.0.0 root/review/structure/review --grant examples/composition/preview-grant.json --task review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
+ergora workflow plumbing verify-input ./prepared-review
+ergora workflow plumbing verify-input ./prepared-review --material
 ```
 
 Preparation still checks current Agent admission. It neither calls models, executes predecessors/ports nor approves workflows. Operators explicitly supply the task; to send execution results to a reviewer, for example, supply the corresponding task materials yourself rather than treating this bundle as verified automatic data flow.
@@ -25,11 +25,11 @@ Input metadata uses [composition-input v1](../../../src/ergora/data/schemas/comp
 First [register the project](../../projects/registration.md) and install/authenticate the selected [Agent CLI](../../agents/configuration.md#install-and-authenticate-agent-clis). `prepared-review` is the complete input bundle prepared above:
 
 ```bash
-ergora workflow run-input my-project ./prepared-review
-ergora workflow run-input my-project ./prepared-review --backend codex --backend-reason "Selected Codex for this call" --codex-config /PATH/TO/codex.toml --inactivity-timeout 900
-ergora workflow run-input my-project ./prepared-review --backend claude-code
-ergora run agent runs my-project
-ergora run agent output my-project RUN_ID
+ergora workflow plumbing run-input my-project ./prepared-review
+ergora workflow plumbing run-input my-project ./prepared-review --backend codex --backend-reason "Selected Codex for this call" --codex-config /PATH/TO/codex.toml --inactivity-timeout 900
+ergora workflow plumbing run-input my-project ./prepared-review --backend claude-code
+ergora workflow plumbing agent runs my-project
+ergora workflow plumbing agent output my-project RUN_ID
 ```
 
 The exact leaf definition supplies the default backend; `--backend` and `--model` override this call only. Choose a model again when switching backends rather than retaining another backend's model name. Prefer different execution/review backends; when Claude is unavailable, explicitly select Codex/ChatGPT and record why with `--backend-reason`. Failure does not silently retry another backend. Exit 0 means success, 1 means model failure, timeout, startup configuration or structural error, and 2 means input-bundle or mode-admission error.
@@ -44,21 +44,21 @@ In `text-only` mode, complete ancestor instructions, context, Skill `SKILL.md` b
 
 Text-only runs use a new empty cwd, native CLI rule/tool-disabling options and independent sessions. These constrain model tools without providing OS/network isolation; they do not isolate user processes or model-service communication itself. Backends lacking required options fail explicitly. Codex restricted calls always pass `--ignore-user-config`, so custom `model_provider` environments must pass explicit inference routing through `--codex-config`: only model, provider, reasoning effort, `model_context_window`, service tier, and provider transport fields (including `base_url`, `wire_api`, `supports_websockets`, and credential environment-variable references) are consumed. Tool, MCP, Skill, approval and sandbox settings there do not override this mode. Omit the file when using native Codex login; Claude uses native authentication or corresponding environment variables. Do not put credentials in definitions or task bodies.
 
-Each run saves a completely verified input copy, complete prompt, actual argv, stdout/stderr and structured results under State's `runs/`, reusing existing Agent run lists/output and complete backups. Records bind input digest, project revision, requested/actual binding and override reasons. Run lists include only resource identities/provenance; inspect complete bodies as needed against the returned `input_path` with `ergora workflow verify-input --material`. Read the returned `result` file for `summary` and `artifacts.response`; reviewers additionally provide `approve/request-changes`. Process success and review approval are evaluated separately.
+Each run saves a completely verified input copy, complete prompt, actual argv, stdout/stderr and structured results under State's `runs/`, reusing existing Agent run lists/output and complete backups. Records bind input digest, project revision, requested/actual binding and override reasons. Run lists include only resource identities/provenance; inspect complete bodies as needed against the returned `input_path` with `ergora workflow plumbing verify-input --material`. Read the returned `result` file for `summary` and `artifacts.response`; reviewers additionally provide `approve/request-changes`. Process success and review approval are evaluated separately.
 
 Operators supply single-leaf tasks; graph predecessors and ports do not execute. The original input remains `execution_authorized: false`, and this call creates no formal candidate/approval. Formal serial/parallel scheduling, candidates and approvals use the [formal review](https://github.com/inferiorMouse/Ergora/blob/1dc652ec/docs/definitions/workflows/contracts.md#data-ports-for-formal-read-only-review) and [work-unit](https://github.com/inferiorMouse/Ergora/blob/1dc652ec/docs/definitions/workflows/contracts.md#specialist-writers-and-original-work-units) contracts.
 
 ## Read an original composition run by exact ID
 
-`agent runs` lists only the latest 100 records; `agent output` provides bounded stdout/stderr. To obtain an original composition run's complete input and structured result, use its exact ID:
+`ergora workflow plumbing agent runs` lists only the latest 100 records; `ergora workflow plumbing agent output` provides bounded stdout/stderr. To obtain an original composition run's complete input and structured result, use its exact ID:
 
 ```bash
-ergora run graph leaf my-project RUN_ID > ./original-run.json
-ergora --home /path/to/control-directory run graph leaf my-project RUN_ID \
+ergora workflow plumbing graph leaf my-project RUN_ID > ./original-run.json
+ergora --home /path/to/control-directory workflow plumbing graph leaf my-project RUN_ID \
   --max-result-bytes 16777216 > ./original-run.json
 ```
 
-This reads the original record by project/ID and the complete input, invocation prompt and result in its original `runs/` slot under the current control directory. It requires no source repository, backend program, authentication or network. After copying the complete control directory, historical metadata's absolute paths remain unchanged, while reading uses the original slot under the new directory. Do not copy only the database and discard run files. Ordinary old `agent run` still uses `agent output`; this complete reader targets original composition runs such as `ergora workflow run-input`.
+This reads the original record by project/ID and the complete input, invocation prompt and result in its original `runs/` slot under the current control directory. It requires no source repository, backend program, authentication or network. After copying the complete control directory, historical metadata's absolute paths remain unchanged, while reading uses the original slot under the new directory. Do not copy only the database and discard run files. Ordinary old `ergora workflow plumbing agent run` still uses `ergora workflow plumbing agent output`; this complete reader targets original composition runs such as `ergora workflow plumbing run-input`.
 
 Returned `run` preserves original status and actual backend/reason. `input.available` verifies complete input against its original digest/request/prompt identity; `prompt.available` independently verifies the original invocation prompt's SHA/byte count against its record. When input is also verifiable, the frozen prompt is compared byte for byte and `prompt.input_compared: true` is set. Unverifiable input leaves this false without preventing preservation of invocation-prompt identity that still matches its record. `result.available` verifies the complete original result SHA and reads its JSON, placing the body in `result.document` without truncating it to a stdout preview. Default result capacity is 8,388,608B; excess explicitly reports unverifiable and can be reread with a larger positive integer capacity. Original saved content remains unchanged.
 
@@ -73,10 +73,10 @@ Original invocation prompts come from shared backend storage at `protocol/prompt
 Before actually invoking a model, check the same input, backend and mode:
 
 ```bash
-ergora workflow check-input my-project ./prepared-review
-ergora workflow check-input my-project ./prepared-review --mode task-mcp --backend codex
-ergora workflow check-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
-ergora workflow check-input my-project ./prepared-review --mode task-mcp --backend claude-code --backend-reason "Independent review backend"
+ergora workflow plumbing check-input my-project ./prepared-review
+ergora workflow plumbing check-input my-project ./prepared-review --mode task-mcp --backend codex
+ergora workflow plumbing check-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
+ergora workflow plumbing check-input my-project ./prepared-review --mode task-mcp --backend claude-code --backend-reason "Independent review backend"
 ```
 
 This command shares current admission with `run-input`. The result's `policy.permission_ceilings` lists the complete structural permission chain from supplied grant through root to leaf; `requested_permissions` is the leaf request, and `context.resources` retains every ancestor/self resource source. Read paths are permission ceilings; listing workspace does not automatically supply project-file tools. Support for complete inline materials and fixed attachments is displayed separately; text-only does not claim readable attachments.
@@ -93,8 +93,8 @@ On Linux/WSL2, install the optional dependency in the same Python environment th
 
 ```bash
 python -m pip install '.[task-mcp]'
-ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
-ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend claude-code
+ergora workflow plumbing run-input my-project ./prepared-review --mode task-mcp --backend codex --codex-config /PATH/TO/codex.toml
+ergora workflow plumbing run-input my-project ./prepared-review --mode task-mcp --backend claude-code
 ```
 
 This mode retains complete inlining of ancestor instructions, context and Skill guidance, additionally providing the model with the `ergora_task` service's `list` and `read` tools. Use `list` to inspect virtual URIs, then `read` for this leaf's and all structural ancestors' declared materials/Skill attachments. Ordinary bodies expose only declared files; Skills expose their complete frozen directories. Sibling templates, undeclared neighboring files, the entire input asset library and live project files remain unavailable. Materials do not execute as programs; writes, shell and arbitrary network origins are still refused before invocation.

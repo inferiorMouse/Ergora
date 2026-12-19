@@ -63,9 +63,10 @@ def test_preset_controls_and_portable_commands(catalog):
     cards = skills.metadata(skill)["optional_references"]
     assert cards and all((skill / path).is_file() for path in cards)
     parser = cli.parser()
-    for command in ("check DIR --material", "preview ID VERSION --grant GRANT",
-                    "lock ID VERSION --grant GRANT -o LOCK", "sync LOCK --check"):
-        assert parser.parse_args(["workflow", *command.split()]).operation == command.split()[0]
+    for command in ("plumbing check DIR --material", "preview ID VERSION --grant GRANT",
+                    "plumbing lock ID VERSION --grant GRANT -o LOCK", "plumbing sync LOCK --check"):
+        assert f"ergora workflow {command}" in (skill / "references/packaging.md").read_text(encoding="utf-8")
+        assert parser.parse_args(["workflow", *command.split()]).operation == command.removeprefix("plumbing ").split()[0]
 
 
 def test_graph_stale_pin():

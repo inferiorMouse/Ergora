@@ -8,7 +8,7 @@ Preserve the frozen manifest, leaf inputs, original results and actual backend r
 
 ## Memory, Skills and sources
 
-- Save verified project conventions as memory with provenance and revisions. `ergora run agent run --recall QUERY` passes selected project memories as checkable observations.
+- Save verified project conventions as memory with provenance and revisions. `ergora workflow plumbing agent run --recall QUERY` passes selected project memories as checkable observations.
 - Save operational knowledge in standard Skill directories. Evaluate candidate Skills on fixed train / validation / holdout splits, checking correctness, reported costs and generalization limits before explicit adoption. This optimizes text assets, without updating model weights.
 - Configure bounded URL observations for explicit official documentation/paper sources. Changes generate proposals awaiting review.
 
@@ -31,7 +31,7 @@ For each intervention, record its source or measurement evidence, invariants, bu
 ## Source-anchored flow maps
 
 ```bash
-ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
+ergora run start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
 Select `training-optimization-loop` in the profile. The executor traces algorithm, dependencies and state lifetimes. A formal map port still requires both original digests.

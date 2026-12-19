@@ -37,7 +37,7 @@ Use this guide to diagnose installation and runtime failures in Ergora `0.2.0`.
 - **Fix**: Pass `--max-prompt-bytes 65536`:
 
 ```bash
-ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
+ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/map \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536
 ```
 
@@ -45,13 +45,13 @@ ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/map \
 
 - **Symptom**: Ergora rejects `--preview-sha256` or `--input-digest` after you edit `grant.json` or `task.json`.
 - **Cause**: Ergora pins every state-changing step to the exact content hash from the previous preview or prepare step to block silent drift.
-- **Fix**: Rerun `workflow preview` (then refresh `PREVIEW_SHA`) or rerun `workflow prepare-from-manifest` (then refresh `INPUT_DIGEST`).
+- **Fix**: Rerun `workflow preview` (then refresh `PREVIEW_SHA`) or rerun `workflow plumbing prepare-from-manifest` (then refresh `INPUT_DIGEST`).
 
 ### Default Codex route fails while explicit provider config works
 
-- **Symptom**: `ergora workflow run-input` fails with a routing or authentication error using default Codex login, even though `check-input` passed.
+- **Symptom**: `ergora workflow plumbing run-input` fails with a routing or authentication error using default Codex login, even though `check-input` passed.
 - **Cause**: `check-input` checks static contracts and permissions offline without contacting the model provider. Some environments require an explicit provider TOML config instead of default workspace routing.
-- **Fix**: Inspect the failed run offline with `ergora run graph leaf demo-opt "$RUN_ID"` (the reader returns exit `0` with `run.status: "failed"`, `input.available: true`, `result.available: false`), then rerun with `--codex-config "$CODEX_CONFIG"` pointing to your private provider TOML file.
+- **Fix**: Inspect the failed run offline with `ergora workflow plumbing graph leaf demo-opt "$RUN_ID"` (the reader returns exit `0` with `run.status: "failed"`, `input.available: true`, `result.available: false`), then rerun with `--codex-config "$CODEX_CONFIG"` pointing to your private provider TOML file.
 
 ## 3. State Backup and Upgrade Issues
 

@@ -254,7 +254,7 @@ def test_diverged_comparison_cli_and_existing_destination(tmp_path, comparison):
     repo, _, options = make_packet_source(tmp_path)
     dest = tmp_path / "result"
     flag = "--output-dir" if comparison == "base" else "--directory"
-    args = ["run", "review", "plan", str(repo), "--repository-id", "project", "--base", options["base"][:9],
+    args = ["review", "plan", str(repo), "--repository-id", "project", "--base", options["base"][:9],
             "--head", options["head"][:8], "--comparison", comparison, flag, str(dest)]
     assert cli.main(args) == 0
     raw = (dest / "plan.json").read_bytes()
@@ -466,18 +466,18 @@ def test_only_interactive_planning_resolves_local_refs_and_rejects_ambiguity(tmp
     git(repo, "branch", "target", base)
     head = _snapshot(repo, {"api.py": "pass\n"})
     args = [str(repo), "--repository-id", "local", "--base", "target", "--head", "HEAD", "--directory"]
-    assert cli.main(["run", "review", "plan", *args, str(tmp_path / "plan")]) == 0
+    assert cli.main(["review", "plan", *args, str(tmp_path / "plan")]) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert (receipt["base"], receipt["head"]) == (base, head)
     args[4] = base
-    assert cli.main(["run", "review", "prepare", *args, str(tmp_path / "packet"),
+    assert cli.main(["review", "prepare", *args, str(tmp_path / "packet"),
                      "--requirements", str(repo / "README")]) == 2
     assert "hexadecimal" in capsys.readouterr().err
     git(repo, "tag", "target", head)
     git(repo, "config", "core.warnAmbiguousRefs", "false")
     for ref in ("target", "missing"):
         args[4] = ref
-        assert cli.main(["run", "review", "plan", *args, str(tmp_path / "bad")]) == 2
+        assert cli.main(["review", "plan", *args, str(tmp_path / "bad")]) == 2
         assert not (tmp_path / "bad").exists()
 
 

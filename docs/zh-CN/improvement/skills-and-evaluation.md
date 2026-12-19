@@ -13,10 +13,10 @@ ergora project skill import my-project ./my-skill
 ergora project skill list my-project
 # 修改独立来源目录，再导入候选
 ergora project skill import my-project ./my-skill --hypothesis '一个可检验的改进假设'
-ergora run evaluation register my-project evaluation.json
-ergora run evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation compare my-project BASELINE_RUN_ID CANDIDATE_RUN_ID
+ergora workflow plumbing evaluation register my-project evaluation.json
+ergora workflow plumbing evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation compare my-project BASELINE_RUN_ID CANDIDATE_RUN_ID
 ergora project skill adopt my-project --baseline-run BASELINE_RUN_ID --candidate-run CANDIDATE_RUN_ID --revision 1 --reason '已审阅实际证据'
 ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 --reason '记录回退原因'
 ```
@@ -65,7 +65,7 @@ ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 -
 
 完整套件运行会在 `suite.json` 中归档冻结的清单。子集运行会按登记顺序归档所选用例，并在快照中标记 `partial: true` 以及完整的已登记 `suite_digest`。快照记录批次输入；提前终止可能导致部分已选用例未进入执行。运行记录会列出实际尝试过的用例及其结果。
 
-比较与采用会读取完整套件快照以及每个已完成用例保存的评价器请求与响应，逐项核对顺序、划分、Skill、用例输入、分数、正确性与成本。同一批次使用统一的请求格式：带预算的请求必须携带原始成本余额，早于预算信封格式的旧批次则沿用其记录的批次上限。当前运行会以 SHA-256 绑定精确的请求和响应字节。如果某次已完成评价的证据不一致，比较操作会扣留采用资格、将该评价排除在成本小计之外并报告覆盖不完整；其保存的记录仍可通过 `evaluation show` 查看。复核绝不会再次调用评价器。
+比较与采用会读取完整套件快照以及每个已完成用例保存的评价器请求与响应，逐项核对顺序、划分、Skill、用例输入、分数、正确性与成本。同一批次使用统一的请求格式：带预算的请求必须携带原始成本余额，早于预算信封格式的旧批次则沿用其记录的批次上限。当前运行会以 SHA-256 绑定精确的请求和响应字节。如果某次已完成评价的证据不一致，比较操作会扣留采用资格、将该评价排除在成本小计之外并报告覆盖不完整；其保存的记录仍可通过 `ergora workflow plumbing evaluation show` 查看。复核绝不会再次调用评价器。
 
 成本来自工具上报。当每个已进入执行的操作都上报了已知成本且总和可表示时，`reported_cost_complete` 为 `true`。带有已知成本的合法 `unevaluable` 结果会全额计入。显式的 `null` 会让 `reported_cost` 停留在已接受的小计并将完整性置为 `false`。缺少该字段的历史记录保留原始数据，其完整性为未记录。比较与采用保持原有的质量门禁。
 
@@ -93,7 +93,7 @@ ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 -
 ### 在后续工具调用中使用
 
 ```bash
-ergora run agent run my-project implementer --prompt task.md --skill my-skill --recall '相关项目约定'
+ergora workflow plumbing agent run my-project implementer --prompt task.md --skill my-skill --recall '相关项目约定'
 ergora project skill export my-project ADOPTED_DIGEST ./export/my-skill
 ```
 

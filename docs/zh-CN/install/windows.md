@@ -98,22 +98,22 @@ Ergora 优先匹配 `.exe`，并显式拒绝 Agent 与评价器的 `.cmd`/`.bat`
 git init "$HOME\source\my-project"
 ergora project add my-project --repo "$HOME\source\my-project"
 ergora workflow install-preset engineering-review
-ergora tools check my-project
+ergora doctor --project my-project
 ergora ui web
 ```
 
-在 Web 控制台按角色选择工具、保存带来源记忆、导入 Skill 或编辑模板工作单元，页面与 CLI 共用状态。绑定修改中的修订号以 `ergora project show my-project` 返回的实际值为准：
+在 Web 控制台按角色选择工具、保存带来源记忆、导入 Skill 或编辑模板工作单元，页面与 CLI 共用状态。绑定修改中的修订号以 `ergora project show my-project --raw` 返回的实际值为准：
 
 ```powershell
 '{"tool":"codex"}' | Set-Content -Encoding UTF8 reviewer.json
 'Review the repository and summarize risks.' | Set-Content -Encoding UTF8 review-request.md
-ergora project show my-project
+ergora project show my-project --raw
 ergora project bind my-project reviewer --binding reviewer.json --revision 1
-ergora run agent run my-project reviewer --prompt review-request.md --timeout 300
-ergora run agent runs my-project
+ergora workflow plumbing agent run my-project reviewer --prompt review-request.md --timeout 300
+ergora workflow plumbing agent runs my-project
 ```
 
-成功的 `agent run` 表明所选后端完成了一次已认证的模型调用。在[本地控制台](../operations/console.md)查看原结果，再单独评价候选。
+成功的 `ergora workflow plumbing agent run` 表明所选后端完成了一次已认证的模型调用。在[本地控制台](../operations/console.md)查看原结果，再单独评价候选。
 
 Windows 上命令与资料抓取使用 Job Object 管理生命周期：超时、取消或控制器关闭会终止其本地子进程，但不会限制该用户的文件/网络访问，也不为每个 Agent 提供安全沙箱；远端 API 请求与外部算力取消仍由对应服务负责。请以普通用户身份运行可信项目；前台 CLI 任务用 Ctrl+C 取消，资料观察也可在页面请求取消并核对终态。
 
@@ -122,7 +122,7 @@ Windows 上命令与资料抓取使用 Job Object 管理生命周期：超时、
 将发送方导出的 ZIP 与通过独立渠道取得的预期 SHA 保存至本机，在 PowerShell 中运行：
 
 ```powershell
-ergora run handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
+ergora workflow plumbing handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
 ```
 
 基础安装即可离线核包，无需启动控制台、Temporal 或模型，也不解压或执行材料。`verified` 仅证明包字节符合声明的合同/回执/材料关系，不认证来源也不推断执行成功，原取消结果保持不变；包自带摘要不证明来源，候选代码与原历史须另行核查。格式、限额与 Linux 侧收集见[收集与离线核对交接包](../development/evidence-and-export.md#离线收集与验证交接包)。

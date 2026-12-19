@@ -66,10 +66,10 @@ def test_review_hotspots_cli_reads_the_exact_packet(source, tmp_path, capsys):
     receipt = review_packets.prepare(repository, destination=packet, **dict[str, Any](options, head=candidate))
     original = (packet / "packet.json").read_bytes()
 
-    command = ["run", "review", "hotspots", str(packet), "--sha256"]
+    command = ["review", "hotspots", str(packet), "--sha256"]
     assert cli.main([*command, receipt["packet_sha256"]]) == 0
     output = capsys.readouterr().out
-    assert cli.main(["run", "review", "hotspots", str(packet / "packet.json")]) == 0
+    assert cli.main(["review", "hotspots", str(packet / "packet.json")]) == 0
     assert capsys.readouterr().out == output
     report = json.loads(output)
     assert len(output.encode("utf-8")) <= 2048
@@ -219,10 +219,10 @@ def hotspot_workflow(source, restricted_input, tmp_path):
     prefix = ["--home", str(state.root)]
     inputs = tmp_path / "inputs.json"
     inputs.write_text(json.dumps({"request": request}), encoding="utf-8")
-    dispatch = [*prefix, "workflow", "run", "demo", str(manifest), "--manifest-digest", frozen["digest"],
+    dispatch = [*prefix, "workflow", "plumbing", "run", "demo", str(manifest), "--manifest-digest", frozen["digest"],
                 "--max-prompt-bytes", "100000"]
     dispatch.extend(["--inputs", str(inputs)])
-    inspect = [*prefix, "run", "graph", "inspect", "demo", "--manifest-digest", frozen["digest"]]
+    inspect = [*prefix, "workflow", "plumbing", "graph", "inspect", "demo", "--manifest-digest", frozen["digest"]]
     return state, packet, request, base, draft, grant, dispatch, inspect
 
 
@@ -230,7 +230,7 @@ def hotspot_workflow(source, restricted_input, tmp_path):
 def test_review_hotspots_workflow_run_and_original_readback(hotspot_workflow, tmp_path, monkeypatch, capsys):
     state, packet, request, base, draft, grant, dispatch, inspect = hotspot_workflow
     original = (packet / "packet.json").read_bytes()
-    assert cli.main(["run", "review", "hotspots", str(packet), "--sha256", request["packet_sha256"]]) == 0
+    assert cli.main(["review", "hotspots", str(packet), "--sha256", request["packet_sha256"]]) == 0
     report = json.loads(capsys.readouterr().out)
 
     prefix = dispatch[:2]
@@ -255,7 +255,7 @@ def test_review_hotspots_workflow_run_and_original_readback(hotspot_workflow, tm
     duplicate_frozen = workflows.prepare_manifest(state.root, duplicate["id"], duplicate["version"], grant, duplicate_manifest)
     duplicates = tmp_path / "duplicates.json"
     duplicates.write_text(json.dumps({"request": request, "alias": {**request, "directory": str(packet)}}), encoding="utf-8")
-    assert cli.main([*prefix, "workflow", "run", "demo", str(duplicate_manifest),
+    assert cli.main([*prefix, "workflow", "plumbing", "run", "demo", str(duplicate_manifest),
                      "--manifest-digest", duplicate_frozen["digest"], "--max-prompt-bytes", "100000",
                      "--inputs", str(duplicates), "--directory", str(blocked), *allow]) == 2
     assert "only one instance" in capsys.readouterr().err
@@ -445,7 +445,7 @@ def test_source_bound_domain_input_preserves_complete_material_and_frozen_ancest
     assert any(source["instance"] == "root" for resource in leaf["resources"] for source in resource["sources"])
     monkeypatch.setenv("PATH", "")
     unused_home = tmp_path / "unused-home"
-    assert cli.main(["--home", str(unused_home), "run", "review", "verify-input", str(packet), "--source-kind", "local",
+    assert cli.main(["--home", str(unused_home), "review", "manual", "verify-input", str(packet), "--source-kind", "local",
         "--source-sha256", receipt["packet_sha256"], "--input", str(destination),
         "--input-digest", selected["input_digest"], "--manifest-digest", manifest["digest"]]) == 0
     assert json.loads(capsys.readouterr().out)["input_digest"] == selected["input_digest"] and not unused_home.exists()
@@ -462,6 +462,11 @@ def test_source_bound_domain_input_preserves_complete_material_and_frozen_ancest
     request.write_text("A different original requirement.", encoding="utf-8")
     other = tmp_path / "other-packet"
     other_receipt = review_packets.prepare(repository, destination=other, **dict[str, Any](options, requirements=request))
+    assert cli.main(["--home", str(unused_home), "review", "manual", "run-input", "demo", str(other),
+                     "--source-kind", "local", "--source-sha256", other_receipt["packet_sha256"],
+                     "--manifest-digest", manifest["digest"], "--input", str(destination),
+                     "--input-digest", selected["input_digest"]]) == 2
+    assert "complete selected source or manifest identity" in capsys.readouterr().err and not unused_home.exists()
     with pytest.raises(ValueError, match="complete selected source or manifest identity"):
         review_requests.verify(destination, input_digest=selected["input_digest"], source=other,
             source_kind="local", source_sha256=other_receipt["packet_sha256"], manifest_digest=manifest["digest"])
@@ -679,7 +684,7 @@ def test_complete_review_report_retains_each_original_and_minority_without_redis
             assert original["input"]["composition"] == observed["manifest"]["composition"]
             assert original["result"]["document"]["summary"] == branch["instance"]
         mapping = _save_json(tmp_path / "runs.json", options["runs"])
-        argv = ["--home", str(state.root), "run", "review", "report", "demo", str(packet), "--source-kind", "local",
+        argv = ["--home", str(state.root), "review", "report", "demo", str(packet), "--source-kind", "local",
                 "--source-sha256", options["source_sha256"], "--manifest", str(options["manifest"]),
                 "--manifest-digest", options["manifest_digest"], "--runs", str(mapping)]
         assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out) == observed
@@ -714,7 +719,7 @@ def _finding_manifests(tmp_path, call, review_manifest, same_agent):
     def prepare(name, **options):
         workflow = {**workflow_fixture.definition(name, [{**node, **options}]), "limits": limits}
         call("workflow", "import", workflow_fixture.write_bundle(tmp_path / "validator-workflow", workflow))
-        return call("workflow", "prepare-manifest", name, "1.0.0", "--grant", grant_path, "--directory", tmp_path / name)
+        return call("workflow", "plumbing", "prepare-manifest", name, "1.0.0", "--grant", grant_path, "--directory", tmp_path / name)
 
     validator = prepare("finding-validation", role="inspector")
     if same_agent:
@@ -740,7 +745,7 @@ def _cpu_verdict(packet, line):
 
 def _prepare_inspector(call, tmp_path, variant, scope, validator, target, material):
     destination = tmp_path / "prepared-validator"
-    args = ["run", "review", "prepare-finding", "demo", *scope, "--validator-manifest", validator["path"],
+    args = ["review", "manual", "prepare-finding", "demo", *scope, "--validator-manifest", validator["path"],
             "--validator-manifest-digest", validator["digest"], "--directory", destination, "--max-prompt-bytes", 1000000,
             "--finding"]
     selector = {key: target[key] for key in ("instance", "run_id", "result_sha256", "response_span")}
@@ -755,7 +760,7 @@ def _prepare_inspector(call, tmp_path, variant, scope, validator, target, materi
         # Bypass preparation to verify that report readback independently rejects the same reviewer.
         task = tmp_path / "same-recipe-task.json"
         task.write_bytes(review_requests._finding_task(material, target, validator["digest"]))
-        forced = call("workflow", "prepare-from-manifest", validator["path"], "root/inspect", "--task", task,
+        forced = call("workflow", "plumbing", "prepare-from-manifest", validator["path"], "root/inspect", "--task", task,
                       "--directory", tmp_path / "forced-validator", "--max-prompt-bytes", 1000000)
         return forced["path"], forced["digest"]
     prepared = call(*args, finding)
@@ -814,10 +819,14 @@ def finding_report(request, review_manifest, tmp_path, monkeypatch, capsys):
     def review(packet, name, *, pin):
         scope = [packet["directory"], "--source-kind", "local", "--source-sha256", packet["packet_sha256"],
                  "--manifest", manifest["path"], "--manifest-digest", manifest["digest"]]
-        original = call("run", "review", "prepare-input", *scope, "--instance", instance,
+        original = call("review", "manual", "prepare-input", *scope, "--instance", instance,
                         "--directory", tmp_path / name, "--max-prompt-bytes", 1000000)
-        binding = ["--input-digest", original["input_digest"]] if pin else []
-        run = call("workflow", "run-input", "demo", original["path"], "--mode", "text-only", *binding)
+        if pin:
+            run = call("review", "manual", "run-input", "demo", packet["directory"], "--source-kind", "local",
+                       "--source-sha256", packet["packet_sha256"], "--manifest-digest", manifest["digest"],
+                       "--input", original["path"], "--input-digest", original["input_digest"], "--mode", "text-only")
+        else:
+            run = call("workflow", "plumbing", "run-input", "demo", original["path"], "--mode", "text-only")
         return scope, original["input_digest"], run
 
     scope, original_digest, review_run = review(receipt, "original", pin=True)
@@ -827,11 +836,11 @@ def finding_report(request, review_manifest, tmp_path, monkeypatch, capsys):
               "source_sha256": receipt["packet_sha256"], "head": example[case], "manifest_digest": manifest["digest"]}
     path, digest = _prepare_inspector(call, tmp_path, variant, scope, validator, target, material)
     args = ["demo", path, "--mode", "text-only"]
-    dispatch = ["workflow", "run-input", *args, "--model", "fixture-selected", "--input-digest"]
+    dispatch = ["workflow", "plumbing", "run-input", *args, "--model", "fixture-selected", "--input-digest"]
     if variant == "cross-source":
         assert "explicitly selected digest" in call(*dispatch, "0" * 64, exit_code=2)
         assert len(calls) == 1 and len(run_inspection.runs(state, "demo")) == 1
-    admission = call("workflow", "check-input", *args, "--input-digest", digest)
+    admission = call("workflow", "plumbing", "check-input", *args, "--input-digest", digest)
     assert admission["role"] == "inspector" and admission["policy"]["mode"] == "text-only"
     run = call(*dispatch, digest)
     assert run["binding"] == {"tool": "codex", "model": "fixture-selected"}
@@ -853,7 +862,7 @@ def finding_report(request, review_manifest, tmp_path, monkeypatch, capsys):
 
     def report_args(source, run_id, name):
         runs = _save_json(tmp_path / name, {instance: run_id})
-        return ["run", "review", "report", "demo", *source, "--runs", runs]
+        return ["review", "report", "demo", *source, "--runs", runs]
 
     with _readonly_reports(state, monkeypatch):
         args = report_args(scope, review_run["id"], "runs.json")
@@ -1137,7 +1146,7 @@ def test_complete_diverged_sources_ignore_worktree_and_survive_repository_remova
 def test_cli_is_state_free_and_publication_never_replaces_an_existing_directory(source, tmp_path):
     repository, _, options = source
     destination, home = tmp_path / "packet", tmp_path / "unused-home"
-    command = [sys.executable, "-m", "ergora", "--home", str(home), "run", "review"]
+    command = [sys.executable, "-m", "ergora", "--home", str(home), "review"]
     prepared = subprocess.run([*command, "prepare", str(repository), "--base", options["base"][:9], "--head", options["head"][:8],
         "--repository-id", options["repository_id"], "--requirements", str(options["requirements"]),
         "--directory", str(destination), "--context", "caller.py"], capture_output=True, text=True)
@@ -1145,11 +1154,12 @@ def test_cli_is_state_free_and_publication_never_replaces_an_existing_directory(
     digest = json.loads(prepared.stdout)["packet_sha256"]
     assert json.loads(prepared.stdout)["repository"]["head"] == options["head"]
     environment = dict(os.environ, PATH="")
-    for operation in ("verify", "read"):
-        result = subprocess.run([*command, operation, str(destination), "--sha256", digest],
+    for options_list in ([], ["--full"]):
+        result = subprocess.run([*command, "inspect", str(destination), "--sha256", digest, *options_list],
                                 env=environment, capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout)["packet_sha256"] == digest
+        expected = review_packets.read if options_list else review_packets.verify
+        assert json.loads(result.stdout) == expected(destination, sha256=digest)
     assert not home.exists()
     original = (destination / "packet.json").read_bytes()
     with pytest.raises(OSError):
@@ -1436,7 +1446,7 @@ def test_review_prepare_5mb_default_measured_overflow_hint_and_cli_help(tmp_path
 
     parser = cli.parser()
     with pytest.raises(SystemExit) as help_exc:
-        parser.parse_args(["run", "review", "prepare", "--help"])
+        parser.parse_args(["review", "prepare", "--help"])
     assert help_exc.value.code == 0
     help_text = capsys.readouterr().out
     assert "UTF-8 requirements file" in help_text
@@ -1572,7 +1582,7 @@ def test_review_preflight_offline_binding_and_provenance(source, tmp_path, capsy
     check = {"check_id": "tests", "status": "passed", "collected": 0, "executed": 0,
              "certifies_candidate": True, "authority_effect": "verified_host_check"}
     checks.write_text(json.dumps({"checks": [check]}))
-    assert cli.main(["run", "review", "import-preflight", "--packet", str(packet), "--sarif", str(sarif),
+    assert cli.main(["review", "import-preflight", "--packet", str(packet), "--sarif", str(sarif),
                      "--checks", str(checks), "--checks", str(tmp_path / "missing"), "--output", str(output)]) == 0
     bundle = json.loads(capsys.readouterr().out)
     assert bundle == json.loads(output.read_bytes())
@@ -1663,7 +1673,7 @@ def test_packet_ceiling_points_to_large_review_commands(source, tmp_path):
     (repo / "oversize.py").write_bytes(b"x" * (review_packets.MAX_PACKET_BYTES + 1))
     git(repo, "add", "oversize.py")
     options["head"] = commit(repo, "Oversized candidate")
-    with pytest.raises(ValueError, match="10,000,000-byte packet ceiling.*ergora run review plan.*ergora run review compaction-index"):
+    with pytest.raises(ValueError, match="10,000,000-byte packet ceiling.*ergora review plan.*ergora review compaction-index"):
         review_packets.prepare(repo, destination=tmp_path / "packet", **options)
 
 
@@ -2111,7 +2121,7 @@ def test_ledger_rejects_cross_reviewer_disposition_ownership():
 
 def test_missing_requirements_reported_before_inventory(source, tmp_path, capsys):
     repository, _, options = source
-    args = ["run", "review", "prepare", str(repository), "--base", options["base"], "--head", options["head"],
+    args = ["review", "prepare", str(repository), "--base", options["base"], "--head", options["head"],
             "--repository-id", "example", "--requirements", str(tmp_path / "absent.md"), "--directory", str(tmp_path / "out")]
     assert cli.main(args) == 2
     error = capsys.readouterr().err

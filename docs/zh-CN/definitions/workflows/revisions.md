@@ -7,19 +7,19 @@
 仅修改工作流标准正文时，先用 `show` 取得精确原版本的 `digest` 和 `definition`，将 `definition` 另存为 `new-workflow.json`，再调整版本、节点或依赖引用。将下方 `BASE_DIGEST` 替换为原包摘要：
 
 ```bash
-ergora workflow revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --check
-ergora workflow revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json
+ergora workflow plumbing revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --check
+ergora workflow plumbing revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json
 ```
 
 `--check` 不发布版本；省略它才沿现有库发布。两者均复制完整原包；未提供资源参数时仅用 UTF-8、排序键、两空格缩进与末尾换行重写 `workflow.json`，返回候选身份、固定 `base` 与 `published`。指令、上下文、完整 Skill 树、未声明文件和空目录均保留。修改资源请使用下文资源修订或 export/edit/check/import。此入口接受完整 JSON 正文，也支持通过 `--format yaml` 读取 YAML；页面操作见下文。
 
-与单包 `ergora workflow check` 不同，`revise --check` 使用当前库解析完整递归依赖并检查后端/角色准入、继承、权限、资源、端口与预算；依赖必须已发布且摘要精确匹配。它不使用项目授权，也不代表执行批准；发布后须用显式授权预览整条链。原摘要不符或当前准入失败会被拒绝；同版本不能发布不同内容，原版本保持不变。检查不预留版本，并发发布仍可能导致版本冲突；完全相同的发布请求可重试。
+与单包 `ergora workflow plumbing check` 不同，`revise --check` 使用当前库解析完整递归依赖并检查后端/角色准入、继承、权限、资源、端口与预算；依赖必须已发布且摘要精确匹配。它不使用项目授权，也不代表执行批准；发布后须用显式授权预览整条链。原摘要不符或当前准入失败会被拒绝；同版本不能发布不同内容，原版本保持不变。检查不预留版本，并发发布仍可能导致版本冲突；完全相同的发布请求可重试。
 
 HTTP 接口 `POST /api/workflow-definitions/{id}/{version}/revisions/check` 与 `/api/workflow-definitions/{id}/{version}/revisions` 分别用于检查与发布，请求体为 `{"base_digest": "原包的64位小写摘要", "definition": {完整的新正文}}`。CLI 与 HTTP 共用候选摘要及既有校验，均不启动模型、服务或任务。
 
 ### 针对所选根评估草稿影响
 
-在发布共享工作流修订前，可向 `ergora workflow revise --check` 或 `--preview-resources` 传入 `--impact ./selected-roots.json`（HTTP 检查或资源预览路由中传入 `impact` 字段）。提供最多 16 个已发布的精确根引用及各自授权；例如使用跨端发布器或所选 MoE 发布器返回的根与待核验授权：
+在发布共享工作流修订前，可向 `ergora workflow plumbing revise --check` 或 `--preview-resources` 传入 `--impact ./selected-roots.json`（HTTP 检查或资源预览路由中传入 `impact` 字段）。提供最多 16 个已发布的精确根引用及各自授权；例如使用跨端发布器或所选 MoE 发布器返回的根与待核验授权：
 
 ```json
 {
@@ -46,10 +46,10 @@ HTTP 接口 `POST /api/workflow-definitions/{id}/{version}/revisions/check` 与 
 资源操作遵循与[Agent 资源修订](../resources.md#修订完整资源文件)相同的合同。准备 `resource-changes/changes.json`、`files/<包相对路径>` 与完整 `new-workflow.json`（新声明填入合法占位摘要），先预览、审阅并将建议正文保存到 `new-workflow.json`，再显式接受、检查并发布：
 
 ```bash
-ergora workflow revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --resources ./resource-changes --preview-resources > resource-preview.json
-ergora workflow revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --resources ./resource-changes --accept-candidate ./resource-preview.json --check
-ergora workflow revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --resources ./resource-changes --accept-candidate ./resource-preview.json
-ergora workflow file kernel-delivery 1.0.0 instructions.md --base-digest BASE_DIGEST --offset 0 --limit 65536
+ergora workflow plumbing revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --resources ./resource-changes --preview-resources > resource-preview.json
+ergora workflow plumbing revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --resources ./resource-changes --accept-candidate ./resource-preview.json --check
+ergora workflow plumbing revise kernel-delivery 1.0.0 --base-digest BASE_DIGEST --document ./new-workflow.json --resources ./resource-changes --accept-candidate ./resource-preview.json
+ergora workflow plumbing file kernel-delivery 1.0.0 instructions.md --base-digest BASE_DIGEST --offset 0 --limit 65536
 ```
 
 显式操作在同一包内派生二进制附件、完整 Skill 树、可执行位与空目录，未改内容原样保留。文件名取自原包 `show` 响应的 `files`；窗口以 base64 返回，须按 `next_offset` 连续读取并合并全部字节。HTTP 入口为 `POST /api/workflow-definitions/{id}/{version}/revisions/preview-resources` 与 `/files/read`，请求结构及最终 `resource_changes`/`accepted_candidate` 字段与 Agent 一致。预览、检查与发布均执行完整递归准入；历史文件读取不要求后端当前可用。完整候选接受同时绑定普通附件与全部目录，正文或操作变化须重新预览；预览不提升权限也不批准执行。页面“资源与附件编辑”支持完整读取/上传文件、暂存操作与显式采用资源摘要，大变更请用 CLI 或完整导出编辑；详见[在页面修订工作流资源](#在页面修订工作流资源)。
@@ -71,9 +71,9 @@ ergora workflow file kernel-delivery 1.0.0 instructions.md --base-digest BASE_DI
 
 ### 从已发布替换版本准备父级草稿
 
-发布已编辑的 Agent 与 Workflow 定义后，运行 `ergora workflow plan-revisions selection.json`。文件使用 `schema_version: 1`：`roots` 填入与影响预览相同的精确引用与授权，`replacements` 为每个已编辑定义提供精确 `base` 与 `published` 引用，`versions` 为每个受影响父级提供精确 Workflow `base` 与显式下一 `version`。
+发布已编辑的 Agent 与 Workflow 定义后，运行 `ergora workflow plumbing plan-revisions selection.json`。文件使用 `schema_version: 1`：`roots` 填入与影响预览相同的精确引用与授权，`replacements` 为每个已编辑定义提供精确 `base` 与 `published` 引用，`versions` 为每个受影响父级提供精确 Workflow `base` 与显式下一 `version`。
 
-计划校验完整父级草稿及带授权的所选根，按依赖顺序为每个父级返回一次原引用、完整新正文与已检查候选摘要。计划只读且不预留版本。按列表顺序保存各项 `definition` 并调用既有 `ergora workflow revise` 发布；在使用父级草稿前核对实际发布摘要与候选摘要。正文、回执或授权变动后须基于目标精确输入重新生成计划。
+计划校验完整父级草稿及带授权的所选根，按依赖顺序为每个父级返回一次原引用、完整新正文与已检查候选摘要。计划只读且不预留版本。按列表顺序保存各项 `definition` 并调用既有 `ergora workflow plumbing revise` 发布；在使用父级草稿前核对实际发布摘要与候选摘要。正文、回执或授权变动后须基于目标精确输入重新生成计划。
 
 ### 联合修订父子权限
 
@@ -108,7 +108,7 @@ ergora workflow file kernel-delivery 1.0.0 instructions.md --base-digest BASE_DI
 
 按“应用字段文本”或应用 JSON/YAML → “检查定义候选” → “发布新定义版本”推进。三份编辑缓冲、原文同步确认、有界历史、恢复与下载规则与[在控制台编辑专长 Agent](../agents.md#在控制台编辑专长-agent)一致。页面不提供跨库事务：先发布 Agent/子工作流，再更新发布父级，最后发布新根。父级失败不会撤销已发布子版本、改变旧根或影响在途任务。
 
-创建新模板时，在库中选择“新建模板”并选定精确起点图（可用预设或已保存的准确工作流），填写目标 ID 与版本即可打开独立草稿；再次选择同一起点与目标可继续该草稿。若要将已编辑的图另存为不同模板 ID，选择“设置另存目标”，检查候选后再选“另存为模板”发布。打开精确已保存版本即可预览或冻结完整 manifest。CLI 使用 `ergora workflow revise`，在草稿中填入目标 `id`/`version`，并以原 ID、版本与摘要为基准。图保存复用定义库；正式任务创建会独立检查所选执行路由。
+创建新模板时，在库中选择“新建模板”并选定精确起点图（可用预设或已保存的准确工作流），填写目标 ID 与版本即可打开独立草稿；再次选择同一起点与目标可继续该草稿。若要将已编辑的图另存为不同模板 ID，选择“设置另存目标”，检查候选后再选“另存为模板”发布。打开精确已保存版本即可预览或冻结完整 manifest。CLI 使用 `ergora workflow plumbing revise`，在草稿中填入目标 `id`/`version`，并以原 ID、版本与摘要为基准。图保存复用定义库；正式任务创建会独立检查所选执行路由。
 
 按需为图添加每个可复用步骤的精确已发布子工作流（例如源码分析图可将已发布的盘点工作流作为前驱并保留自身分析与汇合）。执行路由会校验最终图；候选集成、可信检查与批准继续遵循各自正式执行合同。
 
@@ -140,6 +140,6 @@ ergora workflow file kernel-delivery 1.0.0 instructions.md --base-digest BASE_DI
 
 在“Agent 与组合库”中选择精确子工作流版本，使用“资源与附件编辑”。完整读取/二进制上传、显式 write/delete/mkdir、差异预览与摘要接受共享[在页面编辑资源与附件](../resources.md#在页面编辑资源与附件)的会话合同。先应用带更高版本和资源声明的正文，再暂存文件操作、预览/接受、检查并显式发布；后续追加从已接受的完整操作集继续，原包与旧 manifest 保持不变。
 
-正文、操作与接受身份共同撤销/重做，未应用草稿独立保留；存在未应用内容或过期摘要接受时禁止发布旧快照。刷新后须重新校验；损坏或超配额缓冲可下载完整工作字节（不含未编辑原包）。HTTP 总请求上限为 4,000,000 字节（含 base64），更大变更请使用 CLI `ergora workflow revise --resources`。此流程不建立独立服务端草稿库或自动上传会话。当前页面仅修订所选定义；父子联合提权与新根引用仍须各自发布显式新版本。添加 Skill/上下文不会扩大执行权限。
+正文、操作与接受身份共同撤销/重做，未应用草稿独立保留；存在未应用内容或过期摘要接受时禁止发布旧快照。刷新后须重新校验；损坏或超配额缓冲可下载完整工作字节（不含未编辑原包）。HTTP 总请求上限为 4,000,000 字节（含 base64），更大变更请使用 CLI `ergora workflow plumbing revise --resources`。此流程不建立独立服务端草稿库或自动上传会话。当前页面仅修订所选定义；父子联合提权与新根引用仍须各自发布显式新版本。添加 Skill/上下文不会扩大执行权限。
 
 继续阅读：[修订与读取完整定义资源](../resources.md) · [组合与冻结工作流](compose.md)。

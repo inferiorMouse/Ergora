@@ -38,9 +38,9 @@ Forge 和[结构化 RSI](../improvement/retrospectives.md#评估故障用例与�
 新建工作流、调整拓扑或重新设计权限、隔离、验证方式时，可以先用 `ergora-design-council` 收集独立提案。没有档案时，预览和 `run_started` 可在作者调用前给出建议，无需确认。将工坊和独立验收配置保存为 `forge.yaml`，按需选择以下启动方式。
 
 ```bash
-ergora workflow autopilot start forge.yaml --preview
-ergora workflow autopilot start forge.yaml --with-design-council
-ergora workflow autopilot start forge.yaml --evidence-file ./design-dossier.json --no-advance
+ergora run start forge.yaml --preview
+ergora run start forge.yaml --with-design-council
+ergora run start forge.yaml --evidence-file ./design-dossier.json --no-advance
 ```
 
 预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件，并通过 `--evidence-file` 导入。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。带有写入者的运行和评议运行都拒绝通过任务、上下文、结转阻塞项或操作员反馈传入完整档案和不可信调研文档。缺少所需模型家族或评议失败时，组合停止。

@@ -69,7 +69,7 @@ def _zip_manifest(manifest, destination, *, member_comment=b""):
 def test_shipped_preset_lock_and_sync_without_a_database(tmp_path, capsys):
     home = tmp_path / "control"
     lock = tmp_path / "workflow-lock.json"
-    command = ["--home", str(home), "workflow"]
+    command = ["--home", str(home), "workflow", "plumbing"]
     assert main([*command, "lock", "--preset", "evidence-report", "-o", str(lock)]) == 0
     capsys.readouterr()
     assert lock.is_file() and not home.exists()
@@ -115,7 +115,7 @@ def test_offline_report_closure_installs_exact_shared_dependencies(tmp_path, rep
     grant_file.write_bytes(canonical_json_bytes(expected["grant"]))
     cli_lock = tmp_path / "cli-lock.json"
     assert main([
-        "--home", str(tmp_path / "reports"), "workflow", "lock", expected["root"]["id"], expected["root"]["version"],
+        "--home", str(tmp_path / "reports"), "workflow", "plumbing", "lock", expected["root"]["id"], expected["root"]["version"],
         "--grant", str(grant_file), "-o", str(cli_lock),
     ]) == 0
     capsys.readouterr()
@@ -128,7 +128,7 @@ def test_offline_report_closure_installs_exact_shared_dependencies(tmp_path, rep
     monkeypatch.setattr(workflows, "_PRESETS", tmp_path / "missing-catalog")
     shutil.rmtree(tmp_path / "reports")
     home = tmp_path / "cold"
-    command = ["--home", str(home), "workflow", "sync", str(cli_lock)]
+    command = ["--home", str(home), "workflow", "plumbing", "sync", str(cli_lock)]
     assert main([*command, "--check"]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "missing"
     assert not home.exists()
@@ -217,7 +217,7 @@ def test_sync_cli_rejects_malformed_or_empty_zip_without_leaking_scratch(tmp_pat
         raw[start:end] = b"\xff" * (end - start)
         source.write_bytes(raw)
 
-    assert main(["--home", str(home), "workflow", "sync", str(lock), "--source", str(source)]) == 2
+    assert main(["--home", str(home), "workflow", "plumbing", "sync", str(lock), "--source", str(source)]) == 2
     observed = capsys.readouterr()
     assert observed.out == ""
     assert observed.err.startswith("ERROR: Invalid workflow package ZIP archive")
@@ -240,7 +240,7 @@ def test_sync_cli_preserves_zip_extraction_write_failure(tmp_path, capsys, monke
         return open_path(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", fail_extract)
-    assert main(["--home", str(home), "workflow", "sync", str(lock), "--source", str(source)]) == 2
+    assert main(["--home", str(home), "workflow", "plumbing", "sync", str(lock), "--source", str(source)]) == 2
     observed = capsys.readouterr()
     assert observed.out == ""
     assert "No space left on device" in observed.err

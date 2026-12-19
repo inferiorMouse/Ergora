@@ -554,7 +554,7 @@ def test_independent_leaf_cli_capability_default_and_frozen_scope(tmp_path, monk
     from fixtures.review_support import make_restricted_composition_prepared
 
     state, _, source = make_restricted_composition_prepared(tmp_path)()
-    command = ["--home", str(state.root), "workflow", "check-input", "demo", str(source)]
+    command = ["--home", str(state.root), "workflow", "plumbing", "check-input", "demo", str(source)]
     monkeypatch.setattr(mcp_scope, "check_available", lambda: None)
     assert cli.main(command) == 0
     admitted = json.loads(capsys.readouterr().out)

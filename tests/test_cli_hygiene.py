@@ -102,7 +102,7 @@ def test_cli_help_with_closed_stdout_pipe_exits_cleanly(command: list[str]) -> N
     assert stderr == "", f"Help broken pipe emitted unexpected stderr: {stderr!r}"
 
 
-@pytest.mark.parametrize("command", (["workflow", "autopilot", "chat"], ["ui", "terminal"]))
+@pytest.mark.parametrize("command", (["run", "chat"], ["ui", "terminal"]))
 @pytest.mark.parametrize("unbuffered", [False, True])
 def test_interactive_closed_stdout_leaves_queued_stop_unread(tmp_path, command, unbuffered):
     argv = [sys.executable, *(["-u"] if unbuffered else []), "-m", "ergora", "--home", str(tmp_path), *command]
@@ -188,7 +188,7 @@ def test_cli_main_handles_broken_stderr_when_reporting_errors(
     assert cli.main(["tools", "list"]) == 2
 
     with pytest.raises(SystemExit) as exited:
-        cli.main(["run", "re"])
+        cli.main(["run", "st"])
     assert exited.value.code == 2
 
 
@@ -196,10 +196,10 @@ def test_cli_main_handles_broken_stderr_when_reporting_errors(
 @pytest.mark.parametrize("mode", ("text-only", "task-mcp"))
 def test_workflow_leaf_cli_accepts_supported_modes(operation: str, mode: str) -> None:
     command_parser = cli.parser()
-    parsed = command_parser.parse_args(["workflow", operation, "demo", "input-dir", "--mode", mode])
+    parsed = command_parser.parse_args(["workflow", "plumbing", operation, "demo", "input-dir", "--mode", mode])
     assert parsed.mode == mode
 
-    default_parsed = command_parser.parse_args(["workflow", operation, "demo", "input-dir"])
+    default_parsed = command_parser.parse_args(["workflow", "plumbing", operation, "demo", "input-dir"])
     assert default_parsed.mode is None
 
 
@@ -207,14 +207,14 @@ def test_workflow_leaf_cli_accepts_supported_modes(operation: str, mode: str) ->
 @pytest.mark.parametrize("mode", ("invalid-mode", "readonly-tools"))
 def test_workflow_leaf_cli_rejects_unknown_mode(operation: str, mode: str) -> None:
     with pytest.raises(SystemExit) as exited:
-        cli.parser().parse_args(["workflow", operation, "demo", "input-dir", "--mode", mode])
+        cli.parser().parse_args(["workflow", "plumbing", operation, "demo", "input-dir", "--mode", mode])
     assert exited.value.code == 2
 
 
 def test_workflow_run_cli_accepts_text_only_and_rejects_unsupported() -> None:
     command_parser = cli.parser()
     base = [
-        "workflow", "run", "demo", "manifest.json",
+        "workflow", "plumbing", "run", "demo", "manifest.json",
         "--manifest-digest", "a" * 64,
         "--inputs", "inputs.json",
         "--directory", "out-dir",
@@ -237,7 +237,7 @@ def test_workflow_run_forwards_selected_mode_to_graph(
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_text("{}", encoding="utf-8")
     base = [
-        "--home", str(tmp_path / "home"), "workflow", "run", "demo", str(manifest_file),
+        "--home", str(tmp_path / "home"), "workflow", "plumbing", "run", "demo", str(manifest_file),
         "--manifest-digest", "a" * 64,
         "--inputs", str(inputs_file),
         "--directory", str(tmp_path / "run-out"),

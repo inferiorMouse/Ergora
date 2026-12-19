@@ -38,9 +38,9 @@ A composed check resolves one transitive writer from the frozen graph. Revisions
 Use `ergora-design-council` for independent proposals before a new workflow, topology change or redesign of authority, isolation or verification. Without a dossier, preview and `run_started` may recommend it before author spend. The advice requires no acknowledgement. With a Forge configuration and detached verifier in `forge.yaml`, choose one of the following starts.
 
 ```bash
-ergora workflow autopilot start forge.yaml --preview
-ergora workflow autopilot start forge.yaml --with-design-council
-ergora workflow autopilot start forge.yaml --evidence-file ./design-dossier.json --no-advance
+ergora run start forge.yaml --preview
+ergora run start forge.yaml --with-design-council
+ergora run start forge.yaml --evidence-file ./design-dossier.json --no-advance
 ```
 
 Preview runs no agents or research. The composed start runs the council before freezing Forge. For a separate run, use `workflow: ergora-design-council` and retain the file at `design_dossier.path`. Supply that file through `--evidence-file`. Import verifies the dossier digest, original project, receipts and source evidence even if the file was renamed. Writer and council runs reject whole dossiers and untrusted research documents in task inputs, context, carried blockers and operator feedback. An unavailable family or a failed council stops composition.

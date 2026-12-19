@@ -909,7 +909,7 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         assert run["measurement_cohort"]["comparable_non_improvements"] == misses
         assert advisory["advisory_only"] and notices[0]["key"] == advisory["key"]
         assert advisory["cohort_id"] in supervisor._format_run_summary(run)[0]
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "status", run["run_id"], "--json"]) == 0
+        assert cli.main(["--home", str(state.root), "run", "status", run["run_id"], "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["stagnation_advisory"] == advisory
     else:
         assert "stagnation_advisory" not in run
@@ -1041,11 +1041,11 @@ def test_workspace_external_wait_pauses_resolves_resumes_and_advances_incumbent(
 
     # Operator resolves complete via CLI; repeated --complete returns exit code 2 without altering state.
     assert cli.main([
-        "--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", note, "--json",
+        "--home", str(state.root), "run", "resolve", op["op_id"], "--complete", "--note", note, "--json",
     ]) == 0
     resolved = json.loads(capsys.readouterr().out)
     assert resolved["state"] == "succeeded" and resolved["result_document"]["resolved_note"] == note
-    assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--complete", "--note", "Duplicate"]) == 2
+    assert cli.main(["--home", str(state.root), "run", "resolve", op["op_id"], "--complete", "--note", "Duplicate"]) == 2
     assert "in state succeeded" in capsys.readouterr().err
     op_after = external_ops.operation_for_attempt(state, paused["run_id"], attempt1_id)
     assert op_after is not None and op_after["result_document"]["resolved_note"] == note
@@ -1320,7 +1320,7 @@ def test_external_wait_abandon_stop_and_stop_race_transitions(campaign, capsys, 
     assert op is not None
 
     if mode == "abandon":
-        assert cli.main(["--home", str(state.root), "resolve", op["op_id"], "--abandon"]) == 0
+        assert cli.main(["--home", str(state.root), "run", "resolve", op["op_id"], "--abandon"]) == 0
         capsys.readouterr()
         stopped = engine.advance_run(state, run["run_id"], leaf_runner=runner, clock=lambda: now_t[0])
         events = engine.read_run_events(state, run["run_id"], after_seq=0, limit=500)["events"]

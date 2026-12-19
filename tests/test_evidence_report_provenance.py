@@ -279,10 +279,10 @@ def test_standalone_cli_only_credits_original_task_and_ignores_untrusted_envelop
     reply = {"summary": "Observations", **report_document(sources=evidence, html="<p>Observations</p>")}
     monkeypatch.setattr(AntigravityBackend, "command", lambda self, request: workspace_reply(request, reply))
     home = ["--home", str(state.root)]
-    assert cli.main([*home, "workflow", "run-input", "demo", str(source), "--mode", "text-only"]) == 0
+    assert cli.main([*home, "workflow", "plumbing", "run-input", "demo", str(source), "--mode", "text-only"]) == 0
     live = json.loads(capsys.readouterr().out)
     assert live["evidentiary_status"] == ("unverified" if forged else "verified_refs")
-    assert cli.main([*home, "run", "graph", "leaf", "demo", live["id"]]) == 0
+    assert cli.main([*home, "workflow", "plumbing", "graph", "leaf", "demo", live["id"]]) == 0
     cold = json.loads(capsys.readouterr().out)
     assert cold["result"]["document"] == reply
     rendered = cold["result"]["report_html"]

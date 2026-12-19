@@ -731,7 +731,7 @@ def test_continue_specialists_replays_one_same_round_release(review, invocations
         with pytest.raises(engine.AutopilotConflictError):
             engine.decide_run(state, run_id, action, engine.DecisionOptions(expected_decision_id=stale))
     if interface == "cli":
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "decide", run_id, action,
+        assert cli.main(["--home", str(state.root), "run", "decide", run_id, action,
                          "--decision-id", decision, "--no-advance"]) == 0
     else:
         client = pytest.importorskip("fastapi.testclient")
@@ -935,13 +935,13 @@ def test_manual_acceptance_keeps_dissent_visible_on_every_status_surface(review,
     capsys.readouterr()
 
     def human(*args):
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", *args, "--format", "human"]) == 0
+        assert cli.main(["--home", str(state.root), "run", *args, "--format", "human"]) == 0
         return capsys.readouterr().out
 
     text = human("status", run_id)
     assert "[reviews NOT approved — manual acceptance]" in text.splitlines()[0]
     assert "  Review   : " + expected in text and "unresolved_blockers=1" in text
-    assert "reviews=NOT_APPROVED" in human("runs")
+    assert "reviews=NOT_APPROVED" in human("list")
     assert expected in human("handoff", "export", run_id, "--kind", "development-work")
     entry, = handoff.list_handoffs(state, run_id)
     assert entry["unresolved_blockers"] == 1 and entry["acceptance_source"] == "human_final_accept"
@@ -976,7 +976,7 @@ def _assert_unverified_status(state, run_id, capsys):
     assert summary["all_reviews_approved"] is summary["review_outcome"] is None
     assert "Review   : approved" not in autopilot_cli.format_run_human(run, state=state)
     capsys.readouterr()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "list", "--format", "human"]) == 0
     assert "reviews=approved" not in capsys.readouterr().out
     snapshot = snapshot_from_run_and_events(run, engine.read_run_events(state, run_id))
     assert snapshot["review_outcome"] is snapshot["all_reviews_approved"] is None
@@ -1116,7 +1116,7 @@ def test_approved_reviews_and_contract_retry_from_supervisor(review, capsys):
     assert reply["review_outcome"] == "all_approved" and reply["all_reviews_approved"] is True
     assert reply["acceptance_source"] == "auto_accept" and "NOT APPROVED" not in reply["reply"]
     capsys.readouterr()
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "runs", "--format", "human"]) == 0
+    assert cli.main(["--home", str(state.root), "run", "list", "--format", "human"]) == 0
     assert "reviews=approved" in capsys.readouterr().out
 
 
@@ -1171,7 +1171,7 @@ def test_joint_approval_cli_history_per_axis_carry_and_replay(review, tmp_path, 
     for row in rows:
         if row["finding_id"] in spec["finding_ids"]:
             assert f"{row['axis']} {row['severity']} line 1 {row['summary']} | finding_id={row['finding_id']}" in human
-    command = ["--home", str(state.root), "workflow", "autopilot", "decide", run_id, "approve"]
+    command = ["--home", str(state.root), "run", "decide", run_id, "approve"]
     submitted = {**selection, **spec}
     capsys.readouterr()
     assert cli.main([*command, "--adjudicate", json.dumps(submitted)]) == 2
@@ -1381,7 +1381,7 @@ def test_cli_options_override_saved_profile(tmp_path, capsys):
                           "routing": {"review_tier": "small", "re_review_mode": "targeted", "triage_prepass": "off"}})
     packet = tmp_path / "packet"
     packets.prepare(repo, destination=packet, **options)
-    args = ["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+    args = ["--home", str(state.root), "run", "start", "--profile", "review",
             "--review-packet", str(packet), "--no-advance", "--review-tier", "full", "--triage-prepass", "on",
             "--re-review-mode", "full"]
     assert cli.main(args) == 0
@@ -2712,7 +2712,7 @@ def test_exact_workflow_ids_install_and_show_the_selected_variant(tmp_path, caps
     state = _review_project(tmp_path)
     path = tmp_path / "review.json"
     path.write_text(json.dumps({**REVIEW_CONFIG, "workflow": name, "mode": "text-only"}))
-    args = ["--home", str(state.root), "workflow", "autopilot", "start", str(path), "--no-advance"]
+    args = ["--home", str(state.root), "run", "start", str(path), "--no-advance"]
     if tier:
         args.extend(["--review-tier", tier])
     assert cli.main(args) == 0
@@ -2752,7 +2752,7 @@ def test_cli_review_option_rejection_precedes_run_creation(tmp_path, capsys, wor
     config = {**REVIEW_CONFIG, "workflow": workflow, "mode": "text-only"}
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
-    args = ["--home", str(state.root), "workflow", "autopilot", "start", str(path), "--no-advance"]
+    args = ["--home", str(state.root), "run", "start", str(path), "--no-advance"]
     for key, value in options.items():
         args.extend(["--" + key.replace("_", "-"), value])
     if status == 422:

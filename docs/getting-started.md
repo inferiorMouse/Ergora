@@ -58,7 +58,8 @@ ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 Install the preset and save a grant that allows workspace and definition reads with no write, shell, or network tools.
 
 ```bash
-ergora workflow install-preset evidence-report
+ergora workflow install-preset evidence-report > "$WORK_DIR/preset.json"
+REPORT_VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["root"]["version"])' < "$WORK_DIR/preset.json")"
 cat > "$WORK_DIR/grant.json" <<'EOF'
 {
   "schema_version": 1,
@@ -66,7 +67,7 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
   "limits": {"depth": 8, "instances": 16, "concurrency": 4, "material_bytes": 262144}
 }
 EOF
-ergora workflow preview ergora-evidence-report 1.0.13 --grant "$WORK_DIR/grant.json" \
+ergora workflow preview ergora-evidence-report "$REPORT_VERSION" --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
 ```
 
@@ -77,11 +78,11 @@ read_receipt_field() {
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 PREVIEW_SHA="$(read_receipt_field "$WORK_DIR/preview.json" preview_sha256)"
-ergora workflow freeze-manifest ergora-evidence-report 1.0.13 \
+ergora workflow plumbing freeze-manifest ergora-evidence-report "$REPORT_VERSION" \
   --grant "$WORK_DIR/grant.json" --preview-sha256 "$PREVIEW_SHA" \
   > "$WORK_DIR/manifest-receipt.json"
 MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
-ergora workflow verify-manifest "$MANIFEST_PATH"
+ergora workflow plumbing verify-manifest "$MANIFEST_PATH"
 ```
 
 ### Prepare the source-bound leaf
@@ -137,12 +138,12 @@ PY
 ```
 
 ```bash
-ergora workflow prepare-from-manifest "$MANIFEST_PATH" root/author \
+ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/author \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536 \
   > "$WORK_DIR/flow-prepare.json"
 INPUT_DIGEST="$(read_receipt_field "$WORK_DIR/flow-prepare.json" digest)"
-ergora workflow verify-input "$WORK_DIR/flow-input"
-ergora workflow check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INPUT_DIGEST" --mode text-only
+ergora workflow plumbing verify-input "$WORK_DIR/flow-input"
+ergora workflow plumbing check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INPUT_DIGEST" --mode text-only
 ```
 
 ### Run and read the saved map
@@ -150,10 +151,10 @@ ergora workflow check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INP
 With Antigravity CLI authenticated, run the prepared inspector leaf.
 
 ```bash
-ergora workflow run-input demo-opt "$WORK_DIR/flow-input" \
+ergora workflow plumbing run-input demo-opt "$WORK_DIR/flow-input" \
   --input-digest "$INPUT_DIGEST" --mode text-only --timeout 120 > "$WORK_DIR/flow-run.json"
 RUN_ID="$(read_receipt_field "$WORK_DIR/flow-run.json" id)"
-ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
+ergora workflow plumbing graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 ```
 
 Check that `run.status` is `succeeded` and `input.available`, `result.available` and `prompt.input_compared` are true. Decode `result.document.artifacts.response` as JSON. Compare the identities in `sources` against the task, then read `markdown` and `limitations`.
@@ -183,7 +184,7 @@ The commands save status and digest receipts for each step.
 preview_sha256
   -> manifest digest (execution_authorized: false)
   -> leaf input_digest (pins task.json + prompt + Skills, formal_execution_authorized: false)
-  -> run graph leaf (run.status: succeeded, input.available: true, result.available: true)
+  -> workflow plumbing graph leaf (run.status: succeeded, input.available: true, result.available: true)
 ```
 
 If the run succeeds, read the original result and compare its source and baseline hashes with the prepared task.
@@ -196,7 +197,7 @@ Ergora enforces the same safety rules on `demo-opt` and on production repositori
 
 This tutorial pins exact content digests between steps so each command checks the frozen inputs that you reviewed.
 
-- `ergora workflow freeze-manifest` requires `--preview-sha256 "$PREVIEW_SHA"`.
+- `ergora workflow plumbing freeze-manifest` requires `--preview-sha256 "$PREVIEW_SHA"`.
 - This tutorial passes the optional `--input-digest "$INPUT_DIGEST"` to `check-input` and `run-input`. They check the frozen input against that digest.
 
 Edits to the source grant or task leave the frozen copies intact. If the grant changes, preview and freeze the manifest again. Prepare a new input bundle after either change. Use the digest from each step you repeat.
@@ -242,7 +243,7 @@ Select a benchmark command, candidate and baseline for the same workload. Set th
 The control home retains definitions, original run IDs and receipts. Back up external execution state and the business repository alongside it.
 
 - **Interrupted operations**: Recover with the original recorded ID or `intent_sha256` instead of creating a duplicate run.
-- **Failed leaves** retain their input and available results. Read the original run with `ergora run graph leaf PROJECT RUN_ID`.
+- **Failed leaves** retain their input and available results. Read the original run with `ergora workflow plumbing graph leaf PROJECT RUN_ID`.
 - **Offline backups**: Stop writers first. Run `ergora ops state backup "$BACKUP/control" --offline` and `ergora ops state verify-backup "$BACKUP/control"` to back up `$ERGORA_HOME`. For full task recovery, also archive external execution `STATE`, the Temporal database, and business Git repositories from the same offline window.
 
 ```mermaid

@@ -237,7 +237,7 @@ class TuiSession:
         return CommandResult(
             output=(
                 "Independent verification & review gates:\n"
-                "  - Review packets  : ergora run review --help\n"
+                "  - Review packets  : ergora review --help\n"
                 f"  - Goal Lock       : {self.goal_state.status} (autopilot-supervisor session={self.supervisor_session_id})"
             )
         )
@@ -247,7 +247,7 @@ class TuiSession:
             output=(
                 f"State directory: {self.state.root}\n"
                 f"Active project : {self.project or '(none)'}\n"
-                "Inspect verification receipts with `ergora run candidate-check status`."
+                "Inspect verification receipts with `ergora workflow plumbing candidate-check status`."
             )
         )
 

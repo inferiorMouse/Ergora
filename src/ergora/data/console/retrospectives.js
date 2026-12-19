@@ -32,7 +32,7 @@ export function retrospectivesView(data, base) {
     panel("运行候选作者或审查者", "先核完整 input 与当前后端，再明确发起一次只读单叶调用。尽量作者与审查者使用不同后端；回退请填写原因。",
       button("调用冻结的只读叶", (event) => compositionDialog(data, base, event.currentTarget, results.useRun))),
     panel("后续评价与采用", "只读单叶调用和结果导出不表示候选已通过评价或采用。可信评价、明确采用与回退继续按使用手册的原 CLI 分别执行。",
-      pre("ergora run handoff read HANDOFF.zip --sha256 PACKET_SHA --selection selected-artifacts.json")),
+      pre("ergora workflow plumbing handoff read HANDOFF.zip --sha256 PACKET_SHA --selection selected-artifacts.json")),
   );
   const active = () => view.isConnected;
   let directorySequence = 0;

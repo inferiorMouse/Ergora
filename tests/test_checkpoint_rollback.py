@@ -130,7 +130,7 @@ def test_rollback_decision_request_validation_and_cli_surface() -> None:
     # CLI parser wires rollback and --to-round.
     parser = build_parser()
     parsed = parser.parse_args(
-        ["workflow", "autopilot", "decide", "a" * 16, "rollback", "--to-round", "2", "--note", "back to r2", "--no-advance"]
+        ["run", "decide", "a" * 16, "rollback", "--to-round", "2", "--note", "back to r2", "--no-advance"]
     )
     assert parsed.action == "rollback"
     assert parsed.to_round == 2
@@ -377,7 +377,7 @@ def test_rollback_cli_and_idempotent_conflicting_replay(
 
     rc = cli_main([
         "--home", str(state_cli.root),
-        "workflow", "autopilot", "decide", run_cli["run_id"], "rollback",
+        "run", "decide", run_cli["run_id"], "rollback",
         "--to-round", "1",
         "--decision-id", did_cli,
         "--note", "cli rollback",

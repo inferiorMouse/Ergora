@@ -140,13 +140,13 @@ def test_committed_terminal_demo_svgs_are_safe_non_overlapping_and_accurate():
     quickstart_svg = (DEMOS_DIR / "quickstart-flow.svg").read_text(encoding="utf-8")
     assert "workflow install-preset evidence-report" in quickstart_svg
     assert "workflow preview ergora-evidence-report" in quickstart_svg
-    assert "workflow verify-manifest" in quickstart_svg
+    assert "workflow plumbing verify-manifest" in quickstart_svg
 
     gates_svg = (DEMOS_DIR / "gates-and-contracts.svg").read_text(encoding="utf-8")
     assert "ADMIT_CANDIDATE" not in gates_svg
     assert "--baseline" not in gates_svg
-    assert "ergora workflow presets" in gates_svg and "ergora project config" in gates_svg
-    assert "workflow verify-manifest" in gates_svg and "execution_authorized: false" in gates_svg
+    assert "ergora workflow presets" in gates_svg and "ergora project show --effective" in gates_svg
+    assert "workflow plumbing verify-manifest" in gates_svg and "execution_authorized: false" in gates_svg
 
     routing_svg = (DEMOS_DIR / "role-model-routing.svg").read_text(encoding="utf-8")
     assert "bind-roles" in routing_svg

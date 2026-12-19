@@ -800,7 +800,7 @@ def test_start_refuses_ignored_codex_provider_with_sanitized_guidance(codex_prof
     if profile:
         ambient_provider.write_text('model_provider = "openai"\nprofile = "custom"\n[profiles.custom]\n'
                                     'model_provider = "private-provider"\n')
-    args = ["--home", str(codex_profile.root), "workflow", "autopilot", "start", "--profile", "trace", "--no-advance"]
+    args = ["--home", str(codex_profile.root), "run", "start", "--profile", "trace", "--no-advance"]
     assert cli.main(args) == 2
     output = capsys.readouterr()
     assert not output.out
@@ -828,7 +828,7 @@ def test_start_codex_config_routes_restricted_calls(codex_profile, tmp_path, mon
         "print(json.dumps({'type': 'turn.completed'}))\n",
     )
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    args = ["--home", str(codex_profile.root), "workflow", "autopilot", "start", "--profile", "trace",
+    args = ["--home", str(codex_profile.root), "run", "start", "--profile", "trace",
             "--codex-config", str(path), "--auto-accept"]
     assert cli.main(args) == 0
     run = json.loads(capsys.readouterr().out)
@@ -1098,8 +1098,7 @@ def test_task_mcp_mode_config_cli_dispatch(tmp_path, task_mcp_project, monkeypat
     assert cli.main([
         "--home",
         str(state.root),
-        "workflow",
-        "autopilot",
+        "run",
         "start",
         str(base_json),
         "--mode",
@@ -1325,7 +1324,7 @@ print(json.dumps({{"type": "turn.completed"}}))
         assert observed["result"]["document"]["artifacts"]["response"] == big_body
         capsys.readouterr()
         assert cli.main([
-            "--home", str(state.root), "workflow", "autopilot", "decide", ov_run2["run_id"], "approve",
+            "--home", str(state.root), "run", "decide", ov_run2["run_id"], "approve",
             "--decision-id", ov_run2["pending_decision"]["decision_id"],
         ]) == 1
         failed = json.loads(capsys.readouterr().out)
@@ -2146,7 +2145,7 @@ def test_project_leaf_skill_cli_freezes_selected_version_across_registry_changes
     config_path.write_text(json.dumps({**REVIEW_CONFIG, "mode": "text-only",
                                        "leaf_skills": {CORRECTNESS: _REVIEW_SKILL}}), encoding="utf-8")
     binding = f"{CORRECTNESS}={selector}"
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path),
+    assert cli.main(["--home", str(state.root), "run", "start", str(config_path),
                      "--leaf-skill", binding, "--leaf-skill", binding, "--no-advance"]) == 0
     started = json.loads(capsys.readouterr().out)
     assert started["config"]["leaf_skills"] == {CORRECTNESS: [_REVIEW_SKILL, selector]}
@@ -2242,7 +2241,7 @@ def test_leaf_skill_survives_reopen_only_in_selected_prompt(tmp_path, capsys, mo
         config_path = tmp_path / "run.json"
         config_path.write_text(json.dumps(cfg), encoding="utf-8")
         binding = f"{CORRECTNESS}={_REVIEW_SKILL}"
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path),
+        assert cli.main(["--home", str(state.root), "run", "start", str(config_path),
                          "--leaf-skill", binding, "--leaf-skill", binding, "--no-advance"]) == 0
         started = json.loads(capsys.readouterr().out)
     elif source == "profile":
@@ -2296,7 +2295,7 @@ def test_malformed_cli_leaf_skill_refuses_dispatch(tmp_path, capsys, value):
     state, _ = _make_project(tmp_path)
     config_path = tmp_path / "run.json"
     config_path.write_text(json.dumps(REVIEW_CONFIG), encoding="utf-8")
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", str(config_path),
+    assert cli.main(["--home", str(state.root), "run", "start", str(config_path),
                      "--leaf-skill", value]) != 0
     assert "LEAF=SELECTOR" in capsys.readouterr().err
     assert engine.list_runs(state) == []
@@ -2543,7 +2542,7 @@ def test_swap_review_models_freezes_opposite_family_with_reason(tmp_path, capsys
     assert len(routes) == 4 and len(set(routes.values())) == 2
     assert "swap_review_models" not in default["config"]["routing"]
     assert cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+        "--home", str(state.root), "run", "start", "--profile", "review",
         "--swap-review-models", "--no-advance",
     ]) == 0
     swapped = json.loads(capsys.readouterr().out)
@@ -2631,7 +2630,7 @@ def test_prior_review_opt_out_survives_cli_profile_and_yaml(review_candidates, t
     exported.write_text(profiles.export_profile_yaml(saved))
     raw = tmp_path / "review.json"
     raw.write_text(json.dumps({**config, "routing": None}))
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance",
+    command = ["--home", str(state.root), "run", "start", "--no-advance",
                "--prior-review", first["run_id"], "--review-packet", str(packet(2))]
     for args in (["--profile", "fixed"], [str(exported)], [str(raw), "--no-swap-review-models"]):
         assert cli.main([*command, *args]) == 0
@@ -2654,7 +2653,7 @@ def test_prior_review_respects_explicit_model_delegation_and_leaf_routes(review_
     codex = tmp_path / "custom.toml"
     codex.write_text('model = "gpt-custom-reviewer"\n')
     candidate = packet(2)
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance",
+    command = ["--home", str(state.root), "run", "start", "--no-advance",
                "--review-packet", str(candidate), "--profile", "review", "--codex-config", str(codex), "--review-tier", "full"]
     for routing in (
         {"review_backend": "codex", "review_effort": "xhigh"},
@@ -2793,7 +2792,7 @@ def test_preflight_reopens_frozen_attestation_with_explicit_skill_and_four_leave
     state = State(tmp_path / "state")
     projects.create(state, "demo-proj", repo)
     profiles.save_profile(state, "review", {**REVIEW_CONFIG, "mode": "text-only"})
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "review",
+    assert cli.main(["--home", str(state.root), "run", "start", "--profile", "review",
                      "--review-packet", str(packet), "--preflight", str(output), "--no-advance",
                      "--leaf-skill", "root/correctness=ergora-security-review"]) == 0
     run = json.loads(capsys.readouterr().out)
@@ -2877,7 +2876,7 @@ def test_project_skill_scopes_eager_budget_and_run_opt_out(tmp_path, capsys, mon
         run = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
     assert resolved.count("huge") == 1
     profiles.save_profile(state, "opted-out", {**cfg, "project_skills": False})
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "opted-out",
+    assert cli.main(["--home", str(state.root), "run", "start", "--profile", "opted-out",
                      "--no-advance", "--project-skills", "--compact", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["config"]["project_skills"] is True
     assert set(run["admission"]["leaf_skills"]) == {CORRECTNESS}
@@ -2896,7 +2895,7 @@ def test_project_skill_scopes_eager_budget_and_run_opt_out(tmp_path, capsys, mon
     assert "role rule" in node["prompt"] and "matching rule" not in node["prompt"]
     assert "wrong-flow rule" not in node["prompt"]
     profiles.save_profile(state, "review", cfg)
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "start", "--no-advance", "--profile", "review",
+    assert cli.main(["--home", str(state.root), "run", "start", "--no-advance", "--profile", "review",
                      "--no-project-skills", "--leaf-skill", f"{CORRECTNESS}={record['selector']}"]) == 0
     explicit = json.loads(capsys.readouterr().out)
     assert explicit["admission"]["leaf_skills"] == run["admission"]["leaf_skills"]
@@ -2946,7 +2945,7 @@ def test_isolation_diagnostics_only_for_observed_reductions(tmp_path, monkeypatc
         assert b"isolation_degraded" not in rendered and diag["message"].encode() not in rendered
     config = tmp_path / "isolation.json"
     config.write_text(json.dumps({**REVIEW_CONFIG, "mode": "text-only"}))
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", str(config), "--no-advance"]
+    command = ["--home", str(state.root), "run", "start", str(config), "--no-advance"]
     capsys.readouterr()
     for flags in (["--json"], ["--json", "--stream"], ["--stream", "--stream-format", "ndjson"]):
         assert cli.main([*command, *flags]) == 0
@@ -3036,7 +3035,7 @@ def test_explicit_rotation_respects_timeout_only_and_rejects_all_pinned_axes(tmp
         with pytest.raises(ValueError, match="Explicit review rotation cannot be satisfied: routing overrides cover all reviewer axes"):
             engine.start_run(state, raw_config={**cfg, "routing": routing}, options=opts)
     profiles.save_profile(state, "pinned", {**cfg, "routing": {"review_backend": "codex"}})
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "pinned",
+    command = ["--home", str(state.root), "run", "start", "--profile", "pinned",
                "--no-advance", "--swap-review-models"]
     for flags in (["--json", "--compact"], ["--stream", "--stream-format", "ndjson"], ["--json", "--format", "human"],
                   ["--jso", "--format", "human"]):

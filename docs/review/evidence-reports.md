@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/review/evidence-reports.md) · [Documentation](../README.md)
 
-The `evidence-report` preset provides the read-only author `ergora-evidence-report-author@1.0.12`, workflow root `ergora-evidence-report@1.0.13`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
+The `evidence-report` preset provides the read-only author `ergora-evidence-report-author`, workflow root `ergora-evidence-report`, and standalone leaf `root/author`. It organizes complete engineering, research or experiment material supplied by the operator into concise Markdown and, on explicit request, static self-contained HTML, with sources, actual coverage and unverified scope. Unlike the programmatic [`review report`](materials.md), which reads original reviewer runs without an LLM call, this leaf is an explicit report-author invocation. It does not issue formal approval.
 
 ## Optimization reports
 
@@ -11,7 +11,7 @@ Attach the [optimization report Skill](../../src/ergora/data/presets/skills/ergo
 Supply the complete original task, algorithm/computation/data-flow analysis (for example, the original `ergora-training-flow-map` result), redundancy evidence, baseline and every retained trial's full configuration, actual output locations, raw measurements and quality checks. The report proceeds from scope/objective to source flow and redundancy hypotheses, then comparable baseline/candidate tables, diagnosis, decisions and remaining bottlenecks. It preserves complete combined settings, negative results, missing evidence and measured/estimated/unverified distinctions. Different phases, hardware or useful work use separate tables; MFU is optional. This author does not run the flow-map predecessor or measure performance.
 
 ```bash
-ergora workflow autopilot start report.yaml --leaf-skill root/author=ergora-optimization-report
+ergora run start report.yaml --leaf-skill root/author=ergora-optimization-report
 ```
 
 Use `workflow: evidence-report` in `report.yaml`. The standalone commands below cover the base author.
@@ -39,8 +39,9 @@ For public output, prepare shareable source content and logical identifiers firs
 Reuse the [complete manifest and single-leaf input](../definitions/workflows/leaf-calls.md#prepare-complete-single-leaf-input). [Register the project](../projects/registration.md) and authenticate the actual backend first. Importing definitions publishes only to the local definition library; it does not install a CLI, change project bindings or grant execution permission.
 
 ```bash
-ergora workflow install-preset evidence-report
-ergora workflow show ergora-evidence-report 1.0.13 --material
+ergora workflow install-preset evidence-report > ./report-preset.json
+REPORT_VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["root"]["version"])' < ./report-preset.json)"
+ergora workflow show ergora-evidence-report "$REPORT_VERSION" --material
 ```
 
 Save `report-grant.json` with the new root's exact read-only ceiling:
@@ -54,17 +55,17 @@ Save `report-grant.json` with the new root's exact read-only ceiling:
 ```
 
 ```bash
-ergora workflow prepare-manifest ergora-evidence-report 1.0.13 \
+ergora workflow plumbing prepare-manifest ergora-evidence-report "$REPORT_VERSION" \
   --grant ./report-grant.json --directory ./report-manifest
-ergora workflow prepare-from-manifest ./report-manifest root/author \
+ergora workflow plumbing prepare-from-manifest ./report-manifest root/author \
   --task ./report-task.md --directory ./report-input --max-prompt-bytes 190000
-ergora workflow verify-input ./report-input --material
-ergora workflow check-input my-project ./report-input --mode text-only
-ergora workflow run-input my-project ./report-input --mode text-only --timeout 300
-ergora run graph leaf my-project RUN_ID > ./report-observation.json
+ergora workflow plumbing verify-input ./report-input --material
+ergora workflow plumbing check-input my-project ./report-input --mode text-only
+ergora workflow plumbing run-input my-project ./report-input --mode text-only --timeout 300
+ergora workflow plumbing graph leaf my-project RUN_ID > ./report-observation.json
 ```
 
-The full Skill is self-contained and can be inlined in text-only mode, without MCP attachments or new tool grants. `max-prompt-bytes` limits the complete UTF-8 prompt; it does not promise model capacity. The bundled author defaults to `antigravity-cli` `gemini-4-neon-xhigh` with `effort: "xhigh"` (Linux or WSL2). The `root/author` role is `inspector` and its minimum effort is `xhigh`. Keep the declared minimum, or pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` when switching providers (including native Windows). Supply the operator's existing provider configuration through `--codex-config` when switching to a custom Codex provider; templates store no provider credentials. Checking admission does not call the model or establish installation/authentication. Standalone `workflow run-input` does not automatically retry or switch providers. Retain failed/unknown/timed-out original runs and reconcile through their original owner.
+The full Skill is self-contained and can be inlined in text-only mode, without MCP attachments or new tool grants. `max-prompt-bytes` limits the complete UTF-8 prompt; it does not promise model capacity. The bundled author defaults to `antigravity-cli` `gemini-4-neon-xhigh` with `effort: "xhigh"` (Linux or WSL2). The `root/author` role is `inspector` and its minimum effort is `xhigh`. Keep the declared minimum, or pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` when switching providers (including native Windows). Supply the operator's existing provider configuration through `--codex-config` when switching to a custom Codex provider; templates store no provider credentials. Checking admission does not call the model or establish installation/authentication. Standalone `workflow plumbing run-input` does not automatically retry or switch providers. Retain failed/unknown/timed-out original runs and reconcile through their original owner.
 
 ## Inspect the original result and export reading views
 
@@ -77,7 +78,7 @@ Inspect `run.status` plus `input.available`, `prompt.available` and `result.avai
 |`sources`|Array of objects with string fields `id/reference/identity/coverage`, recording actual reading and identity-verification coverage|
 |`limitations`|String array of missing, unread, unverified or inapplicable scope|
 
-Standalone `workflow run-input` and Autopilot both enforce `evidence-report-v1` on the host before recording success. Autopilot repeats the check on replay. The contract also applies to authors in nested report workflows. Rejection records `invalid_evidence_report` and preserves the original provider result and telemetry.
+Standalone `workflow plumbing run-input` and Autopilot both enforce `evidence-report-v1` on the host before recording success. Autopilot repeats the check on replay. The contract also applies to authors in nested report workflows. Rejection records `invalid_evidence_report` and preserves the original provider result and telemetry.
 
 Autopilot retries a read-only report or trial reviewer once per leaf per round by default for malformed JSON or response shape errors. Set `budget.max_retries` to a nonnegative integer, or zero to disable these retries. A retry uses the original deadline and remaining wall budget. The new attempt receives the failed attempt ID and a field or parse location. The rejected response stays in its original record and never becomes an accepted result.
 

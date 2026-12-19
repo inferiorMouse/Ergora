@@ -131,9 +131,9 @@ def _commands(state, tmp_path, tool, directory):
     inputs.write_text(json.dumps({"request": tool.request}), encoding="utf-8")
     prefix = ["--home", str(state.root)]
     confirmation = ["--manifest-digest", frozen["digest"]]
-    dispatch = [*prefix, "workflow", "run", "demo", str(manifest), *confirmation, "--inputs", str(inputs),
+    dispatch = [*prefix, "workflow", "plumbing", "run", "demo", str(manifest), *confirmation, "--inputs", str(inputs),
                 "--directory", str(directory), "--max-prompt-bytes", "100000", "--allow-tool", tool.capability]
-    inspect = [*prefix, "run", "graph", "inspect", "demo", str(directory), *confirmation]
+    inspect = [*prefix, "workflow", "plumbing", "graph", "inspect", "demo", str(directory), *confirmation]
     return dispatch, inspect
 
 

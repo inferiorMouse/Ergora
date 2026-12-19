@@ -86,7 +86,7 @@ def test_tui_session_prefixes_honest_goal_state_machine_and_shell_bounds(
     session = tui.TuiSession(state, tui.TuiLaunchConfig(), color=False)
 
     assert "project add <id> --repo <repo-path>" in session.handle_line("/dag").output
-    assert "ergora run review --help" in session.handle_line("/review").output
+    assert "ergora review --help" in session.handle_line("/review").output
 
     # Shift+Tab cycles view mode without mutating Goal Lock state
     assert session.mode == "guided"
@@ -356,6 +356,30 @@ def test_ui_resume_json_escapes_surrogates_and_preserves_unicode(tmp_path, capsy
     assert json.loads(raw)["selected_session"] == session
 
 
+def test_doctor_project_checks_and_explicit_probe(tmp_path, capsys, monkeypatch):
+    state, _ = create_agent_project(tmp_path)
+    doctor = ["--home", str(state.root), "doctor", "--json"]
+    probes = []
+    monkeypatch.setattr(ui_cli.tools, "_probe_check", lambda check, *a, **kw: probes.append(check["tool"]))
+    assert cli.main(doctor) == 0
+    overview = json.loads(capsys.readouterr().out)
+    assert overview["active_project"] == "demo" and overview["runs_count"] == 0 and "checks" not in overview
+    # Diagnosis still works if a recent Agent document cannot be decoded.
+    with state.connect() as db:
+        db.execute("INSERT INTO agent_runs VALUES (?, ?, ?)", ("broken", "demo", "{"))
+    assert cli.main(doctor) == 0
+    assert json.loads(capsys.readouterr().out)["runs_count"] == 1
+    project = [*doctor, "--project", "demo"]
+    assert cli.main(project) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["checks"] and report["probe"]["requested"] is False and not probes
+    assert cli.main([*project, "--probe", "--timeout", "2"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["probe"]["requested"] and report["probe"]["active_budget_seconds"] == 2 and probes
+    assert cli.main([*doctor, "--probe"]) == 2
+    assert "--project" in capsys.readouterr().err
+
+
 def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     assert cli.main(["--home", str(tmp_path), "ui", "theme", "show", "--json"]) == 0
     show_raw = capsys.readouterr().out
@@ -376,8 +400,7 @@ def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsy
     assert not _ANSI_RE.search(doctor_raw)
     assert json.loads(doctor_raw)["projects_count"] == 0
 
-    assert cli.main(["--home", str(tmp_path), "ui", "status", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["theme"] == "obsidian"
+    assert json.loads(doctor_raw)["theme"] == "obsidian"
 
     assert cli.main(["--home", str(tmp_path), "ui", "resume", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["sessions"] == []
@@ -442,7 +465,7 @@ def test_autopilot_compact_stdout_bytes(
     run = multi_leaf_autopilot_run
     State(tmp_path)
     monkeypatch.setattr(engine, entry_point, lambda *args, **kwargs: run)
-    argv = ["--home", str(tmp_path), "workflow", "autopilot", operation, *arguments]
+    argv = ["--home", str(tmp_path), "run", operation, *arguments]
     expected_full = json.dumps(run, ensure_ascii=False, indent=2) + "\n"
     assert cli.main(argv) == 0
     assert capsys.readouterr().out == expected_full
@@ -505,7 +528,7 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
 
     monkeypatch.setattr(engine, "decide_run", decide)
     monkeypatch.setattr(engine, "stop_run", lambda *args, **kwargs: {**run, "status": "stopped"})
-    prefix = ["--home", str(tmp_path), "workflow", "autopilot"]
+    prefix = ["--home", str(tmp_path), "run"]
     decide_args = [*prefix, "decide", run["run_id"], "approve", "--decision-id", decision_id, "--format", "human"]
     assert cli.main(decide_args) == 0
     assert f"Decision ID: {decision_id}" in capsys.readouterr().out
@@ -515,17 +538,17 @@ def test_autopilot_full_decision_id_and_human_mutation_output(multi_leaf_autopil
     assert "status=stopped" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("args", [["status", "a" * 16], ["runs"], ["events", "a" * 16], ["handoff", "list", "a" * 16]])
+@pytest.mark.parametrize("args", [["status", "a" * 16], ["show", "a" * 16], ["list"], ["events", "a" * 16], ["handoff", "list", "a" * 16]])
 def test_autopilot_reads_leave_missing_home_untouched(tmp_path, capsys, args):
     home = tmp_path / "missing-home"
-    assert cli.main(["--home", str(home), "workflow", "autopilot", *args]) == 2
+    assert cli.main(["--home", str(home), "run", *args]) == 2
     assert capsys.readouterr().err
     assert not home.exists()
 
 
 def test_autopilot_init_valid_yaml_exclusive_output_and_no_state(tmp_path, capsys):
     home = tmp_path / "unused-home"
-    prefix = ["--home", str(home), "workflow", "autopilot", "init"]
+    prefix = ["--home", str(home), "run", "init"]
     assert cli.main(prefix) == 0
     stdout = capsys.readouterr().out
     config = profiles.parse_config_bytes(stdout.encode(), ".yaml", require_goal=True)
@@ -565,7 +588,7 @@ def test_autopilot_handoff_human_format_and_default_json(
     result = [record] if operation == "list" else record
     monkeypatch.setattr(handoff, entry_point, lambda *args, **kwargs: result)
     target = "packet.json" if operation == "verify" else "0123456789abcdef"
-    argv = ["--home", str(tmp_path), "workflow", "autopilot", "handoff", operation, target, *tail]
+    argv = ["--home", str(tmp_path), "run", "handoff", operation, target, *tail]
     code = int(operation == "verify")
     expected_json = {"schema_version": 1, "handoffs": result} if operation == "list" else result
     if operation == "verify":

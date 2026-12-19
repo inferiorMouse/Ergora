@@ -437,7 +437,7 @@ def test_status_reads_overdue_checkpoint_without_settling(autopilot_console, mon
 
     before = snapshot()
     url = f"/api/autopilot/runs/{run_id}"
-    command = ["--home", str(state.root), "workflow", "autopilot", "status", run_id]
+    command = ["--home", str(state.root), "run", "status", run_id]
     with monkeypatch.context() as reader:
         reader.setattr(_store, "state_lock", lambda _: pytest.fail("Status acquired the run write lock"))
         assert cli.main(command) == 0
@@ -574,7 +574,7 @@ def test_autopilot_cli_and_supervisor_status_summarize_recorded_handoffs(autopil
 
     monkeypatch.setattr(handoff, "list_handoffs", unexpected_verification)
     monkeypatch.setattr(_handoff_receipts, "_verify_live_run_for_handoff", unexpected_verification)
-    prefix = ["--home", str(state.root), "workflow", "autopilot"]
+    prefix = ["--home", str(state.root), "run"]
     assert cli.main([*prefix, "status", run_id, "--compact", "--events"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["events"]
@@ -1353,7 +1353,7 @@ def test_cli_and_http_bind_the_same_present_start_overrides(autopilot_console, m
     # Capture at the domain entry after both transports have parsed their real command/payload.
     monkeypatch.setattr(engine, "start_run", lambda *args, **kwargs: {"status": "running", "run_id": "fixture"})
     monkeypatch.setattr(engine, "read_recent_run_events", lambda *args, **kwargs: [])
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", "--profile", "demo"]
+    command = ["--home", str(state.root), "run", "start", "--profile", "demo"]
     assert cli.main([*command, "--mode", "text-only", "--max-concurrency", "3", "--inactivity-timeout", "17",
                      "--leaf-skill", "root/review=evidence", "--human-gate", "final_accept"]) == 0
     values = {"profile": "demo", "mode": "text-only", "max_concurrency": 3, "inactivity_timeout_seconds": 17,

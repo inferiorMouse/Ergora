@@ -1072,8 +1072,7 @@ class TestQuotaDecisionCliAndHttp:
         rc = ergora_cli.main([
             "--home",
             str(state.root),
-            "workflow",
-            "autopilot",
+            "run",
             "decide",
             paused["run_id"],
             "retry",

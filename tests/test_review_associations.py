@@ -319,7 +319,7 @@ def test_external_collection_freezes_observed_commits_and_new_heads_without_stat
     binding_file.write_text(json.dumps(service.backend.binding), encoding='utf-8')
     with service.state.connect() as db:
         before = list(db.iterdump())
-    assert cli.main(['--home', str(unused_home), 'run', 'review', 'collect', str(repository), '--binding', str(binding_file),
+    assert cli.main(['--home', str(unused_home), 'review', 'collect', str(repository), '--binding', str(binding_file),
         '--number', '11', '--requirements', str(options['requirements']), '--context', 'caller.py',
         '--context', 'config.toml', '--evidence', str(options['evidence'][0]), '--directory', str(destination)]) == 0
     result = json.loads(capsys.readouterr().out)
@@ -350,10 +350,22 @@ def test_external_collection_freezes_observed_commits_and_new_heads_without_stat
     with service.state.connect() as db:
         assert list(db.iterdump()) == before
     monkeypatch.delenv('ERGORA_FIXTURE_ISSUE_TOKEN')
-    offline = subprocess.run([sys.executable, '-m', 'ergora', '--home', str(unused_home), 'run', 'review', 'read-source',
+    offline = subprocess.run([sys.executable, '-m', 'ergora', '--home', str(unused_home), 'review', 'inspect', '--full',
         str(destination), '--sha256', result['source_sha256']], env=dict(os.environ, PATH=''), capture_output=True, text=True)
     assert offline.returncode == 0, offline.stderr
     assert json.loads(offline.stdout) == frozen and len(service.calls) == 4 and not unused_home.exists()
+    inspect = ['--home', str(unused_home), 'review', 'inspect', str(destination)]
+    assert cli.main(inspect) == 0
+    assert json.loads(capsys.readouterr().out) == {k: v for k, v in result.items() if k != 'directory'}
+    assert cli.main([*inspect, '--sha256', result['packet_sha256']]) == 2
+    assert 'source differs from expected SHA256' in capsys.readouterr().err
+    (destination / 'packet.json').write_bytes(original['material/packet.json'])
+    assert cli.main(inspect) == 2
+    assert not capsys.readouterr().out and not unused_home.exists()
+    (destination / 'packet.json').unlink()
+    (destination / 'material/packet.json').write_bytes(original['material/packet.json'] + b' ')
+    assert cli.main([*inspect, '--sha256', result['source_sha256']]) == 2
+    assert 'packet differs from expected SHA256' in capsys.readouterr().err
 
 
 def test_external_source_relationships_are_verified_beyond_file_checksums(external_review, tmp_path):
@@ -403,7 +415,7 @@ def test_external_review_input_keeps_full_observation_and_source_without_new_pla
     monkeypatch.delenv('ERGORA_FIXTURE_ISSUE_TOKEN')
     monkeypatch.setenv('PATH', '')
     unused_home = tmp_path / 'unused-home'
-    assert cli.main(['--home', str(unused_home), 'run', 'review', 'prepare-input', str(source), '--source-kind', 'external',
+    assert cli.main(['--home', str(unused_home), 'review', 'manual', 'prepare-input', str(source), '--source-kind', 'external',
         '--source-sha256', receipt['source_sha256'], '--manifest', manifest['path'], '--manifest-digest', manifest['digest'],
         '--instance', 'root/domain/review', '--max-prompt-bytes', '1000000', '--directory', str(destination)]) == 0
     selected = json.loads(capsys.readouterr().out)

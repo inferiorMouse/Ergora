@@ -26,6 +26,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ergora workflow presets
 ergora workflow install-preset engineering-review
+ergora run --help
+ergora review --help
 ergora ui web
 ```
 
@@ -49,7 +51,7 @@ ergora ui web
 
 ## 原始候选与独立审查
 
-`ergora run review` 根据固定提交生成审查材料。通过 `ergora run candidate-check` 授权与原导出记录绑定的固定检查，并读取作业回执。历史任务仍由原始安装环境管理。[候选检查流程](docs/zh-CN/development/run-and-recover.md)
+`ergora review` 根据固定提交生成审查材料。通过 `ergora workflow plumbing candidate-check` 授权与原导出记录绑定的固定检查，并读取作业回执。历史任务仍由原始安装环境管理。[候选检查流程](docs/zh-CN/development/run-and-recover.md)
 
 定义沿结构父链累积祖先 Skill 和上下文，同时逐级收窄权限。有效定义或已保存 manifest 不会执行图。[工作流合同](docs/zh-CN/definitions/workflows/contracts.md)和[权限规则](docs/zh-CN/definitions/workflows/permissions.md)解释支持的投影与限制。
 
@@ -65,6 +67,6 @@ Ergora `0.2.0` 适用于在单机上对可信项目进行小规模试用。Linux
 
 从[设计原理](docs/zh-CN/design/overview.md)、[架构](docs/zh-CN/architecture/current.md)、[源码所有权地图](docs/zh-CN/architecture/module-map.md)和[组件变更协议](docs/zh-CN/architecture/component-change-protocols.md)开始。[格式合同](docs/zh-CN/architecture/contracts/formats.md)和[内容身份](docs/zh-CN/architecture/contracts/identities.md)描述各自独立的持久输入与摘要。贡献者应阅读根[协作规则](AGENTS.md)和[当前计划](docs/zh-CN/PLAN.md)。
 
-独立的[编辑器比较示例](examples/editor-comparison/README.md)有自己的 Node 构建要求。通过 `ergora run candidate-check --help` 查看独立固定检查命令。
+独立的[编辑器比较示例](examples/editor-comparison/README.md)有自己的 Node 构建要求。通过 `ergora workflow plumbing candidate-check --help` 查看独立固定检查命令。
 
 Apache-2.0。参见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。

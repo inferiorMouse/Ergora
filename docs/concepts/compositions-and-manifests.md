@@ -24,8 +24,8 @@ flowchart LR
 Ergora never executes an unreviewed graph directly from a preset name. Every static composition follows a three-step lock:
 
 1. **Preview (`ergora workflow preview`)**: Expands all child nodes against your `grant.json`, computes total instances and material bytes, and prints `preview_sha256`.
-2. **Freeze (`ergora workflow freeze-manifest`)**: Requires `--preview-sha256 "$PREVIEW_SHA"` and writes a complete manifest directory containing every pinned definition and asset.
-3. **Check (`ergora workflow verify-manifest`)**: Recomputes the manifest digest offline to show that nothing changed on disk.
+2. **Freeze (`ergora workflow plumbing freeze-manifest`)**: Requires `--preview-sha256 "$PREVIEW_SHA"` and writes a complete manifest directory containing every pinned definition and asset.
+3. **Check (`ergora workflow plumbing verify-manifest`)**: Recomputes the manifest digest offline to show that nothing changed on disk.
 
 ## Concrete `demo-opt` example
 

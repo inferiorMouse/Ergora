@@ -359,7 +359,7 @@ def test_cli_and_web_share_binding_and_evaluation_decisions_with_utf8_bom(contra
                                    ({"extra": "field"}, False), ({"timeout_seconds": 5.0}, False)]:
             value = {**manifest, **changes}
             manifest_path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8-sig")
-            result = cli(["run", "evaluation", "register", "schema-demo", str(manifest_path)])
+            result = cli(["workflow", "plumbing", "evaluation", "register", "schema-demo", str(manifest_path)])
             response = client.post("/api/projects/schema-demo/evaluations/suites", json=value)
             assert (result.returncode == 0) == accepted
             assert (response.status_code == 200) == accepted

@@ -81,7 +81,7 @@ TUI 输入框支持 5 种快捷前缀：
 
 ### 持久化目标锁定边界
 
-`/goal` 与 `--goal` 会将当前目标锁定契约与修订摘要持久化到 `$ERGORA_HOME/autopilot/sessions/` 下的 Autopilot 监管者会话中；使用 `ergora ui terminal --resume SESSION_ID` 重启终端时会自动重载锁定状态与 `/exit` 防误退护栏。配合 `/autopilot`（或 `ergora workflow autopilot`）可在只读叶准入边界内驱动配置化工作流；`/goal` 不会静默放宽只读权限，也不会授权真实 GPU 训练。详见[配置化 Autopilot 与模板监管者](autopilot.md)。
+`/goal` 与 `--goal` 会将当前目标锁定契约与修订摘要持久化到 `$ERGORA_HOME/autopilot/sessions/` 下的 Autopilot 监管者会话中；使用 `ergora ui terminal --resume SESSION_ID` 重启终端时会自动重载锁定状态与 `/exit` 防误退护栏。配合 `/autopilot`（或 `ergora run`）可在只读叶准入边界内驱动配置化工作流；`/goal` 不会静默放宽只读权限，也不会授权真实 GPU 训练。详见[配置化 Autopilot 与模板监管者](autopilot.md)。
 
 ## 3. 自定义快捷键
 

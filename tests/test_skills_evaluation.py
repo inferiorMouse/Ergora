@@ -1033,7 +1033,7 @@ def test_retrospective_rejects_misbound_or_unsafe_candidate_without_partial_cli_
         proposal['candidate']['files'][path] = {'text': 'Conflicts with the existing Skill file.', 'executable_bits': 0}
     result_path.write_text(json.dumps({'summary': 'Proposed.', 'artifacts': {'response': json.dumps(proposal)}}))
     unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'run', 'retrospective', 'check', str(options['destination']), str(result_path)]) == 2
+    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'check', str(options['destination']), str(result_path)]) == 2
     captured = capsys.readouterr()
     assert captured.out == '' and reason in captured.err and not unused.exists()
 
@@ -1161,7 +1161,7 @@ def test_retrospective_export_rejects_before_partial_output_or_changing_existing
         (target / 'sentinel').write_bytes(b'Keep existing bytes.')
     digest = checked['candidate_digest'] if case not in ('selection', 'null') else '0' * 64
     unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'run', 'retrospective', 'export', str(options['destination']), str(result), str(target),
+    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'export', str(options['destination']), str(result), str(target),
         '--result-sha256', hashlib.sha256(result.read_bytes()).hexdigest(), '--candidate-digest', digest]) == 2
     captured = capsys.readouterr()
     assert captured.out == '' and reason in captured.err and not unused.exists()
@@ -1623,7 +1623,7 @@ def test_observer_cli_verify_retries_and_conflicts(observer_run, interrupted, mo
     seen = []
     send = _ratchet_inference(run, digest, "delete", seen)
     _patch_inference_connection(monkeypatch, cli, lambda url, data: send(data))
-    args = ["--home", str(state.root), "run", "retrospective"]
+    args = ["--home", str(state.root), "workflow", "plumbing", "retrospective"]
     assert cli.main([*args, "observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/model", "--wall-share", "1", "--cost-share", "0.5"]) == 0
     proposal = json.loads(capsys.readouterr().out)["proposal"]
@@ -1827,7 +1827,7 @@ def test_benchmark_observer_replays_only_pinned_tool_output(observer_run, change
     monkeypatch.setattr(graph_execution._GraphRun, "reserve_tool", no_job)
     monkeypatch.setattr(job_tool, "get_job_runner", no_job)
     _patch_inference_connection(monkeypatch, cli, send)
-    args = ["--home", str(state.root), "run", "retrospective"]
+    args = ["--home", str(state.root), "workflow", "plumbing", "retrospective"]
     assert cli.main([*args, "observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/model", "--wall-share", "1", "--cost-share", "0.5"]) == 0
     observed = json.loads(capsys.readouterr().out)
@@ -1914,12 +1914,12 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, monkeyp
         return {"response": cases[0]["required"]["result"], "tokens": 10, "model_revision": data["model_revision"]}
 
     _patch_inference_connection(monkeypatch, cli, send)
-    assert cli.main(["--home", str(state.root), "run", "retrospective", "observe", "demo",
+    assert cli.main(["--home", str(state.root), "workflow", "plumbing", "retrospective", "observe", "demo",
                      "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1"]) == 0
     observed = json.loads(capsys.readouterr().out)
     assert observed["proposal"], observed
-    assert cli.main(["--home", str(state.root), "run", "retrospective", "verify", "demo",
+    assert cli.main(["--home", str(state.root), "workflow", "plumbing", "retrospective", "verify", "demo",
                      "--proposal", observed["proposal"], "--suite", str(suite)]) != 0
     assert not list(state.root.rglob(observed["proposal"] + "-replay"))
     assert not list(state.root.rglob("observer-results.jsonl"))
@@ -1953,7 +1953,7 @@ def _prepare_readonly_pair(observer_run, monkeypatch, port):
 def test_readonly_paired_replay_requires_producer_port(observer_run, monkeypatch, capsys):
     state, run, digest, suite, cli = observer_run
     _prepare_readonly_pair(observer_run, monkeypatch, "result")
-    assert cli.main(["--home", str(state.root), "run", "retrospective", "observe", "demo",
+    assert cli.main(["--home", str(state.root), "workflow", "plumbing", "retrospective", "observe", "demo",
                      "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
                      "--endpoint", "https://observer.invalid/test", "--wall-share", "1", "--cost-share", "1"]) == 0
     observed = json.loads(capsys.readouterr().out)
@@ -1965,7 +1965,7 @@ def test_observer_cli_observe_verify_ablate(observer_run, monkeypatch, capsys):
     pairs = _prepare_readonly_pair(observer_run, monkeypatch, "answer")
 
     def command(*argv):
-        assert cli.main(["--home", str(state.root), "run", "retrospective", *argv]) == 0
+        assert cli.main(["--home", str(state.root), "workflow", "plumbing", "retrospective", *argv]) == 0
         return json.loads(capsys.readouterr().out)
 
     observed = command("observe", "demo", "--run", run["run_id"], "--snapshot", digest, "--suite", str(suite),
@@ -2035,7 +2035,7 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
         return {"response": result, "tokens": 10, "model_revision": data["model_revision"]}
 
     _patch_inference_connection(monkeypatch, cli, send)
-    args = ["--home", str(state.root), "run", "retrospective"]
+    args = ["--home", str(state.root), "workflow", "plumbing", "retrospective"]
     def command(argv, code=0):
         status = cli.main(args + argv)
         output = capsys.readouterr()

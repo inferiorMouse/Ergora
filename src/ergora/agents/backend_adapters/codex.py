@@ -311,7 +311,7 @@ def _codex_routing_guidance(
 
 class CodexBackend(AgentBackend):
     invocation_modes = ("native", "text-only", "task-mcp", "workspace-task-mcp")
-    guidance = ("Use codex login, then ergora tools check PROJECT --probe; stored credentials do not verify account access or quota.",)
+    guidance = ("Use codex login, then ergora doctor --project PROJECT --probe; stored credentials do not verify account access or quota.",)
 
     telemetry_artifact = "stdout.txt"
     progress_events = ("turn.started", "item.started", "item.updated", "item.completed", "turn.completed")

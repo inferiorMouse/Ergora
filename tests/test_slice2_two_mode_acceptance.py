@@ -1147,7 +1147,7 @@ def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypa
         monkeypatch.setattr(client, "submit", request_stop)
     else:
         assert advance()["status"] == "waiting_external"
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "stop", run_id,
+        assert cli.main(["--home", str(state.root), "run", "stop", run_id,
                          "--measurement-provider", f"{repo}/untrusted.py:build"]) == 2
         assert "measurement provider" in capsys.readouterr().err and not client.cancelled
         assert _store.stop_flag_present(_store.run_dir(state, run_id))
@@ -1849,7 +1849,7 @@ def build(settings):
     job.write_text(json.dumps(config))
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"root": str(state.root), "marker": "private-collector-option"}))
-    prefix = ["--home", str(state.root), "workflow", "autopilot"]
+    prefix = ["--home", str(state.root), "run"]
     flags = ["--measurement-provider", f"{script}:build", "--measurement-provider-config"]
     for invalid in (["--preview", *flags, str(settings)], ["--measurement-provider-config", str(settings)],
                     ["--measurement-provider", f"{repo}/untrusted.py:build"]):

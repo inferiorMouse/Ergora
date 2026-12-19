@@ -114,7 +114,7 @@ def test_workflow_retrospective_complete_offline_revision_export_import_and_old_
     readback = retrospectives.inspect_input(options['destination'], project_id='demo')
     assert readback['digest'] == prepared['digest'] and readback['retrospective_request'] == task
     unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'run', 'retrospective', 'check-workflow', str(options['destination']), str(result),
+    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'check-workflow', str(options['destination']), str(result),
                      '--result-sha256', sha]) == 0
     checked = json.loads(capsys.readouterr().out)
     assert not unused.exists() and checked['input_digest'] == prepared['digest']
@@ -175,7 +175,7 @@ def test_workflow_retrospective_rejects_authority_or_gate_changes(workflow_retro
         proposal['observations'][0]['citations'][0]['sha256'] = '0' * 64
     result.write_bytes(json.dumps({'summary': 'Unsafe proposal.', 'artifacts': {'response': json.dumps(proposal)}}).encode())
     unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'run', 'retrospective', 'check-workflow', str(options['destination']), str(result)]) == 2
+    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'check-workflow', str(options['destination']), str(result)]) == 2
     captured = capsys.readouterr()
     assert not captured.out and reason.casefold() in captured.err.casefold() and not unused.exists()
     assert workflows.get(state, target['definition']['id'], target['definition']['version'])['digest'] == target['digest']
@@ -446,7 +446,7 @@ def test_revision_impact_uses_exact_roots_and_keeps_existing_revision_identity(b
         pytest.fail("read-only revision impact constructed State")
 
     monkeypatch.setattr(cli, "State", deny_state)
-    arguments = ["--home", str(state.root), "workflow", "revise", "shared-work", "1.0.0",
+    arguments = ["--home", str(state.root), "workflow", "plumbing", "revise", "shared-work", "1.0.0",
                  "--base-digest", original["digest"], "--document", str(document), "--impact", str(selection)]
     assert cli.main(arguments) == 2
     assert "requires --check or --preview-resources" in capsys.readouterr().err
@@ -507,7 +507,7 @@ def test_revision_plan_prepares_shared_parents_from_published_replacements(base,
     monkeypatch.setattr(cli, "State", deny_state)
     request = folder / "revision-plan.json"
     request.write_text(json.dumps(selection), encoding="utf-8")
-    assert cli.main(["--home", str(state.root), "workflow", "plan-revisions", str(request)]) == 0
+    assert cli.main(["--home", str(state.root), "workflow", "plumbing", "plan-revisions", str(request)]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert not plan["published"] and not plan["executable"]
     assert [row["base"] for row in plan["parents"]] == [middle, *roots]
@@ -1102,7 +1102,7 @@ def test_cli_check_and_failed_preview_do_not_create_state(tmp_path):
     def cli(*arguments):
         return subprocess.run([sys.executable, "-m", "ergora", "--home", str(absent), "workflow", *arguments],
                               capture_output=True, text=True, encoding="utf-8", timeout=30)
-    checked = cli("check", str(EXAMPLES / "composition/parallel-review"), "--material")
+    checked = cli("plumbing", "check", str(EXAMPLES / "composition/parallel-review"), "--material")
     assert checked.returncode == 0, checked.stderr
     assert json.loads(checked.stdout)["resources"][0]["text"] and not absent.exists()
     missing = cli("preview", "parallel-review", "1.0.0", "--grant", str(EXAMPLES / "composition/preview-grant.json"))
@@ -1146,7 +1146,7 @@ def test_prepared_input_retains_every_ancestor_skill_tree_and_is_independent_of_
     task.write_bytes(raw_task)
     permissions = directory / "grant.json"
     permissions.write_text(json.dumps(grant()), encoding="utf-8")
-    assert main(["--home", str(state.root), "workflow", "prepare", "outer", "1.0.0", "root/child/review",
+    assert main(["--home", str(state.root), "workflow", "plumbing", "prepare", "outer", "1.0.0", "root/child/review",
                  "--grant", str(permissions), "--task", str(task), "--directory", str(directory / "cli-prepared"),
                  "--max-prompt-bytes", "30000"]) == 0
     assert json.loads(capsys.readouterr().out)["digest"] == checked["digest"]
@@ -1161,7 +1161,7 @@ def test_prepared_input_retains_every_ancestor_skill_tree_and_is_independent_of_
         workflows.prepare_input(state.root, "outer", "1.0.0", "root/child/review", grant(), raw_task,
                                 directory / "denied", 30000)
     shutil.rmtree(state.root)
-    assert main(["--home", str(state.root), "workflow", "verify-input", str(directory / "cli-prepared"), "--material"]) == 0
+    assert main(["--home", str(state.root), "workflow", "plumbing", "verify-input", str(directory / "cli-prepared"), "--material"]) == 0
     assert json.loads(capsys.readouterr().out)["prompt"] == checked["prompt"] and not state.root.exists()
 
 

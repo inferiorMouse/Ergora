@@ -296,7 +296,7 @@ def test_registered_followup_matches_compacted_history_and_adjudications(tmp_pat
     packets.prepare(repo, destination=tmp_path / "followup", **options)
     path = tmp_path / "config.json"
     path.write_bytes(canonical_json_bytes(config))
-    command = ["--home", str(state.root), "workflow", "autopilot", "start", str(path), "--review-packet",
+    command = ["--home", str(state.root), "run", "start", str(path), "--review-packet",
                str(tmp_path / "followup"), "--prior-review", first["run_id"], "--re-review-mode", "full"]
     assert cli.main([*command, "--no-advance"]) == 0
     preview = json.loads(capsys.readouterr().out)

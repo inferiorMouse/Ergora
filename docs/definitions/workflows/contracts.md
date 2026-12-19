@@ -66,7 +66,7 @@ A Workflow `choose-agent` node takes its `source` from the `result` of its sole 
 
 The selector returns the chosen local ID or `none` in its `result`. An all-join waits for the selected path and records skipped branches.
 
-Each `run.json` entry in `route_decisions` binds the selector decision to the analyzer's exact source instance, original run ID, input digest and result digest. It records eligible and skipped full instance paths in declaration order and the chosen path or null. Use the saved analyzer run ID with `ergora run graph leaf` to read the original input and reply.
+Each `run.json` entry in `route_decisions` binds the selector decision to the analyzer's exact source instance, original run ID, input digest and result digest. It records eligible and skipped full instance paths in declaration order and the chosen path or null. Use the saved analyzer run ID with `ergora workflow plumbing graph leaf` to read the original input and reply.
 
 ## Static required and advisory review declarations
 
@@ -75,10 +75,10 @@ An Agent node with `role: reviewer` in `WorkflowDefinition` (`schema_version: 1`
 For example, [review-requirements](../../../examples/composition/review-requirements/workflow.json) makes structure review required and test-value review advisory:
 
 ```bash
-ergora workflow check examples/composition/review-requirements
+ergora workflow plumbing check examples/composition/review-requirements
 ergora workflow import examples/composition/review-requirements
 ergora workflow preview review-requirements 1.0.0 --grant examples/composition/preview-grant.json
-ergora workflow prepare-manifest review-requirements 1.0.0 --grant examples/composition/preview-grant.json --directory ./review-requirements-manifest
+ergora workflow plumbing prepare-manifest review-requirements 1.0.0 --grant examples/composition/preview-grant.json --directory ./review-requirements-manifest
 ```
 
 First import the structure reviewer and test-value reviewer using the [workflow composition example](compose.md#run-the-example). Preview displays each leaf's declaration on `composition-preview` (`schema_version: 1`), and complete bundles/backups preserve the original identity.

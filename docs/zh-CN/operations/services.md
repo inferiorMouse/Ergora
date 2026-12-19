@@ -4,7 +4,7 @@
 
 ## 诊断与修复
 
-`ergora tools check PROJECT` 基于有效绑定展示安装、版本、认证、连通性、任务前置条件与修复指引，并附带项目修订与配置摘要。默认仅做本地安装检查，不连接外部服务也不调用模型。`ergora tools check PROJECT --probe --timeout 5` 主动探测原生 CLI 版本、Codex 凭据状态及 ReMe TCP 可达性；`--timeout` 为全部主动探测共享的 1–30 秒预算，本地安装检查与进程清理另计。工具绑定页面提供相同主动探测入口，API 为 `POST /api/projects/PROJECT/doctor`（请求体 `{"timeout":5}`，保留本地写请求头 `X-Ergora-Request: 1`）。
+`ergora doctor --project PROJECT --json` 基于有效绑定展示安装、版本、认证、连通性、任务前置条件与修复指引，并附带项目修订与配置摘要。默认仅做本地安装检查，不连接外部服务也不调用模型。`ergora doctor --project PROJECT --probe --timeout 5` 主动探测原生 CLI 版本、Codex 凭据状态及 ReMe TCP 可达性；`--timeout` 为全部主动探测共享的 1–30 秒预算，本地安装检查与进程清理另计。工具绑定页面提供相同主动探测入口，API 为 `POST /api/projects/PROJECT/doctor`（请求体 `{"timeout":5}`，保留本地写请求头 `X-Ergora-Request: 1`）。
 
 `credentials_present` 仅表示 CLI/环境中存在凭据，不证明账号、额度或模型可用；`tcp_reachable` 仅证明传输可达，不证明服务协议、授权、命名空间或 Worker 就绪。`not_checked`、`not_confirmed`、超时与预算耗尽均不得视作通过。doctor 不会执行自定义命令；Claude/mini/Forge 的认证与真实任务仍需按修复指引显式验收，且 Forge 版本须匹配固定提交。`task_availability: available` 仅表示 SQLite/手动操作等本地前置条件可用，不等于正式六阶段验收。原始探测输出既不返回也不持久化，仅返回版本号或状态。
 
@@ -14,7 +14,7 @@
 
 ## 显式服务管理
 
-在 Linux/WSL2 上选择已登记的服务，使用 `ergora project show PROJECT` 返回的当前修订。服务栈归属已登记的执行目录。
+在 Linux/WSL2 上选择已登记的服务，使用 `ergora project show PROJECT --raw` 返回的当前修订。服务栈归属已登记的执行目录。
 
 ```bash
 ergora ops services status my-project
@@ -36,15 +36,14 @@ ergora ops services shutdown my-project --revision 1 --confirm --timeout 30
 
 ```bash
 ergora project add my-project --repo "$HOME/projects/my-project"
-ergora project show my-project
-ergora project config my-project
+ergora project show my-project --raw
 ergora tools list
-ergora tools check my-project
+ergora doctor --project my-project --json
 # JSON 示例：{"tool":"codex","model":"YOUR_MODEL_ID"}
 ergora project bind my-project reviewer --binding reviewer.json --revision CURRENT_REVISION
-ergora run agent run my-project reviewer --prompt review-request.md --timeout 300
-ergora run agent runs my-project
-ergora run agent output my-project RUN_ID
+ergora workflow plumbing agent run my-project reviewer --prompt review-request.md --timeout 300
+ergora workflow plumbing agent runs my-project
+ergora workflow plumbing agent output my-project RUN_ID
 ```
 
 ### 项目原生会话
@@ -52,18 +51,18 @@ ergora run agent output my-project RUN_ID
 如需保持普通原生开发对话，在项目总览打开“项目会话 / 运行 Agent”，选择历史会话并输入下一条 prompt。视图展示原角色、仓库、后端、沙箱、模型与续接可用性。新建会话一次性选定角色、可选模板产物、Skill、记忆查询与可信原生配置，后续轮次沿用冻结设置与材料。此路径保留该角色的原生工作区权限，不创建正式任务或候选批准。持久接口在 Linux/WSL2 上选用 Codex，不支持的配置会显式失败；实际原生执行与恢复须随所选 CLI 与 provider 另行验证。
 
 ```bash
-ergora run agent run my-project implementer --prompt develop.md --session-intent BIRTH_INTENT --revision CURRENT_REVISION --codex-config native.toml
-ergora run agent sessions my-project
-ergora run agent sessions my-project --intent BIRTH_INTENT
-ergora run agent session my-project SESSION_ID
-ergora run agent continue my-project SESSION_ID --parent LATEST_RUN_ID --prompt next.md --revision CURRENT_REVISION --intent TURN_INTENT
-ergora run agent continuation-receipt my-project SESSION_ID --parent LATEST_RUN_ID --intent TURN_INTENT
-ergora run agent stop my-project SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT
+ergora workflow plumbing agent run my-project implementer --prompt develop.md --session-intent BIRTH_INTENT --revision CURRENT_REVISION --codex-config native.toml
+ergora workflow plumbing agent sessions my-project
+ergora workflow plumbing agent sessions my-project --intent BIRTH_INTENT
+ergora workflow plumbing agent session my-project SESSION_ID
+ergora workflow plumbing agent continue my-project SESSION_ID --parent LATEST_RUN_ID --prompt next.md --revision CURRENT_REVISION --intent TURN_INTENT
+ergora workflow plumbing agent continuation-receipt my-project SESSION_ID --parent LATEST_RUN_ID --intent TURN_INTENT
+ergora workflow plumbing agent stop my-project SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT
 ```
 
-为每次显式操作选用稳定唯一的 intent。列表与详情分页支持 `--after` 与 `--limit`，须手动沿 `next_after` 翻页。回复丢失后保留原 intent，先核查精确原会话/轮次再提交新工作。`agent sessions --intent` 观察原出生 intent 而不调用 Agent。控制台将未决请求暂存于当前标签页会话存储并提供“检查原操作”，绝不自动重发。`stop_requested`、通知投递与已确认进程清理是独立事实。仅当领域层报告 `can_continue` 时才可续接，配置漂移或清理证据缺失会显式阻塞。常规源码与 HEAD 编辑属于正常开发行为。
+为每次显式操作选用稳定唯一的 intent。列表与详情分页支持 `--after` 与 `--limit`，须手动沿 `next_after` 翻页。回复丢失后保留原 intent，先核查精确原会话/轮次再提交新工作。`ergora workflow plumbing agent sessions --intent` 观察原出生 intent 而不调用 Agent。控制台将未决请求暂存于当前标签页会话存储并提供“检查原操作”，绝不自动重发。`stop_requested`、通知投递与已确认进程清理是独立事实。仅当领域层报告 `can_continue` 时才可续接，配置漂移或清理证据缺失会显式阻塞。常规源码与 HEAD 编辑属于正常开发行为。
 
-当所选父轮次仍占用会话槽位时，可用 `agent continue --wait-for-slot --timeout SECONDS` 在前台等待，等待与新轮次共享超时。命令在入口处及取得槽位后都会对账已预留的 intent。新轮次须提供当前项目修订。原会话在无关绑定更新时保持冻结上下文；若其角色绑定、项目登记或更正建议策略发生实质变化（即使随后改回），则必须新建会话。每个准入轮次都会记录所选项目修订。等待期间保持调用进程存活，并用精确续接回执对账中断调用或检查并发预留。
+当所选父轮次仍占用会话槽位时，可用 `ergora workflow plumbing agent continue --wait-for-slot --timeout SECONDS` 在前台等待，等待与新轮次共享超时。命令在入口处及取得槽位后都会对账已预留的 intent。新轮次须提供当前项目修订。原会话在无关绑定更新时保持冻结上下文；若其角色绑定、项目登记或更正建议策略发生实质变化（即使随后改回），则必须新建会话。每个准入轮次都会记录所选项目修订。等待期间保持调用进程存活，并用精确续接回执对账中断调用或检查并发预留。
 
 对续接轮次，回执命令与控制台按 session、parent 与 intent 读取精确原轮次：`dispatch` 为 `unrecorded` 表示请求包与预留均不可见，`reserved` 表示存在原预留，`attempted` 表示存在原派发尝试，`accepted` 表示监督进程已接受请求（进程退出后仍可读）。缺失或损坏的派发证据报告 `incomplete` 并附原因；存在原请求包但无已核验预留时报告 `incomplete` 且 `run: null`，控制台保持该 intent 待决并在部分证据存在期间拒绝再次提交。已记录的 `run` 独立报告运行中/终态或未知结果。`unrecorded` 可能与原请求竞态，应保留原 intent 再次观察。只读接口为 `GET /api/projects/ID/agent-sessions/SESSION_ID/continuations/TURN_INTENT?parent_run_id=LATEST_RUN_ID`。
 
@@ -73,21 +72,21 @@ ergora run agent stop my-project SESSION_ID --run EXACT_RUN_ID --intent STOP_INT
 
 如需在 Linux/WSL2 上向新建纯文本审查会话交付一次固定检查结果，选择带只读沙箱的 `codex` 审查者绑定，以及可报告版本号且支持 App Server 的 Codex CLI，在 `--codex-config` 中固定授权 provider（`wire_api = "responses"` 且 `requires_openai_auth = false`）。App Server 在全新私有原生主目录启动，通过所选 provider 的环境变量引用接收凭据；内置验证使用受控本地回环 provider。
 
-在同一控制目录下，从 `ergora run candidate-check status PROJECT OPERATION_ID` 保存恰好包含 `operation_id`、`request_file_sha256`、`job_sha256` 与 `candidate_sha` 的 JSON 定位器。会话创建前，Ergora 核验原作业仍处于 `queued` 或 `attempted` 且无 STOP 围栏；其通过结果与已确认清理可向原活跃线程与轮次送达一次通知，受会话原截止时间与 STOP 围栏约束，原作业保留其自身执行器与 STOP。见[登记候选检查](../development/run-and-recover.md)。
+在同一控制目录下，从 `ergora workflow plumbing candidate-check status PROJECT OPERATION_ID` 保存恰好包含 `operation_id`、`request_file_sha256`、`job_sha256` 与 `candidate_sha` 的 JSON 定位器。会话创建前，Ergora 核验原作业仍处于 `queued` 或 `attempted` 且无 STOP 围栏；其通过结果与已确认清理可向原活跃线程与轮次送达一次通知，受会话原截止时间与 STOP 围栏约束，原作业保留其自身执行器与 STOP。见[登记候选检查](../development/run-and-recover.md)。
 
 ```bash
-ergora run agent run PROJECT reviewer --prompt FILE --session-intent INTENT \
+ergora workflow plumbing agent run PROJECT reviewer --prompt FILE --session-intent INTENT \
   --revision REV --codex-config FILE --active-fixed-check LOCATOR
 ```
 
-使用 `ergora run agent sessions PROJECT --intent INTENT` 定位原会话，用 `ergora run agent session PROJECT SESSION_ID` 读取原轮次的 `active_fixed_check`。`status: delivered` 伴随 `native_item_id` 会对照冻结线程、轮次、客户端 ID 与载荷核验原生条目；`rpc_acknowledged: true` 仍可能伴随 `status: unresolved`，遇未决通知应保留原 intent 并重读该轮次，二次提交无法重复发送同一尝试通知。在另一 shell 停止活跃轮次可使用 `ergora run agent stop PROJECT SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT`。
+使用 `ergora workflow plumbing agent sessions PROJECT --intent INTENT` 定位原会话，用 `ergora workflow plumbing agent session PROJECT SESSION_ID` 读取原轮次的 `active_fixed_check`。`status: delivered` 伴随 `native_item_id` 会对照冻结线程、轮次、客户端 ID 与载荷核验原生条目；`rpc_acknowledged: true` 仍可能伴随 `status: unresolved`，遇未决通知应保留原 intent 并重读该轮次，二次提交无法重复发送同一尝试通知。在另一 shell 停止活跃轮次可使用 `ergora workflow plumbing agent stop PROJECT SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT`。
 
 新建且符合条件的纯文本原生会话默认开启可复用更正建议。控制台展示项目生效偏好（默认或显式设置）及每轮实际可用性或不支持原因。建议基于项目现有 `AGENTS.md` 与原模型轮次；模板与六阶段输出保留各自合同并走[手工文档更正流程](../improvement/retrospectives.md)。原生工作区权限依然适用，该特性不隔离任意文件写入，也不授予其他文档变更批准。
 
 如需为新会话关闭该功能，可在会话控制台保存偏好或运行：
 
 ```bash
-ergora project config my-project
+ergora project show --effective my-project
 ergora project correction-suggestions my-project --enabled false --revision CURRENT_REVISION
 ```
 

@@ -132,7 +132,7 @@ def test_manifest_handoff_shares_cli_identity_and_reads_without_live_library(lib
     assert workflows.inspect_manifest(Path(saved['path']), material=True)['composition'] == original
     grant_file = tmp_path / 'grant.json'
     grant_file.write_text(json.dumps(grant))
-    args = ['--home', str(state.root), 'workflow']
+    args = ['--home', str(state.root), 'workflow', 'plumbing']
     assert cli.main([*args, 'freeze-manifest', root['id'], root['version'], '--grant', str(grant_file),
                      '--preview-sha256', original['preview_sha256']]) == 0
     assert json.loads(capsys.readouterr().out) == saved
@@ -200,7 +200,7 @@ def test_historical_http_details_remain_readable_when_current_backend_admission_
         assert response.status_code == 400 and 'Backend no longer admitted' in response.json()['error']
 
 
-@pytest.mark.parametrize('kind,command', [('agent', ['workflow', 'agents']), ('workflow', ['workflow'])])
+@pytest.mark.parametrize('kind,command', [('agent', ['workflow', 'agents']), ('workflow', ['workflow', 'plumbing'])])
 def test_revision_http_and_cli_share_candidate_identity_and_keep_base(library_console, tmp_path, capsys, kind, command):
     client, state = library_console
     preset = client.post('/api/composition/presets/engineering-review/install', json={}).json()
@@ -274,7 +274,7 @@ def test_save_edited_graph_as_an_independent_workflow(library_console):
     assert projects.list_projects(state) == [] and not (state.root / 'runs').exists()
 
 
-@pytest.mark.parametrize('kind,command', [('agent', ['workflow', 'agents']), ('workflow', ['workflow'])])
+@pytest.mark.parametrize('kind,command', [('agent', ['workflow', 'agents']), ('workflow', ['workflow', 'plumbing'])])
 def test_resource_revision_cli_http_roundtrip_preserves_complete_tree(library_console, tmp_path, capsys, kind, command):
     client, state = library_console
     module = agent_definitions if kind == 'agent' else workflows

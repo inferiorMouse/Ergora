@@ -225,12 +225,12 @@ def test_https_uses_proxy_connect_and_redacts_failed_transport(bridge, capsys):
     binding = {"tool": "search-endpoint", "endpoint": "https://public.invalid/search",
                "proxy_mode": "explicit", "proxy_url": proxy, "trust_proxy_egress": True}
     projects.bind(state, "demo", "research", binding, 1)
-    assert cli.main(["--home", str(state.root), "project", "show", "demo"]) == 0
+    assert cli.main(["--home", str(state.root), "project", "show", "demo", "--raw"]) == 0
     assert json.loads(capsys.readouterr().out)["bindings"]["research"]["proxy_url"] == base
     credentialed = base.replace("://", f"://operator:{_CREDENTIAL}@")
     with state.transaction() as db:
         db.execute("UPDATE projects SET document=json_set(document, '$.bindings.research.proxy_url', ?)", (credentialed,))
-    assert cli.main(["--home", str(state.root), "project", "show", "demo"]) == 0
+    assert cli.main(["--home", str(state.root), "project", "show", "demo", "--raw"]) == 0
     output = capsys.readouterr()
     assert _CREDENTIAL not in output.out + output.err
     assert json.loads(output.out)["bindings"]["research"]["proxy_url"] == base

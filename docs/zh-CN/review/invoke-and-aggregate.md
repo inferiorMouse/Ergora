@@ -38,7 +38,7 @@
 
 初筛要求修改时，只有至少一项 P0/P1 引用了冻结材料包或已授权仓库视图中实际存在的代码行，且响应包含非空白证据，宿主才会暂停专家调度。其他异议保留在报告中，四名专家继续审查。格式无效的响应会暂停调度，等待修复响应合同。若为 `root/triage` 配置了 `after` 或 `both` 检查点，进入最终验收前仍须批准该检查点，中断恢复后同样如此。
 
-遇到 `triage_short_circuit` 决策卡时，先查看原始问题和 `skipped_leaves`。运行 `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` 可在本轮继续调度这些专家。HTTP 决策接口接受相同的动作和 ID。这次授权只能使用一次，原始异议和剩余预算继续生效。修复候选后，准备新材料包并[判断是否沿用既有异议](#复核既有异议)。
+遇到 `triage_short_circuit` 决策卡时，先查看原始问题和 `skipped_leaves`。运行 `ergora run decide RUN_ID continue_specialists --decision-id DECISION_ID` 可在本轮继续调度这些专家。HTTP 决策接口接受相同的动作和 ID。这次授权只能使用一次，原始异议和剩余预算继续生效。修复候选后，准备新材料包并[判断是否沿用既有异议](#复核既有异议)。
 
 自动复核继承上一轮档位，初筛或配置变更要求完整覆盖时转为完整档位。即使位于测试或文档目录下，CI、构建和配置文件也要求完整覆盖。只有内置工作流、审查者定义和审查义务均一致，才能沿用批准记录。证据、预检结果或上下文有变化时，即使只修改了测试或文档也需重新审查。显式指定叶节点技能、检查点、输入投影或 `loop.revise_from` 会保留该审查者的执行。
 
@@ -67,7 +67,7 @@ Round 1 审查（配对或完整档位） -> 外部执行器修复剩余 P0/P1 -
 ### 复核既有异议
 
 ```sh
-ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
+ergora run start ./review.json --review-packet ./updated-packet \
   --prior-review PREVIOUS_RUN_ID
 ```
 
@@ -79,10 +79,10 @@ ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
 
 复核简报始终内联未解决的 P0/P1 和必须逐项处置的 ID。历史较大时，审查者可通过 Task MCP 的 `read` 分页读取只读的 `history_artifact.uri`，查看分派给自己的历史问题、已清项和原始证据。重放会核对审查者身份、文件和完整历史的 `history_sha256`。纯文本模式要求内联简报能放入编译后的提示预算。
 
-用 `ergora workflow autopilot status RUN_ID --format human` 查看准确标识。在最终批准时，用 `dismissed` 排除误报，或用 `accepted-risk` 接受已知风险。此操作会批准本次运行，保留原始审查结论，未列出的阻断问题留待后续复核。即使操作人已裁决全部阻断问题，人工验收的运行仍可同时显示 `completed` 和 `all_reviews_approved=false`。使用结果前请核对审查结论和各条裁决。测量采纳仍要求合格证据和独立批准。
+用 `ergora run status RUN_ID --format human` 查看准确标识。在最终批准时，用 `dismissed` 排除误报，或用 `accepted-risk` 接受已知风险。此操作会批准本次运行，保留原始审查结论，未列出的阻断问题留待后续复核。即使操作人已裁决全部阻断问题，人工验收的运行仍可同时显示 `completed` 和 `all_reviews_approved=false`。使用结果前请核对审查结论和各条裁决。测量采纳仍要求合格证据和独立批准。
 
 ```sh
-ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+ergora run decide RUN_ID approve --decision-id DECISION_ID \
   --adjudicate '{"finding_id":"FINDING_ID","disposition":"dismissed","reason":"调用方已拒绝空输入","evidence_ref":"caller.py:12"}'
 ```
 
@@ -91,7 +91,7 @@ ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
 联合裁决前请逐条核对。可读状态会提示同一文件中规范化后符号或补丁块完全相同的问题。没有锚点时，文件和行号必须相同，存在冲突符号时取消该行提示。相邻行仅供浏览。复制建议中的标识，并将示例理由和证据替换为实际内容。
 
 ```sh
-ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+ergora run decide RUN_ID approve --decision-id DECISION_ID \
   --adjudicate '{"finding_ids":["FIRST_ID","SECOND_ID"],"disposition":"dismissed","reason":"两个调用方都拒绝空输入","evidence_ref":"caller.py:12-24"}'
 ```
 
@@ -109,16 +109,16 @@ ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review '<version>' \
+ergora workflow plumbing prepare-manifest ergora-orthogonal-review '<version>' \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
-ergora run review prepare-input ./reviews/candidate-01 \
+ergora review manual prepare-input ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --instance root/correctness --max-prompt-bytes 1000000 \
   --directory ./reviews/correctness-input > ./input-receipt.json
 
-ergora run review verify-input ./reviews/candidate-01 \
+ergora review manual verify-input ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest-digest MANIFEST_DIGEST \
   --input ./reviews/correctness-input --input-digest INPUT_DIGEST
@@ -128,16 +128,18 @@ ergora run review verify-input ./reviews/candidate-01 \
 
 新生成的目录是原格式的完整组合输入。`task.txt` 包含原始需求、全部源码 / 显式上下文 / 祖先规范 / 检查、外部观察以及选定的来源与 manifest 身份；`prompt.txt` 附加完整的祖先模板材料。从新回执中获取 `input_digest`；完整 prompt（包含 JSON 编码与材料）上限为 1,000,000B，可通过 `--max-prompt-bytes` 设定更小的上限。超出上限会显式失败，绝不截断材料。需要未运行前驱节点、拥有写 / shell / 网络权限，或缺少材料包中任意源文件读取权限的叶节点也会被拒绝。
 
-`verify-input` 会使用独立来源摘要重新读取完整材料，再与固定输入中的任务和 `input_digest` 核对。`manifest_digest` 保留任务中的原始选择声明；该命令不重新读取原始 manifest，也不独立认证其来源。首次 prepare 会直接检查原始 manifest 和编译后的图；共享时请提供可信的输入摘要。如果仅剩输入目录，可使用 `ergora workflow verify-input` 校验其自身完整性，而无需复核原始来源材料包。
+`verify-input` 会使用独立来源摘要重新读取完整材料，再与固定输入中的任务和 `input_digest` 核对。`manifest_digest` 保留任务中的原始选择声明；该命令不重新读取原始 manifest，也不独立认证其来源。首次 prepare 会直接检查原始 manifest 和编译后的图；共享时请提供可信的输入摘要。如果仅剩输入目录，可使用 `ergora workflow plumbing verify-input` 校验其自身完整性，而无需复核原始来源材料包。
 
-实际调用前，请先按[单叶调用](../definitions/workflows/leaf-calls.md#调用准备好的叶)登记项目并配置可用后端，再运行原 `ergora workflow check-input` / `run-input`。内置 `engineering-review` 默认采用 2+2 异构组合：`architecture` 与 `code-quality` 默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`，要求 Linux 或 WSL2），`correctness` 与 `test-quality` 默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "xhigh"`）。在原生 Windows 或需要切换后端时，须同时传入 `--allow-provider-switch`、目标模型、满足映射下限的 `--effort` 与 `--backend-reason`——例如为已登记项目 `demo` 显式切换至 Codex：
+实际调用前，请先按[单叶调用](../definitions/workflows/leaf-calls.md#调用准备好的叶)登记项目并配置可用后端，用 `ergora workflow plumbing check-input` 检查准入，再用 `ergora review manual run-input` 在派发前复核来源。内置 `engineering-review` 默认采用 2+2 异构组合：`architecture` 与 `code-quality` 默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`，要求 Linux 或 WSL2），`correctness` 与 `test-quality` 默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "xhigh"`）。在原生 Windows 或需要切换后端时，须同时传入 `--allow-provider-switch`、目标模型、满足映射下限的 `--effort` 与 `--backend-reason`——例如为已登记项目 `demo` 显式切换至 Codex：
 
 ```bash
-ergora workflow check-input demo ./reviews/correctness-input \
+ergora workflow plumbing check-input demo ./reviews/correctness-input \
   --mode text-only \
   --backend codex --model gpt-6.2-astra --effort xhigh \
   --allow-provider-switch --backend-reason "操作者选择了可用的审查后端"
-ergora workflow run-input demo ./reviews/correctness-input \
+ergora review manual run-input demo ./reviews/candidate-01 \
+  --source-kind local --source-sha256 PACKET_SHA256 --manifest-digest MANIFEST_DIGEST \
+  --input ./reviews/correctness-input --input-digest INPUT_DIGEST \
   --mode text-only \
   --backend codex --model gpt-6.2-astra --effort xhigh \
   --allow-provider-switch --backend-reason "操作者选择了可用的审查后端" --timeout 240
@@ -145,7 +147,7 @@ ergora workflow run-input demo ./reviews/correctness-input \
 
 后端认证、受支持模式与实际能力仍遵循原有的准入检查。运行回执中的 `input_digest` 应与所选输入回执一致。执行者与审查者优先使用不同后端；回退至同一后端时须记录实际原因，不得将同后端调用称为异构审查。结果与完整冻结输入保留在原运行记录中；发生失败或未知结果时应先读取该原运行，不要自动重复调用。此入口仅处理单叶审查输入，不授予任何正式候选或平台批准。
 
-调用完成后，使用 `ergora run graph leaf demo RUN_ID > ./original-run.json` [按精确 ID 读取](../definitions/workflows/leaf-calls.md#按精确-id-读取原组合运行)完整的原始输入与结果，核对 `run.input_digest` 与所选回执以及各项 `available` / 原始状态。它不会补跑缺失分支，也不会自动再次调用模型。
+调用完成后，使用 `ergora workflow plumbing graph leaf demo RUN_ID > ./original-run.json` [按精确 ID 读取](../definitions/workflows/leaf-calls.md#按精确-id-读取原组合运行)完整的原始输入与结果，核对 `run.input_digest` 与所选回执以及各项 `available` / 原始状态。它不会补跑缺失分支，也不会自动再次调用模型。
 
 ## 汇总完整的多分支审查
 
@@ -163,12 +165,12 @@ ergora workflow run-input demo ./reviews/correctness-input \
 然后生成完整的 JSON 报告，或基于同一观察生成 Markdown 报告：
 
 ```bash
-ergora run review report demo ./reviews/candidate-01 \
+ergora review report demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --runs ./review-runs.json > ./review-report.json
 
-ergora run review report demo ./reviews/candidate-01 \
+ergora review report demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --runs ./review-runs.json --format markdown > ./review-report.md
@@ -212,9 +214,9 @@ ergora run review report demo ./reviews/candidate-01 \
 }
 ```
 
-使用 `ergora workflow import ./finding-validation` 导入工作流，再通过 `ergora workflow prepare-manifest finding-validation 1.0.0 --grant ./validator-grant.json --directory ./reviews/validator-manifest` 冻结它。授权文件中填入相同的权限与限额并加上 `schema_version: 1`，从返回的 `digest` 获取 `VALIDATOR_MANIFEST_DIGEST`。
+使用 `ergora workflow import ./finding-validation` 导入工作流，再通过 `ergora workflow plumbing prepare-manifest finding-validation 1.0.0 --grant ./validator-grant.json --directory ./reviews/validator-manifest` 冻结它。授权文件中填入相同的权限与限额并加上 `schema_version: 1`，从返回的 `digest` 获取 `VALIDATOR_MANIFEST_DIGEST`。
 
-使用 `ergora run graph leaf` 获取原始结果 SHA256 与完整的 `result.document.artifacts.response`。将选中的实例路径、运行 ID、结果 SHA256 以及从 0 开始的左闭右开 UTF-8 字节区间保存到 `finding.json` 中。对于字符位置 `start` 和 `end`，其字节偏移量分别为 `len(response[:start].encode("utf-8"))` 和 `len(response[:end].encode("utf-8"))`。
+使用 `ergora workflow plumbing graph leaf` 获取原始结果 SHA256 与完整的 `result.document.artifacts.response`。将选中的实例路径、运行 ID、结果 SHA256 以及从 0 开始的左闭右开 UTF-8 字节区间保存到 `finding.json` 中。对于字符位置 `start` 和 `end`，其字节偏移量分别为 `len(response[:start].encode("utf-8"))` 和 `len(response[:end].encode("utf-8"))`。
 
 ```json
 {
@@ -226,15 +228,15 @@ ergora run review report demo ./reviews/candidate-01 \
 ```
 
 ```bash
-ergora run review prepare-finding demo ./reviews/candidate-01 \
+ergora review manual prepare-finding demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --finding ./finding.json --validator-manifest ./reviews/validator-manifest \
   --validator-manifest-digest VALIDATOR_MANIFEST_DIGEST --max-prompt-bytes 1000000 \
   --directory ./reviews/finding-input
 
-ergora workflow check-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST
-ergora workflow run-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST --timeout 240
+ergora workflow plumbing check-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST
+ergora workflow plumbing run-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST --timeout 240
 ```
 
 上述两条命令均需使用准备回执中的 `input_digest`。校验者会收到原文主张、其完整身份以及完整的原始来源材料包。准备好的任务要求在常规 `inspector` 回复字符串中返回一个 JSON 对象，须包含 `verdict`（`confirmed`、`disproved` 或 `inconclusive`）、非空 `reason` 以及 `evidence` 数组。给出明确结论（`confirmed` 或 `disproved`）的回复须至少引用一处已包含的文件，指明 `side`（`base`、`diff_base` 或 `head`）、`path` 以及从 1 开始的闭区间 `start_line` 和 `end_line`。若结论为 `inconclusive`，请在 `reason` 中说明缺口，无法给出源码引用时使用空数组。

@@ -386,7 +386,7 @@ def _handle_profile_commands(state: State, session: dict[str, Any], text: str) -
             return _turn_payload(
                 session,
                 "list_profiles",
-                "No saved Autopilot profiles yet. Save one with `ergora workflow autopilot profile save <name> <file>`.",
+                "No saved Autopilot profiles yet. Save one with `ergora run profile save <name> <file>`.",
                 suggested=["load config <path>"],
             )
         lines = [f"Saved Autopilot profiles ({len(items)}):"]

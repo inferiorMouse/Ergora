@@ -24,7 +24,7 @@ flowchart TD
 
 ## 权限字段与静态预算
 
-在 `demo-opt` 中，`$WORK_DIR/grant.json` 将 `ergora-evidence-report@1.0.13` 约束在只读上限与有界静态展开内：
+在 `demo-opt` 中，`$WORK_DIR/grant.json` 将 `ergora-evidence-report` 约束在只读上限与有界静态展开内：
 
 ```json
 {
@@ -52,7 +52,7 @@ flowchart TD
 
 `grant.json` 中的读取路径不会自动将宿主机文件暴露给模型。在 `text-only` 模式下，Ergora 禁用文件、Shell、Web 与 MCP 工具，因此需要把源码正文放入 `task.json`；在 Linux 或 WSL2 的 `task-mcp` 模式下，基础范围授予对已声明冻结附件的 `list` 和 `read`。挂载外部制品时增加 `query`，挂载冻结的仓库视图时增加 `grep`。原生回执必须确认实际挂载的完整工具清单。
 
-核查 `ergora workflow check-input` 输出中的 `policy.capabilities`，它将能力清晰分为三类：
+核查 `ergora workflow plumbing check-input` 输出中的 `policy.capabilities`，它将能力清晰分为三类：
 
 - **`enforced`**：由 CLI 参数或固定 `task-mcp` 服务强制落地的工具限制。
 - **`advisory`**：仅停留在提示词或模型请求层面、无宿主机强制保证的约束。

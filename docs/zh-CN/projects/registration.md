@@ -39,11 +39,11 @@
 
 ```bash
 ergora project register project.json --revision 0
-ergora project config my-project
+ergora project show --effective my-project
 ergora project registration my-project
 ```
 
-新项目使用 revision `0`；升级已有轻量项目时传入 `project show` 返回的当前修订。已有项目须保留同一 Git 根目录，未指定的工具绑定保持不变。可选 `bindings` 与 `project bind` 格式相同，缺少正式角色能力或 `stage-json` 协议会被拒绝。可选 `base_sha` 固定已有提交，省略时采用 HEAD。未知字段/版本会被拒绝，项目定义不保存 API 密钥。
+新项目使用 revision `0`；升级已有轻量项目时传入 `ergora project show PROJECT --raw --raw` 返回的当前修订。已有项目须保留同一 Git 根目录，未指定的工具绑定保持不变。可选 `bindings` 与 `project bind` 格式相同，缺少正式角色能力或 `stage-json` 协议会被拒绝。可选 `base_sha` 固定已有提交，省略时采用 HEAD。未知字段/版本会被拒绝，项目定义不保存 API 密钥。
 
 使用 `large-change` 时需要提供 `integration`、`compatibility` 和 `migration-rollback`。执行器提供 `scope` 与 `baseline-regression`。同时选择多个模板时，须配置各开发模板要求的检查。
 
@@ -78,7 +78,7 @@ ergora project registration my-project
 跨 SQLite 与多文件发布会依次记录意图、保存 pending 项目、发布文件并确认 published。登记状态与文件一致性分别报告；已发布但 `consistent: false` 仍须排查漂移。
 
 ```bash
-ergora project show my-project
+ergora project show my-project --raw
 ergora project registration my-project
 ergora project resume-registration my-project --revision CURRENT_REVISION
 ```
@@ -87,7 +87,7 @@ ergora project resume-registration my-project --revision CURRENT_REVISION
 
 ## 读取已登记配置
 
-使用 `ergora project show PROJECT` 查看登记，使用 `ergora project config PROJECT` 查看有效绑定。[候选检查](../development/run-and-recover.md)使用记录的项目修订和原操作标识。
+使用 `ergora project show PROJECT --raw` 查看登记，使用 `ergora project show --effective PROJECT` 查看有效绑定。[候选检查](../development/run-and-recover.md)使用记录的项目修订和原操作标识。
 
 ## 显式导入已有登记
 

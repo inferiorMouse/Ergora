@@ -28,7 +28,7 @@ ergora workflow preview structure-review 1.0.0 \
   --grant ./preview-grant.json --admission ./execution.json
 ```
 
-For `standalone-graph`, use the same port values and limits intended for `ergora workflow run`. Select both `manifest` and `manifest_digest` to check a particular frozen directory against the current preview. Optional `timeout`, `recoverable`, `pause_before_route` and `codex_config` select the corresponding graph options. The graph gate checks known backend configuration and compiles prompts whose leaf inputs are directly forwarded from the root. Producer-dependent and conditionally skipped leaves keep their execution-time admission checks. The report shows the exact static blocker and the requested backend and mode at admitted leaves. Output location, model authentication and live backend readiness belong to the actual execution path.
+For `standalone-graph`, use the same port values and limits intended for `ergora workflow plumbing run`. Select both `manifest` and `manifest_digest` to check a particular frozen directory against the current preview. Optional `timeout`, `recoverable`, `pause_before_route` and `codex_config` select the corresponding graph options. The graph gate checks known backend configuration and compiles prompts whose leaf inputs are directly forwarded from the root. Producer-dependent and conditionally skipped leaves keep their execution-time admission checks. The report shows the exact static blocker and the requested backend and mode at admitted leaves. Output location, model authentication and live backend readiness belong to the actual execution path.
 
 Graph previews accept `use_project_bindings`, `backend_overrides`, `allow_provider_switch` and `backend_reason` with the same selection rules as graph runs. A blocked CLI preview prints its JSON report and exits with status 1.
 
@@ -47,7 +47,7 @@ Preview and freeze bind the graph and permission grant. Run the supported graph 
 Create an ordinary local project and use a complete manifest plus its digest. Supply a JSON object with exactly the root input port names. A root declaring `task` can use `{"task":"Read the supplied structure and summarize the dependencies."}`.
 
 ```bash
-ergora workflow run my-project ./complete-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing run my-project ./complete-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./original-graph-run --max-prompt-bytes 150000 --timeout 300
 ```
 
@@ -55,9 +55,9 @@ The command schedules read-only, text-only Agent leaves when their declared depe
 
 The graph coordinator records each original Agent attempt and run ID in `run.json` before launch, then checks the current stop, completed calls and result capacity again. An attempt stopped before the Agent runner starts is recorded as `not_dispatched`. One deadline covers the whole graph. By default, a failure fences new dispatch. A global cancellation or timeout also fences dispatch. On a fence, the coordinator waits for the original process owners to collect active calls. Ctrl+C requests cancellation through those owners. On Linux/WSL2, SIGTERM uses the same path.
 
-Read `run.json` in the selected directory for the original manifest, inputs, attempted Agent run IDs and named outputs. Use `ergora run graph leaf` to read each original leaf, including completed leaves from a failed or interrupted graph. The graph retains up to 8 MiB of complete verified leaf results and caps its final output at 8 MiB. Exceeding either limit fails the graph with the original leaf records available. `ergora workflow run` takes an unused directory. A failed, cancelled or timed-out graph returns a nonzero exit code.
+Read `run.json` in the selected directory for the original manifest, inputs, attempted Agent run IDs and named outputs. Use `ergora workflow plumbing graph leaf` to read each original leaf, including completed leaves from a failed or interrupted graph. The graph retains up to 8 MiB of complete verified leaf results and caps its final output at 8 MiB. Exceeding either limit fails the graph with the original leaf records available. `ergora workflow plumbing run` takes an unused directory. A failed, cancelled or timed-out graph returns a nonzero exit code.
 
-To include the advisory Python hotspot report, declare a `tool` node with capability `review.hotspots` and bind its `request` port to a root input. Use the absolute directory and `packet_sha256` returned by `ergora run review prepare`. Pass `--allow-tool review.hotspots` to `workflow run`. The `result` port supplies the same bounded report as `ergora run review hotspots`. The report carries `authority_effect: none`. Use `ergora run graph inspect` to corroborate the original saved report, including when the packet has moved. Tool nodes require the standalone route without `--recoverable`. [ForgeKernel capability](../../agents/forgekernel.md#use-the-generator-in-a-workflow)
+To include the advisory Python hotspot report, declare a `tool` node with capability `review.hotspots` and bind its `request` port to a root input. Use the absolute directory and `packet_sha256` returned by `ergora review prepare`. Pass `--allow-tool review.hotspots` to `workflow plumbing run`. The `result` port supplies the same bounded report as `ergora review hotspots`. The report carries `authority_effect: none`. Use `ergora workflow plumbing graph inspect` to corroborate the original saved report, including when the packet has moved. Tool nodes require the standalone route without `--recoverable`. [ForgeKernel capability](../../agents/forgekernel.md#use-the-generator-in-a-workflow)
 
 ### Continue independent work after a declared failure
 
@@ -81,7 +81,7 @@ If all required outputs are available, the graph returns `succeeded` and publish
 After an interrupted run or a lost reply, use the original control home, project, run directory and manifest digest. The command opens the existing control database read-only. SQLite can create or update WAL coordination sidecars during a shared read. The command issues no writes to project records or the graph receipt and does not migrate the database.
 
 ```bash
-ergora --home ROOT run graph inspect PROJECT DIRECTORY --manifest-digest SHA256
+ergora --home ROOT workflow plumbing graph inspect PROJECT DIRECTORY --manifest-digest SHA256
 ```
 
 The reader verifies the frozen manifest and reports its root, the saved `run.json` status and digest, the recorded output port names and Agent attempts in reservation order. Each attempt includes the reserved input identity and separate observations of the original Agent run, input, prompt and result. For example, a saved `attempted` entry can have an observed `succeeded` Agent run while the graph receipt still reads `incomplete`. For an omitted optional output, the reader checks the producer and the recorded failure against the frozen dependency graph. It reports whether the original attempts corroborate the reason. Use the original Agent run ID for complete result content. [Read an original leaf by ID](leaf-calls.md#read-an-original-composition-run-by-exact-id)
@@ -90,14 +90,14 @@ In `route_decisions`, a `corroborated` automatic choice matches the frozen branc
 
 For a recoverable run, `recovery.authorization.state: corroborated` means that the saved authority matches the selected graph, original directory, control home and lock file identity. The `recovery` section also reports the original and current project revisions, clock and stop observations, and any saved terminal status. `recovery.clock.state` reports `invalid` for invalid saved clock data and `unknown` when the current boot comparison is unavailable. Valid saved evidence remains readable when that comparison is unavailable, after expiry or after completion.
 
-`recovery.fixed_check` checks local attempt and completion witness identities and reports the saved `read_cutoff`. Its `recorded_complete` state can accompany captured `attempted` progress if the coordinator advances between the reader's unlocked observations. The original native receipt is `not_queried`, and `recovery.owner_activity` stays `unknown`. `run graph recover` checks admission under the original lock. [Resume an interrupted graph](#resume-an-interrupted-graph)
+`recovery.fixed_check` checks local attempt and completion witness identities and reports the saved `read_cutoff`. Its `recorded_complete` state can accompany captured `attempted` progress if the coordinator advances between the reader's unlocked observations. The original native receipt is `not_queried`, and `recovery.owner_activity` stays `unknown`. `workflow plumbing graph recover` checks admission under the original lock. [Resume an interrupted graph](#resume-an-interrupted-graph)
 
 ### Resume an interrupted graph
 
 On Linux/WSL2, select `--recoverable` at the first launch. This mode supports read-only, text-only Agent leaves, nested Workflows, all-joins, typed `choose-agent` routing and the [fixed-check review graph](#resume-a-fixed-check-gated-review). Use the manifest's backend bindings and omit `--codex-config`. The first launch saves the original graph inputs, manifest and same-boot budget, and holds a coordinator lock.
 
 ```bash
-ergora workflow run PROJECT ./complete-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing run PROJECT ./complete-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./original-graph-run --max-prompt-bytes 150000 \
   --timeout 300 --recoverable
 ```
@@ -105,7 +105,7 @@ ergora workflow run PROJECT ./complete-manifest --manifest-digest MANIFEST_DIGES
 If the coordinator is interrupted and leaves the run `incomplete`, inspect the original directory first. Continue with the same control home, project, directory and manifest digest. [Graph readback](#observe-an-original-graph-run)
 
 ```bash
-ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_DIGEST
+ergora workflow plumbing graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_DIGEST
 ```
 
 Resumption acquires the original coordinator lock and verifies the control home before opening State for writes. It checks the saved project revision, manifest, inputs, remaining budget and original leaf evidence, and corroborates each reservation with its durable pre-send record. It reconstructs the declared outputs of verified successful leaves from their original attempts and Agent run IDs. For a [declared branch failure](#continue-independent-work-after-a-declared-failure), it checks the reserved leaf against the original run, input and prompt, and compares the original failure evidence with the recorded digest if the graph already observed it. Only previously unreserved leaves can start. The original deadline and result limits still apply.
@@ -116,26 +116,26 @@ The command refuses an active coordinator, a terminal or explicitly stopped grap
 
 ### Decide on a recommended follow-up
 
-On Linux/WSL2, add `--pause-before-route root/choose` to the original `ergora workflow run --recoverable` command. Use the exact instance path of one frozen `choose-agent` node. When its analyzer recommends a specialist, the graph holds that route and continues independent work under the original permissions, concurrency and deadline. After runnable work settles, it returns `awaiting_route_decision` with exit status zero. The analyzer's `none` recommendation completes the selector automatically.
+On Linux/WSL2, add `--pause-before-route root/choose` to the original `ergora workflow plumbing run --recoverable` command. Use the exact instance path of one frozen `choose-agent` node. When its analyzer recommends a specialist, the graph holds that route and continues independent work under the original permissions, concurrency and deadline. After runnable work settles, it returns `awaiting_route_decision` with exit status zero. The analyzer's `none` recommendation completes the selector automatically.
 
-Use `run graph inspect` to get `recovery.route_checkpoint.sha256` and the original recommendation. Read the analyzer by its original run ID, then record the decision in the original graph:
+Use `workflow plumbing graph inspect` to get `recovery.route_checkpoint.sha256` and the original recommendation. Read the analyzer by its original run ID, then record the decision in the original graph:
 
 ```bash
-ergora run graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_SHA256 \
+ergora workflow plumbing graph recover PROJECT ./original-graph-run --manifest-digest MANIFEST_SHA256 \
   --route-checkpoint CHECKPOINT_SHA256 --route-action follow-up
 ```
 
 Choose `follow-up` to use the recommendation or `finish` to skip the conditional specialists. To run a different frozen specialist, use `--route-action select --route-branch root/structure` with an exact path from the checkpoint's `eligible` list. A pinned fixed-review child still requires its original recommendation and `follow-up`. The decision uses the same project, manifest, inputs, permissions and deadline. The original clock keeps running while waiting for the decision.
 
-After a lost reply, inspect the original directory. An `awaiting` checkpoint accepts the same action, branch if selected, and digest while the original graph remains eligible. A `decided` checkpoint carries the saved action and its digest. If the original graph is still resumable, ordinary `run graph recover` recovers that action. A terminal graph remains available through `run graph inspect`.
+After a lost reply, inspect the original directory. An `awaiting` checkpoint accepts the same action, branch if selected, and digest while the original graph remains eligible. A `decided` checkpoint carries the saved action and its digest. If the original graph is still resumable, ordinary `workflow plumbing graph recover` recovers that action. A terminal graph remains available through `workflow plumbing graph inspect`.
 
-For a bounded Python follow-up, import `PinnedFixedReview` from `ergora.agents.workflows.graph_inputs`. Pass `fixed_follow_up=PinnedFixedReview(branch, manifest, manifest_digest, inputs)` to `ergora.agents.workflows.graphs.run_graph` at original admission, with `recoverable=True` and the original `pause_before_route` instance. Select one predeclared branch and an exact fixed-check review manifest with its matching `task` and `check` inputs. The check must already have a passing original receipt. The same supervisor decision selects this child under the original grant, deadline and stop authority. Resume the original parent to recover a corroborated terminal child and its named output. Use `run graph inspect` to read the child receipt, compiled output projection and original Agent attempt. A verified terminal failure retains its status, and an incomplete child remains unresolved.
+For a bounded Python follow-up, import `PinnedFixedReview` from `ergora.agents.workflows.graph_inputs`. Pass `fixed_follow_up=PinnedFixedReview(branch, manifest, manifest_digest, inputs)` to `ergora.agents.workflows.graphs.run_graph` at original admission, with `recoverable=True` and the original `pause_before_route` instance. Select one predeclared branch and an exact fixed-check review manifest with its matching `task` and `check` inputs. The check must already have a passing original receipt. The same supervisor decision selects this child under the original grant, deadline and stop authority. Resume the original parent to recover a corroborated terminal child and its named output. Use `workflow plumbing graph inspect` to read the child receipt, compiled output projection and original Agent attempt. A verified terminal failure retains its status, and an incomplete child remains unresolved.
 
 #### Confirm one packaging consultation
 
 Use `--packaging-consultation` with `--manifest-digest`, `--recoverable`, and `--pause-before-route` for the original route instance. Freeze a custom read-only graph with two direct `reviewer` leaves and a single-branch `choose-agent`. The requester reads root `task` directly. The route reads the requester's original `result`. The recipient depends on the requester and route, with a read scope within the requester's. Supply the original `input_id`, `candidate_id`, `candidate_import`, and `pyproject_excerpt` as strings in root `task`. The recipient receives the approved fixed question and bounded evidence.
 
-Approve the original route checkpoint through `run graph recover`. The graph checks the request against the frozen question and confirms the original input, prompt and result before recording the request and reserving the specialist. The specialist receives the selected fields and stable request ID. The graph confirms the matching original specialist evidence and records its decision before making dependent output available. Read `packaging_consultation` in `run graph inspect` to see the issued request and verified reply decision alongside the original leaf receipts. When a completed graph's reply receipt is missing, inspection reports the consultation as missing and still shows the historical graph and leaf outcomes. The original specialist result is also readable via `run graph leaf`. The original graph deadline and STOP apply to the request, specialist and dependent output.
+Approve the original route checkpoint through `workflow plumbing graph recover`. The graph checks the request against the frozen question and confirms the original input, prompt and result before recording the request and reserving the specialist. The specialist receives the selected fields and stable request ID. The graph confirms the matching original specialist evidence and records its decision before making dependent output available. Read `packaging_consultation` in `workflow plumbing graph inspect` to see the issued request and verified reply decision alongside the original leaf receipts. When a completed graph's reply receipt is missing, inspection reports the consultation as missing and still shows the historical graph and leaf outcomes. The original specialist result is also readable via `workflow plumbing graph leaf`. The original graph deadline and STOP apply to the request, specialist and dependent output.
 
 ### Read original fixed verification evidence
 
@@ -178,12 +178,12 @@ On Linux/WSL2, create a read-only child workflow with one `reviewer` leaf named 
 }
 ```
 
-Authorize the fixed check with this gated manifest's exact path and digest, the leaf `root/correctness/review` and the local review packet for the exported candidate. Use `ergora run candidate-check authorize` and the registered executor to run it separately. Prepare the graph task from the same packet and manifest, then read the original check status by operation ID. [registered candidate checks](../../development/run-and-recover.md)
+Authorize the fixed check with this gated manifest's exact path and digest, the leaf `root/correctness/review` and the local review packet for the exported candidate. Use `ergora workflow plumbing candidate-check authorize` and the registered executor to run it separately. Prepare the graph task from the same packet and manifest, then read the original check status by operation ID. [registered candidate checks](../../development/run-and-recover.md)
 
 ```bash
-ergora run review prepare-graph-task ./review-packet --source-sha256 PACKET_SHA256 \
+ergora review manual prepare-graph-task ./review-packet --source-sha256 PACKET_SHA256 \
   --manifest ./gated-review-manifest --manifest-digest MANIFEST_DIGEST > ./review-task.json
-ergora run candidate-check status PROJECT OPERATION_ID > ./fixed-check-status.json
+ergora workflow plumbing candidate-check status PROJECT OPERATION_ID > ./fixed-check-status.json
 ```
 
 Create `graph-inputs.json` with exactly two fields. Copy the returned `task` object unchanged into `task`. In `check`, copy the original `operation_id`, `request_file_sha256`, `job_sha256` and `candidate_sha` from the check status. For an already completed check, require `succeeded`, `cleanup_confirmed: true` and `stop_requested: false`. Add its exact `receipt_sha256` and `fixed_results_sha256`.
@@ -203,18 +203,18 @@ For an already authorized check in `queued` or `attempted` state, use the waitin
 The registered executor watcher runs the original Job. The gate observes it until the earlier of the original graph deadline and the requested wait window. The Job retains its original authorization, attempt and clock. To stop that Job, explicitly use `task candidate-check-stop` with its original operation ID, Job digest and `--confirm`.
 
 ```bash
-ergora workflow run PROJECT ./gated-review-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing run PROJECT ./gated-review-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./gated-review-run --max-prompt-bytes 1000000 --timeout 300
 ```
 
-The gate validates the original terminal proof against the exact candidate, receipt, authorized project revision, manifest, leaf and task reconstructed from the saved packet. Timeout, stop, unknown outcomes and missing or mismatched evidence block the reviewer. The graph's `proof` output records the verified receipt and fixed-results digests along with the review-input identities. The separate `result` output carries the single advisory review of the unchanged task. Inspect its saved Agent evidence with `ergora run graph leaf`. Check launch and recovery authority stay with the original check owner. [Observe the graph readback](#observe-an-original-graph-run)
+The gate validates the original terminal proof against the exact candidate, receipt, authorized project revision, manifest, leaf and task reconstructed from the saved packet. Timeout, stop, unknown outcomes and missing or mismatched evidence block the reviewer. The graph's `proof` output records the verified receipt and fixed-results digests along with the review-input identities. The separate `result` output carries the single advisory review of the unchanged task. Inspect its saved Agent evidence with `ergora workflow plumbing graph leaf`. Check launch and recovery authority stay with the original check owner. [Observe the graph readback](#observe-an-original-graph-run)
 
 #### Resume a fixed-check-gated review
 
 Use the exact gated manifest above and launch with `--recoverable`. Supply either the completed `check` object with both terminal digests or the wait locator for an already authorized Job. If the coordinator is lost, resume in the same control home and run directory under the conditions below.
 
 ```bash
-ergora run graph recover PROJECT ./gated-review-run --manifest-digest MANIFEST_DIGEST
+ergora workflow plumbing graph recover PROJECT ./gated-review-run --manifest-digest MANIFEST_DIGEST
 ```
 
 When passing proof is saved, recovery rechecks it through the original native reader under the cutoff recorded for the first gate observation and the original graph deadline. It verifies the original Job, receipt, report, confirmed cleanup and their binding to the authorized project revision, candidate, packet, manifest and reviewer task. The unreserved reviewer can then start under the remaining original graph budget. A previously reserved reviewer requires its verified successful original result.
@@ -223,7 +223,7 @@ If that proof came from a wait, recovery uses a completed lookup of the same Job
 
 A native proof reader can outlive the coordinator and keep the original graph lock. Resume can be refused until that reader exits, and the original cutoff still applies. If graph progress still says `attempted`, recovery can reconcile it from a matching durable completion witness only when no prepared dependent input or reservation exists.
 
-An unfinished wait can continue once `run graph recover` acquires the original lock. The original durable wait attempt must match the saved `attempted` progress, and the directory must have no completion record, prepared dependent input or reservation. Resume observes the same authorized Job read-only under the first observation cutoff and the original graph deadline. It durably records passing proof before preparing the reviewer. A missing or mismatched attempt, partial or mismatched proof, stop or expired cutoff blocks resumption.
+An unfinished wait can continue once `workflow plumbing graph recover` acquires the original lock. The original durable wait attempt must match the saved `attempted` progress, and the directory must have no completion record, prepared dependent input or reservation. Resume observes the same authorized Job read-only under the first observation cutoff and the original graph deadline. It durably records passing proof before preparing the reviewer. A missing or mismatched attempt, partial or mismatched proof, stop or expired cutoff blocks resumption.
 
 The original executor retains the fixed-check Job's execution, stop and cleanup authority. Formal `verify-evidence` uses ordinary standalone execution. [Observe the original graph](#observe-an-original-graph-run)
 
@@ -272,9 +272,9 @@ With a preview grant in `./preview-grant.json`, import and preview the exact def
 ```bash
 ergora workflow import ./conditional-review
 ergora workflow preview conditional-review 1.0.0 --grant ./preview-grant.json
-ergora workflow prepare-manifest conditional-review 1.0.0 --grant ./preview-grant.json --directory ./conditional-review-manifest
-ergora workflow verify-manifest ./conditional-review-manifest
-ergora workflow run my-project ./conditional-review-manifest --manifest-digest MANIFEST_DIGEST \
+ergora workflow plumbing prepare-manifest conditional-review 1.0.0 --grant ./preview-grant.json --directory ./conditional-review-manifest
+ergora workflow plumbing verify-manifest ./conditional-review-manifest
+ergora workflow plumbing run my-project ./conditional-review-manifest --manifest-digest MANIFEST_DIGEST \
   --inputs ./graph-inputs.json --directory ./conditional-review-run --max-prompt-bytes 150000 --timeout 300
 ```
 
@@ -304,7 +304,7 @@ ergora workflow show ergora-orthogonal-review '<version>' --material
 ergora workflow agents show ergora-architecture-reviewer '<version>' --material
 ```
 
-Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow lock --preset` and `workflow sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.
+Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow plumbing lock --preset` and `workflow plumbing sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.
 
 List the installable workflow definitions with `ergora workflow presets`.
 
@@ -317,7 +317,7 @@ ergora workflow agents import examples/agents/kernel-implementer
 ergora workflow agents import examples/agents/architecture-reviewer
 ergora workflow agents import examples/composition/agents/correctness-reviewer
 ergora workflow agents import examples/composition/agents/test-value-reviewer
-ergora workflow check examples/composition/parallel-review --material
+ergora workflow plumbing check examples/composition/parallel-review --material
 ergora workflow import examples/composition/structure-review
 ergora workflow import examples/composition/correctness-review
 ergora workflow import examples/composition/test-value-review
@@ -340,9 +340,9 @@ The example Agents use Codex and Claude Code. Preview shows only the requested b
 After importing the examples, save the root workflow together with every recursive dependency:
 
 ```bash
-ergora workflow prepare-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --directory ./kernel-delivery-manifest
-ergora workflow verify-manifest ./kernel-delivery-manifest
-ergora workflow verify-manifest ./kernel-delivery-manifest --material
+ergora workflow plumbing prepare-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --directory ./kernel-delivery-manifest
+ergora workflow plumbing verify-manifest ./kernel-delivery-manifest
+ergora workflow plumbing verify-manifest ./kernel-delivery-manifest --material
 ```
 
 Share the entire output directory. A recipient with basic Ergora installed can run `verify-manifest` without first importing the same definitions, creating a project or starting services. The bundle's `manifest.json` records the exact root version, supplied grant and complete graph digest; `composition.json` preserves all stable instances, named ports, dependency/join relationships, ancestor resource provenance, complete static prompts, permissions and budgets; `assets/` carries every exactly referenced definition, Skill directory and context. Repeated references copy a definition once, while instance state remains distinct by path.
@@ -352,7 +352,7 @@ Verification rebuilds the complete graph from bundled resources and checks ident
 To use a leaf, prepare a UTF-8 task file and generate its input directly from the complete bundle:
 
 ```bash
-ergora workflow prepare-from-manifest ./kernel-delivery-manifest root/review/structure/review --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
+ergora workflow plumbing prepare-from-manifest ./kernel-delivery-manifest root/review/structure/review --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
 ```
 
 This rechecks current definition admission and the entire graph identity; a verifiable old bundle is not necessarily callable today. Use the generated input through [explicit check-input/run-input](leaf-calls.md#call-a-prepared-leaf). It neither executes graph predecessors or ports nor creates State or depends on the recipient's original definition library.
@@ -368,8 +368,8 @@ The CLI uses the same use case and requires explicitly submitting the reviewed p
 ```bash
 ergora workflow preview kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json
 # Insert the actual preview_sha256 returned above; do not create a task with the example placeholder.
-ergora workflow freeze-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --preview-sha256 PREVIEW_SHA256
-ergora workflow show-manifest PREVIEW_SHA256 --material
+ergora workflow plumbing freeze-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --preview-sha256 PREVIEW_SHA256
+ergora workflow plumbing show-manifest PREVIEW_SHA256 --material
 ```
 
 The complete bundle lives at `composition-manifests/PREVIEW_SHA256/` under the current control directory, following `--home`/`ERGORA_HOME` and the platform's default persistent directory; a complete control-directory backup includes it. The first save reruns original admission and checks the preview digest; changes to ceilings or definition identity require another review. Retrying the same digest verifies the original complete bundle without overwriting an existing directory; file/definition/material identity that fails complete verification is explicitly refused. Empty directories are copied and retained but excluded from the digest under the existing contract; stable additions/removals of empty directories do not change identity.
@@ -388,7 +388,7 @@ Start `ergora ui web` and open “Agent and composition library” without first
 2. Select an exact version in the Agent/subworkflow list. Details display the standard definition, complete own resources, package-file identities and default-backend request. Share complete Skill-attachment packages with CLI `export`; the page's downloaded “Definition JSON” contains only the definition body and cannot replace a complete package.
 3. After selecting a workflow, inspect “Static preview limits JSON”, then “Preview complete composition”. Initial values come from the root definition; edits affect this static validation only and grant no project permissions. Errors appear on the page while edited text remains available.
 4. Select an instance in the published nested graph, or use the instance-table buttons by keyboard, to inspect complete ancestor resources, sources, permissions, ports, budgets and assembly hints. Nested boxes, dashed dependencies and blue named data represent three relationships. Full paths distinguish repeated references. “Open selected exact definition” and “Open structural parent definition” return to the corresponding editor. Download exact preview JSON for inspection/comparison.
-5. After review, “Save current preview as complete manifest” saves this root and every definition/Skill attachment to persistent control storage. Returned `path` and `digest` can be formal-task definition inputs. Saving creates or starts no task. On a lost reply, first “Read saved package by current digest”. If the source library is unavailable, independently verify with `ergora workflow show-manifest PREVIEW_SHA256`; see the [complete steps](#freeze-the-current-preview-into-the-persistent-control-directory).
+5. After review, “Save current preview as complete manifest” saves this root and every definition/Skill attachment to persistent control storage. Returned `path` and `digest` can be formal-task definition inputs. Saving creates or starts no task. On a lost reply, first “Read saved package by current digest”. If the source library is unavailable, independently verify with `ergora workflow plumbing show-manifest PREVIEW_SHA256`; see the [complete steps](#freeze-the-current-preview-into-the-persistent-control-directory).
 
 Inspect the nested paths and their inherited resources in the expanded preview.
 

@@ -488,7 +488,7 @@ ergora exp eval summary --project demo --cohort "$cohort" --json
 ```
 
 - `subject_kind` 可选 `workflow`、`agent` 或 `skill`。现有回执无法证明文件实际执行。用 `leaf` 指定单个评审节点。未指定时，工作流采用宿主必需评审策略。嵌套工作流自身派发的节点中必须有必需评审。Agent 或 Skill 的判定只取自实际使用它的评审节点。多个节点判定冲突时需指定节点。可选的 `optimization_id` 必须匹配同一候选，之后评估该决策时会在 `prospective_ledger` 中单列各组摘要。
-- 每个槽位都有唯一 ID、类型（`fault`、`clean_twin` 或 `manufacture`）和工作负载摘要 `workload_sha256`。用 `workflow autopilot start --no-advance` 冻结预览，将完整 JSON（省略 `--compact`）传给 `ergora.improvement.eval_ledger.workload_sha256(run)`。它对规范化输入和冻结的初始上下文计算摘要，涵盖任务内容、评审包、证据和仓库版本。若有基准测试、冻结的测量契约或已准入的验收命令，摘要也包含这些绑定。登记摘要后，使用同一批材料启动新运行。预览创建于登记之前，不能用作观测。
+- 每个槽位都有唯一 ID、类型（`fault`、`clean_twin` 或 `manufacture`）和工作负载摘要 `workload_sha256`。用 `run start --no-advance` 冻结预览，将完整 JSON（省略 `--compact`）传给 `ergora.improvement.eval_ledger.workload_sha256(run)`。它对规范化输入和冻结的初始上下文计算摘要，涵盖任务内容、评审包、证据和仓库版本。若有基准测试、冻结的测量契约或已准入的验收命令，摘要也包含这些绑定。登记摘要后，使用同一批材料启动新运行。预览创建于登记之前，不能用作观测。
 - 用 `manufacture_parent_slot_id` 标识依赖。制备失败将阻塞整个下游分支，所有槽位均保留。
 - 生产抽样按宿主更新时间选择左闭右开窗口内已完成或等待验收的运行，核验其确实使用目标产物并给出批准。请在收到反馈或裁决前登记。可将抽样策略改为 `{"by_workflow":{"review":10,"audit":5}}`，按各工作流分别抽样。抽取数量以各组总体大小为上限。宿主冻结全部符合条件的运行 ID，按总体摘要、种子和运行 ID 组成的数组的规范哈希排序，并记录入样概率。这些槽位已记录批准结果。
 - 新运行使用 `{"status":"completed","run_id":"RUN_ID","violations":[]}`，判定取自原始回执。状态为 `manufacture_failed`、`runtime_failed`、`budget_exhausted` 或 `integrity_violation` 时，省略运行 ID，提供 `--evidence-file` 或已有的 `evidence_blob`。
@@ -575,7 +575,7 @@ Linux 源码并行验证耗时 425.72 秒，全部 4,626 个用例各执行一�
 
 只有独立对等端及其测试使用出站客户端。两者已移除，配置的后端不受影响。终端、Web 控制台和诊断命令直接使用本地标识与快捷键数据，无需加载角色包。纯文本横幅仍可用。
 
-已提交轮次的等待适配器没有生产调用方，已连同夹具和专用服务检查移除。终态检查点测试仍会拒绝进入等待。独立命令 `run graph receipts --online` 需要可选 SDK 来核验原始历史。本地执行和离线回执无需启动服务。
+已提交轮次的等待适配器没有生产调用方，已连同夹具和专用服务检查移除。终态检查点测试仍会拒绝进入等待。独立命令 `workflow plumbing graph receipts --online` 需要可选 SDK 来核验原始历史。本地执行和离线回执无需启动服务。
 
 界面、后端门禁、图回执和统一循环四组 Linux 源码测试通过 335 项。按架构检查口径，裁剪净减少 3,204 行 Python 生产代码和 1,008 行测试。
 
@@ -655,7 +655,7 @@ Linux 源码验证覆盖 82 个套件的全部 4,343 个用例。补齐 3 个测
 
 写入节点中断时保留原尝试标识并记为失败。重试、延长时间和配额回退均保留本轮起始提交。首次联合测试发现状态查找缺失和试验提交变化时意外重试自定义执行器的问题。修正后 50 个针对性检查全部通过。最终六组 Linux 源码测试通过 750 个用例，另有一条依赖弃用警告。本地模拟服务验证了断流、重试审查、记录豁免和删除豁免后的交接拒绝。Ruff 和 Pyright 通过。真实服务行为尚未验证。
 
-可重复使用 `--context-file` 指定项目相对路径。超过 64 KiB 且不大于 8 MiB 时需要原生任务 MCP 授权。提示列出标题或 Python 符号，大文件提供声明行定位。可在 `inputs.problem_brief` 中提供字符串 `objective`、`measured_target`、`relevant_physics_summary` 及字符串列表 `hard_constraints`。盲提案只接收指定字段。相同基线连续两轮实测后放弃时，通过 `autopilot status RUN --json` 或监督器查看 `stagnation_advisory`，不会自动启动子流程。源码检查覆盖命令行上限、编译提示隔离、诊断和无效反馈，以及经核验推进后重置。
+可重复使用 `--context-file` 指定项目相对路径。超过 64 KiB 且不大于 8 MiB 时需要原生任务 MCP 授权。提示列出标题或 Python 符号，大文件提供声明行定位。可在 `inputs.problem_brief` 中提供字符串 `objective`、`measured_target`、`relevant_physics_summary` 及字符串列表 `hard_constraints`。盲提案只接收指定字段。相同基线连续两轮实测后放弃时，通过 `ergora run status RUN --json` 或监督器查看 `stagnation_advisory`，不会自动启动子流程。源码检查覆盖命令行上限、编译提示隔离、诊断和无效反馈，以及经核验推进后重置。
 
 运行 `ergora ops aggregate-evidence --archive-dir RAW --out-dir SUMMARY` 时请分开两个目录。三个摘要文件合计不超过 64 KiB。百分位数使用线性插值，结果标明省略的指标和按确定顺序扫描时首个失败日志。读取器跳过链接，单目录超过 32,768 项或总计超过 250,000 项时停止。审查仍需读取 `workspace/ws-*.md`。通过其中的 `INDEX.md` 定位单个文件，表格超过 4 KiB 时在 `CONTENTS.md` 中提供完整摘要和预览。采样字节仍计入采集预算。源码检查覆盖 500 个进程、日志去重、封存 TSV 查询与篡改拒绝。
 
@@ -663,7 +663,7 @@ Linux 源码验证覆盖 82 个套件的全部 4,343 个用例。补齐 3 个测
 
 独立工作流和自动驾驶共用滑动窗口。窗口先确认原有操作的结果，再为就绪节点预留容量。每次运行保留原始提示词、评审要求和操作标识。当前自动驾驶准入时冻结每个原生叶节点解析后的绑定，并在派发、恢复和重试时复用。早期仅记录路由选择器的运行没有这一保证。本地与 Kubernetes 作业均需根输入、命令执行授权和显式工具许可。提交回执丢失后只能核对原操作。
 
-`LoopNode` 限制轮数、比较指定指标、通过实验卡片合同验证反馈，并检查停止条件。Temporal 工作流可以在保留原始标识和截止时间的前提下等待或延续运行。有限实验选集仍需核对已完成轮次的测量记录、无执行副作用的跳过条件、原始运行与执行器回收证据。通过 `ergora run graph` 可核对历史回执及签名的固定检查提示。[操作指南](../training/controllers.md)
+`LoopNode` 限制轮数、比较指定指标、通过实验卡片合同验证反馈，并检查停止条件。Temporal 工作流可以在保留原始标识和截止时间的前提下等待或延续运行。有限实验选集仍需核对已完成轮次的测量记录、无执行副作用的跳过条件、原始运行与执行器回收证据。通过 `ergora workflow plumbing graph` 可核对历史回执及签名的固定检查提示。[操作指南](../training/controllers.md)
 
 在 `80b577c9`，与 `24188dbd` 相比，顶层职责包从 17 个减至 15 个。包依赖环的允许边数从 20 条降至 4 条，源代码中实际存在的环内有向边从 12 条降至 4 条。剩余强连通分量由智能体、开发和改进三个包组成。运行时和存储包均没有指向其他职责包的依赖。
 

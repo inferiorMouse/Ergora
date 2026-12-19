@@ -2,13 +2,13 @@
 
 [English](../../review/materials.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
-`ergora run review` 会将精确的本地 Git 变更保存为完整、可离线读取的材料包（packet）。它还可以读取显式指定的 GitHub / GitLab PR / MR 来源，并将其绑定到同一个来源材料包中。材料采集和审查输入准备不需要 Agent 登录、项目登记、数据库或 Temporal；实际的模型调用通过现有的组合入口执行。有关完整报告以及远端评论的适用范围，请参阅[调用并汇总冻结的审查者](invoke-and-aggregate.md#覆盖范围限制与进一步审查)。
+`ergora review` 会将精确的本地 Git 变更保存为完整、可离线读取的材料包（packet）。它还可以读取显式指定的 GitHub / GitLab PR / MR 来源，并将其绑定到同一个来源材料包中。材料采集和审查输入准备不需要 Agent 登录、项目登记、数据库或 Temporal；实际的模型调用通过现有的组合入口执行。有关完整报告以及远端评论的适用范围，请参阅[调用并汇总冻结的审查者](invoke-and-aggregate.md#覆盖范围限制与进一步审查)。
 
 ## 可选离线检查
 
 ```sh
-ergora run review import-preflight --packet ./review-packet --sarif ./report.sarif --output ./preflight.json
-ergora workflow autopilot start ./review.json --review-packet ./review-packet --preflight ./preflight.json \
+ergora review import-preflight --packet ./review-packet --sarif ./report.sarif --output ./preflight.json
+ergora run start ./review.json --review-packet ./review-packet --preflight ./preflight.json \
   --review-tier full --leaf-skill root/correctness=ergora-security-review
 ```
 
@@ -22,12 +22,12 @@ ergora workflow autopilot start ./review.json --review-packet ./review-packet --
 
 ## 准备材料
 
-首先按照[安装手册](../install/linux.md)安装包含此命令的版本，并确认 `ergora run review --help` 可用。需要 Python 3.11+ 和 Git 2.43+，且源仓库必须已包含所有必需的本地对象；此命令不会执行 fetch。需求文档与可选的原始检查文件必须是不含 NUL 字节的 UTF-8 文件，原始换行符会被保留。
+首先按照[安装手册](../install/linux.md)安装包含此命令的版本，并确认 `ergora review --help` 可用。需要 Python 3.11+ 和 Git 2.43+，且源仓库必须已包含所有必需的本地对象；此命令不会执行 fetch。需求文档与可选的原始检查文件必须是不含 NUL 字节的 UTF-8 文件，原始换行符会被保留。
 
 将原始需求保存为持久目录中的 `request.md`，写明目标、语义不变量与预期检查。显式选择与实际变更相关的调用方、配置和本地规范；该命令不会自动推断所有依赖。下面命令中的 `BASE_FULL_SHA` 是目标分支提交，`HEAD_FULL_SHA` 是候选提交。`prepare` 和 `plan` 都接受无歧义的十六进制缩写，保存时记录完整提交 ID。`--repository-id` 是操作者声明的标识（例如 `github.com/org/project`），既不会从远端自动推断，也不会进行身份认证。
 
 ```bash
-ergora run review prepare /path/to/project \
+ergora review prepare /path/to/project \
   --repository-id github.com/org/project \
   --base BASE_FULL_SHA --head HEAD_FULL_SHA \
   --requirements ./request.md \
@@ -45,7 +45,7 @@ ergora run review prepare /path/to/project \
 ## 审查单个提交
 
 ```bash
-ergora run review repo-health --repo PROJECT_DIR --rev HEAD --out audit --json
+ergora review repo-health --repo PROJECT_DIR --rev HEAD --out audit --json
 ```
 
 里程碑审查时，命令将本地引用或提交解析一次，默认使用 `HEAD`，离线读取已跟踪的 Git 对象。默认输出简报。`--json` 输出最多 64 KiB 的确定性摘要。可用 `--out` 原子发布到新目录。表格超过摘要预算时，按 `repo-health.json` 中的 SHA-256 核对 `details.json`，详情上限为 32 MiB。`truncated` 为真时仍可通过 `counts` 查看总量。将摘要附加到同一提交的审查中。全部提示的 `authority_effect` 均为 `none`。
@@ -64,14 +64,14 @@ ergora run review repo-health --repo PROJECT_DIR --rev HEAD --out audit --json
 
 ## 拆分大型审查
 
-开发工作区配置 `inputs.extra.review_base` 后，自动驾驶在派发前检查从该基线到启动时 HEAD 的已提交变更。人类可读状态会显示预警或硬限制超限，并在有写入节点时建议相应技能。拆分前可用 `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json` 查看 Python 调用方、重复代码和包装函数。
+开发工作区配置 `inputs.extra.review_base` 后，自动驾驶在派发前检查从该基线到启动时 HEAD 的已提交变更。人类可读状态会显示预警或硬限制超限，并在有写入节点时建议相应技能。拆分前可用 `ergora review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD_OID --json` 查看 Python 调用方、重复代码和包装函数。
 
-在 `dev-loop` 或 `troubleshoot-loop` 中压缩变更时，为 `ergora workflow autopilot start` 同时添加 `--leaf-skill root/develop=ergora-mr-compaction` 和 `--leaf-skill root/review=ergora-mr-compaction`。索引只提供线索。删除前核实调用方，并让独立审查者确认保留下来的测试能捕获原故障。[最佳实践](../operations/best-practices.md)
+在 `dev-loop` 或 `troubleshoot-loop` 中压缩变更时，为 `ergora run start` 同时添加 `--leaf-skill root/develop=ergora-mr-compaction` 和 `--leaf-skill root/review=ergora-mr-compaction`。索引只提供线索。删除前核实调用方，并让独立审查者确认保留下来的测试能捕获原故障。[最佳实践](../operations/best-practices.md)
 
 完整材料包超出限制时，指定本地提交范围和新目录。`plan` 支持用 `--output-dir` 作为 `--directory` 的别名。
 
 ```bash
-ergora run review plan PROJECT_DIR --repository-id PROJECT \
+ergora review plan PROJECT_DIR --repository-id PROJECT \
   --base BASE_OID --head HEAD_OID --comparison merge-base \
   --directory review-plan --target-loc 1500 --max-loc 2500 \
   --max-diff-bytes 150000 --max-files 20 --emit-slices
@@ -85,9 +85,9 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 `--emit-slices` 额外生成 `slices/*.json` 和原始 `.patch`。先核对 `patch_sha256` 和 `evidence_attachable`，再用 `--evidence-file` 配合 `--repo-view HEAD_OID` 提交不含 NUL 的 UTF-8 补丁。标志按单文件 4 MiB 检查，具体工作流可能更严格。分片仅覆盖部分审查材料。
 
-将材料包目录或其中的 `packet.json` 传给 `ergora run review hotspots`，即可查看 `test_hygiene` 提示。它会标出跨度达到 100 行的变更测试（计入新增且仅调用一次的辅助函数）、嵌套辅助函数、按字面量替换私有符号、调用导入的私有符号、过宽或使用兜底匹配的 `pytest.raises` 以及缺少可见断言的测试。你可以对比变更的字面量参数行数（`param_rows`）和新增测试定义数（`new_defs`）。每类最多提供三个位置。
+将材料包目录或其中的 `packet.json` 传给 `ergora review hotspots`，即可查看 `test_hygiene` 提示。它会标出跨度达到 100 行的变更测试（计入新增且仅调用一次的辅助函数）、嵌套辅助函数、按字面量替换私有符号、调用导入的私有符号、过宽或使用兜底匹配的 `pytest.raises` 以及缺少可见断言的测试。你可以对比变更的字面量参数行数（`param_rows`）和新增测试定义数（`new_defs`）。每类最多提供三个位置。
 
-`prepare`、`verify` 和 `collect` 在摘要中自动返回提示。附件策略允许时，Autopilot 会将提示提供给非盲审的审查者，并把当轮已提交变更的提示记入 `change_metrics.round.test_hygiene`。提示标有 `"authority_effect": "none"`，不会改变材料包字节、绑定来源的审查任务、预算判定或验收条件。
+`prepare`、`inspect` 和 `collect` 在摘要中自动返回提示。附件策略允许时，Autopilot 会将提示提供给非盲审的审查者，并把当轮已提交变更的提示记入 `change_metrics.round.test_hygiene`。提示标有 `"authority_effect": "none"`，不会改变材料包字节、绑定来源的审查任务、预算判定或验收条件。
 
 材料包摘要、`hotspots` 和工作区捕获最多选择 64 个变更的 Python 测试路径。缺失对象和超过 512 KiB 的文件不占名额，后续路径可以补位。前后版本合计上限为 2 MiB，即使多个路径共用对象也逐一计费。先处理内容变更，最后处理仅模式变更的文件。按目录名称排序后轮流选取，目录内先看增删行数，行数相同时优先新增文件，再按候选文件大小降序和路径升序排列。测试文件最多允许 80,000 个 AST 节点，生产文件最多允许 50,000 个。
 
@@ -99,13 +99,13 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 
 测试调用同一文件中的辅助函数或 fixture 返回的回调时，只有调用能到达断言才计为可见检查。名为 `assert_valid` 的空函数和没有断言的递归环都不提供检查。
 
-`ergora run review compaction-index` 按 `changed_python_files` 和 `non_python_changed_files` 分列变更数。重命名任一端为 Python 文件时计入前者。没有 Python 变更时跳过仓库扫描。否则按 `language_scope: python-only` 分析候选提交，分别限制基线和候选源码总量为 128 MiB，单文件上限为 1 MiB。查看 `limitations` 中按原因汇总的跳过数量和路径样例，以及 `stats.skipped_python_files` 中的总数。基线无法分析时标为 `unknown_base`。遗漏的文件可能含有调用者，删除候选符号前需单独核对。
+`ergora review compaction-index` 按 `changed_python_files` 和 `non_python_changed_files` 分列变更数。重命名任一端为 Python 文件时计入前者。没有 Python 变更时跳过仓库扫描。否则按 `language_scope: python-only` 分析候选提交，分别限制基线和候选源码总量为 128 MiB，单文件上限为 1 MiB。查看 `limitations` 中按原因汇总的跳过数量和路径样例，以及 `stats.skipped_python_files` 中的总数。基线无法分析时标为 `unknown_base`。遗漏的文件可能含有调用者，删除候选符号前需单独核对。
 
 `symbols` 中的 `caller_count` 统计可分析源码中不同调用文件的总数。`test_caller_count` 和 `external_caller_count` 分别统计测试和分片外的调用文件，二者可能重叠。`callers` 与 `test_callers` 合计最多展示三个路径，`callers_truncated` 标记是否有省略。`cross_slice_callers` 与 `dynamic_entrypoint_warnings` 通过从零开始的 `symbol_index` 指向 `symbols`。跨分片的 `caller_files` 最多展示三个路径，单独标记截断。
 
 索引在受影响的包中报告涉及变更文件的克隆组。每个 `clone_clusters` 条目只记录一个 `scope`。`prod` 表示全部来自非测试文件，`test_only` 表示全部来自测试文件，`mixed` 表示两类都有。未变更的同组文件也参与分类。测试文件仍排除在 `dead_candidates` 之外。
 
-运行 `ergora run review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`。在 `compaction-index.json` 中优先核对 `added_in_diff` 和 `orphaned_by_diff`。后者在变更或删除的文件里失去了最后可见的生产引用。单独核对 `modified_in_diff`，避免顺带改写 `preexisting_base`。按短名称匹配的结果需要人工确认，尤其是 `generic_name_collision`、重写方法和 `dynamic_test_only` 钩子。
+运行 `ergora review compaction-index --repo PROJECT_DIR --base BASE_OID --head HEAD --out review-index`。在 `compaction-index.json` 中优先核对 `added_in_diff` 和 `orphaned_by_diff`。后者在变更或删除的文件里失去了最后可见的生产引用。单独核对 `modified_in_diff`，避免顺带改写 `preexisting_base`。按短名称匹配的结果需要人工确认，尤其是 `generic_name_collision`、重写方法和 `dynamic_test_only` 钩子。
 
 索引根据 Git 差异块计算 `test_hygiene`，包括未捕获异常信息的 raises、包含至少三条语句的 raises 块和 `not hasattr`，并汇总变更测试文件中的同名替身类。`near_clone_clusters` 在变更的 Python 文件中匹配 80 个归一化 token 的窗口，最多分析 200 万个 token，列出 256 组、每组 32 个位置。请检查 `near_clones_truncated`。新字段的 `zero_config_activation` 表示在 Python 配置或配方路径中未发现非默认设置。读取和同名透传均计入引用。这些提示无法证明运行时行为。
 
@@ -114,9 +114,9 @@ ergora run review plan PROJECT_DIR --repository-id PROJECT \
 假设计划包含两个分片。保存计划回执中的 `plan_sha256`，交接时通过独立渠道核对。无论是否使用 `--emit-slices`，都可以从同一计划准备材料包。
 
 ```bash
-ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0001 \
+ergora review prepare PROJECT_DIR --from-plan review-plan --slice s0001 \
   --requirements request.md --directory packet-1 > receipt-1.json
-ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0002 \
+ergora review prepare PROJECT_DIR --from-plan review-plan --slice s0002 \
   --requirements request.md --directory packet-2 > receipt-2.json
 ```
 
@@ -131,7 +131,7 @@ ergora run review prepare PROJECT_DIR --from-plan review-plan --slice s0002 \
 ```bash
 jq -e '.slice_result' report-1.json > result-1.json
 jq -e '.slice_result' report-2.json > result-2.json
-ergora run review bundle-slices --plan review-plan --slice-result result-1.json \
+ergora review bundle-slices --plan review-plan --slice-result result-1.json \
   --slice-result result-2.json --output audit
 ```
 
@@ -144,11 +144,13 @@ ergora run review bundle-slices --plan review-plan --slice-result result-1.json 
 将整个材料目录复制到另一台已安装 Ergora 的机器上，无需源仓库、Git 命令、模型服务或控制状态，即可运行以下命令：
 
 ```bash
-ergora run review verify ./reviews/candidate-01 --sha256 PACKET_SHA256
-ergora run review read ./reviews/candidate-01 --sha256 PACKET_SHA256 > ./review-material.json
+ergora review inspect ./reviews/candidate-01 --sha256 PACKET_SHA256
+ergora review inspect ./reviews/candidate-01 --full --sha256 PACKET_SHA256 > ./review-material.json
 ```
 
-`verify` 输出提交身份、文件数量、显式上下文与覆盖边界；`read` 输出相同的摘要哈希与完整材料包。应用的 JSON Schema 为 `data/schemas/local-review-packet.json`。文本和 Git blob 采用内容寻址，不重复存储相同内容；`source` 中的 `base / diff_base / head` 通过 `git_object` 引用完整的 `blobs` 表。`requirements`、每份 `evidence`、diff 以及每个 blob 都保留 SHA256 值；blob 还会校验该仓库对象格式对应的 Git ID。
+两种视图都会校验完整目录。本地包仅含 `packet.json`，外部来源包包含 `source.json` 和 `material/`。混合布局会被拒绝。用 `--sha256` 指定最外层文件的摘要。
+
+`inspect` 输出提交身份、文件数量、显式上下文与覆盖边界。加上 `--full` 可输出相同的摘要哈希与完整材料包。应用的 JSON Schema 为 `data/schemas/local-review-packet.json`。文本和 Git blob 采用内容寻址，不重复存储相同内容；`source` 中的 `base / diff_base / head` 通过 `git_object` 引用完整的 `blobs` 表。`requirements`、每份 `evidence`、diff 以及每个 blob 都保留 SHA256 值；blob 还会校验该仓库对象格式对应的 Git ID。
 
 校验会检查内容摘要、来源引用，以及变更清单与所选前后文件之间的一致性。它能证明收到的字节在内部是一致的；结合独立获得的整包摘要，还能确认这是同一个材料包。但它不能证明仓库来源、提交祖先关系、采集者身份、未遗漏任何仓库路径，或已选全所有调用方。diff 正文摘要能检测未同步更新摘要的字节改动；该命令不会离线重放 Git diff，也不会用正文摘要来证明 diff 与树成员的实际对应关系。相同的提交标签必须拥有相同的文件表，但提交内的源路径成员资格仍由原始采集与独立整包摘要绑定。没有独立摘要的内部自洽文件可以被重新构造，不能用于认证来源。
 
@@ -161,14 +163,15 @@ ergora run review read ./reviews/candidate-01 --sha256 PACKET_SHA256 > ./review-
 ```
 
 ```bash
-ergora run review collect /path/to/project \
+ergora review collect /path/to/project \
   --binding ./tracker.json --number 42 \
   --requirements ./request.md \
   --context src/caller.py --context config/training.toml \
   --evidence ./candidate-check.txt \
   --directory ./reviews/pr-42-observation-01 > ./source-receipt.json
 
-ergora run review read-source ./reviews/pr-42-observation-01 \
+ergora review inspect ./reviews/pr-42-observation-01 --sha256 SOURCE_SHA256
+ergora review inspect ./reviews/pr-42-observation-01 --full \
   --sha256 SOURCE_SHA256 > ./complete-review-source.json
 ```
 
@@ -176,7 +179,7 @@ ergora run review read-source ./reviews/pr-42-observation-01 \
 
 GitHub 使用响应中的 base / head SHA 计算唯一 merge-base；初始版本拒绝已合并的 GitHub PR，因为当前 base 无法可靠地还原合并前的历史比较基准。GitLab 使用 `diff_refs.start_sha` 作为目标提交，检查其 head 与原始 `sha` 一致，且本地唯一 merge-base 等于 `diff_refs.base_sha`。缺少 `diff_refs` 或观察不一致时直接拒绝，不自动重试，也不拼接不同时间观察到的字段。初始版本在两个平台上均仅支持同仓库端点；来自 fork 或源仓库已删除的情况会显式失败。
 
-目标目录包含 `source.json` 和 `material/packet.json`。回执字段 `source_sha256` 是来源信封（source envelope）的字节摘要；信封通过 `packet_sha256` 固定原始本地材料包。`read-source` 会校验这两层摘要、来源、原生仓库 ID、请求地址以及精确比较关系，并返回完整的两层数据。本地材料包的 repository id 为 `native-repository-sha256:` 后接包含来源与原生仓库身份的规范 JSON 的 SHA256；完整身份保留在来源信封中。合法的长平台地址与项目路径不会被截断，归属关系也不会从本地 remote 推断。你还可以单独使用 `review read` / `verify` 读取 `material` 子目录，并提供回执中的 `packet_sha256`。
+目标目录包含 `source.json` 和 `material/packet.json`。回执字段 `source_sha256` 是来源信封（source envelope）的字节摘要；信封通过 `packet_sha256` 固定原始本地材料包。`inspect --full` 会校验这两层摘要、来源、原生仓库 ID、请求地址以及精确比较关系，并返回完整的两层数据。本地材料包的 repository id 为 `native-repository-sha256:` 后接包含来源与原生仓库身份的规范 JSON 的 SHA256；完整身份保留在来源信封中。合法的长平台地址与项目路径不会被截断，归属关系也不会从本地 remote 推断。你还可以单独使用 `ergora review inspect` 读取 `material` 子目录，并提供回执中的 `packet_sha256`。
 
 新的 head 或需求应使用新目录；旧观察保持不变。共享时请提供整个来源目录以及独立获取的 `source_sha256`；读取不需要 Git、凭据、网络、State 或 SDK。来源元数据与 PR / MR 是顺序观察的结果，并非跨请求的原子快照。缺失本地对象、来源容量上限与不支持的文件类型规则同上；完整来源信封另有独立的 2,000,000B 上限。来源 GET 响应摘要是采集时的观察回执；材料包不存储全部原始 HTTP 响应，也不离线重新认证这些响应。离线一致性不能证明平台来源、当前 head、目标本地仓库的远端归属，或原始检查的真实性，也不具备任何正式候选或批准效力。
 

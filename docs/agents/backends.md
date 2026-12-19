@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/agents/backends.md) · [Documentation](../README.md)
 
-Inspect the project role matrix with `ergora project role-bindings PROJECT`. Select a supported backend for the leaf and inspect its configuration with `ergora tools check PROJECT`. Authentication and an actual successful Agent Run require separate evidence. [Agent configuration](configuration.md)
+Inspect the project role matrix with `ergora project role-bindings PROJECT`. Select a supported backend for the leaf and inspect its configuration with `ergora doctor --project PROJECT`. Authentication and an actual successful Agent Run require separate evidence. [Agent configuration](configuration.md)
 
 ## Project selection and standalone calls
 
@@ -13,11 +13,11 @@ Select a tool for each role in “Tool bindings”, or use JSON. Use the top Rol
 ```
 
 ```bash
-ergora project show my-project
+ergora project show my-project --raw
 ergora project bind my-project planner --binding planner.json --revision CURRENT_REVISION
-ergora run agent run my-project planner --prompt plan-request.md --template repository-governance
-ergora run agent runs my-project
-ergora run agent output my-project RUN_ID
+ergora workflow plumbing agent run my-project planner --prompt plan-request.md --template repository-governance
+ergora workflow plumbing agent runs my-project
+ergora workflow plumbing agent output my-project RUN_ID
 ```
 
 ![Terminal demonstration of multi-provider role and model routing preview and atomic apply](../assets/demos/role-model-routing.svg)
@@ -59,7 +59,7 @@ With `project bind-roles --set`, `reviewer=pi:provider/org/model:free:high` sele
 To switch a prepared reviewer from Antigravity, check the route before calling `run-input` with the same options.
 
 ```sh
-ergora workflow check-input demo ./review-input --mode task-mcp \
+ergora workflow plumbing check-input demo ./review-input --mode task-mcp \
   --backend pi --model google-ai-ultra/gemini-4-neon --effort xhigh \
   --allow-provider-switch --backend-reason "Use the configured pi provider"
 ```
@@ -88,11 +88,11 @@ Register this or another repository as a review project and select an available 
 
 ```bash
 ergora project add self-review --repo /PATH/TO/REPOSITORY
-ergora project show self-review
+ergora project show self-review --raw
 ergora project bind self-review reviewer --binding reviewer.json --revision CURRENT_REVISION
-ergora run agent run self-review reviewer --prompt review-request.md --template repository-governance --timeout 900
-ergora run agent runs self-review
-ergora run agent output self-review RUN_ID
+ergora workflow plumbing agent run self-review reviewer --prompt review-request.md --template repository-governance --timeout 900
+ergora workflow plumbing agent runs self-review
+ergora workflow plumbing agent output self-review RUN_ID
 ```
 
 In `review-request.md`, give original requirements and the exact candidate SHA. For uncommitted work, separately list complete changes, new files and digests. Supply actual validation commands/results and unverified scope, and specify read-only inspection boundaries. If specialist instructions are needed, obtain them with `show --material` in the [definition library](../definitions/agents.md) and explicitly include them. Definitions/inherited resources are not loaded automatically here. Backends retain their own login/environment; do not include keys in the request.
@@ -142,8 +142,8 @@ On Linux/WSL2, install and configure [Antigravity CLI](https://antigravity.googl
 
 ```bash
 ergora project bind PROJECT implementer --binding implementer.json --revision CURRENT_REVISION
-ergora tools check PROJECT --probe --timeout 5
-ergora run agent run PROJECT implementer --prompt task.md --timeout 300
+ergora doctor --project PROJECT --probe --timeout 5
+ergora workflow plumbing agent run PROJECT implementer --prompt task.md --timeout 300
 ```
 
 Antigravity uses its native login. Its binding can set optional `model` and `effort`. For native implementer calls, Ergora requests the terminal sandbox with `--sandbox`. Its effect depends on Linux namespace support and native permissions. Headless Antigravity can deny a tool request that needs approval and still return a successful answer. Check the actual Git diff and test results to confirm implementation. [Antigravity headless permissions](https://antigravity.google/docs/cli/headless) · [Sandbox requirements](https://antigravity.google/docs/sandbox/)
@@ -154,7 +154,7 @@ Antigravity CLI 1.5.22 truncates wrapped user text at 192,000 UTF-8 bytes. Ergor
 
 DeepSeek uses the configured default model and the headless profile with the native `workspace-write` preset. Ergora supplies the task on stdin and uses a final CLI overlay to select a fresh session and JSON output. The shipped DeepSeek Harness CLI 0.2.2-rc.2 headless profile resolves API keys from the launch environment, the working directory's `.env`, then `DSH_HOME/.env`. Using GUI-managed keys or sign-ins requires explicitly enabling their providers in native configuration. [DeepSeek headless credentials](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/packages/bundle/headless/README.md#credentials)
 
-Both adapters run one native implementer request in a trusted workspace. Use a separate worktree for each concurrent implementation task. Ergora checks the working directory, native identity and successful completion, then validates the stage schema when present. The run retains raw stdout and stderr. `ergora tools check PROJECT --probe` can check the executable version and reports authentication as `not_checked`. The [DeepSeek Harness SDK adapter](deepseek-harness.md) remains available for restricted leaves.
+Both adapters run one native implementer request in a trusted workspace. Use a separate worktree for each concurrent implementation task. Ergora checks the working directory, native identity and successful completion, then validates the stage schema when present. The run retains raw stdout and stderr. `ergora doctor --project PROJECT --probe` can check the executable version and reports authentication as `not_checked`. The [DeepSeek Harness SDK adapter](deepseek-harness.md) remains available for restricted leaves.
 
 ## Maintain built-in component descriptions
 
@@ -166,7 +166,7 @@ Forms currently support string, number, integer, array and enum. `x-ergora-*` fi
 
 The `model_catalog` in `ergora project role-bindings PROJECT_ID` lists supported invocation modes, including `text-only` and `task-mcp` for pi. Task MCP reads only the selected leaf's and ancestors' fixed resources, mounted external artifacts, and any frozen repository view. Claude uses bare-mode authentication, while Antigravity confines the subprocess with Linux Landlock. [Fixed attachments through task MCP](../definitions/workflows/leaf-calls.md#read-fixed-attachments-through-task-mcp)
 
-Before independent composition calls, use `workflow check-input` to inspect [capabilities and permission chains](../definitions/workflows/leaf-calls.md#inspect-capabilities-and-permissions-before-invocation). The report combines current backend contracts with original admission. The actual call repeats admission and saves a policy with the same structure. A new restricted backend must implement `composition_policy` for its mode.
+Before independent composition calls, use `workflow plumbing check-input` to inspect [capabilities and permission chains](../definitions/workflows/leaf-calls.md#inspect-capabilities-and-permissions-before-invocation). The report combines current backend contracts with original admission. The actual call repeats admission and saves a policy with the same structure. A new restricted backend must implement `composition_policy` for its mode.
 
 ## Writable calls for specialist work instances
 
@@ -178,9 +178,9 @@ Invocation evidence includes original formal-call, complete input snapshot/promp
 
 Bind `{"tool":"codex","model":"MODEL_ID"}` or `{"tool":"claude-code","model":"MODEL_ID"}`. Omit the model field to use the tool's own configuration; authentication uses the tool's environment / login. For a custom tool, use `{"tool":"command","argv":["/path/to/tool","arg"]}`: the prompt is stdin, the working directory is the registered project root, and no shell concatenation is used. Relative executable paths resolve against the project root.
 
-`ergora run agent run` starts an independent process each time. Codex uses ephemeral sessions, and reviewers **default** to a read-only sandbox; saved bindings can explicitly override this with another supported sandbox. On Linux, `current-container` uses the current trusted container and user permissions. Before invocation, use `ergora project config PROJECT` to check the reviewer's effective binding and its source; invocation records also preserve that binding and a configuration snapshot. Claude reviewers restrict built-in read tools and use a strictly empty MCP configuration. These restrictions still depend on tool implementation and the actual user / container environment; they do not prove operating-system isolation. The new entry point does not automatically remove the sandbox to make execution succeed.
+`ergora workflow plumbing agent run` starts an independent process each time. Codex uses ephemeral sessions, and reviewers **default** to a read-only sandbox; saved bindings can explicitly override this with another supported sandbox. On Linux, `current-container` uses the current trusted container and user permissions. Before invocation, use `ergora project show --effective PROJECT` to check the reviewer's effective binding and its source; invocation records also preserve that binding and a configuration snapshot. Claude reviewers restrict built-in read tools and use a strictly empty MCP configuration. These restrictions still depend on tool implementation and the actual user / container environment; they do not prove operating-system isolation. The new entry point does not automatically remove the sandbox to make execution succeed.
 
-Ordinary `agent run` invokes tools in the registered project directory without the formal workflow's outer checkout / before-and-after HEAD monitoring. The formal six stages additionally check that read-only stages did not modify the candidate workspace and verify candidate and independent review evidence. Assess independent processes, backend read-only settings, formal candidate gates, and operating-system isolation separately; none proves the others.
+Ordinary `ergora workflow plumbing agent run` invokes tools in the registered project directory without the formal workflow's outer checkout / before-and-after HEAD monitoring. The formal six stages additionally check that read-only stages did not modify the candidate workspace and verify candidate and independent review evidence. Assess independent processes, backend read-only settings, formal candidate gates, and operating-system isolation separately; none proves the others.
 
 Exit codes, timeouts, and SIGINT cancellation are retained; same-process-group descendants are cleaned up when the command ends. Tools must run as controlled foreground commands. A running record left after machine failure is not a reliable recovery terminal state and requires operator reconciliation; formal workflow recovery uses the reference Temporal implementation. A succeeded return proves only a successful command exit, not formal code review approval.
 

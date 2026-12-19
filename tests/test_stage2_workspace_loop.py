@@ -408,7 +408,7 @@ def test_training_optimization_loop_closed_loop_host_capture_and_note_relay(
             # Simulate an active mid-run operator note arriving while round 1 execute is running.
             if round_num == 1:
                 assert cli_main([
-                    "--home", str(state.root), "workflow", "autopilot", "note", req["run_id"],
+                    "--home", str(state.root), "run", "note", req["run_id"],
                     "--note", injected_note, "--source", "operator-custom",
                 ]) == 0
                 for source in ("author", "implementer"):
@@ -523,7 +523,7 @@ def test_cli_workspace_dir_and_note_relay_plus_supervisor_note(
     )
 
     rc = cli_main([
-        "--home", str(state.root), "workflow", "autopilot", "start", str(cfg),
+        "--home", str(state.root), "run", "start", str(cfg),
         "--workspace-dir", str(repo), "--no-advance",
     ])
     assert rc == 0
@@ -532,7 +532,7 @@ def test_cli_workspace_dir_and_note_relay_plus_supervisor_note(
     assert started["config"]["workspace_dir"] == str(repo.resolve())
 
     rc = cli_main([
-        "--home", str(state.root), "workflow", "autopilot", "note", run_id,
+        "--home", str(state.root), "run", "note", run_id,
         "--note", "Allow global batch relaxation.",
     ])
     assert rc == 0

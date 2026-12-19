@@ -295,4 +295,4 @@ def format_advisory_line(advisory: dict[str, Any]) -> str:
     reasons = ", ".join(filter(None, map(_inline, raw))) if isinstance(raw, list) else ""
     severity = _inline(advisory.get("severity")) or "unknown"
     return (f"  Compaction {stage}{severity} ({reasons}){skill} | "
-            "ergora run review compaction-index | ergora run review plan")
+            "ergora review compaction-index | ergora review plan")

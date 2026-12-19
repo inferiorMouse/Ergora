@@ -145,7 +145,7 @@ def _assert_fields(document, **expected):
 
 
 def _input_cli(state, prepared, command, *args):
-    return main(["--home", str(state.root), "workflow", command, "demo", prepared["path"], *args])
+    return main(["--home", str(state.root), "workflow", "plumbing", command, "demo", prepared["path"], *args])
 
 
 def _wire_size(payload: dict) -> int:
@@ -6143,7 +6143,7 @@ def test_context_file_cli_spills_text_with_bounded_navigation_and_size_guard(sta
     code.write_text("#" * 65536 + "\nclass Model:\n    def forward(self):\n        return 7\n")
     notes = repo / "notes.md"
     notes.write_text("# Measurements\n" + "x" * 65536 + "\n## Method\n")
-    args = ["--home", str(state.root), "workflow", "autopilot", "start", str(config), "--no-advance",
+    args = ["--home", str(state.root), "run", "start", str(config), "--no-advance",
             "--context-file", code.name, "--context-file", notes.name]
     assert main([*args, "--mode", "text-only"]) == 2
     assert "requires a native task-mcp" in capsys.readouterr().err

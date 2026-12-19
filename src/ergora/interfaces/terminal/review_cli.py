@@ -4,13 +4,35 @@ import re
 from pathlib import Path
 
 from ergora.definitions import bundles as definition_bundles
+from ergora.interfaces.terminal import leaf_cli
 from ergora.storage.git import GitMaterials
 from ergora.storage.state import State
 
 
 def _register_review_request_parsers(operations) -> None:
-    for name in ("prepare-input", "verify-input"):
-        operation = operations.add_parser(name, help="Bind a complete review source to one original read-only leaf input")
+    reporting = operations.add_parser("report", help="Report reviewer coverage against the source, manifest and original run IDs")
+    reporting.add_argument("project")
+    reporting.add_argument("source", type=Path)
+    reporting.add_argument("--source-kind", choices=("local", "external"), required=True)
+    reporting.add_argument("--source-sha256", required=True)
+    reporting.add_argument("--manifest", type=Path, required=True)
+    reporting.add_argument("--manifest-digest", required=True)
+    reporting.add_argument("--runs", type=Path, required=True, help="JSON object mapping exact instance paths to original run IDs; omitted members stay incomplete")
+    reporting.add_argument("--finding-validation", type=Path, help="JSON selection of one finding and its original validation run")
+    reporting.add_argument("--max-result-bytes", type=int, default=8_388_608)
+    reporting.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    manual = operations.add_parser("manual", help="Prepare, verify and invoke individual read-only review leaves")
+    leaves = manual.add_subparsers(dest="operation", required=True, metavar="ACTION")
+    for name, description in (
+        ("prepare-input", "Build a reviewer input from a verified source and frozen manifest"),
+        ("verify-input", "Check a prepared input against its source and manifest digests offline"),
+        ("run-input", "Verify the source binding and invoke one admitted reviewer"),
+    ):
+        operation = leaves.add_parser(name, help=description, description=description)
+        if name == "run-input":
+            operation.add_argument("project")
+            leaf_cli.add_options(operation, execute=True)
         operation.add_argument("source", type=Path)
         operation.add_argument("--source-kind", choices=("local", "external"), required=True)
         operation.add_argument("--source-sha256", required=True)
@@ -21,14 +43,14 @@ def _register_review_request_parsers(operations) -> None:
             operation.add_argument("--max-prompt-bytes", type=int, required=True)
             operation.add_argument("--directory", type=Path, required=True)
         else:
-            operation.add_argument("--input", type=Path, required=True)
+            operation.add_argument("--input", dest="directory", type=Path, required=True, help="Prepared input directory")
             operation.add_argument("--input-digest", required=True)
-    graph_task = operations.add_parser("prepare-graph-task", help="Prepare exact local review task data for a gated graph")
+    graph_task = leaves.add_parser("prepare-graph-task", help="Prepare exact local review task data for a gated graph")
     graph_task.add_argument("source", type=Path)
     graph_task.add_argument("--source-sha256", required=True)
     graph_task.add_argument("--manifest", type=Path, required=True)
     graph_task.add_argument("--manifest-digest", required=True)
-    finding = operations.add_parser("prepare-finding", help="Prepare a read-only input for one exact original review finding")
+    finding = leaves.add_parser("prepare-finding", help="Prepare a read-only input for one exact original review finding")
     finding.add_argument("project")
     finding.add_argument("source", type=Path)
     finding.add_argument("--source-kind", choices=("local", "external"), required=True)
@@ -41,28 +63,14 @@ def _register_review_request_parsers(operations) -> None:
     finding.add_argument("--max-prompt-bytes", type=int, required=True)
     finding.add_argument("--directory", type=Path, required=True)
     finding.add_argument("--max-result-bytes", type=int, default=8_388_608)
-    for name in ("verify", "read"):
-        operation = operations.add_parser(name, help="Offline integrity check; does not authenticate Git origin or checks")
-        operation.add_argument("directory", type=Path)
-        operation.add_argument("--sha256", help="Independently obtained packet.json SHA256")
-    reporting = operations.add_parser("report", help="Read every declared reviewer against explicit source, manifest and original run IDs")
-    reporting.add_argument("project")
-    reporting.add_argument("source", type=Path)
-    reporting.add_argument("--source-kind", choices=("local", "external"), required=True)
-    reporting.add_argument("--source-sha256", required=True)
-    reporting.add_argument("--manifest", type=Path, required=True)
-    reporting.add_argument("--manifest-digest", required=True)
-    reporting.add_argument("--runs", type=Path, required=True, help="JSON object mapping exact instance paths to original run IDs; omitted members stay incomplete")
-    reporting.add_argument("--finding-validation", type=Path, help="JSON selection of one finding and its original validation run")
-    reporting.add_argument("--max-result-bytes", type=int, default=8_388_608)
-    reporting.add_argument("--format", choices=("json", "markdown"), default="json")
 
 
 def register_review_parser(commands) -> None:
     from ergora.review import packets, partitions
 
     review = commands.add_parser("review", help="Collect review material and report original runs")
-    operations = review.add_subparsers(dest="operation", required=True)
+    review.set_defaults(command="review")
+    operations = review.add_subparsers(dest="operation", required=True, metavar="ACTION")
     importer = operations.add_parser("import-preflight", help="Bind existing offline reports as unverified review evidence")
     importer.add_argument("--packet", type=Path, required=True)
     importer.add_argument("--output", type=Path, required=True)
@@ -70,7 +78,7 @@ def register_review_parser(commands) -> None:
     importer.add_argument("--checks", type=Path, action="append", default=[])
     importer.add_argument("--subject", choices=("packet", "head"), default="packet")
     importer.add_argument("--review-scope", choices=("static-only", "verified-ci"), default="static-only")
-    preparing = operations.add_parser("prepare", help="Read full local Git objects; never checkout, fetch or execute target code")
+    preparing = operations.add_parser("prepare", help="Freeze a local Git diff and supporting material without a checkout")
     preparing.add_argument("--from-plan", type=Path, help="Read repository identity and frozen comparison from a review plan")
     preparing.add_argument("--slice", help="Primary slice ID from --from-plan, e.g. s0001")
     preparing.add_argument("--plan-sha256", help="Pin the original plan receipt to reuse its static analysis")
@@ -112,9 +120,11 @@ def register_review_parser(commands) -> None:
         for key, default in partitions.DEFAULT_LIMITS.items():
             operation.add_argument("--" + key.replace("_", "-"), type=int, default=default)
     planning.add_argument("--emit-slices", action="store_true")
-    source_read = operations.add_parser("read-source", help="Read and verify a complete saved review source offline")
-    source_read.add_argument("directory", type=Path)
-    source_read.add_argument("--sha256", help="Independently obtained source.json SHA256")
+    inspect = operations.add_parser("inspect", help="Verify a local packet or external source bundle offline",
+                                    description="Verify integrity offline. Git origin and check results are not authenticated.")
+    inspect.add_argument("directory", type=Path, help="Packet or external source directory")
+    inspect.add_argument("--sha256", help="Independent SHA-256 of packet.json or the outer source.json")
+    inspect.add_argument("--full", action="store_true", help="Include all verified material instead of a summary")
     hotspots = operations.add_parser("hotspots", help="List changed Python branch hotspots in a review packet")
     hotspots.add_argument("directory", type=Path, help="Review packet directory or packet.json")
     hotspots.add_argument("--sha256", help="Expected review packet SHA-256")
@@ -124,6 +134,11 @@ def register_review_parser(commands) -> None:
 def _handle_review_request(args) -> dict | str:
     import ergora.agents.review_requests as review_requests
 
+    if args.operation in ("verify-input", "run-input"):
+        verified = review_requests.verify(
+            args.directory, input_digest=args.input_digest, source=args.source,
+            source_kind=args.source_kind, source_sha256=args.source_sha256, manifest_digest=args.manifest_digest)
+        return leaf_cli.run_input(args) if args.operation == "run-input" else verified
     operations = {
         "prepare-input": lambda: review_requests.prepare(
             args.source, source_kind=args.source_kind, source_sha256=args.source_sha256,
@@ -138,9 +153,6 @@ def _handle_review_request(args) -> dict | str:
             manifest_digest=args.manifest_digest, finding=definition_bundles.read_json(args.finding),
             validator_manifest=args.validator_manifest, validator_manifest_digest=args.validator_manifest_digest,
             destination=args.directory, max_prompt_bytes=args.max_prompt_bytes, max_result_bytes=args.max_result_bytes),
-        "verify-input": lambda: review_requests.verify(
-            args.input, input_digest=args.input_digest, source=args.source,
-            source_kind=args.source_kind, source_sha256=args.source_sha256, manifest_digest=args.manifest_digest),
     }
     if args.operation in operations:
         return operations[args.operation]()
@@ -213,12 +225,14 @@ def handle_review(args) -> dict | str:
         from ergora.review.map_bundle import bundle_slices
 
         return bundle_slices(args.plan, args.slice_result, args.output)
+    if args.operation == "inspect":
+        return sources.inspect(args.directory, sha256=args.sha256, full=args.full)
     if args.operation == "hotspots":
         from ergora.review.hotspot_tool import render
 
         path = args.directory
         return render(path.parent if path.name == "packet.json" and path.is_file() else path, sha256=args.sha256) + "\n"
-    if args.operation in ("prepare-input", "prepare-graph-task", "prepare-finding", "verify-input", "report"):
+    if args.operation in ("prepare-input", "prepare-graph-task", "prepare-finding", "verify-input", "run-input", "report"):
         return _handle_review_request(args)
     if args.operation in ("collect", "prepare"):
         material = packets.Material(requirements=args.requirements, destination=args.directory, context_paths=args.context,
@@ -241,5 +255,4 @@ def handle_review(args) -> dict | str:
             output = packets.prepare(args.repository, repository_id=args.repository_id, base=args.base,
                                      head=args.head, comparison=args.comparison or "merge-base", **material)
         return output
-    operation = {"read-source": sources.read, "read": packets.read, "verify": packets.verify}[args.operation]
-    return operation(args.directory, sha256=args.sha256)
+    raise ValueError(f"Unsupported review operation: {args.operation!r}")

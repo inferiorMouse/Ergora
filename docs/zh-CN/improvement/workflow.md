@@ -25,7 +25,7 @@ flowchart TD
 
 首先[采集并读取完整离线证据](retrospectives.md#完整选择离线证据用于复盘)，保留原任务、运行、回执、文件摘要、失败记录和未知成本。作者与审查者可以使用不同后端；带依赖边的静态图仍需按照模板的[单叶调用步骤](retrospectives.md#生成来源绑定的-skill-复盘候选)完成完整的前驱交接。图定义本身不代表这些叶节点已经执行。
 
-在控制台的“复盘改进”中选择项目与候选方向，准备完整输入，显式调用所选叶节点，然后检查原始结果并导出。CLI 使用 `retrospective prepare` / `prepare-memory` / `prepare-workflow`，以及对应方向的检查与导出命令。下表链接了完整字段与示例。每次操作后请保存返回的输入摘要、原始结果 SHA256、候选摘要和导出目录；这些信息仅标识本次选择，不代表质量认证。
+在控制台的“复盘改进”中选择项目与候选方向，准备完整输入，显式调用所选叶节点，然后检查原始结果并导出。CLI 使用 `ergora workflow plumbing retrospective prepare` / `prepare-memory` / `prepare-workflow`，以及对应方向的检查与导出命令。下表链接了完整字段与示例。每次操作后请保存返回的输入摘要、原始结果 SHA256、候选摘要和导出目录；这些信息仅标识本次选择，不代表质量认证。
 
 | 候选类型 | 操作指南 | 显式采用的原接口 |
 |---|---|---|
@@ -39,10 +39,10 @@ flowchart TD
 
 ```bash
 ergora project skill import my-project ./candidates/my-skill
-ergora run evaluation register my-project ./trusted-suite.json
-ergora run evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation compare my-project BASELINE_RUN CANDIDATE_RUN
+ergora workflow plumbing evaluation register my-project ./trusted-suite.json
+ergora workflow plumbing evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation compare my-project BASELINE_RUN CANDIDATE_RUN
 ergora project skill adopt my-project --baseline-run BASELINE_RUN --candidate-run CANDIDATE_RUN --revision CURRENT_HEAD_REVISION --reason '已审阅完整评价与适用范围'
 ```
 

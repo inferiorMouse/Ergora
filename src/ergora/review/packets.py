@@ -233,7 +233,7 @@ def result_binding(packet: dict, sha256: str) -> dict:
                 packet_sha256=sha256)
 
 
-def _summary(packet: dict, sha256: str) -> dict:
+def summary(packet: dict, sha256: str) -> dict:
     return {"packet_sha256": sha256, "repository": packet["repository"], "changes": len(packet["changes"]),
             **({"slice_binding": result_binding(packet, sha256), "preflight": packet["slice"]["preflight"]}
                if "slice" in packet else {}),
@@ -242,8 +242,8 @@ def _summary(packet: dict, sha256: str) -> dict:
             "coverage": packet["coverage"], "test_hygiene": hygiene.analyze_packet(packet)}
 
 
-_SPLIT_HINT = ("Split the diff with 'ergora run review plan' or index compaction targets "
-               "with 'ergora run review compaction-index'.")
+_SPLIT_HINT = ("Split the diff with 'ergora review plan' or index compaction targets "
+               "with 'ergora review compaction-index'.")
 
 
 def _material_error(error: ValueError | OSError) -> str:
@@ -371,7 +371,7 @@ def prepare(repository: Path, *, repository_id: str, base: str, head: str, compa
         staged.mkdir()
         (staged / "packet.json").write_bytes(encoded)
         publish_directory(staged, destination)
-    return {"directory": str(destination), **_summary(packet, hashlib.sha256(encoded).hexdigest())}
+    return {"directory": str(destination), **summary(packet, hashlib.sha256(encoded).hexdigest())}
 
 
 def read(directory: Path, *, sha256: str | None = None, snapshot: Path | None = None) -> dict:
@@ -397,4 +397,4 @@ def read(directory: Path, *, sha256: str | None = None, snapshot: Path | None = 
 
 def verify(directory: Path, *, sha256: str | None = None) -> dict:
     material = read(directory, sha256=sha256)
-    return _summary(material["packet"], material["packet_sha256"])
+    return summary(material["packet"], material["packet_sha256"])

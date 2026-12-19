@@ -98,22 +98,22 @@ Create your own Git repository first. Issues remain in that project; a central m
 git init "$HOME\source\my-project"
 ergora project add my-project --repo "$HOME\source\my-project"
 ergora workflow install-preset engineering-review
-ergora tools check my-project
+ergora doctor --project my-project
 ergora ui web
 ```
 
-In the web console, select tools by role, save memory with provenance, import Skills or edit template work units. The pages and CLI share state. Use the actual revision from `ergora project show my-project` in binding changes:
+In the web console, select tools by role, save memory with provenance, import Skills or edit template work units. The pages and CLI share state. Use the actual revision from `ergora project show my-project --raw` in binding changes:
 
 ```powershell
 '{"tool":"codex"}' | Set-Content -Encoding UTF8 reviewer.json
 'Review the repository and summarize risks.' | Set-Content -Encoding UTF8 review-request.md
-ergora project show my-project
+ergora project show my-project --raw
 ergora project bind my-project reviewer --binding reviewer.json --revision 1
-ergora run agent run my-project reviewer --prompt review-request.md --timeout 300
-ergora run agent runs my-project
+ergora workflow plumbing agent run my-project reviewer --prompt review-request.md --timeout 300
+ergora workflow plumbing agent runs my-project
 ```
 
-A successful `agent run` checks the selected backend with an authenticated model call. Read the original result in the [local console](../operations/console.md) and evaluate the candidate separately.
+A successful `ergora workflow plumbing agent run` checks the selected backend with an authenticated model call. Read the original result in the [local console](../operations/console.md) and evaluate the candidate separately.
 
 On Windows, commands and source fetching use a Job Object to manage their lifecycle. Timeout, cancellation or controller shutdown stops their local descendants. It does not restrict that user's file or network access or provide a security sandbox for each Agent. Corresponding services remain responsible for cancelling remote API requests and external compute. Run the application as an ordinary user with trusted projects. Use Ctrl+C for foreground CLI tasks. Source observation can also be cancelled from the page; check its terminal state.
 
@@ -122,7 +122,7 @@ On Windows, commands and source fetching use a Job Object to manage their lifecy
 Save the sender's exported ZIP and an independently obtained expected SHA on this machine, then run in PowerShell:
 
 ```powershell
-ergora run handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
+ergora workflow plumbing handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
 ```
 
 The basic installation can verify the package without starting the console, Temporal or a model, and without extracting or executing the materials. `verified` means the packaged bytes match the declared relationships among contracts, receipts and materials. It does not authenticate the source or infer successful execution; the original cancellation result remains unchanged. A digest carried by the package itself does not prove provenance. Verify candidate code and original history separately. See the [handoff guide](../development/evidence-and-export.md#collect-and-verify-handoff-packets-offline) for the format, limits and Linux-side collection.

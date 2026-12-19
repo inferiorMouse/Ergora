@@ -120,14 +120,14 @@ def test_manifest_preserves_all_instances_inherited_assets_and_backup_without_li
     shared = directory / "shared"
     shutil.copytree(target, shared)
     shutil.rmtree(state.root)
-    assert main(["--home", str(state.root), "workflow", "verify-manifest", str(shared), "--material"]) == 0
+    assert main(["--home", str(state.root), "workflow", "plumbing", "verify-manifest", str(shared), "--material"]) == 0
     exported = json.loads(capsys.readouterr().out)
     assert exported["digest"] == saved["digest"] and exported["composition"] == original
     assert not state.root.exists()
     task = directory / "task.txt"
     task.write_bytes("Review the supplied candidate. 核对候选。\r\n".encode())
     input_path = directory / "prepared-from-manifest"
-    assert main(["--home", str(state.root), "workflow", "prepare-from-manifest", str(shared), "root/alpha/review",
+    assert main(["--home", str(state.root), "workflow", "plumbing", "prepare-from-manifest", str(shared), "root/alpha/review",
                  "--task", str(task), "--directory", str(input_path), "--max-prompt-bytes", "30000"]) == 0
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["request"]["root"] == saved["manifest"]["root"]

@@ -170,7 +170,7 @@ def _prepare(state: State, execution: dict, folder: Path, identity: dict, projec
                        "--backend-store-uri", "sqlite:///" + str(data / "tracking/mlflow.sqlite3"),
                        "--artifacts-destination", str(data / "tracking/artifacts"), "--serve-artifacts"]
         elif name == "candidate-check-worker":
-            command = [sys.executable, "-m", "ergora", "--home", str(state.root), "run", "candidate-check",
+            command = [sys.executable, "-m", "ergora", "--home", str(state.root), "workflow", "plumbing", "candidate-check",
                        "worker", project_id]
         else:
             raise ValueError(f"Unsupported managed service: {name}")

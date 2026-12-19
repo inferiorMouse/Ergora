@@ -75,6 +75,23 @@ def gate_for_leaf(run: dict[str, Any], leaf_path: str) -> dict[str, str]:
     return {"mode": run["config"]["default_gate"], "when": "before"}
 
 
+def pause_boundary(run: dict) -> tuple[str, str]:
+    """Select under the state lock. Never drop a gate on the other side of the leaf."""
+    for leaf in run["leaves"]:
+        path = leaf["path"]
+        node = run["node_states"][path]
+        if node["status"] == "completed":
+            if needs_after_checkpoint(run, path):
+                return path, gate_for_leaf(run, path)["when"]
+            continue
+        when = "before" if node["status"] == "pending" and node["before_approved_round"] < run["round"] else "after"
+        gate = gate_for_leaf(run, path)
+        if gate["mode"] == "human" and gate["when"] != when:
+            when = "both"
+        return path, when
+    return profiles.FINAL_ACCEPT_GATE, "after"
+
+
 def external_action(run: dict, leaf: dict) -> bool:
     binding = run.get("admission", {}).get("tool_bindings", {}).get(leaf["path"])
     if not binding or workflow_tools.is_read_only_analyzer(binding["capability"]):

@@ -51,7 +51,7 @@ Independent branches can select different backends, models and [reasoning levels
 }
 ```
 
-Paths must identify actual leaves in this manifest, and every backend must pass the selected mode's capability check; the task page's composition configuration can generate the same binding. Formal review and work-unit runners start branches as dependencies become ready and shared quotas permit. Execution/review backend diversity still follows the original `diversity` configuration. `ergora workflow run-input` calls only one leaf; arbitrary mixed-node graphs and general Repeat execution remain covered by implementation plans.
+Paths must identify actual leaves in this manifest, and every backend must pass the selected mode's capability check; the task page's composition configuration can generate the same binding. Formal review and work-unit runners start branches as dependencies become ready and shared quotas permit. Execution/review backend diversity still follows the original `diversity` configuration. `ergora workflow plumbing run-input` calls only one leaf; arbitrary mixed-node graphs and general Repeat execution remain covered by implementation plans.
 
 These explicit per-Agent levels are retained in exact definitions and frozen task bindings. A requested value, its projection into native CLI arguments/configuration, and an actually observed native value are separate facts; without native evidence, actual application remains unknown. Unified fixed/preset/planner/automatic tuning selection remains future work; existing workflow presets do not implement tuning presets. No level/model fallback or budget increase is implicit. See the [backend guide](../../agents/backends.md#set-reasoning-effort-for-each-agent) for mode-specific limits.
 

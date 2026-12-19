@@ -13,10 +13,10 @@ ergora project skill import my-project ./my-skill
 ergora project skill list my-project
 # Edit the independent source directory, then import the candidate
 ergora project skill import my-project ./my-skill --hypothesis 'A testable improvement hypothesis'
-ergora run evaluation register my-project evaluation.json
-ergora run evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
-ergora run evaluation compare my-project BASELINE_RUN_ID CANDIDATE_RUN_ID
+ergora workflow plumbing evaluation register my-project evaluation.json
+ergora workflow plumbing evaluation run my-project BASELINE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation run my-project CANDIDATE_DIGEST --suite SUITE_DIGEST
+ergora workflow plumbing evaluation compare my-project BASELINE_RUN_ID CANDIDATE_RUN_ID
 ergora project skill adopt my-project --baseline-run BASELINE_RUN_ID --candidate-run CANDIDATE_RUN_ID --revision 1 --reason 'Reviewed actual evaluation evidence'
 ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 --reason 'Record rollback reason'
 ```
@@ -65,7 +65,7 @@ The suite fixes evaluation cases, command, thresholds, and file identities; exis
 
 `suite.json` archives the frozen manifest for a full-suite run. A subset run archives the selected cases in registered order and marks the snapshot with `partial: true` and the full registered `suite_digest`. The snapshot records the batch inputs. An early stop can leave selected cases unentered. The run record lists attempted cases and their outcomes.
 
-Comparison and adoption read the full-suite snapshot and the saved evaluator request and response for each completed case. They check the order, split, Skill, case input, scores, correctness and costs. Each batch uses one request format. Budgeted requests must carry the original cost remainder, and older batches that predate the budget envelope use their recorded batch limit. Current runs bind exact request and response bytes with SHA-256. If a completed evaluation's evidence is inconsistent, comparison withholds eligibility, excludes that evaluation from the cost subtotal and reports incomplete coverage. Its saved record remains available through `evaluation show`. Rechecking never calls the evaluator.
+Comparison and adoption read the full-suite snapshot and the saved evaluator request and response for each completed case. They check the order, split, Skill, case input, scores, correctness and costs. Each batch uses one request format. Budgeted requests must carry the original cost remainder, and older batches that predate the budget envelope use their recorded batch limit. Current runs bind exact request and response bytes with SHA-256. If a completed evaluation's evidence is inconsistent, comparison withholds eligibility, excludes that evaluation from the cost subtotal and reports incomplete coverage. Its saved record remains available through `ergora workflow plumbing evaluation show`. Rechecking never calls the evaluator.
 
 Costs come from tool reports. `reported_cost_complete` is true when every entered operation has reported a known cost and the total is representable. A valid unevaluable result with a known cost contributes its full amount. An explicit `null` leaves `reported_cost` at the accepted subtotal and sets completeness to false. Historical records lacking this field retain their original data and have unrecorded completeness. Comparison and adoption keep their existing quality gates.
 
@@ -93,7 +93,7 @@ Keep reusable method inside generic Skills and pass repository- or hardware-spec
 ### Use in later tool calls
 
 ```bash
-ergora run agent run my-project implementer --prompt task.md --skill my-skill --recall 'relevant project conventions'
+ergora workflow plumbing agent run my-project implementer --prompt task.md --skill my-skill --recall 'relevant project conventions'
 ergora project skill export my-project ADOPTED_DIGEST ./export/my-skill
 ```
 

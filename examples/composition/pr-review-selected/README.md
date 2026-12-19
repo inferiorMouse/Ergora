@@ -5,8 +5,9 @@ The `engineering-review` preset provides four required reviewers covering archit
 From a source checkout, install the preset and freeze a read-only manifest in a dedicated control home.
 
 ```bash
-ergora --home ./review-home workflow install-preset engineering-review
-ergora --home ./review-home workflow prepare-manifest ergora-orthogonal-review 1.0.14 \
+ergora --home ./review-home workflow install-preset engineering-review > ./review-preset.json
+REVIEW_VERSION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["root"]["version"])' < ./review-preset.json)"
+ergora --home ./review-home workflow plumbing prepare-manifest ergora-orthogonal-review "$REVIEW_VERSION" \
   --grant examples/composition/pr-review-selected/grant.json --directory ./review-manifest
 ergora --home ./review-home project add review-project --repo /path/to/repository
 ```
@@ -16,12 +17,16 @@ Use the actual manifest `digest` and original source digest. For a local packet,
 ```bash
 for instance in root/architecture root/correctness root/code-quality root/test-quality; do
   name=${instance#root/}
-  ergora --home ./review-home run review prepare-input ./candidate-source \
+  ergora --home ./review-home review manual prepare-input ./candidate-source \
     --source-kind local --source-sha256 PACKET_SHA256 \
     --manifest ./review-manifest --manifest-digest MANIFEST_DIGEST \
-    --instance "$instance" --max-prompt-bytes 1000000 --directory "./inputs/$name" || break
-  ergora --home ./review-home workflow check-input review-project "./inputs/$name" --mode text-only || break
-  ergora --home ./review-home workflow run-input review-project "./inputs/$name" \
+    --instance "$instance" --max-prompt-bytes 1000000 --directory "./inputs/$name" > "./$name.json" || break
+  digest="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["input_digest"])' < "./$name.json")" || break
+  ergora --home ./review-home workflow plumbing check-input review-project "./inputs/$name" \
+    --input-digest "$digest" --mode text-only || break
+  ergora --home ./review-home review manual run-input review-project ./candidate-source \
+    --source-kind local --source-sha256 PACKET_SHA256 --manifest-digest MANIFEST_DIGEST \
+    --input "./inputs/$name" --input-digest "$digest" \
     --mode text-only --timeout 600 || break
 done
 ```
@@ -29,8 +34,8 @@ done
 Check the original status of every call. Read a failed or uncertain attempt by its original run ID. Record each original run ID under its exact member path in `review-runs.json`.
 
 ```bash
-ergora --home ./review-home run graph leaf review-project EXACT_RUN_ID
-ergora --home ./review-home run review report review-project ./candidate-source \
+ergora --home ./review-home workflow plumbing graph leaf review-project EXACT_RUN_ID
+ergora --home ./review-home review report review-project ./candidate-source \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./review-manifest --manifest-digest MANIFEST_DIGEST \
   --runs ./review-runs.json --format markdown > ./review-report.md

@@ -66,7 +66,7 @@ Workflow 的 `choose-agent` 节点从其唯一依赖（同级分析器 Agent）�
 
 选择器的 `result` 返回所选本地 ID 或 `none`。all-join 等待所选路径并记录跳过的分支。
 
-`run.json` 中 `route_decisions` 的每条记录将选择器决定绑定到分析器的精确来源实例、原 run ID、输入摘要与结果摘要，并按声明顺序记录可选与跳过的完整实例路径及所选路径（或 null）。通过保存的分析器 run ID 与 `ergora run graph leaf` 可读取原输入与回复。
+`run.json` 中 `route_decisions` 的每条记录将选择器决定绑定到分析器的精确来源实例、原 run ID、输入摘要与结果摘要，并按声明顺序记录可选与跳过的完整实例路径及所选路径（或 null）。通过保存的分析器 run ID 与 `ergora workflow plumbing graph leaf` 可读取原输入与回复。
 
 ## 静态必需与建议审查声明
 
@@ -75,10 +75,10 @@ Workflow 的 `choose-agent` 节点从其唯一依赖（同级分析器 Agent）�
 例如，[review-requirements](../../../../examples/composition/review-requirements/workflow.json) 将结构审查设为必需、测试价值审查设为建议：
 
 ```bash
-ergora workflow check examples/composition/review-requirements
+ergora workflow plumbing check examples/composition/review-requirements
 ergora workflow import examples/composition/review-requirements
 ergora workflow preview review-requirements 1.0.0 --grant examples/composition/preview-grant.json
-ergora workflow prepare-manifest review-requirements 1.0.0 --grant examples/composition/preview-grant.json --directory ./review-requirements-manifest
+ergora workflow plumbing prepare-manifest review-requirements 1.0.0 --grant examples/composition/preview-grant.json --directory ./review-requirements-manifest
 ```
 
 先按[工作流组合示例](compose.md#运行示例)导入结构审查者与测试价值审查者。预览在统一 `composition-preview`（`schema_version: 1`）中展示各叶声明，完整包与备份保留原身份。

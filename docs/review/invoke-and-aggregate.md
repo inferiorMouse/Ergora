@@ -38,7 +38,7 @@ Triage should request changes only for deterministic defects provable from the r
 
 The host pauses specialist dispatch for a change request only when a P0/P1 cites an existing line in the frozen packet or authorized repository view and the response includes nonblank evidence. Other objections stay visible while all four specialists proceed. A malformed response pauses for contract recovery. An `after` or `both` checkpoint on `root/triage` still requires approval before final acceptance, including after recovery.
 
-For a `triage_short_circuit` decision card, inspect the original findings and `skipped_leaves`. Use `ergora workflow autopilot decide RUN_ID continue_specialists --decision-id DECISION_ID` to release those specialists once in the same round. The HTTP decision endpoint accepts the same action and ID. The original dissent and remaining budget stay in force. After remediation, prepare a new packet and [choose whether to carry over earlier objections](#recheck-earlier-objections).
+For a `triage_short_circuit` decision card, inspect the original findings and `skipped_leaves`. Use `ergora run decide RUN_ID continue_specialists --decision-id DECISION_ID` to release those specialists once in the same round. The HTTP decision endpoint accepts the same action and ID. The original dissent and remaining budget stay in force. After remediation, prepare a new packet and [choose whether to carry over earlier objections](#recheck-earlier-objections).
 
 Automatic follow-ups inherit the prior tier unless triage or configuration changes require full coverage. CI, build and configuration files require full coverage even under test or documentation directories. Reuse requires the same bundled workflow, reviewer definition and review obligations. Changes to evidence, preflight results or context invalidate reuse even for test-only or documentation-only edits. A leaf Skill, checkpoint, input projection or `loop.revise_from` keeps that reviewer active.
 
@@ -67,7 +67,7 @@ For HTTP follow-up, send `prior_review` with the previous run ID and `review_pac
 ### Recheck earlier objections
 
 ```sh
-ergora workflow autopilot start ./review.json --review-packet ./updated-packet \
+ergora run start ./review.json --review-packet ./updated-packet \
   --prior-review PREVIOUS_RUN_ID
 ```
 
@@ -79,10 +79,10 @@ The bundled workflow declares `"response_contract": "engineering-review-v1"`. A 
 
 Each follow-up brief keeps unresolved P0/P1 findings and their required disposition IDs inline. For large histories, Task MCP exposes the assigned findings, cleared items and original evidence through the read-only `history_artifact.uri`. Page it with `read`. Replay checks the artifact against the reviewer and the complete `history_sha256`. Text-only review requires the inline brief to fit the compiled prompt budget.
 
-Use `ergora workflow autopilot status RUN_ID --format human` to find the exact IDs. At final approval, record a false positive as `dismissed` or a known risk as `accepted-risk`. This approves the run and preserves the original verdicts. Every unlisted blocker stays open for follow-up. A manually accepted run can show `completed` alongside `all_reviews_approved=false`, even if the operator cleared every blocker. Check the review outcome and the individual decisions before relying on the result. Measured adoption still requires eligible evidence and independent approval.
+Use `ergora run status RUN_ID --format human` to find the exact IDs. At final approval, record a false positive as `dismissed` or a known risk as `accepted-risk`. This approves the run and preserves the original verdicts. Every unlisted blocker stays open for follow-up. A manually accepted run can show `completed` alongside `all_reviews_approved=false`, even if the operator cleared every blocker. Check the review outcome and the individual decisions before relying on the result. Measured adoption still requires eligible evidence and independent approval.
 
 ```sh
-ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+ergora run decide RUN_ID approve --decision-id DECISION_ID \
   --adjudicate '{"finding_id":"FINDING_ID","disposition":"dismissed","reason":"Caller rejects empty inputs","evidence_ref":"caller.py:12"}'
 ```
 
@@ -91,7 +91,7 @@ Replace `FINDING_ID` with the full lowercase digest. Repeat `--adjudicate` or su
 For a shared decision, check every finding before approving. Human status suggests groups at an exact file and normalized symbol or hunk, or the same file and line for findings without anchors. Conflicting symbols suppress the line hint. Nearby lines are visual hints only. Copy the proposed IDs and replace the example rationale and evidence with your own.
 
 ```sh
-ergora workflow autopilot decide RUN_ID approve --decision-id DECISION_ID \
+ergora run decide RUN_ID approve --decision-id DECISION_ID \
   --adjudicate '{"finding_ids":["FIRST_ID","SECOND_ID"],"disposition":"dismissed","reason":"Both callers reject empty inputs","evidence_ref":"caller.py:12-24"}'
 ```
 
@@ -109,16 +109,16 @@ This example prepares `root/correctness` from a local packet. Replace `<version>
 
 ```bash
 ergora workflow install-preset engineering-review
-ergora workflow prepare-manifest ergora-orthogonal-review '<version>' \
+ergora workflow plumbing prepare-manifest ergora-orthogonal-review '<version>' \
   --grant ./review-grant.json --directory ./reviews/engineering-manifest
 
-ergora run review prepare-input ./reviews/candidate-01 \
+ergora review manual prepare-input ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --instance root/correctness --max-prompt-bytes 1000000 \
   --directory ./reviews/correctness-input > ./input-receipt.json
 
-ergora run review verify-input ./reviews/candidate-01 \
+ergora review manual verify-input ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest-digest MANIFEST_DIGEST \
   --input ./reviews/correctness-input --input-digest INPUT_DIGEST
@@ -128,16 +128,18 @@ For external PRs / MRs, replace the material directory with the entire external 
 
 The new directory is a complete composition input in the original format. `task.txt` contains original requirements, all source / explicit context / ancestor standards / checks, external observations, and selected source and manifest identities; `prompt.txt` adds complete ancestor template materials. Take `input_digest` from the new receipt; the complete prompt (including JSON encoding and materials) is limited to 1,000,000B, and `--max-prompt-bytes` can set a smaller limit. Exceeding the limit fails visibly without truncating materials. Leaves requiring unrun predecessors, possessing write / shell / network permissions, or lacking permission to read any source file in the packet are also rejected.
 
-`verify-input` rereads complete materials using the independent source digest, then checks them against the fixed input's task and `input_digest`. `manifest_digest` preserves the original selection declaration in the task; this command does not reread the original manifest or independently authenticate its provenance. The first prepare directly checks the original manifest and compiled graph; provide a trusted input digest when sharing. If only the input directory remains, `ergora workflow verify-input` can check its own integrity without rechecking the original source packet.
+`verify-input` rereads complete materials using the independent source digest, then checks them against the fixed input's task and `input_digest`. `manifest_digest` preserves the original selection declaration in the task; this command does not reread the original manifest or independently authenticate its provenance. The first prepare directly checks the original manifest and compiled graph; provide a trusted input digest when sharing. If only the input directory remains, `ergora workflow plumbing verify-input` can check its own integrity without rechecking the original source packet.
 
-For actual invocation, first register a project and configure an available backend using [single-leaf invocation](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf), then run the original `ergora workflow check-input` / `run-input`. Bundled `engineering-review` uses a 2+2 heterogeneous default: `architecture` and `code-quality` default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`, requiring Linux or WSL2), while `correctness` and `test-quality` default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "xhigh"`). On native Windows or when switching providers, pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` — for example, selecting Codex on registered project `demo`:
+For actual invocation, first register a project and configure an available backend using [single-leaf invocation](../definitions/workflows/leaf-calls.md#call-a-prepared-leaf), then check admission with `ergora workflow plumbing check-input`. Use `ergora review manual run-input` to repeat source verification before dispatch. Bundled `engineering-review` uses a 2+2 heterogeneous default: `architecture` and `code-quality` default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`, requiring Linux or WSL2), while `correctness` and `test-quality` default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "xhigh"`). On native Windows or when switching providers, pass `--allow-provider-switch` with an explicit model, mapped effort floor, and `--backend-reason` — for example, selecting Codex on registered project `demo`:
 
 ```bash
-ergora workflow check-input demo ./reviews/correctness-input \
+ergora workflow plumbing check-input demo ./reviews/correctness-input \
   --mode text-only \
   --backend codex --model gpt-6.2-astra --effort xhigh \
   --allow-provider-switch --backend-reason "Operator selected an available review backend"
-ergora workflow run-input demo ./reviews/correctness-input \
+ergora review manual run-input demo ./reviews/candidate-01 \
+  --source-kind local --source-sha256 PACKET_SHA256 --manifest-digest MANIFEST_DIGEST \
+  --input ./reviews/correctness-input --input-digest INPUT_DIGEST \
   --mode text-only \
   --backend codex --model gpt-6.2-astra --effort xhigh \
   --allow-provider-switch --backend-reason "Operator selected an available review backend" --timeout 240
@@ -145,7 +147,7 @@ ergora workflow run-input demo ./reviews/correctness-input \
 
 Backend authentication, supported modes, and actual capabilities still follow the original admission checks. The run receipt's `input_digest` should match the selected input receipt. Prefer different backends for executor and reviewer; record actual reasons for fallback and do not call same-backend invocations heterogeneous review. Results and complete frozen inputs remain in the original run; on failure or unknown, read that run first rather than repeating the call automatically. This entry point handles single-leaf review input only and grants no formal candidate or platform approval.
 
-After invocation, use `ergora run graph leaf demo RUN_ID > ./original-run.json` to [read by exact ID](../definitions/workflows/leaf-calls.md#read-an-original-composition-run-by-exact-id) the complete original input and result, checking `run.input_digest` against the selected receipt and each `available` / original status. It does not fill missing branches or call the model again automatically.
+After invocation, use `ergora workflow plumbing graph leaf demo RUN_ID > ./original-run.json` to [read by exact ID](../definitions/workflows/leaf-calls.md#read-an-original-composition-run-by-exact-id) the complete original input and result, checking `run.input_digest` against the selected receipt and each `available` / original status. It does not fill missing branches or call the model again automatically.
 
 ## Aggregate a complete multi-branch review
 
@@ -163,12 +165,12 @@ Invoke each required leaf against the same packet and manifest. Record the exact
 Then generate complete JSON, or Markdown from the same observation:
 
 ```bash
-ergora run review report demo ./reviews/candidate-01 \
+ergora review report demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --runs ./review-runs.json > ./review-report.json
 
-ergora run review report demo ./reviews/candidate-01 \
+ergora review report demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --runs ./review-runs.json --format markdown > ./review-report.md
@@ -212,9 +214,9 @@ Save this as `./finding-validation/workflow.json` and set the Agent ID, version 
 }
 ```
 
-Import the Workflow with `ergora workflow import ./finding-validation`. Freeze it with `ergora workflow prepare-manifest finding-validation 1.0.0 --grant ./validator-grant.json --directory ./reviews/validator-manifest`. Use the same permissions and limits in the grant, with `schema_version: 1`, and take `VALIDATOR_MANIFEST_DIGEST` from the resulting `digest`.
+Import the Workflow with `ergora workflow import ./finding-validation`. Freeze it with `ergora workflow plumbing prepare-manifest finding-validation 1.0.0 --grant ./validator-grant.json --directory ./reviews/validator-manifest`. Use the same permissions and limits in the grant, with `schema_version: 1`, and take `VALIDATOR_MANIFEST_DIGEST` from the resulting `digest`.
 
-Use `ergora run graph leaf` to obtain the original result SHA256 and complete `result.document.artifacts.response`. Save the selected instance, run ID, result SHA256 and zero-based half-open UTF-8 byte range in `finding.json`. For character positions `start` and `end`, the offsets are `len(response[:start].encode("utf-8"))` and `len(response[:end].encode("utf-8"))`.
+Use `ergora workflow plumbing graph leaf` to obtain the original result SHA256 and complete `result.document.artifacts.response`. Save the selected instance, run ID, result SHA256 and zero-based half-open UTF-8 byte range in `finding.json`. For character positions `start` and `end`, the offsets are `len(response[:start].encode("utf-8"))` and `len(response[:end].encode("utf-8"))`.
 
 ```json
 {
@@ -226,15 +228,15 @@ Use `ergora run graph leaf` to obtain the original result SHA256 and complete `r
 ```
 
 ```bash
-ergora run review prepare-finding demo ./reviews/candidate-01 \
+ergora review manual prepare-finding demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
   --finding ./finding.json --validator-manifest ./reviews/validator-manifest \
   --validator-manifest-digest VALIDATOR_MANIFEST_DIGEST --max-prompt-bytes 1000000 \
   --directory ./reviews/finding-input
 
-ergora workflow check-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST
-ergora workflow run-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST --timeout 240
+ergora workflow plumbing check-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST
+ergora workflow plumbing run-input demo ./reviews/finding-input --mode text-only --input-digest INPUT_DIGEST --timeout 240
 ```
 
 Use the prepared receipt's `input_digest` for both commands. The validator receives the verbatim claim, its identities, and the complete original source packet. The prepared task asks for a JSON object in the normal inspector response string. It requires `verdict` (`confirmed`, `disproved` or `inconclusive`), nonempty `reason` and an `evidence` array. Decisive replies cite at least one included file with `side` (`base`, `diff_base` or `head`), `path`, and inclusive one-based `start_line` and `end_line`. For an inconclusive reply, explain the gap in `reason` and use an empty array when source citations are unavailable.

@@ -74,9 +74,14 @@ def collect(binding: dict, number: str, repository: Path, **material: Unpack[rev
             raise ValueError("Complete external review observation exceeds 2 MB")
         (staged / "source.json").write_bytes(encoded)
         publish_directory(staged, destination)
-    return {"directory": str(destination), "source_sha256": hashlib.sha256(encoded).hexdigest(),
-            "packet_sha256": prepared["packet_sha256"], "source": observation["source"],
-            "test_hygiene": prepared["test_hygiene"], "review_number": number, "repository": prepared["repository"], "coverage": dict(_COVERAGE)}
+    return {"directory": str(destination), **_summary(source, hashlib.sha256(encoded).hexdigest(), prepared)}
+
+
+def _summary(source: dict, digest: str, packet: dict) -> dict:
+    observation = source["observation"]
+    return {"source_sha256": digest, "packet_sha256": source["packet_sha256"], "source": observation["source"],
+            "test_hygiene": packet["test_hygiene"], "review_number": observation["review"]["number"],
+            "repository": packet["repository"], "coverage": source["coverage"]}
 
 
 def read(directory: Path, *, sha256: str | None = None) -> dict:
@@ -99,3 +104,19 @@ def read(directory: Path, *, sha256: str | None = None) -> dict:
     material = review_packets.read(directory / "material", sha256=source["packet_sha256"])
     _check(source, material["packet"])
     return {"source_sha256": actual, "source": source, "material": material}
+
+
+def inspect(directory: Path, *, sha256: str | None = None, full: bool = False) -> dict:
+    """Select the outer envelope only. Each reader enforces its exact directory layout."""
+    directory = directory.expanduser().absolute()
+    if is_link(directory) or not directory.is_dir():
+        raise ValueError("Expected a review packet or external source directory")
+    if not (directory / "source.json").exists():
+        reader = review_packets.read if full else review_packets.verify
+        return reader(directory, sha256=sha256)
+    bundle = read(directory, sha256=sha256)
+    if full:
+        return bundle
+    material = bundle["material"]
+    packet = review_packets.summary(material["packet"], material["packet_sha256"])
+    return _summary(bundle["source"], bundle["source_sha256"], packet)

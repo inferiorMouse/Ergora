@@ -1155,12 +1155,12 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
 
     # Default CLI distill without --backend performs zero LLM calls on ambiguous process_exit.
     monkeypatch.setattr(invocation, "invoke", lambda *a, **kw: pytest.fail("default distill must not invoke backend"))
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"]]) == 0
+    assert cli.main(["--home", str(state.root), "run", "distill", run["run_id"]]) == 0
     assert json.loads(capsys.readouterr().out) == {"status": "no-new-lesson", "reason": "synthesis-required"}
     assert not memory.list_active_local(state, "demo")
 
     # --model without --backend fails fast.
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"], "--model", "gpt-6.2-sol"]) != 0
+    assert cli.main(["--home", str(state.root), "run", "distill", run["run_id"], "--model", "gpt-6.2-sol"]) != 0
     assert "require --backend" in capsys.readouterr().err
     with pytest.raises(ValueError, match="Cannot combine explicit send"):
         engine.distill_terminal_lessons(
@@ -1193,7 +1193,7 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
 
     monkeypatch.setattr(invocation, "invoke", fake_invoke)
     rc = cli.main([
-        "--home", str(state.root), "workflow", "autopilot", "distill", run["run_id"],
+        "--home", str(state.root), "run", "distill", run["run_id"],
         "--backend", "codex", "--model", "gpt-6.2-sol", "--effort", "high",
     ])
     assert rc == 0
@@ -1560,7 +1560,7 @@ def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatc
     assert evidence["verified"] and not evidence["signals"] and evidence["reason"] == "host-acceptance-not-configured"
     expected = {"status": "no-new-lesson", "reason": "host-acceptance-not-configured"}
     assert engine.distill_terminal_lessons(state, run_id, send=lambda _: pytest.fail("unexpected synthesis")) == expected
-    assert cli.main(["--home", str(state.root), "workflow", "autopilot", "distill", run_id]) == 0
+    assert cli.main(["--home", str(state.root), "run", "distill", run_id]) == 0
     assert json.loads(capsys.readouterr().out) == expected
     assert not list(state.root.rglob("lesson-*.json"))
     subprocess.run(["git", "checkout", "--detach", baseline], cwd=state.project("demo")["repo"], check=True)

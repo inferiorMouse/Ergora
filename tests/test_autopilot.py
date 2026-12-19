@@ -76,6 +76,42 @@ class _ManualClock:
         return self.epoch
 
 
+@pytest.mark.parametrize("midflight", [False, True])
+def test_pause_run_honors_both_sides_of_a_leaf(tmp_path: Path, midflight: bool):
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj", "workflow": workflow, "goal": "Pause before and after one leaf",
+            "checkpoints": {"flow/map": {"mode": "human", "when": "before" if midflight else "after"}},
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    rid = run["run_id"]
+    if not midflight:
+        engine.pause_run(state, rid)
+    waiting = engine.advance_run(state, rid)
+    card = waiting["pending_decision"]
+    assert (card["node"], card["phase"]) == ("root/flow/map", "before")
+    calls = []
+
+    def runner(req):
+        calls.append(req["leaf"]["path"])
+        if midflight:
+            engine.pause_run(state, rid)
+        return {"status": "succeeded", "result": {"summary": "done", "verdict": "approve"}}
+
+    paused = engine.decide_run(
+        state, rid, "approve", engine.DecisionOptions(expected_decision_id=card["decision_id"], leaf_runner=runner),
+    )
+    assert calls == ["root/flow/map"]
+    assert paused["checkpoints"][card["node"]] == {"mode": "human", "when": "both"}
+    assert paused["pending_decision"]["node"] == card["node"]
+    assert paused["pending_decision"]["phase"] == "after"
+    assert paused["pending_decision"]["decision_id"] != card["decision_id"]
+
+
 def test_mid_dag_checkpoint_pause_resume_runtime_edit_duplicate_stop_and_expiry(tmp_path: Path):
     state, _ = _make_project(tmp_path)
     install_training_dag(state, tmp_path / "workflows")
@@ -826,7 +862,7 @@ def test_r4_lost_parent_and_repeated_reconciliation(controlled_native_run):
     run_rec = engine.start_run(state, raw_config=base_cfg, options=engine.StartOptions(auto_advance=False))
     child_env = os.environ | {"PYTHONPATH": str(IMPORT_ROOT)}
     proc = subprocess.Popen(
-        [sys.executable, "-m", "ergora", "--home", str(state.root), "workflow", "autopilot", "advance", run_rec["run_id"]],
+        [sys.executable, "-m", "ergora", "--home", str(state.root), "run", "advance", run_rec["run_id"]],
         env=child_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2922,7 +2958,7 @@ def test_retry_requires_verified_native_failure_before_dispatch(tmp_path, monkey
     for status, digest in ((None, None), ("unknown", None), ("running", None), ("timed_out", "0" * 64)):
         if status is not None:
             record_native_failure(state, failed, path, status, digest=digest)
-        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "advance", run_id, "--retry-failed"]) == 2
+        assert cli.main(["--home", str(state.root), "run", "advance", run_id, "--retry-failed"]) == 2
         assert "native attempt" in capsys.readouterr().err
         assert engine.inspect_run(state, run_id)["node_states"] == failed["node_states"]
         assert engine.read_run_events(state, run_id)["events"] == events

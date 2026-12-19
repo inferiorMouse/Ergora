@@ -918,15 +918,15 @@ def test_review_and_autopilot_commands_are_visible_in_both_languages():
         return group.choices
 
     commands = children(cli.parser())
-    for parent, name in (("run", "review"), ("workflow", "autopilot")):
-        group = children(commands[parent])[name]
+    for name in ("review", "run"):
+        group = commands[name]
         required = set(children(group))
         # These are operator tasks. The parser spells them import-preflight and report.
         required.update({"preflight", "aggregate"} if name == "review" else {"--adjudicate", "--adjudicate-file"})
         for root in (ROOT / "docs", ROOT / "docs/zh-CN"):
             guides = ("reference/cli.md", "review/materials.md", "operations/autopilot.md")
             text = "\n".join((root / path).read_text(encoding="utf-8") for path in guides)
-            prefix = f"ergora {parent} {name}"
+            prefix = f"ergora {name}"
             rows = [line for line in text.splitlines() if line.startswith(f"| `{prefix}")]
             visible = set(re.findall(r"`([\w-]+)`", "\n".join(rows)))
             visible.update(re.findall(rf"\b{prefix} ([\w-]+)", text))

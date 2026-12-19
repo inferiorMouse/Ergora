@@ -730,7 +730,7 @@ def test_memory_retrospective_exports_full_offline_text_for_original_save_and_re
     readback = retrospectives.inspect_input(options['destination'], project_id='alpha')
     assert readback['digest'] == prepared['digest'] and readback['retrospective_request'] == task
     unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'run', 'retrospective', 'check-memory', str(options['destination']), str(result),
+    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'check-memory', str(options['destination']), str(result),
                      '--result-sha256', sha]) == 0
     checked = json.loads(capsys.readouterr().out)
     assert checked['input_digest'] == prepared['digest'] and not unused.exists()
@@ -812,7 +812,7 @@ def test_memory_retrospective_rejects_misbound_or_authority_changing_results(mem
     outer['artifacts']['response'] = json.dumps(proposal)
     result.write_bytes(json.dumps(outer).encode())
     unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'run', 'retrospective', 'check-memory', str(options['destination']), str(result)]) == 2
+    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'check-memory', str(options['destination']), str(result)]) == 2
     captured = capsys.readouterr()
     assert not captured.out and reason in captured.err and not unused.exists()
     assert memory.history(state, 'alpha', record['id']) == [record]

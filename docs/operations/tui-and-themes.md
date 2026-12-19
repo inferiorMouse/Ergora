@@ -81,7 +81,7 @@ Type a unique slash-command prefix, such as `/stat` for `/status`. Press Enter t
 
 ### Persisted Goal Lock Boundary
 
-`/goal` and `--goal` persist the active Goal Lock contract and revision digest into the TUI's Autopilot Supervisor session under `$ERGORA_HOME/autopilot/sessions/`, so restarting with `ergora ui terminal --resume SESSION_ID` reloads the locked contract and `/exit` guard automatically. Use `/autopilot` (or `ergora workflow autopilot`) to drive config-based workflows under read-only leaf admission; `/goal` does not silently widen readonly grants or authorize real GPU training. See [Autopilot and Supervisor](autopilot.md).
+`/goal` and `--goal` persist the active Goal Lock contract and revision digest into the TUI's Autopilot Supervisor session under `$ERGORA_HOME/autopilot/sessions/`, so restarting with `ergora ui terminal --resume SESSION_ID` reloads the locked contract and `/exit` guard automatically. Use `/autopilot` (or `ergora run`) to drive config-based workflows under read-only leaf admission; `/goal` does not silently widen readonly grants or authorize real GPU training. See [Autopilot and Supervisor](autopilot.md).
 
 ## 3. Customize Keyboard Shortcuts
 

@@ -44,7 +44,7 @@ The default profile is `control`. From the source directory, run `bash scripts/i
 |`development`|Web console|Selected development tools and credentials|
 |`research`|Web console|Trusted evaluators. Provision GPU tools for the selected workload.|
 
-After installation, run `ergora tools profiles` to view recipes from the same source; the local API is `GET /api/installation-profiles`. These descriptions are installation recipes. Check `ergora tools check PROJECT` and task acceptance separately for actual status. Installation profiles do not start services, log into models or run training. An installed SDK does not establish service connectivity, tool authentication or validated results.
+After installation, run `ergora tools profiles` to view recipes from the same source; the local API is `GET /api/installation-profiles`. These descriptions are installation recipes. Check `ergora doctor --project PROJECT` and task acceptance separately for actual status. Installation profiles do not start services, log into models or run training. An installed SDK does not establish service connectivity, tool authentication or validated results.
 
 ### Prepare offline dependencies
 
