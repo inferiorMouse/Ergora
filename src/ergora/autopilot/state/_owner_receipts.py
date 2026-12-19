@@ -326,12 +326,12 @@ def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str
         ):
             raise ValueError("Autopilot rollback revision differs from its original checkpoint or retains leaves")
         return retained
-    if checkpoint is None and revise_from is not None:
-        if active.keys() != leaves.keys() or retained.keys() != leaves.keys() - RoundPlan(list(leaves.values())).affected(revise_from):
-            raise ValueError("Selective revision differs from its admitted retained leaf selection")
-        return retained
     if checkpoint is None or (isinstance(checkpoint, dict) and checkpoint.get("kind") == "final_acceptance"):
-        if retained:
+        if revise_from is not None:
+            expected = leaves.keys() - RoundPlan(list(leaves.values())).affected(revise_from)
+            if active.keys() != leaves.keys() or retained.keys() != expected:
+                raise ValueError("Selective revision differs from its admitted retained leaf selection")
+        elif retained:
             raise ValueError("A full Autopilot revision cannot retain earlier leaf attempts")
         return retained
     if (

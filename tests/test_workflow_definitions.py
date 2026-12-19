@@ -1693,6 +1693,14 @@ def test_role_invariants_reject_invalid_compilation_and_admission(base):
     assert graph.resolve_trial_roles(leaves) is None
     pair = {k: v for k, v in roles.items() if k != "planner"}
     assert graph.resolve_trial_roles(leaves, declared=pair) == graph.TrialRoles(**pair)
+    blind = frozenset({plan["path"]})
+    fork = [{**plan, "permissions": {**READ, "read": ["definitions"]}}, edit, judge]
+    assert graph.admit_workflow_topology(
+        fork, runtime_kind="optimization-loop", bindings={"trial_roles": pair}, blind_paths=blind,
+    ) == graph.TrialRoles(**pair)
+    for role in ("writer", "reviewer", "planner"):
+        with pytest.raises(ValueError, match="trial_roles.*blind"):
+            graph.resolve_trial_roles(fork, declared={**pair, role: plan["path"]}, blind_paths=blind)
     for invalid in ([plan, edit, {**judge, "ref": writer}], [*leaves, {**edit, "path": "root/other"}]):
         with pytest.raises(ValueError):
             graph.admit_workflow_topology(invalid, runtime_kind="optimization-loop", bindings=compiled)

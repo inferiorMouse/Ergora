@@ -1324,9 +1324,11 @@ def test_rollback_feedback_projection_visibility_on_training_optimization_fork(
             (repo / "model.py").write_text(f"VALUE = {round_num + 10}\n", encoding="utf-8")
             subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", f"fork round {round_num}"], cwd=repo, check=True)
-            return {"status": "succeeded", "summary": f"calibrated r{round_num}", "response": f"plan r{round_num}"}
+            return {"status": "succeeded", "summary": f"calibrated r{round_num}",
+                    "result": measure_request(ws_identity.git_head(repo))}
         verdict = "request-changes" if round_num == 1 else "approve"
-        return {"status": "succeeded", "summary": f"review {verdict}", "verdict": verdict, "response": verdict}
+        return {"status": "succeeded", "summary": f"review {verdict}", "verdict": verdict,
+                "result": trial_review(prompt=req["task_text"])}
 
     run = engine.start_run(
         state,
@@ -1335,6 +1337,8 @@ def test_rollback_feedback_projection_visibility_on_training_optimization_fork(
             "project": "demo",
             "workflow": "training-optimization-fork",
             "goal": "Test rollback projection visibility",
+            "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "workspace_dir": str(repo),
             "auto_accept": False,
             "budget": {"max_rounds": 4, "wall_seconds": 3600},

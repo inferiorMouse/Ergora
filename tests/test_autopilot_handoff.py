@@ -3064,14 +3064,19 @@ def test_ordinary_extended_wall_producer_receipt_verifies_for_dependent(tmp_path
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native owner receipts require Linux")
-def test_selective_revision_retains_original_receipts_through_handoff_and_observation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operator", [False, True])
+def test_selective_revision_retains_original_receipts_through_handoff_and_observation(tmp_path, monkeypatch, operator):
     from ergora.autopilot.coordination import observer_input
 
     state, _ = _training_project(tmp_path)
-    prompts = _install_inprocess_backends(tmp_path, monkeypatch, request_first_revision=True)
+    prompts = _install_inprocess_backends(tmp_path, monkeypatch, request_first_revision=not operator)
     config = _training_run_config()
     config["loop"] = {"revise_from": "root/kernel/assess"}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(owner_receipts=True))
+    if operator:
+        run = engine.decide_run(State(state.root), run["run_id"], "revise", engine.DecisionOptions(
+            expected_decision_id=run["pending_decision"]["decision_id"], note="Supply the missing measurement",
+        ))
     assert run["status"] == "awaiting_acceptance", run["stop_reason"]
     assert run["round"] == 2 and run["acceptance_report"]["all_reviews_approved"]
     run = _approve_owner(state, run)

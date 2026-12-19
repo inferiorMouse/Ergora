@@ -87,7 +87,11 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "c392236be047f5c73cb39d9c701ad56bb8590938cd04ea3f9f5ad89572ae5d6a"
+      "bundle_sha256": "c3fc905c68e0e5de69b3b9489c733544b6cc7c2de8787f000610dc0830b76b9d",
+      "trial_roles": {
+        "writer": "root/calibrate",
+        "reviewer": "root/review"
+      }
     },
     "dev-loop": {
       "revise_from": "root/develop",

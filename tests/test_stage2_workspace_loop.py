@@ -4161,7 +4161,7 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
             return {
                 "status": "succeeded",
                 "summary": "Calibrated fork alternative verified with parity",
-                "response": f"incumbent={incumbent_head} alternative={alt_head}",
+                "result": measure_request(alt_head),
             }
         assert path == "root/review"
         assert "Host-Verified Workspace Receipt" in req["task_text"]
@@ -4172,14 +4172,14 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
                 "status": "succeeded",
                 "summary": "Round 1 inconclusive preserved incumbent cleanly; retry with 300s wall cap.",
                 "verdict": "request-changes",
-                "response": "Re-run calibrate with 300s wall cap to collect 10 post-warmup samples.",
+                "result": trial_review("diagnostic_only", delta="Re-run with 300s wall cap for 10 post-warmup samples."),
             }
         assert "calibrated fork alternative" not in req["task_text"]
         return {
             "status": "succeeded",
             "summary": "Matched-payload calibration, parity, and immutable git refs verified.",
             "verdict": "approve",
-            "response": "CLEAN",
+            "result": trial_review(prompt=req["task_text"]),
         }
 
     run = engine.start_run(
@@ -4190,6 +4190,8 @@ def test_training_optimization_fork_multi_round_retains_blind_propose_via_revise
             "workflow": "training-optimization-fork",
             "goal": "Reduce steady-state step time under 80 GiB",
             "workspace_dir": str(repo),
+            "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "auto_accept": True,
             "inputs": {
                 "task_text": f"Incumbent launch uses {incumbent_knob}",

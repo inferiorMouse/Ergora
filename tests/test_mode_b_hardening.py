@@ -47,7 +47,7 @@ from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
-from ergora.definitions import workflows
+from ergora.definitions import graph_contracts, workflows
 from ergora.evidence import agent_sources, experiments
 from ergora.improvement import memory
 from ergora.interfaces import cli
@@ -1500,9 +1500,10 @@ def test_external_wait_crash_recovery_reopened_state_and_tamper_boundaries(campa
 def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_resume(campaign, monkeypatch):
     state, repo, base_config = campaign
 
-    # 1) Non-trial training-optimization-fork pins paused HEAD, rejects tamper, reopens cleanly on ordinary advance,
+    # 1) The calibration writer pins paused HEAD, rejects tamper, reopens cleanly on ordinary advance,
     #    survives transient workspace lock contention via --retry-failed, and preserves mandatory retry diagnostics.
-    fork_cfg = {**base_config, "workflow": "training-optimization-fork", "budget": {"max_rounds": 1}}
+    fork_cfg = {**base_config, "workflow": "training-optimization-fork", "budget": {"max_rounds": 1},
+                "acceptance_command": measurement_check(monkeypatch), "measurement_contract": measurement_contract()}
     fork_calls = 0
     seen_resumed_task: list[str] = []
 
@@ -1517,7 +1518,9 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
                     "result": json.dumps({"external_wait": {"provider": "slurm", "external_handle": "fork-1", "summary": "Queued"}}),
                 }
             seen_resumed_task.append(req["task_text"])
-            return {"status": "succeeded", "summary": "Resumed fork"}
+            return {"status": "succeeded", "summary": "Resumed fork", "result": measure_request(ws_identity.git_head(repo))}
+        if req["leaf"]["path"] == "root/review":
+            return {"status": "succeeded", "verdict": "approve", "result": trial_review(prompt=req["task_text"])}
         return {"status": "succeeded", "summary": "Done"}
 
     fork_paused = engine.start_run(state, raw_config=fork_cfg, options=engine.StartOptions(leaf_runner=fork_runner))
@@ -1529,7 +1532,7 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
     external_ops.resolve_external_operation(state, fork_op["op_id"], action="complete")
     fork_tampered = engine.advance_run(state, fork_paused["run_id"], leaf_runner=fork_runner)
     assert fork_tampered["status"] == "needs_reconciliation" and fork_calls == 1
-    assert "expected paused commit" in (fork_tampered.get("stop_reason") or "")
+    assert "expected trial commit" in (fork_tampered.get("stop_reason") or "")
 
     # Restoring exact paused HEAD + transient workspace contention fails pre-dispatch, then --retry-failed succeeds!
     git(repo, "reset", "--hard", c1)
@@ -1623,7 +1626,6 @@ def test_external_wait_fork_head_check_prompt_capacity_custom_string_and_failed_
 def test_four_leaf_trial_replays_only_authorized_workspace_views(base, before_writer):
     from ergora.autopilot.coordination import _scheduler
     from ergora.autopilot.inputs import _admission, _views
-    from ergora.definitions import graph_contracts
 
     state, extra, directory = base
     planner, writer, auditor = workflow_support.trial_control_agents(state)
@@ -2081,7 +2083,7 @@ def test_persistent_trial_writer_default_admission_cold_policy_and_explicit_caps
             _tickets._frozen_timeout_policy(run, path, run_dir=directory)
 
 
-def test_persistent_procedural_fork_keeps_nontrial_ceiling(campaign):
+def test_persistent_fork_grants_trial_ceiling_only_to_calibration(campaign):
     state, _, config = campaign
     path = "root/calibrate"
     config["workflow"] = "training-optimization-fork"
@@ -2091,11 +2093,13 @@ def test_persistent_procedural_fork_keeps_nontrial_ceiling(campaign):
     }
     opened = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     directory, run = _store.load_run_state(State(state.root), opened["run_id"])
-    assert _rounds.trial_slots(run) is None
+    assert _rounds.trial_slots(run) == graph_contracts.TrialRoles(writer=path, reviewer="root/review")
     writer = next(leaf for leaf in run["leaves"] if leaf["path"] == path)
     policy = _tickets._frozen_timeout_policy(run, path, run_dir=directory)
-    assert policy["leaf_timeout_seconds"]["value"] == policy["inactivity_timeout_seconds"]["value"] == 7_200
-    assert _receipt_inputs.extended_wall_grant(run, writer) == 7_200
+    assert policy["leaf_timeout_seconds"]["value"] == policy["inactivity_timeout_seconds"]["value"] == 14_400
+    assert _receipt_inputs.extended_wall_grant(run, writer) == 14_400
+    for reader in ("root/propose", "root/review"):
+        assert profiles.workflow_default_ceiling(run["admission"], reader) == 7_200
 
 
 def test_active_sprint_charges_cumulative_work_without_replenishment():

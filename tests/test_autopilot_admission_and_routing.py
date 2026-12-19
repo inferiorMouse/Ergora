@@ -1012,8 +1012,9 @@ def test_unavailable_task_mcp_falls_back_only_for_optional_reads(tmp_path, monke
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
 def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypatch):
     state, repo = _make_project(tmp_path)
+    subprocess.run(["git", "add", "README.md", "notes.md"], cwd=repo, check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                    "commit", "--allow-empty", "-qm", "baseline"], cwd=repo, check=True)
+                    "commit", "-qm", "baseline"], cwd=repo, check=True)
     patch_supported_task_mcp_preflight(monkeypatch, abi=3)
     cfg = {"project": "demo-proj", "workflow": "training-optimization-fork", "workspace_dir": str(repo),
            "goal": "Check the fork", "inputs": {"extra": {"problem_brief": {

@@ -566,7 +566,7 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
         root = next(node["ref"] for node in instances if node["path"] == "root")
         preset = next((item for item in presets.values() if item["root"] == root), None)
         if preset:
-            # The bundled procedural fork shares this runtime without trial privileges.
+            # Only the frozen root declaration grants trial privileges.
             trial = graph_contracts.resolve_trial_roles(leaves, declared=preset.get("trial_roles")) is not None
     policies = {}
     for leaf in leaves:

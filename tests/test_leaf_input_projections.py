@@ -159,6 +159,7 @@ def _assert_reviewer_manifest_invariants(
     *,
     expected_head: str,
     mcp_scope_text: str = "",
+    trial: bool = False,
 ) -> dict[str, Any]:
     assert _projections.REVIEWER_MANIFEST_HEADING in task_text
     manifest = _extract_json_after_heading(task_text, _projections.REVIEWER_MANIFEST_HEADING)
@@ -209,8 +210,8 @@ def _assert_reviewer_manifest_invariants(
     assert SENTINEL_STALE_RECEIPT_CLAIM not in task_text
     assert SENTINEL_MISSING_DIGEST_CLAIM not in task_text
 
-    # 4th field (measurement) keeps factual numbers and strips author narrative keys.
-    assert manifest["measurement"] == {"metric": "step_time_ms", "baseline": 100.0, "candidate": 91.5}
+    # Trial reviewers require a captured host measurement even for factual numbers.
+    assert manifest["measurement"] == ({} if trial else {"metric": "step_time_ms", "baseline": 100.0, "candidate": 91.5})
     return manifest
 
 
@@ -3890,7 +3891,7 @@ def test_training_optimization_fork_preset_three_layer_isolation(projection_repo
         assert route_by_path["root/review"]["mode"] == "task-mcp"
         run["host_check_receipts"] = _host_verified_checks(head)
         rev_task = _tasks.build_leaf_task(run, review_leaf).content.decode("utf-8")
-        _assert_reviewer_manifest_invariants(rev_task, expected_head=head)
+        _assert_reviewer_manifest_invariants(rev_task, expected_head=head, trial=True)
 
 
     _assert_fork_manifest_tampering_rejected(run_dir, run, expected_preset_proj)
@@ -4039,6 +4040,7 @@ _NATIVE_WORKSPACE = pytest.mark.skipif(sys.platform != "linux", reason="Native w
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize(("workflow", "first", "action", "note", "source"), [
     ("training-optimization-fork", "root/propose", "extend", "Check all ranks", "operator-extend"),
+    ("training-optimization-fork", "root/propose", "revise", "Check all ranks", "operator-acceptance"),
     ("troubleshoot-loop", "root/develop", "extend", "Check all ranks", "operator-extend"),
     ("training-optimization-fork", "root/propose", "extend", None, "independent-reviewer"),
     ("troubleshoot-loop", "root/develop", "revise", "Check all ranks", "operator-acceptance"),
@@ -4054,6 +4056,8 @@ def test_final_acceptance_revision_scope_and_note_origin(
         reply = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
         if request.role == "reviewer":
             reviews.append(request.prompt)
+            if workflow == "training-optimization-fork":
+                reply.update(trial_review("diagnostic_only"))
             if len(reviews) == 1 and note is None:
                 reply.update(summary="Missing rank evidence", decision="request-changes")
             else:
@@ -4087,7 +4091,7 @@ def test_final_acceptance_revision_scope_and_note_origin(
     assert (note or "Missing rank evidence") in reviews[1]
     retained = {path for path, node in revised["node_states"].items()
                 if node["last_run_id"] == run["node_states"][path]["last_run_id"]}
-    assert retained == ({first} if action == "extend" and workflow == "training-optimization-fork" else set())
+    assert retained == ({first} if workflow == "training-optimization-fork" else set())
     done = engine.decide_run(
         State(state.root), run["run_id"], "approve",
         engine.DecisionOptions(expected_decision_id=revised["pending_decision"]["decision_id"]),
@@ -4191,13 +4195,16 @@ def test_custom_runner_handoff_requires_original_receipt(projection_repo, monkey
         result = {"summary": "Done", "artifacts": {"response": "Checked ranks"}}
         if req["leaf"]["role"] == "reviewer":
             result["decision"] = "approve"
+            result.update(trial_review("diagnostic_only"))
         return {"status": "succeeded", "result": result}
 
-    done = engine.start_run(state, raw_config={
+    waiting = engine.start_run(state, raw_config={
         "project": "demo", "workflow": "training-optimization-fork", "goal": "Check rank coverage",
         "workspace_dir": str(repo), "auto_accept": True,
         "inputs": {"extra": {"problem_brief": {"hard_constraints": ["retain parity"], "measured_target": "85 ms"}}},
     }, options=engine.StartOptions(leaf_runner=runner))
+    assert waiting["status"] == "awaiting_acceptance", waiting.get("stop_reason")
+    done = engine.decide_run(state, waiting["run_id"], "approve", engine.DecisionOptions(leaf_runner=runner))
     assert done["status"] == "completed", done.get("stop_reason")
     with pytest.raises(_agent_receipts.ReceiptVerificationError, match="original result receipt is missing"):
         handoff.export_execution_handoff(State(state.root), done["run_id"], kind="development-work")
@@ -4241,19 +4248,13 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
             subprocess.run(["git", "update-ref", "refs/ergora/fork/e2e/alternative", alt_head], cwd=repo, check=True)
             reply = {
                 "summary": f"{SENTINEL_AUTHOR_RATIONALE} confidence={SENTINEL_AUTHOR_CONFIDENCE}",
-                "artifacts": {
-                    "response": (
-                        f"Pre-launch: min_post_warmup_samples=10, total_wall_cap_s=300. "
-                        f"Author rationale: {SENTINEL_AUTHOR_RATIONALE}. "
-                        f"incumbent={incumbent_head} alternative={alt_head}"
-                    )
-                },
+                **measure_request(alt_head),
             }
         else:
             reply = {
                 "summary": "Verified matched-payload fork calibration and immutable git refs factually.",
                 "decision": "approve",
-                "artifacts": {"response": "CLEAN: verified workspace/ws-*.md, pre-launch bounds, parity, and git refs."},
+                **trial_review(prompt=request.prompt),
             }
 
         return workspace_reply(request, reply)
@@ -4266,6 +4267,8 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
             "workflow": "training-optimization-fork",
             "workspace_dir": str(repo),
             "goal": "Reduce training step time with parity",
+            "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
             "auto_accept": True,
             "budget": {"max_rounds": 1},
             "routing": {
@@ -4359,7 +4362,7 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
             "status": "succeeded",
             "summary": "Verified",
             "verdict": "approve",
-            "artifacts": {"response": "CLEAN"},
+            "result": trial_review("diagnostic_only"),
         }
 
     waiting = engine.start_run(
@@ -4426,6 +4429,8 @@ def test_preset_projection_disk_tampering_fails_closed_across_decide_and_round_a
         options=engine.DecisionOptions(note="retry cleanly", auto_advance=False),
     )
     assert revising["status"] == "running" and revising["round"] == 2
+    assert revising["node_states"]["root/propose"]["last_run_id"] == waiting["node_states"]["root/propose"]["last_run_id"]
+    assert revising["leaves"][revising["cursor"]]["path"] == "root/calibrate"
     revise_decision_id = revising["decision_history"][-1]["decision_id"]
     for _, error_pattern in rejected_mutations():
         with pytest.raises(ValueError, match=error_pattern):

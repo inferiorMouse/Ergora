@@ -84,8 +84,12 @@ def begin_next_round(
     preserved = []
     revision = revision or {}
     start = _control_flow.revision_target(run, revision)
-    if start and source in ("loop-feedback", "independent-reviewer", "operator-extend"):
+    if start and source == "exploration" and start == run["admission"]["trial_roles"]["writer"]:
+        # A clean exploration can skip review with other branches still pending.
+        reset -= graph_contracts.ancestors_map(run["leaves"])[start]
+    elif start and source in ("loop-feedback", "independent-reviewer", "operator-extend", "operator-acceptance"):
         reset = RoundPlan(run["leaves"]).affected(start)
+    if len(reset) < len(leaves):
         if error := graph_contracts.host_check_revision_error(run["leaves"], reset):
             raise ValueError(error)
         preserved = [path for path in leaves if path not in reset]

@@ -541,12 +541,17 @@ def test_verified_sprint_reopens_writer_before_one_blind_milestone_review(sprint
         assert observed["comparator_commit"] == base and observed["candidate_commit"] == candidates[ordinal-1]
 
 
-@pytest.mark.parametrize("milestone", [False, True])
-def test_zero_diff_exploration_only_skips_before_final_delivery(sprint, milestone):
+@pytest.mark.parametrize(("milestone", "fork"), [(False, False), (True, False), (False, True)])
+def test_zero_diff_exploration_only_skips_before_final_delivery(sprint, milestone, fork):
     state, repo, base, config = sprint
-    reviews, ledger_rows = [], []
+    if fork:
+        config["workflow"] = "training-optimization-fork"
+    reviews, ledger_rows, proposals = [], [], []
 
     def runner(req):
+        if req["leaf"]["short_path"] == "propose":
+            proposals.append(req["round"])
+            return {"status": "succeeded", "summary": "Try batching"}
         if req["leaf"]["short_path"] == "review":
             reviews.append(req["round"])
             return _review(req, "diagnostic_only")
@@ -564,6 +569,7 @@ def test_zero_diff_exploration_only_skips_before_final_delivery(sprint, mileston
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     assert reviews == ([1] if milestone else [2])
+    assert proposals == ([1] if fork else [])
     assert run["working_incumbent_head"] == base and run["settlement"]["candidate_disposition"] == "diagnostic_only"
     assert run["shots_spent"] == (3 if milestone else 2)
     if not milestone:

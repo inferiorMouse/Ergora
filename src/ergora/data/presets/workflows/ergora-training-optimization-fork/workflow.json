@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-fork",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "description": "Opt-in optimization fork with one blind proposal followed by bounded calibration rounds and independent measurement review.",
   "resources": [
     {
@@ -153,5 +153,9 @@
       },
       "review_requirement": "required"
     }
-  ]
+  ],
+  "trial_roles": {
+    "writer": "root/calibrate",
+    "reviewer": "root/review"
+  }
 }

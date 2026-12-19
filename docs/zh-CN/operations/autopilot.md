@@ -110,7 +110,7 @@ leaf_skills:
 
 自定义工作流在根 `workflow.json` 声明 `"trial_roles":{"writer":"root/execute","reviewer":"root/review"}` 来启用试验台账。唯一写入者需要工作区写权限和命令执行权限，可选用任务 MCP 的 `web_search`。独立只读审查者必须依赖写入者且审查为必需。可另行指定上游 `planner`，它须能只读访问工作区和实验台账。执行仍需显式授权工作区。
 
-无工作区读取权限的盲提案不能根据当前保留提交规划。工作流声明的输入投影和修订起点决定它能看到哪些信息、哪些叶节点会重复执行。
+`training-optimization-fork` 由 `root/calibrate` 使用试验预算并请求测量，`root/review` 独立审查已采集的候选。纯文本节点 `root/propose` 只接收问题简报，无法访问工作区、实验历史或共享案例。盲节点不能承担试验角色。在最终验收时执行 `decide RUN_ID revise` 会保留提案，从校准节点重新开始。
 
 在 `training-optimization-loop` 中，显式指定的初始视图必须与工作区基线一致。执行节点从台账读取试验记录和当前保留提交。若收益已核验但尚未达标，审查者可保留收益并请求继续迭代。已拒绝的提交保存在 `refs/ergora/abandoned/<run_id>/r<n>`。若工作树不干净、分支或提交意外变化，运行会暂停以便核对。结束运行前请检查 `working_incumbent_head`。
 

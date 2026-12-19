@@ -879,6 +879,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     fork_meta = listed['training-optimization-fork']
     assert fork_meta['runtime'] == 'optimization-loop'
     assert fork_meta['revise_from'] == 'root/calibrate'
+    assert fork_meta['trial_roles'] == {'writer': 'root/calibrate', 'reviewer': 'root/review'}
     assert fork_meta['leaf_projections'] == {
         'root/propose': 'blind_problem_brief',
         'root/calibrate': 'lead_calibration',
@@ -903,6 +904,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     _remove_definition_libraries(state)
     checked = workflows.inspect_manifest(manifest, material=True)
     workflow, propose, calibrate, review = checked['composition']['instances']
+    assert checked['composition']['trial_roles'] == fork_meta['trial_roles']
     assert workflow['ref'] == root
     assert (propose['path'], propose['role'], propose['depends_on']) == ('root/propose', 'experiment-planner', [])
     assert (calibrate['path'], calibrate['role'], calibrate['depends_on']) == ('root/calibrate', 'implementer', ['root/propose'])

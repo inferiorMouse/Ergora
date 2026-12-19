@@ -110,7 +110,7 @@ If a read-only leaf will inspect a baseline or candidate from `--workspace-dir`,
 
 To enable the ledger in a custom workflow, declare `"trial_roles":{"writer":"root/execute","reviewer":"root/review"}` in the root `workflow.json`. The sole writer needs workspace writes and shell access, with optional Task MCP `web_search`. A separate required read-only reviewer must depend on it. An optional upstream `planner` needs read access to the workspace and ledger. Execution still requires a workspace grant.
 
-A blind proposal without workspace read access cannot plan against an incumbent. Its declared projection and revision target govern which inputs it receives and which leaves repeat.
+In `training-optimization-fork`, `root/calibrate` owns the trial budget and measurement requests. `root/review` independently reviews the captured candidate. The text-only `root/propose` receives the problem brief without workspace access, experiment history or shared cases. Blind leaves cannot hold trial roles. At final acceptance, `decide RUN_ID revise` preserves the proposal and restarts calibration.
 
 In `training-optimization-loop`, an explicit initial view must match the workspace baseline. The executor receives the incumbent and prior measurements in its ledger. A reviewer can request another round while retaining a verified gain below target. A rejected commit remains available at `refs/ergora/abandoned/<run_id>/r<n>`. If the worktree is dirty or its branch or commit changed unexpectedly, the run pauses for reconciliation. Check `working_incumbent_head` before closing a run.
 

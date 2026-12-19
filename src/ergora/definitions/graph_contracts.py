@@ -251,12 +251,12 @@ def resolve_host_check_writers(leaves, *, ancestry=None) -> dict[str, dict]:
     return bindings
 
 
-def _trial_candidates(leaves, writer, blind_paths, ancestry):
+def _trial_candidates(leaves, writer, ancestry):
     path = writer["path"]
-    planners = [item for item in leaves if item["path"] in ancestry[path] and item["path"] not in blind_paths
+    planners = [item for item in leaves if item["path"] in ancestry[path]
                 and item.get("role") in PLANNER_ROLES and is_readonly_agent(item)
                 and "workspace" in item["permissions"]["read"]]
-    reviewers = [item for item in leaves if path in ancestry[item["path"]] and item["path"] not in blind_paths
+    reviewers = [item for item in leaves if path in ancestry[item["path"]]
                  and is_required_reviewer(item) and is_independent_reviewer(writer, item)]
     return planners, reviewers
 
@@ -269,9 +269,11 @@ def resolve_trial_roles(leaves, *, declared=None, blind_paths=frozenset(), requi
         return None
     fields = TrialRoles._fields if isinstance(declared, dict) and "planner" in declared else ("writer", "reviewer")
     slots = TrialRoles(**_bindings(declared, fields, "trial_roles"))
+    if blind_paths.intersection(slots):
+        raise ValueError("trial_roles cannot assign a blind leaf")
     writers = [item for item in leaves if is_workspace_writer_leaf(item)]
-    if len(writers) == 1 and writers[0]["path"] == slots.writer and slots.writer not in blind_paths:
-        planners, reviewers = _trial_candidates(leaves, writers[0], blind_paths,
+    if len(writers) == 1 and writers[0]["path"] == slots.writer:
+        planners, reviewers = _trial_candidates(leaves, writers[0],
                                                 ancestry if ancestry is not None else ancestors_map(leaves))
         if (any(r["path"] == slots.reviewer for r in reviewers)
                 and (slots.planner is None or any(p["path"] == slots.planner for p in planners))):
@@ -467,9 +469,10 @@ def _admit_trial(leaves, runtime_kind, bindings, blind_paths, ancestry):
         raise ValueError("Blind projections and trial_roles are incompatible with workspace-loop")
     if blind_paths and runtime_kind == "optimization-loop":
         proposals = [item for item in leaves if item["path"] in blind_paths and item["role"] in PLANNER_ROLES]
-        if len(proposals) != 1 or "trial_roles" in bindings:
-            raise ValueError("Blind optimization forks require a single blind proposal and no trial_roles")
-        return None
+        if len(proposals) != 1:
+            raise ValueError("Blind optimization forks require a single blind proposal")
+        if "trial_roles" not in bindings:
+            return None
     if "trial_roles" in bindings and not isinstance(bindings["trial_roles"], dict):
         raise ValueError("Invalid trial_roles declaration")
     return resolve_trial_roles(leaves, declared=bindings.get("trial_roles"), blind_paths=blind_paths,
