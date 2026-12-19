@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import yaml
 from fixtures import autopilot_support as support
 from fixtures import workflow_support as wf
 from fixtures.git_support import commit_files, init_git_repo
@@ -18,6 +19,7 @@ from ergora.autopilot.prompts._patch_history import patch_history_notice
 from ergora.autopilot.state import _projections
 from ergora.configuration import projects
 from ergora.identity import sha256_bytes
+from ergora.interfaces import cli
 from ergora.operations import experience, rsi_observability
 from ergora.operations.rsi_observability import bucketed_telemetry, passive_affordance_audit, trajectory_view
 from ergora.storage.state import State, now
@@ -45,6 +47,46 @@ def _seed(state, number, status="completed", *, files=None, seconds=10, project=
             item = {"event": name, "details": details, "timestamp": end, "seq": seq, "run_id": rid}
             db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, seq, name, end, json.dumps(item)))
     return rid
+
+
+@pytest.mark.parametrize(("operation", "section", "expected"), [
+    ("telemetry", "buckets", {"workflow_id": "test-loop", "scale_bucket": "small", "total": 1, "completed": 1}),
+    ("audit", "unobserved_in_window", {"leaf": _WRITER, "grant": "shell", "declared_runs": 1}),
+    ("trajectories", "trajectories", {"run_id": "0000000000000002", "status": "completed"}),
+])
+def test_exp_observation_cli(tmp_path, capsys, operation, section, expected):
+    state = State(tmp_path / "state")
+    leaves = [{"path": _WRITER, "permissions": {"shell": True}}]
+    _seed(state, 1, "failed", files=2, leaves=leaves)
+    _seed(state, 2, files=2, leaves=leaves)
+    _seed(state, 3, workflow="other")
+    _seed(state, 4, project="other")
+    before = _files(state.root)
+    command = ["--home", str(state.root), "exp", operation, "--project", "demo", "--workflow", "test-loop"]
+    assert cli.main([*command, "--window", "1"]) == 0
+    human = capsys.readouterr()
+    assert not human.err and f"{section}:\n" in human.out
+    assert cli.main([*command, "--limit", "1", "--json"]) == 0
+    machine = capsys.readouterr()
+    assert not machine.err
+    result = json.loads(machine.out)
+    assert result == yaml.safe_load(human.out)
+    assert result["execution_authorized"] is False
+    row, = result[section]
+    assert expected.items() <= row.items()
+    for flag, value in (("--window", "0"), ("--limit", "1001")):
+        assert cli.main([*command, flag, value]) == 2
+        rejected = capsys.readouterr()
+        assert not rejected.out and "1 to 1000" in rejected.err
+    assert _files(state.root) == before
+
+
+@pytest.mark.parametrize("operation", ["telemetry", "audit", "trajectories"])
+def test_exp_observation_cli_does_not_initialize_state(tmp_path, capsys, operation):
+    home = tmp_path / "absent"
+    assert cli.main(["--home", str(home), "exp", operation]) == 2
+    assert "No existing Ergora state" in capsys.readouterr().err
+    assert not home.exists()
 
 
 def test_windows_and_bucket_boundaries(tmp_path):

@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 
 from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
-from ergora.operations import experience
+from ergora.operations import experience, rsi_observability
 from ergora.stdio import emit_utf8
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
@@ -18,6 +18,8 @@ from ergora.storage.state import State, resolve_home
 
 _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
+    "telemetry": rsi_observability.bucketed_telemetry, "audit": rsi_observability.passive_affordance_audit,
+    "trajectories": rsi_observability.trajectory_view,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "history": rsi_custody.optimization_history,
@@ -69,6 +71,16 @@ def register_exp_parser(commands):
     failures.add_argument("--group-by", choices=incident_clusters.GROUPINGS, default="signature",
                           help="Group failures within each workflow version by this field (default %(default)s)")
     failures.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
+
+    for name, description in (
+        ("telemetry", "Summarize outcomes, timing and usage by workflow and input size"),
+        ("audit", "Inspect tool error bursts, permission denials and grants with no observed use"),
+        ("trajectories", "Show per-run outcomes, retries and review signals, including successful runs"),
+    ):
+        view = action(name, description)
+        view.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
+        view.add_argument("--window", "--limit", dest="window_runs", metavar="N", type=int, default=50,
+                          help="Inspect the N most recently updated matching runs (1 to 1000, default %(default)s)")
 
     diff = action("diff", "Compare two run snapshots")
     diff.add_argument("run_a", help="First run ID")

@@ -380,6 +380,18 @@ def test_doctor_project_checks_and_explicit_probe(tmp_path, capsys, monkeypatch)
     assert "--project" in capsys.readouterr().err
 
 
+def test_doctor_prints_binding_error_after_connectivity(tmp_path, capsys):
+    state, _ = create_agent_project(tmp_path)
+    with state.transaction() as db:
+        db.execute("UPDATE projects SET document=json_set(document, '$.bindings.reviewer.tool', 'mini-swe-agent')")
+    command = ["--home", str(state.root), "doctor", "--project", "demo"]
+    assert cli.main([*command, "--json"]) == 0
+    reviewer = next(row for row in json.loads(capsys.readouterr().out)["checks"] if row["layer"] == "reviewer")
+    assert "reviewer" in reviewer["error"]
+    assert cli.main(command) == 0
+    assert f"connectivity=not_checked\n    error={reviewer['error']}\n" in capsys.readouterr().out
+
+
 def test_cli_theme_and_ergonomic_commands_json_cleanliness(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     assert cli.main(["--home", str(tmp_path), "ui", "theme", "show", "--json"]) == 0
     show_raw = capsys.readouterr().out

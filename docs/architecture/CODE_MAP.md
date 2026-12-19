@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `323` files (`125,339` lines)
+- **Tracked Python modules**: `323` files (`125,353` lines)
 - **Packages**: `(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)` (5 files, 90 lines)
@@ -565,7 +565,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/interfaces/presentation/keybindings.py`** (217 lines) — Configurable keybindings for the Ergora inline TUI and Obsidian Web console.
   - Public: `keybindings_path()` (L117), `validate_overrides()` (L122), `load_keybindings()` (L161), `save_keybindings()` (L176), `reset_keybindings()` (L191), `keybindings_payload()` (L202), ... (+1 more)
 
-## `interfaces/terminal` (8 files, 2,513 lines)
+## `interfaces/terminal` (8 files, 2,525 lines)
 
 - **`src/ergora/interfaces/terminal/autopilot_args.py`** (305 lines) — Register arguments for the Autopilot workflow commands.
   - Public: `register_autopilot_parser()` (L247)
@@ -573,8 +573,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class AdmissionFormatLimits` (L35), `format_advisory_blocker_lines()` (L259), `format_admission_lines()` (L284), `group_review_findings()` (L386), `format_run_human()` (L670), `format_stream_event_line()` (L723), ... (+1 more)
 - **`src/ergora/interfaces/terminal/cluster_cli.py`** (210 lines) — CLI subcommands for local GPU leases, cluster allocators and read-only remote GitHub tools.
   - Public: `register_cluster_parser()` (L23), `register_github_parser()` (L62), `handle_cluster()` (L94), `handle_github()` (L135), `register_gpu_pool_parser()` (L160), `handle_gpu_pool()` (L186)
-- **`src/ergora/interfaces/terminal/exp_cli.py`** (327 lines) — Inspect experiment evidence and manage staged RSI decisions.
-  - Public: `register_exp_parser()` (L38), `render_advisory()` (L219), `handle_exp()` (L291), `maybe_emit_advisory()` (L311)
+- **`src/ergora/interfaces/terminal/exp_cli.py`** (339 lines) — Inspect experiment evidence and manage staged RSI decisions.
+  - Public: `register_exp_parser()` (L40), `render_advisory()` (L231), `handle_exp()` (L303), `maybe_emit_advisory()` (L323)
 - **`src/ergora/interfaces/terminal/leaf_cli.py`** (43 lines) — Shared admission and execution options for standalone Agent inputs.
   - Public: `add_options()` (L10), `run_input()` (L36)
 - **`src/ergora/interfaces/terminal/measurement_provider.py`** (66 lines) — Load an operator-selected measurement client after host workspace admission.
@@ -584,7 +584,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/interfaces/terminal/routing_cli.py`** (56 lines) — Project role selection for validated bundled workflows and formal templates.
   - Public: `add_filter()` (L10), `add_binding_options()` (L16), `role_matrix()` (L22), `bind_roles()` (L30)
 
-## `interfaces/tui` (6 files, 2,018 lines)
+## `interfaces/tui` (6 files, 2,020 lines)
 
 - **`src/ergora/interfaces/tui/_tui_input.py`** (148 lines) — Terminal input syntax, command catalog and results.
   - Public: `class ParsedInput` (L49), `class CommandResult` (L61), `parse_goal_objective()` (L70), `parse_input_line()` (L78), `truncate_output()` (L107), `handle_shell()` (L134)
@@ -596,8 +596,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `class TuiLaunchConfig` (L20), `class LocalGoalContract` (L46), `class LocalGoalState` (L94), `class GoalLockManager` (L130)
 - **`src/ergora/interfaces/tui/tui.py`** (370 lines) — Ergora terminal console with a full-screen interface and a stream fallback.
   - Public: `run_tui()` (L345)
-- **`src/ergora/interfaces/tui/ui_cli.py`** (274 lines) — CLI subcommands for Ergora's inline TUI, Obsidian theme, and ergonomic shortcuts.
-  - Public: `register_doctor_parser()` (L78), `register_ui_parsers()` (L87), `handle_tui()` (L115), `launch_default_tui()` (L137), `handle_doctor()` (L143), `handle_resume()` (L192), ... (+2 more)
+- **`src/ergora/interfaces/tui/ui_cli.py`** (276 lines) — CLI subcommands for Ergora's inline TUI, Obsidian theme, and ergonomic shortcuts.
+  - Public: `register_doctor_parser()` (L78), `register_ui_parsers()` (L87), `handle_tui()` (L115), `launch_default_tui()` (L137), `handle_doctor()` (L143), `handle_resume()` (L194), ... (+2 more)
 
 ## `issues` (6 files, 1,764 lines)
 

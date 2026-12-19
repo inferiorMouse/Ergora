@@ -146,3 +146,21 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 | `ergora project research` | `run`、`query`、`list`、`show`、`cancel`、`proposal`、`review` | 采集显式 URL 的有界资料快照并评审研究提案 |
 
 详见 [审查材料包](../review/materials.md) 与 [改进工作流](../improvement/workflow.md)。
+
+## 8. 只读实验报告
+
+| 命令 | 查看内容 |
+|---|---|
+| `ergora exp telemetry` | 按工作流和输入规模比较完成率、耗时、令牌用量和重试次数。 |
+| `ergora exp audit` | 查找集中出现的工具错误、已完成运行中的权限拒绝、未观察到使用记录的授权和不完整的回执。 |
+| `ergora exp trajectories` | 按运行 ID 查看状态、轮次、重试次数和审查结果，包括成功的运行。 |
+
+三个命令都只读取已有状态，不启动任务，也不改变权限。先用 `--project PROJECT` 和 `--workflow ID` 筛选，再按最近更新时间选取运行记录。用 `--window N` 或其别名 `--limit N` 指定运行次数（1–1000，默认 50）。默认输出 YAML，脚本可用 `--json`。
+
+```bash
+ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30
+ergora exp audit --project demo --limit 10
+ergora exp trajectories --project demo --window 5 --json
+```
+
+缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。

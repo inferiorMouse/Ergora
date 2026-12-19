@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`323` 个文件（`125,339` 行）
+- **追踪 Python 模块**：`323` 个文件（`125,353` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，90 行）
@@ -565,7 +565,7 @@
 - **`src/ergora/interfaces/presentation/keybindings.py`**（217 行）
   - 公开符号：`keybindings_path()` (L117), `validate_overrides()` (L122), `load_keybindings()` (L161), `save_keybindings()` (L176), `reset_keybindings()` (L191), `keybindings_payload()` (L202)，…（另 1 项）
 
-## `interfaces/terminal`（8 个文件，2,513 行）
+## `interfaces/terminal`（8 个文件，2,525 行）
 
 - **`src/ergora/interfaces/terminal/autopilot_args.py`**（305 行）
   - 公开符号：`register_autopilot_parser()` (L247)
@@ -573,8 +573,8 @@
   - 公开符号：`class AdmissionFormatLimits` (L35), `format_advisory_blocker_lines()` (L259), `format_admission_lines()` (L284), `group_review_findings()` (L386), `format_run_human()` (L670), `format_stream_event_line()` (L723)，…（另 1 项）
 - **`src/ergora/interfaces/terminal/cluster_cli.py`**（210 行）
   - 公开符号：`register_cluster_parser()` (L23), `register_github_parser()` (L62), `handle_cluster()` (L94), `handle_github()` (L135), `register_gpu_pool_parser()` (L160), `handle_gpu_pool()` (L186)
-- **`src/ergora/interfaces/terminal/exp_cli.py`**（327 行）
-  - 公开符号：`register_exp_parser()` (L38), `render_advisory()` (L219), `handle_exp()` (L291), `maybe_emit_advisory()` (L311)
+- **`src/ergora/interfaces/terminal/exp_cli.py`**（339 行）
+  - 公开符号：`register_exp_parser()` (L40), `render_advisory()` (L231), `handle_exp()` (L303), `maybe_emit_advisory()` (L323)
 - **`src/ergora/interfaces/terminal/leaf_cli.py`**（43 行）
   - 公开符号：`add_options()` (L10), `run_input()` (L36)
 - **`src/ergora/interfaces/terminal/measurement_provider.py`**（66 行）
@@ -584,7 +584,7 @@
 - **`src/ergora/interfaces/terminal/routing_cli.py`**（56 行）
   - 公开符号：`add_filter()` (L10), `add_binding_options()` (L16), `role_matrix()` (L22), `bind_roles()` (L30)
 
-## `interfaces/tui`（6 个文件，2,018 行）
+## `interfaces/tui`（6 个文件，2,020 行）
 
 - **`src/ergora/interfaces/tui/_tui_input.py`**（148 行）
   - 公开符号：`class ParsedInput` (L49), `class CommandResult` (L61), `parse_goal_objective()` (L70), `parse_input_line()` (L78), `truncate_output()` (L107), `handle_shell()` (L134)
@@ -596,8 +596,8 @@
   - 公开符号：`class TuiLaunchConfig` (L20), `class LocalGoalContract` (L46), `class LocalGoalState` (L94), `class GoalLockManager` (L130)
 - **`src/ergora/interfaces/tui/tui.py`**（370 行）
   - 公开符号：`run_tui()` (L345)
-- **`src/ergora/interfaces/tui/ui_cli.py`**（274 行）
-  - 公开符号：`register_doctor_parser()` (L78), `register_ui_parsers()` (L87), `handle_tui()` (L115), `launch_default_tui()` (L137), `handle_doctor()` (L143), `handle_resume()` (L192)，…（另 2 项）
+- **`src/ergora/interfaces/tui/ui_cli.py`**（276 行）
+  - 公开符号：`register_doctor_parser()` (L78), `register_ui_parsers()` (L87), `handle_tui()` (L115), `launch_default_tui()` (L137), `handle_doctor()` (L143), `handle_resume()` (L194)，…（另 2 项）
 
 ## `issues`（6 个文件，1,764 行）
 
