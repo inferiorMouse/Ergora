@@ -107,15 +107,17 @@ def build(output: Path, publication: pub.Publication) -> None:
         from verify_site import verify
 
     # Never merge into an old tree, or remove an unrelated directory.
-    if any(p.is_symlink() for p in (output, *output.absolute().parents)):
-        raise ValueError(f"Symbolic link in output path {output}")
-    if (
-        output.exists()
-        and any(output.iterdir())
-        and not all(
-            (output / prefix / file).is_file()
-            for prefix in pub.PREFIX.values()
-            for file in ("index.html", "search.json", "sitemap.xml")
+    if any(pub.is_link(p) for p in (output, *output.absolute().parents)):
+        raise ValueError(f"Unexpected symbolic link in output path {output}")
+    if output.exists() and (
+        not output.is_dir()
+        or (
+            any(output.iterdir())
+            and not all(
+                (output / prefix / file).is_file()
+                for prefix in pub.PREFIX.values()
+                for file in ("index.html", "search.json", "sitemap.xml")
+            )
         )
     ):
         raise ValueError(f"Expected an empty directory or previous bilingual site at {output}")

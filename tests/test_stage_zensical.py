@@ -212,6 +212,24 @@ def test_mermaid_override_preserves_digest_size_and_path_checks(tmp_path, tools,
         tools.pub.mermaid_bytes()
 
 
+def test_read_input_fallback_symlink_and_non_directory_output_fail_closed(tmp_path, tools, source, monkeypatch):
+    import os
+
+    target = tmp_path / "real.txt"
+    target.write_bytes(b"ok")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    with pytest.raises(ValueError, match="symbolic link"):
+        tools.pub.read_input(link)
+    assert tools.pub.read_input(target) == b"ok"
+
+    file_output = tmp_path / "not-a-dir"
+    file_output.write_text("occupied", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty directory or previous bilingual site"):
+        tools.build(file_output, source)
+
+
 def test_strict_build_and_combined_artifact(tmp_path, tools, source):
     # Lightweight wheel qualification excludes the docs extra. The docs workflow
     # also runs both strict builds and the browser unconditionally.

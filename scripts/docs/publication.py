@@ -35,12 +35,17 @@ def check_public_link(link: str) -> None:
         raise ValueError(f"Private documentation target {link}")
 
 
+def is_link(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junction) and bool(is_junction()))
+
+
 def read_input(path: Path, limit: int | None = None) -> bytes:
     """Open only regular files, without following directory or leaf symlinks."""
     if ".." in path.parts:
         raise ValueError(f"Path traversal in {path}")
     path = path.absolute()
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     parent = fd = None
     try:
         if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
@@ -49,8 +54,8 @@ def read_input(path: Path, limit: int | None = None) -> bytes:
                 if parent is not None:
                     os.close(parent)
                 parent = child
-        elif any(p.is_symlink() for p in (path, *path.parents)):
-            raise ValueError(f"Symbolic link in {path}")
+        elif any(is_link(p) for p in (path, *path.parents)):
+            raise ValueError(f"Unexpected symbolic link in {path}")
         fd = os.open(path.name if parent is not None else path, flags | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or (limit and not 0 < info.st_size <= limit):
