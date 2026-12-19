@@ -23,6 +23,7 @@ from ergora.agents.backend_adapters.base import (
     unique_model,
 )
 from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_file, read_bounded_tail
+from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV
 from ergora.identity import canonical_sha256
 from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json, read_regular_bytes, write_atomic_bytes
@@ -71,6 +72,8 @@ def _write_mcp_config(directory: Path, request: Invocation) -> None:
     if not request.task_mcp or not request.task_tools:
         raise ValueError("pi requires a frozen Task MCP server and tool grant")
     server = {**request.task_mcp, "exposure": "hidden", "toolExposure": dict.fromkeys(request.task_tools, "direct")}
+    if "web_search" in request.task_tools:
+        server["env"] = {SEARCH_AUTH_ENV: "${" + SEARCH_AUTH_ENV + "}"}
     config = {"mcpServers": {"ergora_task": server}}
     write_atomic_bytes(directory / "mcp.json", json.dumps(config).encode(), exclusive=True)
 

@@ -36,7 +36,7 @@ def _read(endpoint: str, params: dict, *, headers=None, post=False) -> bytes:
 def _rows(query: str, source: Source, env: dict):
     if key := env.get("SERPER_API_KEY"):
         data = _read("https://google.serper.dev/search", {"q": query, "num": 5}, headers={"X-API-KEY": key}, post=True)
-        return "serper", json.loads(data)["organic"]
+        return "serper", json.loads(data).get("organic", [])
     if env.get("GOOGLE_CSE_API_KEY") and env.get("GOOGLE_CSE_CX"):
         data = _read("https://customsearch.googleapis.com/customsearch/v1",
                      {"q": query, "num": 5, "key": env["GOOGLE_CSE_API_KEY"], "cx": env["GOOGLE_CSE_CX"]})
@@ -44,14 +44,14 @@ def _rows(query: str, source: Source, env: dict):
     if key := env.get("TAVILY_API_KEY"):
         data = _read("https://api.tavily.com/search", {"query": query, "max_results": 5},
                      headers={"Authorization": "Bearer " + key}, post=True)
-        return "tavily", json.loads(data)["results"]
+        return "tavily", json.loads(data).get("results", [])
     if base := env.get("SEARXNG_URL"):
         endpoint = base.rstrip("/").removesuffix("/search") + "/search"
-        return "searxng", json.loads(_read(endpoint, {"q": query, "format": "json"}))["results"]
+        return "searxng", json.loads(_read(endpoint, {"q": query, "format": "json"})).get("results", [])
     if source in ("github", "issues"):
         kind = "repositories" if source == "github" else "issues"
         data = _read("https://api.github.com/search/" + kind, {"q": query, "per_page": 5})
-        return source, json.loads(data)["items"]
+        return source, json.loads(data).get("items", [])
     if source == "pypi" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", query):
         info = json.loads(_read(f"https://pypi.org/pypi/{query}/json", {}))["info"]
         return source, [{"title": info["name"], "url": info["package_url"], "snippet": info["summary"]}]
@@ -61,7 +61,8 @@ def _rows(query: str, source: Source, env: dict):
         return source, [dict(title=t, snippet=s, url=u) for t, s, u in zip(titles, snippets, links, strict=True)]
     if source == "duckduckgo":
         data = json.loads(_read("https://api.duckduckgo.com/", {"q": query, "format": "json", "no_html": 1}))
-        return source, [{"title": data["Heading"], "url": data["AbstractURL"], "snippet": data["AbstractText"]}]
+        return source, [{"title": data.get("Heading", ""), "url": data.get("AbstractURL", ""),
+                         "snippet": data.get("AbstractText", "")}]
     if source == "arxiv":
         data = _read("https://export.arxiv.org/api/query", {"search_query": "all:" + query, "max_results": 5})
         text = data.decode("utf-8")
@@ -79,6 +80,8 @@ def search(query: str, source: Source, *, limit: int, env: dict) -> dict:
     results = []
     response = {"provider": provider, "source_trust": "untrusted_external_evidence",
                 "execution_authorized": False, "results": results}
+    if not isinstance(rows, list):
+        return response
     for row in rows[:5]:
         if not isinstance(row, dict):
             continue

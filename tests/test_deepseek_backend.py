@@ -13,6 +13,7 @@ import ergora.agents.attempts.invocation as agents
 import ergora.agents.backend_adapters.registry as agent_backends
 from ergora.data.drivers import deepseek
 from ergora.definitions import agents as agent_definitions
+from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV
 from ergora.runtime.process import processes
 
 
@@ -212,17 +213,18 @@ def test_archived_history_refuses_layout_changes_during_a_page(native_archive, m
         adapter.archived_history(protocol, cwd=cwd, offset=0, limit=4093, revision=None)
 
 
-@pytest.mark.parametrize('task_resources', [False, True])
-def test_current_sdk_driver_runs_one_new_input_and_retains_mcp_and_notification_records(tmp_path, task_resources):
+@pytest.mark.parametrize('tools', [[], ["list", "read"], ["list", "read", "web_search"]])
+def test_current_sdk_driver_runs_one_new_input_and_retains_mcp_and_notification_records(tmp_path, tools):
     protocol = tmp_path / 'protocol'
     protocol.mkdir()
     cwd = tmp_path / 'repo'
     cwd.mkdir()
     expected = {'summary': 'one current input', 'artifacts': {'response': 'observed'}}
     request = {'binding': binding(), 'prompt': 'Read the selected evidence', 'cwd': str(cwd),
-               'schema': agent_definitions.result_schema(['response']), 'mode': 'task-mcp' if task_resources else 'text-only',
+               'schema': agent_definitions.result_schema(['response']), 'mode': 'task-mcp' if tools else 'text-only',
+               'task_tools': tools,
                'task_mcp': {'command': sys.executable, 'args': ['-I', '-B', '-m', 'ergora.agents.mcp.server', 'scope', 'digest', 'audit']}
-                           if task_resources else None}
+                           if tools else None}
     source = protocol / 'request.json'
     source.write_text(json.dumps(request))
     code = r'''
@@ -231,6 +233,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from dataclasses import dataclass
 from ergora.data.drivers import deepseek
+from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV
 request = json.loads(Path(sys.argv[1]).read_text())
 expected = json.loads(sys.argv[2])
 @dataclass
@@ -251,6 +254,7 @@ class Harness:
         if request['task_mcp'] is not None:
             assert plugins[-1]['config']['args'] == request['task_mcp']['args']
         assert os.environ['FIXTURE_MODEL_KEY'] == 'no-real-model'
+        assert os.environ.get(SEARCH_AUTH_ENV) == ('per-attempt' if 'web_search' in request['task_tools'] else None)
         assert 'FIXTURE_UNRELATED_CREDENTIAL' not in os.environ
     def __enter__(self):
         print('fixture SDK diagnostic')
@@ -267,7 +271,8 @@ sys.argv = ['driver',sys.argv[1]]
 deepseek.main()
 '''
     result = subprocess.run([sys.executable, '-c', code, str(source), json.dumps(expected)],
-                            env={**os.environ, 'FIXTURE_MODEL_KEY': 'no-real-model', 'FIXTURE_UNRELATED_CREDENTIAL': 'not-forwarded'},
+                            env={**os.environ, 'FIXTURE_MODEL_KEY': 'no-real-model', 'FIXTURE_UNRELATED_CREDENTIAL': 'not-forwarded',
+                                 SEARCH_AUTH_ENV: 'per-attempt'},
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == expected and 'fixture SDK diagnostic' in result.stderr

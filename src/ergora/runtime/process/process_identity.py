@@ -5,11 +5,25 @@ import errno
 import os
 import platform
 import signal
+import socket
+import struct
 import sys
 import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+
+
+def verify_peer_uid(conn: socket.socket) -> None:
+    """Check the kernel-supplied effective UID before exchanging data on a Linux Unix socket."""
+    if sys.platform != "linux":
+        return
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("Cannot verify Unix socket peer credentials")
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    _pid, uid, _gid = struct.unpack("iII", creds)
+    if uid != os.geteuid():
+        raise ValueError("Unix socket peer UID differs from current user")
 
 
 def observe_process(pid: int) -> tuple[str, dict]:

@@ -174,6 +174,9 @@ def main():
         "PATH", "HOME", "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONIOENCODING", "TMPDIR",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy", credential)}
+    # The stdio plugin inherits this attempt token from the SDK environment.
+    if "web_search" in request.get("task_tools", []):
+        environment["ERGORA_SEARCH_AUTH"] = os.environ["ERGORA_SEARCH_AUTH"]
     os.environ.clear()
     os.environ.update(environment)
     with redirect_stdout(sys.stderr):

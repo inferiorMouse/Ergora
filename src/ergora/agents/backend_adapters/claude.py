@@ -18,6 +18,7 @@ from ergora.agents.backend_adapters.base import (
 )
 from ergora.agents.backend_adapters.headless import read_events
 from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_file, read_bounded_tail
+from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV
 from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json
 
@@ -89,6 +90,8 @@ class ClaudeCodeBackend(AgentBackend):
         argv = ["claude", "--print", "--output-format", "json", "--no-session-persistence"]
         if request.mode != "native":
             servers = {} if request.task_mcp is None else {"ergora_task": {"type": "stdio", **request.task_mcp}}
+            if "web_search" in request.task_tools:
+                servers["ergora_task"]["env"] = {SEARCH_AUTH_ENV: "${" + SEARCH_AUTH_ENV + "}"}
             argv += ["--setting-sources", "", "--restricted", "--tools", "", "--strict-mcp-config",
                      "--mcp-config", json.dumps({"mcpServers": servers})]
             if servers:

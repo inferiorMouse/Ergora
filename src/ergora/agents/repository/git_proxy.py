@@ -8,7 +8,6 @@ import secrets
 import selectors
 import socket
 import stat
-import struct
 import sys
 import threading
 import time
@@ -20,6 +19,7 @@ import ergora.definitions.bundles as definition_bundles
 from ergora.agents.repository import git_blobs, git_object_store
 from ergora.evidence.mcp_cleanup import resolve_git_physical_store_dirs, verify_git_repo_store_grant
 from ergora.identity import canonical_json_bytes, canonical_sha256
+from ergora.runtime.process.process_identity import verify_peer_uid
 
 GIT_STORE_SOCKET_ENV = "ERGORA_GIT_STORE_SOCKET"
 GIT_STORE_AUTH_ENV = "ERGORA_GIT_STORE_AUTH"
@@ -97,15 +97,6 @@ def _verify_proxy_mac(key: bytes, domain: str, message: dict[str, Any]) -> bool:
     unsigned = {k: v for k, v in message.items() if k != "mac"}
     expected = _proxy_hmac(key, domain, unsigned)
     return hmac.compare_digest(raw_mac.encode("ascii"), expected.encode("ascii"))
-
-
-def _verify_peer_uid(conn: socket.socket) -> None:
-    if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
-        return
-    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", creds)
-    if uid != os.geteuid():
-        raise ValueError("Git object proxy peer UID differs from current user")
 
 
 def _open_pinned_socket_dir(parent: Path) -> int:
@@ -392,7 +383,7 @@ class GitObjectProxyServer:
         deadline = time.monotonic() + _PROXY_REQUEST_TIMEOUT
         reply_state = {"sent": False}
         try:
-            _verify_peer_uid(conn)
+            verify_peer_uid(conn)
             raw_line = _sock_read_line(conn, buf, deadline=deadline)
             req = json.loads(raw_line.decode("utf-8"))
             self._dispatch_request(conn, req, deadline, reply_state)
@@ -475,7 +466,7 @@ class _RemoteGitObjectStore(git_blobs._BlobLRUMixin):
         with socket.socket(af_unix, socket.SOCK_STREAM) as conn:
             _set_remaining_socket_timeout(conn, effective_deadline)
             _connect_unix_socket(conn, self.socket_path)
-            _verify_peer_uid(conn)
+            verify_peer_uid(conn)
             conn.sendall((json.dumps(signed, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii"))
             buf = bytearray()
             reply = json.loads(

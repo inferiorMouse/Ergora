@@ -1002,6 +1002,7 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
     validate_binding(role, binding, formal=bool(schema))
     backend = agent_backends.for_binding(binding, {
         "codex": {"arguments": codex_options, "executable": codex_bin, "config": codex_config},
+        "antigravity-cli": {"env": env},
         "pi": {"env": env},
     })
     if session is None:

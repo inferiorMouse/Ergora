@@ -394,10 +394,11 @@ async def _serve_stdio(view, writer, clock: LeafClock | None = None):
 
 def serve(path: Path, digest: str, audit: Path, clock: LeafClock | None = None) -> None:
     # -I ignores Python path/user-site injection before module execution. This
-    # service has no credentials and never passes inference environment to MCP.
+    # service only needs per-attempt host access, never provider credentials.
     environment = {key: value for key, value in os.environ.items() if key in (
         "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-        "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONIOENCODING", git_proxy.GIT_STORE_SOCKET_ENV, git_proxy.GIT_STORE_AUTH_ENV)}
+        "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONIOENCODING", git_proxy.GIT_STORE_SOCKET_ENV, git_proxy.GIT_STORE_AUTH_ENV,
+        mcp_cleanup.SEARCH_AUTH_ENV)}
     os.environ.clear()
     os.environ.update(environment)
 

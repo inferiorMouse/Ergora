@@ -28,7 +28,7 @@ from ergora.agents.backend_adapters.base import (
 from ergora.agents.backend_adapters.headless import read_events
 from ergora.agents.backend_adapters.quota import iter_json_lines, read_bounded_tail
 from ergora.configuration import catalog
-from ergora.evidence.mcp_cleanup import launch_tools
+from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV, launch_tools
 from ergora.runtime.process import processes
 from ergora.storage.assets import read_regular_bytes
 
@@ -512,8 +512,10 @@ class CodexBackend(AgentBackend):
             restricted = _filter_codex_restricted_config(config)
             config = {**restricted, **_CODEX_RESTRICTED_DEFAULTS, "features.shell_tool": mode == "workspace-task-mcp"}
             if task_mcp is not None:
+                tools = launch_tools(task_mcp)
                 config["mcp_servers"] = {"ergora_task": {**task_mcp,
-                    "enabled_tools": launch_tools(task_mcp), "required": True,
+                    "enabled_tools": tools, "required": True,
+                    **({"env_vars": [SEARCH_AUTH_ENV]} if "web_search" in tools else {}),
                     "startup_timeout_sec": 15, "tool_timeout_sec": 15}}
         else:
             if self.options.get("config") is not None:

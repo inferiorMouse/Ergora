@@ -30,6 +30,7 @@ from ergora.agents.repository.git_proxy import GIT_STORE_AUTH_ENV, GIT_STORE_SOC
 from ergora.configuration import catalog as components
 from ergora.evidence.experiments import authorized_catalog_files, load_catalog
 from ergora.evidence.mcp_cleanup import (
+    SEARCH_AUTH_ENV,
     launch_scope,
     read_scope,
     repo_manifest_path,
@@ -702,6 +703,7 @@ def _register_task_mcp(
     server: dict | None,
     temporary: Path,
     *,
+    child_env: dict | None,
     register_readonly_agent: bool = True,
     proxy_dir: Path | None = None,
 ) -> tuple[list[Path], Path, list[Path], GitObjectProxyServer | None, tuple[Path, ...]]:
@@ -721,6 +723,11 @@ def _register_task_mcp(
     registration = {**server, "enabledTools": task_tools,
                     "tools": {tool: {"eager": True} for tool in task_tools}, "timeoutSeconds": 10}
     env: dict[str, str] = {}
+    if "web_search" in task_tools:
+        # The isolated launcher clears its environment. Use the private 0600 stdio registry.
+        if not child_env or not child_env.get(SEARCH_AUTH_ENV):
+            raise ValueError("Missing Task MCP search authorization")
+        env[SEARCH_AUTH_ENV] = child_env[SEARCH_AUTH_ENV]
     if budgets:
         # Stdio clients sanitize inherited environment. SQLite staging needs this private writable directory.
         env["TMPDIR"] = str(temporary)
@@ -952,10 +959,10 @@ def _root_owned_os_roots() -> frozenset[Path]:
 
 
 def _task_mcp_landlock(
-    request: Invocation, runtime: Path, home: Path, readonly: list[Path], rollback: ExitStack,
+    request: Invocation, runtime: Path, home: Path, readonly: list[Path], rollback: ExitStack, child_env: dict | None = None,
 ) -> tuple[landlock.LandlockPolicy, GitObjectProxyServer | None]:
     files, audit, budgets, proxy, protected_repo_dirs = _register_task_mcp(
-        home, request.task_mcp, runtime / "tmp", proxy_dir=runtime,
+        home, request.task_mcp, runtime / "tmp", proxy_dir=runtime, child_env=child_env,
     )
     if proxy is not None:
         rollback.callback(proxy.close)
@@ -1397,7 +1404,7 @@ class AntigravityBackend(headless.HeadlessCliBackend):
             _stage_isolated_agy_home(home, request.task_tools)
             readonly = [cwd, executable]
             cli = home / ".gemini/antigravity-cli"
-            policy, proxy = _task_mcp_landlock(request, runtime, home, readonly, rollback)
+            policy, proxy = _task_mcp_landlock(request, runtime, home, readonly, rollback, self.options.get("env"))
             argv.extend(("--log-file", str(tmp / "cli.log")))
             _check_isolated_path_boundaries(cwd, protocol, policy.writable_paths)
             policy_text = json.dumps(policy.to_dict(), indent=2, sort_keys=True) + "\n"
@@ -1435,7 +1442,7 @@ class AntigravityBackend(headless.HeadlessCliBackend):
             tmp.mkdir(mode=0o700)
             home = scratch / "home"
             _stage_workspace_agy_home(home, (protocol, protocol.parent))
-            _register_task_mcp(home, request.task_mcp, tmp, register_readonly_agent=False)
+            _register_task_mcp(home, request.task_mcp, tmp, child_env=self.options.get("env"), register_readonly_agent=False)
             _write_exclusive_text(marker, json.dumps({"scratch": str(scratch)}) + "\n")
             rollback.callback(marker.unlink, missing_ok=True)
             _stage_isolated_auth(home / ".gemini/antigravity-cli")

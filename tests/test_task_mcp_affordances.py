@@ -2,6 +2,10 @@
 
 import asyncio
 import json
+import os
+import socket
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -9,10 +13,12 @@ import pytest
 from fixtures.task_mcp_support import external_grant, make_scoped, run_client, stdio_session
 
 import ergora.agents.mcp.server as task_mcp
+from ergora.agents.mcp import search_host, web_search
 from ergora.agents.mcp.audit import summarize_read_coverage, verify_native, verify_reads
 from ergora.agents.mcp.scope import freeze
 from ergora.agents.mcp.server import launch as launch_server
 from ergora.evidence import experiments, mcp_cleanup
+from ergora.evidence.mcp_cleanup import SEARCH_AUTH_ENV
 from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.runtime.budget_clock import LeafClock
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
@@ -195,9 +201,7 @@ def test_experiment_listing_describes_only_a_mounted_catalog(scoped, tmp_path, s
 ])
 def test_public_search_provider_selection_and_bounds(monkeypatch, provider, env, host, method, field):
     import io
-    import socket
 
-    from ergora.agents.mcp import web_search
     from ergora.storage import urls
 
     calls = []
@@ -228,6 +232,24 @@ def test_public_search_provider_selection_and_bounds(monkeypatch, provider, env,
         web_search.search("public", "github", limit=4096, env=env)
 
 
+@pytest.mark.parametrize("provider,env,source,field", [
+    ("serper", {"SERPER_API_KEY": "configured"}, "github", "organic"),
+    ("google_cse", {"GOOGLE_CSE_API_KEY": "configured", "GOOGLE_CSE_CX": "cx"}, "github", "items"),
+    ("tavily", {"TAVILY_API_KEY": "configured"}, "github", "results"),
+    ("searxng", {"SEARXNG_URL": "https://search.example"}, "github", "results"),
+    ("github", {}, "github", "items"),
+    ("issues", {}, "issues", "items"),
+    ("duckduckgo", {}, "duckduckgo", "AbstractURL"),
+])
+def test_public_search_empty_results(monkeypatch, provider, env, source, field):
+    for payload in ({}, {field: []}, {field: None}, {field: {}}):
+        raw = json.dumps(payload).encode()
+        monkeypatch.setattr(web_search, "_read", lambda *args, raw=raw, **kwargs: raw)
+        response = web_search.search("public", source, limit=4096, env=env)
+        assert response == {"provider": provider, "source_trust": "untrusted_external_evidence",
+                            "execution_authorized": False, "results": []}
+
+
 @pytest.mark.parametrize("source,payload", [
     ("issues", {"items": [{"html_url": "https://docs.example/", "title": "Issue", "body": "Notes"}]}),
     ("pypi", {"info": {"name": "Package", "summary": "Notes", "package_url": "https://docs.example/"}}),
@@ -236,8 +258,6 @@ def test_public_search_provider_selection_and_bounds(monkeypatch, provider, env,
     ("duckduckgo", {"Heading": "Answer", "AbstractURL": "https://docs.example/", "AbstractText": "Notes"}),
 ])
 def test_public_search_zero_key_sources(monkeypatch, source, payload):
-    from ergora.agents.mcp import web_search
-
     monkeypatch.setattr(web_search, "_read", lambda *_: payload if isinstance(payload, bytes) else json.dumps(payload))
     response = web_search.search("public", source, limit=4096, env={})
     hit, = response["results"]
@@ -247,9 +267,6 @@ def test_public_search_zero_key_sources(monkeypatch, source, payload):
 @pytest.mark.parametrize("host", ["127.0.0.1", "[::1]", "169.254.169.254", "10.0.0.1", "[::ffff:192.168.0.2]",
                                   "[fe80::1]", "localhost", "mixed.example", "user@search.example"])
 def test_public_search_blocks_non_public_targets_and_mixed_answers(monkeypatch, host):
-    import socket
-
-    from ergora.agents.mcp import web_search
     from ergora.storage import urls
 
     def resolve(name, *args, **kwargs):
@@ -278,16 +295,31 @@ def test_public_search_denied_at_graph_and_invocation(changes):
         run_admission.check_restricted_permissions(permissions, "task-mcp", leaf=leaf)
 
 
-def test_public_search_requires_frozen_grant_and_keeps_provider_credentials_host_side(scoped, tmp_path, source_task_mcp, monkeypatch):
+@pytest.fixture
+def research_input(scoped, tmp_path):
     from fixtures.workflow_support import analysis_agent, definition, grant, write_bundle
     from fixtures.workflow_support import leaf as make_leaf
 
+    from ergora.definitions import workflows
+
+    state, _, _ = scoped
+    node = make_leaf("research", analysis_agent(state, tmp_path, "performance-analyst"))
+    node["role"] = "performance-analyst"
+    node["permissions"]["network"] = ["web_search"]
+    workflow = definition("research", [node])
+    workflow["permissions"] = node["permissions"]
+    workflows.import_bundle(state, write_bundle(tmp_path / "workflow", workflow))
+    source = tmp_path / "research-input"
+    workflows.prepare_input(state.root, "research", "1.0.0", "root/research",
+                            {**grant(), "permissions": node["permissions"]}, b"Find public documentation.", source, 30000)
+    return source, workflows.inspect_input(source, material=True)
+
+
+def test_public_search_requires_frozen_grant(scoped, tmp_path, research_input):
     from ergora.agents.attempts import run_admission
-    from ergora.agents.mcp import search_host
     from ergora.agents.mcp.scope import verify_input_inventory
     from ergora.agents.mcp.view import ResourceView
     from ergora.autopilot.coordination import engine
-    from ergora.definitions import workflows
 
     state, prepared, original = scoped
     leaf = next(row for row in prepared["composition"]["instances"] if row["path"] == prepared["request"]["instance"])
@@ -301,12 +333,6 @@ def test_public_search_requires_frozen_grant_and_keeps_provider_credentials_host
     leaf["permissions"]["network"] = ["web_search"]
     with pytest.raises(ValueError, match="offline"):
         freeze(prepared, "a" * 32, tmp_path / "denied")
-    node = make_leaf("research", analysis_agent(state, tmp_path, "performance-analyst"))
-    node["role"] = "performance-analyst"
-    node["permissions"]["network"] = ["web_search"]
-    workflow = definition("research", [node])
-    workflow["permissions"] = node["permissions"]
-    workflows.import_bundle(state, write_bundle(tmp_path / "workflow", workflow))
     config = {"project": "demo", "workflow": "research", "goal": "Find public documentation"}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     route, = run["admission"]["routes"]
@@ -314,85 +340,207 @@ def test_public_search_requires_frozen_grant_and_keeps_provider_credentials_host
     projected = {"extra": {"leaf_projections": {"root/research": "reviewer_factual_manifest"}}}
     with pytest.raises(ValueError, match="must stay offline"):
         engine.start_run(state, raw_config={**config, "inputs": projected}, options=engine.StartOptions(auto_advance=False))
-    source = tmp_path / "research-input"
-    workflows.prepare_input(state.root, "research", "1.0.0", "root/research",
-                            {**grant(), "permissions": node["permissions"]}, b"Find public documentation.", source, 30000)
-    prepared = workflows.inspect_input(source, material=True)
+    source, prepared = research_input
     tools = ["list", "read", "web_search"]
     policy = run_admission.check_input(state, "demo", source)["policy"]
     assert policy["mode"] == "task-mcp" and policy["capabilities"]["task_mcp"]["tools"] == tools
     with pytest.raises(ValueError, match="network"):
         run_admission.check_input(state, "demo", source, mode="text-only")
     path = tmp_path / "search.scope.json"
-    scope = freeze(prepared, "b" * 32, path, max_response_bytes=4096)
-    audit = tmp_path / "native.jsonl"
-    config = launch_server(scope, audit)
-    secret = sha256_bytes(b"host-only-setting")
-
-    def worker(data, settings, stop):
-        assert not stop.is_set()
-        assert settings == {"SERPER_API_KEY": secret}
-        assert json.loads(data) == {"source": "github", "query": "public query", "limit": 4096}
-        return b'{"provider":"serper","results":[]}'
-
-    async def exercise(stderr):
-        async with stdio_session(config, stderr) as session:
-            tool = session.tools["web_search"]
-            assert tool.annotations.read_only_hint and tool.annotations.open_world_hint
-            assert "internal hostnames" in tool.description
-            assert "512" in await session.error("web_search", query="语" * 200)
-            assert (await session.call("web_search", query="public query"))["provider"] == "serper"
-
-    monkeypatch.setattr(search_host, "_worker", worker)
-    with search_host.host(scope["sha256"], {"SERPER_API_KEY": secret, "OTHER": "kept"}) as child:
-        assert child == {"OTHER": "kept"}
-        run_client(exercise, tmp_path / "stderr")
-    assert verify_native(audit, scope["sha256"], expected_tools=tools)["ready"]
-    assert secret not in str(config) + path.read_text() + audit.read_text() + (tmp_path / "stderr").read_text()
-    assert "public query" not in audit.read_text()
+    freeze(prepared, "b" * 32, path, max_response_bytes=4096)
     leaf = next(row for row in prepared["composition"]["instances"] if row["path"] == "root/research")
     leaf["permissions"]["network"] = []
     with pytest.raises(ValueError, match="search grant"):
         verify_input_inventory(prepared, json.loads(path.read_text()), path)
 
 
-def test_public_search_worker_fails_closed_and_shuts_down(source_task_mcp):
-    from ergora.agents.mcp import search_host
+def test_parallel_public_search_over_stdio_keeps_credentials_host_side(research_input, tmp_path, source_task_mcp, monkeypatch):
+    _, prepared = research_input
+    path = tmp_path / "search.scope.json"
+    scope = freeze(prepared, "b" * 32, path, max_response_bytes=4096)
+    audit = tmp_path / "native.jsonl"
+    config = launch_server(scope, audit)
+    secret = sha256_bytes(b"host-only-setting")
+    queries = ("public query one", "public query two")
+    overlap = threading.Barrier(2, timeout=5)
 
-    digest = sha256_bytes(b"offline endpoint")
-    with search_host.host(digest, {"SEARXNG_URL": "http://169.254.169.254"}) as child:
-        assert child == {}
+    def worker(data, settings, stop):
+        assert not stop.is_set()
+        assert settings == {"SERPER_API_KEY": secret}
+        message = json.loads(data)
+        assert message["query"] in queries and message["source"] == "github" and message["limit"] == 4096
+        # Neither call can succeed until both have reached the worker.
+        overlap.wait()
+        return json.dumps({"provider": "serper", "results": [message["query"]]}).encode()
+
+    async def exercise(stderr):
+        async with stdio_session({**config, "env": child}, stderr) as session:
+            pid = json.loads(audit.read_bytes().splitlines()[0])["pid"]
+            assert token.encode() not in Path(f"/proc/{pid}/cmdline").read_bytes()
+            tool = session.tools["web_search"]
+            assert tool.annotations.read_only_hint and tool.annotations.open_world_hint
+            assert "internal hostnames" in tool.description
+            assert "512" in await session.error("web_search", query="语" * 200)
+            calls = asyncio.gather(*(session.call("web_search", query=query) for query in queries))
+            replies = await asyncio.wait_for(calls, timeout=9)
+            assert replies == [{"provider": "serper", "results": [query]} for query in queries]
+
+    monkeypatch.setattr(search_host, "_worker", worker)
+    with search_host.host(scope["sha256"], {"SERPER_API_KEY": secret, "OTHER": "kept"}) as child:
+        assert child is not None
+        token = child[SEARCH_AUTH_ENV]
+        assert len(token) == 64 and token != scope["sha256"]
+        assert child == {"OTHER": "kept", SEARCH_AUTH_ENV: token}
+        run_client(exercise, tmp_path / "stderr")
+    assert verify_native(audit, scope["sha256"], expected_tools=["list", "read", "web_search"])["ready"]
+    evidence = str(config) + path.read_text() + audit.read_text() + (tmp_path / "stderr").read_text()
+    assert secret not in evidence and token not in evidence
+    assert "public query" not in audit.read_text()
+
+
+@pytest.mark.parametrize("tool,mode", [
+    ("codex", "task-mcp"), ("claude-code", "task-mcp"), ("pi", "task-mcp"),
+    ("antigravity-cli", "task-mcp"), ("antigravity-cli", "workspace-task-mcp"),
+])
+def test_public_search_native_launchers_forward_auth_outside_argv(tool, mode, research_input, tmp_path, monkeypatch):
+    from ergora.agents.attempts import invocation
+    from ergora.runtime import landlock
+    from ergora.runtime.process import processes
+
+    if tool == "antigravity-cli" and mode == "task-mcp" and not landlock.probe_landlock().supported:
+        pytest.skip("Requires Landlock")
+    monkeypatch.setenv("HOME", str(tmp_path / "account"))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    _, prepared = research_input
+    run_id = sha256_bytes(str(tmp_path).encode())[:32]
+    scope = freeze(prepared, run_id, tmp_path / "search.scope.json", max_response_bytes=4096)
+    config = launch_server(scope, tmp_path / "native.jsonl")
+    binding = {"tool": tool}
+    if tool == "pi":
+        binding["model"] = "test/model"
+    if tool == "antigravity-cli":
+        binding["executable"] = sys.executable
+    staged = []
+
+    def inspect_launch(argv, cwd, output, timeout, stdin, env, **kwargs):
+        assert env[SEARCH_AUTH_ENV] == token and token not in " ".join(argv) + stdin
+        if tool == "codex":
+            assert "mcp_servers.ergora_task.env_vars=" + json.dumps([SEARCH_AUTH_ENV]) in argv
+        elif tool == "antigravity-cli":
+            home = Path(argv[argv.index("-c") + 2])
+            registry = home / ".gemini/config/mcp_config.json"
+            staged.append(registry)
+            assert registry.stat().st_mode & 0o777 == 0o600
+            assert json.loads(registry.read_bytes())["mcpServers"]["ergora_task"]["env"] == {SEARCH_AUTH_ENV: token}
+        else:
+            if tool == "pi":
+                registry = Path(argv[argv.index("--agent-dir") + 1]) / "mcp.json"
+                staged.append(registry)
+                raw = registry.read_text()
+            else:
+                raw = argv[argv.index("--mcp-config") + 1]
+            assert json.loads(raw)["mcpServers"]["ergora_task"]["env"] == {SEARCH_AUTH_ENV: "${" + SEARCH_AUTH_ENV + "}"}
+        raise OSError("stop before provider launch")
+
+    monkeypatch.setattr(processes, "run", inspect_launch)
+    with search_host.host(scope["sha256"], {}) as child:
+        assert child is not None
+        token = child[SEARCH_AUTH_ENV]
+        with pytest.raises(OSError, match="stop before provider launch"):
+            invocation.invoke(binding, "performance-analyst", "search", cwd, tmp_path / "out", 10,
+                              mode=mode, task_mcp=config, env=child)
+    assert all(not path.exists() for path in staged)
+
+
+def _assert_search_rejected(digest, packet):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(2)
+        client.connect(search_host._address(digest))
+        try:
+            client.send(packet)
+            assert client.recv(4096) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract Unix sockets")
+def test_public_search_rejects_foreign_peer_even_with_correct_token(monkeypatch):
+    digest = sha256_bytes(b"search peer")
+    calls = []
+    monkeypatch.setattr(search_host, "_worker", lambda *args: calls.append(args) or b"{}")
+    with search_host.host(digest, {}) as child:
+        assert child is not None
+        uid = os.geteuid()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "geteuid", lambda: uid + 1)
+            _assert_search_rejected(digest, child[SEARCH_AUTH_ENV].encode() + b"{}")
+        assert not calls
+        monkeypatch.setenv(SEARCH_AUTH_ENV, child[SEARCH_AUTH_ENV])
+        assert search_host.request(digest, "public", "github", 4096) == {}
+        assert len(calls) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract Unix sockets")
+def test_public_search_rejects_missing_wrong_stale_and_short_auth(monkeypatch):
+    digest = sha256_bytes(b"search authorization")
+    calls = []
+    monkeypatch.setattr(search_host, "_worker", lambda *args: calls.append(args) or b"{}")
+    with search_host.host(digest, {}) as previous:
+        assert previous is not None
+        stale = previous[SEARCH_AUTH_ENV]
+    with search_host.host(digest, previous) as child:
+        assert child is not None
+        token = child[SEARCH_AUTH_ENV].encode()
+        assert token != stale.encode()
+        for packet in (b"", b"{}", token[:-1], token, digest.encode() + b"{}", stale.encode() + b"{}", token + b"x" * 4096):
+            _assert_search_rejected(digest, packet)
+        monkeypatch.delenv(SEARCH_AUTH_ENV, raising=False)
         with pytest.raises(ValueError, match="unavailable"):
             search_host.request(digest, "public", "github", 4096)
-    with search_host.host(digest, {}) as child:
-        assert child == {}
+        monkeypatch.setenv(SEARCH_AUTH_ENV, digest)
+        with pytest.raises(ValueError, match="unavailable"):
+            search_host.request(digest, "public", "github", 4096)
+        assert not calls
+    with search_host.host(None, {**previous, "SERPER_API_KEY": "host-only"}) as offline:
+        assert offline == {}
 
 
-def test_public_search_reaps_a_blocked_worker_on_leaf_exit(monkeypatch, source_task_mcp):
+def test_public_search_worker_fails_closed_and_shuts_down(source_task_mcp, monkeypatch):
+    digest = sha256_bytes(b"offline endpoint")
+    with search_host.host(digest, {"SEARXNG_URL": "http://169.254.169.254"}) as child:
+        assert child and child.keys() == {SEARCH_AUTH_ENV}
+        monkeypatch.setenv(SEARCH_AUTH_ENV, child[SEARCH_AUTH_ENV])
+        with pytest.raises(ValueError, match="unavailable"):
+            search_host.request(digest, "public", "github", 4096)
+
+
+def test_public_search_reaps_all_blocked_workers_on_leaf_exit(monkeypatch, source_task_mcp):
     import signal
     import subprocess
-    import threading
     from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
 
-    from ergora.agents.mcp import search_host
-
-    started = threading.Event()
-    workers = []
+    started = Queue()
     popen = subprocess.Popen
 
     def blocked(command, **options):
         assert options["env"] == {"TAVILY_API_KEY": "host-only"}
+        assert token not in " ".join(command)
         worker = popen([*command[:3], "-c", "import time; time.sleep(30)"], **options)
-        workers.append(worker)
-        started.set()
+        started.put(worker)
         return worker
 
     monkeypatch.setattr(subprocess, "Popen", blocked)
     digest = sha256_bytes(b"interrupted search")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with search_host.host(digest, {"TAVILY_API_KEY": "host-only", "OTHER": "excluded"}):
-            result = pool.submit(search_host.request, digest, "public", "github", 4096)
-            assert started.wait(timeout=3)
-        with pytest.raises(ValueError, match="unavailable"):
-            result.result(timeout=2)
-    assert workers[0].returncode == -signal.SIGKILL
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        with search_host.host(digest, {"TAVILY_API_KEY": "host-only", "OTHER": "excluded"}) as child:
+            assert child is not None
+            token = child[SEARCH_AUTH_ENV]
+            monkeypatch.setenv(SEARCH_AUTH_ENV, token)
+            results = [pool.submit(search_host.request, digest, "public", "github", 4096) for _ in range(4)]
+            workers = [started.get(timeout=5) for _ in results]
+        for result in results:
+            with pytest.raises(ValueError, match="unavailable"):
+                result.result(timeout=2)
+    assert [worker.returncode for worker in workers] == [-signal.SIGKILL] * 4
